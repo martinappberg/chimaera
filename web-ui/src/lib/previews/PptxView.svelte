@@ -55,7 +55,7 @@
   import { copyTabToWindow } from "../plugins/platform";
   import { pruneTagged, tagSlide, type TaggedSlide } from "./pptxTag";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
-  import { slidePalette, SlideTimings, StageMotion, type Timed } from "./pptxStage.svelte";
+  import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
   import { sanitizeRendered } from "./officeSafety";
   import { revealRequest, takeReveal } from "../shared/reveal";
@@ -188,7 +188,7 @@
         if (!how.heard) stopPlaying();
         return;
       }
-      motion.moved(to, how, show.mode === "present", reducedMotion(), performance.now());
+      motion.moved(from, to, how, show.mode === "present", reducedMotion(), performance.now());
       if (to.slide === from.slide) return;
       clearPick();
       if (show.mode === "browse") asDrawn = true;
@@ -281,6 +281,8 @@
   });
 
   function applyVersion({ d, bytes }: { d: Deck; bytes: ArrayBuffer }, still: () => boolean): void {
+      // A click or transition playing on the slides about to go lands first.
+      stopPlaying();
       disposeAll();
       revokeMedia();
       clearMasks();
@@ -551,6 +553,8 @@
   });
   /** The build on screen, held to the timeline (a re-read deck may have fewer). */
   const buildAt = $derived(build === null ? null : Math.min(build, Math.max(0, (timed?.states.length ?? 1) - 1)));
+  /** How the current slide's transition plays other than PowerPoint's (the bar's note). */
+  const trNote = $derived(transitionNote(timed?.timeline.transition ?? null));
   /** Clicks on the current slide. */
   const clicks = $derived(Math.max(0, (timed?.states.length ?? 1) - 1));
 
@@ -577,13 +581,19 @@
       const want = motion.pass(i, b, showing);
       const tagNow = stageHandles.get(i);
       if (!motion.owns(i, b, showing, editing, gen, tagNow === undefined ? undefined : stageTags.get(tagNow.element))) stopPlaying();
+      // A click onto another slide plays this slide's transition from the
+      // slide it left, which keeps its state until the transition lands.
+      const plays = t !== null && b === 0 && want?.slide === i && want.build === 0 && want.from.slide !== i && onScreen.shown && transitionPlays(t.timeline.transition);
+      const left = plays ? stageHandles.get(want.from.slide) : undefined;
+      const leftTagged = left === undefined ? undefined : stageTags.get(left.element);
+      const leaving = motion.playing?.leaving ?? leftTagged;
       let approx = false;
       for (const [j, handle] of stageHandles) {
         const tagged = stageTags.get(handle.element);
         if (tagged === undefined) continue;
         const state = j === i && b !== null && !editing ? t?.states[b] : undefined;
         if (state === undefined) {
-          clearState(tagged);
+          if (tagged !== leaving) clearState(tagged);
           continue;
         }
         if (motion.playing !== null && motion.playing.tagged === tagged) {
@@ -592,9 +602,14 @@
         }
         if (t !== null && b !== null && want?.slide === i && want.build === b && onScreen.shown) {
           const ready = motion.prepared(i, b, gen);
-          const p = playStep(tagged, t.timeline, b, { w, h, states: t.states, palette: paletteOf(i), reduced: reducedMotion(), prepared: ready });
+          const opts = { w, h, states: t.states, palette: paletteOf(i), reduced: reducedMotion(), prepared: ready };
+          const slides = deck?.presentation.slides ?? [];
+          const p =
+            left !== undefined && leftTagged !== undefined
+              ? playArrival({ el: left.element, tagged: leftTagged }, { el: handle.element, tagged }, t, timings.morph(slides[want.from.slide], slides[i]), opts)
+              : playStep(tagged, t.timeline, b, opts);
           approx = p.approximate;
-          motion.started({ p, slide: i, build: b, tagged, gen }, () => {
+          motion.started({ p, slide: i, build: b, tagged, gen, leaving: left === undefined ? undefined : leftTagged }, () => {
             if (!disposed) {
               motion.animating = false;
               playApprox = p.approximate;
@@ -639,6 +654,7 @@
     const parts = [
       playApprox ? "some builds on this slide are approximate: a shape or paragraph couldn't be matched to what was drawn" : "",
       t === null ? "" : motionNote(t),
+      t === null ? "" : (transitionNote(t.timeline.transition) ?? ""),
     ];
     return parts.filter((p) => p !== "").join(" · ");
   }
@@ -817,7 +833,7 @@
       nodesMaterialized: false,
     };
     d.presentation.slides[i] = fresh;
-    timings.replace(old.slidePath, xml);
+    timings.replace(fresh, xml);
     try {
       materializeSlideNodes(d.presentation, fresh);
     } catch {
@@ -1677,7 +1693,7 @@
       {#if hiddenSlide}<span class="tag" title="this slide is hidden in the slide show">hidden</span>{/if}
       <span
         class="limits"
-        title="drawn in the browser: a click plays its effects (rare ones as a fade), slides change without their transitions, and fonts the deck doesn't embed fall back to this system's{deck.blocked > 0
+        title="drawn in the browser: a click plays its effects and a slide its transition (rare ones as a fade), and fonts the deck doesn't embed fall back to this system's{trNote === null ? '' : `; ${trNote}`}{deck.blocked > 0
           ? `; ${deck.blocked} linked outside ${deck.blocked === 1 ? 'resource was' : 'resources were'} not loaded`
           : ''}{nodeErrors > 0 ? `; ${nodeErrors} ${nodeErrors === 1 ? 'shape' : 'shapes'} couldn't be drawn` : ''}"
         aria-label="rendering limits"

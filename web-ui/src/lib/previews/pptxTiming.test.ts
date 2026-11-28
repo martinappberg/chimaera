@@ -321,10 +321,22 @@ describe("parseTimeline on hand-written slides", () => {
   it("reads a transition's speed when it has no p14:dur", () => {
     expect(parseTimeline(slide("<p:transition/>")).transition).toMatchObject({ kind: "none", dur: 500 });
     expect(parseTimeline(slide('<p:transition spd="slow"><p:checker/></p:transition>')).transition).toMatchObject({
-      kind: "other",
+      kind: "checker",
       element: "checker",
       dur: 1000,
     });
+  });
+
+  it("names a transition by its PresentationML element, `fade` and `cut` through black apart (R14)", () => {
+    const kind = (inner: string) => parseTimeline(slide(`<p:transition>${inner}</p:transition>`)).transition;
+    expect(kind('<p:cut thruBlk="1"/>')).toMatchObject({ kind: "cut-black" });
+    expect(kind("<p:cut/>")).toMatchObject({ kind: "cut" });
+    expect(kind('<p:pull dir="lu"/>')).toMatchObject({ kind: "pull", dir: "lu", orient: null });
+    expect(kind('<p:split orient="vert" dir="in"/>')).toMatchObject({ kind: "split", dir: "in", orient: "vert" });
+    expect(kind("<p:randomBar/>")).toMatchObject({ kind: "randomBar" });
+    // A name outside ECMA-376's list, or one from another namespace, is `other`.
+    expect(kind("<p:constructor/>")).toMatchObject({ kind: "other", element: "constructor" });
+    expect(kind('<x:cover xmlns:x="urn:x"/>')).toMatchObject({ kind: "other" });
   });
 
   it("names an effect outside the vocabulary `other`, keeping its numbers and filter", () => {
@@ -508,6 +520,7 @@ describe("the hand-written cases", () => {
     expect(parseTimeline(caseXml("transition-plain")).transition).toEqual({
       kind: "wipe",
       dir: "d",
+      orient: null,
       dur: 750,
       advanceAfter: 4000,
       advanceOnClick: false,

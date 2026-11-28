@@ -25,25 +25,25 @@ afterEach(() => vi.useRealTimers());
 describe("which forward click plays", () => {
   it("a click in the show plays; one under 400 ms after the last lands; one after a pause plays again", () => {
     const m = new StageMotion();
-    m.moved({ slide: 0, build: 1 }, { click: true }, true, false, 1000);
-    expect(m.toPlay).toEqual({ slide: 0, build: 1 });
-    m.moved({ slide: 0, build: 2 }, { click: true }, true, false, 1000 + FLICK_MS - 1);
+    m.moved({ slide: 0, build: 0 }, { slide: 0, build: 1 }, { click: true }, true, false, 1000);
+    expect(m.toPlay).toEqual({ slide: 0, build: 1, from: { slide: 0, build: 0 } });
+    m.moved({ slide: 0, build: 1 }, { slide: 0, build: 2 }, { click: true }, true, false, 1000 + FLICK_MS - 1);
     expect(m.toPlay).toBeNull();
-    m.moved({ slide: 0, build: 3 }, { click: true }, true, false, 1000 + 2 * FLICK_MS + 10);
-    expect(m.toPlay).toEqual({ slide: 0, build: 3 });
+    m.moved({ slide: 0, build: 2 }, { slide: 0, build: 3 }, { click: true }, true, false, 1000 + 2 * FLICK_MS + 10);
+    expect(m.toPlay).toEqual({ slide: 0, build: 3, from: { slide: 0, build: 2 } });
   });
 
   it("an advance by itself plays without counting as a click; reduced motion, a jump and the presenter's view land", () => {
     const m = new StageMotion();
-    m.moved({ slide: 0, build: 1 }, { click: true }, true, false, 1000);
-    m.moved({ slide: 0, build: 2 }, { click: true, auto: true }, true, false, 1100);
-    expect(m.toPlay).toEqual({ slide: 0, build: 2 });
+    m.moved({ slide: 0, build: 0 }, { slide: 0, build: 1 }, { click: true }, true, false, 1000);
+    m.moved({ slide: 0, build: 1 }, { slide: 0, build: 2 }, { click: true, auto: true }, true, false, 1100);
+    expect(m.toPlay).toEqual({ slide: 0, build: 2, from: { slide: 0, build: 1 } });
     expect(m.lastClickAt).toBe(1000);
-    m.moved({ slide: 0, build: 3 }, { click: true }, true, true, 5000);
+    m.moved({ slide: 0, build: 2 }, { slide: 0, build: 3 }, { click: true }, true, true, 5000);
     expect(m.toPlay).toBeNull();
-    m.moved({ slide: 1, build: 0 }, {}, true, false, 9000);
+    m.moved({ slide: 0, build: 3 }, { slide: 1, build: 0 }, {}, true, false, 9000);
     expect(m.toPlay).toBeNull();
-    m.moved({ slide: 1, build: 1 }, { click: true }, false, false, 20000);
+    m.moved({ slide: 1, build: 0 }, { slide: 1, build: 1 }, { click: true }, false, false, 20000);
     expect(m.toPlay).toBeNull();
   });
 
@@ -52,7 +52,7 @@ describe("which forward click plays", () => {
     const p = playing();
     m.started({ p: p.p, slide: 0, build: 1, tagged: tagged(), gen: "1:0" }, () => {});
     expect(m.animating).toBe(true);
-    m.moved({ slide: 0, build: 2 }, { click: true }, true, false, 0);
+    m.moved({ slide: 0, build: 1 }, { slide: 0, build: 2 }, { click: true }, true, false, 0);
     expect(p.finished).toBe(1);
     expect(m.playing).toBeNull();
     expect(m.animating).toBe(false);
@@ -62,11 +62,11 @@ describe("which forward click plays", () => {
 describe("which pass plays it", () => {
   it("only the pass that brought the place, and only in the show", () => {
     const m = new StageMotion();
-    m.moved({ slide: 0, build: 1 }, { click: true }, true, false, 0);
-    expect(m.pass(0, 1, true)).toEqual({ slide: 0, build: 1 });
-    m.toPlay = { slide: 0, build: 1 };
+    m.moved({ slide: 0, build: 0 }, { slide: 0, build: 1 }, { click: true }, true, false, 0);
+    expect(m.pass(0, 1, true)).toEqual({ slide: 0, build: 1, from: { slide: 0, build: 0 } });
+    m.toPlay = { slide: 0, build: 1, from: { slide: 0, build: 0 } };
     expect(m.pass(0, 1, true)).toBeNull();
-    m.toPlay = { slide: 0, build: 2 };
+    m.toPlay = { slide: 0, build: 2, from: { slide: 0, build: 1 } };
     expect(m.pass(0, 2, false)).toBeNull();
     expect(m.toPlay).toBeNull();
   });
@@ -164,7 +164,7 @@ describe("palettes and timings", () => {
     expect(t.of(slides[0], () => null)).toBe(got);
     expect(t.counts(slides)).toEqual([3, 1]);
     expect(t.of(slides[1], () => null)).toBeNull();
-    t.replace("a", xml);
+    t.replace(slides[0]!, xml);
     expect(t.has("a")).toBe(false);
   });
 });

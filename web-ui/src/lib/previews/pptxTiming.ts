@@ -201,10 +201,42 @@ export interface Effect {
   behaviours: Behaviour[];
 }
 
+/** R14: `none`, a PresentationML transition element's own name (`fade` and
+ *  `cut` through black apart), `morph`, or `other`. */
+export type TransitionKind =
+  | "none"
+  | "fade"
+  | "fade-black"
+  | "cut"
+  | "cut-black"
+  | "blinds"
+  | "checker"
+  | "circle"
+  | "comb"
+  | "cover"
+  | "diamond"
+  | "dissolve"
+  | "newsflash"
+  | "plus"
+  | "pull"
+  | "push"
+  | "random"
+  | "randomBar"
+  | "split"
+  | "strips"
+  | "wedge"
+  | "wheel"
+  | "wipe"
+  | "zoom"
+  | "morph"
+  | "other";
+
 export interface Transition {
-  kind: "none" | "fade" | "fade-black" | "push" | "wipe" | "cut" | "morph" | "other";
+  kind: TransitionKind;
   /** The transition element's `dir`, as written. */
   dir: string | null;
+  /** The transition element's `orient` (`p:split`), as written. */
+  orient: string | null;
   /** ms */
   dur: number;
   /** `advTm`, ms. */
@@ -802,6 +834,29 @@ const SPEED = new Map<string, number>([
   ["slow", 1000],
 ]);
 const IGNORED_TRANSITION_CHILDREN = new Set(["sndAc", "extLst"]);
+/** ECMA-376's slide transitions whose kind is their element's name (R14);
+ *  `fade` and `cut` are read apart, for `thruBlk`. */
+const NAMED_TRANSITIONS: ReadonlySet<string> = new Set<TransitionKind>([
+  "blinds",
+  "checker",
+  "circle",
+  "comb",
+  "cover",
+  "diamond",
+  "dissolve",
+  "newsflash",
+  "plus",
+  "pull",
+  "push",
+  "random",
+  "randomBar",
+  "split",
+  "strips",
+  "wedge",
+  "wheel",
+  "wipe",
+  "zoom",
+]);
 
 function readTransition(xml: string, el: XmlEl): Transition {
   const p14dur = natOf(attrNs(xml, el, NS_P14, "dur"));
@@ -814,13 +869,16 @@ function readTransition(xml: string, el: XmlEl): Transition {
     kind = "morph";
     morph = attr(xml, effect, "option") ?? "byObject";
   } else if (NS_P.has(effect.ns)) {
-    if (effect.local === "fade") kind = truthy(attr(xml, effect, "thruBlk")) ? "fade-black" : "fade";
-    else if (effect.local === "push" || effect.local === "wipe" || effect.local === "cut") kind = effect.local;
+    const black = truthy(attr(xml, effect, "thruBlk"));
+    if (effect.local === "fade") kind = black ? "fade-black" : "fade";
+    else if (effect.local === "cut") kind = black ? "cut-black" : "cut";
+    else if (NAMED_TRANSITIONS.has(effect.local)) kind = effect.local as TransitionKind;
   }
   const advClick = attr(xml, el, "advClick");
   return {
     kind,
     dir: effect === undefined ? null : attr(xml, effect, "dir"),
+    orient: effect === undefined ? null : attr(xml, effect, "orient"),
     dur: p14dur ?? (spd === null ? undefined : SPEED.get(spd)) ?? 500,
     advanceAfter: natOf(attr(xml, el, "advTm")),
     advanceOnClick: !(advClick === "0" || advClick === "false"),
@@ -1573,10 +1631,21 @@ export interface GoldenEffect {
   path?: string | null;
 }
 
+/** A transition as the golden writes it: `orient` only when the file has one. */
+export interface GoldenTransition {
+  kind: TransitionKind;
+  dir: string | null;
+  orient?: string;
+  dur: number;
+  advanceAfter: number | null;
+  advanceOnClick: boolean;
+  morph: string | null;
+}
+
 export interface GoldenSlide {
   part: string;
   id: number;
-  transition: Omit<Transition, "element"> | null;
+  transition: GoldenTransition | null;
   steps: GoldenEffect[][];
   states: BuildState[];
   interactive: number;
@@ -1595,6 +1664,7 @@ export function goldenSlide(part: string, id: number, timeline: SlideTimeline): 
         : {
             kind: tr.kind,
             dir: tr.dir,
+            ...(tr.orient === null ? {} : { orient: tr.orient }),
             dur: tr.dur,
             advanceAfter: tr.advanceAfter,
             advanceOnClick: tr.advanceOnClick,

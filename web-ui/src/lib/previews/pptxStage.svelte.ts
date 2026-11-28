@@ -2,14 +2,18 @@
  * A deck view's click motion, apart from its layout: which forward click
  * plays (the flick rule, reduced motion, only in the show), which pass of
  * the build-state effect plays it, the click playing now, the next click
- * planned while idle (`prepareStep`), and each slide's theme palette.
- * `PptxView` owns the stage and its tagged slides and asks this what to do;
- * nothing here touches layout.
+ * planned while idle (`prepareStep`), a click onto another slide played as
+ * that slide's transition and then its on-entry step (`playArrival`), and
+ * each slide's theme palette. `PptxView` owns the stage and its tagged
+ * slides and asks this what to do; nothing here touches layout.
  */
-import { prepareStep, type Palette, type Playing, type PreparedStep, type PlayOptions } from "./pptxPlay";
+import { applyState, clearState, entryState, playStep, prepareStep, type Palette, type Playing, type PreparedStep, type PlayOptions } from "./pptxPlay";
 import type { Deck } from "./pptxDeck";
+import { playMorph } from "./pptxMorph";
+import { morphPairs, morphShapes, type MorphPairs, type MorphShape } from "./pptxMorphPairs";
 import type { TaggedSlide } from "./pptxTag";
-import { buildStates, extractTiming, parseTimeline, type BuildState, type SlideTimeline, type TimingExtract } from "./pptxTiming";
+import { buildStates, extractTiming, parseTimeline, type BuildState, type SlideTimeline, type TimingExtract, type Transition } from "./pptxTiming";
+import { playTransition, transitionPlayed } from "./pptxTransition";
 
 /** Forward clicks closer together than this land without playing (the
  *  plugin deck viewer's flick rule). */
@@ -27,6 +31,14 @@ interface PlayingClick extends Place {
   p: Playing;
   tagged: TaggedSlide;
   gen: string;
+  /** The slide a transition is leaving: it keeps its state until the
+   *  transition lands (`playArrival` then puts it back as drawn). */
+  leaving?: TaggedSlide;
+}
+
+/** A click to play, and where it came from (another slide: a transition). */
+interface ClickToPlay extends Place {
+  from: Place;
 }
 
 /** What `warm` needs of the view to plan the next click. */
@@ -60,7 +72,7 @@ export function slidePalette(pres: Deck["presentation"] | undefined, i: number, 
 export class StageMotion {
   playing: PlayingClick | null = null;
   /** The click the next state pass plays rather than lands on. */
-  toPlay: Place | null = null;
+  toPlay: ClickToPlay | null = null;
   /** The next forward click, planned while idle: a click then only starts
    *  animations. Dropped on every pass. */
   warmed: (Place & { gen: string; p: PreparedStep }) | null = null;
@@ -82,7 +94,7 @@ export class StageMotion {
   /** A move to `to`: only a click on in the show plays (the presenter's own
    *  view and every jump land at once); an advance by itself neither
    *  flicks nor counts as the click before the next. */
-  moved(to: Place, how: { click?: boolean; auto?: boolean }, presenting: boolean, reduced: boolean, now: number): void {
+  moved(from: Place, to: Place, how: { click?: boolean; auto?: boolean }, presenting: boolean, reduced: boolean, now: number): void {
     this.stop();
     this.toPlay = null;
     if (!how.click || !presenting) return;
@@ -91,13 +103,13 @@ export class StageMotion {
       if (now - this.lastClickAt < FLICK_MS) animate = false;
       this.lastClickAt = now;
     }
-    if (animate) this.toPlay = { slide: to.slide, build: to.build };
+    if (animate) this.toPlay = { slide: to.slide, build: to.build, from: { slide: from.slide, build: from.build } };
   }
 
   /** A build-state pass at (`i`, `b`): the click it plays, if any. A click
    *  plays only on the pass that brought its place: a re-read deck, a
    *  redraw or any later pass at the same place lands. */
-  pass(i: number, b: number | null, showing: boolean): Place | null {
+  pass(i: number, b: number | null, showing: boolean): ClickToPlay | null {
     const arrived = this.lastPass === null || this.lastPass.slide !== i || this.lastPass.build !== b;
     this.lastPass = { slide: i, build: b };
     const want = arrived && showing ? this.toPlay : null;
@@ -156,6 +168,98 @@ export class StageMotion {
   }
 }
 
+/** A stage slide: its element in the slot and its tagged shapes. */
+export interface StageSide {
+  el: HTMLElement;
+  tagged: TaggedSlide;
+}
+
+/** What a slide's transition plays other than PowerPoint would, for the
+ *  bar's note; null when it plays as PowerPoint draws it. */
+export function transitionNote(tr: Transition | null): string | null {
+  if (tr === null) return null;
+  if (tr.kind !== "morph") return transitionPlayed(tr).note;
+  if (tr.morph === "byWord") return "this slide's Morph by word plays by object";
+  if (tr.morph === "byChar") return "this slide's Morph by character plays by object";
+  return null;
+}
+
+/** Whether a click onto a slide with this transition plays one. */
+export function transitionPlays(tr: Transition | null): tr is Transition {
+  return tr !== null && tr.dur > 0 && (tr.kind === "morph" || transitionPlayed(tr).as !== "cut");
+}
+
+/**
+ * A forward click onto another slide: the incoming slide's transition (a
+ * Morph by its pairs; past its cap, or without pairs, a fade), then its
+ * on-entry step. The outgoing slide keeps the state it was left in until
+ * the transition lands and is then put back as drawn. `finish()` lands on
+ * the incoming slide's first state at once, whatever was playing.
+ */
+export function playArrival(from: StageSide, to: StageSide, timed: Timed, pairs: MorphPairs | null, opts: PlayOptions): Playing {
+  const tr = timed.timeline.transition;
+  const first = timed.states[0];
+  let resolve!: () => void;
+  const finished = new Promise<void>((r) => (resolve = r));
+  const out: Playing = { finished, finish: () => {}, approximate: false };
+  let phase: "transition" | "step" | "done" = "transition";
+  let moving: Playing | null = null;
+  let step: Playing | null = null;
+  const leave = (): void => {
+    try {
+      clearState(from.tagged);
+    } catch {
+      // A slide already let go.
+    }
+  };
+  const playEntry = (): void => {
+    if (phase !== "transition") return;
+    phase = "step";
+    leave();
+    step = playStep(to.tagged, timed.timeline, 0, opts);
+    out.approximate = step.approximate;
+    const mine = step;
+    void mine.finished.then(() => {
+      if (phase !== "step") return;
+      phase = "done";
+      out.approximate = mine.approximate;
+      resolve();
+    });
+  };
+  out.finish = () => {
+    if (phase === "done") return;
+    const was = phase;
+    phase = "done";
+    try {
+      moving?.finish();
+      if (was === "transition") {
+        leave();
+        if (first !== undefined) out.approximate = applyState(to.tagged, first, opts.w, opts.h, opts.palette ?? null);
+      } else if (step !== null) {
+        step.finish();
+        out.approximate = step.approximate;
+      }
+    } finally {
+      resolve();
+    }
+  };
+  try {
+    // The picture a transition arrives at: the slide before its entry step.
+    applyState(to.tagged, entryState(timed.timeline), opts.w, opts.h, opts.palette ?? null);
+    if (tr !== null && opts.reduced !== true) {
+      if (tr.kind === "morph" && pairs !== null) moving = playMorph(from, to, pairs, { w: opts.w, h: opts.h, dur: tr.dur, maxMs: opts.maxMs });
+      // A Morph that can't be played as one fades, as PowerPoint's own fallback does.
+      moving ??= playTransition({ from: from.el, to: to.el, w: opts.w, h: opts.h }, tr.kind === "morph" ? { ...tr, kind: "fade" } : tr, { maxMs: opts.maxMs });
+    }
+  } catch {
+    moving?.finish();
+    moving = null;
+  }
+  if (moving === null) playEntry();
+  else void moving.finished.then(playEntry);
+  return out;
+}
+
 /** A slide's parsed timing and the state after each build. */
 export interface Timed {
   timeline: SlideTimeline;
@@ -166,6 +270,16 @@ export interface Timed {
 interface TimedSlide {
   slidePath: string;
   sourceXml?: string;
+  rels?: ReadonlyMap<string, { target: string }>;
+}
+
+/** A deck names Morph somewhere: only then are its slides' shapes listed. */
+const MORPH_MARK = ":morph";
+
+function shapesOf(sl: TimedSlide, xml: string): MorphShape[] {
+  const rels = new Map<string, string>();
+  for (const [id, r] of sl.rels ?? []) rels.set(id, r.target);
+  return morphShapes(xml, rels);
 }
 
 /**
@@ -178,19 +292,42 @@ interface TimedSlide {
 export class SlideTimings {
   #parsed = new Map<string, Timed>();
   #extracts = new Map<string, TimingExtract>();
+  /** Each slide's shapes as Morph compares them (R34), kept only for a
+   *  deck that has a Morph: the slide parts themselves are let go. */
+  #shapes = new Map<string, MorphShape[]>();
+  #pairs = new Map<string, MorphPairs>();
 
   /** A new version: every slide's extract, before any is laid out (one
    *  scan a slide; the parse waits until the slide is asked for). */
   reset(slides: readonly TimedSlide[]): void {
     this.#parsed = new Map();
     this.#extracts = new Map();
+    this.#shapes = new Map();
+    this.#pairs = new Map();
     for (const sl of slides) if (sl.sourceXml !== undefined) this.#extracts.set(sl.slidePath, extractTiming(sl.sourceXml));
+    if (!slides.some((sl) => sl.sourceXml?.includes(MORPH_MARK) === true)) return;
+    for (const sl of slides) if (sl.sourceXml !== undefined) this.#shapes.set(sl.slidePath, shapesOf(sl, sl.sourceXml));
   }
 
   /** One slide part redrawn from edited XML. */
-  replace(path: string, xml: string): void {
-    this.#parsed.delete(path);
-    this.#extracts.set(path, extractTiming(xml));
+  replace(sl: TimedSlide, xml: string): void {
+    this.#parsed.delete(sl.slidePath);
+    this.#extracts.set(sl.slidePath, extractTiming(xml));
+    this.#pairs = new Map();
+    if (this.#shapes.size > 0 || xml.includes(MORPH_MARK)) this.#shapes.set(sl.slidePath, shapesOf(sl, xml));
+  }
+
+  /** Morph's pairs from slide `prev` to slide `cur`; null when either
+   *  slide's shapes were never listed (the Morph then fades). */
+  morph(prev: TimedSlide | undefined, cur: TimedSlide | undefined): MorphPairs | null {
+    if (prev === undefined || cur === undefined) return null;
+    const a = this.#shapes.get(prev.slidePath);
+    const b = this.#shapes.get(cur.slidePath);
+    if (a === undefined || b === undefined) return null;
+    const key = `${prev.slidePath}\n${cur.slidePath}`;
+    let got = this.#pairs.get(key);
+    if (got === undefined) this.#pairs.set(key, (got = morphPairs(a, b)));
+    return got;
   }
 
   /** Whether the part's own timing marks it hidden. */
