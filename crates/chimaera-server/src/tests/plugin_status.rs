@@ -219,25 +219,83 @@ async fn a_status_shows_above_its_file_and_its_buttons_reach_the_plugin() {
 }
 
 /// What needs no component: a plugin the catalog does not know cannot
-/// publish a status (its patterns are what allow a key), removing needs
-/// none (a key never published removes nothing), and the raw cap bounds
-/// what is parsed.
+/// publish or remove a status (its api and its patterns are what allow a
+/// key), and the raw cap bounds what is parsed.
 #[tokio::test]
 async fn a_status_is_refused_before_it_is_kept() {
+    fixture();
     let state = test_state();
-    let publish = |text: String| {
+    let publish = |plugin: &'static str, text: String| {
         let state = state.clone();
         async move {
-            crate::plugins::surfaces::publish(&state, "ghost", "ws", "status/1", "a.pptx", &text)
+            crate::plugins::surfaces::publish(&state, plugin, "ws", "status/1", "a.pptx", &text)
                 .await
         }
     };
-    let err = publish(r#"{"text":"x"}"#.into()).await.unwrap_err();
+    let err = publish("ghost", r#"{"text":"x"}"#.into())
+        .await
+        .unwrap_err();
     assert!(err.contains("no plugin ghost"), "{err}");
-    publish("null".into()).await.unwrap();
+    let err = publish("ghost", "null".into()).await.unwrap_err();
+    assert!(err.contains("no plugin ghost"), "{err}");
+    publish(PID, "null".into()).await.unwrap();
     let big = format!(r#"{{"text":"x","pad":"{}"}}"#, "y".repeat(9 << 10));
-    let err = publish(big).await.unwrap_err();
+    let err = publish(PID, big).await.unwrap_err();
     assert!(err.contains("status/1 is at most 8 KiB"), "{err}");
-    let err = publish(r#"{"text":""}"#.into()).await.unwrap_err();
+    let err = publish(PID, r#"{"text":""}"#.into()).await.unwrap_err();
     assert!(err.contains("1–120 characters"), "{err}");
+}
+
+/// `status/1` came with API 0.5: a plugin pinned at 0.4 (or earlier) whose
+/// next release starts publishing one would gain a chip with buttons
+/// without its capability digest changing, so it is refused, for the
+/// publish and for the button route alike.
+#[tokio::test]
+async fn a_status_needs_api_0_5() {
+    const OLD: &str = "test-status-04";
+    crate::plugins::test_catalog::add(
+        &format!(
+            "id = \"{OLD}\"\nname = \"Old status\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.4\"\n[[actions]]\nmatch = [\"*.pptx\"]\nlabel = \"Note\"\n\
+             action = \"note\"\n"
+        ),
+        crate::plugins::test_catalog::fixture_wasm(),
+    );
+    let state = test_state();
+    let ws = make_workspace(&state, "status-old-api").await;
+    crate::lock(&state.workspaces)
+        .set_plugin_on(&ws, OLD, true)
+        .unwrap();
+
+    let err = crate::plugins::surfaces::publish(
+        &state,
+        OLD,
+        &ws,
+        "status/1",
+        "a.pptx",
+        r#"{"text":"1 change waiting","actions":[{"id":"apply","label":"Apply"}]}"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("status/1 needs api = \"0.5\" or later"),
+        "{err}"
+    );
+    assert!(status_of(&state, &ws, "a.pptx").await.is_empty());
+
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/{OLD}/status-actions/apply"),
+        Some(json!({"file": "a.pptx"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("needs api = \"0.5\" or later"),
+        "{body}"
+    );
 }

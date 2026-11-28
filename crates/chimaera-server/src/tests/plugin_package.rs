@@ -297,7 +297,7 @@ async fn reads_and_writes_a_deck_never_over_a_newer_version() {
         &state,
         &ws,
         "pkg_write",
-        json!({"target": "notes/a.docx", "source": "talks/a.pptx"}),
+        json!({"target": "notes/a.potx", "source": "talks/a.pptx"}),
     )
     .await;
     assert!(why.contains("no [access] writes pattern"), "{why}");
@@ -309,7 +309,35 @@ async fn reads_and_writes_a_deck_never_over_a_newer_version() {
     )
     .await;
     assert!(why.contains("`..` is refused"), "{why}");
-    assert!(!root.join("notes/a.docx").exists());
+    assert!(!root.join("notes/a.potx").exists());
+}
+
+/// Through the real imports: 30 writes a minute per plugin and workspace
+/// (a write that answers `changed` counts too), and a plugin can't make an
+/// office owner file beside a deck.
+#[tokio::test]
+async fn writes_are_rate_limited_and_never_make_an_owner_file() {
+    let (state, ws, root) = package_workspace("pkg-rate").await;
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/~$a.pptx", "source": "talks/a.pptx"}),
+    )
+    .await;
+    assert!(why.contains("starting with \".\" or \"~$\""), "{why}");
+    assert!(!root.join("talks/~$a.pptx").exists());
+    let stale = json!({
+        "target": "talks/a.pptx",
+        "expect": "0".repeat(64),
+        "remove": ["docProps/thumbnail.jpeg"],
+    });
+    for _ in 0..30 {
+        let answer = ok(&state, &ws, "pkg_write", stale.clone()).await;
+        assert_eq!(answer, json!({"changed": sha(&deck())}));
+    }
+    let why = refused(&state, &ws, "pkg_write", stale).await;
+    assert!(why.contains("at most 30 a minute"), "{why}");
 }
 
 /// A deck PowerPoint has open (its owner file beside it) is written only

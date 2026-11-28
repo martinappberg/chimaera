@@ -25,16 +25,37 @@
 //!   The owner file holds the person's name: it is only ever stat'ed, never
 //!   read, and nothing about it reaches a plugin but "office".
 //!
+//! A plugin's path is walked beneath the workspace root one component at a
+//! time, never following a link (`held_blocking`), and the owner file is
+//! stat'ed and listed through that folder's descriptor: a symlink anywhere
+//! in the path is "not held".
+//!
 //! `watch` asks for `hold-ended` once a held path is let go. One worker,
 //! started by the first watch, checks the watched paths every
 //! [`CHECK_EVERY`] off the reactor, and sleeps on a `Notify` while nothing is
 //! watched (an idle daemon does no work here). A release through the route
 //! wakes it at once.
+//!
+//! What this does not see, and what it costs:
+//! - A deck open in LibreOffice (its lock file is `.~lock.<name>#`) or in
+//!   Keynote is not seen as held; neither is a Word or Excel document, which
+//!   is why `capabilities::WRITE_EXTENSIONS` names only PowerPoint's kinds.
+//! - A stale owner file, left by a PowerPoint that crashed or a disk that
+//!   was unplugged, keeps its deck held (a write needs `over-hold`) and its
+//!   watches alive until the person deletes it or opens and closes the deck.
+//!   Each live watch costs a pass every [`CHECK_EVERY`]: at most
+//!   [`WATCH_MAX`] watches daemon-wide, each a folder walk plus one or two
+//!   `stat`s (a listing of up to `LIST_MAX` entries for a non-ASCII name),
+//!   all on one blocking thread under one `fs::FILESYSTEM_WORK` permit.
+//! - The hold is a courtesy, not the guard: what keeps a person's saved
+//!   work from being overwritten is `package-write`'s hash check against the
+//!   version the plugin read (`expect`), which holds whether or not a hold
+//!   was seen.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -161,20 +182,23 @@ impl Inner {
 
 // --- owner files -----------------------------------------------------------------
 
-/// Whether an office app's owner file (`~$<name>`, a regular file) sits
-/// beside `path`. Blocking fs. Never reads the owner file.
-pub(crate) fn owner_file(path: &Path) -> bool {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
+/// Whether an office app's owner file (`~$<name>`, a regular file) sits in
+/// `dir` beside `name`. Blocking fs, all of it relative to `dir`'s
+/// descriptor and never following a link. Never reads the owner file.
+pub(crate) fn owner_file(dir: &std::fs::File, name: &OsStr) -> bool {
+    use rustix::fs::{AtFlags, FileType};
     if name.as_bytes().len() >= OWNER_NAME_MAX {
         // PowerPoint cannot create one: this hold is undetectable.
         return false;
     }
+    let regular = |owner: &OsStr| {
+        rustix::fs::statat(dir, owner, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+    };
     let mut owner = OsString::from("~$");
     owner.push(name);
-    if let Ok(meta) = std::fs::symlink_metadata(dir.join(&owner)) {
-        return meta.file_type().is_file();
+    if regular(owner.as_os_str()) {
+        return true;
     }
     if name.is_ascii() {
         return false;
@@ -185,17 +209,14 @@ pub(crate) fn owner_file(path: &Path) -> bool {
         return false;
     };
     let want: String = format!("~${name}").nfc().collect();
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = rustix::fs::Dir::read_from(dir) else {
         return false;
     };
     entries.take(LIST_MAX).filter_map(Result::ok).any(|e| {
-        let found = e.file_name();
-        let Some(found) = found.to_str() else {
+        let Ok(found) = e.file_name().to_str() else {
             return false;
         };
-        found.starts_with("~$")
-            && found.nfc().eq(want.chars())
-            && e.file_type().is_ok_and(|t| t.is_file())
+        found.starts_with("~$") && found.nfc().eq(want.chars()) && regular(OsStr::new(found))
     })
 }
 
@@ -203,12 +224,39 @@ pub(crate) fn owner_file(path: &Path) -> bool {
 
 /// Who holds `root/rel` now, if anyone. Blocking fs: call inside
 /// `spawn_blocking`. An app hold wins over an owner file.
+///
+/// `rel` is walked beneath `root` one component at a time with
+/// `O_NOFOLLOW` (`download::open_beneath`), as every other plugin path is:
+/// a symlink anywhere in it (the file's own name included) answers "not
+/// held" for both halves, so a link out of the workspace cannot tell a
+/// plugin whether `~$<name>` exists, or a deck is open, somewhere else.
+/// `hostfns::hold_target` refuses such a path in words before it gets here;
+/// this holds without it.
 pub(crate) fn held_blocking(app: &AppState, root: &Path, rel: &Path) -> Option<HoldBy> {
-    let path = root.join(rel);
-    if app_held(&app.plugin_platform.holds, &path) {
+    use rustix::fs::{AtFlags, FileType, OFlags};
+    let name = rel.file_name()?;
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let root_dir = std::fs::File::open(root).ok()?;
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    let dir = crate::download::open_beneath(
+        &root_dir,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    )
+    .ok()?;
+    // The file itself may be missing (nothing holds it then but a stale
+    // registration), never a link.
+    if rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
+    {
+        return None;
+    }
+    if app_held(&app.plugin_platform.holds, &root.join(rel)) {
         return Some(HoldBy::App);
     }
-    owner_file(&path).then_some(HoldBy::Office)
+    owner_file(&dir, name).then_some(HoldBy::Office)
 }
 
 fn app_held(holds: &Holds, path: &Path) -> bool {
@@ -441,7 +489,16 @@ pub(crate) async fn hold_route(
     }
     let held = body.held;
     let raw = PathBuf::from(&path);
+    // File work like any other: on a stalled mount the app's refresh every
+    // 30 s would otherwise pile up blocked threads.
+    let Ok(permit) = crate::fs::FILESYSTEM_WORK.acquire().await else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the filesystem limiter is closed",
+        );
+    };
     let looked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let file = std::fs::metadata(&raw).is_ok_and(|m| m.is_file());
         let canonical = std::fs::canonicalize(&raw).ok();
         (raw, file, canonical)
@@ -475,6 +532,13 @@ pub(crate) async fn hold_route(
 mod tests {
     use super::*;
 
+    /// `owner_file` as `held_blocking` calls it: the deck's folder open,
+    /// its name.
+    fn owner(deck: &Path) -> bool {
+        let dir = std::fs::File::open(deck.parent().unwrap()).unwrap();
+        owner_file(&dir, deck.file_name().unwrap())
+    }
+
     fn dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "chimaera-holds-{label}-{}",
@@ -489,11 +553,11 @@ mod tests {
         let d = dir("ascii");
         let deck = d.join("talk.pptx");
         std::fs::write(&deck, b"x").unwrap();
-        assert!(!owner_file(&deck));
+        assert!(!owner(&deck));
         std::fs::write(d.join("~$talk.pptx"), b"Person Name").unwrap();
-        assert!(owner_file(&deck));
+        assert!(owner(&deck));
         // Another deck's owner file is not this one's.
-        assert!(!owner_file(&d.join("other.pptx")));
+        assert!(!owner(&d.join("other.pptx")));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -505,15 +569,15 @@ mod tests {
         let composed = "Pr\u{e4}sentation.pptx";
         let deck = d.join(composed);
         std::fs::write(&deck, b"x").unwrap();
-        assert!(!owner_file(&deck));
-        let owner = std::ffi::OsStr::from_bytes("~$Pra\u{308}sentation.pptx".as_bytes());
-        std::fs::write(d.join(owner), b"Person Name").unwrap();
-        assert!(owner_file(&deck), "found by path or by listing");
+        assert!(!owner(&deck));
+        let owner_name = std::ffi::OsStr::from_bytes("~$Pra\u{308}sentation.pptx".as_bytes());
+        std::fs::write(d.join(owner_name), b"Person Name").unwrap();
+        assert!(owner(&deck), "found by path or by listing");
         // And the other way round: a decomposed deck, a composed owner.
         let d2 = dir("nfd2");
         let deck = d2.join("Pra\u{308}sentation.pptx");
         std::fs::write(d2.join("~$Pr\u{e4}sentation.pptx"), b"Person Name").unwrap();
-        assert!(owner_file(&deck));
+        assert!(owner(&deck));
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(d2);
     }
@@ -523,15 +587,15 @@ mod tests {
         let d = dir("kinds");
         let deck = d.join("x.pptx");
         std::fs::create_dir(d.join("~$x.pptx")).unwrap();
-        assert!(!owner_file(&deck), "a directory");
+        assert!(!owner(&deck), "a directory");
         let deck = d.join("y.pptx");
         std::fs::write(d.join("target"), b"x").unwrap();
         std::os::unix::fs::symlink(d.join("target"), d.join("~$y.pptx")).unwrap();
-        assert!(!owner_file(&deck), "a symlink");
+        assert!(!owner(&deck), "a symlink");
         // Non-ASCII names go through the listing too: the same rules.
         let deck = d.join("\u{e9}.pptx");
         std::fs::create_dir(d.join("~$e\u{301}.pptx")).unwrap();
-        assert!(!owner_file(&deck));
+        assert!(!owner(&deck));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -540,7 +604,7 @@ mod tests {
         let d = dir("long");
         let name = format!("{}.pptx", "a".repeat(OWNER_NAME_MAX - 5));
         assert_eq!(name.len(), OWNER_NAME_MAX);
-        assert!(!owner_file(&d.join(name)));
+        assert!(!owner(&d.join(name)));
         let _ = std::fs::remove_dir_all(d);
     }
 

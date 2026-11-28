@@ -582,6 +582,7 @@ dependencies = [
  "lzma-rs",
  "mime_guess",
  "nix 0.31.3",
+ "quick-xml",
  "rust-embed",
  "rustix",
  "rustls",

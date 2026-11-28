@@ -24,15 +24,17 @@
 //!   are refused to a build whose manifest doesn't allow them.
 //! - `log`: ≤ 64 lines per call, each ≤ 2 KiB.
 //! - Packages (0.5, `package.rs`): `package-read` (files read; ≤ 8 MiB a
-//!   call, ≤ 4,096 parts listed, ≤ 64 named, 600 a minute) and
-//!   `package-write` (an `[access] writes` pattern; hash-checked against
-//!   `expect`, confined to the workspace through directory descriptors,
-//!   macro-free packages only, one at a time daemon-wide, 30 a minute, an
-//!   activity entry each), both inside `HostState::host_work` so a large
-//!   deck's hashing and splicing spends no guest budget; never from a
-//!   `render`. `held` and `watch-hold` (files read or a covering `writes`
-//!   pattern; `watch-hold` needs `hold-ended` declared and the file held
-//!   now) answer through `holds.rs`.
+//!   call, ≤ 4,096 parts listed, ≤ 64 named, 600 a minute, two at a time
+//!   daemon-wide) and `package-write` (an `[access] writes` pattern;
+//!   hash-checked against `expect`, confined to the workspace through
+//!   directory descriptors, macro-free packages only, one at a time
+//!   daemon-wide, 30 a minute and 1 GiB per 10 minutes, an activity entry
+//!   each), both inside `HostState::host_work` so a large deck's hashing and
+//!   splicing spends no guest budget (a read inside a view's `render` gets
+//!   no grant and runs on the render's own budget; a write is refused
+//!   there). `held` and `watch-hold` (files read or a covering `writes`
+//!   pattern, no symlink in the path; `watch-hold` needs `hold-ended`
+//!   declared and the file held now) answer through `holds.rs`.
 //! - Guest JSON is measured before it is parsed (`bounded_json`): a parsed
 //!   `Value` costs many times its text, and a guest's string can be most of
 //!   its 64 MiB memory.
@@ -353,6 +355,32 @@ fn open_under(root: &Path, rel: &Path, dir: bool) -> Result<std::fs::File, Strin
         flags |= OFlags::DIRECTORY;
     }
     crate::download::open_beneath(&root_dir, rel, flags).map_err(|e| refused(root, rel, e))
+}
+
+/// A hold is asked of the path as written: no component may be a symlink,
+/// refused in the words every other plugin path gets. A path whose folder
+/// is missing passes (nothing there is held). Blocking.
+fn hold_path_plain(root: &Path, rel: &Path) -> Result<(), String> {
+    use rustix::fs::{AtFlags, FileType, OFlags};
+    let Some(name) = rel.file_name() else {
+        return Err("a hold is asked of a file".into());
+    };
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    let root_dir = std::fs::File::open(root).map_err(|e| format!("the workspace root: {e}"))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = match crate::download::open_beneath(&root_dir, parent, flags) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(refused(root, rel, e)),
+    };
+    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(format!(
+            "{}: {} is a symlink — refused (no component of a path may be one)",
+            shown(rel),
+            shown(rel)
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn read_capped(root: &Path, rel: &Path, offset: u64, cap: usize) -> Result<Vec<u8>, String> {
@@ -1695,6 +1723,8 @@ impl platform::Host for HostState {
         super::reveal::reveal(&app, &m, &self.workspace, session.as_deref(), &spec).await
     }
 
+    /// `package-read`: up to `package::READ_GRANT` of host time beyond the
+    /// guest's budget, except inside a view's `render`, which gets none.
     async fn package_read(
         &mut self,
         _cx: wit::Context,
@@ -1704,13 +1734,19 @@ impl platform::Host for HostState {
         cap: u32,
     ) -> Result<wit::PackageView, String> {
         let (root, rel) = self.target(&path)?;
-        let app = self.scope()?.app.clone();
+        let scope = self.scope()?;
+        let (app, render) = (scope.app.clone(), scope.kind == CallKind::Render);
         app.plugin_platform.package.take(
             &self.plugin,
             &self.workspace,
             super::package::Kind::Read,
         )?;
         let read = super::package::read(app, root, rel, parts, offset, cap);
+        // A render gets no host-time grant: a view must draw within its own
+        // budget, so a read there runs on it (and is abandoned with it).
+        if render {
+            return read.await;
+        }
         self.host_work(super::package::READ_GRANT, read).await
     }
 
@@ -1761,7 +1797,7 @@ impl platform::Host for HostState {
             &self.workspace,
             super::package::Kind::Write,
         )?;
-        let write = super::package::write(app, job);
+        let write = super::package::write(app, m, job);
         self.host_work(super::package::WRITE_GRANT, write).await
     }
 
@@ -1772,7 +1808,11 @@ impl platform::Host for HostState {
     ) -> Result<Option<wit::HoldBy>, String> {
         let (root, rel) = self.hold_target(&path)?;
         let app = self.scope()?.app.clone();
-        let held = blocking(move || Ok(super::holds::held_blocking(&app, &root, &rel))).await?;
+        let held = blocking(move || {
+            hold_path_plain(&root, &rel)?;
+            Ok(super::holds::held_blocking(&app, &root, &rel))
+        })
+        .await?;
         Ok(held.map(super::package::hold_to_wit))
     }
 
@@ -1797,7 +1837,11 @@ impl platform::Host for HostState {
             .ok_or_else(|| format!("{}: not UTF-8", rel.display()))?;
         let held = {
             let (app, root, rel) = (app.clone(), root.clone(), rel.clone());
-            blocking(move || Ok(super::holds::held_blocking(&app, &root, &rel))).await?
+            blocking(move || {
+                hold_path_plain(&root, &rel)?;
+                Ok(super::holds::held_blocking(&app, &root, &rel))
+            })
+            .await?
         };
         if held.is_none() {
             return Err(format!(
@@ -1841,6 +1885,33 @@ impl HostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `held` / `watch-hold` refuse a symlinked component in words, as a
+    /// read does; a missing folder is simply not held.
+    #[test]
+    fn a_hold_is_asked_of_the_path_as_written() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "chimaera-holdpath-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..8]
+        ));
+        let elsewhere = root.with_extension("elsewhere");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("a.pptx"), b"x").unwrap();
+        std::fs::write(root.join("d/a.pptx"), b"x").unwrap();
+        symlink(&elsewhere, root.join("link")).unwrap();
+        symlink(elsewhere.join("a.pptx"), root.join("l.pptx")).unwrap();
+        assert!(hold_path_plain(&root, Path::new("d/a.pptx")).is_ok());
+        assert!(hold_path_plain(&root, Path::new("missing/a.pptx")).is_ok());
+        for path in ["link/a.pptx", "l.pptx"] {
+            let err = hold_path_plain(&root, Path::new(path)).unwrap_err();
+            assert!(err.contains("is a symlink — refused"), "{path}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
 
     #[test]
     fn paths_stay_relative() {

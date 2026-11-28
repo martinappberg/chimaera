@@ -136,7 +136,7 @@ api = "0.2"
 files = "read"                    # "read" | "none"   (workspace files)
 timeline = "notes"                # "none" | "read" | "notes" (read + post notes)
 sessions = "read"                 # "none" | "read"
-# writes = ["*.pptx"]             # 0.5: the documents it may change through package-write (closed extension list)
+# writes = ["*.pptx"]             # 0.5: the documents it may change through package-write (closed list: the PowerPoint kinds)
 
 [[programs]]                      # privileged: the only programs it can run
 name = "latexmk"

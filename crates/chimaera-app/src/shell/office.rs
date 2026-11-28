@@ -23,8 +23,17 @@
 //!   [`sync_hold`]) while PowerPoint has the working copy open, so an agent
 //!   on the host never writes over a deck the person is editing here. The
 //!   owner file PowerPoint keeps sits on this machine, out of the host's
-//!   sight. A hold call never fails or stalls the trip; an older host
-//!   without the route (404) is never asked again for that trip.
+//!   sight. A hold call never fails the trip, and an older host without the
+//!   route (404) is never asked again for that trip. Hold calls run after a
+//!   tick's uploads, each up to [`HOLD_TIMEOUT`], and a tick starts new ones
+//!   only for [`HOLD_PASS_BUDGET`] (where it stopped, the next tick goes on):
+//!   a stalled host can push the next tick's uploads back by at most that
+//!   budget plus one trip's calls (a release and a claim), never by a call
+//!   per trip.
+//!   Waiting for PowerPoint to open the deck holds it for at most
+//!   [`APP_OPEN_WAIT_MS`]: if its owner file never shows (a name too long for
+//!   one, or the deck went to another app), the hold goes, and comes back if
+//!   the owner file does.
 //! - Every file and network operation runs on a blocking thread; every trip
 //!   mutation that spans one holds `Office::io`, so the watcher and the
 //!   person's choices never interleave.
@@ -64,6 +73,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 /// A hold call waits this long at most: it shares the poll with uploads.
 const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+/// A tick starts hold calls only this long: the rest wait for the next
+/// tick, which begins where this one stopped, so no trip starves.
+const HOLD_PASS_BUDGET: Duration = Duration::from_secs(6);
+/// How long a trip holds its deck while PowerPoint has not yet shown its
+/// owner file: past it, a deck that never opened there (a name too long for
+/// an owner file, another default app) is no longer held on the host.
+const APP_OPEN_WAIT_MS: u64 = 120_000;
 /// How often a live hold is refreshed, and how long a failed hold call
 /// waits before the next try (the host lets a hold lapse after 120 s).
 const HOLD_REFRESH_MS: u64 = 30_000;
@@ -374,6 +390,9 @@ pub(crate) struct Watch {
     app_seen: bool,
     /// Polls in a row with PowerPoint's owner file gone.
     closed_polls: u8,
+    /// When the wait for PowerPoint's owner file began (the first hold sync
+    /// of this watch while it was unseen): bounds that wait's hold.
+    unseen_since_ms: Option<u64>,
     /// What the host was told about this deck being held.
     hold: HoldLink,
 }
@@ -673,16 +692,21 @@ pub(crate) fn may_finish(trip: &Trip, watch: &mut Watch, disk: &dyn Disk) -> Res
 }
 
 /// Whether the trip's deck should be held on its host: PowerPoint has the
-/// working copy open, is still opening it (its owner file not seen yet), or
-/// closed it only a moment ago (a save can briefly replace the files beside
+/// working copy open, is still opening it (its owner file not seen yet, for
+/// at most [`APP_OPEN_WAIT_MS`]), or closed it only a moment ago (a save can briefly replace the files beside
 /// it). Once PowerPoint has closed it the hold goes, even while the trip
 /// lives on (a conflict or a refused save waiting for the person): the
 /// person decides those in their own time, and the host's agents must not
 /// wait on them meanwhile. Nothing is lost by letting go: every upload still
 /// carries `expect_hash`, so a write the host took meanwhile turns into a
 /// conflict, never an overwrite.
-fn wants_hold(watch: &Watch) -> bool {
-    !watch.app_seen || watch.closed_polls < CLOSED_POLLS
+fn wants_hold(watch: &Watch, now_ms: u64) -> bool {
+    if watch.app_seen {
+        return watch.closed_polls < CLOSED_POLLS;
+    }
+    watch
+        .unseen_since_ms
+        .is_none_or(|since| now_ms.saturating_sub(since) < APP_OPEN_WAIT_MS)
 }
 
 /// Bring the host's hold registry in line with the trip: claim the deck
@@ -693,7 +717,10 @@ fn wants_hold(watch: &Watch) -> bool {
 /// failed call is logged and tried again after [`HOLD_REFRESH_MS`]; a host
 /// without the registry is not asked again.
 pub(crate) fn sync_hold(trip: &Trip, watch: &mut Watch, net: &dyn Remote, now_ms: u64, live: bool) {
-    let want = live && wants_hold(watch);
+    if !watch.app_seen {
+        watch.unseen_since_ms.get_or_insert(now_ms);
+    }
+    let want = live && wants_hold(watch, now_ms);
     let link = &mut watch.hold;
     if link.unsupported {
         return;
@@ -1237,6 +1264,10 @@ struct Inner {
     watch: HashMap<TripKey, Watch>,
     /// The watcher loop is alive (it exits when the last trip goes).
     running: bool,
+    /// Where the next tick's hold pass starts (`bounded_pass`).
+    hold_cursor: usize,
+    /// Ended trips whose release a tick's hold budget had no room for.
+    releases: Vec<(Trip, Watch)>,
 }
 
 impl Office {
@@ -1298,6 +1329,8 @@ pub(crate) fn start(app: &AppHandle) {
             store,
             watch,
             running: resume,
+            hold_cursor: 0,
+            releases: Vec::new(),
         }),
         io: tokio::sync::Mutex::new(()),
     });
@@ -1396,26 +1429,68 @@ fn tick_all(app: &AppHandle, endpoints: HashMap<String, Option<(u16, String)>>) 
     if dirty {
         office.persist();
     }
-    // Holds go after every trip's uploads: a slow host's hold call never
-    // delays another trip's save.
-    for (trip, mut watch) in ended {
+    // Holds go after every trip's uploads, so a slow host's hold call never
+    // delays a save in this tick, and start only for HOLD_PASS_BUDGET, so it
+    // delays the next tick's by that much at most. Ended trips' releases
+    // first (one without room waits for the next tick), then the live trips
+    // from where the last pass stopped.
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed();
+    let mut releases = std::mem::take(&mut lock(&office.inner).releases);
+    releases.extend(ended);
+    let mut later = Vec::new();
+    for (trip, mut watch) in releases {
+        if elapsed() >= HOLD_PASS_BUDGET {
+            later.push((trip, watch));
+            continue;
+        }
+        // A host out of reach lets the hold lapse by itself.
         if let Some(net) = net_for(&trip.alias) {
             sync_hold(&trip, &mut watch, &net, now_ms(), false);
         }
     }
-    for key in &keys {
+    let start = lock(&office.inner).hold_cursor;
+    let next = bounded_pass(keys.len(), start, HOLD_PASS_BUDGET, &elapsed, &mut |i| {
+        let key = &keys[i];
         let Some((trip, mut watch)) = office.snapshot(key) else {
-            continue;
+            return;
         };
         let Some(net) = net_for(&key.0) else {
-            continue;
+            return;
         };
         sync_hold(&trip, &mut watch, &net, now_ms(), true);
         let mut inner = lock(&office.inner);
         if inner.store.get(key).is_some() {
             inner.watch.insert(key.clone(), watch);
         }
+    });
+    let mut inner = lock(&office.inner);
+    inner.hold_cursor = next;
+    inner.releases.extend(later);
+}
+
+/// Visit `n` items in turn from `start` (wrapping), each only while
+/// `elapsed()` is under `budget`. Returns where the next pass starts: the
+/// first item this one had no time for, or `start` when it visited all.
+fn bounded_pass(
+    n: usize,
+    start: usize,
+    budget: Duration,
+    elapsed: &dyn Fn() -> Duration,
+    visit: &mut dyn FnMut(usize),
+) -> usize {
+    if n == 0 {
+        return 0;
     }
+    let start = start % n;
+    for k in 0..n {
+        let i = (start + k) % n;
+        if elapsed() >= budget {
+            return i;
+        }
+        visit(i);
+    }
+    start
 }
 
 /// Delete a finished trip's working copies (only ever under the office root).
@@ -1542,8 +1617,12 @@ pub(super) async fn office_open(
     let root = office.root.clone();
     let (trip, watch, app_name) =
         tauri::async_runtime::spawn_blocking(move || -> Result<(Trip, Watch, String), String> {
-            if let Some((trip, watch)) = existing.clone() {
+            if let Some((trip, mut watch)) = existing.clone() {
                 if trip.local_path.is_file() {
+                    // Opened again: the wait for PowerPoint starts over.
+                    if !watch.app_seen {
+                        watch.unseen_since_ms = None;
+                    }
                     let app_name = open_in_app(&trip.local_path)?;
                     return Ok((trip, watch, app_name));
                 }
@@ -2480,5 +2559,82 @@ mod tests {
         // A claim whose answer was lost is still released at the end.
         sync_hold(&trip, &mut watch, &host, HOLD_REFRESH_MS + 1, false);
         assert_eq!(host.holds.borrow().last(), Some(&let_go("/d/deck.pptx")));
+    }
+
+    #[test]
+    fn a_deck_powerpoint_never_shows_open_is_held_two_minutes_at_most() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        // Opened, but the owner file never shows (another default app, or a
+        // name too long for one): held while PowerPoint may still be opening.
+        sync_hold(&trip, &mut watch, &host, 0, true);
+        let mut now = 0;
+        while now + 2_000 < APP_OPEN_WAIT_MS {
+            now += 2_000;
+            poll(&mut trip, &mut watch, &disk, &host, now);
+        }
+        assert!(host.holds.borrow().iter().all(|(_, h)| *h));
+        // Then let go, once, and not claimed again by later polls.
+        now += 2_000;
+        poll(&mut trip, &mut watch, &disk, &host, now);
+        assert_eq!(host.holds.borrow().last(), Some(&let_go("/d/deck.pptx")));
+        let after = host.holds.borrow().len();
+        for _ in 0..60 {
+            now += 2_000;
+            poll(&mut trip, &mut watch, &disk, &host, now);
+        }
+        assert_eq!(
+            host.holds.borrow().len(),
+            after,
+            "{:?}",
+            host.holds.borrow()
+        );
+        // The owner file shows after all: claimed again.
+        *disk.open.borrow_mut() = true;
+        now += 2_000;
+        poll(&mut trip, &mut watch, &disk, &host, now);
+        assert_eq!(host.holds.borrow().last(), Some(&held("/d/deck.pptx")));
+        assert_eq!(trip.state, TripState::Watching);
+    }
+
+    #[test]
+    fn a_hold_pass_stops_at_its_budget_and_the_next_goes_on_where_it_stopped() {
+        use std::cell::Cell;
+        // Every call takes 4 s of a 6 s budget: two per pass.
+        let clock = Cell::new(Duration::ZERO);
+        let budget = Duration::from_secs(6);
+        let mut seen = Vec::new();
+        let pass = |start: usize, seen: &mut Vec<usize>| {
+            clock.set(Duration::ZERO);
+            bounded_pass(5, start, budget, &|| clock.get(), &mut |i| {
+                seen.push(i);
+                clock.set(clock.get() + Duration::from_secs(4));
+            })
+        };
+        let next = pass(0, &mut seen);
+        assert_eq!((next, seen.clone()), (2, vec![0, 1]));
+        let next = pass(next, &mut seen);
+        assert_eq!((next, &seen[2..]), (4, &[2, 3][..]));
+        // It wraps: the last trip and then the first again.
+        let next = pass(next, &mut seen);
+        assert_eq!((next, &seen[4..]), (1, &[4, 0][..]));
+        // Every trip had its turn within three passes.
+        let mut all = seen.clone();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, [0, 1, 2, 3, 4]);
+        // A quick host: all of them, and the start stays.
+        let mut quick = Vec::new();
+        let next = bounded_pass(3, 1, budget, &|| Duration::ZERO, &mut |i| quick.push(i));
+        assert_eq!((next, quick), (1, vec![1, 2, 0]));
+        // Nothing to do; a start past the end (trips went) wraps.
+        assert_eq!(
+            bounded_pass(0, 7, budget, &|| Duration::ZERO, &mut |_| {}),
+            0
+        );
+        let mut late = Vec::new();
+        bounded_pass(2, 7, budget, &|| Duration::ZERO, &mut |i| late.push(i));
+        assert_eq!(late, [1, 0]);
     }
 }

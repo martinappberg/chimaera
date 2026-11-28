@@ -1110,7 +1110,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   disk). While PowerPoint has that working copy open, the shell also tells the host the deck is
   held (`POST /fs/hold`), since its `~$` owner file is on this Mac and not beside the host's
   file: a plugin's write to the deck is then refused or waits
-  ([plugins](plugins.md#changing-documents-api-05)). If the host's file changed meanwhile,
+  ([plugins](plugins.md#changing-documents-api-05)), though not for a deck PowerPoint has not
+  shown open within 2 minutes (the hash check still guards the upload). If the host's file changed meanwhile,
   nothing is overwritten: the banner offers **save mine as a copy**, **open theirs** or
   **overwrite**. A save that reached the host whose answer was lost
   (a connection that dropped under a long upload) is not such a change: the retry is refused, but

@@ -64,7 +64,8 @@ app-build` (never the root `cargo`).
   deck with everything sent ([files and previews](files-and-previews.md)). While PowerPoint has
   the working copy open, the trip tells the deck's host it is held (`sync_hold`: `POST
   /api/v1/fs/hold`, again every 30 s, released when PowerPoint closes it, the trip moves to a
-  copy or ends), so a plugin's write there waits or is refused
+  copy or ends; a deck PowerPoint has not yet been seen to open is held for at most 2 minutes,
+  and a tick's hold calls are time-boxed to 6 s), so a plugin's write there waits or is refused
   ([plugins](plugins.md#changing-documents-api-05)); an older host answers 404 and is not asked
   again, and a failed call never stalls a save.
 - **Pane views** (macOS): an HTML preview or browser pane is a `WKWebView` the shell owns,

@@ -840,28 +840,30 @@ test("with the real CLI: a release that starts writing documents waits and says 
     `id = "notes"\nname = "Notes"\nversion = "${version}"\nsummary = "Notes."\napi = "0.5"\n` +
     `[access]\nfiles = "read"\nwrites = [${writes}]\n[release]\ngithub = "o/notes"\n`;
   const pinned = writer('"*.pptx"');
-  const facts = await caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx", "decks/**/*.docx"', "0.1.1")), Buffer.from(pinned));
+  const facts = await caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx", "decks/**/*.potx"', "0.1.1")), Buffer.from(pinned));
   assert.equal(facts.same_behaviour, false);
   assert.equal(facts.release.tier, "sandboxed");
   assert.notEqual(facts.release.caps, facts.pinned.caps);
-  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.docx files in this workspace, never over a newer version on disk")]);
+  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.potx files in this workspace, never over a newer version on disk")]);
   assert.deepEqual(facts.dropped, []);
   const bump = bumpOf(facts);
   assert.equal(bump.automerge, false);
-  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.docx files in this workspace, never over a newer version on disk `\n/);
+  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.potx files in this workspace, never over a newer version on disk `\n/);
   // From no writes at all: the same.
   const from = await caps(CHIMAERA_BIN, Buffer.from(pinned), Buffer.from(writer("").replace('writes = []\n', "")));
   assert.equal(from.same_behaviour, false);
   assert.deepEqual(from.added, [WRITES]);
   assert.equal(review(entryOf(from), from, VERIFIED).automerge, false);
   // The same patterns in another order: words only, may merge.
-  const two = writer('"*.pptx", "decks/**/*.docx"');
-  const reordered = await caps(CHIMAERA_BIN, Buffer.from(writer('"decks/**/*.docx", "*.pptx"', "0.1.1")), Buffer.from(two));
+  const two = writer('"*.pptx", "decks/**/*.potx"');
+  const reordered = await caps(CHIMAERA_BIN, Buffer.from(writer('"decks/**/*.potx", "*.pptx"', "0.1.1")), Buffer.from(two));
   assert.equal(reordered.same_behaviour, true);
   assert.equal(reordered.release.caps, reordered.pinned.caps);
   assert.deepEqual(review(entryOf(reordered), reordered, null), { automerge: true, why: null });
   // An older API can't name writes: the release is refused.
   await assert.rejects(caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx"').replace('api = "0.5"', 'api = "0.4"')), Buffer.from(pinned)), /doesn't read as a manifest/);
+  // Word and Excel kinds can't be written yet (their holds aren't detected): refused too.
+  await assert.rejects(caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx", "*.docx"', "0.1.1")), Buffer.from(pinned)), /doesn't read as a manifest/);
 });
 
 test("md and code: release text as plain markdown and as a literal span", () => {

@@ -897,14 +897,14 @@ mod behaviour_tests {
     /// asks no one, here or on a user's machine.
     #[test]
     fn writes_are_behaviour_and_their_order_is_not() {
-        let pinned = writer("\"*.pptx\", \"decks/**/*.docx\"");
+        let pinned = writer("\"*.pptx\", \"decks/**/*.potx\"");
         for (what, next) in [
             (
                 "adding a pattern",
-                writer("\"*.pptx\", \"decks/**/*.docx\", \"*.xlsx\""),
+                writer("\"*.pptx\", \"decks/**/*.potx\", \"*.ppsx\""),
             ),
             ("dropping a pattern", writer("\"*.pptx\"")),
-            ("changing a pattern", writer("\"*.pptx\", \"decks/*.docx\"")),
+            ("changing a pattern", writer("\"*.pptx\", \"decks/*.potx\"")),
             ("dropping them all", writer("")),
         ] {
             assert!(!same(&pinned, &next), "{what} is behaviour");
@@ -914,14 +914,14 @@ mod behaviour_tests {
                 "{what} changes the digest"
             );
         }
-        let reordered = writer("\"decks/**/*.docx\", \"*.pptx\"");
+        let reordered = writer("\"decks/**/*.potx\", \"*.pptx\"");
         assert!(same(&pinned, &reordered), "a reorder is not behaviour");
         assert_eq!(m(&pinned).caps.digest(), m(&reordered).caps.digest());
         assert!(same(
             &pinned,
             &pinned.replace(
-                "writes = [\"*.pptx\", \"decks/**/*.docx\"]",
-                "writes = [ 'decks/**/*.docx', # a comment\n  \"*.pptx\", ]"
+                "writes = [\"*.pptx\", \"decks/**/*.potx\"]",
+                "writes = [ 'decks/**/*.potx', # a comment\n  \"*.pptx\", ]"
             )
         ));
     }
@@ -951,7 +951,7 @@ mod behaviour_tests {
                     "files = \"read\"\nsessions = \"read\"\n",
                 ),
             ),
-            ("writes", pinned.replace("\"*.pptx\"", "\"*.docx\"")),
+            ("writes", pinned.replace("\"*.pptx\"", "\"*.potx\"")),
         ] {
             assert_ne!(pinned, next, "{what}: the case changes something");
             assert!(!same(&pinned, &next), "access.{what} is behaviour");
@@ -968,7 +968,7 @@ mod behaviour_tests {
     #[test]
     fn describe_bump_reports_an_added_write() {
         let pinned = writer("\"*.pptx\"");
-        let next = writer("\"*.pptx\", \"*.docx\"").replace("0.1.0", "0.1.1");
+        let next = writer("\"*.pptx\", \"*.potx\"").replace("0.1.0", "0.1.1");
         let v = capabilities::describe_bump(&next, &pinned).unwrap();
         assert_eq!(v["same_behaviour"], false);
         assert_eq!(v["release"]["tier"], "sandboxed");
@@ -977,7 +977,7 @@ mod behaviour_tests {
         assert_eq!(
             v["added"],
             serde_json::json!([{
-                "text": "Changes *.docx files in this workspace, never over a newer version on disk",
+                "text": "Changes *.potx files in this workspace, never over a newer version on disk",
                 "privileged": false
             }])
         );

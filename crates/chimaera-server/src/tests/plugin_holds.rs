@@ -1,5 +1,6 @@
 //! Held files (`plugins::holds`): the native app's `POST /api/v1/fs/hold`,
-//! and the worker that tells a waiting plugin once a hold ends. Owner-file
+//! the walk beneath the workspace that never follows a link, and the worker
+//! that tells a waiting plugin once a hold ends. Owner-file
 //! detection and the registry's caps are unit-tested in `plugins/holds.rs`.
 
 use std::sync::atomic::Ordering;
@@ -233,4 +234,55 @@ async fn a_watch_whose_plugin_or_workspace_went_is_dropped_silently() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(delivered(&state).is_empty());
+}
+
+/// A link anywhere in the path answers "not held" for both halves: a
+/// plugin cannot learn through `held` whether a deck outside the workspace
+/// is open (by an owner file there, or by the app).
+#[tokio::test]
+async fn a_hold_is_never_looked_up_through_a_symlink() {
+    let state = test_state();
+    let root = test_dir("hold-link-root");
+    let outside = test_dir("hold-link-outside");
+    let target = deck(&outside, "x.pptx");
+    std::fs::write(outside.join("~$x.pptx"), b"name").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("y.pptx")).unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("real/deeper")).unwrap();
+    // Seen from where it is, it is held.
+    assert_eq!(held(&state, &outside, "x.pptx"), Some(HoldBy::Office));
+    // Through a linked folder, at any depth, or as a linked file: not.
+    assert_eq!(held(&state, &root, "link/x.pptx"), None);
+    assert_eq!(held(&state, &root, "real/deeper/x.pptx"), None);
+    assert_eq!(held(&state, &root, "y.pptx"), None);
+    // The app's hold on it is not seen through the links either.
+    assert_eq!(hold(&state, &target, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(held(&state, &outside, "x.pptx"), Some(HoldBy::App));
+    assert_eq!(held(&state, &root, "link/x.pptx"), None);
+    assert_eq!(held(&state, &root, "y.pptx"), None);
+    // Not a plain relative path: nothing.
+    assert_eq!(held(&state, &root, "../x.pptx"), None);
+    assert_eq!(held(&state, &root, ""), None);
+}
+
+/// The route's look at the path is file work like any other: it waits for
+/// a `fs::FILESYSTEM_WORK` permit, so a stalled mount cannot pile up
+/// blocked threads one app refresh at a time.
+#[tokio::test]
+async fn the_hold_route_waits_for_the_file_work_limiter() {
+    let state = test_state();
+    let dir = test_dir("hold-limiter");
+    let path = deck(&dir, "a.pptx");
+    let all = crate::fs::FILESYSTEM_WORK.acquire_many(8).await.unwrap();
+    let call = {
+        let state = state.clone();
+        let path = path.clone();
+        tokio::spawn(async move { hold(&state, &path, true).await.0 })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!call.is_finished(), "it waited for a permit");
+    drop(all);
+    assert_eq!(call.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(held(&state, &dir, "a.pptx"), Some(HoldBy::App));
 }

@@ -323,7 +323,7 @@ What each part does, and what exists today:
 | `description` | optional: a few plain sentences from the author — what the plugin is and why a person would switch it on — shown under the summary, clamped to two lines with "more"; blank is omitted (`description: null` on the wire) | `manifest_json` |
 | `version`, `api` | which build runs, and the WIT it needs; `api` is a gate | `plugins::gate`, `resolve` |
 | `detect.any` | footprint → "active here" (no path component may be a symlink); each path relative, plain components only (no `..`, `.` or absolute path: refused at parse) | `plugins::validate`, `plugins::detect_blocking` |
-| `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal Office extension) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
+| `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal PowerPoint extension: `pptx`, `ppsx` or `potx`) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
 | `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer (Claude/Codex marketplace pipeline, Antigravity/Grok native source) in a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
 | `recommends.agent_plugins` | the same shape and the same install route, attach-sheet step and hook trust, for an agent-side plugin that makes this one more useful to the agents the user runs but is never needed: the card's **Agent-side plugin** box, one row per agent installed here ("claude · installed 0.7.2", "codex · not installed [Install]") | `agent_probe.rs`, `plugins::install_requirement` |
 | `requires.summary`, `recommends.summary` | optional: one plain sentence saying what the agent-side plugin is for; the box and the attach sheet's step 1 say it above the agents' rows (`requires_summary` / `recommends_summary` on the wire; a plain fallback when absent) | `manifest_json` |
@@ -943,7 +943,7 @@ Data core draws with its own views; `publish` checks the shape:
 | `output/1` | `{source, output, state (building ok errors failed), label?, finished_ms?, changed_pages?, log?}` |
 | `sourcemap/1` | `{output, files: [path], records: [[file, line, page, x, y, width, height]]}`, ≤ 4 MiB, kept in the output folder |
 | `knowledge/1` | the Knowledge snapshot (see the [coordination section](../design/plugin-platform-plan.md#coordination-the-knowledge-redesign-2026-09-29)), ≤ 4 MiB |
-| `status/1` | (0.5) one line above a file the plugin acts on, with up to three buttons: `{text, tone?, detail?, actions?: [{id, label, tone?}]}`; [below](#a-status-above-a-file-status1) |
+| `status/1` | (0.5, `api = "0.5"` or later) one line above a file the plugin acts on, with up to three buttons: `{text, tone?, detail?, actions?: [{id, label, tone?}]}`; [below](#a-status-above-a-file-status1) |
 | `references/1` | ids it answers for: `{shapes: [{kind, pattern, view?: {view, args_from_match}}], ids: [{id, key, kind, title, span?: {path, line, end_line}, view?}]}` — 1–16 shapes, each a regex source of ≤ 80 bytes with no groups or anchors and at most two unbounded repeats in an alternative (bound the rest: `chr[0-9XYM]{1,2}:[0-9,]{1,13}-[0-9,]{1,13}`); ≤ 5,000 ids a key; ≤ 4 MiB, kept in the output folder. Every id with a `span` or a `view` becomes a chip where its shape matches in chats and Knowledge: hover previews the span, a click opens it (or the plugin's view). `end_line` 0 means to the end of the file. A shape with a `view` (0.4) makes **every** match a chip, with no id listed: a click opens that tab view with `args_from_match` (≤ 8 strings of ≤ 200 bytes; `"<match>"` is the matched text), so a locus in chat opens the genome view there |
 
 Paths are workspace-relative or `output:<path>`. A window asks
@@ -1244,9 +1244,11 @@ give the person the view's name).
 0.5 adds four `platform` imports to 0.4's world (the host serves 0.4
 beside it, frozen in `wit-0.4/`): `package-read`, `package-write`, `held`
 and `watch-hold`, one event, `hold-ended`, and a data surface, `status/1`.
-Together they let a tool change an Office file (a deck, a Word document, a
-workbook) part by part without ever writing over a version it was not told
-about. `plugins/test-package` uses each one; the PowerPoint plugin is the
+Together they let a tool change a PowerPoint file (a deck, a show or a
+template) part by part without ever writing over a version it was not told
+about. Reading works on any Office zip package (a Word document or a
+workbook too); writing is limited to PowerPoint's kinds for now, for the
+reason given under the extension list below. `plugins/test-package` uses each one; the PowerPoint plugin is the
 first author.
 
 An Office file is a zip of XML parts (`ppt/slides/slide1.xml`,
@@ -1262,7 +1264,7 @@ api = "0.5"
 
 [access]
 files = "read"                          # package-read, held and watch-hold need this (or a covering writes pattern, for the last two)
-writes = ["*.pptx", "decks/**/*.docx"]  # the documents it may change
+writes = ["*.pptx", "decks/**/*.potx"]  # the documents it may change
 
 [provides]
 events = ["hold-ended"]                 # only if it calls watch-hold
@@ -1274,16 +1276,30 @@ events = ["hold-ended"]                 # only if it calls watch-hold
   are never resolved through a symlink, so there is only one spelling to
   match. At most 16 patterns, each at most 128 bytes, no `..` or `.`
   folder, no leading `/`, no backslash, no empty folder name, no control
-  character, none listed twice. `writes` needs `api = "0.5"` or later; an
-  older manifest that sets it is refused when it is parsed.
+  character or text-direction character (the pattern is printed on the
+  card's Can line, where a direction override would read misleadingly: the
+  manifest is refused with "has a control or direction character"), none
+  listed twice. `writes` needs `api = "0.5"` or later; an older manifest
+  that sets it is refused when it is parsed.
 - **The last component must end in a literal document extension**: one of
-  `pptx`, `ppsx`, `potx`, `docx`, `dotx`, `xlsx`, `xltx` (so `*.pptx` and
-  `reports/q?.xlsx` pass; `*.p*` and `*.*` are refused). The list is closed
-  on purpose. A `.jar`, `.whl` or `.xpi` is a zip too, and a host that writes
-  zips at a plugin's request must never make a file something runs; the
-  macro-enabled kinds (`pptm`, `docm`, `xlsm`) are left out for the same
-  reason. A new kind is a host change, not a manifest choice. The extension
-  of the file actually written is checked again at the call, in any case.
+  `pptx`, `ppsx`, `potx` (so `*.pptx` and `decks/q?.potx` pass; `*.p*` and
+  `*.*` are refused). The list is closed on purpose. A `.jar`, `.whl` or
+  `.xpi` is a zip too, and a host that writes zips at a plugin's request
+  must never make a file something runs; the macro-enabled kinds (`pptm`,
+  `docm`, `xlsm`) are left out for the same reason. **Word and Excel kinds
+  (`docx`, `dotx`, `xlsx`, `xltx`) are left out for a different reason:** a
+  write must never land on a file a person has open, and the host can tell
+  that a file is open (see [holds](#holds-a-file-a-person-has-open)) only
+  for PowerPoint, whose owner file was measured. Word shortens the owner
+  file's name for longer names, and Excel's was never measured, so an open
+  `.docx` or `.xlsx` would read as not open. A pattern naming one is refused
+  with "names a Word or Excel file: those can't be written yet, because
+  chimaera can't tell when one is open (PowerPoint's .pptx, .ppsx and .potx
+  can be)". A kind joins the list once its app's owner file is measured and
+  detected; it is a host change, not a manifest choice, and `package-read`
+  still reads any zip package, a Word document or a workbook included. The
+  extension of the file actually written is checked again at the call, in
+  any case.
 - **Tier.** Sandboxed: each pattern is one `write` atom, not a privileged
   one, because a write through the host stays inside the workspace, is limited
   to macro-free Office packages, is hash-checked, capped and logged, and runs
@@ -1314,7 +1330,13 @@ named them, at most `cap` bytes in all (the host clamps `cap` to 8 MiB); a part 
 `truncated` is true. `offset` applies to the **first** named part only (pass
 0 otherwise), so a long part is read in pieces. No names: the list alone,
 which is the cheap way to learn what a file holds. At most 64 names a call.
-A file that changes while it is read is read once more, then refused.
+A file that changes while it is read is read once more, then refused. A
+package with more than 4,096 parts is refused for a read and for a write,
+before its part directory is read. At most **2 package reads run at a time
+daemon-wide**, so reads cannot fill the file work every UI file route waits
+on: a third waits up to 30 s, then answers "other package reads are still
+running; try again shortly". Inside a view's `render` a read gets no extra
+host time (see below) and runs on the render's own budget.
 
 `package_write` takes the edit and the hash it is based on:
 
@@ -1334,7 +1356,9 @@ let outcome = platform::package_write(&cx, "talks/a.pptx", None, Some(&view.sha2
   `[Content_Types].xml` are refused. The edit is applied as one write: either
   every change lands or none does, and a partial file is never left behind.
 - `note` is the one line the activity log shows for this write. Control
-  characters become spaces.
+  and text-direction characters become spaces, the ends are trimmed, and
+  the cleaned note is at most 200 characters. A note over 800 bytes is
+  refused before it is cleaned ("a note is at most 200 characters").
 
 **Outcomes.** `package_write` answers `Ok(WriteOutcome)`, or `Err(reason)`
 for a refusal (the [table below](#what-the-host-refuses)):
@@ -1367,14 +1391,32 @@ the edit; `replace` and `add` also have `_file` and `_output` forms:
 
 | Builder | Source | Notes |
 |---|---|---|
-| `.replace(name, bytes)` · `.add(name, bytes)` | bytes in your memory | at most 16 MiB of bytes in all per write (the daemon targets ~150 MB RSS, and a write holds your bytes and their compressed copies at once) |
-| `.replace_file(name, path)` · `.add_file(name, path)` | a workspace file (`files = "read"`) | streamed by the host: a large picture or a film never passes through your 64 MiB |
+| `.replace(name, bytes)` · `.add(name, bytes)` | bytes in your memory | at most 16 MiB of bytes in all per write (the daemon targets ~150 MB RSS, and a write holds your bytes and their compressed copies at once); `[Content_Types].xml` and `_rels/.rels` at most 1 MiB, because the host reads them to judge the edit |
+| `.replace_file(name, path)` · `.add_file(name, path)` | a workspace file (`files = "read"`) | streamed by the host: a large picture or a film never passes through your 64 MiB; at most 16 streamed parts in one write |
 | `.replace_output(name, path)` · `.add_output(name, path)` | a file in your output folder (`output:` prefix optional) | streamed the same way |
 
-At most 256 parts changed in one write, a package of at most 256 MiB. Part
-names are checked as zip part names (no `..`, no absolute name). A name that
-is a `vbaProject.bin` is refused, and so is an edit whose new content types
-or root relationships would make the package macro-enabled.
+At most 256 parts changed in one write, of which at most 16 stream from
+files. The package (a workspace file or one in your output folder, as a
+template) is at most 256 MiB, and so is the package plus every new part's
+bytes together, summed from the files' sizes before anything is compressed.
+Part names are checked as zip part names (no `..`, no absolute name). A name
+that is a `vbaProject.bin` is refused, and so is an edit whose new content
+types or root relationships would make the package macro-enabled or Strict.
+
+**How the macro and Strict checks work.** The host reads `[Content_Types].xml`
+and `_rels/.rels` (matched under any letter case of their names, as Office
+does; two spellings of one in a package are refused) as XML, in the package
+and in new bytes for them, and judges the decoded values: every
+`ContentType`, and every relationship `Type` and `Target`, compared without
+regard to case against `macroenabled`, `vbaproject`,
+`vnd.ms-excel.macrosheet`, `intlmacrosheet`, `vnd.ms-office.activex` and
+`vnd.ms-excel.addin`; a relationship `Type` under `purl.oclc.org/ooxml` is
+Strict. Character references (`&#69;nabled`) are decoded before the
+comparison, so they hide nothing. A part that is not UTF-8 (a UTF-16 byte
+order mark, NUL bytes, an `encoding=` other than UTF-8), has a DOCTYPE or an
+entity declaration, is not well-formed, or has more than 16,384 elements is
+refused as "can't be checked", not guessed at. A `vbaProject.bin` part is
+still refused by name as well.
 
 **Mapping a PowerPoint-style operation to parts.** One write, whatever the
 operation:
@@ -1403,16 +1445,22 @@ name what to change. Nothing is written when a call is refused.
 | a path that is absolute or has `..`; a symlink anywhere on the path | paths are workspace-relative and never followed through a link; the write goes through a directory handle opened without following links, so a directory swapped for a link while the call runs cannot redirect it |
 | a target that is not a regular file, or has other hard links | a rename would split a hard link from its other names |
 | no `writes` pattern covers the path ("no `[access] writes` pattern of this plugin covers it", or "the manifest doesn't allow changing files") | the manifest is the declaration; patterns are matched as written, case-sensitively |
-| an extension outside the closed list | see above |
+| an extension outside the closed list (".pptx, .ppsx, .potx packages are written") | see above; this includes `.docx` and `.xlsx` |
+| a target whose file name starts with `.` or `~$` ("a file name starting with "." or "~$" is not written (those are hidden, temporary and office lock files)") | a plugin must not make an office owner file, which would make every reader see a deck as open, or a name another write's temporary file could use. A source may carry such a name |
+| a new file whose path holds a control or text-direction character ("a new file's path may not hold control or text-direction characters") | the name shows in file lists and the Activity dialog; an existing file with such a name is the person's own and may still be edited |
 | a read, a workspace `source` or a `file` part without `files = "read"` | reading is its own permission |
 | a file that is not a zip, or is a zip with zip64, several disks, encryption or a method other than stored and deflate | the host's splice supports plain zips only |
 | an encrypted or legacy Office file (a compound `.ppt`, `.doc`, `.xls`, or a password-protected package) | not a zip; say so to the person ("save it without a password as .pptx") |
 | a package without `[Content_Types].xml` | not an Office package |
-| a macro-enabled package (content types naming macros, or a `vbaProject.bin` part), or one that would become so | never written, never read |
+| a macro-enabled package (content types or relationships naming macros, ActiveX or an add-in, or a `vbaProject.bin` part), or one that would become so | never written, never read ("makes the package macro-enabled; only macro-free documents are read and written") |
 | a Strict Open XML package | not read or written |
+| content types or root relationships that can't be checked: not UTF-8, a DOCTYPE, not well-formed, too many elements, over 1 MiB, or two spellings of the part's name | the host refuses what it cannot judge ("can't be checked: …") |
 | `expect` that is not 64 lowercase hex digits; an in-place edit with no `expect`; an edit with no parts and no `source` | a plugin must say which version it based the edit on |
-| a note over 200 characters; more than 64 names in a read; more than 256 parts in a write; more than 16 MiB of in-memory bytes; a package over 256 MiB; a part named twice | the caps |
+| a note over 800 bytes, or over 200 characters once cleaned; more than 64 names in a read; more than 256 parts in a write, or more than 16 streamed from files; more than 16 MiB of in-memory bytes; a package, or a package plus its new parts, over 256 MiB; more than 4,096 parts in a package; a part named twice | the caps |
 | more than **600 reads or 30 writes a minute** per plugin and workspace | the rate limits; the message says to try again shortly |
+| more than **1 GiB written in 10 minutes** by one plugin to one workspace ("this plugin has written N MiB to this workspace in the last 10 minutes; at most 1024 MiB in 10 minutes; try again later") | a copied 256 MiB template, thirty times a minute, would otherwise fill the disk. Counted when a write lands, checked before the work against the size the write could reach |
+| a third package read while two run ("other package reads are still running; try again shortly") | reads are two at a time daemon-wide; a read waits up to 30 s for its turn |
+| a plugin switched off, removed, updated, blocked or untrusted while a write waited or ran | checked when the write starts and again right before the rename; nothing is written |
 | another package write still running after 30 s | writes are **one at a time daemon-wide**, so two plugin writes never interleave on a file; yours waits up to 30 s for its turn |
 | a write from a `render` | a view's render never changes files; change them from a tool or an action |
 | the workspace moved or is gone | nothing was written |
@@ -1420,8 +1468,11 @@ name what to change. Nothing is written when a call is refused.
 A `package_read` or `package_write` is granted host time beyond the
 guest's 5 s call budget (30 s for a read, 90 s for a write, at most 120 s
 for all host work of one call), so hashing and splicing a large deck does
-not count against you. A call abandoned by its caller still finishes its
-write, announces it and logs it.
+not count against you. A `package_read` inside a view's `render` gets no
+such grant: it runs on the render's own budget, so a view cannot hold the
+host for minutes. A call abandoned by its caller still finishes its
+write, announces it and logs it (unless the plugin was switched off
+meanwhile, see above).
 
 #### The guarantee, and where it ends
 
@@ -1455,10 +1506,18 @@ remote deck's round trip), else `None`. It needs `files = "read"` or a
   host finds it either way. A name of 254 bytes or more has **no owner file**
   (`~$` plus the name passes the 255-byte limit), so the hold on such a deck
   cannot be seen. The host only checks that the owner file exists: it never
-  reads it, and the person's name inside it never reaches a plugin. The
+  reads it, and the person's name inside it never reaches a plugin. `held`
+  and `watch-hold` refuse a path with a symlink at any component, in the
+  words of every other path ("<path>: <component> is a symlink — refused
+  (no component of a path may be one)"), and a path whose folder does not
+  exist is simply not held. The
   Chimaera app tells the daemon about a remote deck it has open
   (`POST /api/v1/fs/hold`, refreshed every 30 s, lapsing 120 s after the last
-  refresh; only `.pptx`, `.ppsx` and `.potx`).
+  refresh; only `.pptx`, `.ppsx` and `.potx`). While the app waits for
+  PowerPoint to open a deck it has not yet seen open, it holds the deck for
+  at most 2 minutes, then lets go (and claims it again if the owner file
+  shows later): a deck that opened in another app, or whose name is too
+  long for an owner file, is never held for longer.
 - **In a write.** The hold is checked when the write starts and again just
   before it lands. `Held` writes nothing. `over_hold(true)` writes anyway,
   and the write is recorded as one made over an open file and shown that way
@@ -1474,6 +1533,17 @@ remote deck's round trip), else `None`. It needs `files = "read"` or a
   again. Held files are checked every 2 s, off the reactor, only while a
   watch exists. On `hold-ended`, read the file again (it has changed) and
   apply what you queued against the new hash.
+- **What a hold does not see.** A deck open in LibreOffice (its lock file is
+  `.~lock.<name>#`) or in Keynote is not held, and neither is a Word or
+  Excel document, which is why only PowerPoint's kinds are writable. A stale
+  owner file, left by a PowerPoint that crashed or a disk that was
+  unplugged, keeps its deck held (a write needs `over_hold`) and its watch
+  alive until the person deletes the file or opens and closes the deck;
+  every live watch costs one folder walk and one or two `stat`s every 2 s
+  (at most 256 watches daemon-wide, on one blocking thread). The hold is a
+  courtesy, not the guard: what keeps a person's saved work from being
+  overwritten is the hash check against `expect`, which holds whether or
+  not a hold was seen.
 
 #### After a write
 
@@ -1490,7 +1560,11 @@ or `Held` writes nothing and logs nothing.
 
 A plugin shows what it is doing to a file as one line above that file, with
 up to three buttons, by publishing `status/1` keyed by the file's
-workspace-relative path:
+workspace-relative path. `status/1` needs `api = "0.5"` or later: a manifest
+that declares an earlier API is refused when it publishes or removes one
+(`status/1 needs api = "0.5" or later (<name> declares api "<x>")`), and
+its buttons' route answers 400 the same way, so a status chip with buttons
+cannot arrive in a release whose capabilities did not change.
 
 ```rust
 platform::publish(&cx, "status/1", "talks/a.pptx", &json!({
@@ -1529,6 +1603,28 @@ asks the person to confirm first. The UI route is `POST
 /api/v1/workspaces/{id}/plugins/{pid}/status-actions/{action}` with body
 `{"file": "<path>"}`; the chip shows above the file's viewer, including
 files the core viewer draws, and updates when you publish (no polling).
+
+#### What the host does not protect against
+
+State this plainly to the person when it matters; the host does not refuse
+these.
+
+- **Macro-free is not "nothing active".** A plugin can still write OLE
+  embeddings, external relationships (`TargetMode="External"`: a remote
+  template, a tracking image), "run program" actions and DDE fields into a
+  document. Office asks before it uses each; nothing here refuses them.
+- **A plugin that may only write learns a little about files it cannot
+  read:** a covered file's sha256 from `changed`, and part names from
+  refusals.
+- **A process killed mid-write leaves its temporary file** (a dot-name
+  beside the target); the target itself is never partial.
+- **A write stuck on a stalled network mount holds the one writer.** Every
+  other package write then answers "another package write is still
+  running" after 30 s, until the mount answers; if it does, the late checks
+  still run before the rename.
+- **The remaining race** and the **holds' limits** are stated above
+  ([the guarantee](#the-guarantee-and-where-it-ends),
+  [what a hold does not see](#holds-a-file-a-person-has-open)).
 
 #### An example
 
@@ -1682,7 +1778,9 @@ runtime evidence to record when behavior changes.
   labels, focus and an understandable empty/error state. Events, watches,
   invalidation and published surfaces are used for updates.
 - A plugin that changes documents declares the narrowest `[access] writes`
-  pattern, passes the hash it read as `expect` on every write, and handles all
+  pattern (only `pptx`, `ppsx` and `potx` can be written; a Word or Excel
+  pattern is refused, and a plugin that publishes `status/1` declares
+  `api = "0.5"`), passes the hash it read as `expect` on every write, and handles all
   three outcomes: `changed` (read again, re-apply, retry once, say what no
   longer fits) and `held` (queue and `watch-hold`, or tell the person). It
   never uses `over_hold` unless the person asked for it.

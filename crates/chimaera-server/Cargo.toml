@@ -70,6 +70,10 @@ lzma-rs = "0.3"
 # NFD even for an NFC deck name, and Linux filesystems compare bytes. Already
 # in the lock through comrak's `caseless`.
 unicode-normalization = "0.1"
+# Plugin package writes (`plugins/package.rs`): content types and root
+# relationships judged as XML, character references decoded, never as raw
+# bytes. Already in the lock through calamine.
+quick-xml = { version = "0.41", default-features = false }
 # Gzip tier for fs/file + fs/table (.gz/.bgz previews). BGZF is standard
 # multi-member gzip, which MultiGzDecoder decodes sequentially.
 flate2 = "1.1"

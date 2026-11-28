@@ -9,7 +9,7 @@ api = "0.5"
 
 [access]
 files = "read"
-writes = ["*.pptx", "decks/**/*.docx"]
+writes = ["*.pptx", "decks/**/*.potx"]
 
 [provides]
 mcp_tools = ["pkg_read", "pkg_write", "pkg_held", "pkg_status", "pkg_log"]

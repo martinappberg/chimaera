@@ -18,7 +18,10 @@
 //!   has an action or a file kind for, keyed by that file's
 //!   workspace-relative path, with up to three buttons that come back
 //!   through `screens::status_action_route`. Checked to the letter and kept
-//!   with only its known keys: the client draws it as plain text.
+//!   with only its known keys: the client draws it as plain text. Only a
+//!   manifest of api 0.5 or later may publish it or answer its buttons: an
+//!   older plugin's reviewed capabilities never included a chip with
+//!   buttons, and its digest does not change when it starts drawing one.
 //! - A plugin keeps at most `KEYS_MAX` keys per surface and workspace.
 
 use std::collections::{BTreeMap, HashMap};
@@ -212,8 +215,10 @@ fn place(item: &Value, key: &str, path: &str) -> Result<(), String> {
 
 /// Text drawn on one line: no control character, and no bidirectional
 /// override or isolate, which would let a line read differently from what
-/// it says (a label that looks like another).
-fn plain_char(c: char, newline: bool) -> bool {
+/// it says (a label that looks like another). `newline` lets `\n` through.
+/// The one rule for plugin text a person reads: `status/1`, a `writes`
+/// pattern on the card, a package write's activity note and new file name.
+pub(super) fn plain_char(c: char, newline: bool) -> bool {
     !(c.is_control() && !(newline && c == '\n'))
         && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -348,10 +353,26 @@ pub(crate) fn status_actions(
     )
 }
 
+/// The first API whose plugins may show `status/1`.
+const STATUS_API: (u64, u64) = (0, 5);
+
+/// `status/1` is a 0.5 surface: an older manifest is refused (compared as
+/// numbers, so 0.10 is later than 0.5), whatever the key.
+pub(crate) fn status_api_allowed(m: &super::Manifest) -> Result<(), String> {
+    if super::api_parts(&m.api).is_none_or(|v| v < STATUS_API) {
+        return Err(format!(
+            "status/1 needs api = \"0.5\" or later ({} declares api {:?})",
+            m.name, m.api
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `m` may show a status above `key`: a plain workspace file path
 /// one of its `[[actions]]` or `[[files]]` patterns matches. So a status
 /// always has its plugin's action or file view beside it in the file's bar.
 pub(crate) fn status_key_allowed(m: &super::Manifest, key: &str) -> Result<(), String> {
+    status_api_allowed(m)?;
     if !super::screens::workspace_file(key) {
         return Err(format!(
             "status/1: {key:?} is not a file path in this workspace (relative, `/`-separated, \
@@ -597,6 +618,10 @@ pub(crate) async fn publish(
     }
     if key.is_empty() || key.len() > KEY_MAX {
         return Err(format!("a surface key is 1–{KEY_MAX} bytes"));
+    }
+    if surface == "status/1" {
+        let m = super::manifest(state, plugin).ok_or_else(|| format!("no plugin {plugin}"))?;
+        status_api_allowed(&m)?;
     }
     let max = if large(surface) {
         LARGE_MAX
@@ -1126,7 +1151,7 @@ mod tests {
 name = "Demo"
 version = "0.1.0"
 summary = "x"
-api = "0.2"
+api = "0.5"
 
 [[views]]
 id = "doc"
@@ -1165,6 +1190,31 @@ action = "pkg-note"
         ] {
             let err = status_key_allowed(&m, bad).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_a_0_5_plugin_may_show_a_status() {
+        let with_api = |api: &str| {
+            super::super::parse_manifest(&format!(
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"{api}\"\n[[actions]]\nmatch = [\"*.pptx\"]\nlabel = \"Note\"\n\
+                 action = \"note\"\n"
+            ))
+            .unwrap()
+        };
+        // An older plugin's reviewed capabilities never had a chip with
+        // buttons: refused for publish and for the button route alike.
+        for api in ["0.2", "0.3", "0.4"] {
+            let m = with_api(api);
+            let err = status_api_allowed(&m).unwrap_err();
+            assert!(err.contains("needs api = \"0.5\" or later"), "{api}: {err}");
+            let err = status_key_allowed(&m, "a.pptx").unwrap_err();
+            assert!(err.contains("needs api = \"0.5\" or later"), "{api}: {err}");
+        }
+        // Compared as numbers: 0.10 and 1.0 come after 0.5.
+        for api in ["0.5", "0.10", "1.0"] {
+            status_key_allowed(&with_api(api), "a.pptx").unwrap_or_else(|e| panic!("{api}: {e}"));
         }
     }
 }

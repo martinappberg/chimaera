@@ -339,6 +339,20 @@ fn find_eocd<R: Read + Seek>(r: &mut R, len: u64) -> Result<(u64, Vec<u8>), Spli
 
 /// Parse and validate the archive in `r` (whose length is `len`).
 pub(crate) fn read_archive<R: Read + Seek>(r: &mut R, len: u64) -> Result<Archive, SpliceError> {
+    read_archive_within(r, len, usize::MAX)
+}
+
+/// [`read_archive`], refused before the central directory is read or a
+/// record is copied when the end record counts more than `max_entries`.
+/// Whatever the count, what it holds is bounded by
+/// [`MAX_CENTRAL_DIR_BYTES`]: the directory read whole, a copy of each
+/// record, and each name once more while duplicates are sought (about three
+/// times the directory, plus a small allocation per entry).
+pub(crate) fn read_archive_within<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    max_entries: usize,
+) -> Result<Archive, SpliceError> {
     let (eocd_offset, eocd) = find_eocd(r, len)?;
     if eocd_offset >= 20 {
         let mut locator = [0u8; 4];
@@ -361,6 +375,11 @@ pub(crate) fn read_archive<R: Read + Seek>(r: &mut R, len: u64) -> Result<Archiv
     }
     if disk != 0 || cd_disk != 0 || on_disk != total {
         return refuse("multi-disk archives are not supported");
+    }
+    if usize::from(total) > max_entries {
+        return refuse(format!(
+            "{total} parts, more than the {max_entries} it may have here"
+        ));
     }
     let (cd_offset, cd_size) = (u64::from(cd_offset), u64::from(cd_size));
     if cd_offset + cd_size != eocd_offset {
@@ -1007,6 +1026,7 @@ impl Archive {
     }
 
     /// How many parts the archive has.
+    #[cfg(test)]
     pub(crate) fn part_count(&self) -> usize {
         self.entries.len()
     }
@@ -2265,5 +2285,33 @@ mod tests {
         put_u16(&mut bzip, at + 10, 12);
         let why = refusal(read_one(&bzip, name, 0, 1 << 20).map(|(b, _)| b));
         assert!(why.contains("method 12"), "{why}");
+    }
+
+    /// An archive with more entries than a caller allows is refused from
+    /// its end record, before the directory is read: here the directory is
+    /// zeroed, so reading it would answer "malformed" instead.
+    #[test]
+    fn refuses_more_entries_than_allowed_before_reading_the_directory() {
+        let input = deck(b"");
+        let mut r = Cursor::new(&input[..]);
+        assert_eq!(
+            read_archive_within(&mut r, input.len() as u64, 4)
+                .unwrap()
+                .len(),
+            4
+        );
+        let mut blank = input.clone();
+        let first = central_records(&blank)[0];
+        let eocd = blank.len() - EOCD_LEN - "deck comment".len();
+        blank[first..eocd].fill(0);
+        let why = refusal(
+            read_archive_within(&mut Cursor::new(&blank[..]), blank.len() as u64, 3)
+                .map(|_| Vec::new()),
+        );
+        assert!(why.contains("4 parts, more than the 3"), "{why}");
+        let why = refusal(
+            read_archive(&mut Cursor::new(&blank[..]), blank.len() as u64).map(|_| Vec::new()),
+        );
+        assert!(why.contains("malformed"), "{why}");
     }
 }

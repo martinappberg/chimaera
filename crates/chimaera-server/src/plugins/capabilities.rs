@@ -119,8 +119,19 @@ impl Access {
 /// `.whl` or `.xpi` is a zip too, and a write must never make a file
 /// something runs. A macro-enabled kind (`pptm`, `docm`, `xlsm`) is left
 /// out for the same reason.
-pub(crate) const WRITE_EXTENSIONS: &[&str] =
-    &["pptx", "ppsx", "potx", "docx", "dotx", "xlsx", "xltx"];
+///
+/// Only PowerPoint's kinds, deliberately and reversibly: a write must never
+/// land on a file a person has open, and the host knows a file is open
+/// (`holds`) only for the app whose owner file was measured, PowerPoint
+/// (`~$` + the full name). Word shortens the owner file's name for longer
+/// names and Excel's was never measured, so an open `.docx` or `.xlsx`
+/// would read as not held. A kind joins this list only once its app's
+/// owner file is measured and `holds::owner_file` detects it.
+pub(crate) const WRITE_EXTENSIONS: &[&str] = &["pptx", "ppsx", "potx"];
+
+/// Macro-free Office kinds left out of `WRITE_EXTENSIONS` until their holds
+/// are detected: refused with that reason rather than as an unknown kind.
+const UNHELD_KINDS: &[&str] = &["docx", "dotx", "xlsx", "xltx"];
 
 /// At most this many `writes` patterns, each at most `WRITE_PATTERN_MAX`
 /// bytes: every one is an atom, a Can line's words and a match per write.
@@ -174,8 +185,10 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
         if p.is_empty() || p.len() > WRITE_PATTERN_MAX {
             return bad(&format!("must be 1–{WRITE_PATTERN_MAX} bytes"));
         }
-        if p.chars().any(char::is_control) {
-            return bad("has a control character");
+        // The pattern is read on the card's Can line: a direction override
+        // would make it read as another pattern.
+        if !p.chars().all(|c| super::surfaces::plain_char(c, false)) {
+            return bad("has a control or direction character");
         }
         if p.contains('\\') {
             return bad("has a backslash: separate folders with /");
@@ -193,6 +206,15 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             return bad("must stay in the workspace, without . or .. folders");
         }
         let last = parts.last().copied().unwrap_or("");
+        if last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| UNHELD_KINDS.contains(&ext))
+        {
+            return bad(
+                "names a Word or Excel file: those can't be written yet, because chimaera \
+                 can't tell when one is open (PowerPoint's .pptx, .ppsx and .potx can be)",
+            );
+        }
         if !last
             .rsplit_once('.')
             .is_some_and(|(_, ext)| WRITE_EXTENSIONS.contains(&ext))
@@ -911,8 +933,8 @@ mod tests {
         for ok in [
             "\"*.pptx\"",
             "\"decks/**/*.pptx\"",
-            "\"report-??.docx\"",
-            "\"a.potx\", \"b/*.xlsx\", \"c.ppsx\", \"d.dotx\", \"e.xltx\"",
+            "\"report-??.potx\"",
+            "\"a.potx\", \"b/*.pptx\", \"c.ppsx\"",
         ] {
             with_writes("0.5", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
@@ -936,8 +958,15 @@ mod tests {
             ("\"/abs/*.pptx\"", "no leading /"),
             ("\"a\\\\b.pptx\"", "backslash"),
             ("\"a//b.pptx\"", "empty folder name"),
-            ("\"a\\u0000.pptx\"", "control character"),
-            ("\"a\\n.pptx\"", "control character"),
+            ("\"a\\u0000.pptx\"", "control or direction character"),
+            ("\"a\\n.pptx\"", "control or direction character"),
+            ("\"a\\u202e.pptx\"", "control or direction character"),
+            ("\"x\\u2066/*.pptx\"", "control or direction character"),
+            // Word and Excel kinds wait until their holds are detected.
+            ("\"*.docx\"", "Word or Excel"),
+            ("\"d/*.dotx\"", "Word or Excel"),
+            ("\"*.xlsx\"", "Word or Excel"),
+            ("\"*.xltx\"", "Word or Excel"),
             ("\"*.pptx\", \"*.pptx\"", "listed twice"),
             (seventeen.join(", ").as_str(), "at most 16 patterns"),
         ] {
@@ -960,16 +989,18 @@ mod tests {
 
     #[test]
     fn may_write_needs_a_pattern_and_a_document() {
-        let m = with_writes("0.5", "\"*.pptx\", \"decks/**/*.docx\", \"r-??.xlsx\"").unwrap();
+        let m = with_writes("0.5", "\"*.pptx\", \"decks/**/*.potx\", \"r-??.ppsx\"").unwrap();
         for (rel, yes) in [
             ("a.pptx", true),
             ("talks/2026/a.pptx", true),
-            ("decks/x.docx", true),
-            ("decks/a/b/x.docx", true),
-            ("x.docx", false),
-            ("other/x.docx", false),
-            ("r-01.xlsx", true),
-            ("r-1.xlsx", false),
+            ("decks/x.potx", true),
+            ("decks/a/b/x.potx", true),
+            ("x.potx", false),
+            ("other/x.potx", false),
+            ("r-01.ppsx", true),
+            ("r-1.ppsx", false),
+            // No pattern names it (and no pattern may: not a written kind).
+            ("decks/x.docx", false),
             // Case-sensitive like file kinds: `*.pptx` doesn't name A.PPTX.
             ("A.PPTX", false),
             ("a.pptm", false),
@@ -978,7 +1009,7 @@ mod tests {
         ] {
             assert_eq!(may_write(&m, rel), yes, "{rel}");
         }
-        assert_eq!(writes(&m), ["*.pptx", "decks/**/*.docx", "r-??.xlsx"]);
+        assert_eq!(writes(&m), ["*.pptx", "decks/**/*.potx", "r-??.ppsx"]);
         // Nothing declared, nothing written.
         let none = manifest("api = \"0.5\"\n[access]\nfiles = \"read\"\n");
         assert!(!may_write(&none, "a.pptx"));
@@ -987,17 +1018,17 @@ mod tests {
 
     #[test]
     fn a_write_is_a_sandboxed_capability_with_its_own_line() {
-        let m = with_writes("0.5", "\"decks/**/*.docx\", \"*.pptx\"").unwrap();
+        let m = with_writes("0.5", "\"decks/**/*.potx\", \"*.pptx\"").unwrap();
         assert_eq!(m.caps.tier(), Tier::Sandboxed);
         let atoms: Vec<&str> = m.caps.atoms().collect();
         assert_eq!(
             atoms,
-            ["[\"write\",\"*.pptx\"]", "[\"write\",\"decks/**/*.docx\"]"]
+            ["[\"write\",\"*.pptx\"]", "[\"write\",\"decks/**/*.potx\"]"]
         );
         assert_eq!(
             m.caps.lines(),
             [Line {
-                text: "Changes *.pptx and decks/**/*.docx files in this workspace, never over \
+                text: "Changes *.pptx and decks/**/*.potx files in this workspace, never over \
                        a newer version on disk"
                     .into(),
                 privileged: false,
@@ -1008,14 +1039,14 @@ mod tests {
             one.caps.lines()[0].text,
             "Changes *.pptx files in this workspace, never over a newer version on disk"
         );
-        let three = with_writes("0.5", "\"c.xlsx\", \"a.pptx\", \"b.docx\"").unwrap();
+        let three = with_writes("0.5", "\"c.ppsx\", \"a.pptx\", \"b.potx\"").unwrap();
         assert_eq!(
             three.caps.lines()[0].text,
-            "Changes a.pptx, b.docx and c.xlsx files in this workspace, never over a newer \
+            "Changes a.pptx, b.potx and c.ppsx files in this workspace, never over a newer \
              version on disk"
         );
         // Order-free, and every pattern counts: adding or widening one asks.
-        let swapped = with_writes("0.5", "\"*.pptx\", \"decks/**/*.docx\"").unwrap();
+        let swapped = with_writes("0.5", "\"*.pptx\", \"decks/**/*.potx\"").unwrap();
         assert_eq!(m.caps.digest(), swapped.caps.digest());
         let none = manifest("api = \"0.5\"\n");
         assert!(m.caps.covers(&none.caps) && !none.caps.covers(&m.caps));
@@ -1031,7 +1062,7 @@ mod tests {
             .collect();
         assert_eq!(
             grown,
-            ["Changes decks/**/*.docx files in this workspace, never over a newer version on disk"]
+            ["Changes decks/**/*.potx files in this workspace, never over a newer version on disk"]
         );
         // `chimaera plugin caps` has words for it.
         let v = describe_manifest(

@@ -759,8 +759,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 
 ## Changing documents (API 0.5)
 
-- **What & when.** A 0.5 plugin may change a person's Office documents (a deck, a Word
-  document, a workbook) part by part, so an agent can add a slide or fill a template without
+- **What & when.** A 0.5 plugin may change a person's PowerPoint files (a deck, a show,
+  a template) part by part, so an agent can add a slide or fill a template without
   the plugin ever writing the zip itself. It declares which files in `[access] writes`
   (`["*.pptx"]`), and the host reads and writes the package, never over a version the plugin was
   not told about and never leaving a partial file. A person who has the file open in PowerPoint
@@ -803,11 +803,17 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     `plugin_holds.rs`.
 - **Key behaviors.**
   - **Manifest.** `writes`: at most 16 glob patterns of at most 128 bytes, each ending in a
-    literal extension from the closed list `pptx ppsx potx docx dotx xlsx xltx`, matched against
-    the path as written. The list is closed because other zips (`.jar`, `.whl`, `.xpi`) are
-    executable archives, and the macro-enabled kinds are left out for the same reason; a
-    package that says it is macro-enabled, Strict Open XML, encrypted or legacy is refused to
-    read as well as to write. Needs `api = "0.5"`.
+    literal extension from the closed list `pptx ppsx potx`, matched against
+    the path as written, with no control or direction character. The list is closed because
+    other zips (`.jar`, `.whl`, `.xpi`) are executable archives, and the macro-enabled kinds are
+    left out for the same reason. Word and Excel kinds (`docx dotx xlsx xltx`) are refused with
+    a reason: the host can tell a file is open only for PowerPoint (its owner file was measured),
+    so those wait until their owner files are measured and detected. `package-read` still reads
+    any zip package. A package that is macro-enabled, Strict Open XML, encrypted or legacy is
+    refused to read as well as to write; the macro and Strict checks parse
+    `[Content_Types].xml` and `_rels/.rels` as XML (character references decoded, case
+    ignored) and refuse what they cannot judge (not UTF-8, a DOCTYPE, malformed). Needs
+    `api = "0.5"`.
   - **Tier: sandboxed.** One `["write", "<pattern>"]` atom per pattern, not privileged: the write
     stays in the workspace, runs nothing, and is hash-checked, capped and logged. It is still a
     change to the user's files, so it is on the card, in the digest and asks for trust; a
@@ -821,27 +827,41 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   - **Confinement.** Paths are workspace-relative; no component may be a symlink; the write goes
     through a directory handle, so a directory swapped for a link mid-call cannot redirect it;
     the target must be a regular file with one link.
-  - **Limits.** One package write at a time daemon-wide; 30 writes and 600 reads a minute per
-    plugin and workspace; 16 MiB of part bytes in memory per write (larger parts stream from a
-    workspace or output file); 256 parts and 256 MiB a package; never from a `render`.
+  - **Limits.** One package write at a time daemon-wide and 2 reads at a time; 30 writes and 600
+    reads a minute and 1 GiB written per 10 minutes per plugin and workspace; 16 MiB of part
+    bytes in memory per write (larger parts stream from a workspace or output file, at most 16
+    of them); 256 parts a write, 4,096 parts and 256 MiB a package (the package plus its new
+    parts too, from a template as well); a write never from a `render`, and a read there gets
+    no extra host time. A plugin switched off mid-write writes nothing. A target named `.…` or
+    `~$…` is refused, and so is a new file whose path holds control or direction characters;
+    the activity note is cleaned of them (over 800 bytes is refused).
   - **Holds.** A file is held when an office owner file `~$<name>` sits beside it, or when the
     native app has registered a remote deck (kept 120 s past its last refresh, at most 64). A
     write answers *held* and writes nothing unless the edit says `over-hold`, which is recorded
     and shown. `watch-hold` (at most 16 a plugin and workspace) delivers `hold-ended` once,
     checked every 2 s while anything is watched; watches are not kept across a daemon restart.
-    A file name of 254 bytes or more has no owner file, so its hold cannot be seen.
+    A file name of 254 bytes or more has no owner file, so its hold cannot be seen; a symlink
+    in the path reads as not held and `held` / `watch-hold` refuse it. A deck open in
+    LibreOffice or Keynote is not seen, and a stale owner file left by a crash keeps a deck
+    held. The native app holds a deck it has not yet seen open for at most 2 minutes.
   - **Status chip.** `status/1`, published through `platform.publish` keyed by the file: `text`
     1–120 characters, `tone` info / ok / warn / busy, `detail` ≤ 400, ≤ 3 buttons (id
     `^[a-z0-9][a-z0-9_-]{0,31}$`, label ≤ 24, tone primary / danger); plain text only, unknown
     keys dropped, `null` removes. The key must match one of the plugin's `[[actions]]` or
-    `[[files]]` patterns. A danger button asks first.
+    `[[files]]` patterns, and the manifest needs `api = "0.5"` or later (for publishing and for
+    the button route). A danger button asks first.
   - **After a write.** `git::mark_path_dirty` (git status, plugin file events, the broadcast that
     makes an open viewer reload) and one `package-write` entry in the plugin's activity log:
     path, old and new hash, source, part counts and up to 16 names, the session, the plugin's
     note, and which kind of hold it was written over, if any.
+  - **Not guarded.** Macro-free is not "nothing active": OLE embeddings, external
+    relationships, run-program actions and DDE fields can still be written (Office asks before
+    using each). A write-only plugin learns a covered file's hash from `changed` and part names
+    from refusals. A killed process leaves its dot-temp. A write hung on a stalled network
+    mount holds the single writer until the mount answers.
 - **Not verified here.** The owner-file facts (always the full name, decomposed Unicode) were
-  measured on one Mac with PowerPoint 16; Word's behaviour differs and other platforms are
-  unmeasured.
+  measured on one Mac with PowerPoint 16; Word shortens the owner name and Excel's was never
+  measured, which is why only PowerPoint's kinds are writable. Other platforms are unmeasured.
 
 ## Programs and tools (the privileged tier)
 
@@ -1146,7 +1166,8 @@ promise and what must not change are still his to answer._
   top of what the person saved, and a chip shows that changes are waiting; a person's edits
   in PowerPoint are never overwritten.
 - **Decided in this change by the implementing agent, not by him (open to his correction):**
-  the permission stays in the sandboxed tier and is limited to macro-free Office files; a
+  the permission stays in the sandboxed tier and is limited to PowerPoint's macro-free kinds
+  (`pptx`, `ppsx`, `potx`) until the host can tell when a Word or Excel file is open; a
   plugin may write over an open file only by saying so, and that write is recorded and shown
   as such; the chip is a general `status/1` surface for any plugin with a file action, not a
   PowerPoint-only feature.
