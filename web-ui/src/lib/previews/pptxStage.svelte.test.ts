@@ -1,7 +1,18 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as play from "./pptxPlay";
 import type { Playing } from "./pptxPlay";
+import * as morph from "./pptxMorph";
+import type { MorphPairs } from "./pptxMorphPairs";
 import type { TaggedSlide } from "./pptxTag";
-import { FLICK_MS, slidePalette, SlideTimings, StageMotion } from "./pptxStage.svelte";
+import { parseTimeline, buildStates, type Transition } from "./pptxTiming";
+import * as transition from "./pptxTransition";
+import { FLICK_MS, playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type StageSide, type Timed } from "./pptxStage.svelte";
+
+// The players are stood in for: what plays when is this module's; how it
+// looks is theirs (verified live against PowerPoint's film).
+vi.mock("./pptxPlay", async (original) => ({ ...(await original<typeof import("./pptxPlay")>()), applyState: vi.fn(() => false), clearState: vi.fn(), playStep: vi.fn() }));
+vi.mock("./pptxTransition", async (original) => ({ ...(await original<typeof import("./pptxTransition")>()), playTransition: vi.fn() }));
+vi.mock("./pptxMorph", () => ({ playMorph: vi.fn() }));
 
 /**
  * The click's motion apart from the view: which forward click plays, which
@@ -166,5 +177,148 @@ describe("palettes and timings", () => {
     expect(t.of(slides[1], () => null)).toBeNull();
     t.replace(slides[0]!, xml);
     expect(t.has("a")).toBe(false);
+  });
+});
+
+describe("a click onto another slide (playArrival)", () => {
+  const tr = (over: Partial<Transition> = {}): Transition => ({ kind: "fade", dir: null, orient: null, dur: 700, advanceAfter: null, advanceOnClick: true, morph: null, element: "fade", ...over });
+  const side = (): StageSide => ({ el: {} as HTMLElement, tagged: tagged() });
+  const timedWith = (t: Transition | null): Timed => {
+    const timeline = { ...parseTimeline('<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>'), transition: t };
+    return { timeline, states: buildStates(timeline) };
+  };
+  const pairs: MorphPairs = { pairs: [{ from: "2", to: "2", by: "look" }], leave: [], arrive: [] };
+  const opts = { w: 1280, h: 720 };
+  let moving: ReturnType<typeof playing>;
+  let step: ReturnType<typeof playing>;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    moving = playing();
+    step = playing();
+    vi.mocked(transition.playTransition).mockImplementation(() => moving.p);
+    vi.mocked(play.playStep).mockImplementation(() => step.p);
+    vi.mocked(morph.playMorph).mockImplementation(() => null);
+  });
+
+  it("which transitions play: none and cut do not, nor one without a duration", () => {
+    expect(transitionPlays(null)).toBe(false);
+    expect(transitionPlays(tr({ kind: "none" }))).toBe(false);
+    expect(transitionPlays(tr({ kind: "cut" }))).toBe(false);
+    expect(transitionPlays(tr({ dur: 0 }))).toBe(false);
+    expect(transitionPlays(tr())).toBe(true);
+    expect(transitionPlays(tr({ kind: "morph", morph: "byObject" }))).toBe(true);
+  });
+
+  it("Morph by word and by character say they play by object", () => {
+    expect(transitionNote(null)).toBeNull();
+    expect(transitionNote(tr({ kind: "morph", morph: "byObject" }))).toBeNull();
+    expect(transitionNote(tr({ kind: "morph", morph: "byWord" }))).toMatch(/by word plays by object/);
+    expect(transitionNote(tr({ kind: "morph", morph: "byChar" }))).toMatch(/by character plays by object/);
+  });
+
+  it("plays the transition, then the on-entry step; the slide left goes back as drawn when the transition lands", async () => {
+    const from = side();
+    const to = side();
+    const t = timedWith(tr());
+    const p = playArrival(from, to, t, null, opts);
+    expect(transition.playTransition).toHaveBeenCalledTimes(1);
+    expect(play.playStep).not.toHaveBeenCalled();
+    expect(play.clearState).not.toHaveBeenCalled();
+    let done = false;
+    void p.finished.then(() => (done = true));
+    moving.land();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(play.clearState).toHaveBeenCalledWith(from.tagged);
+    expect(vi.mocked(play.playStep).mock.calls[0]!.slice(0, 3)).toEqual([to.tagged, t.timeline, 0]);
+    expect(done).toBe(false);
+    step.land();
+    await p.finished;
+    expect(done).toBe(true);
+  });
+
+  it("finish() mid-transition lands on the slide's first state at once, without playing the step", async () => {
+    const from = side();
+    const to = side();
+    const t = timedWith(tr());
+    const p = playArrival(from, to, t, null, opts);
+    vi.mocked(play.applyState).mockClear();
+    p.finish();
+    expect(moving.finished).toBe(1);
+    expect(play.clearState).toHaveBeenCalledWith(from.tagged);
+    expect(vi.mocked(play.applyState).mock.calls.at(-1)!.slice(0, 2)).toEqual([to.tagged, t.states[0]]);
+    await p.finished;
+    await Promise.resolve();
+    expect(play.playStep).not.toHaveBeenCalled();
+    p.finish();
+    expect(moving.finished).toBe(1);
+  });
+
+  it("finish() during the on-entry step lands that step", async () => {
+    const p = playArrival(side(), side(), timedWith(tr()), null, opts);
+    moving.land();
+    await Promise.resolve();
+    await Promise.resolve();
+    p.finish();
+    expect(step.finished).toBe(1);
+    await p.finished;
+  });
+
+  it("a Morph plays by its pairs; one that can't be played, or has no pairs, fades", () => {
+    const m = playing();
+    vi.mocked(morph.playMorph).mockImplementationOnce(() => m.p);
+    const t = timedWith(tr({ kind: "morph", morph: "byObject", element: "morph" }));
+    playArrival(side(), side(), t, pairs, opts);
+    expect(morph.playMorph).toHaveBeenCalledTimes(1);
+    expect(transition.playTransition).not.toHaveBeenCalled();
+    // Past its cap playMorph answers null: PowerPoint's own fallback, a fade.
+    playArrival(side(), side(), t, pairs, opts);
+    expect(vi.mocked(transition.playTransition).mock.calls[0]![1]).toMatchObject({ kind: "fade", dur: 700 });
+    // No shapes were listed for the two slides.
+    playArrival(side(), side(), t, null, opts);
+    expect(morph.playMorph).toHaveBeenCalledTimes(2);
+    expect(transition.playTransition).toHaveBeenCalledTimes(2);
+  });
+
+  it("reduced motion and a slide without a transition go straight to the step", () => {
+    playArrival(side(), side(), timedWith(tr()), null, { ...opts, reduced: true });
+    expect(transition.playTransition).not.toHaveBeenCalled();
+    expect(play.playStep).toHaveBeenCalledTimes(1);
+    playArrival(side(), side(), timedWith(null), null, opts);
+    expect(play.playStep).toHaveBeenCalledTimes(2);
+  });
+
+  it("a player that throws never leaves the slide half-way", async () => {
+    vi.mocked(transition.playTransition).mockImplementationOnce(() => {
+      throw new Error("no");
+    });
+    const p = playArrival(side(), side(), timedWith(tr()), null, opts);
+    expect(play.playStep).toHaveBeenCalledTimes(1);
+    step.land();
+    await p.finished;
+  });
+});
+
+describe("a deck's Morph pairs", () => {
+  const P = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"';
+  const sp = (id: number, x: number) =>
+    `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="s${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${x}" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr></p:sp>`;
+  const slide = (shapes: string, morphs: boolean) =>
+    `<p:sld ${P}><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>${shapes}</p:spTree></p:cSld>${morphs ? '<p:transition xmlns:p159="http://schemas.microsoft.com/office/powerpoint/2015/09/main"><p159:morph option="byObject"/></p:transition>' : ""}</p:sld>`;
+
+  it("are listed only for a deck that has a Morph, and worked out once per pair of slides", () => {
+    const t = new SlideTimings();
+    const plainDeck = [{ slidePath: "a", sourceXml: slide(sp(2, 0), false) }, { slidePath: "b", sourceXml: slide(sp(7, 500), false) }];
+    t.reset(plainDeck);
+    expect(t.morph(plainDeck[0], plainDeck[1])).toBeNull();
+    const deck = [{ slidePath: "a", sourceXml: slide(sp(2, 0), false) }, { slidePath: "b", sourceXml: slide(sp(7, 500), true) }];
+    t.reset(deck);
+    const got = t.morph(deck[0], deck[1])!;
+    expect(got.pairs).toEqual([{ from: "2", to: "7", by: "look" }]);
+    expect(t.morph(deck[0], deck[1])).toBe(got);
+    expect(t.morph(undefined, deck[1])).toBeNull();
+    // A slide redrawn from edited XML is listed again.
+    t.replace(deck[1]!, slide(sp(7, 500) + sp(8, 900), true));
+    expect(t.morph(deck[0], deck[1])!.arrive).toEqual(["8"]);
   });
 });
