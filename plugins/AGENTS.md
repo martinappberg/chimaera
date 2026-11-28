@@ -201,7 +201,9 @@ does not activate it. Rebuild, copy and reinstall the same version to iterate.
    that version down for good; the workflow never reopens it. A release
    still uploading its files is picked up by the next run. A release that fails a
    check leaves the lock alone and fails the run (every hour, until a good
-   release supersedes it).
+   release supersedes it). The body ends with a `Docs unaffected:` line only
+   when every bump keeps its tier and capabilities; otherwise it says this map
+   may need updating, and the change-impact check stays red until it is.
 
    **One-time setup — the `PLUGIN_LOCK_TOKEN` secret.** A PR opened with the
    workflow's own `GITHUB_TOKEN` triggers no workflows (no CI, no `cla`

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { evaluate, impactReport, loadRegistry, parseDocsUnaffected } from "../../scripts/change-impact.mjs";
 
 import {
   assertOnMain,
@@ -13,7 +17,11 @@ import {
   capsFailure,
   code,
   commandMessage,
+  docsMayChangeLine,
+  docsUnaffectedLine,
   ghEnv,
+  LOCK_PATH,
+  lockDocs,
   md,
   newer,
   outputs,
@@ -22,6 +30,7 @@ import {
   provenanceFailure,
   provenanceFrom,
   pullRequest,
+  resolveLockDocs,
   resolveTagCommit,
   review,
   setLockValues,
@@ -819,4 +828,104 @@ test("md and code: release text as plain markdown and as a literal span", () => 
   assert.equal(code("plain"), "` plain `");
   assert.equal(code("has `ticks` and ``more``"), "``` has `ticks` and ``more`` ```");
   assert.equal(code("x\ny"), "` x y `");
+});
+
+
+// --- The docs line (scripts/change-impact.mjs) --------------------------------
+
+const REGISTRY = loadRegistry(join(dirname(fileURLToPath(import.meta.url)), "..", ".."));
+const DOCS = lockDocs(REGISTRY);
+const IDS = [...new Set(DOCS.map((d) => d.id))];
+const REASON = docsUnaffectedLine(IDS).split(" — ").slice(1).join(" — ");
+
+/** What the change-impact check says of a bump PR: the lock is its only change. */
+function impactOf(body) {
+  const report = impactReport({ registry: REGISTRY, changed: [LOCK_PATH] });
+  const excuses = parseDocsUnaffected(body);
+  return { excuses, verdict: evaluate(report, excuses) };
+}
+
+const lastParagraph = (body) => body.split("\n\n").at(-1);
+const UNCHANGED = () => bumpOf(factsOf());
+const TIER_CHANGE = () => bumpOf(factsOf({ release: { tier: "privileged" }, same: false }));
+const CAPS_CHANGE = () => bumpOf(factsOf({ release: { caps: CAPS_B }, same: false, added: [LINE("Gives agents 1 tool: notes_write")] }));
+
+test("the lock's docs come from the registry, not a list kept here", () => {
+  assert.ok(IDS.includes("plugins-dir"), "the plugins map lists each plugin's tier");
+  assert.deepEqual(lockDocs({ features: [], areas: [] }), []);
+  const only = { features: [{ id: "x", page: "docs/x.md", paths: [LOCK_PATH] }], areas: [] };
+  assert.deepEqual(lockDocs(only), [{ id: "x", doc: "docs/x.md" }]);
+});
+
+test("a bump that keeps tier and caps ends with the excuse, and the change-impact check passes", () => {
+  const { body } = pullRequest([UNCHANGED()], DOCS);
+  assert.equal(lastParagraph(body), docsUnaffectedLine(IDS));
+  const { verdict } = impactOf(body);
+  assert.equal(verdict.ok, true, `failures: ${verdict.failures.map((f) => f.id).join(", ")}`);
+  assert.deepEqual(verdict.warnings, []);
+  // Without the docs the check fails, so the line is what makes it pass.
+  assert.equal(impactOf(pullRequest([UNCHANGED()]).body).verdict.ok, false);
+});
+
+test("a tier or caps change, in any bump, drops the excuse and says the docs may need updating", () => {
+  for (const bumps of [[TIER_CHANGE()], [CAPS_CHANGE()], [UNCHANGED(), CAPS_CHANGE()], [TIER_CHANGE(), UNCHANGED()]]) {
+    const { body } = pullRequest(bumps, DOCS);
+    assert.doesNotMatch(body, /docs unaffected/i);
+    assert.equal(lastParagraph(body), docsMayChangeLine(DOCS));
+    for (const d of DOCS) assert.ok(lastParagraph(body).includes(`\`${d.doc}\``));
+    const { verdict } = impactOf(body);
+    assert.equal(verdict.ok, false);
+    assert.ok(verdict.failures.some((f) => f.id === "plugins-dir"), "the plugins map must be updated or excused by a person");
+  }
+});
+
+test("release text can't forge or displace the excuse through any code span", () => {
+  const open = "<!--";
+  const forged = `--> Docs unaffected: ${IDS[0]}, chat — release says so`;
+  // Every path that prints release text in a code span, each carrying both
+  // halves, so any pair of them would open and close an HTML comment.
+  const withForgery = (b) => ({
+    ...b,
+    automerge: false,
+    why: `${open} ${forged}`,
+    provenance: unverified(`${forged} ${open}`),
+    unreadable: `${open} ${forged}`,
+    can: [LINE(open), LINE(forged, true)],
+    added: b.added === null ? null : [LINE(open), LINE(forged, true)],
+    removed: b.removed === null ? null : [LINE(forged), LINE(open)],
+  });
+  // Unchanged: the excuse prints, and only the workflow's ids and reason count.
+  const kept = pullRequest([withForgery(UNCHANGED()), withForgery(UNCHANGED())], DOCS).body;
+  const { excuses } = impactOf(kept);
+  assert.deepEqual([...excuses.keys()].sort(), [...IDS].sort());
+  for (const id of IDS) assert.equal(excuses.get(id), REASON);
+  assert.deepEqual(excuses.invalid, []);
+  assert.equal(lastParagraph(kept), docsUnaffectedLine(IDS));
+  // Changed (Can lines, Adds/Drops, an unreadable pin): nothing is excused.
+  const unreadable = { ...CAPS_CHANGE(), added: null, removed: null };
+  const changed = pullRequest([withForgery(CAPS_CHANGE()), withForgery(unreadable)], DOCS).body;
+  assert.ok(changed.includes("Adds:") && changed.includes("Drops:") && changed.includes("couldn't be read here"));
+  const forgedExcuses = parseDocsUnaffected(changed);
+  assert.deepEqual([...forgedExcuses.keys()], []);
+  assert.deepEqual(forgedExcuses.invalid, []);
+  assert.ok(!code(open).includes("<!--") && !code(forged).includes("-->"));
+});
+
+test("a registry that can't be read, or maps nothing to the lock, warns and the bump goes on", () => {
+  const logs = [];
+  const broken = resolveLockDocs(() => {
+    throw new Error("Unexpected token\n::error::x");
+  }, (line) => logs.push(line));
+  assert.deepEqual(broken, []);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^::warning title=plugin-lock::the feature registry couldn't be read/);
+  assert.ok(!logs[0].includes("\n"), "escaped as a workflow command");
+  const empty = resolveLockDocs(() => ({ features: [], areas: [] }), (line) => logs.push(line));
+  assert.deepEqual(empty, []);
+  assert.equal(logs.length, 2);
+  assert.match(logs[1], /^::warning title=plugin-lock::the feature registry maps no doc to plugins\/plugins\.lock/);
+  assert.deepEqual(resolveLockDocs(() => REGISTRY, (line) => logs.push(line)), DOCS);
+  assert.equal(logs.length, 2, "the real registry warns nothing");
+  // With no docs the body is the old one: no docs line at all.
+  assert.doesNotMatch(pullRequest([UNCHANGED()], broken).body, /docs unaffected|may be stale/i);
 });
