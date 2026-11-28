@@ -61,7 +61,12 @@ app-build` (never the root `cargo`).
   the default app); a remote window's deck (macro-free types only) goes on a round trip — a
   working copy under the data dir, each PowerPoint save uploaded with the host's hash as its
   precondition, a conflict held for the person, and the trip ending once PowerPoint closes the
-  deck with everything sent ([files and previews](files-and-previews.md)).
+  deck with everything sent ([files and previews](files-and-previews.md)). While PowerPoint has
+  the working copy open, the trip tells the deck's host it is held (`sync_hold`: `POST
+  /api/v1/fs/hold`, again every 30 s, released when PowerPoint closes it, the trip moves to a
+  copy or ends), so a plugin's write there waits or is refused
+  ([plugins](plugins.md#changing-documents-api-05)); an older host answers 404 and is not asked
+  again, and a failed call never stalls a save.
 - **Pane views** (macOS): an HTML preview or browser pane is a `WKWebView` the shell owns,
   laid over the pane — its own web process, so a heavy page can't freeze the window
   ([files and previews](files-and-previews.md#rendered-previews), [browser pane](browser-pane.md#the-pane-ui)).

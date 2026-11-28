@@ -1130,3 +1130,24 @@ questions on promises and what must not change were not asked._
   think ? so we can sort them and show them where they should be, and we should fix all
   extensions to adhere to this category. Just some nice UI / UX and simple grouping".
 - **How settled it is / do not change:** _pending capture._
+
+### A plugin changes a document through the host (API 0.5) — why it exists
+_Captured 2026-11-28 from the maintainer's decisions of 2026-11-27 on the PowerPoint program
+(his answers to four questions put to him when the plan was approved, and his words in that
+chat), as relayed in the brief for this change. The questionnaire's questions on what is a
+promise and what must not change are still his to answer._
+
+- **Problem it solves:** agents should work on real PowerPoint decks, back and forth with a
+  person who edits the same deck in PowerPoint: "easily edit in powerpoint ourselves and for
+  this to then be picked up (so the builder doesn't just rebuild and overwrite things)".
+- **Decisions he made:** agents write decks through the extension, with a new disclosed
+  permission (`[access] writes = ["*.pptx"]`), and every write is checked against the file on
+  disk; while PowerPoint has the deck open, agent changes queue and apply when it closes, on
+  top of what the person saved, and a chip shows that changes are waiting; a person's edits
+  in PowerPoint are never overwritten.
+- **Decided in this change by the implementing agent, not by him (open to his correction):**
+  the permission stays in the sandboxed tier and is limited to macro-free Office files; a
+  plugin may write over an open file only by saying so, and that write is recorded and shown
+  as such; the chip is a general `status/1` surface for any plugin with a file action, not a
+  PowerPoint-only feature.
+- **How settled it is / do not change:** _pending capture._
