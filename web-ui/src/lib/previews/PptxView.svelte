@@ -322,7 +322,12 @@
         });
   }
 
-  $effect(() => () => disposeAll());
+  // What is playing lands before its slides go (a landing on disposed
+  // slides is safe, but this order needs no such luck).
+  $effect(() => () => {
+    stopPlaying();
+    disposeAll();
+  });
 
   const count = $derived(deck?.presentation.slides.length ?? 0);
   const w = $derived(deck?.presentation.width ?? 960);
@@ -583,7 +588,8 @@
       if (!motion.owns(i, b, showing, editing, gen, tagNow === undefined ? undefined : stageTags.get(tagNow.element))) stopPlaying();
       // A click onto another slide plays this slide's transition from the
       // slide it left, which keeps its state until the transition lands.
-      const plays = t !== null && b === 0 && want?.slide === i && want.build === 0 && want.from.slide !== i && onScreen.shown && transitionPlays(t.timeline.transition);
+      const here = tagNow === undefined ? undefined : stageTags.get(tagNow.element);
+      const plays = t !== null && b === 0 && want?.slide === i && want.build === 0 && want.from.slide !== i && onScreen.shown && here !== undefined && t.states[0] !== undefined && transitionPlays(t.timeline.transition);
       const left = plays ? stageHandles.get(want.from.slide) : undefined;
       const leftTagged = left === undefined ? undefined : stageTags.get(left.element);
       const leaving = motion.playing?.leaving ?? leftTagged;
@@ -606,7 +612,7 @@
           const slides = deck?.presentation.slides ?? [];
           const p =
             left !== undefined && leftTagged !== undefined
-              ? playArrival({ el: left.element, tagged: leftTagged }, { el: handle.element, tagged }, t, timings.morph(slides[want.from.slide], slides[i]), opts)
+              ? playArrival({ el: left.element, tagged: leftTagged }, { el: handle.element, tagged }, t, t.timeline.transition?.kind === "morph" ? timings.morph(slides[want.from.slide], slides[i]) : null, opts)
               : playStep(tagged, t.timeline, b, opts);
           approx = p.approximate;
           motion.started({ p, slide: i, build: b, tagged, gen, leaving: left === undefined ? undefined : leftTagged }, () => {

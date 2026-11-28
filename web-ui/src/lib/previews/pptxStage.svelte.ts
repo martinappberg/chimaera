@@ -87,8 +87,13 @@ export class StageMotion {
   stop(): void {
     const p = this.playing;
     this.playing = null;
-    p?.p.finish();
-    if (this.animating) this.animating = false;
+    try {
+      p?.p.finish();
+    } finally {
+      // Whatever a landing throws, the stage is no longer playing: the
+      // advance timer and the next click's plan wait on this.
+      if (this.animating) this.animating = false;
+    }
   }
 
   /** A move to `to`: only a click on in the show plays (the presenter's own
@@ -216,7 +221,15 @@ export function playArrival(from: StageSide, to: StageSide, timed: Timed, pairs:
     if (phase !== "transition") return;
     phase = "step";
     leave();
-    step = playStep(to.tagged, timed.timeline, 0, opts);
+    try {
+      step = playStep(to.tagged, timed.timeline, 0, opts);
+    } catch {
+      // A step that can't even land: the arrival is over all the same, or
+      // the stage would wait on it for good.
+      phase = "done";
+      resolve();
+      return;
+    }
     out.approximate = step.approximate;
     const mine = step;
     void mine.finished.then(() => {
@@ -239,6 +252,8 @@ export function playArrival(from: StageSide, to: StageSide, timed: Timed, pairs:
         step.finish();
         out.approximate = step.approximate;
       }
+    } catch {
+      // Landing must never throw into the click that asked for it.
     } finally {
       resolve();
     }
@@ -247,6 +262,8 @@ export function playArrival(from: StageSide, to: StageSide, timed: Timed, pairs:
     // The picture a transition arrives at: the slide before its entry step.
     applyState(to.tagged, entryState(timed.timeline), opts.w, opts.h, opts.palette ?? null);
     if (tr !== null && opts.reduced !== true) {
+      // A Morph's own `approximate` (the slide left's layout shapes are not
+      // drawn while it plays) is not read: the bar's note is about builds.
       if (tr.kind === "morph" && pairs !== null) moving = playMorph(from, to, pairs, { w: opts.w, h: opts.h, dur: tr.dur, maxMs: opts.maxMs });
       // A Morph that can't be played as one fades, as PowerPoint's own fallback does.
       moving ??= playTransition({ from: from.el, to: to.el, w: opts.w, h: opts.h }, tr.kind === "morph" ? { ...tr, kind: "fade" } : tr, { maxMs: opts.maxMs });
@@ -273,7 +290,9 @@ interface TimedSlide {
   rels?: ReadonlyMap<string, { target: string }>;
 }
 
-/** A deck names Morph somewhere: only then are its slides' shapes listed. */
+/** A slide part names a Morph transition: its shapes, and those of the
+ *  slide shown before it, are listed (a cheap test, so a false hit only
+ *  lists two slides too many). */
 const MORPH_MARK = ":morph";
 
 function shapesOf(sl: TimedSlide, xml: string): MorphShape[] {
@@ -292,8 +311,9 @@ function shapesOf(sl: TimedSlide, xml: string): MorphShape[] {
 export class SlideTimings {
   #parsed = new Map<string, Timed>();
   #extracts = new Map<string, TimingExtract>();
-  /** Each slide's shapes as Morph compares them (R34), kept only for a
-   *  deck that has a Morph: the slide parts themselves are let go. */
+  /** A slide's shapes as Morph compares them (R34), kept only for a slide
+   *  with a Morph and the slide shown before it: the slide parts
+   *  themselves are let go. */
   #shapes = new Map<string, MorphShape[]>();
   #pairs = new Map<string, MorphPairs>();
 
@@ -305,8 +325,17 @@ export class SlideTimings {
     this.#shapes = new Map();
     this.#pairs = new Map();
     for (const sl of slides) if (sl.sourceXml !== undefined) this.#extracts.set(sl.slidePath, extractTiming(sl.sourceXml));
-    if (!slides.some((sl) => sl.sourceXml?.includes(MORPH_MARK) === true)) return;
-    for (const sl of slides) if (sl.sourceXml !== undefined) this.#shapes.set(sl.slidePath, shapesOf(sl, sl.sourceXml));
+    // Only the slides a Morph compares: a deck without one costs nothing,
+    // and one with a Morph on slide 40 reads two slides' shapes, not all.
+    let before: TimedSlide | undefined;
+    for (const sl of slides) {
+      if (sl.sourceXml?.includes(MORPH_MARK) === true) {
+        for (const one of [before, sl]) {
+          if (one?.sourceXml !== undefined && !this.#shapes.has(one.slidePath)) this.#shapes.set(one.slidePath, shapesOf(one, one.sourceXml));
+        }
+      }
+      if (!this.hidden(sl.slidePath)) before = sl;
+    }
   }
 
   /** One slide part redrawn from edited XML. */
@@ -314,7 +343,7 @@ export class SlideTimings {
     this.#parsed.delete(sl.slidePath);
     this.#extracts.set(sl.slidePath, extractTiming(xml));
     this.#pairs = new Map();
-    if (this.#shapes.size > 0 || xml.includes(MORPH_MARK)) this.#shapes.set(sl.slidePath, shapesOf(sl, xml));
+    if (this.#shapes.has(sl.slidePath) || xml.includes(MORPH_MARK)) this.#shapes.set(sl.slidePath, shapesOf(sl, xml));
   }
 
   /** Morph's pairs from slide `prev` to slide `cur`; null when either
@@ -324,7 +353,7 @@ export class SlideTimings {
     const a = this.#shapes.get(prev.slidePath);
     const b = this.#shapes.get(cur.slidePath);
     if (a === undefined || b === undefined) return null;
-    const key = `${prev.slidePath}\n${cur.slidePath}`;
+    const key = JSON.stringify([prev.slidePath, cur.slidePath]);
     let got = this.#pairs.get(key);
     if (got === undefined) this.#pairs.set(key, (got = morphPairs(a, b)));
     // A slide past R34's caps, or unreadable, has no pairs to play by.

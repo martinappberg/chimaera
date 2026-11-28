@@ -288,6 +288,20 @@ describe("a click onto another slide (playArrival)", () => {
     expect(play.playStep).toHaveBeenCalledTimes(2);
   });
 
+  it("an entry step that throws still ends the arrival, and a landing that throws still ends the playing", async () => {
+    vi.mocked(play.playStep).mockImplementationOnce(() => {
+      throw new Error("no");
+    });
+    const p = playArrival(side(), side(), timedWith(tr()), null, opts);
+    moving.land();
+    await p.finished;
+    const m = new StageMotion();
+    m.started({ p: { finished: new Promise<void>(() => {}), finish: () => { throw new Error("no"); }, approximate: false }, slide: 0, build: 1, tagged: tagged(), gen: "1:0" }, () => {});
+    expect(() => m.stop()).toThrow();
+    expect(m.animating).toBe(false);
+    expect(m.playing).toBeNull();
+  });
+
   it("a player that throws never leaves the slide half-way", async () => {
     vi.mocked(transition.playTransition).mockImplementationOnce(() => {
       throw new Error("no");
@@ -320,5 +334,23 @@ describe("a deck's Morph pairs", () => {
     // A slide redrawn from edited XML is listed again.
     t.replace(deck[1]!, slide(sp(7, 500) + sp(8, 900), true));
     expect(t.morph(deck[0], deck[1])!.arrive).toEqual(["8"]);
+  });
+
+  it("are listed for a Morph slide and the slide shown before it, a hidden one between skipped, and for no other", () => {
+    const t = new SlideTimings();
+    const hidden = slide(sp(5, 0), false).replace("<p:sld ", '<p:sld show="0" ');
+    const deck = [
+      { slidePath: "a", sourceXml: slide(sp(1, 0), false) },
+      { slidePath: "b", sourceXml: slide(sp(2, 0), false) },
+      { slidePath: "h", sourceXml: hidden },
+      { slidePath: "c", sourceXml: slide(sp(3, 500), true) },
+      { slidePath: "d", sourceXml: slide(sp(4, 0), false) },
+    ];
+    t.reset(deck);
+    expect(t.morph(deck[1], deck[3])!.pairs).toEqual([{ from: "2", to: "3", by: "look" }]);
+    // Neither the hidden slide nor a slide no Morph compares was read.
+    expect(t.morph(deck[2], deck[3])).toBeNull();
+    expect(t.morph(deck[0], deck[1])).toBeNull();
+    expect(t.morph(deck[3], deck[4])).toBeNull();
   });
 });

@@ -35,10 +35,10 @@ import { decodeEntities, scan, type XmlEl } from "./pptxXml";
 
 const XML_NAMED: ReadonlySet<string> = new Set(["amp", "lt", "gt", "quot", "apos"]);
 
-/** References decoded (R1): `decodeEntities` looks a named reference up
- *  with `in` on a plain object, so `&constructor;` would decode to a
- *  built-in's source text; such a name is kept as written, as every other
- *  unknown name is. */
+/** References decoded (R1, R23a): a name an object inherits
+ *  (`&constructor;`) is kept as written, as every other unknown name is.
+ *  `decodeEntities` holds that by itself now; this guard stays so the
+ *  contract's text never depends on that module's lookup. */
 export function decodeRefs(raw: string): string {
   if (!raw.includes("&")) return raw;
   return decodeEntities(raw.replace(/&([^;&]*);/g, (m, n: string) => (n.startsWith("#") || XML_NAMED.has(n) || !(n in Object.prototype) ? m : `&amp;${n};`)));

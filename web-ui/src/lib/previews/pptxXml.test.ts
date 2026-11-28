@@ -235,4 +235,20 @@ describe("references", () => {
     // A name is the file's: one that an object inherits must find nothing.
     expect(decodeEntities("&constructor; &__proto__; &toString; &nbsp;")).toBe("&constructor; &__proto__; &toString; &nbsp;");
   });
+
+  it("reads a numeric reference strictly, whatever its length", () => {
+    expect(decodeEntities("&#x1F600;&#128512;")).toBe("\u{1F600}\u{1F600}");
+    expect(decodeEntities(`&#${"0".repeat(500)}65;`)).toBe("A");
+    // Not references: no digits, a stray character, past the last code point, no `;`.
+    for (const raw of ["&#;", "&#x;", "&#65a;", "&#x41g;", "&# 65;", "&#-65;", "&#1114112;", `&#${"9".repeat(400)};`, "&#65", "&amp", "&"]) expect(decodeEntities(raw)).toBe(raw);
+  });
+
+  it("takes time in proportion to the text, however many bare ampersands it holds", () => {
+    // Each `&` was once searched to the end of the text for its `;`: 800,000 of them took 10 s.
+    const raw = "&a".repeat(800_000);
+    const t0 = performance.now();
+    expect(decodeEntities(raw)).toBe(raw);
+    expect(decodeEntities(raw + ";").length).toBe(raw.length + 1);
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
 });

@@ -568,7 +568,14 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
   };
   try {
     const view = (side: MorphSide): MorphView[] =>
-      Array.from(side.tagged.shapes, ([id, s]) => ({ id, shown: s.el.parentElement === side.el && shownEl(s.el), sig: drawingSig(s.el) }));
+      Array.from(side.tagged.shapes, ([id, s]) => ({
+        id,
+        shown: s.el.parentElement === side.el && shownEl(s.el),
+        // Read only for a pair by `!!` name: a slide of thousands of shapes is not walked for it.
+        get sig() {
+          return drawingSig(s.el);
+        },
+      }));
     const plan = planMorph(view(from), view(to), pairs);
     if (plan === null) return null;
     const timing: KeyframeAnimationOptions = { duration: dur, fill: "both", easing: MORPH_EASING };
