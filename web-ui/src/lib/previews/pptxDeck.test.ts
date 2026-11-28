@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { NOTES_PART_MAX, readNotesParts, type NotesSlideRef } from "./pptxDeck";
+import { isOwnerFile, NOTES_PART_MAX, readNotesParts, type NotesSlideRef } from "./pptxDeck";
 
 const NOTES_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
 
@@ -74,5 +74,20 @@ describe("speaker notes stay bounded", () => {
     expect(xml[0]?.length).toBe(NOTES_PART_MAX);
     expect(xml[1]).toBeNull();
     expect([...skipped]).toEqual([1]);
+  });
+});
+
+describe("PowerPoint's owner file", () => {
+  it("is the prefix and the deck's name, whichever way Unicode spells its accents", () => {
+    const prefix = "~" + "$";
+    const composed = "Résumé talk.pptx";
+    const decomposed = "Résumé talk.pptx";
+    expect(composed).not.toBe(decomposed);
+    expect(isOwnerFile(prefix + composed, composed)).toBe(true);
+    // macOS lists the name decomposed; the view holds it composed (and the reverse).
+    expect(isOwnerFile(prefix + decomposed, composed)).toBe(true);
+    expect(isOwnerFile(prefix + composed, decomposed)).toBe(true);
+    expect(isOwnerFile(composed, composed)).toBe(false);
+    expect(isOwnerFile(prefix + "Other talk.pptx", composed)).toBe(false);
   });
 });

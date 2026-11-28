@@ -46,7 +46,7 @@
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { loadDeck, loadNotes, type Deck } from "./pptxDeck";
+  import { isOwnerFile, loadDeck, loadNotes, type Deck } from "./pptxDeck";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
   import { syncName } from "./show/showSync";
@@ -921,7 +921,7 @@
   async function checkLock(): Promise<void> {
     try {
       const listing = await fsList(dirname(path), true);
-      lockedBy = listing.entries.some((e) => e.name === `~$${basename(path)}`);
+      lockedBy = listing.entries.some((e) => isOwnerFile(e.name, basename(path)));
     } catch {
       lockedBy = false;
     }
