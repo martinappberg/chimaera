@@ -2,9 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   ARRIVE_FROM,
   fadeFrames,
+  HOLD_MS,
+  holdAt,
+  holdFrames,
   LEAVE_BY,
   MORPH_EASING,
   MORPH_PLAY_CAPS,
+  morphKeyframes,
   morphClock,
   pathFrames,
   planMorph,
@@ -243,6 +247,50 @@ describe("fadeFrames", () => {
     // The last frame of anything that stays is its own opacity.
     expect(fadeFrames("in", 0.5).at(-1)).toEqual({ offset: 1, opacity: 0.5 });
     expect(fadeFrames("out", Number.NaN)[0]).toEqual({ offset: 0, opacity: 1 });
+  });
+});
+
+describe("holdFrames", () => {
+  it("reaches the last values at h and holds them, the offsets in between scaled", () => {
+    expect(holdFrames([{ opacity: 1 }, { offset: 1 / 3, opacity: 0 }, { opacity: 0.5 }], 0.9)).toEqual([
+      { opacity: 1, offset: 0 },
+      { opacity: 0, offset: 0.3 },
+      { opacity: 0.5, offset: 0.9 },
+      { opacity: 0.5, offset: 1 },
+    ]);
+  });
+
+  it("switches what `end` names at h, and only for the hold", () => {
+    expect(holdFrames([{ mixBlendMode: "plus-lighter", opacity: 0 }, { mixBlendMode: "plus-lighter", opacity: 1 }], 0.99, { mixBlendMode: "normal" })).toEqual([
+      { mixBlendMode: "plus-lighter", opacity: 0, offset: 0 },
+      { mixBlendMode: "plus-lighter", opacity: 1, offset: 0.99 },
+      { mixBlendMode: "normal", opacity: 1, offset: 0.99 },
+      { mixBlendMode: "normal", opacity: 1, offset: 1 },
+    ]);
+    expect(holdFrames([], 0.9)).toEqual([]);
+  });
+});
+
+describe("morphKeyframes", () => {
+  it("moves opacity and translate onto the properties the element reads", () => {
+    expect(morphKeyframes([{ offset: 0, opacity: 0.5, translate: "3px -4px", left: "1px" }, { offset: 1, opacity: 1, translate: "none" }])).toEqual([
+      { offset: 0, left: "1px", "--pptx-mo": "0.5", "--pptx-mx": "3", "--pptx-my": "-4" },
+      { offset: 1, "--pptx-mo": "1", "--pptx-mx": "0", "--pptx-my": "0" },
+    ]);
+    expect(morphKeyframes([{ translate: "7px" }])).toEqual([{ "--pptx-mx": "7", "--pptx-my": "0" }]);
+  });
+});
+
+describe("holdAt", () => {
+  it("holds at least the last HOLD_MS, reaching the end at most 0.01 % sooner (10 % for a Morph of a few ms)", () => {
+    for (const dur of [500, 1500, 2000, 4000, 20000]) {
+      const h = holdAt(dur);
+      expect(h).toBeLessThanOrEqual(0.9999);
+      expect(morphClock(1 - HOLD_MS / dur)).toBeGreaterThanOrEqual(h);
+    }
+    expect(holdAt(2000)).toBe(0.9999);
+    expect(holdAt(5)).toBe(0.9);
+    expect(holdAt(Number.NaN)).toBe(0.9);
   });
 });
 

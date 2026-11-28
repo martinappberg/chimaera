@@ -79,6 +79,101 @@ export const MORPH_PLAY_CAPS = {
   repaint: 64,
 } as const;
 
+/**
+ * How long, at least, every animation stands on its exact landed values
+ * before the landing, ms. WebKit draws a shape's text through another path
+ * when it stands a hair off a right angle (a resting shape turned
+ * 0.00001deg more moves its label a device px: 378 px of `v5-m3`'s `Turn`
+ * label differ, measured in a WKWebView), and the clock's last frames stand
+ * that hair off (it overshoots 1 by less than 0.001 before it ends): so the
+ * last frames would differ from the landed picture. The values reach the
+ * end at p = `holdAt(dur)` instead of 1 (at most 0.01 % sooner, or one
+ * frame's worth of a short Morph) and hold.
+ */
+export const HOLD_MS = 20;
+
+/** The p at which every animation stands on its landed values (`HOLD_MS`). */
+export function holdAt(dur: number): number {
+  const h = Math.min(0.9999, morphClock(1 - HOLD_MS / dur));
+  return Number.isFinite(h) ? Math.max(0.9, h) : 0.9999;
+}
+
+/**
+ * Keyframes reaching their last values at `h` and holding them to the end.
+ * `end` overrides values for the hold alone (a cross-fade's blend mode and
+ * isolation, which change how WebKit draws a shape's edge row even at
+ * their final values: they go back to the element's own there).
+ */
+export function holdFrames(frames: readonly Keyframe[], h: number, end?: Keyframe): Keyframe[] {
+  const n = frames.length;
+  if (n === 0) return [];
+  const at = frames.map((f, i) => (typeof f.offset === "number" ? f.offset : n === 1 ? 1 : i / (n - 1)));
+  const out: Keyframe[] = frames.map((f, i) => ({ ...f, offset: at[i]! * h }));
+  const last = { ...frames[n - 1]! };
+  delete last.offset;
+  if (end !== undefined) out.push({ ...last, ...end, offset: h });
+  out.push({ ...last, ...end, offset: 1 });
+  return out;
+}
+
+/**
+ * Opacity and `translate` play through registered custom properties that
+ * the element's own `opacity` and `translate` read, as V4's grows and turns
+ * do through `--pptx-sx`/`--pptx-turn`. Played on the properties themselves
+ * the engine runs them on the compositor, and WebKit draws a turned element
+ * in a layer of its own differently from the slide at rest: the corpus
+ * deck's `!!Hero` (45 degrees) at its final values with a paused
+ * `translate` or `opacity` animation on it differs from the landed picture
+ * in 1,399 px (max 95, its label and outline); with the same animation on
+ * a custom property, 0 (WKWebView window captures). The offsets are
+ * numbers of px, the unit put on where `translate` reads them: WebKit
+ * zooms a registered `<length>` once when it computes it and again where
+ * it is used, so under the show's `zoom` fit the shape went twice as far.
+ */
+const MORPH_PROPS = [
+  ["--pptx-mo", "<number>", "1"],
+  ["--pptx-mx", "<number>", "0"],
+  ["--pptx-my", "<number>", "0"],
+] as const;
+let morphReady: boolean | null = null;
+
+function morphProps(): boolean {
+  if (morphReady !== null) return morphReady;
+  if (typeof CSS === "undefined" || typeof CSS.registerProperty !== "function") return (morphReady = false);
+  let ok = true;
+  for (const [name, syntax, initialValue] of MORPH_PROPS) {
+    try {
+      CSS.registerProperty({ name, syntax, inherits: false, initialValue });
+    } catch (e) {
+      // Registered already (a second copy of this module): the same definition.
+      if (!(e instanceof DOMException && e.name === "InvalidModificationError")) ok = false;
+    }
+  }
+  return (morphReady = ok);
+}
+
+/** What an element's `translate` reads while `playMorph` plays it. */
+export const MORPH_TRANSLATE = "calc(var(--pptx-mx) * 1px) calc(var(--pptx-my) * 1px)";
+
+/** Keyframes with `opacity` and `translate` (px) moved onto the custom
+ *  properties `playMorph` plays them through (`none` is 0 0). */
+export function morphKeyframes(frames: readonly Keyframe[]): Keyframe[] {
+  return frames.map(({ opacity, translate, ...f }) => {
+    const out: Keyframe = { ...f };
+    if (opacity !== undefined && opacity !== null) out["--pptx-mo"] = String(opacity);
+    if (translate !== undefined && translate !== null) {
+      const [x = "0px", y = "0px"] = String(translate) === "none" ? [] : String(translate).trim().split(/\s+/);
+      const n = (v: string) => {
+        const k = Number.parseFloat(v);
+        return String(Number.isFinite(k) ? k : 0);
+      };
+      out["--pptx-mx"] = n(x);
+      out["--pptx-my"] = n(y);
+    }
+    return out;
+  });
+}
+
 /** p at `tau` (0–1 of the duration): the clock `MORPH_EASING` plays. */
 export function morphClock(tau: number): number {
   if (!(tau > 0)) return 0;
@@ -479,9 +574,17 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
     const timing: KeyframeAnimationOptions = { duration: dur, fill: "both", easing: MORPH_EASING };
     const painted = paintedProps();
     let copies = 0;
-    const animate = (el: Styled, frames: Keyframe[]): void => {
+    const h = holdAt(dur);
+    const viaProps = morphProps();
+    const animate = (el: Styled, frames: Keyframe[], end?: Keyframe): void => {
       if (anims.length >= MORPH_PLAY_CAPS.animations) throw new Error("morph: past the animation cap");
-      anims.push(el.animate(frames, timing));
+      let list = holdFrames(frames, h, end);
+      if (viaProps) {
+        if (list.some((f) => f.opacity !== undefined)) kept.style(el, "opacity", "var(--pptx-mo)");
+        if (list.some((f) => f.translate !== undefined)) kept.style(el, "translate", MORPH_TRANSLATE);
+        list = morphKeyframes(list);
+      }
+      anims.push(el.animate(list, timing));
     };
     const copy = (el: HTMLElement): HTMLElement => {
       if (++copies > MORPH_PLAY_CAPS.copies || el.getElementsByTagName("*").length > MORPH_PLAY_CAPS.copyNodes) throw new Error("morph: past the copy cap");
@@ -501,6 +604,9 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
     };
     // The first incoming shape drawn on the slide: what leaves from below every incoming shape goes before it.
     const firstTo = Array.from(to.tagged.shapes.values()).find((s) => s.el.parentElement === to.el)?.el ?? null;
+
+    /** A box-mode shape's drawn parts → the stretched copy's, which a colour blend plays on too. */
+    const stretched = new Map<SVGElement, SVGElement>();
 
     /** Play an element along a pair's path (`self`: the element is the
      *  incoming shape's own, whose inline values are kept and put back). */
@@ -525,23 +631,34 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
       }
       animate(el, list);
       if (mode === "box") {
-        // The drawing stretches to the box, its outlines at their width.
+        // The drawing stretches to the box, its outlines at their width:
+        // drawn by a copy of each SVG (`preserveAspectRatio="none"`), the
+        // element's own SVG hidden under it. In the hold the two swap, so the
+        // last frames are the SVG as it rests: an attribute can't be animated
+        // back, and `none` alone on a resting line (its view box a float
+        // digit off its size) moves 145 px of it in WebKit.
         for (const svg of Array.from(el.children).filter((c): c is SVGSVGElement => c.tagName.toLowerCase() === "svg")) {
-          if (self) kept.attr(svg, "preserveAspectRatio", "none");
-          else svg.setAttribute("preserveAspectRatio", "none");
-          animate(svg, [
-            { width: "100%", height: "100%" },
-            { width: "100%", height: "100%" },
-          ]);
-          for (const s of drawnShapes(svg)) {
+          const wide = svg.cloneNode(true) as SVGSVGElement;
+          wide.setAttribute("preserveAspectRatio", "none");
+          wide.setAttribute("aria-hidden", "true");
+          svg.after(wide);
+          added.push(wide);
+          animate(
+            wide,
+            [
+              { width: "100%", height: "100%", opacity: 1 },
+              { width: "100%", height: "100%", opacity: 1 },
+            ],
+            { opacity: 0 },
+          );
+          animate(svg, [{ opacity: 0 }, { opacity: 0 }], { opacity: opacityOf(svg) });
+          const own = drawnShapes(svg);
+          const theirs = drawnShapes(wide);
+          if (own.length === theirs.length) own.forEach((s, i) => stretched.set(s, theirs[i]!));
+          for (const s of theirs) {
             const cs = getComputedStyle(s);
             if (cs.stroke === "none" || cs.stroke === "") continue;
-            // An outline keeps its width while its drawing stretches (the
-            // film's line). At the box's own size the stretch is none and
-            // the stroke is drawn as without it (measured: the last frame's
-            // line is the landed one under the show's `zoom`).
-            const f = { vectorEffect: "non-scaling-stroke" } as Keyframe;
-            animate(s, [f, { ...f }]);
+            animate(s, [{ vectorEffect: "non-scaling-stroke" } as Keyframe, { vectorEffect: "non-scaling-stroke" } as Keyframe]);
           }
         }
       } else {
@@ -550,7 +667,7 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
         for (const f of Array.from(el.querySelectorAll<SVGElement>("[filter]"))) {
           if (++n > MORPH_PLAY_CAPS.repaint) break;
           const o = opacityOf(f);
-          anims.push(f.animate([{ opacity: o }, { opacity: o * 0.9999 }, { opacity: o }], { duration: dur, easing: "linear" }));
+          animate(f, [{ opacity: o }, { opacity: o * 0.9999 }, { opacity: o }]);
         }
       }
     };
@@ -587,13 +704,17 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
       b.insertBefore(c, b.firstChild);
       added.push(c);
       animate(c, fadeFrames("out", opacityOf(a)));
-      animate(b, [{ isolation: "isolate" }, { isolation: "isolate" }]);
+      animate(b, [{ isolation: "isolate" }, { isolation: "isolate" }], { isolation: "auto" });
       for (const e of drawn) {
         const o = opacityOf(e);
-        animate(e, [
-          { mixBlendMode: "plus-lighter", opacity: 0 },
-          { mixBlendMode: "plus-lighter", opacity: o },
-        ]);
+        animate(
+          e,
+          [
+            { mixBlendMode: "plus-lighter", opacity: 0 },
+            { mixBlendMode: "plus-lighter", opacity: o },
+          ],
+          { mixBlendMode: "normal" },
+        );
       }
       if (!same && aText !== null) {
         // The outgoing words keep their own layout (its box's size), stretched with the rest.
@@ -651,12 +772,12 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
         if (additive()) {
           const group = document.createElement("div");
           group.setAttribute("aria-hidden", "true");
-          group.style.setProperty("isolation", "isolate");
           b.before(group);
           added.push(group);
           group.append(c, b);
           grouped.push({ el: b, group });
-          animate(b, [{ mixBlendMode: "plus-lighter" }, { mixBlendMode: "plus-lighter" }]);
+          animate(group, [{ isolation: "isolate" }, { isolation: "isolate" }], { isolation: "auto" });
+          animate(b, [{ mixBlendMode: "plus-lighter" }, { mixBlendMode: "plus-lighter" }], { mixBlendMode: "normal" });
         } else {
           to.el.insertBefore(c, b);
           added.push(c);
@@ -682,7 +803,11 @@ export function playMorph(from: MorphSide, to: MorphSide, pairs: MorphPairs, opt
           const [ca, cb] = [getComputedStyle(s), getComputedStyle(t)];
           for (const prop of ["fill", "stroke"] as const) {
             const [x, y] = [ca.getPropertyValue(prop), cb.getPropertyValue(prop)];
-            if (x !== y && isColor(x) && isColor(y)) animate(t, [{ [prop]: x }, { [prop]: y }]);
+            if (x !== y && isColor(x) && isColor(y)) {
+              animate(t, [{ [prop]: x }, { [prop]: y }]);
+              const w = stretched.get(t);
+              if (w !== undefined) animate(w, [{ [prop]: x }, { [prop]: y }]);
+            }
           }
         });
       } else approximate = true;
