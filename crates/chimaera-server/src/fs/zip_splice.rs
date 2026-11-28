@@ -339,6 +339,20 @@ fn find_eocd<R: Read + Seek>(r: &mut R, len: u64) -> Result<(u64, Vec<u8>), Spli
 
 /// Parse and validate the archive in `r` (whose length is `len`).
 pub(crate) fn read_archive<R: Read + Seek>(r: &mut R, len: u64) -> Result<Archive, SpliceError> {
+    read_archive_within(r, len, usize::MAX)
+}
+
+/// [`read_archive`], refused before the central directory is read or a
+/// record is copied when the end record counts more than `max_entries`.
+/// Whatever the count, what it holds is bounded by
+/// [`MAX_CENTRAL_DIR_BYTES`]: the directory read whole, a copy of each
+/// record, and each name once more while duplicates are sought (about three
+/// times the directory, plus a small allocation per entry).
+pub(crate) fn read_archive_within<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    max_entries: usize,
+) -> Result<Archive, SpliceError> {
     let (eocd_offset, eocd) = find_eocd(r, len)?;
     if eocd_offset >= 20 {
         let mut locator = [0u8; 4];
@@ -361,6 +375,11 @@ pub(crate) fn read_archive<R: Read + Seek>(r: &mut R, len: u64) -> Result<Archiv
     }
     if disk != 0 || cd_disk != 0 || on_disk != total {
         return refuse("multi-disk archives are not supported");
+    }
+    if usize::from(total) > max_entries {
+        return refuse(format!(
+            "{total} parts, more than the {max_entries} it may have here"
+        ));
     }
     let (cd_offset, cd_size) = (u64::from(cd_offset), u64::from(cd_size));
     if cd_offset + cd_size != eocd_offset {
@@ -985,6 +1004,114 @@ fn splice_within<R: Read + Seek, W: Write>(
     out.put(&eocd)?;
     out.inner.flush()?;
     Ok(())
+}
+
+/// One part as the central directory describes it, for a reader that lists
+/// or reads parts without editing ([`read_part`]).
+pub(crate) struct PartMeta<'a> {
+    pub(crate) name: &'a [u8],
+    /// Uncompressed size, as declared.
+    pub(crate) size: u32,
+    pub(crate) crc32: u32,
+}
+
+impl Archive {
+    /// Every part in central-directory order (the package's own order).
+    pub(crate) fn parts(&self) -> impl Iterator<Item = PartMeta<'_>> {
+        self.entries.iter().map(|e| PartMeta {
+            name: e.name(),
+            size: u32_at(&e.central, 24),
+            crc32: u32_at(&e.central, 16),
+        })
+    }
+
+    /// How many parts the archive has.
+    #[cfg(test)]
+    pub(crate) fn part_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The index of the part named `name` (byte for byte), if any.
+    pub(crate) fn find(&self, name: &[u8]) -> Option<usize> {
+        self.entries.iter().position(|e| e.name() == name)
+    }
+}
+
+const METHOD_STORED: u16 = 0;
+
+/// The uncompressed bytes of part `index` from `offset`, at most `max`, and
+/// whether more follow (cut at `max`). Stored and deflated parts only;
+/// anything else is refused. Inflation stops at the declared size: a part
+/// that would inflate past it (a lying header) is refused, as is one that
+/// ends short of it, and a part read to its end must match its declared
+/// CRC-32 (the bytes skipped to reach `offset` count). Memory stays at `max`
+/// plus the inflater's window; skipped bytes are inflated and dropped, so
+/// the work is bounded by the declared size, which a caller bounds too.
+pub(crate) fn read_part<R: Read + Seek>(
+    r: &mut R,
+    archive: &Archive,
+    index: usize,
+    offset: u64,
+    max: usize,
+) -> Result<(Vec<u8>, bool), SpliceError> {
+    let entry = &archive.entries[index];
+    let shown = String::from_utf8_lossy(entry.name()).into_owned();
+    let method = u16_at(&entry.central, 10);
+    let crc = u32_at(&entry.central, 16);
+    let csize = u64::from(u32_at(&entry.central, 20));
+    let size = u64::from(u32_at(&entry.central, 24));
+    // `read_archive` checked the local header agrees and the data lies
+    // before the central directory.
+    let mut header = [0u8; LOCAL_LEN];
+    read_at(r, entry.local_offset, &mut header)?;
+    let data_start = entry.local_offset
+        + LOCAL_LEN as u64
+        + u64::from(u16_at(&header, 26))
+        + u64::from(u16_at(&header, 28));
+    if data_start + csize > archive.cd_offset {
+        return refuse(format!("{shown}: its data lies outside the archive"));
+    }
+    if offset >= size {
+        return Ok((Vec::new(), false));
+    }
+    r.seek(SeekFrom::Start(data_start))?;
+    let raw = (&mut *r).take(csize);
+    let inner: Box<dyn Read + '_> = match method {
+        METHOD_STORED => {
+            if csize != size {
+                return refuse(format!("{shown}: a stored part whose sizes differ"));
+            }
+            Box::new(raw)
+        }
+        METHOD_DEFLATE => Box::new(flate2::read::DeflateDecoder::new(raw)),
+        other => {
+            let why = format!("{shown}: compressed with method {other}, which is not read");
+            return refuse(format!("{why} (only stored and deflate)"));
+        }
+    };
+    // One byte past the declared size: enough to tell a lying header.
+    let mut data = flate2::CrcReader::new(inner.take(size + 1));
+    let skipped = io::copy(&mut (&mut data).take(offset), &mut io::sink())?;
+    if skipped < offset {
+        return refuse(format!("{shown}: shorter than its declared size"));
+    }
+    let want = (size - offset).min(max as u64);
+    let mut bytes = Vec::with_capacity(want as usize);
+    (&mut data).take(want).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) < want {
+        return refuse(format!("{shown}: shorter than its declared size"));
+    }
+    if offset + want < size {
+        return Ok((bytes, true));
+    }
+    let mut past = [0u8; 1];
+    if data.read(&mut past)? != 0 {
+        return refuse(format!("{shown}: inflates past its declared size"));
+    }
+    if data.crc().sum() != crc {
+        return refuse(format!("{shown}: its CRC-32 does not match its contents"));
+    }
+    Ok((bytes, false))
 }
 
 #[cfg(test)]
@@ -2064,5 +2191,127 @@ mod tests {
             let output = run(&input, replacements).unwrap();
             assert_eq!(sha256_hex(&output), output_hash, "{label}");
         }
+    }
+
+    fn read_one(
+        bytes: &[u8],
+        name: &str,
+        offset: u64,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), SpliceError> {
+        let mut r = Cursor::new(bytes);
+        let archive = read_archive(&mut r, bytes.len() as u64)?;
+        let index = archive.find(name.as_bytes()).expect("the part exists");
+        read_part(&mut r, &archive, index, offset, max)
+    }
+
+    #[test]
+    fn reads_stored_and_deflated_parts_whole_and_in_pieces() {
+        let input = deck(b"");
+        let mut r = Cursor::new(&input[..]);
+        let archive = read_archive(&mut r, input.len() as u64).unwrap();
+        let listed: Vec<(String, u32)> = archive
+            .parts()
+            .map(|p| (String::from_utf8_lossy(p.name).into_owned(), p.size))
+            .collect();
+        assert_eq!(listed[0], ("[Content_Types].xml".to_string(), 8));
+        assert_eq!(archive.part_count(), 4);
+        let big = SLIDE.repeat(50);
+        assert_eq!(
+            read_one(&input, "ppt/slides/slide2.xml", 0, 1 << 20).unwrap(),
+            (big.clone(), false)
+        );
+        assert_eq!(
+            read_one(&input, "[Content_Types].xml", 0, 1 << 20).unwrap(),
+            (b"<Types/>".to_vec(), false)
+        );
+        // Cut at `max`, then the rest from an offset: CRC checked at the end.
+        let (head, more) = read_one(&input, "ppt/slides/slide2.xml", 0, 100).unwrap();
+        assert!(more);
+        assert_eq!(head, big[..100]);
+        let (tail, more) = read_one(&input, "ppt/slides/slide2.xml", 100, 1 << 20).unwrap();
+        assert!(!more);
+        assert_eq!(tail, big[100..]);
+        assert_eq!(
+            read_one(&input, "ppt/slides/slide2.xml", 1 << 30, 10).unwrap(),
+            (Vec::new(), false)
+        );
+        // Data descriptors read the same.
+        let streamed = streamed_deck();
+        assert_eq!(
+            read_one(&streamed, "b.xml", 0, 1024).unwrap().0,
+            b"<b>second</b>"
+        );
+    }
+
+    /// The central record of `name`'s offset in `bytes`.
+    fn central_at(bytes: &[u8], name: &str) -> usize {
+        central_records(bytes)
+            .into_iter()
+            .find(|&at| {
+                let len = usize::from(u16_at(bytes, at + 28));
+                &bytes[at + CENTRAL_LEN..at + CENTRAL_LEN + len] == name.as_bytes()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_a_lying_header_a_bad_crc_and_other_methods() {
+        let name = "ppt/slides/slide2.xml";
+        // Declared smaller than it inflates: never inflated past the claim.
+        let mut lying = deck(b"");
+        let at = central_at(&lying, name);
+        put_u32(&mut lying, at + 24, 10);
+        let why = refusal(read_one(&lying, name, 0, 1 << 20).map(|(b, _)| b));
+        assert!(why.contains("inflates past its declared size"), "{why}");
+        // Declared larger than it is.
+        let mut short = deck(b"");
+        let at = central_at(&short, name);
+        put_u32(&mut short, at + 24, 1 << 20);
+        let why = refusal(read_one(&short, name, 0, 2 << 20).map(|(b, _)| b));
+        assert!(why.contains("shorter than its declared size"), "{why}");
+        // A wrong CRC, read whole.
+        let mut crc = deck(b"");
+        let at = central_at(&crc, name);
+        let was = u32_at(&crc, at + 16);
+        put_u32(&mut crc, at + 16, was ^ 1);
+        let why = refusal(read_one(&crc, name, 0, 1 << 20).map(|(b, _)| b));
+        assert!(why.contains("CRC-32"), "{why}");
+        // Cut before the end: no CRC to check yet.
+        assert!(read_one(&crc, name, 0, 10).unwrap().1);
+        // Another compression method.
+        let mut bzip = deck(b"");
+        let at = central_at(&bzip, name);
+        put_u16(&mut bzip, at + 10, 12);
+        let why = refusal(read_one(&bzip, name, 0, 1 << 20).map(|(b, _)| b));
+        assert!(why.contains("method 12"), "{why}");
+    }
+
+    /// An archive with more entries than a caller allows is refused from
+    /// its end record, before the directory is read: here the directory is
+    /// zeroed, so reading it would answer "malformed" instead.
+    #[test]
+    fn refuses_more_entries_than_allowed_before_reading_the_directory() {
+        let input = deck(b"");
+        let mut r = Cursor::new(&input[..]);
+        assert_eq!(
+            read_archive_within(&mut r, input.len() as u64, 4)
+                .unwrap()
+                .len(),
+            4
+        );
+        let mut blank = input.clone();
+        let first = central_records(&blank)[0];
+        let eocd = blank.len() - EOCD_LEN - "deck comment".len();
+        blank[first..eocd].fill(0);
+        let why = refusal(
+            read_archive_within(&mut Cursor::new(&blank[..]), blank.len() as u64, 3)
+                .map(|_| Vec::new()),
+        );
+        assert!(why.contains("4 parts, more than the 3"), "{why}");
+        let why = refusal(
+            read_archive(&mut Cursor::new(&blank[..]), blank.len() as u64).map(|_| Vec::new()),
+        );
+        assert!(why.contains("malformed"), "{why}");
     }
 }

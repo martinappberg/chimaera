@@ -680,7 +680,13 @@
         "plugins/plugins.lock",
         "web-ui/src/lib/plugins/**",
         "crates/chimaera-plugin-api/**",
-        "crates/chimaera/src/plugin.rs"
+        "crates/chimaera/src/plugin.rs",
+        "crates/chimaera-server/src/tests/plugin_package.rs",
+        "crates/chimaera-server/src/tests/plugin_status.rs",
+        "crates/chimaera-server/src/tests/plugin_holds.rs",
+        "plugins/test-package/**",
+        "plugins/api-0.4/**",
+        "plugins/test-api-0.4/**"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -698,6 +704,7 @@
         "cargo test -p chimaera-server",
         "cargo test -p chimaera",
         "cargo test -p chimaera-plugin-api",
+        "cargo test -p chimaera-server plugin_package",
         "bash scripts/build-plugins.sh",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"

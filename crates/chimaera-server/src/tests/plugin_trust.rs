@@ -695,6 +695,62 @@ async fn a_first_party_plugin_is_verified_and_asks_nothing() {
     );
 }
 
+/// A sandboxed first-party release that starts changing documents asks
+/// like any growth: its digest is not the lock's, so it is not verified, and
+/// the prompt names the write. The running release keeps running.
+#[tokio::test]
+async fn a_first_party_update_that_starts_writing_asks() {
+    let (l, toml, wasm, sums) = locked_release("mycelium");
+    let fake = FakeReleases::start().await;
+    let state = state_for(&fake);
+    fake.publish_with_sums(&l.repo, &l.version, &toml, &wasm, &sums);
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/plugins/mycelium/install",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plugin"]["standing"], "verified");
+    let next = toml
+        .replacen(
+            &format!("version = \"{}\"", l.version),
+            "version = \"9.9.9\"",
+            1,
+        )
+        .replacen("api = \"0.1\"", "api = \"0.5\"", 1)
+        .replacen(
+            "[access]\n",
+            "[access]\nfiles = \"read\"\nwrites = [\"*.pptx\"]\n",
+            1,
+        );
+    fake.publish(&l.repo, "9.9.9", &next, &wasm);
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/plugins/mycelium/update",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let t = &body["trust"];
+    assert_eq!(t["tier"], "sandboxed", "{body}");
+    assert_eq!(t["from_version"], l.version.as_str());
+    assert_ne!(t["caps"], l.caps.as_str());
+    assert_eq!(
+        texts(&t["grown"]),
+        ["Changes *.pptx files in this workspace, never over a newer version on disk"]
+    );
+    assert!(texts(&t["can"]).contains(
+        &"Changes *.pptx files in this workspace, never over a newer version on disk".to_string()
+    ));
+    assert_eq!(
+        link(&state, "mycelium", "current").as_deref(),
+        Some(l.version.as_str())
+    );
+}
+
 /// Only a MISSING trust file grandfathers what is installed. An oversized
 /// or unreadable one fails closed like a corrupt one — nothing it said is
 /// trusted — and boot leaves it as it is.
