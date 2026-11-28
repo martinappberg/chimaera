@@ -1861,9 +1861,10 @@ impl platform::Host for HostState {
             );
         }
         self.current(&app, true)?;
+        // As the plugin names it: `/`-separated on every platform.
         let written = rel
             .to_str()
-            .map(str::to_string)
+            .map(|_| chimaera_core::paths::wire_path(&rel))
             .ok_or_else(|| format!("{}: not UTF-8", rel.display()))?;
         let held = {
             let (app, root, rel) = (app.clone(), root.clone(), rel.clone());

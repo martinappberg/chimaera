@@ -400,8 +400,10 @@ fn plain(c: char) -> bool {
     super::surfaces::plain_char(c, false)
 }
 
+/// A path as a plugin and the Activity dialog read it: `/`-separated on
+/// every platform.
 fn shown(rel: &Path) -> String {
-    rel.display().to_string()
+    chimaera_core::paths::wire_path(rel)
 }
 
 /// `rel` as written, '/'-separated: what `writes` patterns match.
@@ -840,7 +842,7 @@ impl Origin {
     fn shown(&self) -> String {
         match self {
             Origin::Workspace(rel) => shown(rel),
-            Origin::Output(rel) => format!("output:{}", rel.display()),
+            Origin::Output(rel) => format!("output:{}", shown(rel)),
         }
     }
 }
