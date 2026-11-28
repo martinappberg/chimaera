@@ -1,0 +1,44 @@
+{
+  "part": "morph-words.xml",
+  "id": 0,
+  "transition": {
+    "kind": "morph",
+    "dir": null,
+    "dur": 1000,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": "byObject"
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0,
+  "morphPairs": {
+    "from": "before/morph-words.xml",
+    "pairs": [
+      [
+        "2",
+        "2",
+        "kind"
+      ],
+      [
+        "4",
+        "3",
+        "kind"
+      ]
+    ],
+    "leave": [
+      "3",
+      "5"
+    ],
+    "arrive": [
+      "4"
+    ]
+  }
+}

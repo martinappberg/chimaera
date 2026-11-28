@@ -966,7 +966,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   the same each time for a shape, filling at the film's pace; with the file's delays, durations, repeats, auto-reverse and ease in/out. An
   arrival by a click plays the slide's on-entry step first, and "after previous" chains run on
   their own times. A filter the viewer does not draw (the contract lists them in
-  `fixtures/pptx-timing/fallbacks.json`: only `slide`) fades; an entrance or exit
+  `fixtures/pptx-timing/fallbacks.json`, under `filters`: only `slide`) fades; an entrance or exit
   whose values can't be read fades over its duration; an emphasis that can't be read plays
   nothing; the dots' tooltip names each such effect. **Emphasis holds** until the slide is left,
   as in PowerPoint: a build state carries each target's size, turn, opacity and colours
@@ -1028,7 +1028,41 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   its content held in place to the device pixel, so nothing pops in when it lands; a shape wiped
   while it moves, grows or turns in the same click lands where its state says. The next click
   is planned while the show is idle, so a click only starts its animations.
-  Slide transitions aren't played yet, and missing fonts fall back to the system's;
+  **A slide's transition plays** when a click in the show moves on to it: first the transition from
+  the slide left (which keeps the state it was left in until the transition lands), then the new
+  slide's on-entry step (`pptxStage.svelte.ts` `playArrival`). Each kind is drawn as PowerPoint's own
+  exported film shows it (`pptxTransition.ts`; the measurements are in the contract's README):
+  fade (the incoming slide's share on smoothstep), fade through black, cut through black (the
+  old slide for half the time, black for the other half), push in four directions (both slides
+  together, easing in and out evenly), wipe in four directions and split (horizontal or vertical,
+  in or out) with PowerPoint's wide soft edge, cover and uncover in eight directions (only the
+  covering or uncovering slide moves, on the path the film shows, drawn slightly darker while it
+  moves). The duration is the file's (`p14:dur`, else `spd`: R15). `cut` and a slide without a
+  transition change at once. Every other kind (blinds, checkerboard, circle, diamond, plus, box,
+  dissolve, random bars, strips, wedge, wheel, comb, news flash, random, and PowerPoint 2010's and
+  later ones such as reveal, vortex or curtains) plays as a fade over its duration; the contract
+  lists each with its reason (`fallbacks.json`, `transitions`) and the ⓘ in the bar and the dots'
+  tooltip say so on such a slide. **Morph** plays by object (`pptxMorph.ts`): which shapes pair is
+  the contract's R34 (`pptxMorphPairs.ts`, read from the two slide parts as PowerPoint's film pairs
+  them: a `!!` name pairs two shapes whatever they are; otherwise only shapes of the same kind and
+  content pair, the same look first, the nearest among equals; plain names and ids decide
+  nothing). A paired shape moves, resizes, turns the short way and recolours from where the slide
+  left has it (its build state included) to its own place, on PowerPoint's clock (a short ease in,
+  a long ease out), laid out at every size so its text is never stretched; a shape without a
+  partner fades out over the first third or in over the last third, and the background
+  cross-fades. A `!!` pair of two different drawings cross-fades along its path (PowerPoint morphs
+  the outline through in-between shapes); Morph by word and by character play by object, and the
+  bar says so. Past its caps (256 shapes, 1,024 animations, 128 copied drawings), without a pair
+  to move, or on slides past R34's caps, a Morph fades. The same rules hold as for a click: a
+  transition lands on exactly the incoming slide's first state and its last frame is that picture;
+  a click or key while one plays lands it first; back, Home, End, a jump, browsing, edit mode and
+  the presenter's own view never play one (a show window following the presenter does); forward
+  clicks under 400 ms apart and `prefers-reduced-motion` cut; a slide's advance time starts when
+  its transition and last click have landed; leaving the show, a re-read deck, a hidden pane or
+  page and closing the view land it; nothing is left inline and no animation keeps running (every
+  value rides on Web Animations that are cancelled at the landing, and anything added to the
+  stage is removed). Checked in Chrome and in WKWebView.
+  Missing fonts fall back to the system's;
   the ⓘ in the bar says so, and counts shapes that couldn't be drawn. Refused past 100 MB. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.
   A click in the show advances one build, as the clicker would, except on a link in the slide (a

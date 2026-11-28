@@ -1,0 +1,23 @@
+{
+  "part": "transition-orient.xml",
+  "id": 0,
+  "transition": {
+    "kind": "comb",
+    "dir": null,
+    "orient": "vert",
+    "dur": 750,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": null
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0
+}

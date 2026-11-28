@@ -1,0 +1,29 @@
+{
+  "part": "morph-too-many.xml",
+  "id": 0,
+  "transition": {
+    "kind": "morph",
+    "dir": null,
+    "dur": 1000,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": "byObject"
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0,
+  "morphPairs": {
+    "from": "before/morph-too-many.xml",
+    "pairs": [],
+    "leave": [],
+    "arrive": [],
+    "approximate": "too-many-shapes"
+  }
+}

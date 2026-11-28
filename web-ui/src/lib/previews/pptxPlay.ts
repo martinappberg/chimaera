@@ -313,7 +313,7 @@ const SHAPE_TAGS = "path, rect, ellipse, circle, polygon, polyline, line";
 const NOT_DRAWN = "defs, clipPath, mask, pattern, filter, marker, symbol";
 
 /** The drawn (not defining) shapes of the SVGs inside `el`. */
-function drawnShapes(el: Element): SVGElement[] {
+export function drawnShapes(el: Element): SVGElement[] {
   return Array.from(el.querySelectorAll<SVGElement>(`svg ${SHAPE_TAGS.split(", ").join(", svg ")}`)).filter((s) => s.closest(NOT_DRAWN) === null);
 }
 
@@ -1582,7 +1582,7 @@ const PAINTED = [
 ] as const;
 let paintedReady: boolean | null = null;
 
-function paintedProps(): boolean {
+export function paintedProps(): boolean {
   if (paintedReady !== null) return paintedReady;
   if (typeof CSS === "undefined" || typeof CSS.registerProperty !== "function") return (paintedReady = false);
   let ok = true;

@@ -198,7 +198,43 @@ export function applySplices(xml: string, splices: readonly Splice[]): string {
 
 // --- entities -------------------------------------------------------------------
 
-const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+/** XML's five named references, each with its `;`. A list, never an
+ *  object keyed by the file's text: `&constructor;` must find nothing. */
+const NAMED: readonly (readonly [string, string])[] = [
+  ["amp;", "&"],
+  ["lt;", "<"],
+  ["gt;", ">"],
+  ["quot;", '"'],
+  ["apos;", "'"],
+];
+
+/**
+ * The reference that starts at `raw[at]` (an `&`): its character and the
+ * index after its `;`, or null when it is none (the `&` is then text, as
+ * every unknown name is). Reads only the reference's own characters, never
+ * ahead for a `;`: text full of bare `&`s was once searched to its end for
+ * each one, the square of its length.
+ */
+function readRef(raw: string, at: number): { ch: string; end: number } | null {
+  if (raw.charCodeAt(at + 1) !== 35 /* # */) {
+    for (const [name, ch] of NAMED) if (raw.startsWith(name, at + 1)) return { ch, end: at + 1 + name.length };
+    return null;
+  }
+  const next = raw.charCodeAt(at + 2);
+  const hex = next === 120 /* x */ || next === 88; /* X */
+  let j = at + (hex ? 3 : 2);
+  const first = j;
+  let cp = 0;
+  for (; j < raw.length; j++) {
+    const c = raw.charCodeAt(j);
+    const d = c >= 48 && c <= 57 ? c - 48 : hex && c >= 97 && c <= 102 ? c - 87 : hex && c >= 65 && c <= 70 ? c - 55 : -1;
+    if (d < 0) break;
+    // Held just past the last code point: any number of digits stays exact.
+    cp = Math.min(cp * (hex ? 16 : 10) + d, 0x110000);
+  }
+  if (j === first || raw.charCodeAt(j) !== 59 /* ; */ || cp > 0x10ffff) return null;
+  return { ch: String.fromCodePoint(cp), end: j + 1 };
+}
 
 export function decodeEntities(raw: string): string {
   return decodeWithMap(raw).text;
@@ -213,20 +249,11 @@ export function decodeWithMap(raw: string): { text: string; map: number[] } {
   while (i < raw.length) {
     const c = raw[i]!;
     if (c === "&") {
-      const semi = raw.indexOf(";", i);
-      const body = semi < 0 ? "" : raw.slice(i + 1, semi);
-      let ch: string | null = null;
-      if (body.startsWith("#x") || body.startsWith("#X")) {
-        const cp = Number.parseInt(body.slice(2), 16);
-        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) ch = String.fromCodePoint(cp);
-      } else if (body.startsWith("#")) {
-        const cp = Number.parseInt(body.slice(1), 10);
-        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) ch = String.fromCodePoint(cp);
-      } else if (body in NAMED) ch = NAMED[body]!;
-      if (ch !== null) {
-        for (let k = 0; k < ch.length; k++) map.push(i);
-        text += ch;
-        i = semi + 1;
+      const ref = readRef(raw, i);
+      if (ref !== null) {
+        for (let k = 0; k < ref.ch.length; k++) map.push(i);
+        text += ref.ch;
+        i = ref.end;
         continue;
       }
     }

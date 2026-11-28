@@ -1,0 +1,516 @@
+{
+  "deck": "morph-pairs.pptx",
+  "slides": [
+    {
+      "part": "ppt/slides/slide1.xml",
+      "id": 256,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide2.xml",
+      "id": 257,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide1.xml",
+        "pairs": [
+          [
+            "3",
+            "3",
+            "name"
+          ],
+          [
+            "5",
+            "4",
+            "look"
+          ]
+        ],
+        "leave": [
+          "2",
+          "4"
+        ],
+        "arrive": [
+          "2",
+          "5"
+        ]
+      }
+    },
+    {
+      "part": "ppt/slides/slide3.xml",
+      "id": 258,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide4.xml",
+      "id": 259,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide3.xml",
+        "pairs": [
+          [
+            "2",
+            "2",
+            "look"
+          ],
+          [
+            "4",
+            "4",
+            "name"
+          ],
+          [
+            "5",
+            "5",
+            "kind"
+          ]
+        ],
+        "leave": [
+          "3",
+          "6"
+        ],
+        "arrive": [
+          "3",
+          "6"
+        ]
+      }
+    },
+    {
+      "part": "ppt/slides/slide5.xml",
+      "id": 260,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide6.xml",
+      "id": 261,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide5.xml",
+        "pairs": [
+          [
+            "2",
+            "2",
+            "look"
+          ],
+          [
+            "4",
+            "6",
+            "kind"
+          ],
+          [
+            "7",
+            "9",
+            "kind"
+          ],
+          [
+            "8",
+            "10",
+            "look"
+          ]
+        ],
+        "leave": [
+          "3"
+        ],
+        "arrive": [
+          "3"
+        ]
+      }
+    },
+    {
+      "part": "ppt/slides/slide7.xml",
+      "id": 262,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide8.xml",
+      "id": 263,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide7.xml",
+        "pairs": [
+          [
+            "2",
+            "3",
+            "look"
+          ],
+          [
+            "3",
+            "5",
+            "look"
+          ],
+          [
+            "4",
+            "7",
+            "look"
+          ],
+          [
+            "5",
+            "8",
+            "look"
+          ],
+          [
+            "6",
+            "10",
+            "look"
+          ]
+        ],
+        "leave": [],
+        "arrive": [
+          "2",
+          "4",
+          "6",
+          "9",
+          "11"
+        ]
+      }
+    },
+    {
+      "part": "ppt/slides/slide9.xml",
+      "id": 264,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide10.xml",
+      "id": 265,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide9.xml",
+        "pairs": [
+          [
+            "2",
+            "2",
+            "look"
+          ],
+          [
+            "3",
+            "3",
+            "look"
+          ],
+          [
+            "5",
+            "4",
+            "look"
+          ],
+          [
+            "4",
+            "5",
+            "look"
+          ]
+        ],
+        "leave": [],
+        "arrive": []
+      }
+    },
+    {
+      "part": "ppt/slides/slide11.xml",
+      "id": 266,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide12.xml",
+      "id": 267,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide11.xml",
+        "pairs": [
+          [
+            "2",
+            "2",
+            "look"
+          ],
+          [
+            "3",
+            "4",
+            "look"
+          ]
+        ],
+        "leave": [
+          "4"
+        ],
+        "arrive": [
+          "3"
+        ]
+      }
+    },
+    {
+      "part": "ppt/slides/slide13.xml",
+      "id": 268,
+      "transition": {
+        "kind": "cut",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": null
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide14.xml",
+      "id": 269,
+      "transition": null,
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide15.xml",
+      "id": 270,
+      "transition": {
+        "kind": "morph",
+        "dir": null,
+        "dur": 2000,
+        "advanceAfter": 1000,
+        "advanceOnClick": true,
+        "morph": "byObject"
+      },
+      "steps": [
+        []
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        }
+      ],
+      "interactive": 0,
+      "morphPairs": {
+        "from": "ppt/slides/slide13.xml",
+        "pairs": [
+          [
+            "2",
+            "3",
+            "look"
+          ],
+          [
+            "50",
+            "4",
+            "look"
+          ]
+        ],
+        "leave": [],
+        "arrive": [
+          "2",
+          "50"
+        ]
+      }
+    }
+  ]
+}

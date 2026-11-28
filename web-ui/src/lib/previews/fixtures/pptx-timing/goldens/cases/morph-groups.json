@@ -1,0 +1,47 @@
+{
+  "part": "morph-groups.xml",
+  "id": 0,
+  "transition": {
+    "kind": "morph",
+    "dir": null,
+    "dur": 1000,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": "byObject"
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0,
+  "morphPairs": {
+    "from": "before/morph-groups.xml",
+    "pairs": [
+      [
+        "2",
+        "3",
+        "kind"
+      ],
+      [
+        "6",
+        "7",
+        "kind"
+      ]
+    ],
+    "leave": [
+      "4",
+      "8",
+      "10"
+    ],
+    "arrive": [
+      "5",
+      "9",
+      "11"
+    ]
+  }
+}

@@ -152,7 +152,7 @@
       "part": "ppt/slides/slide8.xml",
       "id": 263,
       "transition": {
-        "kind": "other",
+        "kind": "checker",
         "dir": null,
         "dur": 2000,
         "advanceAfter": null,

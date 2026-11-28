@@ -219,3 +219,18 @@ export async function loadNotes(bytes: ArrayBuffer, deck: Deck): Promise<boolean
   deck.notesSkipped = skipped;
   return any;
 }
+
+/** What PowerPoint (and Word, Excel) puts before a file's name for the
+ *  owner file it keeps beside it while the file is open. */
+const OWNER_PREFIX = "~" + "$";
+
+/**
+ * Whether directory entry `entry` is the owner file PowerPoint keeps beside
+ * `deck` while it has it open. Compared after Unicode normalisation: macOS
+ * lists a name with accents decomposed (NFD) while the path a view holds is
+ * usually composed (NFC), so byte for byte the owner file of `Résumé.pptx`
+ * was never found.
+ */
+export function isOwnerFile(entry: string, deck: string): boolean {
+  return entry.normalize("NFC") === (OWNER_PREFIX + deck).normalize("NFC");
+}
