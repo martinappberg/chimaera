@@ -30,15 +30,30 @@
  * shape id is accepted only as 1–10 ASCII digits.
  */
 
+import type { MorphPairs } from "./pptxMorphPairs";
 import { decodeEntities, scan, type XmlEl } from "./pptxXml";
 
-/** An attribute's value as XML gives it (README R23a): each literal tab,
- *  newline or carriage return in the source becomes a space (a CRLF pair
+const XML_NAMED: ReadonlySet<string> = new Set(["amp", "lt", "gt", "quot", "apos"]);
+
+/** References decoded (R1): `decodeEntities` looks a named reference up
+ *  with `in` on a plain object, so `&constructor;` would decode to a
+ *  built-in's source text; such a name is kept as written, as every other
+ *  unknown name is. */
+export function decodeRefs(raw: string): string {
+  if (!raw.includes("&")) return raw;
+  return decodeEntities(raw.replace(/&([^;&]*);/g, (m, n: string) => (n.startsWith("#") || XML_NAMED.has(n) || !(n in Object.prototype) ? m : `&amp;${n};`)));
+}
+
+/** An attribute value's source as XML gives it (README R23a): each
+ *  literal tab, newline or carriage return becomes a space (a CRLF pair
  *  one space) before references are decoded, so `&#10;` stays a newline. */
+export function attrValue(source: string): string {
+  return decodeRefs(source.replace(/\r\n|[\t\n\r]/g, " "));
+}
+
 function attr(xml: string, el: XmlEl, name: string): string | null {
   const a = el.attrs.find((x) => x.qname === name);
-  if (a === undefined) return null;
-  return decodeEntities(xml.slice(a.valueStart, a.valueEnd).replace(/\r\n|[\t\n\r]/g, " "));
+  return a === undefined ? null : attrValue(xml.slice(a.valueStart, a.valueEnd));
 }
 
 /** Most child transforms or attributes a colour may carry, and most `by`
@@ -347,7 +362,7 @@ function truthy(v: string | null): boolean {
 
 /** UTF-8 length of `s`, stopping once it passes `limit` (a lone surrogate
  *  counts 3, as a UTF-8 encoder writes U+FFFD for it). */
-function utf8Over(s: string, start: number, end: number, limit: number): boolean {
+export function utf8Over(s: string, start: number, end: number, limit: number): boolean {
   if (end - start > limit) return true;
   if ((end - start) * 3 <= limit) return false;
   let n = 0;
@@ -378,25 +393,45 @@ function childP(el: XmlEl | undefined, local: string): XmlEl | undefined {
 function childrenP(el: XmlEl | undefined, local: string): XmlEl[] {
   return el === undefined ? [] : el.children.filter((c) => isP(c, local));
 }
-/** An element's text as XML gives it (R23a): a literal CR LF pair or lone
- *  CR is a line feed (XML's end-of-line handling, before anything else),
- *  comments and processing instructions dropped, CDATA sections taken as
- *  written (not decoded), the rest's references decoded; a child element's
- *  tags are dropped and its own text taken in place, as a DOM's
- *  `textContent`. Trimmed of XML whitespace. */
+/** An element's text as XML gives it (R23a), trimmed of XML whitespace
+ *  (a no-break space or U+FEFF is text). */
 function text(xml: string, el: XmlEl): string {
-  // XML's whitespace only (R23a): a no-break space or U+FEFF is text.
-  return innerText(xml, el).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+  return xmlText(xml, el).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
 }
-function innerText(xml: string, el: XmlEl): string {
-  if (el.closeStart <= el.openEnd) return "";
+/** An element's text as XML gives it (R23a), untrimmed: a literal CR LF
+ *  pair or lone CR is a line feed (XML's end-of-line handling, before
+ *  anything else), comments and processing instructions dropped, CDATA
+ *  sections taken as written (not decoded), the rest's references decoded;
+ *  a child element's tags are dropped and its own text taken in place, as
+ *  a DOM's `textContent`. Walked without recursion: a file may nest
+ *  elements as deep as it likes. */
+export function xmlText(xml: string, el: XmlEl): string {
   let out = "";
-  let at = el.openEnd;
-  for (const c of el.children) {
-    out += charData(xml.slice(at, c.start)) + innerText(xml, c);
-    at = c.end;
+  // Each frame: an element and how many of its children are done.
+  const stack: [XmlEl, number][] = [[el, 0]];
+  const at: number[] = [el.openEnd];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!;
+    const [node, done] = top;
+    if (node.closeStart <= node.openEnd) {
+      stack.pop();
+      at.pop();
+      continue;
+    }
+    const child = node.children[done];
+    if (child === undefined) {
+      out += charData(xml.slice(at[at.length - 1]!, node.closeStart));
+      stack.pop();
+      at.pop();
+      continue;
+    }
+    out += charData(xml.slice(at[at.length - 1]!, child.start));
+    at[at.length - 1] = child.end;
+    top[1] = done + 1;
+    stack.push([child, 0]);
+    at.push(child.openEnd);
   }
-  return out + charData(xml.slice(at, el.closeStart));
+  return out;
 }
 function charData(source: string): string {
   const raw = source.replace(/\r\n?/g, "\n");
@@ -404,17 +439,17 @@ function charData(source: string): string {
   const re = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>/g;
   let last = 0;
   for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
-    out += decodeEntities(raw.slice(last, m.index)) + (m[1] ?? "");
+    out += decodeRefs(raw.slice(last, m.index)) + (m[1] ?? "");
     last = m.index + m[0].length;
   }
-  return out + decodeEntities(raw.slice(last));
+  return out + decodeRefs(raw.slice(last));
 }
 /** An attribute by namespace + local name, whatever prefix the part binds. */
 function attrNs(xml: string, el: XmlEl, ns: string, local: string): string | null {
   for (const a of el.attrs) {
     const colon = a.qname.indexOf(":");
     if (colon < 0 || a.qname.slice(colon + 1) !== local) continue;
-    if (el.scope.get(a.qname.slice(0, colon)) === ns) return decodeEntities(xml.slice(a.valueStart, a.valueEnd));
+    if (el.scope.get(a.qname.slice(0, colon)) === ns) return attrValue(xml.slice(a.valueStart, a.valueEnd));
   }
   return null;
 }
@@ -424,7 +459,7 @@ function attrNs(xml: string, el: XmlEl, ns: string, local: string): string | nul
  * of the branch we take: the first `mc:Choice` whose every `Requires` prefix
  * resolves to a namespace we understand, else `mc:Fallback`.
  */
-function resolvedChildren(xml: string, el: XmlEl): XmlEl[] {
+export function resolvedChildren(xml: string, el: XmlEl): XmlEl[] {
   const out: XmlEl[] = [];
   for (const c of el.children) {
     if (c.local !== "AlternateContent" || c.ns !== NS_MC) {
@@ -434,7 +469,8 @@ function resolvedChildren(xml: string, el: XmlEl): XmlEl[] {
     const branch =
       c.children.find((b) => {
         if (b.local !== "Choice" || b.ns !== NS_MC) return false;
-        const req = (attr(xml, b, "Requires") ?? "").split(/\s+/).filter((s) => s !== "");
+        // Prefixes are separated by XML whitespace only (R13).
+        const req = (attr(xml, b, "Requires") ?? "").split(/[ \t\n\r]+/).filter((s) => s !== "");
         return req.length > 0 && req.every((p) => UNDERSTOOD.has(b.scope.get(p) ?? ""));
       }) ?? c.children.find((b) => b.local === "Fallback" && b.ns === NS_MC);
     if (branch !== undefined) out.push(...branch.children);
@@ -1649,11 +1685,24 @@ export interface GoldenSlide {
   steps: GoldenEffect[][];
   states: BuildState[];
   interactive: number;
+  morphPairs?: GoldenMorphPairs;
   approximate?: Approximate;
 }
 
-/** A parsed slide in exactly the golden-file shape (key order included). */
-export function goldenSlide(part: string, id: number, timeline: SlideTimeline): GoldenSlide {
+/** R34 as the golden writes it: `[from id, to id, rule]` in this slide's
+ *  draw order; `approximate` only when a slide was refused. */
+export interface GoldenMorphPairs {
+  from: string;
+  pairs: [string, string, string][];
+  leave: string[];
+  arrive: string[];
+  approximate?: string;
+}
+
+/** A parsed slide in exactly the golden-file shape (key order included).
+ *  `morph`: for a slide whose transition is Morph, the part of the slide
+ *  shown before it and the pairs R34 names between the two. */
+export function goldenSlide(part: string, id: number, timeline: SlideTimeline, morph?: { from: string; pairs: MorphPairs }): GoldenSlide {
   const tr = timeline.transition;
   const out: GoldenSlide = {
     part,
@@ -1691,6 +1740,11 @@ export function goldenSlide(part: string, id: number, timeline: SlideTimeline): 
     states: buildStates(timeline),
     interactive: timeline.interactive.length,
   };
+  if (morph !== undefined) {
+    const m = morph.pairs;
+    out.morphPairs = { from: morph.from, pairs: m.pairs.map((p) => [p.from, p.to, p.by]), leave: m.leave, arrive: m.arrive };
+    if (m.approximate !== undefined) out.morphPairs.approximate = m.approximate;
+  }
   if (timeline.approximate !== null) out.approximate = timeline.approximate;
   return out;
 }

@@ -318,7 +318,7 @@ export class SlideTimings {
   }
 
   /** Morph's pairs from slide `prev` to slide `cur`; null when either
-   *  slide's shapes were never listed (the Morph then fades). */
+   *  slide's shapes were never listed or could not be (the Morph then fades). */
   morph(prev: TimedSlide | undefined, cur: TimedSlide | undefined): MorphPairs | null {
     if (prev === undefined || cur === undefined) return null;
     const a = this.#shapes.get(prev.slidePath);
@@ -327,7 +327,8 @@ export class SlideTimings {
     const key = `${prev.slidePath}\n${cur.slidePath}`;
     let got = this.#pairs.get(key);
     if (got === undefined) this.#pairs.set(key, (got = morphPairs(a, b)));
-    return got;
+    // A slide past R34's caps, or unreadable, has no pairs to play by.
+    return got.approximate === undefined ? got : null;
   }
 
   /** Whether the part's own timing marks it hidden. */

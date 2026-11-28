@@ -10,6 +10,7 @@ import {
   setText,
   setXfrm,
   slideOrder,
+  decodeEntities,
 } from "./pptxXml";
 
 const NS =
@@ -225,5 +226,13 @@ describe("slide order", () => {
     expect(() => reorderSlides(PRES, ["rId2", "rId3"])).toThrow(PptxXmlError);
     expect(() => reorderSlides(PRES, ["rId2", "rId2", "rId3"])).toThrow(PptxXmlError);
     expect(() => reorderSlides(PRES, ["rId2", "rId3", "rId9"])).toThrow(PptxXmlError);
+  });
+});
+
+describe("references", () => {
+  it("decodes XML's five named references and numeric ones, and keeps any other name as written", () => {
+    expect(decodeEntities("a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &#65;&#x42;")).toBe("a & b <c> \"d\" 'e' AB");
+    // A name is the file's: one that an object inherits must find nothing.
+    expect(decodeEntities("&constructor; &__proto__; &toString; &nbsp;")).toBe("&constructor; &__proto__; &toString; &nbsp;");
   });
 });

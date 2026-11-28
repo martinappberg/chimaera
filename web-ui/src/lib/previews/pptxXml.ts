@@ -198,7 +198,14 @@ export function applySplices(xml: string, splices: readonly Splice[]): string {
 
 // --- entities -------------------------------------------------------------------
 
-const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+/** A Map: a reference's name is the file's, so `&constructor;` must find nothing. */
+const NAMED = new Map([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+]);
 
 export function decodeEntities(raw: string): string {
   return decodeWithMap(raw).text;
@@ -222,7 +229,7 @@ export function decodeWithMap(raw: string): { text: string; map: number[] } {
       } else if (body.startsWith("#")) {
         const cp = Number.parseInt(body.slice(1), 10);
         if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) ch = String.fromCodePoint(cp);
-      } else if (body in NAMED) ch = NAMED[body]!;
+      } else ch = NAMED.get(body) ?? null;
       if (ch !== null) {
         for (let k = 0; k < ch.length; k++) map.push(i);
         text += ch;

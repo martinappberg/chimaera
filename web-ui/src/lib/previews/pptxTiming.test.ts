@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
 import { attr, scan, type XmlEl } from "./pptxXml";
+import { morphPairs, morphShapes } from "./pptxMorphPairs";
 import {
   buildStates,
   effectName,
@@ -50,33 +51,61 @@ const listed = (dir: string, ext: string) =>
     .map((n) => n.slice(0, -ext.length))
     .sort();
 const DECKS = listed("decks/", ".pptx");
+/** `cases/before/x.xml` is the slide shown before case `x` (R34), not a case. */
 const CASES = listed("cases/", ".xml");
 
 function children(el: XmlEl, local: string): XmlEl[] {
   return el.children.filter((c) => c.local === local);
 }
 
-/** The deck's slides in show order: part path and `p:sldId@id`. */
-async function deckSlides(zip: JSZip): Promise<{ part: string; id: number; xml: string }[]> {
+interface DeckSlide {
+  part: string;
+  id: number;
+  xml: string;
+  /** The slide part's relationships: id → target as written. */
+  rels: Map<string, string>;
+}
+
+/** A relationships part's id → target, as written. */
+function relsOf(xml: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const rel of children(scan(xml), "Relationship")) out.set(attr(xml, rel, "Id") ?? "", attr(xml, rel, "Target") ?? "");
+  return out;
+}
+
+/** The deck's slides in presentation order: part path, `p:sldId@id`, XML, relationships. */
+async function deckSlides(zip: JSZip): Promise<DeckSlide[]> {
   const presXml = await zip.file("ppt/presentation.xml")!.async("string");
-  const relsXml = await zip.file("ppt/_rels/presentation.xml.rels")!.async("string");
   const targets = new Map<string, string>();
-  for (const rel of children(scan(relsXml), "Relationship")) {
-    const target = attr(relsXml, rel, "Target") ?? "";
-    targets.set(attr(relsXml, rel, "Id") ?? "", target.startsWith("/") ? target.slice(1) : `ppt/${target}`);
+  for (const [id, target] of relsOf(await zip.file("ppt/_rels/presentation.xml.rels")!.async("string"))) {
+    targets.set(id, target.startsWith("/") ? target.slice(1) : `ppt/${target}`);
   }
   const lst = children(scan(presXml), "sldIdLst")[0];
-  const out: { part: string; id: number; xml: string }[] = [];
+  const out: DeckSlide[] = [];
   for (const s of lst === undefined ? [] : children(lst, "sldId")) {
     const part = targets.get(attr(presXml, s, "r:id") ?? "")!;
-    out.push({ part, id: Number(attr(presXml, s, "id")), xml: await zip.file(part)!.async("string") });
+    const relsFile = zip.file(part.replace(/([^/]+)$/, "_rels/$1.rels"));
+    const rels = relsFile === null ? new Map<string, string>() : relsOf(await relsFile.async("string"));
+    out.push({ part, id: Number(attr(presXml, s, "id")), xml: await zip.file(part)!.async("string"), rels });
   }
   return out;
 }
 
+/** R34's pairs for a Morph slide, against the slide shown before it. */
+function morphOf(tl: SlideTimeline, before: { part: string; xml: string; rels?: Map<string, string> } | undefined, xml: string, rels?: Map<string, string>) {
+  if (tl.transition?.kind !== "morph" || before === undefined) return undefined;
+  return { from: before.part, pairs: morphPairs(morphShapes(before.xml, before.rels), morphShapes(xml, rels)) };
+}
+
 async function deckGolden(name: string): Promise<{ deck: string; slides: GoldenSlide[] }> {
   const zip = await JSZip.loadAsync(fs.readFileSync(new URL(`decks/${name}.pptx`, CORPUS)));
-  const slides = (await deckSlides(zip)).map((s) => goldenSlide(s.part, s.id, parseTimeline(s.xml)));
+  const all = await deckSlides(zip);
+  const slides = all.map((s, i) => {
+    const tl = parseTimeline(s.xml);
+    // The slide shown before: the nearest earlier one not hidden.
+    const before = all.slice(0, i).findLast((b) => !extractTiming(b.xml).hidden);
+    return goldenSlide(s.part, s.id, tl, morphOf(tl, before, s.xml, s.rels));
+  });
   return { deck: `${name}.pptx`, slides };
 }
 
@@ -85,7 +114,10 @@ function caseXml(name: string): string {
 }
 
 function caseGolden(name: string): GoldenSlide {
-  return goldenSlide(`${name}.xml`, 0, parseTimeline(caseXml(name)));
+  const xml = caseXml(name);
+  const tl = parseTimeline(xml);
+  const before = fs.existsSync(new URL(`cases/before/${name}.xml`, CORPUS)) ? { part: `before/${name}.xml`, xml: caseXml(`before/${name}`) } : undefined;
+  return goldenSlide(`${name}.xml`, 0, tl, morphOf(tl, before, xml));
 }
 
 async function slideOf(deck: string, n: number): Promise<SlideTimeline> {
@@ -249,6 +281,37 @@ describe("parseTimeline on the corpus", () => {
     expect(options).toEqual(["byObject", "byWord", "byChar"]);
   });
 
+  it("reads the kinds PowerPoint writes beyond the first deck: diagonals, splits, cut through black, box, and a p14 reveal as other (transition-kinds)", async () => {
+    const got = [];
+    for (let n = 2; n <= 13; n++) {
+      const t = (await slideOf("transition-kinds", n)).transition!;
+      got.push([t.kind, t.dir, t.orient, t.element]);
+    }
+    expect(got).toEqual([
+      ["cover", "rd", null, "cover"],
+      ["pull", "lu", null, "pull"],
+      ["split", "in", null, "split"],
+      ["split", null, null, "split"],
+      ["split", "in", "vert", "split"],
+      ["split", null, "vert", "split"],
+      ["cut-black", null, null, "cut"],
+      ["randomBar", "vert", null, "randomBar"],
+      ["zoom", "in", null, "zoom"],
+      ["zoom", null, null, "zoom"],
+      // Through black on a p14 element is still `other`: thruBlk names a kind only on p:fade and p:cut.
+      ["other", "r", null, "reveal"],
+      ["other", null, null, "reveal"],
+    ]);
+  });
+
+  it("pairs a Morph against the slide shown before, skipping a hidden one (morph-pairs, slide 15; PowerPoint's film)", async () => {
+    const g = (await deckGolden("morph-pairs")).slides;
+    expect(g[13]!.part).toBe("ppt/slides/slide14.xml");
+    expect(g[14]!.morphPairs?.from).toBe("ppt/slides/slide13.xml");
+    // Only Morph slides carry pairs.
+    expect(g.filter((s) => s.morphPairs !== undefined).map((s) => s.part)).toEqual([2, 4, 6, 8, 10, 12, 15].map((n) => `ppt/slides/slide${n}.xml`));
+  });
+
   it("reads fade through black (transitions, slide 3)", async () => {
     expect((await slideOf("transitions", 3)).transition).toMatchObject({ kind: "fade-black", dur: 1500 });
   });
@@ -372,6 +435,11 @@ describe("parseTimeline on hand-written slides", () => {
       slide(mainSeq([[effect(5, "clickEffect", "emph", 99, setVis("2", "hidden", 0) + setVis("2", "visible", 300) + setVis("2", "hidden", 200))]])),
     );
     expect(t.steps[1]![0]).toMatchObject({ dur: 300, sets: "visible" });
+  });
+
+  it("keeps a reference named after a prototype member as written (R1)", () => {
+    const t = parseTimeline(slide(mainSeq([[effect(5, "clickEffect", "entr", 1, setVis("2", "visible").replace("style.visibility", "style.visibility&constructor;"))]])));
+    expect(t.steps[1]![0]!.behaviours[0]).toMatchObject({ attrs: ["style.visibility&constructor;"] });
   });
 
   it("refuses hostile strings: nodeType, spd and spid that name prototype members", () => {
