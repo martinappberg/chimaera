@@ -48,7 +48,10 @@
 // --newer only says (`newer=` in $GITHUB_OUTPUT) whether any plugin has a
 // newer release, so the workflow builds the CLI just then. Without --write
 // it only reports. --out receives `title`, `branch` and `body.md` for the
-// pull request when something was bumped. A release that fails a check is
+// pull request when something was bumped; the body ends with the
+// change-impact excuse for the docs docs/features/registry.json maps the
+// lock to (`lockDocs`) when every bump keeps its tier and capabilities, and
+// otherwise says those docs may need updating. A release that fails a check is
 // skipped with an error (and a non-zero exit) while the other plugins still
 // bump. GITHUB_TOKEN, when set, is sent to the GitHub API only (rate
 // limits); release downloads are public. Text from a release (names,
@@ -59,9 +62,11 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+
+import { impactReport, loadRegistry } from "../../scripts/change-impact.mjs";
 
 const execFileAsync = promisify(execFile);
 const API = "https://api.github.com";
@@ -303,9 +308,12 @@ export function md(text) {
 }
 
 /** Release text as an inline code span (literal: no markdown, mention or
- *  link inside), fenced past any backticks it holds. */
+ *  link inside), fenced past any backticks it holds. `<!--` and `-->` are
+ *  broken with a zero-width space: scripts/change-impact.mjs strips HTML
+ *  comments across lines without knowing code spans, so two spans could
+ *  otherwise hide the lines between them and expose forged ones. */
 export function code(text) {
-  const s = oneLine(text);
+  const s = oneLine(text).replaceAll("<!--", "<\u200b!--").replaceAll("-->", "--\u200b>");
   const longest = Math.max(0, ...(s.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(longest + 1);
   return `${fence} ${s} ${fence}`;
@@ -347,10 +355,63 @@ function capabilitySection(b) {
   return out;
 }
 
+/** The lock's own path, as the registry and a diff name it. */
+export const LOCK_PATH = "plugins/plugins.lock";
+
+/** The registered features and areas whose docs a change to the lock alone
+ *  touches (`{ id, doc }`), asked of scripts/change-impact.mjs with the
+ *  registry it reads (docs/features/registry.json): ownership is data there,
+ *  never a list here. */
+export function lockDocs(registry) {
+  const { features, areas } = impactReport({ registry, changed: [LOCK_PATH] });
+  return [...features.map((f) => ({ id: f.id, doc: f.page })), ...areas.map((a) => ({ id: a.id, doc: a.map }))];
+}
+
+/** `lockDocs` for the run: a registry that can't be read, or maps nothing
+ *  to the lock, costs only the body's docs line (a warning; the
+ *  change-impact check then goes red and tells a person), never the bump. */
+export function resolveLockDocs(load, log = console.log) {
+  let docs;
+  try {
+    docs = lockDocs(load());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`::warning title=plugin-lock::${commandMessage(`the feature registry couldn't be read, so the PR says nothing about docs: ${message}`)}`);
+    return [];
+  }
+  if (docs.length === 0) {
+    log(`::warning title=plugin-lock::${commandMessage(`the feature registry maps no doc to ${LOCK_PATH}, so the PR says nothing about docs`)}`);
+  }
+  return docs;
+}
+
+/** Whether every bump keeps its tier and capability digest: the facts the
+ *  body's "Tier: … (unchanged)" and "Capabilities unchanged" lines say. */
+export function capabilitiesUnchanged(bumps) {
+  return bumps.every((b) => b.tier === b.from_tier && b.caps === b.from_caps);
+}
+
+/** The body's last paragraph when every bump keeps its tier and caps: the
+ *  change-impact check's excuse for the lock's docs. Built from the
+ *  registry's ids and fixed words only, so no release text reaches it.
+ *  `setLockValues` rewrites name and summary too, hence "text". */
+export function docsUnaffectedLine(ids) {
+  return `Docs unaffected: ${ids.join(", ")} — a version, hash and text bump of existing lock entries by the plugin-lock workflow; no new entry, key or category, and their tier and capabilities are unchanged.`;
+}
+
+/** The body's last paragraph instead, when a bump changes tier or caps: the
+ *  docs that say what each plugin is and runs may now be wrong, so the red
+ *  change-impact check is right. Paths come from the registry. */
+export function docsMayChangeLine(docs) {
+  const paths = [...new Set(docs.map((d) => `\`${d.doc}\``))].join(", ");
+  return `A tier or capability changes here, so the docs registered for the lock may be stale (${paths}; the plugins map lists each plugin's tier and what it runs): update them in this PR. Until then the change-impact check is red, rightly.`;
+}
+
 /** The pull request for a set of bumps: its title (a `fix:` — merging it
  *  requests a patch release, which is how the app gets the new lock), branch
- *  and body. */
-export function pullRequest(bumps) {
+ *  and body. `docs` is `lockDocs(registry)`, resolved by the caller so this
+ *  stays pure. */
+export function pullRequest(bumps, docs = []) {
   const review = bumps.filter((b) => !b.automerge);
   const name = (b) => oneLine(b.name, 80);
   const named = bumps.map((b) => `${name(b)} ${b.to}`);
@@ -392,6 +453,9 @@ export function pullRequest(bumps) {
           "",
           "The lock is written with each release's own `tier` and `caps`, so CI can go green without an edit. CI checks only that the lock matches the release; a green check here is not an approval. Read the release's code (the compare link) and the capability changes above, and merge only if the plugin should be able to do that: merging approves those capabilities for every chimaera that installs it, and requests a patch release, which the next daily release ships. To turn the version down, close the PR unmerged.",
         ]),
+    ...(docs.length === 0
+      ? []
+      : ["", capabilitiesUnchanged(bumps) ? docsUnaffectedLine([...new Set(docs.map((d) => d.id))]) : docsMayChangeLine(docs)]),
   ].join("\n");
   return { title, branch, body, automerge: review.length === 0 };
 }
@@ -882,7 +946,8 @@ async function main() {
   }
   if (bumps.length > 0 && args.includes("--write")) await writeFile(lockPath, text);
   if (bumps.length > 0 && out !== null) {
-    const pr = pullRequest(bumps);
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+    const pr = pullRequest(bumps, resolveLockDocs(() => loadRegistry(root)));
     await mkdir(out, { recursive: true });
     await writeFile(join(out, "title"), pr.title);
     await writeFile(join(out, "branch"), pr.branch);
