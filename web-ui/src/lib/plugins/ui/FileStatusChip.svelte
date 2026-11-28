@@ -101,12 +101,16 @@
 
 <style>
   /* One flex item of the bar: it shrinks before it wraps, and wrapped it
-     is at most the bar's width, so a long line costs one row at most. */
+     is at most the bar's width. Inside it the line gives way first (it
+     ellipsizes down to a few words) and the buttons keep their whole
+     labels: a button cut to "App…" says nothing. Only when even that does
+     not fit do the buttons drop under the line. */
   .file-status {
     position: relative;
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     min-width: 0;
     max-width: 100%;
     flex: 0 1 auto;
@@ -141,6 +145,7 @@
     }
   }
   .say {
+    flex: 1 1 14ch;
     min-width: 3ch;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -169,9 +174,8 @@
     text-overflow: ellipsis;
   }
   .opt.small {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 16ch;
+    flex: none;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
