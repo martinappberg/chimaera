@@ -48,7 +48,9 @@
 // --newer only says (`newer=` in $GITHUB_OUTPUT) whether any plugin has a
 // newer release, so the workflow builds the CLI just then. Without --write
 // it only reports. --out receives `title`, `branch` and `body.md` for the
-// pull request when something was bumped. A release that fails a check is
+// pull request when something was bumped; the body ends with the
+// change-impact excuse for the docs docs/features/registry.json maps the
+// lock to (`lockDocIds`). A release that fails a check is
 // skipped with an error (and a non-zero exit) while the other plugins still
 // bump. GITHUB_TOKEN, when set, is sent to the GitHub API only (rate
 // limits); release downloads are public. Text from a release (names,
@@ -59,9 +61,11 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+
+import { impactReport, loadRegistry } from "../../scripts/change-impact.mjs";
 
 const execFileAsync = promisify(execFile);
 const API = "https://api.github.com";
@@ -347,10 +351,30 @@ function capabilitySection(b) {
   return out;
 }
 
+/** The lock's own path, as the registry and a diff name it. */
+export const LOCK_PATH = "plugins/plugins.lock";
+
+/** The registered features and areas whose docs a change to the lock alone
+ *  touches, asked of scripts/change-impact.mjs with the registry it reads
+ *  (docs/features/registry.json): ownership is data there, never a list here. */
+export function lockDocIds(registry) {
+  const { features, areas } = impactReport({ registry, changed: [LOCK_PATH] });
+  return [...new Set([...features, ...areas].map((entry) => entry.id))];
+}
+
+/** The body's last paragraph: the change-impact check's excuse for those
+ *  docs. Built from the registry's ids and fixed words only, so no release
+ *  text reaches it, and true whatever a bump does to tier or caps (the
+ *  sections above say that). */
+export function docsUnaffectedLine(ids) {
+  return `Docs unaffected: ${ids.join(", ")} — a version and hash bump of existing lock entries by the plugin-lock workflow; no new entry, key or category.`;
+}
+
 /** The pull request for a set of bumps: its title (a `fix:` — merging it
  *  requests a patch release, which is how the app gets the new lock), branch
- *  and body. */
-export function pullRequest(bumps) {
+ *  and body. `docIds` is `lockDocIds(registry)`, resolved by the caller so
+ *  this stays pure. */
+export function pullRequest(bumps, docIds = []) {
   const review = bumps.filter((b) => !b.automerge);
   const name = (b) => oneLine(b.name, 80);
   const named = bumps.map((b) => `${name(b)} ${b.to}`);
@@ -392,6 +416,7 @@ export function pullRequest(bumps) {
           "",
           "The lock is written with each release's own `tier` and `caps`, so CI can go green without an edit. CI checks only that the lock matches the release; a green check here is not an approval. Read the release's code (the compare link) and the capability changes above, and merge only if the plugin should be able to do that: merging approves those capabilities for every chimaera that installs it, and requests a patch release, which the next daily release ships. To turn the version down, close the PR unmerged.",
         ]),
+    ...(docIds.length === 0 ? [] : ["", docsUnaffectedLine(docIds)]),
   ].join("\n");
   return { title, branch, body, automerge: review.length === 0 };
 }
@@ -882,7 +907,8 @@ async function main() {
   }
   if (bumps.length > 0 && args.includes("--write")) await writeFile(lockPath, text);
   if (bumps.length > 0 && out !== null) {
-    const pr = pullRequest(bumps);
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+    const pr = pullRequest(bumps, lockDocIds(loadRegistry(root)));
     await mkdir(out, { recursive: true });
     await writeFile(join(out, "title"), pr.title);
     await writeFile(join(out, "branch"), pr.branch);

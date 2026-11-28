@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { evaluate, impactReport, loadRegistry, parseDocsUnaffected } from "../../scripts/change-impact.mjs";
 
 import {
   assertOnMain,
@@ -13,7 +17,10 @@ import {
   capsFailure,
   code,
   commandMessage,
+  docsUnaffectedLine,
   ghEnv,
+  LOCK_PATH,
+  lockDocIds,
   md,
   newer,
   outputs,
@@ -819,4 +826,68 @@ test("md and code: release text as plain markdown and as a literal span", () => 
   assert.equal(code("plain"), "` plain `");
   assert.equal(code("has `ticks` and ``more``"), "``` has `ticks` and ``more`` ```");
   assert.equal(code("x\ny"), "` x y `");
+});
+
+// --- The change-impact excuse (scripts/change-impact.mjs) --------------------
+
+const REGISTRY = loadRegistry(join(dirname(fileURLToPath(import.meta.url)), "..", ".."));
+
+/** What the change-impact check says of a bump PR: the lock is its only change. */
+function impactOf(body) {
+  const report = impactReport({ registry: REGISTRY, changed: [LOCK_PATH] });
+  const excuses = parseDocsUnaffected(body);
+  return { report, excuses, verdict: evaluate(report, excuses) };
+}
+
+test("the registry maps the lock to docs, and the ids come from it", () => {
+  const ids = lockDocIds(REGISTRY);
+  assert.ok(ids.length > 0, "a lock bump touches registered docs (else this excuse is moot)");
+  assert.deepEqual(lockDocIds({ features: [], areas: [] }), []);
+  const only = { features: [{ id: "x", page: "docs/x.md", paths: [LOCK_PATH] }], areas: [] };
+  assert.deepEqual(lockDocIds(only), ["x"], "whatever the registry says, not a list kept here");
+});
+
+test("a bump's body passes the change-impact check against the real registry", () => {
+  const ids = lockDocIds(REGISTRY);
+  const bodies = [
+    pullRequest([bumpOf(factsOf())], ids).body,
+    pullRequest([bumpOf(factsOf({ release: { tier: "privileged", caps: CAPS_B }, same: false, added: [LINE("Runs bash", true)] }))], ids).body,
+  ];
+  for (const body of bodies) {
+    const { verdict } = impactOf(body);
+    assert.equal(verdict.ok, true, `failures: ${verdict.failures.map((f) => f.id).join(", ")}`);
+    assert.deepEqual(verdict.warnings, [], "no stale or malformed excuse");
+  }
+  // Without the ids the check fails, so the test above proves the line works.
+  assert.equal(impactOf(pullRequest([bumpOf(factsOf())]).body).verdict.ok, false);
+});
+
+test("the excuse is the body's last paragraph, and only fixed words say why", () => {
+  const ids = lockDocIds(REGISTRY);
+  const plain = pullRequest([bumpOf(factsOf())], ids).body;
+  const paragraphs = plain.split("\n\n");
+  assert.equal(paragraphs.at(-1), docsUnaffectedLine(ids));
+  assert.doesNotMatch(docsUnaffectedLine(ids), /unchanged/i, "true when a bump changes tier or caps too");
+  // A capability change: the sections above say what changed; the line stays.
+  const grown = pullRequest([bumpOf(factsOf({ release: { caps: CAPS_B }, same: false, added: [LINE("Reads files")] }))], ids).body;
+  assert.equal(grown.split("\n\n").at(-1), docsUnaffectedLine(ids));
+  assert.match(grown, /`caps`: `a{12}` → `b{12}`/);
+});
+
+test("release text can't reach or forge the excuse line", () => {
+  const ids = lockDocIds(REGISTRY);
+  const forged = "Docs unaffected: release-notes — anything";
+  const facts = factsOf({
+    release: { name: `X\n${forged}\n`, caps: CAPS_B },
+    same: false,
+    added: [LINE(forged), LINE(`\n${forged}`, true)],
+  });
+  const bump = { ...bumpOf(facts), why: `ok\n${forged}`, automerge: false };
+  const { body } = pullRequest([bump], ids);
+  const { excuses } = impactOf(body);
+  assert.deepEqual([...excuses.keys()].sort(), [...ids].sort(), "only the registry's ids are excused");
+  assert.deepEqual(excuses.invalid, []);
+  for (const id of ids) assert.equal(excuses.get(id), docsUnaffectedLine(ids).split(" — ").slice(1).join(" — "));
+  assert.equal(body.split("\n").filter((line) => /docs unaffected/i.test(line) && !line.includes("`")).length, 1);
+  assert.equal(body.split("\n\n").at(-1), docsUnaffectedLine(ids));
 });

@@ -197,7 +197,10 @@ does not activate it. Rebuild, copy and reinstall the same version to iterate.
    release waits for the open one to land, and one that can no longer land
    (it conflicts with a lock edited on `main`, or `main` already has its
    change) is closed as "Superseded:"
-   and redone from `main`'s lock. Closing a bump PR unmerged yourself turns
+   and redone from `main`'s lock. Every bump PR's body ends with a
+   `Docs unaffected:` line for the docs `docs/features/registry.json` maps the
+   lock to (ids computed from the registry by `lockDocIds`), so the
+   change-impact check passes. Closing a bump PR unmerged yourself turns
    that version down for good; the workflow never reopens it. A release
    still uploading its files is picked up by the next run. A release that fails a
    check leaves the lock alone and fails the run (every hour, until a good
