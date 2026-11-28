@@ -100,7 +100,7 @@ fn the_manifest_declares_pages_libraries_and_hosts_and_the_card_says_so() {
 
     // `[web]` needs a 0.3 component; a bad host is refused by name.
     let text = crate::plugins::test_catalog::dist_test_text("test-web/plugin.toml");
-    let old = text.replace("api = \"0.4\"", "api = \"0.2\"");
+    let old = text.replace("api = \"0.5\"", "api = \"0.2\"");
     let err = crate::plugins::parse_manifest(&old).unwrap_err();
     assert!(err.contains("[web] needs api = \"0.3\""), "{err}");
     let bad = text.replace("\"data.example.org\"", "\"https://data.example.org\"");
@@ -116,7 +116,7 @@ fn the_manifest_declares_pages_libraries_and_hosts_and_the_card_says_so() {
     let err = crate::plugins::parse_manifest(&panel).unwrap_err();
     assert!(err.contains("only a tab view"), "{err}");
     let old = text
-        .replace("api = \"0.4\"", "api = \"0.2\"")
+        .replace("api = \"0.5\"", "api = \"0.2\"")
         .replace("[provides]\nmcp_tools = [\"web_ask\", \"web_show\"]\nevents = [\"switched-on\"]\n", "")
         .replace("[web]\npages = [\"view.html\"]\nlibraries = [\"testlib\"]\nnetwork = [\"data.example.org\"]\n", "");
     let err = crate::plugins::parse_manifest(&old).unwrap_err();

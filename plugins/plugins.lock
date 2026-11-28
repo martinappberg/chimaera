@@ -22,9 +22,19 @@
 # (`chimaera plugin caps plugin.toml` prints both): a sandboxed plugin
 # keeps its badge on an update only while
 # its capability digest is this one, and a privileged plugin (one that runs
-# or downloads programs) is verified only at the pinned version. So the PR
-# auto-merges only when the release is sandboxed and asks for nothing new;
-# anything else waits for a person, who updates tier and caps. Hand edits
+# or downloads programs) is verified only at the pinned version. A bump
+# writes the release's own tier and caps (read by the chimaera CLI built
+# from the checkout: `chimaera plugin caps --against`) and auto-merges only
+# when the pinned release reads as this file records, the two plugin.tomls
+# are identical except for words, and, for a privileged plugin, its
+# plugin.wasm and plugin.toml are in
+# one attestation from the plugin repository's release workflow, at the
+# release's tag or on main, from the commit the tag points to, which is on
+# main. That proves where the files were built, not that anyone reviewed
+# the commit: whoever can merge to a privileged plugin's main and release it
+# ships without a second look here. Anything else waits for a person, who
+# reads the code (CI checking the lock against the release is not an
+# approval). Hand edits
 # follow the same rules; keep every value a one-line "string". To run a
 # local build of a plugin against the daemon: `chimaera plugin add --path
 # <dir>` (see plugins/AGENTS.md).
@@ -74,10 +84,10 @@ id = "pptx"
 name = "PowerPoint"
 summary = "Agents see their slides, build on curated themes, and fix what the deck checker finds."
 category = "presentations"
-version = "0.2.1"
+version = "0.2.2"
 repo = "martinappberg/chimaera-plugin-pptx"
-sha256_wasm = "fd51b51092d66b593805608207a4de6ad001b101bd312677c5ce2e9c3eac4ff1"
-sha256_toml = "1a1c0fbc0c7358724c8b6d7e834b8a9ccd7ee9329838928d655510bfcfabe68b"
+sha256_wasm = "3f7035ba7d874861e0dae758b5a9fde523d8fc77080352ee45519c1085c7615d"
+sha256_toml = "baaba50a8a4d081159eaef134b3891d5584e1afbeae012f98ed25576be8e2d83"
 tier = "privileged"
 caps = "4fef10d57f6d0f6b03dc4e1a54fcbda688cff4bd827510db82b107bb0288c10d"
 

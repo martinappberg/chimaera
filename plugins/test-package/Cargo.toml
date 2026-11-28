@@ -1,0 +1,18 @@
+# The package fixture (API 0.5): package-read, package-write, held,
+# watch-hold, the hold-ended event and a status/1 surface, driven by the
+# daemon's tests (crates/chimaera-server/src/tests/plugin_package.rs). Laid
+# out under plugins/dist-test, which only test builds embed: never in a real
+# catalog.
+[package]
+name = "chimaera-plugin-test-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chimaera-plugin-api.workspace = true

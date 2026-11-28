@@ -1,0 +1,17 @@
+# The frozen 0.4 world's fixture: a plugin built against plugins/api-0.4
+# (the 0.4 SDK), so the daemon's tests run a 0.4 component through its own
+# bindings (`runtime::v4`, `hostfns::v4_host`). Laid out under
+# plugins/dist-test, which only test builds embed: never in a real catalog.
+[package]
+name = "chimaera-plugin-test-api-04"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chimaera-plugin-api = { package = "chimaera-plugin-api-v0-4", path = "../api-0.4" }

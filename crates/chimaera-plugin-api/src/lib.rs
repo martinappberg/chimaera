@@ -1,12 +1,15 @@
 //! The Rust side of the `chimaera:plugin` WIT world (`wit/chimaera.wit`,
-//! package `chimaera:plugin@0.4.0`): what a Chimaera plugin implements
+//! package `chimaera:plugin@0.5.0`): what a Chimaera plugin implements
 //! ([`Plugin`]), what it may ask the host ([`host`], and the platform's
 //! [`platform`]). Design: `docs/design/plugin-system-plan.md` (the host) and
 //! `docs/design/plugin-platform-plan.md` (screens, surfaces, files, settings,
 //! output folders, programs) and `docs/design/rich-views-plan.md` (0.3's web
-//! pages; 0.4's calls to them and reveal). An older plugin moves to 0.4 by
-//! bumping this dependency and its manifest's `api`: every new export has a
-//! default, and 0.4 adds imports only.
+//! pages; 0.4's calls to them and reveal). 0.5 adds package reads and writes
+//! ([`platform::package_read`], [`platform::package_write`], built with
+//! [`PackageEdit`]) and holds ([`platform::held`], [`platform::watch_hold`],
+//! the `hold-ended` event). An older plugin moves to 0.5 by bumping this
+//! dependency and its manifest's `api`: every new export has a default, and
+//! 0.5 adds imports and one event only.
 //!
 //! A plugin is a `cdylib` crate built for `wasm32-wasip2`:
 //!
@@ -49,7 +52,8 @@ pub use serde_json;
 use serde_json::Value;
 
 pub use chimaera::plugin::types::{
-    Context, Entry, Event, Hook, JobEnd, Level, Session, Snapshot, Stat, ToolDef, ToolResult,
+    Context, Entry, Event, HoldBy, Hook, JobEnd, Level, PackageEdit, PackageView, PartBytes,
+    PartInfo, PartSource, PartWrite, Session, Snapshot, Stat, ToolDef, ToolResult, WriteOutcome,
 };
 
 use exports::chimaera::plugin::plugin::Guest;
@@ -260,6 +264,93 @@ impl ToolResult {
     }
 }
 
+impl PackageEdit {
+    /// An edit that changes nothing yet; add parts with the builder methods.
+    pub fn new() -> Self {
+        PackageEdit {
+            replace: Vec::new(),
+            add: Vec::new(),
+            remove: Vec::new(),
+            over_hold: false,
+            note: None,
+        }
+    }
+
+    fn part(name: impl Into<String>, source: PartSource) -> PartWrite {
+        PartWrite {
+            name: name.into(),
+            source,
+        }
+    }
+
+    /// Replace the part `name` (one the package has) with `bytes`.
+    pub fn replace(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::Bytes(bytes.into())));
+        self
+    }
+
+    /// Replace the part `name` with a workspace file, streamed by the host.
+    pub fn replace_file(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::File(path.into())));
+        self
+    }
+
+    /// Replace the part `name` with a file of the plugin's output folder.
+    pub fn replace_output(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::Output(path.into())));
+        self
+    }
+
+    /// Add the part `name` (one the package lacks) with `bytes`.
+    pub fn add(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::Bytes(bytes.into())));
+        self
+    }
+
+    /// Add the part `name` from a workspace file (`[access] files =
+    /// "read"`), streamed by the host: a picture or a film.
+    pub fn add_file(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::File(path.into())));
+        self
+    }
+
+    /// Add the part `name` from a file of the plugin's output folder.
+    pub fn add_output(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::Output(path.into())));
+        self
+    }
+
+    /// Remove the part `name` (one the package has).
+    pub fn remove(mut self, name: impl Into<String>) -> Self {
+        self.remove.push(name.into());
+        self
+    }
+
+    /// Write even while a person has the file open elsewhere.
+    pub fn over_hold(mut self, yes: bool) -> Self {
+        self.over_hold = yes;
+        self
+    }
+
+    /// One line for the activity log (at most 200 characters).
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+impl Default for PackageEdit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Snapshot {
     /// A Knowledge snapshot: `stamp` changes when the source files do;
     /// `data` is the fixed shape the Knowledge view reads.
@@ -363,7 +454,7 @@ pub mod host {
 /// the roots, and programs run as jobs. Bounded by the host like [`host`].
 pub mod platform {
     use super::chimaera::plugin::platform as raw;
-    use super::{Context, Entry};
+    use super::{Context, Entry, HoldBy, PackageEdit, PackageView, WriteOutcome};
     use serde_json::Value;
 
     /// Bytes of a file in the plugin's output folder for this workspace,
@@ -521,6 +612,52 @@ pub mod platform {
     /// most 4 a minute per session. What happened, in words.
     pub fn reveal(cx: &Context, spec: &Value) -> Result<String, String> {
         raw::reveal(cx, &spec.to_string())
+    }
+
+    /// Read a zip package in the workspace (0.5; `[access] files = "read"`):
+    /// its sha256, its part list, and the named `parts` from `offset` (the
+    /// first part only when several are named), at most `cap` bytes in all
+    /// (≤ 8 MiB). No names: the list alone. One call reads one version.
+    pub fn package_read(
+        cx: &Context,
+        path: &str,
+        parts: &[&str],
+        offset: u64,
+        cap: u32,
+    ) -> Result<PackageView, String> {
+        let parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+        raw::package_read(cx, path, &parts, offset, cap)
+    }
+
+    /// Change a zip package the manifest's `[access] writes` covers (0.5).
+    /// `source: None` edits `target` in place, and `expect` must be its
+    /// sha256 as last read. `source: Some(path)` (a workspace path, or
+    /// `output:<path>`) is read, edited and written to `target`; `expect:
+    /// None` then means `target` must not exist yet. Never writes over a
+    /// version it was not told about: [`WriteOutcome::Changed`] then carries
+    /// the hash on disk, and [`WriteOutcome::Held`] says a person has the
+    /// file open and the edit did not say `over_hold`.
+    pub fn package_write(
+        cx: &Context,
+        target: &str,
+        source: Option<&str>,
+        expect: Option<&str>,
+        edit: &PackageEdit,
+    ) -> Result<WriteOutcome, String> {
+        raw::package_write(cx, target, source, expect, edit)
+    }
+
+    /// Whether a person has `path` open elsewhere (0.5): an office app on
+    /// this host, or the Chimaera app's round trip.
+    pub fn held(cx: &Context, path: &str) -> Result<Option<HoldBy>, String> {
+        raw::held(cx, path)
+    }
+
+    /// Hear `hold-ended(path)` once, when `path` stops being held (0.5;
+    /// declare `hold-ended` in `[provides] events`). A path not held now is
+    /// an error. In memory only: after a daemon restart, ask [`held`] again.
+    pub fn watch_hold(cx: &Context, path: &str) -> Result<(), String> {
+        raw::watch_hold(cx, path)
     }
 }
 

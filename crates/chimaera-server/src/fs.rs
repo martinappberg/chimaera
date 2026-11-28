@@ -29,7 +29,7 @@ use chimaera_core::paths::wire_path;
 use crate::AppState;
 
 mod row_index;
-mod zip_splice;
+pub(crate) mod zip_splice;
 
 /// Hard cap on a single `fs/file` read.
 const MAX_FILE_CHUNK: u64 = 2 * 1024 * 1024;
@@ -271,7 +271,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1218,7 +1218,7 @@ const MAX_NAME_BYTES: usize = 255;
 /// shortened (at a UTF-8 boundary when it is UTF-8) so the whole stays within
 /// [`MAX_NAME_BYTES`] — a 250-byte file name must still be saveable.
 #[cfg(unix)]
-fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let nonce = &chimaera_core::generate_token()[..8];
     let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
@@ -1240,7 +1240,7 @@ fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
 /// [`temp_name`] in UTF-16 units, Windows' name limit. A name that isn't
 /// valid Unicode keeps a lossy prefix: the temp is only ever renamed.
 #[cfg(windows)]
-fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     let nonce = &chimaera_core::generate_token()[..8];
     let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
     let mut kept = String::new();
@@ -1260,7 +1260,7 @@ fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
 /// it belongs to — the shared project directory case — so a refused full
 /// `fchown` retries with the group alone. Failures are expected and ignored.
 #[cfg(unix)]
-fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
+pub(crate) fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
     let Ok(now) = file.metadata() else { return };
     if now.uid() == target.uid() && now.gid() == target.gid() {
@@ -1422,7 +1422,7 @@ fn create_temp(
 /// Whether the file behind `meta` has other hard links, which renaming a temp
 /// over one name would split it from. Windows metadata carries no link
 /// count (that needs an open handle), so a Windows save always renames.
-fn hard_linked(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn hard_linked(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1818,13 +1818,13 @@ fn commit_temp(mut guard: TempFile, target: &Path, hash: String) -> anyhow::Resu
 
 /// A writer that hashes what it passes on: the spliced package's
 /// `X-Content-Hash`, without reading the output back.
-struct HashingWriter<W> {
+pub(crate) struct HashingWriter<W> {
     inner: W,
     hasher: sha2::Sha256,
 }
 
 impl<W> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         use sha2::Digest;
         Self {
             inner,
@@ -1832,7 +1832,7 @@ impl<W> HashingWriter<W> {
         }
     }
 
-    fn finish(self) -> (W, String) {
+    pub(crate) fn finish(self) -> (W, String) {
         use sha2::Digest;
         (self.inner, hex_lower(&self.hasher.finalize()))
     }

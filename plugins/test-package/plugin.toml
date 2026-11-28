@@ -1,0 +1,25 @@
+# Test-only: built into plugins/dist-test, embedded only by the daemon's
+# test builds. Every 0.5 package and hold import, once.
+id = "test-package"
+name = "Package fixture"
+version = "0.1.0"
+summary = "Reads and writes Office packages through the host, for chimaera's tests."
+description = "A plugin that exists only for chimaera's own tests of plugin API 0.5: package reads and writes, holds, the hold-ended event and the status/1 surface."
+api = "0.5"
+
+[access]
+files = "read"
+writes = ["*.pptx", "decks/**/*.potx"]
+
+[provides]
+mcp_tools = ["pkg_read", "pkg_write", "pkg_held", "pkg_status", "pkg_log"]
+events = ["hold-ended"]
+
+[adds]
+ui = ["A Package status action on .pptx files"]
+agents = ["5 tools: pkg_read, pkg_write, pkg_held, pkg_status, pkg_log"]
+
+[[actions]]
+match = ["*.pptx"]
+label = "Package status"
+action = "pkg-note"

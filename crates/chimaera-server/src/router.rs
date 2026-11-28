@@ -159,6 +159,11 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/workspaces/{id}/plugins/{pid}/file-actions/{action}",
             post(plugins::screens::file_action_route),
         )
+        // A status chip's button (`status/1`): the plugin's `on-action`.
+        .route(
+            "/workspaces/{id}/plugins/{pid}/status-actions/{action}",
+            post(plugins::screens::status_action_route),
+        )
         .route(
             "/workspaces/{id}/plugins/{pid}/query/{name}",
             get(plugins::screens::query_route),
@@ -367,6 +372,8 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
                 fs::MAX_PACKAGE_BODY_BYTES,
             )),
         )
+        // The native app has a remote deck open on the person's computer (`plugins::holds`).
+        .route("/fs/hold", post(plugins::holds::hold_route))
         .route("/fs/markdown", get(fs::markdown))
         .route("/fs/table", get(fs::table))
         .route("/fs/xlsx", get(fs::xlsx))
