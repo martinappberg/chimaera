@@ -338,7 +338,7 @@ fn app_held(holds: &Holds, path: &Path) -> bool {
         }
     }
     // The app names the path as its window does: compare canonical forms.
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = chimaera_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut inner = crate::lock(&holds.inner);
     let now = Instant::now();
     inner.app_held(&canonical, now) || inner.app_held(path, now)
@@ -544,7 +544,7 @@ pub(crate) async fn hold_route(
     Json(body): Json<HoldBody>,
 ) -> Response {
     let path = body.path;
-    if !path.starts_with('/') || path.len() > PATH_MAX || path.contains('\0') {
+    if !Path::new(&path).is_absolute() || path.len() > PATH_MAX || path.contains('\0') {
         return refuse(StatusCode::BAD_REQUEST, "not an absolute path on this host");
     }
     let ext = Path::new(&path)
@@ -570,7 +570,7 @@ pub(crate) async fn hold_route(
     let looked = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let file = std::fs::metadata(&raw).is_ok_and(|m| m.is_file());
-        let canonical = std::fs::canonicalize(&raw).ok();
+        let canonical = chimaera_core::paths::canonicalize(&raw).ok();
         (raw, file, canonical)
     })
     .await;
@@ -605,7 +605,7 @@ mod tests {
     /// `owner_file` as `held_blocking` calls it: the deck's folder open,
     /// its name.
     fn owner(deck: &Path) -> bool {
-        let dir = std::fs::File::open(deck.parent().unwrap()).unwrap();
+        let dir = crate::download::open_dir_path(deck.parent().unwrap()).unwrap();
         owner_file(&dir, deck.file_name().unwrap())
     }
 

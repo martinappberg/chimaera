@@ -406,8 +406,11 @@ fn shown(rel: &Path) -> String {
 
 /// `rel` as written, '/'-separated: what `writes` patterns match.
 fn slash(rel: &Path) -> Result<String, String> {
-    rel.to_str()
-        .map(str::to_string)
+    // By component: Windows joins them with `\`.
+    rel.components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
         .ok_or_else(|| format!("{}: not UTF-8", rel.display()))
 }
 
@@ -1259,9 +1262,17 @@ fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, 
 
 #[cfg(windows)]
 fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, String> {
+    // ERROR_INVALID_NAME: a name Windows can't hold (a newline, say) is not
+    // there, as on Unix; the new-name check then refuses it in words.
+    const ERROR_INVALID_NAME: i32 = 123;
     match crate::download::open_beneath(parent, Path::new(name), Beneath::Any) {
         Ok(file) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(ERROR_INVALID_NAME) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(format!("{what}: {e}")),
     }
 }
