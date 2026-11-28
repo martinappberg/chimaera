@@ -19,6 +19,12 @@
 //! - Trips persist (≤ [`MAX_TRIPS`], tokenless, atomic) and resume at launch:
 //!   a working copy saved while the app was closed uploads on resume, because
 //!   `last_local_hash` is persisted with it.
+//! - **The host is told the deck is held** (`POST /api/v1/fs/hold`, see
+//!   [`sync_hold`]) while PowerPoint has the working copy open, so an agent
+//!   on the host never writes over a deck the person is editing here. The
+//!   owner file PowerPoint keeps sits on this machine, out of the host's
+//!   sight. A hold call never fails or stalls the trip; an older host
+//!   without the route (404) is never asked again for that trip.
 //! - Every file and network operation runs on a blocking thread; every trip
 //!   mutation that spans one holds `Office::io`, so the watcher and the
 //!   person's choices never interleave.
@@ -56,6 +62,11 @@ const MAX_COPY_NAMES: u32 = 50;
 const MAX_DIR_SLOTS: u32 = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const API_TIMEOUT: Duration = Duration::from_secs(20);
+/// A hold call waits this long at most: it shares the poll with uploads.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a live hold is refreshed, and how long a failed hold call
+/// waits before the next try (the host lets a hold lapse after 120 s).
+const HOLD_REFRESH_MS: u64 = 30_000;
 
 /// Decks the shell hands to an app from this machine.
 const LOCAL_EXTENSIONS: &[&str] = &["pptx", "pptm", "ppsx", "potx"];
@@ -333,6 +344,15 @@ pub(crate) trait Remote {
         local_hash: &str,
     ) -> Result<Sent, Failure>;
     fn exists(&self, remote_path: &str) -> Result<bool, Failure>;
+    /// Tell the host `remote_path` is held open here (`held`), or no longer.
+    fn hold(&self, remote_path: &str, held: bool) -> Result<(), HoldFailure>;
+}
+
+pub(crate) enum HoldFailure {
+    /// The host has no hold registry (an older daemon): stop asking.
+    Unsupported,
+    /// Any other failure: try again at the next refresh.
+    Failed(String),
 }
 
 /// What the watcher knows about one working copy between ticks (not
@@ -354,6 +374,24 @@ pub(crate) struct Watch {
     app_seen: bool,
     /// Polls in a row with PowerPoint's owner file gone.
     closed_polls: u8,
+    /// What the host was told about this deck being held.
+    hold: HoldLink,
+}
+
+/// A trip's standing with its host's hold registry (not persisted: a
+/// resumed trip claims afresh, and the host forgets lapsed holds itself).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HoldLink {
+    /// The host path this trip claimed and has not released since (set when
+    /// a claim is sent, answered or not: a release of a path the host never
+    /// held is harmless, a hold never released lingers until it lapses).
+    claimed: Option<String>,
+    /// When the claim was last confirmed (ms): the refresh cadence.
+    confirmed_ms: Option<u64>,
+    /// After a failed call: no call before this (ms).
+    quiet_until_ms: Option<u64>,
+    /// The host answered 404: it has no hold registry.
+    unsupported: bool,
 }
 
 /// Polls PowerPoint's owner file must stay gone before the trip ends (a save
@@ -632,6 +670,80 @@ pub(crate) fn may_finish(trip: &Trip, watch: &mut Watch, disk: &dyn Disk) -> Res
     } else {
         format!("PowerPoint's last save hasn't reached {} yet", trip.alias)
     })
+}
+
+/// Whether the trip's deck should be held on its host: PowerPoint has the
+/// working copy open, is still opening it (its owner file not seen yet), or
+/// closed it only a moment ago (a save can briefly replace the files beside
+/// it). Once PowerPoint has closed it the hold goes, even while the trip
+/// lives on (a conflict or a refused save waiting for the person): the
+/// person decides those in their own time, and the host's agents must not
+/// wait on them meanwhile. Nothing is lost by letting go: every upload still
+/// carries `expect_hash`, so a write the host took meanwhile turns into a
+/// conflict, never an overwrite.
+fn wants_hold(watch: &Watch) -> bool {
+    !watch.app_seen || watch.closed_polls < CLOSED_POLLS
+}
+
+/// Bring the host's hold registry in line with the trip: claim the deck
+/// while [`wants_hold`], refresh the claim every [`HOLD_REFRESH_MS`], release
+/// it when it is no longer wanted, when the trip moved to another path
+/// ("save as a copy"), or when the trip ends (`live` false: released at
+/// once, whatever the cadence). Never fails and never touches the trip: a
+/// failed call is logged and tried again after [`HOLD_REFRESH_MS`]; a host
+/// without the registry is not asked again.
+pub(crate) fn sync_hold(trip: &Trip, watch: &mut Watch, net: &dyn Remote, now_ms: u64, live: bool) {
+    let want = live && wants_hold(watch);
+    let link = &mut watch.hold;
+    if link.unsupported {
+        return;
+    }
+    if live && link.quiet_until_ms.is_some_and(|until| now_ms < until) {
+        return;
+    }
+    if let Some(old) = link.claimed.clone() {
+        if !want || old != trip.remote_path {
+            match net.hold(&old, false) {
+                Ok(()) => {
+                    link.claimed = None;
+                    link.confirmed_ms = None;
+                    link.quiet_until_ms = None;
+                }
+                Err(failure) => return hold_failed(link, failure, now_ms, &trip.alias),
+            }
+        }
+    }
+    if !want {
+        return;
+    }
+    let due = link.claimed.as_deref() != Some(trip.remote_path.as_str())
+        || link
+            .confirmed_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= HOLD_REFRESH_MS);
+    if !due {
+        return;
+    }
+    link.claimed = Some(trip.remote_path.clone());
+    match net.hold(&trip.remote_path, true) {
+        Ok(()) => {
+            link.confirmed_ms = Some(now_ms);
+            link.quiet_until_ms = None;
+        }
+        Err(failure) => hold_failed(link, failure, now_ms, &trip.alias),
+    }
+}
+
+fn hold_failed(link: &mut HoldLink, failure: HoldFailure, now_ms: u64, alias: &str) {
+    match failure {
+        HoldFailure::Unsupported => {
+            link.unsupported = true;
+            link.claimed = None;
+        }
+        HoldFailure::Failed(message) => {
+            tracing::info!(host = alias, %message, "couldn't tell the host a deck is open in PowerPoint");
+            link.quiet_until_ms = Some(now_ms + HOLD_REFRESH_MS);
+        }
+    }
 }
 
 // --- persistence -------------------------------------------------------------------
@@ -1023,6 +1135,27 @@ impl Remote for Http {
             )),
         }
     }
+
+    fn hold(&self, remote_path: &str, held: bool) -> Result<(), HoldFailure> {
+        let mut response = crate::http::agent()
+            .post(&self.url("/api/v1/fs/hold"))
+            .header("Authorization", &self.bearer())
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(HOLD_TIMEOUT))
+            .build()
+            .send_json(serde_json::json!({ "path": remote_path, "held": held }))
+            .map_err(|_| HoldFailure::Failed(format!("couldn't reach {}", self.alias)))?;
+        match response.status().as_u16() {
+            200 | 204 => Ok(()),
+            // The route never answers 404 itself: this host predates it.
+            404 | 405 => Err(HoldFailure::Unsupported),
+            status => Err(HoldFailure::Failed(
+                server_message(&mut response)
+                    .unwrap_or_else(|| format!("{} refused the hold ({status})", self.alias)),
+            )),
+        }
+    }
 }
 
 /// A writer that hashes what it passes on.
@@ -1207,6 +1340,17 @@ fn tick_all(app: &AppHandle, endpoints: HashMap<String, Option<(u16, String)>>) 
     let Some(office) = app.try_state::<Office>() else {
         return;
     };
+    let net_for = |alias: &str| {
+        endpoints
+            .get(alias)
+            .cloned()
+            .flatten()
+            .map(|(port, token)| Http {
+                alias: alias.to_string(),
+                port,
+                token,
+            })
+    };
     let keys: Vec<TripKey> = lock(&office.inner)
         .store
         .trips
@@ -1214,19 +1358,12 @@ fn tick_all(app: &AppHandle, endpoints: HashMap<String, Option<(u16, String)>>) 
         .map(Trip::key)
         .collect();
     let mut dirty = false;
-    for key in keys {
-        let Some((mut trip, mut watch)) = office.snapshot(&key) else {
+    let mut ended = Vec::new();
+    for key in &keys {
+        let Some((mut trip, mut watch)) = office.snapshot(key) else {
             continue;
         };
-        let net = endpoints
-            .get(&key.0)
-            .cloned()
-            .flatten()
-            .map(|(port, token)| Http {
-                alias: key.0.clone(),
-                port,
-                token,
-            });
+        let net = net_for(&key.0);
         let changed = step(
             &mut trip,
             &mut watch,
@@ -1243,20 +1380,41 @@ fn tick_all(app: &AppHandle, endpoints: HashMap<String, Option<(u16, String)>>) 
             remove_copies(&trip, &office.root);
             {
                 let mut inner = lock(&office.inner);
-                inner.store.remove(&key);
-                inner.watch.remove(&key);
+                inner.store.remove(key);
+                inner.watch.remove(key);
             }
+            ended.push((trip.clone(), watch));
             trip.state = TripState::Done;
             emit(app, &trip);
             dirty = true;
             continue;
         }
         let mut inner = lock(&office.inner);
-        let _ = inner.store.put(&key, trip);
-        inner.watch.insert(key, watch);
+        let _ = inner.store.put(key, trip);
+        inner.watch.insert(key.clone(), watch);
     }
     if dirty {
         office.persist();
+    }
+    // Holds go after every trip's uploads: a slow host's hold call never
+    // delays another trip's save.
+    for (trip, mut watch) in ended {
+        if let Some(net) = net_for(&trip.alias) {
+            sync_hold(&trip, &mut watch, &net, now_ms(), false);
+        }
+    }
+    for key in &keys {
+        let Some((trip, mut watch)) = office.snapshot(key) else {
+            continue;
+        };
+        let Some(net) = net_for(&key.0) else {
+            continue;
+        };
+        sync_hold(&trip, &mut watch, &net, now_ms(), true);
+        let mut inner = lock(&office.inner);
+        if inner.store.get(key).is_some() {
+            inner.watch.insert(key.clone(), watch);
+        }
     }
 }
 
@@ -1394,12 +1552,19 @@ pub(super) async fn office_open(
             let net = net?;
             let (local, hash, fp) = fetch(&net, &root, &path)?;
             let mut trip = Trip::new(alias, path, local.clone(), hash.clone());
-            if let Some((old, _)) = existing {
+            let mut watch = Watch::settled_at(fp, &hash);
+            if let Some((old, old_watch)) = existing {
                 trip.retired = old.retired;
                 retire(&mut trip, &root, old.local_path.parent());
+                watch.hold = old_watch.hold;
             }
             match open_in_app(&local) {
-                Ok(app_name) => Ok((trip, Watch::settled_at(fp, &hash), app_name)),
+                Ok(app_name) => {
+                    // PowerPoint is opening it: the host hears so now, not
+                    // at the next poll.
+                    sync_hold(&trip, &mut watch, &net, now_ms(), true);
+                    Ok((trip, watch, app_name))
+                }
                 Err(e) => {
                     if let Some(dir) = local.parent() {
                         let _ = std::fs::remove_dir_all(dir);
@@ -1466,8 +1631,9 @@ pub(super) async fn office_trip_resolve(
             Err("this deck isn't open in PowerPoint".to_string())
         };
     };
+    // "done" works without the host; it only needs it to let go of the hold.
     let net = if choice == "done" {
-        None
+        endpoint_for(&app, &alias).await.ok()
     } else {
         Some(endpoint_for(&app, &alias).await?)
     };
@@ -1496,7 +1662,9 @@ pub(super) async fn office_trip_resolve(
                     trip.state = TripState::Watching;
                     trip.message = None;
                     trip.conflict_hash = None;
+                    let hold = std::mem::take(&mut watch.hold);
                     watch = Watch::settled_at(fp, &hash);
+                    watch.hold = hold;
                     Ok(None)
                 })
             }
@@ -1505,6 +1673,11 @@ pub(super) async fn office_trip_resolve(
         let forget = choice == "done" && outcome.is_ok();
         if forget {
             remove_copies(&trip, &root);
+        }
+        // A copy moved the trip to another path; "theirs" reopened it; "done"
+        // ended it: the host hears each.
+        if let Some(net) = net.as_ref() {
+            sync_hold(&trip, &mut watch, net, now_ms(), !forget);
         }
         (outcome, trip, watch, forget)
     })
@@ -1757,6 +1930,8 @@ mod tests {
         uploads: RefCell<Vec<(String, Option<String>)>>,
         answers: RefCell<VecDeque<Result<Sent, Failure>>>,
         existing: Vec<String>,
+        holds: RefCell<Vec<(String, bool)>>,
+        hold_answers: RefCell<VecDeque<Result<(), HoldFailure>>>,
     }
 
     impl FakeHost {
@@ -1785,6 +1960,12 @@ mod tests {
         }
         fn exists(&self, remote_path: &str) -> Result<bool, Failure> {
             Ok(self.existing.iter().any(|p| p == remote_path))
+        }
+        fn hold(&self, remote_path: &str, held: bool) -> Result<(), HoldFailure> {
+            self.holds
+                .borrow_mut()
+                .push((remote_path.to_string(), held));
+            self.hold_answers.borrow_mut().pop_front().unwrap_or(Ok(()))
         }
     }
 
@@ -2140,5 +2321,164 @@ mod tests {
                 "message": "waiting for host-a",
             })
         );
+    }
+
+    fn held(path: &str) -> (String, bool) {
+        (path.to_string(), true)
+    }
+
+    fn let_go(path: &str) -> (String, bool) {
+        (path.to_string(), false)
+    }
+
+    /// One poll as `tick_all` runs it: the trip's step, then its hold.
+    fn poll(trip: &mut Trip, watch: &mut Watch, disk: &FakeDisk, host: &FakeHost, now: u64) {
+        step(
+            trip,
+            watch,
+            disk,
+            Some(host as &dyn Remote),
+            now,
+            &mut |_| {},
+        );
+        sync_hold(trip, watch, host, now, true);
+    }
+
+    #[test]
+    fn a_trip_holds_its_deck_on_the_host_while_powerpoint_has_it_open() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        // Opened: claimed at once, before PowerPoint's owner file shows.
+        sync_hold(&trip, &mut watch, &host, 0, true);
+        assert_eq!(*host.holds.borrow(), vec![held("/d/deck.pptx")]);
+        // Polls every 2 s refresh it only every 30 s.
+        *disk.open.borrow_mut() = true;
+        let mut now = 0;
+        while now < 2 * HOLD_REFRESH_MS {
+            now += 2_000;
+            poll(&mut trip, &mut watch, &disk, &host, now);
+        }
+        assert_eq!(host.holds.borrow().len(), 3, "{:?}", host.holds.borrow());
+        assert!(host.holds.borrow().iter().all(|(_, h)| *h));
+        // A save briefly replacing the owner file doesn't let go.
+        *disk.open.borrow_mut() = false;
+        now += 2_000;
+        poll(&mut trip, &mut watch, &disk, &host, now);
+        *disk.open.borrow_mut() = true;
+        now += 2_000;
+        poll(&mut trip, &mut watch, &disk, &host, now);
+        assert!(host.holds.borrow().iter().all(|(_, h)| *h));
+        // Closed for good: let go once, then nothing more.
+        *disk.open.borrow_mut() = false;
+        for _ in 0..10 {
+            now += 2_000;
+            poll(&mut trip, &mut watch, &disk, &host, now);
+        }
+        assert_eq!(host.holds.borrow().last(), Some(&let_go("/d/deck.pptx")));
+        assert_eq!(host.holds.borrow().iter().filter(|(_, h)| !h).count(), 1);
+        // The trip's end lets go of nothing more: nothing is claimed.
+        let before = host.holds.borrow().len();
+        sync_hold(&trip, &mut watch, &host, now, false);
+        assert_eq!(host.holds.borrow().len(), before);
+    }
+
+    #[test]
+    fn a_conflict_with_powerpoint_closed_does_not_hold_the_host() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        *disk.open.borrow_mut() = true;
+        poll(&mut trip, &mut watch, &disk, &host, 0);
+        disk.save(2, 'b');
+        poll(&mut trip, &mut watch, &disk, &host, 2_000);
+        host.answer(Ok(Sent::Conflict { hash: Some(h('z')) }));
+        poll(&mut trip, &mut watch, &disk, &host, 4_000);
+        assert_eq!(trip.state, TripState::Conflict);
+        // Still open in PowerPoint: still held through the conflict.
+        assert_eq!(host.holds.borrow().last(), Some(&held("/d/deck.pptx")));
+        *disk.open.borrow_mut() = false;
+        for n in 0..=CLOSED_POLLS as u64 {
+            poll(&mut trip, &mut watch, &disk, &host, 6_000 + n * 2_000);
+        }
+        assert_eq!(trip.state, TripState::Conflict, "the person still decides");
+        assert_eq!(host.holds.borrow().last(), Some(&let_go("/d/deck.pptx")));
+    }
+
+    #[test]
+    fn the_end_of_a_trip_and_a_copy_let_go_of_the_old_path() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        *disk.open.borrow_mut() = true;
+        poll(&mut trip, &mut watch, &disk, &host, 0);
+        // "save as a copy": the trip now targets the copy.
+        trip.remote_path = "/d/deck (PowerPoint copy).pptx".into();
+        sync_hold(&trip, &mut watch, &host, 1_000, true);
+        assert_eq!(
+            host.holds.borrow()[1..],
+            [
+                let_go("/d/deck.pptx"),
+                held("/d/deck (PowerPoint copy).pptx")
+            ]
+        );
+        // "done" (or PowerPoint closing it with everything sent): released
+        // at once, refresh cadence or not.
+        sync_hold(&trip, &mut watch, &host, 1_500, false);
+        assert_eq!(
+            host.holds.borrow().last(),
+            Some(&let_go("/d/deck (PowerPoint copy).pptx"))
+        );
+    }
+
+    #[test]
+    fn an_older_host_without_holds_is_not_asked_again() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        host.hold_answers
+            .borrow_mut()
+            .push_back(Err(HoldFailure::Unsupported));
+        sync_hold(&trip, &mut watch, &host, 0, true);
+        for n in 1..40 {
+            poll(&mut trip, &mut watch, &disk, &host, n * 2_000);
+        }
+        sync_hold(&trip, &mut watch, &host, 90_000, false);
+        assert_eq!(host.holds.borrow().len(), 1);
+        assert_eq!(trip.state, TripState::Watching);
+        assert_eq!(trip.message, None, "nothing shown");
+    }
+
+    #[test]
+    fn a_failing_hold_never_stalls_an_upload_and_is_tried_again_later() {
+        let (mut trip, mut watch) = opened();
+        let disk = FakeDisk::new();
+        let host = FakeHost::default();
+        *disk.open.borrow_mut() = true;
+        host.hold_answers
+            .borrow_mut()
+            .push_back(Err(HoldFailure::Failed("couldn't reach host-a".into())));
+        sync_hold(&trip, &mut watch, &host, 0, true);
+        // A save goes up while the hold keeps failing.
+        disk.save(2, 'b');
+        for n in 1..=3 {
+            host.hold_answers
+                .borrow_mut()
+                .push_back(Err(HoldFailure::Failed("refused".into())));
+            poll(&mut trip, &mut watch, &disk, &host, n * 2_000);
+        }
+        assert_eq!(host.uploads.borrow().len(), 1);
+        assert_eq!(trip.state, TripState::Watching);
+        assert_eq!(trip.message, None);
+        assert_eq!(trip.base_hash, h('b'));
+        // Not retried every poll: once per refresh interval.
+        assert_eq!(host.holds.borrow().len(), 1, "{:?}", host.holds.borrow());
+        host.hold_answers.borrow_mut().clear();
+        poll(&mut trip, &mut watch, &disk, &host, HOLD_REFRESH_MS);
+        assert_eq!(host.holds.borrow().len(), 2);
+        assert_eq!(watch.hold.confirmed_ms, Some(HOLD_REFRESH_MS));
+        // A claim whose answer was lost is still released at the end.
+        sync_hold(&trip, &mut watch, &host, HOLD_REFRESH_MS + 1, false);
+        assert_eq!(host.holds.borrow().last(), Some(&let_go("/d/deck.pptx")));
     }
 }

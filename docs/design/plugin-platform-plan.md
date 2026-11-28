@@ -111,12 +111,15 @@ asked for the platform to be built, starting with the trust phase (P6).
 | File kinds and file actions | `[[files]]`, `[[actions]]` | how a file opens; its toolbar and menu | sandboxed |
 | Data surfaces | `provides.surfaces` | editor marks, problems lists, a file's output, jumps | sandboxed |
 | Settings | `[[settings]]` | Settings → Plugins, and the card | sandboxed |
+| Changing documents (0.5) | `[access] writes = ["*.pptx"]` | the card's Changes line; each write in the activity log; an optional status line above the file (`status/1`) | sandboxed |
 | An output folder | implied by `[[programs]]` or `[[files]]` | build output outside the repository | sandboxed |
 | Programs | `[[programs]]` | the card's Runs line; the activity log | **privileged** |
 | Side programs | `[[tools]]` | the card's Downloads line; the Tools section | **privileged** |
 
 What stays out: network access from the component itself, writes into the workspace
-without a user's click, reads outside the workspace (other than the plugin's own
+without a user's click (apart from `package-write` on the document patterns a 0.5 manifest
+declares in `[access] writes`: macro-free Office packages only, hash-checked against the
+version the plugin read, logged, and a line on the card), reads outside the workspace (other than the plugin's own
 output and tools), and plugin code in the UI. Each is a
 [non-goal](#out-of-scope) or a later plan.
 
@@ -133,6 +136,7 @@ api = "0.2"
 files = "read"                    # "read" | "none"   (workspace files)
 timeline = "notes"                # "none" | "read" | "notes" (read + post notes)
 sessions = "read"                 # "none" | "read"
+# writes = ["*.pptx"]             # 0.5: the documents it may change through package-write (closed extension list)
 
 [[programs]]                      # privileged: the only programs it can run
 name = "latexmk"
@@ -603,7 +607,9 @@ follow:
   64 KiB.
 - The UI reads output files through `/raw` tickets. **Save to workspace** is a host
   action the user clicks (a `button` with the built-in `save-to-workspace` action);
-  a plugin cannot write into the workspace on its own.
+  a plugin cannot write into the workspace on its own, except through 0.5's
+  `package-write` on the patterns its manifest declares in `[access] writes`
+  ([guide](../agent-guides/plugins.md#changing-a-document-package-reads-and-writes-api-05)).
 
 ## 8. Tools: side programs a plugin installs
 

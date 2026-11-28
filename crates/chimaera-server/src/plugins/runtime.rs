@@ -54,11 +54,25 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use super::Manifest;
 use crate::AppState;
 
-/// The 0.4 world (`wit/`): what the host implements and speaks inside.
-pub(crate) mod v4 {
+/// The 0.5 world (`wit/`): what the host implements and speaks inside.
+pub(crate) mod v5 {
     wasmtime::component::bindgen!({
         world: "chimaera-plugin",
         path: "../chimaera-plugin-api/wit",
+        imports: { default: async },
+        exports: { default: async },
+    });
+}
+
+/// The 0.4 world (`wit-0.4/`), served unchanged beside 0.5: the same
+/// exports, and the imports without 0.5's `package-read`, `package-write`,
+/// `held` and `watch-hold`, under its own package version; its `event` has
+/// no `hold-ended`. The host translates its types at the edge
+/// (`hostfns::v4_host`, `invoke_v4`).
+pub(crate) mod v4 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.4",
         imports: { default: async },
         exports: { default: async },
     });
@@ -101,7 +115,7 @@ pub(crate) mod v1 {
     });
 }
 
-pub(crate) use v4::chimaera::plugin::types as wit;
+pub(crate) use v5::chimaera::plugin::types as wit;
 
 /// Wall-clock budget for `tools`, `instructions`, `call-tool`, `query` and
 /// `on-event`; `knowledge` (a whole reader pass) gets `KNOWLEDGE_BUDGET`.
@@ -110,6 +124,10 @@ const KNOWLEDGE_BUDGET: Duration = Duration::from_secs(30);
 /// Past the budget, a call still waiting (a host function stuck on a slow
 /// filesystem, where no guest code runs to be interrupted) is abandoned.
 const HOST_GRACE: Duration = Duration::from_secs(2);
+/// The most wall-clock time host functions may add to one call's budget
+/// (`HostState::host_work`): hashing and splicing a 256 MiB package takes
+/// seconds of host time, which must not count against the guest's own 5 s.
+const HOST_WORK_MAX: Duration = Duration::from_secs(120);
 /// The epoch tick: the resolution of every deadline.
 const TICK: Duration = Duration::from_millis(100);
 /// Linear memory per instance.
@@ -158,6 +176,7 @@ enum Pre {
     V2(v2::ChimaeraPluginPre<HostState>),
     V3(v3::ChimaeraPluginPre<HostState>),
     V4(v4::ChimaeraPluginPre<HostState>),
+    V5(v5::ChimaeraPluginPre<HostState>),
 }
 
 /// A live instance's bindings, of the world it was built against.
@@ -166,6 +185,7 @@ enum Bindings {
     V2(v2::ChimaeraPlugin),
     V3(v3::ChimaeraPlugin),
     V4(v4::ChimaeraPlugin),
+    V5(v5::ChimaeraPlugin),
 }
 
 /// One plugin's compiled builds by SHA-256, most recently used first. Only
@@ -251,11 +271,12 @@ fn build_shared() -> wasmtime::Result<Shared> {
     let mut linker: Linker<HostState> = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     // Every world in one linker: their imports are versioned
-    // (`chimaera:plugin/host@0.1.0`, … `…@0.4.0`), so they never collide.
+    // (`chimaera:plugin/host@0.1.0`, … `…@0.5.0`), so they never collide.
     v1::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v2::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v3::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v4::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v5::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     // The daemon's one ticker: it only bumps an atomic, 10 times a second,
     // and only once a plugin has been used.
     let ticking = engine.clone();
@@ -336,7 +357,8 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
             "0.1" => Pre::V1(v1::ChimaeraPluginPre::new(pre)?),
             "0.2" => Pre::V2(v2::ChimaeraPluginPre::new(pre)?),
             "0.3" => Pre::V3(v3::ChimaeraPluginPre::new(pre)?),
-            _ => Pre::V4(v4::ChimaeraPluginPre::new(pre)?),
+            "0.4" => Pre::V4(v4::ChimaeraPluginPre::new(pre)?),
+            _ => Pre::V5(v5::ChimaeraPluginPre::new(pre)?),
         })
     })
     .await
@@ -537,6 +559,10 @@ pub(crate) struct HostState {
     /// Set by `begin`, cleared by `end`: an idle instance never holds the
     /// daemon's state (the store lives in that state — a cycle otherwise).
     pub(super) call: Option<CallScope>,
+    /// Milliseconds host functions added to the call in flight
+    /// (`host_work`), read by the abandon timer while the call runs; reset
+    /// by `begin`.
+    extra_ms: Arc<AtomicU64>,
 }
 
 /// What the host knows about the call in flight. The host serves from this,
@@ -591,11 +617,13 @@ impl HostState {
             access,
             manifest: None,
             call: None,
+            extra_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn begin(&mut self, app: &Arc<AppState>, cx: &wit::Context, budget: Duration, kind: CallKind) {
         self.deadline = Instant::now() + budget;
+        self.extra_ms.store(0, Ordering::Relaxed);
         self.stderr.clear();
         self.call = Some(CallScope {
             app: app.clone(),
@@ -603,6 +631,33 @@ impl HostState {
             logs: 0,
             kind,
         });
+    }
+
+    /// Run slow host work (`fut`: a package hash and splice, off the
+    /// reactor) without spending the guest's budget on it: up to `grant` is
+    /// added to the call's deadline and to its abandon timer before it
+    /// starts (a 256 MiB deck takes seconds), and what it did not use is
+    /// taken back after. All host work of one call together gets at most
+    /// `HOST_WORK_MAX`; past that the work runs on the guest's own budget.
+    /// Work that outruns its grant is abandoned with the call like any slow
+    /// host function, so `fut` must leave nothing half done when dropped.
+    pub(super) async fn host_work<T>(
+        &mut self,
+        grant: Duration,
+        fut: impl Future<Output = T>,
+    ) -> T {
+        let used = Duration::from_millis(self.extra_ms.load(Ordering::Relaxed));
+        let grant = grant.min(HOST_WORK_MAX.saturating_sub(used));
+        let ms = grant.as_millis() as u64;
+        self.extra_ms.fetch_add(ms, Ordering::Relaxed);
+        self.deadline += grant;
+        let started = Instant::now();
+        let out = fut.await;
+        let unused = grant.saturating_sub(started.elapsed());
+        self.extra_ms
+            .fetch_sub(unused.as_millis() as u64, Ordering::Relaxed);
+        self.deadline -= unused;
+        out
     }
 
     fn end(&mut self) {
@@ -842,7 +897,8 @@ enum Reply {
 async fn invoke(live: &mut Live, cx: &wit::Context, call: Call) -> wasmtime::Result<Reply> {
     let store = &mut live.store;
     let plugin = match &live.plugin {
-        Bindings::V4(plugin) => plugin,
+        Bindings::V5(plugin) => plugin,
+        Bindings::V4(old) => return invoke_v4(old, store, cx, call).await,
         Bindings::V3(old) => return invoke_v3(old, store, cx, call).await,
         Bindings::V2(old) => return invoke_v2(old, store, cx, call).await,
         Bindings::V1(old) => return invoke_v1(old, store, cx, call).await,
@@ -871,6 +927,94 @@ async fn invoke(live: &mut Live, cx: &wit::Context, call: Call) -> wasmtime::Res
         Call::ToolResume(name, job) => {
             Reply::ToolResult(screens.call_tool_resume(store, cx, &name, &job).await?)
         }
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.4 build: the same exports as 0.5, its own types; its
+/// `event` has no `hold-ended`, which never reaches it (a 0.4 manifest
+/// can't declare it).
+async fn invoke_v4(
+    plugin: &v4::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
+    use v4::chimaera::plugin::types as old;
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    let cx = old::Context {
+        workspace: cx.workspace.clone(),
+        session: cx.session.clone(),
+        mastermind: cx.mastermind,
+    };
+    let result = |r: old::ToolResult| wit::ToolResult {
+        text: r.text,
+        is_error: r.is_error,
+        wait: r.wait,
+    };
+    Ok(match call {
+        Call::Tools => Reply::Tools(
+            exports
+                .call_tools(store)
+                .await?
+                .into_iter()
+                .map(|d| wit::ToolDef {
+                    name: d.name,
+                    description: d.description,
+                    input_schema: d.input_schema,
+                })
+                .collect(),
+        ),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => Reply::ToolResult(result(
+            exports.call_call_tool(store, &cx, &name, &args).await?,
+        )),
+        Call::Knowledge(known) => Reply::Knowledge(
+            exports
+                .call_knowledge(store, &cx, known.as_ref())
+                .await?
+                .map(|s| {
+                    s.map(|s| wit::Snapshot {
+                        stamp: s.stamp,
+                        data: s.data,
+                    })
+                }),
+        ),
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, &cx, &name, &args).await?),
+        Call::OnEvent(event) => {
+            let event = match event {
+                wit::Event::Hook(h) => old::Event::Hook(old::Hook {
+                    session: h.session,
+                    name: h.name,
+                }),
+                wit::Event::SessionEnded(s) => old::Event::SessionEnded(s),
+                wit::Event::SwitchedOn => old::Event::SwitchedOn,
+                wit::Event::SwitchedOff => old::Event::SwitchedOff,
+                wit::Event::FileSaved(p) => old::Event::FileSaved(p),
+                wit::Event::FileChanged(p) => old::Event::FileChanged(p),
+                wit::Event::JobFinished(j) => old::Event::JobFinished(old::JobEnd {
+                    id: j.id,
+                    exit: j.exit,
+                    timed_out: j.timed_out,
+                    duration_ms: j.duration_ms,
+                }),
+                wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
+            };
+            Reply::Event(exports.call_on_event(store, &cx, &event).await?)
+        }
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, &cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, &cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => Reply::ToolResult(result(
+            screens.call_tool_resume(store, &cx, &name, &job).await?,
+        )),
         Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
     })
 }
@@ -942,6 +1086,8 @@ async fn invoke_v3(
                     duration_ms: j.duration_ms,
                 }),
                 wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                // 0.5 only: an older manifest can't declare it.
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
             };
             Reply::Event(exports.call_on_event(store, &cx, &event).await?)
         }
@@ -1027,6 +1173,8 @@ async fn invoke_v2(
                     duration_ms: j.duration_ms,
                 }),
                 wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                // 0.5 only: an older manifest can't declare it.
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
             };
             Reply::Event(exports.call_on_event(store, &cx, &event).await?)
         }
@@ -1112,6 +1260,24 @@ async fn invoke_v1(
             Reply::Unsupported
         }
     })
+}
+
+/// `fut`, abandoned once `base` plus whatever host work added (`extra_ms`)
+/// has passed since it started: `tokio::time::timeout` with a deadline that
+/// can move later while the call runs.
+async fn within<F: Future>(base: Duration, extra_ms: &AtomicU64, fut: F) -> Result<F::Output, ()> {
+    let started = Instant::now();
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        let limit = base + Duration::from_millis(extra_ms.load(Ordering::Relaxed));
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(());
+        }
+        if let Ok(out) = tokio::time::timeout(left, fut.as_mut()).await {
+            return Ok(out);
+        }
+    }
 }
 
 /// Why a call failed, in words for the log and the caller.
@@ -1363,6 +1529,7 @@ impl PluginRuntime {
                     Pre::V2(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V2),
                     Pre::V3(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V3),
                     Pre::V4(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V4),
+                    Pre::V5(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V5),
                 }
             })
             .await;
@@ -1396,7 +1563,8 @@ impl PluginRuntime {
         let mut live = guard.take().expect("instantiated above");
         live.store.data_mut().begin(state, &cx, budget, kind);
         live.store.set_epoch_deadline(1);
-        let outcome = tokio::time::timeout(budget + HOST_GRACE, invoke(&mut live, &cx, call)).await;
+        let extra_ms = live.store.data().extra_ms.clone();
+        let outcome = within(budget + HOST_GRACE, &extra_ms, invoke(&mut live, &cx, call)).await;
         live.store.data_mut().end();
         slot.touch();
         let why = match outcome {

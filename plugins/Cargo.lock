@@ -16,7 +16,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "chimaera-plugin-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -42,6 +42,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimaera-plugin-api-v0-4"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen 0.63.0",
+]
+
+[[package]]
 name = "chimaera-plugin-test-api-03"
 version = "0.1.0"
 dependencies = [
@@ -49,10 +58,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimaera-plugin-test-api-04"
+version = "0.1.0"
+dependencies = [
+ "chimaera-plugin-api-v0-4",
+]
+
+[[package]]
 name = "chimaera-plugin-test-fixture"
 version = "0.1.0"
 dependencies = [
  "chimaera-plugin-api-v0-1",
+]
+
+[[package]]
+name = "chimaera-plugin-test-package"
+version = "0.1.0"
+dependencies = [
+ "chimaera-plugin-api",
 ]
 
 [[package]]

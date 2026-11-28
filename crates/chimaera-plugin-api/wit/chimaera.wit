@@ -1,4 +1,4 @@
-package chimaera:plugin@0.4.0;
+package chimaera:plugin@0.5.0;
 
 // The platform world (docs/design/plugin-platform-plan.md). Everything 0.1 had keeps
 // its meaning; 0.2 adds the `platform` imports (output folders, data surfaces,
@@ -8,8 +8,11 @@ package chimaera:plugin@0.4.0;
 // export: the plugin's own web pages (docs/design/rich-views-plan.md, Part
 // 2), and `host.read-at`. 0.4 adds three `platform` imports: `web-call` and
 // `web-call-result` (a plugin asks its own page), and `reveal` (a view opened
-// beside the calling session). The host serves 0.1, 0.2 and 0.3 beside it
-// (`wit-0.1/`, `wit-0.2/`, `wit-0.3/`).
+// beside the calling session). 0.5 adds `package-read` and `package-write`
+// (a zip package such as an Office file, read and changed part by part, never
+// over a newer version on disk), `held` and `watch-hold` (whether a person
+// has a file open elsewhere), and the `hold-ended` event. The host serves
+// 0.1 to 0.4 beside it (`wit-0.1/` … `wit-0.4/`).
 
 interface types {
     /// A JSON document as text (serde on both sides).
@@ -58,12 +61,86 @@ interface types {
         job-finished(job-end),
         /// One of its declared settings changed: its key.
         settings-changed(string),
+        /// 0.5: a file this plugin watches with `watch-hold` is no longer
+        /// held (declare `hold-ended` in `[provides] events`): its path.
+        hold-ended(string),
     }
     record hook { session: string, name: string }
 
     /// How a job ended: its exit code (none when a signal ended it),
     /// whether the host's time limit stopped it, and how long it ran.
     record job-end { id: string, exit: option<s32>, timed-out: bool, duration-ms: u64 }
+
+    /// 0.5: one part of a zip package (an Office file's `ppt/slides/slide1.xml`).
+    record part-info {
+        name: string,
+        /// Uncompressed bytes.
+        size: u64,
+        crc32: u32,
+    }
+
+    /// 0.5: a package as it is on disk right now, and the parts asked for.
+    record package-view {
+        /// The whole file's sha256 (lowercase hex): what `package-write`
+        /// takes as `expect`.
+        sha256: string,
+        /// The file's size in bytes.
+        size: u64,
+        /// Every part, in the package's own order (at most 4,096).
+        parts: list<part-info>,
+        /// The parts asked for, in the order asked. A part past the call's
+        /// `cap` is cut there (`part-bytes.truncated`).
+        data: list<part-bytes>,
+    }
+    record part-bytes { name: string, offset: u64, bytes: list<u8>, truncated: bool }
+
+    /// 0.5: where a written part's contents come from.
+    variant part-source {
+        bytes(list<u8>),
+        /// A workspace file (`[access] files = "read"`), streamed: a picture
+        /// or a film too large to pass through the plugin's memory.
+        file(string),
+        /// A file in the plugin's output folder, streamed.
+        output(string),
+    }
+    record part-write { name: string, source: part-source }
+
+    /// 0.5: what `package-write` changes. A name appears once across the
+    /// three lists. `replace` names parts the package has, `add` parts it
+    /// lacks, `remove` parts it has.
+    record package-edit {
+        replace: list<part-write>,
+        add: list<part-write>,
+        remove: list<string>,
+        /// Write even while a person has the file open elsewhere (`held`).
+        /// The write is recorded and shown as one made over an open file.
+        over-hold: bool,
+        /// One line for the activity log (what changed, in the plugin's
+        /// words; at most 200 characters, shown as plain text).
+        note: option<string>,
+    }
+
+    /// 0.5: who has a file open elsewhere.
+    enum hold-by {
+        /// An office app on this host (its owner file sits beside the file).
+        office,
+        /// The Chimaera app opened it in an office app on the person's own
+        /// computer (a remote file's round trip).
+        app,
+    }
+
+    /// 0.5: how a `package-write` ended.
+    variant write-outcome {
+        /// Written: the file's new sha256.
+        written(string),
+        /// Not written: the file on disk is not `expect`. Its sha256 now;
+        /// none when it is gone, or when a new file was asked for and one
+        /// exists (read it to learn its hash).
+        changed(option<string>),
+        /// Not written: a person has it open, and the edit did not say
+        /// `over-hold`.
+        held(hold-by),
+    }
 
     enum level { debug, info, warn, error }
 }
@@ -102,7 +179,7 @@ interface host {
 
 /// The platform: what 0.2 adds for a plugin to ask.
 interface platform {
-    use types.{context, entry, json};
+    use types.{context, entry, json, package-view, package-edit, write-outcome, hold-by};
 
     /// The plugin's output folder for this workspace (outside the
     /// repository; a quota; `output:<path>` in screens and job specs).
@@ -164,6 +241,33 @@ interface platform {
     /// {file, args?} (a file it claims). Only from a session's own call, at
     /// most 4 a minute per session. What happened, in words.
     reveal: func(cx: context, spec: json) -> result<string, string>;
+
+    /// 0.5: read a zip package in the workspace (`[access] files = "read"`):
+    /// its hash, its part list, and the named parts' contents from `offset`
+    /// (applies to the first named part only when more than one is named;
+    /// pass 0 otherwise), at most `cap` bytes in all (≤ 8 MiB). No names:
+    /// the list alone. One call is one consistent version of the file.
+    package-read: func(cx: context, path: string, parts: list<string>, offset: u64, cap: u32) -> result<package-view, string>;
+
+    /// 0.5: change a zip package the manifest's `[access] writes` covers.
+    /// `source` none: `target` is edited in place and `expect` must be its
+    /// sha256 as last read. `source` some: the package at `source` (a
+    /// workspace path, or `output:<path>` in the plugin's output folder) is
+    /// read, edited and written to `target`; `expect` none then means
+    /// `target` must not exist, some means it is replaced only if it still
+    /// has that hash. Untouched parts are copied byte for byte. Never writes
+    /// over a version it was not told about, never leaves a partial file.
+    package-write: func(cx: context, target: string, source: option<string>, expect: option<string>, edit: package-edit) -> result<write-outcome, string>;
+
+    /// 0.5: whether a person has `path` open elsewhere (`[access] files =
+    /// "read"`, or a `writes` pattern covering it).
+    held: func(cx: context, path: string) -> result<option<hold-by>, string>;
+
+    /// 0.5: hear `hold-ended(path)` once, when `path` stops being held (at
+    /// most 16 paths per plugin and workspace; a path not held now answers
+    /// an error, since there is nothing to wait for). Kept in memory: after
+    /// a daemon restart, ask `held` again.
+    watch-hold: func(cx: context, path: string) -> result<_, string>;
 }
 
 /// What a plugin provides (as in 0.1).

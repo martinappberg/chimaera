@@ -1036,4 +1036,43 @@ mod tests {
             "a local build in /home/me/x"
         );
     }
+
+    /// A sandboxed first-party update is verified only while the lock
+    /// records its digest: starting to change documents is a new digest, so
+    /// it loses that standing until the lock is bumped. Shown on mycelium's
+    /// pinned release, first moved to 0.5 with the same capabilities.
+    #[test]
+    fn a_first_party_update_that_starts_writing_leaves_the_lock() {
+        let toml = crate::plugins::test_catalog::dist_test_text("mycelium/plugin.toml");
+        let pinned = super::super::parse_manifest(&toml).unwrap();
+        assert!(lock_covers(&pinned), "the lock records the pinned release");
+        // 0.1 implied file reads; 0.5 says them. Same atoms, same digest.
+        let on_05 = toml.replacen("api = \"0.1\"", "api = \"0.5\"", 1).replacen(
+            "[access]\n",
+            "[access]\nfiles = \"read\"\n",
+            1,
+        );
+        let moved = super::super::parse_manifest(&on_05).unwrap();
+        assert_eq!(moved.caps.digest(), pinned.caps.digest());
+        assert!(lock_covers(&moved));
+        let writing = super::super::parse_manifest(&on_05.replacen(
+            "[access]\n",
+            "[access]\nwrites = [\"*.pptx\"]\n",
+            1,
+        ))
+        .unwrap();
+        assert_eq!(writing.caps.tier(), Tier::Sandboxed);
+        assert!(!lock_covers(&writing), "a new capability is not the lock's");
+        let grown: Vec<String> = writing
+            .caps
+            .beyond(&moved.caps)
+            .lines()
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            grown,
+            ["Changes *.pptx files in this workspace, never over a newer version on disk"]
+        );
+    }
 }

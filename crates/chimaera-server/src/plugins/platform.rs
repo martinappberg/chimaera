@@ -824,6 +824,11 @@ pub(crate) struct Platform {
     pub(crate) web_headless: super::web_headless::Headless,
     /// Views opened beside a session, per session (`reveal`).
     pub(crate) reveals: super::reveal::Reveals,
+    /// Files a person has open elsewhere, and who waits for them (`holds`).
+    pub(crate) holds: super::holds::Holds,
+    /// Package writes: per-plugin rate windows and the writer limit
+    /// (`package`).
+    pub(crate) package: super::package::Writes,
 }
 
 impl Platform {
@@ -843,6 +848,8 @@ impl Platform {
             web_calls: Default::default(),
             web_headless: Default::default(),
             reveals: Default::default(),
+            holds: Default::default(),
+            package: Default::default(),
         }
     }
 }
@@ -854,6 +861,7 @@ pub(crate) async fn forget_plugin(state: &std::sync::Arc<crate::AppState>, plugi
     crate::lock(&p.surfaces).forget_plugin(plugin);
     crate::lock(&p.screens).forget_plugin(plugin);
     crate::lock(&p.files).forget_plugin(plugin);
+    super::holds::forget_plugin(state, plugin);
     super::jobs::cancel_where(state, plugin, None);
     let state = state.clone();
     let plugin = plugin.to_string();
@@ -872,6 +880,7 @@ pub(crate) fn forget_workspace(state: &std::sync::Arc<crate::AppState>, ws: &str
     crate::lock(&p.surfaces).forget_workspace(ws);
     crate::lock(&p.screens).forget_workspace(ws);
     crate::lock(&p.files).forget_workspace(ws);
+    super::holds::forget_workspace(state, ws);
     for m in super::catalog(state).iter() {
         super::jobs::cancel_where(state, &m.id, Some(ws));
     }

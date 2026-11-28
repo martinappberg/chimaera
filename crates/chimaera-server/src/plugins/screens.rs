@@ -646,9 +646,22 @@ pub(crate) async fn file_action_route(
         return super::bad_request(format!("{} is not for {}", decl.label, body.file));
     }
     let payload = json!({"file": body.file});
+    file_answer(&state, &m, &ws, &action, &payload).await
+}
+
+/// `on-action("", action, payload)` for a file-level button (a file menu
+/// item, a status chip's button) and its answer, checked: `{"message"?,
+/// "open"?: {"view", "file"?}}`.
+async fn file_answer(
+    state: &Arc<AppState>,
+    m: &Arc<Manifest>,
+    ws: &str,
+    action: &str,
+    payload: &Value,
+) -> Response {
     let text = match state
         .plugin_runtime
-        .on_action(&state, &m, &ws, "", &action, &payload.to_string())
+        .on_action(state, m, ws, "", action, &payload.to_string())
         .await
     {
         Ok(text) => text,
@@ -675,7 +688,7 @@ pub(crate) async fn file_action_route(
         // opens on the file the action ran on.
         let file = match o.get("file").and_then(Value::as_str) {
             Some(f) if decl.slot == Slot::File => {
-                if !workspace_file(f) || !super::platform::file_view_may_draw(&m, view, f) {
+                if !workspace_file(f) || !super::platform::file_view_may_draw(m, view, f) {
                     return None;
                 }
                 Some(f)
@@ -687,9 +700,43 @@ pub(crate) async fn file_action_route(
     Json(json!({"message": message, "open": open})).into_response()
 }
 
+/// `POST /workspaces/{id}/plugins/{pid}/status-actions/{action} {file}`: a
+/// button of the plugin's `status/1` above `file`; `on-action("", action,
+/// {"file", "status": true})`, answered as a file action is. Only a button
+/// the status shows NOW: a chip drawn before the plugin withdrew it must
+/// not run what it no longer offers.
+pub(crate) async fn status_action_route(
+    State(state): State<Arc<AppState>>,
+    AxPath((ws, pid, action)): AxPath<(String, String, String)>,
+    Json(body): Json<FileActionBody>,
+) -> Response {
+    let m = match active_plugin(&state, &ws, &pid).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    if !super::surfaces::status_action_id(&action) {
+        return super::bad_request(format!("{action:?} is not a status button's id"));
+    }
+    if let Err(err) = super::surfaces::status_key_allowed(&m, &body.file) {
+        return super::bad_request(err);
+    }
+    match super::surfaces::status_actions(&state, &m.id, &ws, &body.file) {
+        None => return super::not_found(&format!("a status of {} above {}", m.name, body.file)),
+        Some(ids) if !ids.contains(&action) => {
+            return super::not_found(&format!(
+                "{action} in {}'s status above {} (it no longer offers it)",
+                m.name, body.file
+            ))
+        }
+        Some(_) => {}
+    }
+    let payload = json!({"file": body.file, "status": true});
+    file_answer(&state, &m, &ws, &action, &payload).await
+}
+
 /// A path a plugin may name for a file view to open on: workspace-relative,
 /// `/`-separated, with no empty, `.` or `..` segment.
-fn workspace_file(f: &str) -> bool {
+pub(crate) fn workspace_file(f: &str) -> bool {
     !f.is_empty()
         && f.len() <= 1024
         && !f.contains('\\')

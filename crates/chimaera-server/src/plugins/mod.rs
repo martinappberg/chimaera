@@ -56,10 +56,12 @@ pub(crate) mod activity;
 pub(crate) mod browser;
 pub mod capabilities;
 pub(crate) mod files;
+pub(crate) mod holds;
 pub(crate) mod hostfns;
 pub(crate) mod installed;
 pub(crate) mod jobs;
 pub(crate) mod output;
+pub(crate) mod package;
 pub(crate) mod pdata;
 pub(crate) mod platform;
 pub(crate) mod preview;
@@ -80,12 +82,12 @@ pub(crate) mod web_headless;
 /// How long a workspace's detect result is trusted before a re-stat.
 const DETECT_TTL: Duration = Duration::from_secs(30);
 
-/// The newest WIT version (`chimaera:plugin@0.4.x`): what a new plugin targets.
-pub(crate) const API: &str = "0.4";
+/// The newest WIT version (`chimaera:plugin@0.5.x`): what a new plugin targets.
+pub(crate) const API: &str = "0.5";
 /// Every WIT version this host serves. A manifest's `api` must be one of
 /// them; a WIT bump adds a version here and keeps the old ones (each through
-/// its own bindings, `runtime::v1`, `v2`, `v3`).
-pub(crate) const SERVED_APIS: &[&str] = &["0.1", "0.2", "0.3", API];
+/// its own bindings, `runtime::v1` … `v4`).
+pub(crate) const SERVED_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.4", API];
 /// MCP tools one plugin may name (`provides.mcp_tools`): each is offered,
 /// with its schema, in every session's `tools/list` where it is on.
 pub(crate) const MCP_TOOLS_MAX: usize = 64;
@@ -464,6 +466,9 @@ fn behaviour(m: &Manifest) -> String {
         id,
         api,
         detect,
+        // Whole, `writes` included: its patterns are sorted when parsed
+        // (`capabilities::normalise`), so listing them in another order is
+        // not a change, and adding, dropping or editing one is.
         access,
         requires,
         recommends,
@@ -876,6 +881,118 @@ mod behaviour_tests {
         }
     }
 
+    /// A 0.5 plugin that changes documents.
+    fn writer(writes: &str) -> String {
+        format!(
+            "{}[access]\nfiles = \"read\"\nwrites = [{writes}]\n[release]\ngithub = \"o/notes\"\n",
+            HEAD.replace("api = \"0.2\"", "api = \"0.5\"")
+        )
+    }
+
+    /// `[access] writes` is behaviour: `access` is compared whole. Its order
+    /// is not: the patterns are sorted when parsed (`capabilities::normalise`),
+    /// since `may_write` only asks whether any matches. Sorting, rather than
+    /// letting a reorder wait for a person, keeps the comparison in step with
+    /// the digest, which is order-free too: a release that only reorders
+    /// asks no one, here or on a user's machine.
+    #[test]
+    fn writes_are_behaviour_and_their_order_is_not() {
+        let pinned = writer("\"*.pptx\", \"decks/**/*.docx\"");
+        for (what, next) in [
+            (
+                "adding a pattern",
+                writer("\"*.pptx\", \"decks/**/*.docx\", \"*.xlsx\""),
+            ),
+            ("dropping a pattern", writer("\"*.pptx\"")),
+            ("changing a pattern", writer("\"*.pptx\", \"decks/*.docx\"")),
+            ("dropping them all", writer("")),
+        ] {
+            assert!(!same(&pinned, &next), "{what} is behaviour");
+            assert_ne!(
+                m(&pinned).caps.digest(),
+                m(&next).caps.digest(),
+                "{what} changes the digest"
+            );
+        }
+        let reordered = writer("\"decks/**/*.docx\", \"*.pptx\"");
+        assert!(same(&pinned, &reordered), "a reorder is not behaviour");
+        assert_eq!(m(&pinned).caps.digest(), m(&reordered).caps.digest());
+        assert!(same(
+            &pinned,
+            &pinned.replace(
+                "writes = [\"*.pptx\", \"decks/**/*.docx\"]",
+                "writes = [ 'decks/**/*.docx', # a comment\n  \"*.pptx\", ]"
+            )
+        ));
+    }
+
+    /// Every key of `[access]` is behaviour (the destructure classifies the
+    /// top level; `[access]` is compared whole, so each key is checked here),
+    /// and an unknown one is refused.
+    #[test]
+    fn every_access_key_is_behaviour() {
+        let pinned = writer("\"*.pptx\"");
+        for (what, next) in [
+            (
+                "files",
+                pinned.replace("files = \"read\"", "files = \"none\""),
+            ),
+            (
+                "timeline",
+                pinned.replace(
+                    "files = \"read\"\n",
+                    "files = \"read\"\ntimeline = \"read\"\n",
+                ),
+            ),
+            (
+                "sessions",
+                pinned.replace(
+                    "files = \"read\"\n",
+                    "files = \"read\"\nsessions = \"read\"\n",
+                ),
+            ),
+            ("writes", pinned.replace("\"*.pptx\"", "\"*.docx\"")),
+        ] {
+            assert_ne!(pinned, next, "{what}: the case changes something");
+            assert!(!same(&pinned, &next), "access.{what} is behaviour");
+        }
+        refuses_unknown(
+            &pinned.replace("writes = [", "zz_writes = 1\nwrites = ["),
+            "[access] beside writes",
+        );
+    }
+
+    /// What the plugin-lock workflow is told about a release that starts
+    /// changing documents: not the same, sandboxed still, and the new Can
+    /// line named as added.
+    #[test]
+    fn describe_bump_reports_an_added_write() {
+        let pinned = writer("\"*.pptx\"");
+        let next = writer("\"*.pptx\", \"*.docx\"").replace("0.1.0", "0.1.1");
+        let v = capabilities::describe_bump(&next, &pinned).unwrap();
+        assert_eq!(v["same_behaviour"], false);
+        assert_eq!(v["release"]["tier"], "sandboxed");
+        assert_ne!(v["release"]["caps"], v["pinned"]["caps"]);
+        // The Can lines of the atoms it adds: the new pattern alone.
+        assert_eq!(
+            v["added"],
+            serde_json::json!([{
+                "text": "Changes *.docx files in this workspace, never over a newer version on disk",
+                "privileged": false
+            }])
+        );
+        assert_eq!(v["dropped"], serde_json::json!([]));
+        // From nothing: the only added line is the write.
+        let plain = format!(
+            "{}[access]\nfiles = \"read\"\n[release]\ngithub = \"o/notes\"\n",
+            HEAD.replace("api = \"0.2\"", "api = \"0.5\"")
+        );
+        let v = capabilities::describe_bump(&pinned, &plain).unwrap();
+        assert_eq!(v["same_behaviour"], false);
+        assert_eq!(v["dropped"], serde_json::json!([]));
+        assert_eq!(v["added"].as_array().unwrap().len(), 1, "{v}");
+    }
+
     /// The answer the plugin-lock workflow validates key by key
     /// (`bumpFacts` in .github/scripts/plugin-lock.mjs): a change to its
     /// shape fails here, in the PR that makes it.
@@ -995,9 +1112,19 @@ pub(crate) enum EventKind {
     FileChanged,
     JobFinished,
     SettingsChanged,
+    // 0.5 only (`validate`): a path `watch-hold` waited for is free.
+    HoldEnded,
 }
 
 impl EventKind {
+    /// Whether a build of `api` could hear it (that WIT's `event` variant).
+    fn heard_by(self, api: &str) -> bool {
+        match self {
+            EventKind::HoldEnded => !matches!(api, "0.1" | "0.2" | "0.3" | "0.4"),
+            other => api != "0.1" || other.in_v1(),
+        }
+    }
+
     /// Whether a 0.1 build could hear it (its WIT's `event` variant).
     fn in_v1(self) -> bool {
         matches!(
@@ -1133,8 +1260,19 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             ));
         }
     }
+    if let Some(e) = m
+        .provides
+        .events
+        .iter()
+        .find(|e| *e == &EventKind::HoldEnded && !e.heard_by(&m.api))
+    {
+        return Err(format!(
+            "the event {e:?} needs api = \"0.5\" (a {} component can't hear it)",
+            m.api
+        ));
+    }
     if m.api == "0.1" {
-        if let Some(e) = m.provides.events.iter().find(|e| !e.in_v1()) {
+        if let Some(e) = m.provides.events.iter().find(|e| !e.heard_by("0.1")) {
             return Err(format!(
                 "the event {e:?} needs api = \"0.2\" (a 0.1 component can't hear it)"
             ));
@@ -1160,6 +1298,7 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
         web::validate(decl)?;
     }
     platform::validate(m)?;
+    capabilities::validate(m)?;
     // A 0.1 manifest can't declare [[tools]] (refused above), so this also
     // keeps provides.browser to 0.2.
     if let Some(program) = &m.provides.browser {
@@ -1187,6 +1326,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     }
     let mut m = toml::from_str::<Manifest>(text).map_err(|e| format!("plugin.toml: {e}"))?;
     validate(&m)?;
+    capabilities::normalise(&mut m);
     m.caps = capabilities::Caps::of(&m);
     Ok(m)
 }
@@ -1562,6 +1702,24 @@ pub(crate) mod test_catalog {
         add(
             &dist_test_text("test-api-03/plugin.toml"),
             dist_test_bytes("test-api-03/plugin.wasm"),
+        )
+    }
+
+    /// A 0.4 component (`plugins/test-api-0.4`, on the frozen 0.4 SDK): the
+    /// host's 0.4 world, served beside 0.5.
+    pub(crate) fn api04() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-api-04/plugin.toml"),
+            dist_test_bytes("test-api-04/plugin.wasm"),
+        )
+    }
+
+    /// The package fixture (`plugins/test-package`): package reads and
+    /// writes, holds, a `status/1` surface.
+    pub(crate) fn package() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-package/plugin.toml"),
+            dist_test_bytes("test-package/plugin.wasm"),
         )
     }
 

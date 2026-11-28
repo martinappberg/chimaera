@@ -926,6 +926,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tower-http 0.7.1",
  "tracing",
+ "unicode-normalization",
  "wasmtime",
  "wasmtime-wasi",
  "zip 9.0.3",

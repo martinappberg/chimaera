@@ -1,0 +1,23 @@
+# Test-only: built into plugins/dist-test, embedded only by the daemon's
+# test builds. A 0.4 component, so the host's frozen 0.4 world stays proven.
+id = "test-api-04"
+name = "API 0.4 fixture"
+version = "0.1.0"
+summary = "A plugin built against plugin API 0.4, for chimaera's tests."
+api = "0.4"
+
+[access]
+files = "read"
+
+[provides]
+mcp_tools = ["echo04"]
+events = ["file-changed"]
+
+[adds]
+ui = ["A board tab"]
+agents = ["1 tool: echo04"]
+
+[[views]]
+id = "board"
+title = "API 0.4 board"
+slot = "tab"

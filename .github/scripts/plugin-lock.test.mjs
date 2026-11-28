@@ -365,6 +365,29 @@ test("a bump that adds a tool waits, carries the new caps, and says what it adds
   assert.match(body, /a green check here is not an approval/);
 });
 
+// `[access] writes` (plugin API 0.5) is a sandboxed capability: the tier
+// stays, so only the digest and the manifest comparison stand between a
+// release that starts changing the user's documents and an unreviewed merge.
+const WRITES = LINE("Changes *.pptx files in this workspace, never over a newer version on disk");
+
+test("a bump that adds a write permission never merges by itself, and names the Can line", () => {
+  const facts = factsOf({ release: { caps: CAPS_B, can: [...side().can, WRITES] }, same: false, added: [WRITES] });
+  const bump = bumpOf(facts, { provenance: VERIFIED });
+  assert.equal(bump.automerge, false);
+  assert.equal(bump.tier, "sandboxed", "a write stays sandboxed");
+  assert.equal(bump.why, "its manifest changes more than its words; its capability digest is not the approved one: it may ask for more");
+  const { body, automerge } = pullRequest([bump]);
+  assert.equal(automerge, false);
+  assert.match(body, /- Tier: sandboxed \(unchanged\)\n- `caps`: `a{12}` → `b{12}`\n- Adds:\n  - ` Changes \*\.pptx files in this workspace, never over a newer version on disk `\n/);
+  assert.doesNotMatch(body, /\*\*privileged\*\* ` Changes/);
+  assert.match(body, /no auto-merge/);
+  // Each condition alone holds it: a digest that grew, even were the
+  // comparison to say "same"; a comparison that differs, even were the
+  // digest to stay (a widened pattern can't, but the rule doesn't rely on it).
+  assert.equal(review(entryOf(facts), { ...facts, same_behaviour: true }, VERIFIED).automerge, false);
+  assert.equal(review(entryOf(facts), { ...facts, release: side({ caps: CAPS_A }) }, VERIFIED).automerge, false);
+});
+
 test("a bump that becomes privileged says the tier changed and what it runs; one that drops a capability says so", () => {
   const facts = factsOf({
     release: { tier: "privileged", caps: CAPS_B },
@@ -810,6 +833,35 @@ test("with the real CLI: the reproductions wait, words-only merges", { skip: CHI
   // A homepage change waits: it is a link on a verified card.
   const relinked = await caps(CHIMAERA_BIN, Buffer.from(words.replace('api = "0.2"\n', 'api = "0.2"\nhomepage = "https://b.example"\n')), Buffer.from(pinnedTool));
   assert.equal(relinked.same_behaviour, false);
+});
+
+test("with the real CLI: a release that starts writing documents waits and says so; a reorder of its patterns doesn't", { skip: CHIMAERA_BIN === "" && "CHIMAERA_BIN is not set" }, async () => {
+  const writer = (writes, version = "0.1.0") =>
+    `id = "notes"\nname = "Notes"\nversion = "${version}"\nsummary = "Notes."\napi = "0.5"\n` +
+    `[access]\nfiles = "read"\nwrites = [${writes}]\n[release]\ngithub = "o/notes"\n`;
+  const pinned = writer('"*.pptx"');
+  const facts = await caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx", "decks/**/*.docx"', "0.1.1")), Buffer.from(pinned));
+  assert.equal(facts.same_behaviour, false);
+  assert.equal(facts.release.tier, "sandboxed");
+  assert.notEqual(facts.release.caps, facts.pinned.caps);
+  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.docx files in this workspace, never over a newer version on disk")]);
+  assert.deepEqual(facts.dropped, []);
+  const bump = bumpOf(facts);
+  assert.equal(bump.automerge, false);
+  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.docx files in this workspace, never over a newer version on disk `\n/);
+  // From no writes at all: the same.
+  const from = await caps(CHIMAERA_BIN, Buffer.from(pinned), Buffer.from(writer("").replace('writes = []\n', "")));
+  assert.equal(from.same_behaviour, false);
+  assert.deepEqual(from.added, [WRITES]);
+  assert.equal(review(entryOf(from), from, VERIFIED).automerge, false);
+  // The same patterns in another order: words only, may merge.
+  const two = writer('"*.pptx", "decks/**/*.docx"');
+  const reordered = await caps(CHIMAERA_BIN, Buffer.from(writer('"decks/**/*.docx", "*.pptx"', "0.1.1")), Buffer.from(two));
+  assert.equal(reordered.same_behaviour, true);
+  assert.equal(reordered.release.caps, reordered.pinned.caps);
+  assert.deepEqual(review(entryOf(reordered), reordered, null), { automerge: true, why: null });
+  // An older API can't name writes: the release is refused.
+  await assert.rejects(caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx"').replace('api = "0.5"', 'api = "0.4"')), Buffer.from(pinned)), /doesn't read as a manifest/);
 });
 
 test("md and code: release text as plain markdown and as a literal span", () => {

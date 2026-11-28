@@ -12,7 +12,9 @@
 //! - **`[access]`** names the three reads a 0.1 plugin could make without
 //!   saying so. A 0.1 manifest without it is read as exactly what 0.1
 //!   allowed (files, the Timeline with notes, sessions); from 0.2 on an
-//!   absent key means none. `hostfns` enforces it on every call.
+//!   absent key means none. `hostfns` enforces it on every call. From 0.5
+//!   `writes` names the document packages it may change (`may_write`): one
+//!   `write` atom per pattern, sandboxed.
 //! - **The tier** follows the atoms, never the author's word: a plugin that
 //!   runs or downloads a program is privileged.
 
@@ -62,6 +64,13 @@ pub(crate) struct AccessDecl {
     timeline: Option<TimelineAccess>,
     #[serde(default)]
     sessions: Option<SessionsAccess>,
+    /// `writes` (0.5): glob patterns of the documents it may change through
+    /// `package-write`. Sorted when the manifest is parsed (`normalise`), so
+    /// two manifests that list the same patterns compare equal in
+    /// `same_behaviour`: the order means nothing (`may_write` asks whether
+    /// any pattern matches).
+    #[serde(default)]
+    writes: Vec<String>,
 }
 
 /// What a plugin may read through the host, resolved.
@@ -103,6 +112,108 @@ impl Access {
             sessions: m.access.sessions.unwrap_or(base.sessions),
         }
     }
+}
+
+/// The document kinds a `writes` pattern may name: macro-free Office Open
+/// XML packages, lowercase, without the dot. Closed on purpose: a `.jar`,
+/// `.whl` or `.xpi` is a zip too, and a write must never make a file
+/// something runs. A macro-enabled kind (`pptm`, `docm`, `xlsm`) is left
+/// out for the same reason.
+pub(crate) const WRITE_EXTENSIONS: &[&str] =
+    &["pptx", "ppsx", "potx", "docx", "dotx", "xlsx", "xltx"];
+
+/// At most this many `writes` patterns, each at most `WRITE_PATTERN_MAX`
+/// bytes: every one is an atom, a Can line's words and a match per write.
+const WRITES_MAX: usize = 16;
+const WRITE_PATTERN_MAX: usize = 128;
+
+/// The first API whose world has a function that writes (`package-write`).
+const WRITES_API: (u64, u64) = (0, 5);
+
+/// The declared `writes` patterns, sorted (for messages).
+pub(crate) fn writes(m: &Manifest) -> &[String] {
+    &m.access.writes
+}
+
+/// Whether `m` may change the workspace-relative `rel` ('/'-separated, as
+/// written): a `writes` pattern matches it (`platform::matches`,
+/// case-sensitive like file kinds), and its extension, in any case, is a
+/// document kind. The second test is not redundant with validation: it
+/// holds even if a pattern ever could match something else.
+pub(crate) fn may_write(m: &Manifest, rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let document = name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| WRITE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()));
+    document && writes(m).iter().any(|p| super::platform::matches(p, rel))
+}
+
+/// `[access] writes`, checked when the manifest is parsed. Each refusal says
+/// what to change.
+pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
+    let writes = &m.access.writes;
+    if writes.is_empty() {
+        return Ok(());
+    }
+    // Compared as numbers, so every later API keeps it.
+    if super::api_parts(&m.api).is_none_or(|v| v < WRITES_API) {
+        return Err(format!(
+            "[access] writes needs api = \"0.5\" or later (api {:?} has no function that writes)",
+            m.api
+        ));
+    }
+    if writes.len() > WRITES_MAX {
+        return Err(format!(
+            "[access] writes names at most {WRITES_MAX} patterns (this one names {})",
+            writes.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for p in writes {
+        let bad = |why: &str| Err(format!("[access] writes pattern {p:?} {why}"));
+        if p.is_empty() || p.len() > WRITE_PATTERN_MAX {
+            return bad(&format!("must be 1–{WRITE_PATTERN_MAX} bytes"));
+        }
+        if p.chars().any(char::is_control) {
+            return bad("has a control character");
+        }
+        if p.contains('\\') {
+            return bad("has a backslash: separate folders with /");
+        }
+        if p.starts_with('/') {
+            return bad("must be relative to the workspace (no leading /)");
+        }
+        let parts: Vec<&str> = p.split('/').collect();
+        if parts.iter().any(|c| c.is_empty()) {
+            return bad("has an empty folder name (// or a trailing /)");
+        }
+        // A plugin's paths are matched as written (contract decision 2), so
+        // a `.` folder could never match and a `..` one must never.
+        if parts.iter().any(|c| *c == ".." || *c == ".") {
+            return bad("must stay in the workspace, without . or .. folders");
+        }
+        let last = parts.last().copied().unwrap_or("");
+        if !last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| WRITE_EXTENSIONS.contains(&ext))
+        {
+            return bad(&format!(
+                "must end in a literal document extension, one of .{} (like *.pptx; \
+                 no * or ? after the last dot)",
+                WRITE_EXTENSIONS.join(", .")
+            ));
+        }
+        if !seen.insert(p.as_str()) {
+            return bad("is listed twice");
+        }
+    }
+    Ok(())
+}
+
+/// Put `[access] writes` in one order (see `AccessDecl::writes`). Called
+/// once, after `validate`, by `parse_manifest`.
+pub(crate) fn normalise(m: &mut Manifest) {
+    m.access.writes.sort();
 }
 
 /// Sandboxed plugins cannot leave the WebAssembly sandbox except through
@@ -168,6 +279,18 @@ impl Caps {
         }
         if access.sessions == SessionsAccess::Read {
             atoms.insert(atom(&["access", "sessions", "read"]));
+        }
+        // Changing documents (0.5): sandboxed, not in PRIVILEGED_KINDS. The
+        // tier answers "can this code leave the sandbox or run native code",
+        // and a write through the host can't: it stays in the workspace, only
+        // makes macro-free document packages (never an executable archive,
+        // which is why WRITE_EXTENSIONS is closed), and is hash-checked,
+        // capped and logged. What it can do, change the user's documents, is
+        // asked about here instead: one atom per pattern, so a release that
+        // adds or widens one changes the digest, asks for trust, and loses a
+        // first-party build its verified standing until the lock records it.
+        for pattern in writes(m) {
+            atoms.insert(atom(&["write", pattern]));
         }
         for tool in &m.provides.mcp_tools {
             atoms.insert(atom(&["agent-tool", tool]));
@@ -310,6 +433,20 @@ impl Caps {
         };
         if has(&["access", "files", "read"]) {
             plain("Reads files in this workspace".into());
+        }
+        // One line for every pattern, in the atoms' (sorted) order.
+        let writes: Vec<&str> = of_kind("write")
+            .filter_map(|p| p.get(1).map(String::as_str))
+            .collect();
+        if let Some((last, rest)) = writes.split_last() {
+            let named = if rest.is_empty() {
+                last.to_string()
+            } else {
+                format!("{} and {last}", rest.join(", "))
+            };
+            plain(format!(
+                "Changes {named} files in this workspace, never over a newer version on disk"
+            ));
         }
         match (
             has(&["access", "timeline", "read"]),
@@ -472,6 +609,7 @@ impl Caps {
         // rather than left off the list.
         let known = [
             "access",
+            "write",
             "agent-tool",
             "hook-line",
             "knowledge",
@@ -759,6 +897,154 @@ mod tests {
         // Another place to run a program from is asking for more.
         assert_ne!(plain.caps.digest(), also.caps.digest());
         assert!(!also.caps.beyond(&plain.caps).is_empty());
+    }
+
+    fn with_writes(api: &str, patterns: &str) -> Result<Manifest, String> {
+        super::super::parse_manifest(&format!(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"{api}\"\n[access]\nwrites = [{patterns}]\n"
+        ))
+    }
+
+    #[test]
+    fn writes_patterns_are_checked_when_the_manifest_is_parsed() {
+        for ok in [
+            "\"*.pptx\"",
+            "\"decks/**/*.pptx\"",
+            "\"report-??.docx\"",
+            "\"a.potx\", \"b/*.xlsx\", \"c.ppsx\", \"d.dotx\", \"e.xltx\"",
+        ] {
+            with_writes("0.5", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        let long = format!("\"{}.pptx\"", "a".repeat(123));
+        with_writes("0.5", &long).expect("128 bytes is allowed");
+        let too_long = format!("\"{}.pptx\"", "a".repeat(124));
+        let seventeen: Vec<String> = (0..17).map(|i| format!("\"d{i}/*.pptx\"")).collect();
+        for (bad, says) in [
+            ("\"*.ppt*\"", "literal document extension"),
+            ("\"*.*\"", "literal document extension"),
+            ("\"*.pptm\"", "literal document extension"),
+            ("\"*.jar\"", "literal document extension"),
+            ("\"*.PPTX\"", "literal document extension"),
+            ("\"pptx\"", "literal document extension"),
+            ("\"decks/**\"", "literal document extension"),
+            ("\"\"", "1–128 bytes"),
+            (too_long.as_str(), "1–128 bytes"),
+            ("\"../*.pptx\"", "without . or .."),
+            ("\"a/../b.pptx\"", "without . or .."),
+            ("\"./b.pptx\"", "without . or .."),
+            ("\"/abs/*.pptx\"", "no leading /"),
+            ("\"a\\\\b.pptx\"", "backslash"),
+            ("\"a//b.pptx\"", "empty folder name"),
+            ("\"a\\u0000.pptx\"", "control character"),
+            ("\"a\\n.pptx\"", "control character"),
+            ("\"*.pptx\", \"*.pptx\"", "listed twice"),
+            (seventeen.join(", ").as_str(), "at most 16 patterns"),
+        ] {
+            match with_writes("0.5", bad) {
+                Ok(_) => panic!("{bad} was accepted"),
+                Err(e) => assert!(e.contains(says), "{bad}: {e}"),
+            }
+        }
+        // An older world has no function that writes; versions compare as
+        // numbers, so 0.10 is later than 0.5.
+        for api in ["0.1", "0.2", "0.3", "0.4"] {
+            let e = with_writes(api, "\"*.pptx\"").unwrap_err();
+            assert!(e.contains("needs api = \"0.5\" or later"), "{api}: {e}");
+        }
+        with_writes("0.10", "\"*.pptx\"").expect("0.10 is after 0.5");
+        with_writes("1.0", "\"*.pptx\"").expect("1.0 is after 0.5");
+        // No writes: any API, as before.
+        with_writes("0.2", "").expect("an empty list is no writes");
+    }
+
+    #[test]
+    fn may_write_needs_a_pattern_and_a_document() {
+        let m = with_writes("0.5", "\"*.pptx\", \"decks/**/*.docx\", \"r-??.xlsx\"").unwrap();
+        for (rel, yes) in [
+            ("a.pptx", true),
+            ("talks/2026/a.pptx", true),
+            ("decks/x.docx", true),
+            ("decks/a/b/x.docx", true),
+            ("x.docx", false),
+            ("other/x.docx", false),
+            ("r-01.xlsx", true),
+            ("r-1.xlsx", false),
+            // Case-sensitive like file kinds: `*.pptx` doesn't name A.PPTX.
+            ("A.PPTX", false),
+            ("a.pptm", false),
+            ("a.pptx.jar", false),
+            ("pptx", false),
+        ] {
+            assert_eq!(may_write(&m, rel), yes, "{rel}");
+        }
+        assert_eq!(writes(&m), ["*.pptx", "decks/**/*.docx", "r-??.xlsx"]);
+        // Nothing declared, nothing written.
+        let none = manifest("api = \"0.5\"\n[access]\nfiles = \"read\"\n");
+        assert!(!may_write(&none, "a.pptx"));
+        assert!(writes(&none).is_empty());
+    }
+
+    #[test]
+    fn a_write_is_a_sandboxed_capability_with_its_own_line() {
+        let m = with_writes("0.5", "\"decks/**/*.docx\", \"*.pptx\"").unwrap();
+        assert_eq!(m.caps.tier(), Tier::Sandboxed);
+        let atoms: Vec<&str> = m.caps.atoms().collect();
+        assert_eq!(
+            atoms,
+            ["[\"write\",\"*.pptx\"]", "[\"write\",\"decks/**/*.docx\"]"]
+        );
+        assert_eq!(
+            m.caps.lines(),
+            [Line {
+                text: "Changes *.pptx and decks/**/*.docx files in this workspace, never over \
+                       a newer version on disk"
+                    .into(),
+                privileged: false,
+            }]
+        );
+        let one = with_writes("0.5", "\"*.pptx\"").unwrap();
+        assert_eq!(
+            one.caps.lines()[0].text,
+            "Changes *.pptx files in this workspace, never over a newer version on disk"
+        );
+        let three = with_writes("0.5", "\"c.xlsx\", \"a.pptx\", \"b.docx\"").unwrap();
+        assert_eq!(
+            three.caps.lines()[0].text,
+            "Changes a.pptx, b.docx and c.xlsx files in this workspace, never over a newer \
+             version on disk"
+        );
+        // Order-free, and every pattern counts: adding or widening one asks.
+        let swapped = with_writes("0.5", "\"*.pptx\", \"decks/**/*.docx\"").unwrap();
+        assert_eq!(m.caps.digest(), swapped.caps.digest());
+        let none = manifest("api = \"0.5\"\n");
+        assert!(m.caps.covers(&none.caps) && !none.caps.covers(&m.caps));
+        assert!(!one.caps.covers(&m.caps));
+        let wider = with_writes("0.5", "\"**/*.pptx\"").unwrap();
+        assert!(!one.caps.covers(&wider.caps) && !wider.caps.covers(&one.caps));
+        let grown: Vec<String> = m
+            .caps
+            .beyond(&one.caps)
+            .lines()
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            grown,
+            ["Changes decks/**/*.docx files in this workspace, never over a newer version on disk"]
+        );
+        // `chimaera plugin caps` has words for it.
+        let v = describe_manifest(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.5\"\n[access]\nwrites = [\"*.pptx\"]\n",
+        )
+        .unwrap();
+        assert_eq!(v["tier"], "sandboxed");
+        assert_eq!(v["atoms"], json!(["[\"write\",\"*.pptx\"]"]));
+        assert_eq!(
+            v["can"],
+            json!([{"text": "Changes *.pptx files in this workspace, never over a newer version on disk", "privileged": false}])
+        );
     }
 
     #[test]

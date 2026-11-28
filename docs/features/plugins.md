@@ -274,7 +274,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
 - **Where it lives.** `plugins/runtime.rs` (engine, instances, deadlines, faults; the entry
   points `offer` / `call_tool` / `knowledge` / `on_event`, `hook`, `session_ended`),
   `plugins/hostfns.rs` (the WIT `host` interface), `crates/chimaera-plugin-api/wit/chimaera.wit`
-  (the 0.3 world; `wit-0.1/` and `wit-0.2/` retain 0.1 and 0.2; the daemon binds all three, `runtime::v1`/`v2`/`v3`). Tests:
+  (the 0.5 world; `wit-0.1/` … `wit-0.4/` retain the older ones; the daemon binds all five, `runtime::v1` … `v5`). Tests:
   `crates/chimaera-server/src/tests/plugin_host.rs`, against `plugins/test-fixture` (embedded
   only by test builds, from `plugins/dist-test`, never shipped).
 - **Key behaviors** (every limit is the host's, so no plugin can forget one):
@@ -555,7 +555,8 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   platform plan's phase P6; nothing changed for Mycelium (verified, asking for nothing new).
 - **How it's used.**
   - **The Can list** is a row of every card's facts ("Can"), in plain words: "Reads files in this
-    workspace" · "Reads the Timeline and posts notes to it" · "Sees this workspace's sessions" ·
+    workspace" · "Changes *.pptx files in this workspace, never over a newer version on disk" ·
+    "Reads the Timeline and posts notes to it" · "Sees this workspace's sessions" ·
     "Gives agents 2 tools: knowledge_search · knowledge_get" · "Fills the Knowledge view" · "Offers an
     agent-side plugin for claude: …" · "Has a setup prompt it sends to an agent you choose". A
     plugin that runs programs ([below](#programs-and-tools-the-privileged-tier)) carries a "runs
@@ -575,7 +576,8 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     no override); "Off on this host: this host only allows verified plugins." (the policy). Its
     switch words read "waiting for your trust" or "off on this host".
   - **The card's "…" menu** adds **Activity…** (the log, newest first: installs, updates, Use
-    previous, trust given and withdrawn, blocks, skips — kept after a Remove) and, for a
+    previous, trust given and withdrawn, blocks, skips, and each document a plugin changed
+    ([below](#changing-documents-api-05)) — kept after a Remove) and, for a
     plugin the user trusted, **Withdraw trust…** (it goes off everywhere at once and stays
     installed). CLI: `chimaera plugin trust|untrust|activity <id>`, and `chimaera plugin caps
     <plugin.toml>` prints a manifest's tier, digest and Can list with no daemon.
@@ -594,8 +596,8 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   (`<data dir>/plugins/.activity/<id>.jsonl`), `hostfns.rs` (`[access]` on every call), the
   lock's `tier` / `caps`, `plugins/revoked.json` + `plugins/revocation-keys.txt` (embedded) and
   `scripts/revocations.mjs` (make a key, sign a list); UI `TrustDialog.svelte`,
-  `ActivityDialog.svelte`, `store.ts` (`TrustNeeded`, `trustChange`), `installCopy.ts`
-  (`holdWords`, `trustWords`, `activityWords`); tests `tests/plugin_trust.rs`.
+  `ActivityDialog.svelte` (a document write's words: `activityPackage.ts`), `store.ts`
+  (`TrustNeeded`, `trustChange`), `installCopy.ts` (`holdWords`, `trustWords`, `activityWords`); tests `tests/plugin_trust.rs`.
 - **Key behaviors.**
   - **Capabilities are atoms** (`["access","files","read"]`, `["agent-tool","knowledge_search"]`, …);
     the **digest** is the SHA-256 of the sorted atoms under `chimaera-caps/1`, so a kind added
@@ -673,7 +675,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   per workspace), with what its output folder uses and **Clear**.
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `runtime.rs` binds every served WIT
-    world (`v1` … `v4`) in one linker and picks by the manifest's `api`; `hostfns.rs` serves 0.1's
+    world (`v1` … `v5`) in one linker and picks by the manifest's `api`; `hostfns.rs` serves 0.1's
     `host` through 0.2's and the new `platform` imports; `platform.rs` (the manifest tables,
     their checks, the file patterns, the per-daemon `Platform`), `screens.rs` (the `ui/1`
     check, render / action / file-action / query routes, invalidation at ≤ 4 a second),
@@ -689,7 +691,8 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   - **Routes** (bearer-authed): `GET /workspaces/{id}/plugins/{pid}/views/{view}`,
     `POST …/views/{view}/actions`, `POST …/file-actions/{action}`, `GET …/query/{name}`,
     `GET …/output`, `POST …/output/save`, `GET /workspaces/{id}/surfaces/{kind}/{version}`,
-    `GET`/`DELETE /plugins/{pid}/output`, `GET`/`PUT /plugins/{pid}/settings`. `/ws/events`
+    `GET`/`DELETE /plugins/{pid}/output`, `GET`/`PUT /plugins/{pid}/settings`, and from 0.5
+    `POST …/status-actions/{action}` (a status chip's button, [below](#changing-documents-api-05)). `/ws/events`
     carries `view`, `surface` and `plugin` frames, each only to windows on that workspace.
   - **UI** (`web-ui/src/lib/plugins/`): `platform.ts` (the wire, the pure matching, the
     fetchers, the frame bus), `ui/UiNode.svelte` (every node), `ui/PluginScreen.svelte` (one
@@ -737,6 +740,9 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   - A tree the daemon's check refuses (size, node count, a missing label or alt) is not drawn:
     the view says so and lists each problem with its JSON path.
   - A plugin never writes into the workspace itself: **Save to workspace** is the user's click.
+    The one exception is a 0.5 plugin's `package-write` on the document patterns its manifest
+    declares ([below](#changing-documents-api-05)): hash-checked, logged, and its own line on
+    the **Can** list.
   - Nothing polls: a screen renders on open, on an action and on the plugin's `invalidate`; the
     watch sweep runs only while one of its views was open in the last 10 minutes.
   - `watch` needs `[access] files = "read"`: when a path changes is what reading it would tell.
@@ -750,6 +756,92 @@ installation or hook trust and on reconnect; it carries no plugin payload.
 ## Web views (API 0.3)
 
 A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), and lend libraries to agents' pages; each page, library and host it declares is a line on its card's **Can** list, and web views alone keep it sandboxed. From API 0.4 its tools can ask that page (`web-call`; a headless page answers when no window shows it), open its views beside the agent (`reveal`), and make every match of a `references/1` shape a chip that opens a view. The whole feature: [web views](web-views.md); writing one: [the guide](../agent-guides/plugins.md#web-views-api-03).
+
+## Changing documents (API 0.5)
+
+- **What & when.** A 0.5 plugin may change a person's Office documents (a deck, a Word
+  document, a workbook) part by part, so an agent can add a slide or fill a template without
+  the plugin ever writing the zip itself. It declares which files in `[access] writes`
+  (`["*.pptx"]`), and the host reads and writes the package, never over a version the plugin was
+  not told about and never leaving a partial file. A person who has the file open in PowerPoint
+  is respected: the write waits, and the plugin can ask to hear when the file closes.
+- **How it's used.** A tool calls `package-read` (hash, part list, named parts) and then
+  `package-write` with the hash it read; the answer is *written*, *changed* (the file moved on:
+  read again and retry) or *held* (a person has it open). The card says, in one line,
+  "Changes *.pptx files in this workspace, never over a newer version on disk", and a release
+  that adds or changes a pattern asks the user again. A plugin can show one line above a file
+  with up to three buttons (a status chip: "2 changes waiting until PowerPoint closes",
+  **Apply now**), in the file's bar above the viewer, also over files the core viewer draws.
+  Each write is one entry in the plugin's **Activity…** log ("Changed talks/a.pptx (3 parts)",
+  "…while it was open in PowerPoint"), and it lands like any outside write: git shows the file
+  changed and an open viewer reloads. The author's side:
+  [the guide](../agent-guides/plugins.md#changing-a-document-package-reads-and-writes-api-05).
+- **Where it's wired.**
+  - **Daemon** (`crates/chimaera-server/src/plugins/`): `package.rs` (`package-read` and
+    `package-write`, the refusals and caps, the write's descriptor-confined temp-and-rename, the
+    activity entry, `git::mark_path_dirty` afterwards), `holds.rs` (what is held and the
+    `hold-ended` worker), `capabilities.rs` (`writes`, `WRITE_EXTENSIONS`, `may_write`, the
+    `write` atom and its Can line), `surfaces.rs` (`status/1`), `screens.rs`
+    (`status_action_route`), `hostfns.rs` (`package_read`, `package_write`, `held`,
+    `watch_hold`: who may call what), `runtime.rs` (`host_work`: host time for a read or write
+    beyond the guest's budget). The zip itself is `fs/zip_splice.rs`, the same code behind
+    `fs/package`.
+  - **Routes** (bearer-authed): `POST /api/v1/fs/hold {path, held}` (the native app says a remote
+    deck is open on the person's computer; 204, never a 404, because the app reads a 404 as an
+    older daemon and stops asking) and `POST /api/v1/workspaces/{id}/plugins/{pid}/status-actions/{action}
+    {file}` (a chip's button: the host runs it only while the status shows that button now, and
+    calls the plugin's `on-action("", id, {"file", "status": true})`).
+  - **App** (`crates/chimaera-app/src/shell/office.rs`, `sync_hold`): while PowerPoint has a
+    remote deck's working copy open, the trip tells its host the deck is held, refreshing every
+    30 s and releasing on close, "save as a copy" or done; a host without the route stops being
+    asked.
+  - **UI** (`web-ui/src/lib/plugins/`): `fileStatus.ts` + `ui/FileStatusChip.svelte` (the chip,
+    read on open and on a `surface` frame, never polled), `ui/PluginFileGate.svelte` (where it
+    shows), `activityPackage.ts` + `ActivityDialog.svelte` (a write's words).
+  - **Fixtures and tests**: `plugins/test-package` (every call once), `plugins/test-api-0.4` (a
+    0.4 component runs beside 0.5); `tests/plugin_package.rs`, `plugin_status.rs`,
+    `plugin_holds.rs`.
+- **Key behaviors.**
+  - **Manifest.** `writes`: at most 16 glob patterns of at most 128 bytes, each ending in a
+    literal extension from the closed list `pptx ppsx potx docx dotx xlsx xltx`, matched against
+    the path as written. The list is closed because other zips (`.jar`, `.whl`, `.xpi`) are
+    executable archives, and the macro-enabled kinds are left out for the same reason; a
+    package that says it is macro-enabled, Strict Open XML, encrypted or legacy is refused to
+    read as well as to write. Needs `api = "0.5"`.
+  - **Tier: sandboxed.** One `["write", "<pattern>"]` atom per pattern, not privileged: the write
+    stays in the workspace, runs nothing, and is hash-checked, capped and logged. It is still a
+    change to the user's files, so it is on the card, in the digest and asks for trust; a
+    first-party update that adds it loses verified standing until the lock records it, and
+    `same_behaviour` sees it (patterns are sorted when parsed, so a reorder is not a change).
+  - **Never over a newer version.** `expect` is the sha256 of the whole file (the value
+    `X-Content-Hash` carries). The host hashes the file it edits and checks again right before
+    the rename. A new file is renamed with a no-replace flag where the filesystem has one. The
+    one race that remains: an existing file replaced by someone else in the microseconds
+    between that last check and the rename loses its version.
+  - **Confinement.** Paths are workspace-relative; no component may be a symlink; the write goes
+    through a directory handle, so a directory swapped for a link mid-call cannot redirect it;
+    the target must be a regular file with one link.
+  - **Limits.** One package write at a time daemon-wide; 30 writes and 600 reads a minute per
+    plugin and workspace; 16 MiB of part bytes in memory per write (larger parts stream from a
+    workspace or output file); 256 parts and 256 MiB a package; never from a `render`.
+  - **Holds.** A file is held when an office owner file `~$<name>` sits beside it, or when the
+    native app has registered a remote deck (kept 120 s past its last refresh, at most 64). A
+    write answers *held* and writes nothing unless the edit says `over-hold`, which is recorded
+    and shown. `watch-hold` (at most 16 a plugin and workspace) delivers `hold-ended` once,
+    checked every 2 s while anything is watched; watches are not kept across a daemon restart.
+    A file name of 254 bytes or more has no owner file, so its hold cannot be seen.
+  - **Status chip.** `status/1`, published through `platform.publish` keyed by the file: `text`
+    1–120 characters, `tone` info / ok / warn / busy, `detail` ≤ 400, ≤ 3 buttons (id
+    `^[a-z0-9][a-z0-9_-]{0,31}$`, label ≤ 24, tone primary / danger); plain text only, unknown
+    keys dropped, `null` removes. The key must match one of the plugin's `[[actions]]` or
+    `[[files]]` patterns. A danger button asks first.
+  - **After a write.** `git::mark_path_dirty` (git status, plugin file events, the broadcast that
+    makes an open viewer reload) and one `package-write` entry in the plugin's activity log:
+    path, old and new hash, source, part counts and up to 16 names, the session, the plugin's
+    note, and which kind of hold it was written over, if any.
+- **Not verified here.** The owner-file facts (always the full name, decomposed Unicode) were
+  measured on one Mac with PowerPoint 16; Word's behaviour differs and other platforms are
+  unmeasured.
 
 ## Programs and tools (the privileged tier)
 

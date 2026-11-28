@@ -27,7 +27,7 @@ use serde_json::json;
 use crate::AppState;
 
 mod row_index;
-mod zip_splice;
+pub(crate) mod zip_splice;
 
 /// Hard cap on a single `fs/file` read.
 const MAX_FILE_CHUNK: u64 = 2 * 1024 * 1024;
@@ -256,7 +256,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1123,7 +1123,7 @@ const MAX_NAME_BYTES: usize = 255;
 /// The hidden temp sibling's name: `.{name}.{8 random}.tmp`, with `name`
 /// shortened (at a UTF-8 boundary when it is UTF-8) so the whole stays within
 /// [`MAX_NAME_BYTES`] — a 250-byte file name must still be saveable.
-fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let nonce = &chimaera_core::generate_token()[..8];
     let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
@@ -1146,7 +1146,7 @@ fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
 /// A non-root daemon can never give a file away, but may move it to any group
 /// it belongs to — the shared project directory case — so a refused full
 /// `fchown` retries with the group alone. Failures are expected and ignored.
-fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
+pub(crate) fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
     let Ok(now) = file.metadata() else { return };
     if now.uid() == target.uid() && now.gid() == target.gid() {
@@ -1684,13 +1684,13 @@ fn commit_temp(mut guard: TempFile, target: &Path, hash: String) -> anyhow::Resu
 
 /// A writer that hashes what it passes on: the spliced package's
 /// `X-Content-Hash`, without reading the output back.
-struct HashingWriter<W> {
+pub(crate) struct HashingWriter<W> {
     inner: W,
     hasher: sha2::Sha256,
 }
 
 impl<W> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         use sha2::Digest;
         Self {
             inner,
@@ -1698,7 +1698,7 @@ impl<W> HashingWriter<W> {
         }
     }
 
-    fn finish(self) -> (W, String) {
+    pub(crate) fn finish(self) -> (W, String) {
         use sha2::Digest;
         (self.inner, hex_lower(&self.hasher.finalize()))
     }
