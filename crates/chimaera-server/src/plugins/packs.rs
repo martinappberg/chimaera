@@ -1361,10 +1361,7 @@ mod tests {
         // Renames only so far: both old versions are out of reach, not gone.
         assert_eq!(aside.len(), 2, "{aside:?}");
         assert!(aside.iter().all(|n| n.starts_with(".old-n1-")), "{aside:?}");
-        assert_eq!(
-            std::fs::read_link(slot.join("current")).unwrap(),
-            PathBuf::from("2.0.0")
-        );
+        assert_eq!(current_of(&slot), "2.0.0");
         assert_eq!(listing(&slot).len(), 4);
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n1");
         remove_aside(&t.root, &t.plugin, &t.slot, &aside);
@@ -1379,10 +1376,7 @@ mod tests {
         // The new copy took a name of its own, so `current` moved in one
         // step from one whole folder to another; the old copy is aside.
         assert_eq!(aside, [".old-n2-0"]);
-        assert_eq!(
-            std::fs::read_link(slot.join("current")).unwrap(),
-            PathBuf::from("1.0.0+n2")
-        );
+        assert_eq!(current_of(&slot), "1.0.0+n2");
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n2");
         remove_aside(&t.root, &t.plugin, &t.slot, &aside);
         assert_eq!(listing(&slot), ["1.0.0+n2", "current"]);
