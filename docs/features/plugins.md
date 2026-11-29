@@ -1389,3 +1389,42 @@ _Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in 
 - **How settled it is (intended vs provisional):** provisional. "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".
 - **Deliberately open / where it may go:** not asked as its own question; he called everything provisional. (Derived, not his words: Word and Excel kinds wait on the host telling when such a file is open.)
 - **Do not change (or: open to change):** open to change, all of it; the purpose in the line above is what is settled.
+
+### A calmer Extensions tab, curated plugins that never ask to type, guided setup and the update mark — why they exist
+_Captured 2026-11-29 from the maintainer's words in the chat that built them; the questionnaire's
+questions on promises and what must not change were not asked._
+
+- **Problem it solves (trust):** "the whole 'install extensions' and having to type their name
+  (even though they are trusted plugins that we curate) and such stuff like that makes it
+  really extra ? like you can just trust it ?" and "one can click trust instead of having to
+  actually type the name (when it is a trusted plugin that we curate for instance)".
+- **Problem it solves (the pages):** "it is also exploding with information in all of them so it
+  makes it very hard to understand and it is pretty poor UI / UX there (imagine users want to
+  install extensions and see what they are)"; "the whole UI / UX around the plugin and
+  everything is SOO extra, like we don't need all that information ?"; "in general we can do a
+  pretty nice UI / UX across those sites".
+- **Problem it solves (fetching):** "I also believe that possibly the connectors and skills etc.
+  don't really fetch correctly", and later "The 'extensions asking your agents' is pretty slow
+  right ? … Can we have it fill a[s] they arrive or something".
+- **Agent-side plugins:** "can we make UI / UX clearer ? so installing the agent plugins also
+  follow in a nice way when 'needed'". Shown a compact chip line, he said: "This is actually a
+  bit unclear and hard to understand what it is exactly, but good idea. I was thinking more
+  the setup only in the first install, but this is good too to highlight if things still need
+  setup". That is the setup panel at first install and the one line while setup is unfinished.
+- **The check badge:** "Surprisingkly, this almost reads as if it is installed already.. not
+  sure what we can do about that". It was removed; a plugin that is not curated is marked
+  instead.
+- **The update mark:** "it would be nice to show if Extensions have updates (if they are
+  installed) (maybe just as a VERY faint mark or something on the extensions in the left pane)
+  whenever there is an update they could intall … and like that this checks periodically like
+  the rest! (Same also with the claude and codex agent plugins ? (but those could be updated
+  only when you interface with the app etc.) Idk! Dont want to swarm the UI / UX of the user
+  either."
+- **Decided in this change by the coordinating agent, not by him (reported to him, not
+  answered; open to his correction):** a curated plugin's updates follow the lock's pin, and a
+  release that was once pinned stays verified (`plugins/plugins.history`), so pulling one needs
+  a revocation; Install switches the plugin on in the workspace it was clicked in; a tool
+  download is an optional setup step; agent plugins stay under Plugins, collapsed per agent;
+  claude and codex agent plugins install as a background job instead of a terminal (by analogy
+  with his earlier choice for MCP sign-in); the Browse segment was removed.
+- **How settled it is / do not change:** _pending capture._
