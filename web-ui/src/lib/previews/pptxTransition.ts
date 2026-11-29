@@ -56,7 +56,7 @@
  */
 
 import { BOX_EDGE, clipRegion, GROW_EDGE, type Edge, type FieldShape, type Pattern } from "./pptxMotion";
-import { maskImages, paintedKeyframes, paintedProps, releaseMasks, retainMasks, type MaskSet, type Playing } from "./pptxPlay";
+import { MASK_MAX_LEVELS, maskImages, paintedKeyframes, paintedProps, prepareMaskImages, releaseMasks, retainMasks, type MaskSet, type Playing } from "./pptxPlay";
 import type { Transition, TransitionKind } from "./pptxTiming";
 
 /** The two slides of a change, as the stage holds them: both attached to
@@ -141,8 +141,7 @@ const NEWS_TURN = 402.5;
 /** Frames a second a sampled mask is drawn with, and the most a plan holds. */
 const SAMPLES_PER_S = 60;
 export const TRANSITION_MAX_FRAMES = 360;
-/** Most picture sets a dissolve plays with a second (each a large picture). */
-const CELL_LEVELS_PER_S = 30;
+
 
 /**
  * Where the moving slide of a cover or uncover stands, as a share of its
@@ -247,8 +246,8 @@ export interface TransitionTrack {
    *  pictures, stretched over the slide (`maskImages`). */
   pattern?: Pattern;
   levels?: number;
-  /** Comb: the track plays on a copy of its slide, shown in this strip
-   *  (slide px: x, y, width, height). */
+  /** Comb: the track plays on a strip of the slot (slide px: x, y,
+   *  width, height) holding a copy of its slide. */
   strip?: [number, number, number, number];
   /** `scale` and `rotate` play through the painted custom properties. */
   painted?: boolean;
@@ -559,7 +558,7 @@ function fieldPlan(shape: FieldShape, dur: number, n: number): TransitionTrack[]
   // The share of the duration a box moves in, and where it starts.
   const span = box ? (1 + f) / (2 + f) : 1;
   const from = shape === "box-out" ? 1 - span : 0;
-  const levels = Math.max(12, Math.round(samplesOf(dur) * span));
+  const levels = Math.min(MASK_MAX_LEVELS, Math.max(12, Math.round(samplesOf(dur) * span)));
   return patternPlan({ kind: "field", horizontal: false, out: false, shape }, levels, n, (tau) => (tau - from) / span);
 }
 
@@ -651,12 +650,10 @@ export function transitionPlan(tr: Transition, w: number, h: number): Transition
       return fieldPlan(tr.dir === "in" ? "box-in" : "box-out", tr.dur, samplesOf(tr.dur));
     case "strips":
       return stripsPlan(tr.dir, w, h, samplesOf(tr.dur));
-    case "dissolve": {
-      const levels = Math.min(Math.round((Math.min(tr.dur, TRANSITION_MAX_MS) / 1000) * CELL_LEVELS_PER_S), 60);
-      return patternPlan({ kind: "cells", horizontal: false, out: false }, Math.max(12, levels), samplesOf(tr.dur), (tau) => tau);
-    }
+    case "dissolve":
+      return patternPlan({ kind: "cells", horizontal: false, out: false }, Math.min(MASK_MAX_LEVELS, samplesOf(tr.dur)), samplesOf(tr.dur), (tau) => tau);
     case "randomBar":
-      return patternPlan({ kind: "lines", horizontal: tr.dir !== "vert", out: false }, samplesOf(tr.dur), samplesOf(tr.dur), (tau) => tau);
+      return patternPlan({ kind: "lines", horizontal: tr.dir !== "vert", out: false }, Math.min(MASK_MAX_LEVELS, samplesOf(tr.dur)), samplesOf(tr.dur), (tau) => tau);
     case "comb":
       return combPlan(tr.dir, w, h);
     case "newsflash":
@@ -688,11 +685,16 @@ function shaded(frames: Keyframe[]): Keyframe[] {
  *  past it the comb plays as a fade. */
 export const COMB_COPY_NODES = 4096;
 
+/** Kinds that play through pictures (`maskImages`). */
+const PICTURED: ReadonlySet<TransitionKind> = new Set<TransitionKind>(["diamond", "plus", "zoom", "dissolve", "randomBar"]);
+
 /** Draw (or find) the pictures a transition plays with, while the show is
  *  idle, so its click doesn't wait on them. */
 export function prepareTransition(tr: Transition, w: number, h: number): void {
+  // Only these draw pictures; the rest need nothing ahead.
+  if (!PICTURED.has(tr.kind)) return;
   try {
-    for (const t of transitionPlan(tr, w, h) ?? []) if (t.pattern !== undefined) maskImages(t.pattern, w, h, 0, "slide", t.levels ?? 12);
+    for (const t of transitionPlan(tr, w, h) ?? []) if (t.pattern !== undefined) void prepareMaskImages(t.pattern, w, h, 0, "slide", t.levels ?? 12);
   } catch {
     // Drawn again at the click.
   }
@@ -707,7 +709,9 @@ function pictured(frames: readonly Keyframe[], set: MaskSet): Keyframe[] {
 }
 
 /** A copy of a slide for one comb strip: nothing may find it by its tags,
- *  and it shows whatever the stage hides on the original. */
+ *  and it shows whatever the stage hides on the original. Its SVG ids stay:
+ *  a `url(#…)` finds the original's identical definition first, and
+ *  nothing in the viewer looks a slide's parts up by id. */
 function stripCopy(el: HTMLElement): HTMLElement {
   const c = el.cloneNode(true) as HTMLElement;
   for (const e of [c, ...Array.from(c.querySelectorAll("[data-sid], [data-para]"))]) {
@@ -784,26 +788,25 @@ export function playTransition(swap: SlideSwap, tr: Transition, opts: Transition
     retainMasks(held);
     const timing: KeyframeAnimationOptions = { duration, fill: "both", easing: "linear" };
     const layers = new Map<TrackTarget, HTMLElement>();
-    const strips = new Map<string, HTMLElement>();
     for (const track of plan) {
       let el: HTMLElement;
       let frames = track.frames;
       if (track.strip !== undefined) {
-        // A strip of the slot, clipped, holding a copy of its slide.
+        // The strip itself moves, holding the part of a copy of its slide
+        // that lies in it: the same picture as the copy moving behind a
+        // still strip (the stage clips the slot), drawn as one layer the
+        // strip's size rather than one the slide's size a strip.
         const [x, y, sw, sh] = track.strip;
-        const key = track.strip.join(" ");
-        let wrap = strips.get(key);
-        if (wrap === undefined) {
-          wrap = slot.ownerDocument.createElement("div");
-          wrap.setAttribute("aria-hidden", "true");
-          wrap.dataset.pptxTransition = "strip";
-          wrap.style.cssText = `position:absolute;left:0;top:0;width:${swap.w}px;height:${swap.h}px;z-index:2;pointer-events:none;clip-path:inset(${y}px ${round2(swap.w - x - sw)}px ${round2(swap.h - y - sh)}px ${x}px)`;
-          slot.appendChild(wrap);
-          strips.set(key, wrap);
-          added.push(wrap);
-        }
-        el = stripCopy(track.target === "from" ? swap.from : swap.to);
-        wrap.appendChild(el);
+        el = slot.ownerDocument.createElement("div");
+        el.setAttribute("aria-hidden", "true");
+        el.dataset.pptxTransition = "strip";
+        el.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${sw}px;height:${sh}px;overflow:hidden;z-index:2;pointer-events:none`;
+        const copy = stripCopy(track.target === "from" ? swap.from : swap.to);
+        copy.style.left = `${-x}px`;
+        copy.style.top = `${-y}px`;
+        el.appendChild(copy);
+        slot.appendChild(el);
+        added.push(el);
       } else if (track.target === "from") el = swap.from;
       else if (track.target === "to") el = swap.to;
       else {

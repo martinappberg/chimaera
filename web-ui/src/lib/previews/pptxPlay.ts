@@ -1220,10 +1220,12 @@ function linearEasing(): boolean {
   return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("transition-timing-function", "linear(0, 0.5, 1)");
 }
 
-/** Pictures a pattern steps through over a step of `ms`: one per ~40 ms
- *  (12–50), so a cell's soft edge moves in small steps. */
+/** Pictures a pattern steps through over a step of `ms`: 60 a second (at
+ *  least 12, at most `MASK_MAX_LEVELS`), as often as every other effect's
+ *  frames are sampled (`FRAMES_PER_S`): at one per 40 ms a dissolve or a
+ *  checkerboard visibly stepped against the display's own rate. */
 export function maskLevels(ms: number): number {
-  return Math.min(50, Math.max(12, Math.round(ms / 40)));
+  return Math.min(MASK_MAX_LEVELS, Math.max(12, Math.round((ms * FRAMES_PER_S) / 1000)));
 }
 
 /** A dissolve cell, a random bar and a strips square, in the slide's px
@@ -1295,6 +1297,7 @@ function trimMasks(max: number): void {
 /** Revoke every picture set no click holds: leaving the show, a deck
  *  re-read, the view's unmount. */
 export function clearMasks(): void {
+  maskGeneration++;
   trimMasks(0);
 }
 /** How many picture sets are cached and how many a click holds (tests). */
@@ -1361,19 +1364,111 @@ export interface MaskSet {
  * where there is no canvas.
  */
 export function maskImages(pattern: Pattern, W: number, H: number, margin: number, seedKey: string, levels: number): MaskSet | null {
+  const plan = picturePlan(pattern, W, H, margin, seedKey, levels);
+  if (plan === null) return null;
+  const hit = maskCache.get(plan.key);
+  if (hit !== undefined) {
+    // Most recently used last: eviction takes the oldest.
+    maskCache.delete(plan.key);
+    maskCache.set(plan.key, hit);
+    return hit;
+  }
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = plan.cw;
+  canvas.height = plan.ch;
+  const ctx = canvas.getContext("2d");
+  if (ctx === null) return null;
+  const draw = drawer(plan, ctx);
+  const urls: string[] = [];
+  for (let l = 0; l <= plan.levels; l++) {
+    draw(l);
+    urls.push(`url("${blobUrl(canvas.toDataURL("image/png"))}")`);
+  }
+  const done = { ...plan.set, urls, holds: 0 };
+  maskCache.set(plan.key, done);
+  trimMasks(MASK_CACHE_MAX);
+  return done;
+}
+
+/** Sets being drawn while the show is idle, by key, and the cache's
+ *  generation (`clearMasks` moves it on: a set drawn across it is dropped). */
+const drawing = new Set<string>();
+let maskGeneration = 0;
+
+/**
+ * `maskImages`' pictures drawn without holding the main thread: one picture
+ * at a time, each encoded by the engine off it (`toBlob`), yielding between
+ * them. While the show is idle the next click's pictures are drawn this way
+ * (60 a second of a two-second click blocked the page for up to ~220 ms
+ * drawn at once); a click that comes first draws them itself.
+ */
+export async function prepareMaskImages(pattern: Pattern, W: number, H: number, margin: number, seedKey: string, levels: number): Promise<void> {
+  const plan = picturePlan(pattern, W, H, margin, seedKey, levels);
+  if (plan === null || maskCache.has(plan.key) || drawing.has(plan.key) || typeof document === "undefined") return;
+  const canvas = document.createElement("canvas");
+  if (typeof canvas.toBlob !== "function" || typeof URL.createObjectURL !== "function") return;
+  canvas.width = plan.cw;
+  canvas.height = plan.ch;
+  const ctx = canvas.getContext("2d");
+  if (ctx === null) return;
+  const gen = maskGeneration;
+  drawing.add(plan.key);
+  const urls: string[] = [];
+  const drop = () => {
+    for (const u of urls) URL.revokeObjectURL(u.slice(5, -2));
+  };
+  try {
+    const draw = drawer(plan, ctx);
+    for (let l = 0; l <= plan.levels; l++) {
+      draw(l);
+      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/png"));
+      if (blob === null || gen !== maskGeneration) return drop();
+      urls.push(`url("${URL.createObjectURL(blob)}")`);
+    }
+    // Drawn by a click meanwhile, or let go: these are not needed.
+    if (gen !== maskGeneration || maskCache.has(plan.key)) return drop();
+    maskCache.set(plan.key, { ...plan.set, urls, holds: 0 });
+    trimMasks(MASK_CACHE_MAX);
+  } catch {
+    drop();
+  } finally {
+    drawing.delete(plan.key);
+  }
+}
+
+/** What a pattern's pictures are: their key, picture size, which cell each
+ *  picture px belongs to and each cell's alpha at a progress. Null for a
+ *  box that is not finite. */
+interface PicturePlan {
+  key: string;
+  levels: number;
+  cw: number;
+  ch: number;
+  cellOf: Uint32Array;
+  alphaOf: (cell: number, p: number) => number;
+  set: Omit<MaskSet, "urls">;
+}
+
+/** Picture `l` of `levels` drawn onto `ctx`'s canvas. */
+function drawer(plan: PicturePlan, ctx: CanvasRenderingContext2D): (l: number) => void {
+  const img = ctx.createImageData(plan.cw, plan.ch);
+  const cells = plan.cellOf.reduce((m, c) => Math.max(m, c), 0) + 1;
+  const alpha = new Uint8ClampedArray(cells);
+  return (l) => {
+    const p = l / plan.levels;
+    for (let c = 0; c < cells; c++) alpha[c] = plan.alphaOf(c, p);
+    for (let i = 0; i < plan.cellOf.length; i++) img.data[i * 4 + 3] = alpha[plan.cellOf[i]!]!;
+    ctx.putImageData(img, 0, 0);
+  };
+}
+
+function picturePlan(pattern: Pattern, W: number, H: number, margin: number, seedKey: string, levels: number): PicturePlan | null {
   if (![W, H, margin].every(Number.isFinite) || W <= 0 || H <= 0 || margin < 0) return null;
   levels = Math.min(MASK_MAX_LEVELS, Math.max(1, Math.round(levels) || 1));
   const [w, h] = [Math.max(1, W - 2 * margin), Math.max(1, H - 2 * margin)];
   const { kind, out } = pattern;
-  const cacheKey = maskKey(pattern, W, H, margin, seedKey, levels);
-  const hit = maskCache.get(cacheKey);
-  if (hit !== undefined) {
-    // Most recently used last: eviction takes the oldest.
-    maskCache.delete(cacheKey);
-    maskCache.set(cacheKey, hit);
-    return hit;
-  }
-  if (typeof document === "undefined") return null;
+  const key = maskKey(pattern, W, H, margin, seedKey, levels);
   let set: Omit<MaskSet, "urls">;
   let cw: number;
   let ch: number;
@@ -1468,26 +1563,7 @@ export function maskImages(pattern: Pattern, W: number, H: number, margin: numbe
     alphaOf = (d, p) => Math.round(255 * revealAt(d / diagonals, p, out));
     set = { size: [W, H], offset: [0, 0], repeat: false };
   }
-  const canvas = document.createElement("canvas");
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext("2d");
-  if (ctx === null) return null;
-  const img = ctx.createImageData(cw, ch);
-  const cells = cellOf.reduce((m, c) => Math.max(m, c), 0) + 1;
-  const alpha = new Uint8ClampedArray(cells);
-  const urls: string[] = [];
-  for (let l = 0; l <= levels; l++) {
-    const p = l / levels;
-    for (let c = 0; c < cells; c++) alpha[c] = alphaOf(c, p);
-    for (let i = 0; i < cellOf.length; i++) img.data[i * 4 + 3] = alpha[cellOf[i]!]!;
-    ctx.putImageData(img, 0, 0);
-    urls.push(`url("${blobUrl(canvas.toDataURL("image/png"))}")`);
-  }
-  const done = { ...set, urls, holds: 0 };
-  maskCache.set(cacheKey, done);
-  trimMasks(MASK_CACHE_MAX);
-  return done;
+  return { key, levels, cw, ch, cellOf, alphaOf, set };
 }
 
 /** A track's keyframes with its pattern's progress as the pictures over
@@ -1747,7 +1823,7 @@ export function prepareStep(tagged: TaggedSlide, timeline: SlideTimeline, k: num
     if (keys.size > MASK_SETS_PER_CLICK) return null;
     // A pattern's mask images are drawn now, while the show is idle, not
     // when the click starts them (they are cached by size and variant).
-    for (const tr of plan.tracks) if (tr.pattern !== undefined && tr.box !== undefined) maskImages(tr.pattern, tr.box[2], tr.box[3], tr.margin ?? 0, tr.id, tr.levels ?? maskLevels(plan.duration));
+    for (const tr of plan.tracks) if (tr.pattern !== undefined && tr.box !== undefined) void prepareMaskImages(tr.pattern, tr.box[2], tr.box[3], tr.margin ?? 0, tr.id, tr.levels ?? maskLevels(plan.duration));
     let duration = plan.duration;
     // Colours blend from the paint before to the paint after, over the
     // window their effects run in.

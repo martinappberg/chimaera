@@ -514,7 +514,7 @@ describe("dissolve and random bars: PowerPoint's own fixed patterns", () => {
     for (const q of [0.25, 0.5, 0.75]) expect(Math.abs(sorted[Math.floor(q * s.length)]! - q * (1 - DISSOLVE_FADE))).toBeLessThan(0.05);
     const to = track(transitionPlan(tr("dissolve"), W, H), "to");
     expect(to.pattern).toEqual({ kind: "cells", horizontal: false, out: false });
-    expect(to.levels).toBe(60);
+    expect(to.levels).toBe(120);
   });
 
   it("random bars: each sample fades over half the duration or more, across the height (horizontal) or the width (vertical)", () => {
@@ -671,6 +671,69 @@ describe("playTransition", () => {
       expect([...from.anims, ...to.anims].every((a) => a.cancelled)).toBe(true);
       expect(slot.children.length).toBe(0);
     }
+  });
+
+  it("comb plays strips of copies of the outgoing slide, untagged and inert, all gone at the landing", async () => {
+    type Node = { tag: string; attrs: Map<string, string>; style: Record<string, string>; kids: Node[]; anims: FakeAnim[]; parent: Node | null };
+    const node = (tag: string): Node => ({ tag, attrs: new Map(), style: {}, kids: [], anims: [], parent: null });
+    const api = (n: Node): Record<string, unknown> => ({
+      get style() { return n.style; },
+      dataset: {},
+      setAttribute: (k: string, v: string) => void n.attrs.set(k, v),
+      removeAttribute: (k: string) => void n.attrs.delete(k),
+      getElementsByTagName: () => ({ length: n.kids.length }),
+      querySelectorAll: () => n.kids.filter((k) => k.attrs.has("data-sid")).map(api),
+      cloneNode: () => {
+        const c = node(n.tag);
+        c.attrs = new Map(n.attrs);
+        c.kids = n.kids.map((k) => ({ ...k, attrs: new Map(k.attrs) }));
+        c.style = { ...n.style };
+        return api(c);
+      },
+      appendChild: (k: { __n: Node }) => {
+        k.__n.parent = n;
+        n.kids.push(k.__n);
+      },
+      remove: () => {
+        if (n.parent !== null) n.parent.kids.splice(n.parent.kids.indexOf(n), 1);
+        n.parent = null;
+      },
+      animate: (frames: Keyframe[], opts: KeyframeAnimationOptions) => {
+        const a: FakeAnim = { frames, opts, cancelled: false, cancel() { a.cancelled = true; } };
+        n.anims.push(a);
+        return a;
+      },
+      get parentElement() { return n.parent === null ? null : api(n.parent); },
+      get ownerDocument() { return { createElement: (t: string) => api(node(t)) }; },
+      __n: n,
+    });
+    const slot = node("div");
+    const from = node("div");
+    from.style.visibility = "hidden";
+    from.kids.push({ ...node("svg"), attrs: new Map([["data-sid", "4"]]) });
+    const to = node("div");
+    for (const s of [from, to]) {
+      s.parent = slot;
+      slot.kids.push(s);
+    }
+    const p = playTransition({ from: api(from) as unknown as HTMLElement, to: api(to) as unknown as HTMLElement, w: W, h: H }, tr("comb"));
+    const strips = slot.kids.slice(2);
+    expect(strips.length).toBe(7);
+    for (const st of strips) {
+      expect(st.style.cssText).toContain("overflow:hidden");
+      const copy = st.kids[0]!;
+      // A copy of the outgoing slide, shown, untagged, out of the way of input.
+      expect(copy.style.visibility).toBe("visible");
+      expect(copy.attrs.get("inert")).toBe("");
+      expect(copy.kids.every((k) => !k.attrs.has("data-sid"))).toBe(true);
+      expect(st.anims.length).toBe(1);
+    }
+    // The original keeps its tag.
+    expect(from.kids[0]!.attrs.get("data-sid")).toBe("4");
+    p.finish();
+    await p.finished;
+    expect(slot.kids.length).toBe(2);
+    expect(strips.every((st) => st.anims.every((a) => a.cancelled))).toBe(true);
   });
 
   it("caps the duration, and is safe on slides let go", async () => {
