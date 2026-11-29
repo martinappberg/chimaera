@@ -1221,7 +1221,9 @@ _Captured 2026-11-04 from the maintainer's decisions on the
 - **Decisions:** a tool answer shows pictures through a markdown picture line (no WIT
   change); `[[programs]] also` finds macOS's LibreOffice without PATH setup; no one-click
   LibreOffice yet (host unpackers for app images next); the plugin is named "PowerPoint".
-- **Do not change (or: open to change):** _pending capture._
+- **Do not change (or: open to change):** open to change. Asked on 2026-11-28 for the "why" answers
+  still pending on the extension pages (why a feature exists and what must not change), the
+  maintainer answered: "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".
 
 ### Decks a plugin renders, a show's rules, and categories — why they exist
 _Captured 2026-11-26 from the maintainer's words in the chat that built them; the questionnaire's
@@ -1244,8 +1246,8 @@ questions on promises and what must not change were not asked._
 ### A plugin changes a document through the host (API 0.5) — why it exists
 _Captured 2026-11-28 from the maintainer's decisions of 2026-11-27 on the PowerPoint program
 (his answers to four questions put to him when the plan was approved, and his words in that
-chat), as relayed in the brief for this change. The questionnaire's questions on what is a
-promise and what must not change are still his to answer._
+chat), as relayed in the brief for this change, and from his answers of 2026-11-28 in the
+coordinating chat when the open choices were put to him._
 
 - **Problem it solves:** agents should work on real PowerPoint decks, back and forth with a
   person who edits the same deck in PowerPoint: "easily edit in powerpoint ourselves and for
@@ -1255,19 +1257,33 @@ promise and what must not change are still his to answer._
   disk; while PowerPoint has the deck open, agent changes queue and apply when it closes, on
   top of what the person saved, and a chip shows that changes are waiting; a person's edits
   in PowerPoint are never overwritten.
-- **Decided in this change by the implementing agent, not by him (open to his correction):**
+- **Decided in this change by the implementing agent, not by him (open to his correction; his
+  answers of 2026-11-28 are below):**
   the permission stays in the sandboxed tier and is limited to PowerPoint's macro-free kinds
   (`pptx`, `ppsx`, `potx`) until the host can tell when a Word or Excel file is open; a
   plugin may write over an open file only by saying so, and that write is recorded and shown
   as such; the chip is a general `status/1` surface for any plugin with a file action, not a
   PowerPoint-only feature.
-- **How settled it is / do not change:** _pending capture._
+- **Confirmed by him on 2026-11-28:** the write permission stays in the sandboxed tier with
+  its own line on the card. Put to him as a recommendation to keep it as built, with the
+  alternative that any write permission is privileged, he answered: "Go with your
+  recommendation".
+- **Put to him on 2026-11-28 and not confirmed:** the limit to PowerPoint's kinds. His reply
+  was "Sure but this is not Word or Excel ? Im confused". He was then told it is a rule of the
+  host for every plugin and does not touch the PowerPoint plugin, and said nothing more of it.
+  The general `status/1` chip and the write over an open file were not put to him.
+- **How settled it is / do not change:** provisional, all of it. Only the purpose is
+  settled: "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".
 
 ### Data packs and no new active content in a write (API 0.6) — why it exists
-_Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in the brief for this change (his words on icon packs: "one time download for icon packs are good"). The four intent questions were put to him in the implementing session on 2026-11-29; his answers are not in yet._
+_Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in the brief for this change (his words on icon packs: "one time download for icon packs are good"). His answers of 2026-11-28 in the coordinating chat, when the open choices were put to him, are below._
 
 - **Problem it solves (his decision):** the PowerPoint plugin needs icon packs that are too large to carry in a 16 MiB component, and a one-time download of a pack is acceptable to him.
-- **Decided in this change by the implementing and coordinating agents, not by him (open to his correction):** a data download makes a plugin privileged, like any download (the coordinating session's default, stated to him as open for him to relax; the host guarantees that would let it be sandboxed are written above `PRIVILEGED_KINDS`); a pack is addressed by its own `pack` argument in `tool-read`; every pack update is a plugin release that asks for trust again; the caps (16 packs a plugin, 512 MiB an archive and unpacked, 65,536 entries, 16 MiB a file, 8 MiB a read); a write that adds active content is refused rather than disclosed, including a new `mailto:` link and a native chart's embedded data workbook.
-- **How settled it is (intended vs provisional):** _pending capture._
-- **Deliberately open / where it may go:** _pending capture._
-- **Do not change (or: open to change):** _pending capture._
+- **Decided in this change by the implementing and coordinating agents, not by him (open to his correction):** a data download makes a plugin privileged, like any download (the coordinating session's default, stated to him as open for him to relax; the host guarantees that would let it be sandboxed are written above `PRIVILEGED_KINDS`); a pack is addressed by its own `pack` argument in `tool-read`; every pack update is a plugin release that asks for trust again; the caps (16 packs a plugin, 512 MiB an archive and unpacked, 65,536 entries, 16 MiB a file, 8 MiB a read); a write that adds active content is refused rather than disclosed, as first built including a new `mailto:` link (a native chart's own macro-free data workbook is the one embedded package a write may add).
+- **Decided by him on 2026-11-28:**
+  - **What a write may add.** His first reaction to the rule was "No it should be allowed to do as it please? Embedded objects as in image you mean it is not allowed to add ?". Told that pictures, icons, charts, tables, animations and web links are all written, and that what is refused is what can run something on the computer of whoever opens the deck (macros, another program's embedded document, run-program actions, links to files and programs), he kept that block and loosened one thing: "Yes, allow mailto as well". A new `mailto:` link is to be allowed where a web link is; the host change follows this capture.
+  - **The seven icon packs are public.** Shown the sets, their licences, what each leaves out and that Material Symbols' search tags come from an endpoint that states no licence of its own, he answered "Yes, publish all", and published them himself.
+  - **Not answered:** that a data download makes a plugin privileged, and the caps, were described to him and he did not comment on them.
+- **How settled it is (intended vs provisional):** provisional. "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".
+- **Deliberately open / where it may go:** not asked as its own question; he called everything provisional. (Derived, not his words: Word and Excel kinds wait on the host telling when such a file is open.)
+- **Do not change (or: open to change):** open to change, all of it; the purpose in the line above is what is settled.
