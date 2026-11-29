@@ -2,6 +2,7 @@
   import DOMPurify from "dompurify";
   import { marked } from "marked";
   import { chatMarkedExtensions } from "./markedExtensions";
+  import { embedsAsSlide } from "./artifacts";
 
   marked.use(...chatMarkedExtensions);
 
@@ -30,9 +31,72 @@
         node.removeAttribute("src");
         node.removeAttribute("srcset");
         node.setAttribute("data-md-embed", src);
+        if (embedsAsSlide(src)) {
+          markSlideBreak(node);
+          markSlideRow(node.parentElement);
+        }
       }
     }
   });
+
+  /** The start of an image (`![cap](tar`) with nothing after it: one whose
+   *  closing parenthesis has not streamed in yet. */
+  const IMAGE_OPENING_RE = /^!(?:\[[^\]\n]*(?:\](?:\([^)\s]*)?)?)?$/;
+  /** Most children looked at to call a paragraph a row of slides (a slide
+   *  on a line of its own is three: the image, the break, the newline). */
+  const SLIDE_ROW_MAX = 256;
+
+  /** The node before `node`, past whitespace-only text. */
+  function previousSolid(node: Node): Node | null {
+    let n = node.previousSibling;
+    while (n !== null && n.nodeType === Node.TEXT_NODE && (n.nodeValue ?? "").trim() === "") n = n.previousSibling;
+    return n;
+  }
+
+  /**
+   * Slides on consecutive lines sit side by side in any paragraph: the line
+   * break between two of them is marked here and never drawn, so a strip
+   * does not turn into a column when a sentence follows it. `img` is a
+   * slide's image being sanitized; what stands before it already was.
+   */
+  function markSlideBreak(img: Element): void {
+    const br = previousSolid(img);
+    if (!(br instanceof Element) || br.tagName !== "BR") return;
+    const before = previousSolid(br);
+    if (!(before instanceof Element) || before.tagName !== "IMG") return;
+    if (embedsAsSlide(before.getAttribute("data-md-embed") ?? "")) br.classList.add("md-slide-br");
+  }
+
+  /**
+   * A paragraph that holds only a deck's slides (`![…](deck.pptx#slide=N)`,
+   * one a line or several) is a row of tiles: marked here, in the sanitize
+   * pass every render goes through, so the streamed text and the settled
+   * text lay it out alike, and the rows of neighbouring paragraphs join
+   * into one strip (the class makes the paragraph `display: contents`).
+   * Only a class, on a paragraph that is all slide images (and, while it
+   * streams, the opening of the next one); an agent that
+   * forges the class gets the same harmless layout.
+   */
+  function markSlideRow(p: Element | null): void {
+    if (p === null || p.tagName !== "P" || p.classList.contains("md-slide-row")) return;
+    if (p.childNodes.length > SLIDE_ROW_MAX) return;
+    for (const child of p.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = (child.nodeValue ?? "").trim();
+        // The next slide of a strip, still being written: the paragraph
+        // stays a row while it streams in, so the tiles before it hold
+        // their places.
+        if (text !== "" && !(child === p.lastChild && IMAGE_OPENING_RE.test(text))) return;
+        continue;
+      }
+      if (!(child instanceof Element)) return;
+      if (child.tagName === "BR") continue;
+      if (child.tagName !== "IMG") return;
+      // A sibling not sanitized yet still carries its `src`.
+      if (!embedsAsSlide(child.getAttribute("data-md-embed") ?? child.getAttribute("src") ?? "")) return;
+    }
+    p.classList.add("md-slide-row");
+  }
   /** True only inside this component's own `DOMPurify.sanitize` calls. */
   let deferLocalImages = false;
 </script>
@@ -62,7 +126,7 @@
   import { contextMenu } from "../shared/contextMenu.svelte";
   import { safeDecodeUri } from "../previews/files";
   import { getContext, mount, unmount, untrack } from "svelte";
-  import { parseSizeHint, splitTarget } from "../shared/embed/embed";
+  import { isMissing, parseSizeHint, splitTarget } from "../shared/embed/embed";
   import { mountEmbed } from "../shared/embed/mount.svelte";
   import type { EmbedResolver } from "./embeds";
   import { chipLabels, embedsAsChip } from "./artifacts";
@@ -127,6 +191,11 @@
     linkReferences(root, refMatcher, hoverTargets.refs);
   }
 
+  /** Slides of decks one message draws live (`![…](deck.pptx#slide=N)`).
+   *  Each is a live rendering while it is near the viewport; a message that
+   *  embeds more keeps a tile for every one and draws the first this many. */
+  const SLIDES_DRAWN_MAX = 24;
+
   /** Embed slots this component built, each with the (hidden) placeholder
    *  it stands beside and its card. The placeholder belongs to the rendered
    *  HTML, so its leaving the DOM (a re-render, a rewritten stream, the
@@ -151,6 +220,10 @@
    *  placeholders, so a card never churns with the stream. */
   function upgradeEmbeds(root: HTMLElement): void {
     sweepEmbeds();
+    // Slides this message already draws (a streamed reply upgrades one
+    // closed segment at a time).
+    let slides = 0;
+    for (const slot of mountedEmbeds.keys()) if (slot.classList.contains("md-embed-slide")) slides += 1;
     const imgs = Array.from(root.querySelectorAll<HTMLImageElement>("img[data-md-embed]:not(.md-embed-src)"));
     if (imgs.length === 0) return;
     // Chips sharing a name show their folders (`a/README.md`, `b/README.md`).
@@ -165,8 +238,10 @@
       const { path, fragment } = splitTarget(target);
       const shown = safeDecodeUri(path);
       const chip = embedsAsChip(target);
+      const slide = !chip && embedsAsSlide(target);
+      if (slide) slides += 1;
       const slot = document.createElement(chip ? "span" : "div");
-      slot.className = chip ? "md-embed md-embed-chip" : "md-embed";
+      slot.className = chip ? "md-embed md-embed-chip" : slide ? "md-embed md-embed-slide" : "md-embed";
       // The placeholder stays (hidden) rather than being replaced: it may be
       // a top-level node of the settled `{@html}`, whose teardown walks the
       // nodes it inserted.
@@ -174,8 +249,10 @@
       img.classList.add("md-embed-src");
       const resolver = embeds;
       if (resolver === undefined && !shown.startsWith("/")) {
-        // Nowhere to resolve a relative path: say what was meant, quietly.
-        slot.classList.add("md-embed-text");
+        // Nowhere to resolve a relative path: say what was meant, quietly
+        // (a line of text, not a tile).
+        if (slide) slides -= 1;
+        slot.className = "md-embed md-embed-text";
         slot.textContent = alt !== "" ? `${alt} (${shown})` : shown;
         mountedEmbeds.set(slot, { img, card: null });
         continue;
@@ -204,6 +281,8 @@
         fragment,
         alt,
         width,
+        // Every slide keeps its tile; past the budget it is not drawn.
+        ...(slide && slides > SLIDES_DRAWN_MAX ? { idle: true } : {}),
         ...(resolver !== undefined
           ? { info: resolver.peek(target), resolve: () => resolver.resolve(target), chat: resolver.chat }
           : {}),
@@ -212,6 +291,14 @@
           : {}),
       });
       mountedEmbeds.set(slot, { img, card });
+      // A tile is a thumbnail: resting the pointer on it previews the same
+      // slide larger (the chat's hover preview), as a chip's file does.
+      if (slide && hoverTargets !== undefined && resolver !== undefined) {
+        const targets = hoverTargets;
+        void resolver.resolve(target).then((r) => {
+          if (r !== null && !isMissing(r) && r.kind === "file" && slot.isConnected) targets.set(slot, { path: r.path, fragment });
+        });
+      }
     }
   }
 
@@ -1444,6 +1531,57 @@
     margin: 0.15em 0.25em 0.15em 0;
     border-radius: 999px;
     vertical-align: middle;
+  }
+  /* A deck's slide (`deck.pptx#slide=N`) is a tile of one fixed shape,
+     and its placeholder has that shape from the first streamed chunk: a
+     third of the reply's width (three clicks of a build sit side by side;
+     the space a line leaves between tiles is allowed for), a 16:9 slide,
+     and the caption line under it (`EmbedCard`'s `.slide` head, 26px).
+     One size whatever stands around it, so a tile never changes size as
+     the lines after it stream in. Tiles share a line and wrap. */
+  .md :global(.md-embed.md-embed-slide),
+  .md :global(img[data-md-embed*=".pptx#" i][data-md-embed*="slide=" i]:not(.md-embed-src)) {
+    display: inline-block;
+    box-sizing: border-box;
+    /* In px, not em: the placeholder and the card have different font
+       sizes, and the two must be the same box to the pixel. 42px is three
+       gaps and the space a line break leaves after each tile. */
+    width: clamp(180px, calc((100% - 42px) / 3), 320px);
+    max-width: 100%;
+    margin: 6px 8px 6px 0;
+    vertical-align: top;
+  }
+  .md :global(img[data-md-embed*=".pptx#" i][data-md-embed*="slide=" i]:not(.md-embed-src)) {
+    height: auto;
+    aspect-ratio: 16 / 9;
+    margin-bottom: 32px;
+    border: none;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--fg) 5%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--edge) 80%, transparent);
+    /* The caption is drawn under the slide once it is a card. */
+    color: transparent;
+    overflow: hidden;
+  }
+  /* The tile's slot carries the spacing; the card inside fills it. */
+  .md :global(.md-embed-slide > .embed-card) {
+    margin: 0;
+  }
+  /* A paragraph of nothing but slides (the sanitizer marks it) gives its
+     tiles to the reply's own flow, so the slides of neighbouring paragraphs
+     and of lines in one paragraph run on as one strip. */
+  .md :global(p.md-slide-row) {
+    display: contents;
+  }
+  .md :global(p.md-slide-row > br) {
+    display: none;
+  }
+  /* Slides on consecutive lines sit side by side in any paragraph: the
+     line break between two of them (marked by the sanitizer) is never
+     drawn, so a strip does not turn into a column when a sentence
+     follows it. */
+  .md :global(br.md-slide-br) {
+    display: none;
   }
   .md :global(img.md-embed-src) {
     display: none;

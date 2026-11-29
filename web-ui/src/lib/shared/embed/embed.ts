@@ -225,6 +225,7 @@ export type EmbedKind =
   | "audio"
   | "notebook"
   | "markdown"
+  | "pptx"
   | "file"
   | "dir";
 
@@ -251,6 +252,8 @@ export function embedKind(info: Pick<TargetInfo, "path" | "kind">): EmbedKind {
       return "notebook";
     case "markdown":
       return "markdown";
+    case "pptx":
+      return "pptx";
     case "text":
     case "log":
     case "mermaid":

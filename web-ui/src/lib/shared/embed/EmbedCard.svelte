@@ -5,8 +5,9 @@
    * piece shown, open in a pane, download on a remote host) over the file's
    * own compact viewer: an image (a `#xywh=` region cropped), a PDF page, a
    * code excerpt with line numbers, a table slice, a sandboxed HTML report,
-   * a player, a notebook cell, a Marp slide, a markdown excerpt — or a plain
-   * file card for everything else.
+   * a player, a notebook cell, a Marp slide, a PowerPoint slide (at the
+   * click a reference names), a markdown excerpt — or a plain file card for
+   * everything else.
    *
    * Nothing loads until the card nears its scroller's viewport. Its box is
    * reserved from the start (image dimensions come with the resolve answer),
@@ -33,7 +34,9 @@
     type TargetInfo,
     type TargetResult,
   } from "./embed";
-  import { fragmentLabel, fragmentReveal, parseEmbedFragment } from "./fragment";
+  import { deckLabel, fragmentLabel, fragmentReveal, parseEmbedFragment } from "./fragment";
+  import type { DeckPlace } from "./deckSlide";
+  import DeckBody from "./DeckBody.svelte";
   import ImageBody from "./ImageBody.svelte";
   import PdfBody from "./PdfBody.svelte";
   import CodeBody from "./CodeBody.svelte";
@@ -59,6 +62,9 @@
     compact?: boolean;
     /** The host supplies its own filename/actions (Finder's preview column). */
     chrome?: boolean;
+    /** Past the host's budget of live drawings: a deck's slide keeps its
+     *  box and opens its deck, but is not read or drawn. */
+    idle?: boolean;
     /** How to resolve when no `info` came with the card (chat prose embeds
      *  resolve against the session's directories). Default: `path` as an
      *  absolute path. Null answer = unknown (the daemon did not answer). */
@@ -78,6 +84,7 @@
     width = null,
     compact = false,
     chrome = true,
+    idle = false,
     resolve,
     onOpen,
     chat = null,
@@ -105,7 +112,26 @@
   /** The piece to show, read as links and references read it (`cell=`
    *  depends on the file's extension). */
   const frag = $derived(parseEmbedFragment(fragment, hit?.path ?? path));
-  const label = $derived(fragmentLabel(frag, tableHeaderRow(hit?.path ?? path)));
+  /** Where a deck's named slide stands, once its body has read the deck. */
+  let place = $state<DeckPlace | null>(null);
+  $effect(() => {
+    void hit?.version;
+    void fragment;
+    place = null;
+  });
+  const label = $derived(
+    kind === "pptx" ? deckLabel(frag, place) : fragmentLabel(frag, tableHeaderRow(hit?.path ?? path)),
+  );
+  /** A deck's slide in prose is a figure: the slide, and under it the
+   *  author's caption (the file's name when there is none). Known from the
+   *  name alone, so the tile has its final box before the file resolves,
+   *  while it is missing, and when it can't be reached. */
+  const figure = $derived(
+    !compact && chrome && embedKind({ path: hit?.path ?? path, kind: hit?.kind ?? "file" }) === "pptx",
+  );
+  /** A slide's figure names itself by the author's caption, in the prose's
+   *  own voice; the file's name is in its tooltip. */
+  const captioned = $derived(figure && alt !== "");
   /** `![…](page.html#inline)`: a page that is part of the answer (a quiz, an
    *  interactive plot), not a file to open — drawn in the prose at its own
    *  height, without the file's header, box or caption; an open button on
@@ -275,6 +301,7 @@
   class:compact
   class:bare={!chrome}
   class:fit={kind === "image" && !compact}
+  class:slide={figure}
   class:missing={current !== null && isMissing(current)}
   class:inline
   bind:this={card}
@@ -282,13 +309,13 @@
 >
   {#if chrome && !inline}
   <div class="head">
-    <button class="name" title={hit !== null ? `open ${hit.path} in a pane` : path} disabled={hit === null} onclick={open} {@attach grip}>
+    <button class="name" title={hit !== null ? `${captioned ? `${alt} — ` : ""}open ${hit.path} in a pane` : path} disabled={hit === null} onclick={open} {@attach grip}>
       {#if kind === "dir"}
         <FolderIcon size={13} />
-      {:else}
+      {:else if !captioned}
         <FileIcon path={hit?.path ?? path} size={13} />
       {/if}
-      <span class="label">{name}</span>
+      <span class="label" class:said={captioned}>{captioned ? alt : name}</span>
     </button>
     {#if label !== ""}<span class="frag" title={fragment ?? ""}>{label}</span>{/if}
     <span class="spacer"></span>
@@ -309,7 +336,26 @@
   </div>
   {/if}
 
-  {#if current === null}
+  {#if figure && hit === null}
+    <DeckBody
+      {path}
+      version=""
+      size={null}
+      at={{}}
+      name={alt !== "" ? alt : name}
+      compact={false}
+      active={false}
+      hold={current !== null
+        ? { text: `Not found: ${path}`, action: canRecheck ? "check again" : "" }
+        : failed !== null
+          ? { text: failed, action: "try again" }
+          : { text: "", action: "" }}
+      onOpen={() => {
+        checkedAt = Date.now();
+        void load();
+      }}
+    />
+  {:else if current === null}
     <div class="state" class:tile={compact}>
       {#if failed !== null}
         <span>{failed}</span>
@@ -370,6 +416,22 @@
       active={near}
       onOpen={open}
     />
+  {:else if kind === "pptx"}
+    <DeckBody
+      path={hit.path}
+      version={hit.version}
+      size={hit.size}
+      at={frag.at ?? {}}
+      name={alt !== "" ? alt : name}
+      where={label}
+      tabStop={!chrome}
+      {compact}
+      active={near}
+      {idle}
+      onOpen={open}
+      onPlace={(p) => (place = p)}
+      {grip}
+    />
   {:else}
     <div class="state file" class:tile={compact}>
       {#if kind === "dir"}
@@ -381,7 +443,7 @@
       {#if !chrome && kind === "file"}<span class="quiet">No inline preview for this file type.</span>{/if}
     </div>
   {/if}
-  {#if alt !== "" && kind !== null && kind !== "image" && !compact && !inline}
+  {#if alt !== "" && kind !== null && kind !== "image" && !figure && !compact && !inline}
     <div class="caption">{alt}</div>
   {/if}
 </div>
@@ -453,6 +515,52 @@
   .embed-card.fit.missing > .head {
     order: 0;
     padding: 0 4px 0 6px;
+  }
+  /* A deck's slide is a figure too, of a fixed shape: as wide as its slot
+     (a tile in a row of slides), the caption under the slide. */
+  .embed-card.slide {
+    width: 100%;
+    border: none;
+    border-radius: 0;
+    background: none;
+    overflow: visible;
+  }
+  .embed-card.slide.missing {
+    border: none;
+  }
+  .embed-card.slide > .head {
+    order: 1;
+    /* A fixed height, with the placeholder's (Markdown.svelte): the tile is
+       the same size before and after it becomes a card. */
+    height: 26px;
+    min-height: 0;
+    padding: 2px 0 0;
+    border-bottom: none;
+  }
+  .embed-card.slide > .head .name {
+    padding-left: 2px;
+  }
+  /* A tile is narrow: which slide and click it shows is never cut short;
+     the caption gives way, and takes the room the header's actions would
+     (the slide itself opens the deck; its menu has the rest). */
+  .embed-card.slide > .head .frag {
+    max-width: none;
+  }
+  .embed-card.slide > .head .act,
+  .embed-card.slide > .head .spacer {
+    display: none;
+  }
+  .embed-card.slide > :global(.deck-body) {
+    padding: 0;
+    background: none;
+  }
+  .embed-card.slide > :global(.deck-body .frame) {
+    margin: 0;
+    border-radius: 8px;
+  }
+  /* A caption is the author's words, not a file name. */
+  .label.said {
+    font-family: var(--ui-font);
   }
   .embed-card.missing {
     border-style: dashed;

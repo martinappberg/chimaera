@@ -28,6 +28,14 @@ export interface Reveal {
   cell?: number;
   /** Slide, 1-based (`#slide=N`). */
   slide?: number;
+  /** A deck's slide by the id the deck gives it (`#slide=id:257`, a .pptx's
+   *  `p:sldId`): the same slide wherever it has moved to. Never set with
+   *  `slide`. */
+  slideId?: number;
+  /** The slide after this many clicks (`#slide=3&click=2`; 0 is the slide
+   *  as it opens, before any click). Absent: the slide as drawn, with
+   *  everything on it. */
+  click?: number;
   /** Media time range in seconds (`#t=start,end`). */
   time?: { start: number; end?: number };
   /** Region of an image (natural pixels) or a PDF page (PDF points at 100%,

@@ -13,6 +13,8 @@
  *   #row=5-9 #col=2 #cell=5,2-9,4  RFC 7111 (the header line is row 1)
  *   #sheet=Summary&range=B2:F9   A1 notation
  *   #cell=7 (.ipynb) #slide=3    Chimaera convention
+ *   #slide=id:257                a deck's slide by its stable id (`p:sldId`)
+ *   #slide=3&click=2             a slide after that many clicks (0: as it opens)
  *
  * `#L12-L20` (lines) stays in `fileRef.ts`; a heading slug is neither and
  * parses as null here.
@@ -21,7 +23,7 @@
 import type { Locator } from "./reveal";
 
 /** The keys a locator fragment may carry (a heading slug never has `=`). */
-const KEYS = new Set(["page", "xywh", "t", "row", "col", "cell", "sheet", "range", "slide"]);
+const KEYS = new Set(["page", "xywh", "t", "row", "col", "cell", "sheet", "range", "slide", "click"]);
 
 /** `#<key>` just before an `=`: a locator is starting (token scanning). */
 export function isLocatorKey(key: string): boolean {
@@ -29,6 +31,10 @@ export function isLocatorKey(key: string): boolean {
 }
 
 const INT_RE = /^\d{1,7}$/;
+/** `id:257`: a slide by the id its deck gives it (a 32-bit number). */
+const SLIDE_ID_RE = /^id:(\d{1,10})$/i;
+/** A click count: 0 is the slide as it opens. */
+const CLICK_RE = /^\d{1,4}$/;
 const NUM = String.raw`\d{1,7}(?:\.\d{1,4})?`;
 const XYWH_RE = new RegExp(String.raw`^(?:(pixel|percent):)?(${NUM}),(${NUM}),(${NUM}),(${NUM})$`, "i");
 /** Seconds (`12.5`) or a clock (`1:02:03.5`, `02:03`). */
@@ -157,11 +163,28 @@ export function parseLocator(fragment: string, path: string): Locator | null {
     if (!KEYS.has(key)) continue;
     const first = value.split(";")[0];
     switch (key) {
-      case "page":
-      case "slide": {
+      case "page": {
         const n = int(value);
         if (n === null) continue;
-        out[key] = n;
+        out.page = n;
+        break;
+      }
+      case "slide": {
+        // By place (`slide=3`) or by the deck's own id (`slide=id:257`),
+        // which stays the slide's when others move around it. The last one
+        // written wins, whichever form it takes.
+        const id = SLIDE_ID_RE.exec(value);
+        const n = id === null ? int(value) : Number(id[1]);
+        if (n === null || n < 1 || n > 0xffffffff) continue;
+        delete out.slide;
+        delete out.slideId;
+        if (id === null) out.slide = n;
+        else out.slideId = n;
+        break;
+      }
+      case "click": {
+        if (!CLICK_RE.test(value)) continue;
+        out.click = Number(value);
         break;
       }
       case "xywh": {
