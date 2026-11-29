@@ -2765,8 +2765,10 @@
     border-radius: 3px;
     overflow: hidden;
     /* Each thumbnail lays out alone, for the same reason: a text box fitted
-       in one thumbnail otherwise laid out all the others. The box has its
-       own size, so nothing is skipped that could change it. */
+       in one thumbnail otherwise laid out all the others. The button takes
+       its size from top, bottom and an inline width, so the size containment
+       a skipped thumbnail gets cannot collapse it. WebKit before 18 ignores
+       this declaration and keeps only the strip's boundary. */
     content-visibility: auto;
     background: #fff;
     cursor: pointer;
