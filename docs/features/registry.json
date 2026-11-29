@@ -677,7 +677,10 @@
       "paths": [
         "crates/chimaera-server/src/plugins/**",
         "crates/chimaera-server/src/agent_probe.rs",
+        "crates/chimaera-server/src/agent_probe/**",
         "plugins/plugins.lock",
+        "plugins/plugins.history",
+        "scripts/plugin-history.mjs",
         "web-ui/src/lib/plugins/**",
         "crates/chimaera-plugin-api/**",
         "crates/chimaera/src/plugin.rs",

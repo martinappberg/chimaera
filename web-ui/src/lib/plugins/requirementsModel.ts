@@ -20,7 +20,7 @@
  *    lower (`versionBehind`): anything unreadable offers nothing. Untrusted
  *    hooks come first (Review); a disabled copy offers nothing.
  */
-import type { AgentHook, AgentPlugins, PluginRequirement } from "./store";
+import type { AgentHook, AgentPlugins, AgentPluginsEntry, PluginRequirement } from "./store";
 
 /** The agents report's fetch state, as PluginsView tracks it. */
 export type AgentsState = "idle" | "loading" | "ok" | "unavailable" | "error";
@@ -73,12 +73,6 @@ export interface RequirementsModel {
   rows: RequirementRow[];
 }
 
-/** Installation presence is independent of enablement, and belongs to the
- *  requested add-on: a different plugin for the same agent cannot complete it. */
-export function installationDetected(rows: RequirementRow[], agent: string, id: string): boolean {
-  return rows.some((r) => r.agent === agent && r.id === id && (r.status === "installed" || r.status === "disabled"));
-}
-
 /** Setup needs an enabled add-on and all mandatory add-ons for that agent.
  *  Missing optional add-ons are fine; an unknown identity is never readiness. */
 export function agentsForSetup(model: RequirementsModel, available: string[]): string[] {
@@ -126,10 +120,20 @@ export function versionBehind(installed: string, wanted: string): boolean {
   return false;
 }
 
-/** An update the user started has landed: the agent reports the plugin
- *  installed and no longer behind. */
-export function updateDetected(rows: RequirementRow[], agent: string, id: string): boolean {
-  return rows.some((r) => r.agent === agent && r.id === id && r.status === "installed" && r.action !== "update");
+/** What went wrong asking an agent installed here, or null. An agent that
+ *  isn't on this host answers `{available: false, error: …}` (and codex's
+ *  section can carry `error: null`): neither is a problem to show. */
+export function agentProblem(a: AgentPluginsEntry): string | null {
+  return a.available && typeof a.error === "string" && a.error.trim() !== "" ? a.error : null;
+}
+
+/** Whether Agent plugins lists a group for this agent: installed here, and
+ *  with something to list, manage or report. An agent still answering holds
+ *  its place — not Cursor, whose CLI lists no plugins. */
+export function showsAgentGroup(a: AgentPluginsEntry): boolean {
+  if (!a.available) return false;
+  if (a.pending) return a.agent !== "cursor";
+  return agentProblem(a) !== null || a.plugins.length > 0 || a.actions === undefined || a.actions.length > 0;
 }
 
 /** The id's part before `@` (how the agents list a marketplace plugin). */
@@ -203,7 +207,10 @@ export function requirementsModel(input: RequirementsInput): RequirementsModel {
   function row(kind: RowKind, r: PluginRequirement): RequirementRow | null {
     const entry = here(r.agent);
     if (entry === null) return null;
-    if (entry.error) return { ...blankRow(kind, r), state: "Couldn't check this agent", tone: "warn" };
+    // Still answering (a partial report): neither installed nor missing yet,
+    // so nothing is offered until its answer lands.
+    if (entry.pending) return { ...blankRow(kind, r), state: `asking ${r.agent}…` };
+    if (agentProblem(entry) !== null) return { ...blankRow(kind, r), state: "Couldn't check this agent", tone: "warn" };
 
     const base = baseId(r.id);
     const candidateIds = new Set([

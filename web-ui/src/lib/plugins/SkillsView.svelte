@@ -5,20 +5,24 @@
    * for it — this project's own, then each plugin's (a plugin is what you
    * install, so it is what the list is read by), then yours, then what is
    * built into claude and into codex, each as one quiet flow of chips in
-   * that agent's own syntax (`/name`, `$name`). Each row names the skill,
-   * says what it does, and carries a badge only for the agents that can use
-   * it; a click opens the row in place: how each agent calls it (copyable),
+   * that agent's own syntax (`/name`, `$name`). Each row is one line: the
+   * skill's name, what it does (the rest on hover), and a badge per agent
+   * that can use it, in a fixed column per agent; a click opens the row in place: how each agent calls it (copyable),
    * its SKILL.md, and any load error. Truth comes from the agents; codex's
    * load errors are shown, not hidden.
    */
   import { inlineMarkdown } from "../shared/inlineMarkdown";
   import { copyText } from "../shared/clipboard";
+  import SessionGlyph from "../shared/SessionGlyph.svelte";
+  import RefreshButton from "./RefreshButton.svelte";
   import {
+    badgeAgents,
     filterSkills,
     groupSkills,
     invokeSyntax,
     pluginSections,
     shortName,
+    skillFiles,
     type SkillFilter,
     type SkillGroup,
   } from "./skillsModel";
@@ -50,9 +54,17 @@
   let builtinsAll = $state(new Set<string>());
   const BUILTIN_SHOWN = 18;
 
-  const AGENTS = $derived(Object.keys(report?.agents ?? {}));
-
   const all = $derived(report?.skills ?? []);
+  /** Agents still answering (a partial report): their skills join the list
+   *  when they land; one quiet line says who is still being asked. */
+  const asking = $derived(
+    Object.entries(report?.agents ?? {})
+      .filter(([, a]) => a.pending === true && a.available)
+      .map(([id]) => agentName(id)),
+  );
+  const AGENTS = $derived(report === null ? [] : badgeAgents(report.agents, all));
+  /** One opened row / copied chip per skill, also when two rows share a name. */
+  const keyOf = (s: Skill): string => s.id ?? s.name;
   const shown = $derived(filterSkills(all, filter, query));
   const groups = $derived(groupSkills(shown, host));
   /** claude reports its built-ins only while one of its chats runs: say so
@@ -68,11 +80,6 @@
 
   function abs(p: string): string {
     return p.startsWith("/") || p.startsWith("~") || wsRoot === null ? p : `${wsRoot}/${p}`;
-  }
-  function skillFile(s: Skill): string | null {
-    const p = Object.values(s.paths).find(Boolean) ?? null;
-    if (p === null) return null;
-    return p.endsWith("SKILL.md") ? p : `${p.replace(/\/$/, "")}/SKILL.md`;
   }
   /** `path` is the skill's own file or dir, or lies inside that dir — a
    *  sibling that merely shares a prefix ("pdf" vs "pdf-tools") is not. */
@@ -98,7 +105,7 @@
 
   async function copy(s: Skill, agent: AgentId): Promise<void> {
     if (await copyText(invokeSyntax(s, agent))) {
-      copied = `${s.name}:${agent}`;
+      copied = `${keyOf(s)}:${agent}`;
       if (copiedTimer !== null) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => (copied = null), 1400);
     }
@@ -106,22 +113,25 @@
 </script>
 
 {#snippet row(s: Skill, name: string)}
-  {@const expanded = openName === (s.id ?? s.name)}
+  {@const expanded = openName === keyOf(s)}
   {@const errs = errorsFor(s)}
   <div class="skill" class:expanded>
-    <button class="shead" aria-expanded={expanded} onclick={() => (openName = expanded ? null : (s.id ?? s.name))}>
+    <button class="shead" aria-expanded={expanded} onclick={() => (openName = expanded ? null : keyOf(s))}>
       <span class="sname" title={s.name}>{name}</span>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
-      <span class="sdesc">{@html inlineMarkdown(s.description)}</span>
+      <span class="sdesc" title={expanded ? undefined : s.description}>{@html inlineMarkdown(s.description)}</span>
+      <span class="warnslot">{#if errs.length > 0}<span class="warnmark" role="img" aria-label="Problems" title={errs.join("\n")}>!</span>{/if}</span>
+      <!-- A fixed slot per agent, so each agent's badge sits in its own column. -->
       <span class="agents">
-        {#if errs.length > 0}<span class="warnmark" title={errs.join("\n")}>!</span>{/if}
         {#each AGENTS as a (a)}
           {@const st = s.agents[a] ?? {state: "absent"}}
-          {#if st.state === "available"}
-            <span class="agent">{agentName(a)}</span>
-          {:else if st.state === "off"}
-            <span class="agent off" title="{a}: {st.reason ?? 'present but not usable'}">{agentName(a)}</span>
-          {/if}
+          <span class="slot">
+            {#if st.state === "available"}
+              <span class="agent" title="{agentName(a)} can use it"><SessionGlyph kind="agent" agentKind={a} size={10} />{a}</span>
+            {:else if st.state === "off"}
+              <span class="agent off" title="{agentName(a)}: {st.reason ?? 'present but not usable'}"><SessionGlyph kind="agent" agentKind={a} size={10} />{a}</span>
+            {/if}
+          </span>
         {/each}
       </span>
       <svg class="chev" viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
@@ -129,7 +139,7 @@
       </svg>
     </button>
     {#if expanded}
-      {@const file = skillFile(s)}
+      {@const files = skillFiles(s)}
       <dl class="sbody">
         <dt>Use it</dt>
         <dd class="uses">
@@ -137,20 +147,26 @@
             {@const st = s.agents[a] ?? {state: "absent"}}
             {#if st.state === "available" && invokeSyntax(s, a)}
               <button class="use" title="Copy, then type it in {a}" onclick={() => copy(s, a)}>
-                <span class="uagent">{agentName(a)}</span>
+                <span class="uagent">{a}</span>
                 <span class="uinv">{invokeSyntax(s, a)}</span>
-                <span class="ucopy">{copied === `${s.name}:${a}` ? "copied" : "copy"}</span>
+                <span class="ucopy">{copied === `${keyOf(s)}:${a}` ? "copied" : "copy"}</span>
               </button>
             {:else if st.state === "off" || st.state === "available"}
-              <span class="useoff"><span class="uagent">{agentName(a)}</span>{st.reason ?? "present but not usable"}</span>
+              <span class="useoff"><span class="uagent">{a}</span>{st.reason ?? "present but not usable"}</span>
             {/if}
           {/each}
         </dd>
-        {#if file !== null}
-          <dt>File</dt>
-          <dd class="fileline">
-            <button class="link" title={abs(file)} onclick={() => onOpenFile(abs(file))}>open SKILL.md</button>
-            <span class="fpath" title={abs(file)}>{file}</span>
+        {#if files.length > 0}
+          <dt>{files.length > 1 ? "Files" : "File"}</dt>
+          <dd class="files">
+            <!-- One line per agent's own copy when they read different files. -->
+            {#each files as f (f.file)}
+              <div class="fileline">
+                <button class="link" title={abs(f.file)} onclick={() => onOpenFile(abs(f.file))}>open SKILL.md</button>
+                {#if files.length > 1}<span class="fagents">{f.agents.join(", ")}</span>{/if}
+                <span class="fpath" title={abs(f.file)}>{f.file}</span>
+              </div>
+            {/each}
           </dd>
         {/if}
         {#if errs.length > 0}
@@ -173,7 +189,7 @@
     {#each all ? g.skills : g.skills.slice(0, BUILTIN_SHOWN) as s, i (s.id ?? `${i}:${s.name}`)}
       {#if invokeSyntax(s, agent)}
         <button class="bchip" title="{s.description || s.name} — click to copy" onclick={() => copy(s, agent)}>
-          {copied === `${s.name}:${agent}` ? "copied" : invokeSyntax(s, agent)}
+          {copied === `${keyOf(s)}:${agent}` ? "copied" : invokeSyntax(s, agent)}
         </button>
       {:else}
         <span class="bchip" title={s.agents[agent]?.reason ?? s.description}>{s.name}</span>
@@ -205,27 +221,33 @@
 {#if status === "unavailable"}
   <p class="empty">This daemon can't list skills yet — update chimaera.</p>
 {:else if status === "error" && report === null}
-  <p class="empty"><span class="err">Couldn't ask the agents: {error}</span> <button class="link" onclick={onRefresh}>Try again</button></p>
+  <p class="empty" role="alert"><span class="err">Couldn't ask the agents: {error}</span> <button class="link" onclick={onRefresh}>Try again</button></p>
 {:else if report === null}
-  <p class="empty">Asking your agents…</p>
+  <p class="empty" role="status">Asking your agents…</p>
 {:else}
   <div class="bar">
     <label class="agent-filter">
       <span class="sr">Show skills for</span>
       <select aria-label="Show skills for" bind:value={filter}>
-        <option value="all">All agents</option>
-        {#each AGENTS as agent (agent)}<option value={agent}>{agentName(agent)}</option>{/each}
+        <option value="all">all agents</option>
+        {#each AGENTS as agent (agent)}<option value={agent}>{agent}</option>{/each}
       </select>
     </label>
     <label class="search">
       <span class="sr">Search skills</span>
       <input type="search" placeholder="Search skills" bind:value={query} spellcheck="false" autocomplete="off" />
     </label>
-    <span class="count">
-      {shown.length} skill{shown.length === 1 ? "" : "s"}
-
-    </span>
+    <span class="count">{shown.length} skill{shown.length === 1 ? "" : "s"}</span>
+    <RefreshButton busy={status === "loading"} label="Ask the agents again" onclick={onRefresh} />
   </div>
+
+  {#if asking.length > 0}
+    <p class="asking" role="status">asking {asking.join(", ")}…</p>
+  {/if}
+
+  {#if status === "error"}
+    <p class="empty" role="alert"><span class="err">Couldn't ask the agents again: {error}</span> <button class="link" onclick={onRefresh}>Try again</button></p>
+  {/if}
 
   {#if !Object.values(report.agents).some(a => a.available)}
     <p class="empty">Install an agent on {host} to see its skills.</p>
@@ -239,8 +261,8 @@
     {/if}
     <section class="group">
       <h3 class="ghead">
-        <span class="lbl">{g.label}</span>
-        {#if g.key !== "plugin" && g.hint}<span class="hint">{g.hint}</span>{/if}
+        <span class="lbl" title={g.key !== "plugin" && g.hint ? g.hint : undefined}>{g.label}</span>
+        <span class="hint">{g.skills.length}</span>
       </h3>
 
       {#if g.key === "plugin"}
@@ -248,11 +270,7 @@
           <div class="plugin">
             <div class="phead">
               <span class="pname">{p.plugin}</span>
-              <span class="hint"
-                >{p.skills.length} skill{p.skills.length === 1 ? "" : "s"}{p.agents.length > 0
-                  ? ` · ${p.agents.map(agentName).join(" · ")}`
-                  : ""}</span
-              >
+              <span class="hint">{p.skills.length}</span>
             </div>
             <div class="list">
               {#each p.skills as s, i (s.id ?? `${i}:${s.name}`)}
@@ -290,6 +308,12 @@
 {/if}
 
 <style>
+  .asking {
+    margin: 0 0 8px;
+    font-size: var(--text-sm);
+    color: var(--muted);
+    opacity: 0.7;
+  }
   .empty {
     margin: 0;
     font-size: var(--text-sm);
@@ -311,6 +335,10 @@
     font-size: var(--text-sm);
     font-weight: 600;
     color: color-mix(in srgb, var(--fg) 72%, var(--muted));
+  }
+  .ghead .hint,
+  .phead .hint {
+    font-variant-numeric: tabular-nums;
   }
   .hint {
     font-size: var(--text-xs);
@@ -384,7 +412,9 @@
   .count {
     margin-left: auto;
     font-size: var(--text-sm);
+    color: var(--muted);
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   /* --- groups ---------------------------------------------------------------- */
@@ -435,10 +465,10 @@
     text-align: left;
     cursor: pointer;
     display: grid;
-    grid-template-columns: minmax(120px, 210px) minmax(0, 1fr) auto 12px;
+    grid-template-columns: minmax(120px, 210px) minmax(0, 1fr) 15px auto 12px;
     align-items: start;
     gap: 16px;
-    padding: 10px 14px;
+    padding: 7px 14px;
     transition: background-color 0.12s ease;
   }
   .shead:hover {
@@ -466,32 +496,47 @@
     color: var(--muted);
     line-height: 1.45;
     min-width: 0;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
     overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
+  /* Opened, the description reads in full (its tooltip goes). */
   .expanded .sdesc {
-    display: block;
+    white-space: normal;
     color: var(--fg);
     line-height: 1.55;
+  }
+  .warnslot {
+    display: flex;
+    padding-top: 2px;
   }
   .agents {
     display: flex;
     gap: 4px;
-    align-items: center;
     padding-top: 1px;
   }
+  /* Wide enough for "claude", "codex" or "cursor": each agent keeps its
+     column down the list whichever others a row has. */
+  .slot {
+    display: flex;
+    min-width: 62px;
+  }
   .agent {
-    font-family: var(--name-font);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
     font-size: var(--text-xs);
-    line-height: 1.6;
-    padding: 0 7px;
+    line-height: 1.55;
+    padding: 0 6px 0 5px;
     border-radius: 999px;
     color: var(--fg);
-    border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--edge));
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--edge));
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    white-space: nowrap;
+  }
+  .agent :global(.sglyph) {
+    color: var(--accent-text);
   }
   .agent.off {
     color: var(--muted);
@@ -499,6 +544,9 @@
     border-color: var(--edge);
     background: none;
     text-decoration: line-through;
+  }
+  .agent.off :global(.sglyph) {
+    color: var(--muted);
   }
   .warnmark {
     display: inline-flex;
@@ -605,6 +653,17 @@
     flex: none;
     white-space: nowrap;
   }
+  .files {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .fagents {
+    flex: none;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
   .fpath {
     font-family: var(--mono);
     font-size: var(--text-xs);
@@ -649,33 +708,27 @@
 
   @container (max-width: 720px) {
     .shead {
-      grid-template-columns: minmax(0, 1fr) auto 12px;
-      gap: 6px 12px;
-    }
-    .sdesc {
-      grid-column: 1 / -1;
-      grid-row: 2;
+      grid-template-columns: minmax(100px, 160px) minmax(0, 1fr) 15px auto 12px;
+      gap: 12px;
     }
     .sbody {
       padding-left: 14px;
     }
-    .count {
-      margin-left: 0;
-    }
-    .agent-filter select {
-    max-width: 220px;
-    font: inherit;
-    font-size: var(--text-sm);
-    color: var(--fg);
-    background: var(--bg);
-    border: 1px solid var(--edge);
-    border-radius: 7px;
-    padding: 4px 28px 4px 10px;
-  }
-  .search {
+    .search {
       max-width: none;
       flex-basis: 100%;
       order: 3;
+    }
+  }
+  /* Phone width: the description takes a line of its own (still one). */
+  @container (max-width: 520px) {
+    .shead {
+      grid-template-columns: minmax(0, 1fr) 15px auto 12px;
+      gap: 4px 10px;
+    }
+    .sdesc {
+      grid-column: 1 / -1;
+      grid-row: 2;
     }
   }
 </style>

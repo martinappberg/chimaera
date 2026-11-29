@@ -14,7 +14,9 @@
 # each repository's latest release hourly (SHA256SUMS against the downloaded
 # bytes; the manifest's id, version and [release] github against this file),
 # rewrites the entry — version, the two sha256s, and `name` / `summary` from
-# the release's plugin.toml — and opens a `fix:` PR, which CI (these same
+# the release's plugin.toml — appends the pin it replaces to
+# plugins/plugins.history (a copy installed at a past pin stays verified),
+# and opens a `fix:` PR, which CI (these same
 # releases, downloaded and installed) gates. `category` is the Extensions
 # page's group for the plugin (writing, presentations, data, knowledge or
 # agents): the maintainers' call, which a bump never touches. `tier` and
@@ -22,7 +24,8 @@
 # (`chimaera plugin caps plugin.toml` prints both): a sandboxed plugin
 # keeps its badge on an update only while
 # its capability digest is this one, and a privileged plugin (one that runs
-# or downloads programs) is verified only at the pinned version. A bump
+# or downloads programs) is verified only at the pinned version (or one
+# plugins.history lists, byte for byte). A bump
 # writes the release's own tier and caps (read by the chimaera CLI built
 # from the checkout: `chimaera plugin caps --against`) and auto-merges only
 # when the pinned release reads as this file records, the two plugin.tomls

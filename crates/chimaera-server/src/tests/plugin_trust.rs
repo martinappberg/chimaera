@@ -661,17 +661,32 @@ async fn a_privileged_first_party_release_past_the_pin_asks() {
     assert_eq!(body["plugin"]["standing"], "verified");
     assert_eq!(body["plugin"]["tier"], "privileged");
     // The next release asks for nothing more, but the lock vouches for the
-    // pin alone: a privileged update comes through the lock or asks.
+    // pin alone: a privileged update comes through the lock or asks — a
+    // click, since it comes from the curated repository — and isn't
+    // offered as a plain Update.
     let next = toml.replacen(
         &format!("version = \"{}\"", l.version),
         "version = \"9.9.9\"",
         1,
     );
     fake.publish(&l.repo, "9.9.9", &next, &wasm);
+    let (status, body) = request(&state, Method::POST, "/api/v1/plugins/latex/check", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["update"], Value::Null, "{body}");
     let (status, body) = request(&state, Method::POST, "/api/v1/plugins/latex/update", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["trust"]["tier"], "privileged", "{body}");
     assert_eq!(body["trust"]["grown"], json!([]), "{body}");
+    assert_eq!(body["trust"]["confirm"], Value::Null, "{body}");
+    assert_eq!(body["trust"]["curated"], true, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "LaTeX 9.9.9 is newer than the version Chimaera has checked ({})",
+            l.version
+        )
+        .as_str()
+    );
     assert_eq!(
         link(&state, "latex", "current").as_deref(),
         Some(l.version.as_str())

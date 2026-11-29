@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { WorkspacePlugin } from "./store";
+import { normalizeTrustAsk, type WorkspacePlugin } from "./store";
 import { EMPTY_PLATFORM } from "./platform";
 import {
   activityWords,
@@ -8,18 +8,15 @@ import {
   checkedWords,
   footprint,
   footprints,
-  hereLine,
   installedOutcome,
-  installLine,
   installTitle,
+  metaLine,
   pinnedVersion,
-  stateWords,
   tileLetters,
   holdWords,
   sourceWords,
   trustAskFor,
   trustWords,
-  updatedOutcome,
 } from "./installCopy";
 
 const SHA = "0123456789abcdef".repeat(4);
@@ -68,10 +65,10 @@ function available(over: Partial<WorkspacePlugin> = {}): WorkspacePlugin {
 }
 
 describe("installCopy", () => {
-  it("the Install tooltip names the repository and says it does nothing until switched on", () => {
+  it("the Install tooltip names where it downloads from", () => {
     expect(pinnedVersion(available())).toBe("0.1.0");
     expect(installTitle(available())).toBe(
-      "Downloads it from github.com/martinappberg/chimaera-plugin-latex into this host's ~/.chimaera/plugins. It does nothing until you switch it on in a workspace.",
+      "Downloads it from github.com/martinappberg/chimaera-plugin-latex into this host's ~/.chimaera/plugins",
     );
     expect(installTitle(available({ repo: null }))).toContain("from its release into");
   });
@@ -84,11 +81,8 @@ describe("installCopy", () => {
     expect(o).toEqual({ text: "installed LaTeX 0.1.0" });
   });
 
-  it("falls back to the given name, and an update says only the version", () => {
+  it("falls back to the given name", () => {
     expect(installedOutcome({ id: "x", version: "1.0.0", plugin: null }, "x")).toEqual({ text: "installed x 1.0.0" });
-    expect(updatedOutcome({ id: "x", version: "1.1.0", sha256: { "plugin.wasm": SHA } })).toEqual({
-      text: "updated to 1.1.0",
-    });
   });
 });
 
@@ -105,13 +99,7 @@ describe("the card's words", () => {
       ...over,
     });
 
-  it("the switch's state, in words", () => {
-    expect(stateWords(myc({ on: true, detected: true, active: true }))).toBe("active here");
-    expect(stateWords(myc({ on: true }))).toBe("on · not set up here yet");
-    expect(stateWords(myc())).toBe("off");
-  });
-
-  it("the Here line says only what means something", () => {
+  it("a footprint names the folder or file setup leaves", () => {
     expect(footprint(myc())).toBe(".living/");
     expect(footprint(myc({ detect: ["MYCELIUM.md"] }))).toBe("MYCELIUM.md");
     expect(footprints(myc({ detect: [".living/INDEX.md", ".living/findings", "MYCELIUM.md"] }))).toEqual([
@@ -119,16 +107,6 @@ describe("the card's words", () => {
       "MYCELIUM.md",
     ]);
     expect(footprints(myc({ detect: [] }))).toEqual([]);
-    expect(hereLine(myc({ on: true, detected: true, active: true }), { findings: 1, decisions: 0 })).toEqual({
-      text: "using .living/ in this workspace · 1 finding · 0 decisions",
-      kind: "using",
-    });
-    expect(hereLine(myc({ detected: true }), null)?.text).toBe(
-      "found .living/ in this workspace — switch it on to use it",
-    );
-    expect(hereLine(myc({ on: true }), null)).toEqual({ text: "not set up in this workspace yet", kind: "setup" });
-    expect(hereLine(myc(), null)).toBeNull();
-    expect(hereLine(available({ on: true, active: true }), null)).toBeNull();
   });
 
   it("the checked line ages in words", () => {
@@ -159,7 +137,7 @@ describe("the card's words", () => {
   });
 });
 
-describe("the line under a card opened before install", () => {
+describe("the opened card's meta line", () => {
   // No-break spaces: "≈ 305 KB" never wraps apart.
   const nb = (s: string) => s.replace(/ /g, "\u00a0");
 
@@ -172,19 +150,38 @@ describe("the line under a card opened before install", () => {
     expect(approxSize(16_700_000)).toBe(nb("≈ 17 MB"));
   });
 
-  it("names the repository and the size, and says it stays off", () => {
-    expect(installLine("martinappberg/chimaera-plugin-mycelium", 304_940)).toBe(
-      `Installing downloads it from github.com/martinappberg/chimaera-plugin-mycelium (${nb("≈ 305 KB")}) into this host's ~/.chimaera/plugins. It does nothing until you switch it on in a workspace.`,
-    );
-    expect(installLine("acme/demo", null)).toBe(
-      "Installing downloads it from github.com/acme/demo into this host's ~/.chimaera/plugins. It does nothing until you switch it on in a workspace.",
-    );
+  it("the version, the repository as a link, and the size only when known", () => {
+    expect(metaLine({ version: "0.2.4", repo: "acme/demo", local_path: null, first_party: true }, 304_940)).toEqual({
+      version: "0.2.4",
+      verified: true,
+      local: false,
+      repo: { label: "github.com/acme/demo", url: "https://github.com/acme/demo" },
+      size: nb("≈ 305 KB"),
+    });
+    expect(metaLine({ version: "1.0.0", repo: null, local_path: "/src/x", first_party: false }, null)).toEqual({
+      version: "1.0.0",
+      verified: false,
+      local: true,
+      repo: null,
+      size: null,
+    });
   });
 });
 
 describe("trust words", () => {
+  // A third-party copy: the daemon sends `pinned_version` only for a curated one.
   const installed = (over: Partial<WorkspacePlugin> = {}) =>
-    available({ source: "installed", installed: true, first_party: false, repo: "acme/x", name: "X", id: "x", version: "0.2.0", ...over });
+    available({
+      source: "installed",
+      installed: true,
+      first_party: false,
+      repo: "acme/x",
+      name: "X",
+      id: "x",
+      version: "0.2.0",
+      pinned_version: null,
+      ...over,
+    });
 
   it("says where a copy came from, a local build by its directory", () => {
     expect(sourceWords(installed())).toBe("github.com/acme/x");
@@ -221,6 +218,30 @@ describe("trust words", () => {
     expect(w.title).toBe("Allow X to do more?");
     expect(w.confirm).toBe("Allow update");
     expect(w.lead).toContain("0.1.0 keeps running until you decide");
+  });
+
+  it("a curated release is a click, and names the version the maintainers checked", () => {
+    const curated = installed({ tier: "privileged", pinned_version: "0.2.4", version: "0.3.0" });
+    const ask = trustAskFor(curated);
+    expect(ask).toMatchObject({ confirm: null, curated: true, checked_version: "0.2.4" });
+    expect(trustWords(ask, "install")).toMatchObject({
+      title: "Trust X?",
+      lead: "X 0.3.0 is from Chimaera's curated list; the maintainers checked 0.2.4, not this one.",
+      confirm: "Trust and install",
+    });
+    expect(trustWords({ ...ask, checked_version: null }, "trust").lead).toContain("checked another version, not this one");
+    // A local build of a curated id is not curated: typed, as any other.
+    expect(trustAskFor(installed({ tier: "privileged", pinned_version: "0.2.4", local_path: "/x" }))).toMatchObject({
+      confirm: "X",
+      curated: false,
+    });
+  });
+
+  it("an older daemon's ask is not curated", () => {
+    const ask = normalizeTrustAsk({ id: "x", caps: "d".repeat(64), tier: "privileged", confirm: "X" });
+    expect(ask).toMatchObject({ curated: false, checked_version: null, confirm: "X" });
+    const curated = normalizeTrustAsk({ id: "x", caps: "d".repeat(64), confirm: null, curated: true, checked_version: "1.0.0" });
+    expect(curated).toMatchObject({ curated: true, checked_version: "1.0.0", confirm: null });
   });
 
   it("the activity log reads as sentences", () => {
