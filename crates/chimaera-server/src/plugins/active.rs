@@ -78,8 +78,10 @@
 //! as one is narrow on purpose (`mail_link`): the scheme `mailto:` in any
 //! case; one or more plain `name@host.domain` addresses (letters, digits
 //! and `. _ + -`; at most 32 a list); then at most a `subject`, `cc`, `bcc`
-//! and `body`, each once; printable ASCII as written, anything else
-//! percent-encoded UTF-8; at most 1,024 bytes. Refused, and so still an
+//! and `body`, each once; printable ASCII as written with nothing around
+//! it, anything else percent-encoded UTF-8; at most 1,024 bytes. A subject
+//! or body holds no quote mark, none of `& < > \ | $` and no invisible
+//! formatting character (`mail_prose`). Refused, and so still an
 //! external relationship like `file:`: `attach` and every other field (mail
 //! programs have attached the file such a field names), a line break or
 //! control character in any field however it is encoded (it can start a
@@ -2353,7 +2355,10 @@ fn element(
         attrs
             .iter()
             .filter(|(k, _)| k == name)
-            .map(|(_, v)| v.trim())
+            // The whitespace XML Schema collapses around a value, and no
+            // other: Office is handed the rest as written, so a no-break
+            // or ideographic space stays part of a target or a type.
+            .map(|(_, v)| v.trim_matches([' ', '\t', '\r', '\n']))
             .collect()
     };
     // The relationship an element names: Office reads the `id` in the
@@ -2558,7 +2563,12 @@ fn looks_external(target: &str) -> bool {
 }
 
 fn is_web(target: &str) -> bool {
-    let target = target.trim().to_ascii_lowercase();
+    // Spaces an XML attribute carries around a value, and no other
+    // whitespace: Office is handed the target as written, and one that is a
+    // web address only past a no-break or ideographic space is not one.
+    let target = target
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_lowercase();
     target.starts_with("http://") || target.starts_with("https://")
 }
 
@@ -2575,9 +2585,10 @@ fn is_mail(target: &str) -> bool {
 const MAIL_LINK_MAX: usize = 1024;
 const MAIL_ADDRESSES_MAX: usize = 32;
 
-/// Whether `target` (trimmed, as `is_web` reads it) is a mail link a write
-/// may add: `mailto:` in any case, one or more plain addresses, and at most
-/// a `subject`, `cc`, `bcc` and `body`, each once. Everything else is
+/// Whether `target`, exactly as written, is a mail link a write may add:
+/// `mailto:` in any case, one or more plain addresses, and at most a
+/// `subject`, `cc`, `bcc` and `body`, each once (`mail_prose` says what a
+/// subject or body may hold). Everything else is
 /// refused with the reason, and such a target stays an external
 /// relationship like any other: `attach` and every other field (some mail
 /// programs have attached the named file), a fragment, a line break or any
@@ -2586,7 +2597,9 @@ const MAIL_ADDRESSES_MAX: usize = 32;
 /// (anything else is percent-encoded UTF-8), and a link over
 /// `MAIL_LINK_MAX` bytes.
 fn mail_link(target: &str) -> Result<(), &'static str> {
-    let target = target.trim();
+    // Never trimmed here (the scan already dropped the spaces XML allows
+    // around an attribute value): a target that only looks like a mail link
+    // past some other whitespace could be read as a path beside the deck.
     if target.len() > MAIL_LINK_MAX {
         return Err("it is longer than 1,024 bytes");
     }
@@ -2613,9 +2626,7 @@ fn mail_link(target: &str) -> Result<(), &'static str> {
             return Err("it names a field twice");
         }
         match name.as_str() {
-            "subject" | "body" => {
-                mail_text(value)?;
-            }
+            "subject" | "body" => mail_prose(value)?,
             "cc" | "bcc" => mail_addresses(value)?,
             _ => return Err("it names a field other than subject, cc, bcc and body"),
         }
@@ -2652,6 +2663,31 @@ fn mail_text(value: &str) -> Result<String, &'static str> {
         return Err("it holds a line break or a control character");
     }
     Ok(text)
+}
+
+/// A subject or a body: `mail_text`, and none of the characters a mail
+/// handler that hands a field to a program has been tricked with (quote
+/// marks, `&`, `<`, `>`, `\`, `|`, `$`: xdg-email's CVE-2020-27748 attached
+/// a file named in a body), nor an invisible formatting character (the
+/// bidi and zero-width ones), which can only disguise what is shown.
+fn mail_prose(value: &str) -> Result<(), &'static str> {
+    let text = mail_text(value)?;
+    if text
+        .chars()
+        .any(|c| matches!(c, '\'' | '"' | '`' | '&' | '<' | '>' | '\\' | '|' | '$'))
+    {
+        return Err("its subject or body holds a quote mark or one of & < > \\ | $");
+    }
+    let invisible = |c: char| {
+        matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    };
+    if text.chars().any(invisible) {
+        return Err("its subject or body holds an invisible formatting character");
+    }
+    Ok(())
 }
 
 /// One to `MAIL_ADDRESSES_MAX` addresses separated by commas, each
@@ -2954,6 +2990,8 @@ mod tests {
             "file:///etc/passwd",
             "javascript:alert(1)",
             "ftp://files.example/a.zip",
+            // A web address only past a space that is not ASCII.
+            "\u{3000}https://example.org/",
             "evil.exe",
         ] {
             let r1 = rels(&rel(
@@ -3724,10 +3762,11 @@ mod tests {
         for target in [
             "mailto:someone@example.org",
             "MAILTO:Some.One+tag@mail.example.org",
-            " mailto:a@example.org,b_c@example.co.uk ",
+            "mailto:a@example.org,b_c@example.co.uk",
             "mailto:a@example.org?subject=Slides%20from%20the%20talk",
             "mailto:a@example.org?subject=Hi&cc=b@example.org&bcc=c@example.org&body=See%20slide%202%20%E2%9C%93",
             "mailto:a%40example.org?BODY=one%2C%20two",
+            "mailto:a@example.org?subject=Martin%E2%80%99s%20slides%3A%20part%201%20(draft)",
         ] {
             mail_link(target).unwrap_or_else(|why| panic!("{target}: {why}"));
             let r1 = rels(&mail_rel("rId2", target));
@@ -3881,6 +3920,29 @@ mod tests {
             (long.as_str(), "longer than"),
             (many.as_str(), "more than 32"),
             ("mail to:a@example.org", "a space"),
+            (" mailto:a@example.org", "a space"),
+            ("mailto:a@example.org ", "a space"),
+            ("\u{3000}mailto:a@example.org", "not ASCII"),
+            ("mailto:a@example.org\u{85}", "not ASCII"),
+            (
+                "mailto:a@example.org?body=x%27%2Cattachment%3D%27file%3A%2F%2F%2Fetc%2Fpasswd",
+                "quote mark",
+            ),
+            ("mailto:a@example.org?subject=it%27s", "quote mark"),
+            ("mailto:a@example.org?subject=%22x%22", "quote mark"),
+            (
+                "mailto:a@example.org?body=a%26attach%3D%2Fetc%2Fpasswd",
+                "quote mark",
+            ),
+            (
+                "mailto:a@example.org?body=%3Cimg%20src%3Dx%3E",
+                "quote mark",
+            ),
+            ("mailto:a@example.org?body=%24(id)", "quote mark"),
+            ("mailto:a@example.org?body=a%5Cb", "quote mark"),
+            ("mailto:a@example.org?subject=abc%E2%80%AEdef", "invisible"),
+            ("mailto:a@example.org?body=a%E2%80%8Bb", "invisible"),
+            ("mailto:a@example.org?body=%EF%BB%BFx", "invisible"),
             ("xmailto:a@example.org", "not a mailto"),
         ] {
             let said = mail_link(target).expect_err(target);
