@@ -60,6 +60,7 @@ pub(crate) mod holds;
 pub(crate) mod hostfns;
 pub(crate) mod installed;
 pub(crate) mod jobs;
+pub mod lead;
 pub(crate) mod output;
 pub(crate) mod package;
 pub(crate) mod pdata;
@@ -745,6 +746,51 @@ mod behaviour_tests {
         ));
     }
 
+    /// `[recommends.agent_plugins.<agent>] version`: a plain version, on the
+    /// wire as given, and a change of it is behaviour (a lock bump that only
+    /// moves it waits for a person).
+    #[test]
+    fn an_agent_plugin_version_is_a_version_and_behaviour() {
+        let with = |v: &str| {
+            format!(
+                "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\nversion = \"{v}\"\n",
+                base()
+            )
+        };
+        let accepted = m(&with("0.2.1"));
+        let req = &accepted.recommends.agent_plugins["claude"];
+        assert_eq!(req.version.as_deref(), Some("0.2.1"));
+        let rows = agent_plugins_json(&accepted.recommends.agent_plugins);
+        assert_eq!(rows[0]["version"], "0.2.1");
+        assert!(m(&with("1.0.0-beta.1")).recommends.agent_plugins["claude"]
+            .version
+            .is_some());
+        // Absent: null on the wire.
+        let none = m(&format!(
+            "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\n",
+            base()
+        ));
+        assert!(agent_plugins_json(&none.recommends.agent_plugins)[0]["version"].is_null());
+        for bad in ["0.2", "latest", "", "1.0.0 ; rm", "-1.0.0", "v1.0.0"] {
+            let e = parse_manifest(&with(bad)).expect_err(bad);
+            assert!(e.contains("claude plugin's version"), "{bad}: {e}");
+        }
+        assert!(!same(&with("0.2.1"), &with("0.2.2")));
+        assert!(!same(&none_text(), &with("0.2.1")));
+        assert_eq!(
+            m(&with("0.2.1")).caps.digest(),
+            m(&with("0.2.2")).caps.digest(),
+            "a version alone asks no new trust"
+        );
+
+        fn none_text() -> String {
+            format!(
+                "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\n",
+                base()
+            )
+        }
+    }
+
     /// Refused, and for that reason: an unknown key, not some other fault.
     fn refuses_unknown(text: &str, what: &str) {
         match parse_manifest(text) {
@@ -1058,6 +1104,13 @@ pub(crate) struct AgentPluginReq {
     /// pipeline: a local package or a source accepted by that provider.
     #[serde(default)]
     pub(crate) source: Option<String>,
+    /// The agent-side plugin's version this release was written for: the
+    /// card offers the agent's own update when the installed copy is older.
+    /// Behaviour for `same_behaviour` without naming it there: nested
+    /// declarations are compared whole through `Debug`, so a bump that only
+    /// moves this waits for a person like any other agent-side change.
+    #[serde(default)]
+    pub(crate) version: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -1306,6 +1359,22 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             return Err(format!(
                 "provides.browser {program:?} must be a program one of its [[tools]] installs"
             ));
+        }
+    }
+    // The agent-side version reaches the card and is compared there, so a
+    // plain version only (and CLI-safe, like the id it travels with).
+    for (agent, req) in m
+        .requires
+        .agent_plugins
+        .iter()
+        .chain(m.recommends.agent_plugins.iter())
+    {
+        if let Some(v) = &req.version {
+            if !cli_safe(v) || semver::Version::parse(v).is_err() {
+                return Err(format!(
+                    "the {agent} plugin's version {v:?} is not a version like 1.2.0"
+                ));
+            }
         }
     }
     if let Some(release) = &m.release {
@@ -2054,7 +2123,8 @@ pub(crate) async fn list_plugins(State(state): State<Arc<AppState>>) -> Response
     .into_response()
 }
 
-/// An agent-plugin map on the wire: `[{agent, id, marketplace}]`.
+/// An agent-plugin map on the wire: `[{agent, id, marketplace, source,
+/// version, installable}]`.
 fn agent_plugins_json(map: &BTreeMap<String, AgentPluginReq>) -> Value {
     json!(map
         .iter()
@@ -2063,6 +2133,7 @@ fn agent_plugins_json(map: &BTreeMap<String, AgentPluginReq>) -> Value {
             "id": req.id,
             "marketplace": req.marketplace,
             "source": req.source,
+            "version": req.version,
             "installable": match crate::agents::AgentKind::parse(agent) {
                 Some(crate::agents::AgentKind::Claude | crate::agents::AgentKind::Codex) => true,
                 Some(crate::agents::AgentKind::Antigravity | crate::agents::AgentKind::Grok) => req.source.is_some(),
@@ -2301,16 +2372,31 @@ pub(crate) struct InstallAgentBody {
     agent: String,
     /// Absent for older clients: preserve required-before-recommended selection.
     agent_plugin_id: Option<String>,
+    /// Run the agent's update of an installed copy instead of its install.
+    #[serde(default)]
+    update: bool,
 }
+
+/// The marketplace name an agent plugin id names (`name@marketplace`): what
+/// `marketplace update` / `upgrade` take. None when the id names none or it
+/// isn't safe to hand to the CLI.
+fn marketplace_name(id: &str) -> Option<&str> {
+    let (_, market) = id.split_once('@')?;
+    (cli_safe(market) && !market.contains('@')).then_some(market)
+}
+
+/// An update chimaera can't run with the agent's own commands.
+const UPDATE_IN_AGENT: &str = "Update this plugin in the agent.";
 
 pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
 }
 
-/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?} — install the agent
-/// plugin this workbench plugin requires or recommends, with the AGENT's own
-/// plugin manager, in a visible terminal the user watches (chimaera never
-/// reimplements `claude plugin` / `codex plugin`). The session is theirs to
+/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?, update?} — install
+/// the agent plugin this workbench plugin requires or recommends (or, with
+/// `update`, update the installed copy), with the AGENT's own plugin manager,
+/// in a visible terminal the user watches (chimaera never reimplements
+/// `claude plugin` / `codex plugin`). The session is theirs to
 /// read and close; the probe cache is invalidated when the command finishes,
 /// even while its terminal waits for the user to dismiss the result.
 pub(crate) async fn install_requirement(
@@ -2337,6 +2423,9 @@ pub(crate) async fn install_requirement(
         kind,
         crate::agents::AgentKind::Antigravity | crate::agents::AgentKind::Grok
     ) {
+        if body.update {
+            return bad_request(UPDATE_IN_AGENT);
+        }
         let Some(source) = req.source.clone() else {
             return bad_request("This plugin needs to declare an installation source for this agent. Manage it in the agent meanwhile.");
         };
@@ -2355,11 +2444,34 @@ pub(crate) async fn install_requirement(
         kind,
         crate::agents::AgentKind::Claude | crate::agents::AgentKind::Codex
     ) {
+        if body.update {
+            return bad_request(UPDATE_IN_AGENT);
+        }
         return bad_request("Plugin installation is unavailable for this agent.");
     }
     if !cli_safe(&req.id) || !cli_safe(&req.marketplace) {
         return bad_request("manifest requirement is not CLI-safe");
     }
+    let is_codex = kind == crate::agents::AgentKind::Codex;
+    // An update refreshes the plugin's marketplace first (claude `plugin
+    // marketplace update`, codex `plugin marketplace upgrade`): without it
+    // both answer from their last copy and find nothing newer (live, claude
+    // 2.1.331 and codex 0.164.0). Codex has no update command; its upgrade
+    // refreshes installed copies, and `add` again makes sure of it.
+    let market = marketplace_name(&req.id).unwrap_or("");
+    if body.update && is_codex && market.is_empty() {
+        return bad_request(UPDATE_IN_AGENT);
+    }
+    let scope = if body.update && !is_codex {
+        state.probes.claude_scope(&req.id).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (mode, refresh_verb) = match (body.update, is_codex) {
+        (false, _) => ("install", ""),
+        (true, false) => ("update", "update"),
+        (true, true) => ("update", "upgrade"),
+    };
     let det = crate::launcher::detect(&state, kind, false).await;
     let bin = match det.path {
         Ok(bin) => bin,
@@ -2367,10 +2479,10 @@ pub(crate) async fn install_requirement(
             return (StatusCode::CONFLICT, Json(json!({"error": err}))).into_response();
         }
     };
-    let install_verb = if kind == crate::agents::AgentKind::Codex {
-        "add"
-    } else {
-        "install"
+    let install_verb = match (is_codex, body.update) {
+        (true, _) => "add",
+        (false, false) => "install",
+        (false, true) => "update",
     };
     let (usage, mut binaries) =
         match crate::runtime_retention::acquire(&state, Some(kind), vec![bin]).await {
@@ -2427,7 +2539,7 @@ pub(crate) async fn install_requirement(
         .unwrap_or_default();
     let opts = chimaera_pty::SpawnOpts {
         cwd: workspace.root.clone(),
-        name: Some(format!("install {} for {agent}", m.id)),
+        name: Some(format!("{mode} {} for {agent}", m.id)),
         cols: 100,
         rows: 24,
         // Login-shell wrap, like every agent spawn and the probes that found
@@ -2450,6 +2562,10 @@ pub(crate) async fn install_requirement(
                 install_verb.to_string(),
                 completion.to_string_lossy().into_owned(),
                 git_dir,
+                mode.to_string(),
+                refresh_verb.to_string(),
+                market.to_string(),
+                scope,
             ],
         )),
         id: Some(session_id.clone()),
@@ -2481,7 +2597,7 @@ pub(crate) async fn install_requirement(
                 watch_state.probes.changed();
                 watch_state.changes.notify_waiters();
             });
-            tracing::info!(workspace = %id, plugin = %pid, agent, "plugin requirement install started");
+            tracing::info!(workspace = %id, plugin = %pid, agent, mode, "plugin requirement install started");
             state.changes.notify_waiters();
             Json(json!({"session_id": info.id})).into_response()
         }
@@ -2705,6 +2821,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_update_refreshes_only_a_named_safe_marketplace() {
+        assert_eq!(
+            marketplace_name("decks@chimaera-plugin-pptx"),
+            Some("chimaera-plugin-pptx")
+        );
+        assert_eq!(marketplace_name("decks"), None);
+        assert_eq!(marketplace_name("decks@"), None);
+        assert_eq!(marketplace_name("decks@-evil"), None);
+        assert_eq!(marketplace_name("a@b@c"), None);
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod mcp;
 mod notebook;
 mod notices;
 mod package;
+mod plugin_guidance;
 mod plugin_holds;
 mod plugin_host;
 mod plugin_jobs;

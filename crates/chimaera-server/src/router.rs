@@ -100,6 +100,12 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             post(plugins::installed::rollback_route),
         )
         .route("/plugins/{pid}/check", post(plugins::releases::check_route))
+        // What an agent is handed of the installed build's guidance
+        // (`plugins::lead`): the CLI's install and update lines.
+        .route(
+            "/plugins/{pid}/guidance",
+            get(plugins::lead::guidance_route),
+        )
         // Trust (`plugins::trust`): trust what an installed build can do, or
         // run a soft-blocked one anyway; withdraw every answer; skip an
         // update that asks for more. The activity log (`plugins::activity`).

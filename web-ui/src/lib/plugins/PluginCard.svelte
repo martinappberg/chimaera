@@ -59,7 +59,14 @@
     updatedOutcome,
     type Outcome,
   } from "./installCopy";
-  import { agentSideBlocks, installationDetected, requirementsModel, type AgentsState, type RequirementRow } from "./requirementsModel";
+  import {
+    agentSideBlocks,
+    installationDetected,
+    requirementsModel,
+    updateDetected,
+    type AgentsState,
+    type RequirementRow,
+  } from "./requirementsModel";
   import {
     agentInstallContinuation,
     changeWorkbenchPlugin,
@@ -198,7 +205,12 @@
       : null,
   );
   const installDetected = $derived(
-    continuation !== null && installationDetected(model.rows, continuation.agent, continuation.agentPluginId),
+    continuation !== null &&
+      (continuation.update === true ? updateDetected : installationDetected)(
+        model.rows,
+        continuation.agent,
+        continuation.agentPluginId,
+      ),
   );
   /** A plugin that can't run here: the switch can't turn it on (the daemon
    *  refuses) until the fault is gone. A fault while on is the plugin
@@ -348,16 +360,17 @@
     }
   }
 
-  /** The agent's own install of its plugin, in a visible terminal. */
-  async function installForAgent(r: RequirementRow): Promise<void> {
+  /** The agent's own install (or update) of its plugin, in a visible terminal. */
+  async function installForAgent(r: RequirementRow, update = false): Promise<void> {
     if (wsId === null || agentBusy !== null) return;
     agentBusy = r.agent;
     error = null;
     try {
-      const res = await installPlugin(wsId, p.id, r.agent as AgentId, r.id);
+      const res = await installPlugin(wsId, p.id, r.agent as AgentId, r.id, update);
       onOpenSession(res.session_id);
     } catch (e) {
-      error = isMissingRoute(e) ? "this daemon can't run installs yet — use the agent's own plugin manager" : message(e);
+      const what = update ? "updates" : "installs";
+      error = isMissingRoute(e) ? `this daemon can't run ${what} yet — use the agent's own plugin manager` : message(e);
     } finally {
       agentBusy = null;
     }
@@ -625,6 +638,15 @@
                 >
                   {agentBusy === r.agent ? "Starting…" : "Install"}
                 </button>
+              {:else if actions && r.action === "update"}
+                <button
+                  class="opt small"
+                  disabled={agentBusy !== null}
+                  title="Runs {r.agent}'s own plugin update in a terminal you can watch"
+                  onclick={() => void installForAgent(r, true)}
+                >
+                  {agentBusy === r.agent ? "Starting…" : "Update"}
+                </button>
               {:else if actions && r.action === "review"}
                 <button class="opt small" title="See exactly what {r.agent} will run, then trust it" onclick={() => onAttach(p.id)}
                   >Review</button
@@ -704,6 +726,12 @@
     <p class="status" role="status">{WORKING[working]}</p>
   {:else if error !== null}
     <p class="status err" role="alert">{error}</p>
+  {:else if continuation !== null && continuation.update === true}
+    <p class="status" role="status">
+      {installDetected
+        ? `Updated for ${continuation.agent}. Start a new ${continuation.agent} session to use it.`
+        : `Update opened for ${continuation.agent}.`}
+    </p>
   {:else if continuation !== null}
     <p class="status" role="status">
       {#if installDetected}

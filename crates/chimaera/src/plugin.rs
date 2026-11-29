@@ -361,6 +361,7 @@ pub async fn add(
         (None, None) => bail!("name a plugin (an id, or owner/repo) or --path <dir>"),
     };
     println!("{}", installed_line("installed", &body));
+    installed_guidance(&body).await;
     Ok(())
 }
 
@@ -373,6 +374,7 @@ pub async fn update(id: &str, trust: bool) -> anyhow::Result<()> {
     )
     .await?;
     println!("{}", installed_line("updated", &body));
+    installed_guidance(&body).await;
     Ok(())
 }
 
@@ -397,10 +399,20 @@ pub async fn untrust(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `chimaera plugin caps <plugin.toml> [--against <pinned.toml>]`: no
-/// daemon, the host's own reading. With `--against`, the comparison the
-/// plugin-lock workflow decides a bump with (always JSON).
-pub fn caps(manifest: &Path, as_json: bool, against: Option<&Path>) -> anyhow::Result<()> {
+/// `chimaera plugin caps <plugin.toml> [--wasm <plugin.wasm>] [--against
+/// <pinned.toml>]`: no daemon, the host's own reading. With the built
+/// component (`--wasm`, else a `plugin.wasm` beside the manifest) it also
+/// says how much of the plugin's instruction paragraph an agent is handed
+/// (`chimaera_server::plugin_guidance`: the component's `tools` and
+/// `instructions` exports run here, sandboxed, with nothing granted). With
+/// `--against`, the comparison the plugin-lock workflow decides a bump
+/// with (always JSON; no component is read or run).
+pub async fn caps(
+    manifest: &Path,
+    wasm: Option<&Path>,
+    as_json: bool,
+    against: Option<&Path>,
+) -> anyhow::Result<()> {
     let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("{}", p.display()));
     let text = read(manifest)?;
     if let Some(pinned) = against {
@@ -408,8 +420,29 @@ pub fn caps(manifest: &Path, as_json: bool, against: Option<&Path>) -> anyhow::R
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    let v = chimaera_server::plugin_capabilities(&text).map_err(anyhow::Error::msg)?;
+    let mut v = chimaera_server::plugin_capabilities(&text).map_err(anyhow::Error::msg)?;
+    // A component named on the command line must be there; the one beside
+    // the manifest is used when it is.
+    let beside = manifest.with_file_name("plugin.wasm");
+    let component = match wasm {
+        Some(path) => Some(path.to_path_buf()),
+        None => beside.is_file().then_some(beside),
+    };
+    let guidance = match &component {
+        Some(path) => {
+            let bytes = std::fs::read(path).with_context(|| format!("{}", path.display()))?;
+            Some(
+                chimaera_server::plugin_guidance(&text, bytes)
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            )
+        }
+        None => None,
+    };
     if as_json {
+        if let Some(guidance) = guidance {
+            v["guidance"] = guidance;
+        }
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -418,7 +451,39 @@ pub fn caps(manifest: &Path, as_json: bool, against: Option<&Path>) -> anyhow::R
     for line in v["can"].as_array().into_iter().flatten() {
         println!("  - {}", s(line, "text"));
     }
+    match guidance {
+        Some(guidance) => print_guidance(&guidance),
+        None => println!(
+            "guidance: not measured (no plugin.wasm beside the manifest; build the component or pass --wasm)"
+        ),
+    }
     Ok(())
+}
+
+/// The guidance report's lines; the plugin's own words made safe for a
+/// terminal.
+fn print_guidance(report: &Value) {
+    for line in chimaera_server::plugin_guidance_lines(report) {
+        println!("{}", plain(&line));
+    }
+}
+
+/// After an install or update: what an agent is handed of the new build's
+/// guidance, asked of the daemon. Says nothing when the daemon predates the
+/// route; a build that may not run yet says why it was not measured.
+async fn installed_guidance(body: &Value) {
+    let Ok(id) = id_segment(s(body, "id")) else {
+        return;
+    };
+    match request("GET", &format!("/plugins/{id}/guidance"), None).await {
+        Ok((200, answer)) => print_guidance(&answer["guidance"]),
+        Ok((409, answer)) => {
+            if let Some(why) = answer.get("error").and_then(Value::as_str) {
+                println!("guidance: not measured ({})", plain(why));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// "just now" · "5 min ago" · "3 h ago" · "2 d ago".
