@@ -487,7 +487,12 @@ DECKS = {
     # PowerPoint's scripting can set (its "direction", and "amount" for a
     # wheel's spokes), as entrances and exits, so a writer can record each
     # as PowerPoint saves it. Blinds' vertical option is not settable by
-    # the scripting (it writes horizontal): no slide has it.
+    # the scripting (it accepts "set direction ... to vertical" and still
+    # saves horizontal): no slide here has it. The corpus deck
+    # blinds-vertical.pptx has it and is NOT made by this script: python-pptx
+    # laid out its two named rectangles (BlindsVertical, BlindsOutVertical)
+    # and a person set Blinds > Effect Options > Vertical by hand in
+    # PowerPoint for Mac's Animation Pane, as an entrance and as an exit.
     "exits-options": [
         {
             "shapes": row(["FlyOutTop", "FlyOutRight", "FlyOutBottom", "WipeOutRight", "WipeOutBottom", "WipeOutLeft"]),
