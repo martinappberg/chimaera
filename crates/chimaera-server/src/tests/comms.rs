@@ -106,6 +106,26 @@ async fn comms(state: &Arc<AppState>, ws: &str) -> serde_json::Value {
 }
 
 /// Poll a chat session's journal until it holds `needle`.
+/// Waits until the chat has started `turns` turns. A woken turn's message
+/// reaches the journal before its `turn_started`, so a test that marks the
+/// chat idle on the message alone can see the turn start after that and
+/// flip it back to working (the fake agent never ends a turn by itself).
+async fn turns_started(state: &Arc<AppState>, sid: &str, turns: usize) {
+    let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let content = std::fs::read_to_string(&journal).unwrap_or_default();
+        if content.matches("\"turn_started\"").count() >= turns {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the chat never started {turns} turn(s): {content}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 async fn journal_has(state: &Arc<AppState>, sid: &str, needle: &str) -> String {
     let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -624,6 +644,7 @@ async fn a_wake_inside_the_gap_comes_when_it_passes() {
     .await;
     assert!(text.contains("started a turn"), "{text}");
     journal_has(&state, &c, "first-task").await;
+    turns_started(&state, &c, 1).await;
     idle(&state);
 
     let (_, text) = send(

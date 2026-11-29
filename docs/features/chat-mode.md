@@ -945,15 +945,29 @@ unused week reads 0%); an
   the deck holds, still the same slide after others move), and `&click=K` shows it after that
   many clicks: `click=0` is the slide as it opens, a click past the slide's last is its last, and
   with no `click` the slide is shown as drawn, with everything on it. It is a still: the state
-  lands at once and nothing plays. A click on the tile opens the deck at that slide and click; a
-  rest on it previews the same slide larger. Tiles share a line, so slides on consecutive lines,
-  or in paragraphs of nothing else that follow one another, are a **strip** three across that
-  wraps (the sanitize pass marks such a paragraph, so the streamed and the settled reply lay out
-  alike). A tile's box is fixed from the first streamed chunk: a third of the reply's width, a
-  16:9 slide (a deck of another shape is fitted inside) and one caption line; the placeholder,
-  the tile before its file resolves, a missing deck ("Not found", with a check again), a slide
-  the deck doesn't have ("this deck has 4 slides") and the drawn slide are all that same box, so
-  nothing in the transcript moves. A slide is drawn only while its tile is near the viewport and
+  lands at once and nothing plays. A click on the slide opens the deck at that slide and click.
+  **How large it is drawn depends on how many stand together** (`chat/slideRuns.ts`): slides on
+  consecutive lines, or in paragraphs of nothing else that follow one another, are one run (the
+  sanitize pass marks such a paragraph, so the streamed and the settled reply lay out alike).
+  **One slide alone** is presented as a picture is: the width an image embed of that shape takes
+  (never taller than 420 px, so 747 px wide at most, and never wider than the reply), with a
+  figure's spacing. **Two** share the row, half each. **Three or more** are a strip three across
+  that wraps. A slide inside a sentence is a strip-sized tile on its line. A rest on a tile
+  previews the same slide larger only where the preview shows more than the tile does (narrower
+  than 260 px: a strip's tile, not a pair's or a lone slide's). Each slide's box is 16:9 (a deck
+  of another shape is fitted inside) with one caption line; the placeholder, the box before its
+  file resolves, a missing deck ("Not found", with a check again), a slide the deck doesn't have
+  ("this deck has 4 slides") and the drawn slide are the same box at each size. While a reply
+  streams, its last run may still grow (the next line may be another slide), so it is held at
+  the strip's size, the smallest, and takes its own size once, when what follows is not a slide
+  or the reply ends: a box never shrinks, a lone slide or a pair changes size once and only ever
+  grows, and nothing above it moves. What ends a run has to be something the next characters
+  cannot take back (the block being written is re-read with every chunk, and a list marker or a
+  table under a slide turns its paragraph back into a row), so only a finished block ends one,
+  or text that cannot become a slide. A held run is also kept unseen for up to half a second
+  (its box reserved), so a slide is first seen at its own size; only when the reply stalls
+  there is it shown small and seen to grow.
+  A slide is drawn only while its tile is near the viewport and
   let go when it scrolls well away or its tab has been parked half a minute; a deck is read once
   however many of its slides show (`previews/pptxEmbedDecks.ts`, at most 48 MB, kept 20 s after
   its last slide goes); slides arriving together are drawn a few per frame; and a message draws
@@ -1248,6 +1262,7 @@ _Captured 2026-11-28. The maintainer's sentence is verbatim; it and the two obse
 - **Why (maintainer, verbatim, from his own test of two chats with the PowerPoint extension):** "One can not see the slides in view."
 - **What he saw, as relayed:** an agent wrote a `.pptx` slide as an image (`![Click 1](<deck>.pptx#slide=6)`) and the chat drew a file chip whose hover card showed an icon, the size and the date, no slide; another reply described three clicks in a table while the pictures the plugin's `render_slides` tool had given the agent appeared only under "Written this turn", as files with hash names, each twice (the plugin's cache picture and the agent CLI's copy of it).
 - **What it changed:** a slide a reply embeds is drawn where it stands, at the click the reference names, several as a strip; a `.pptx` chip or path previews its slide on a rest; and "Written this turn" no longer lists a plugin's rendered pictures or the agent CLI's copies of a tool's result, told by the folder they live in.
+- **A slide alone is as large as a picture (2026-11-28, maintainer, verbatim, after trying the first version; relayed the same way):** "Looks good, but if it is just one slide (not many at a time) it is pretty small inline right ? Like imagine how images are presented inline". One slide alone now takes the size an image embed takes; two share the row; three or more stay a strip.
 - _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked._
 
 ### Conversation branching — why it exists

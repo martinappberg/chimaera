@@ -750,7 +750,7 @@ async fn a_first_party_update_that_starts_writing_asks() {
     assert_eq!(t["from_version"], l.version.as_str());
     assert_ne!(t["caps"], l.caps.as_str());
     let line = "Changes *.pptx files in this workspace, never over a newer version on disk; it \
-                can't add macros, embedded objects, run-program actions or links other than web \
+                can't add macros, embedded objects, run-program actions or links other than web and mail \
                 links";
     assert_eq!(texts(&t["grown"]), [line]);
     assert!(texts(&t["can"]).contains(&line.to_string()));

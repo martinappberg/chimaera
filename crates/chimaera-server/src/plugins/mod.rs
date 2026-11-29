@@ -1028,7 +1028,7 @@ mod behaviour_tests {
             serde_json::json!([{
                 "text": "Changes *.potx files in this workspace, never over a newer version on disk; \
                          it can't add macros, embedded objects, run-program actions or links other \
-                         than web links",
+                         than web and mail links",
                 "privileged": false
             }])
         );

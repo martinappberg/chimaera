@@ -461,9 +461,9 @@ fn ole_parts() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// API 0.6: a write may not add embedded objects, links other than web
+/// API 0.6: a write may not add embedded objects, links other than web and mail
 /// links, run-program or macro actions, however they are spelled; it may
-/// add web links, and keep what the file already had. A template from the
+/// add web and mail links, and keep what the file already had. A template from the
 /// plugin's own output folder has no baseline; the same template in the
 /// workspace is its own. A refusal changes nothing and leaves no temp.
 #[tokio::test]
@@ -520,9 +520,10 @@ async fn a_write_may_not_add_active_content() {
     assert!(why.contains("the action ppaction://program"), "{why}");
     unchanged(&why);
 
-    // A mail link.
+    // A mail link that names a file to attach (a plain one is written
+    // below, with the web link).
     let mail = rels_with(&format!(
-        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="mailto:someone@example.org" TargetMode="External"/>"#
+        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="mailto:someone@example.org?attach=/etc/passwd" TargetMode="External"/>"#
     ));
     let why = refused(
         &state,
@@ -532,7 +533,8 @@ async fn a_write_may_not_add_active_content() {
     )
     .await;
     assert!(
-        why.contains("a link to mailto:someone@example.org"),
+        why.contains("a link to mailto:someone@example.org?attach=/etc/passwd")
+            && why.contains("a mail link may hold plain addresses"),
         "{why}"
     );
     unchanged(&why);
@@ -560,12 +562,12 @@ async fn a_write_may_not_add_active_content() {
     );
     unchanged(&why);
 
-    // A web link and a slide jump are written.
+    // A web link, a mail link and a slide jump are written.
     let web = rels_with(&format!(
-        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="https://example.org/" TargetMode="External"/><Relationship Id="rId8" Type="{REL}/slide" Target="slide2.xml"/>"#
+        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="https://example.org/" TargetMode="External"/><Relationship Id="rId8" Type="{REL}/slide" Target="slide2.xml"/><Relationship Id="rId7" Type="{REL}/hyperlink" Target="mailto:someone@example.org?subject=Slides%20from%20the%20talk" TargetMode="External"/>"#
     ));
     let linked = slide_with(
-        r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"><a:hlinkClick r:id="rId9"/><a:hlinkHover r:id="rId8" action="ppaction://hlinksldjump"/></p:cNvPr></p:nvSpPr></p:sp>"#,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"><a:hlinkClick r:id="rId9"/><a:hlinkHover r:id="rId8" action="ppaction://hlinksldjump"/></p:cNvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="97" name="mail"><a:hlinkClick r:id="rId7"/></p:cNvPr></p:nvSpPr></p:sp>"#,
     );
     let written = ok(
         &state,
@@ -584,6 +586,10 @@ async fn a_write_may_not_add_active_content() {
         (
             r#"<p:pic><p:blipFill><a:blip r:link="rId9"/></p:blipFill></p:pic>"#,
             "a web address used as a picture, media or data source (https://example.org/",
+        ),
+        (
+            r#"<p:pic><p:blipFill><a:blip r:link="rId7"/></p:blipFill></p:pic>"#,
+            "a mail address used as a picture, media or data source (mailto:someone@example.org",
         ),
         (
             r#"<p:sp><p:nvSpPr><p:cNvPr id="98" name="y"><a:hlinkClick r:id="rId9" action="ppaction://hlinkfile"/></p:cNvPr></p:nvSpPr></p:sp>"#,

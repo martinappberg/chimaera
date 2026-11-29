@@ -380,7 +380,7 @@ test("a bump that adds a tool waits, carries the new caps, and says what it adds
 // `[access] writes` (plugin API 0.5) is a sandboxed capability: the tier
 // stays, so only the digest and the manifest comparison stand between a
 // release that starts changing the user's documents and an unreviewed merge.
-const WRITES = LINE("Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links");
+const WRITES = LINE("Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links");
 
 test("a bump that adds a write permission never merges by itself, and names the Can line", () => {
   const facts = factsOf({ release: { caps: CAPS_B, can: [...side().can, WRITES] }, same: false, added: [WRITES] });
@@ -390,7 +390,7 @@ test("a bump that adds a write permission never merges by itself, and names the 
   assert.equal(bump.why, "its manifest changes more than its words; its capability digest is not the approved one: it may ask for more");
   const { body, automerge } = pullRequest([bump]);
   assert.equal(automerge, false);
-  assert.match(body, /- Tier: sandboxed \(unchanged\)\n- `caps`: `a{12}` → `b{12}`\n- Adds:\n  - ` Changes \*\.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links `\n/);
+  assert.match(body, /- Tier: sandboxed \(unchanged\)\n- `caps`: `a{12}` → `b{12}`\n- Adds:\n  - ` Changes \*\.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links `\n/);
   assert.doesNotMatch(body, /\*\*privileged\*\* ` Changes/);
   assert.match(body, /no auto-merge/);
   // Each condition alone holds it: a digest that grew, even were the
@@ -856,11 +856,11 @@ test("with the real CLI: a release that starts writing documents waits and says 
   assert.equal(facts.same_behaviour, false);
   assert.equal(facts.release.tier, "sandboxed");
   assert.notEqual(facts.release.caps, facts.pinned.caps);
-  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links")]);
+  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links")]);
   assert.deepEqual(facts.dropped, []);
   const bump = bumpOf(facts);
   assert.equal(bump.automerge, false);
-  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links `\n/);
+  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links `\n/);
   // From no writes at all: the same.
   const from = await caps(CHIMAERA_BIN, Buffer.from(pinned), Buffer.from(writer("").replace('writes = []\n', "")));
   assert.equal(from.same_behaviour, false);

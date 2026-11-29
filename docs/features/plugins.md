@@ -606,7 +606,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   platform plan's phase P6; nothing changed for Mycelium (verified, asking for nothing new).
 - **How it's used.**
   - **The Can list** is a row of every card's facts ("Can"), in plain words: "Reads files in this
-    workspace" · "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links" ·
+    workspace" · "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links" ·
     "Reads the Timeline and posts notes to it" · "Sees this workspace's sessions" ·
     "Gives agents 2 tools: knowledge_search · knowledge_get" · "Fills the Knowledge view" · "Offers an
     agent-side plugin for claude: …" · "Has a setup prompt it sends to an agent you choose". A
@@ -819,7 +819,7 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 - **How it's used.** A tool calls `package-read` (hash, part list, named parts) and then
   `package-write` with the hash it read; the answer is *written*, *changed* (the file moved on:
   read again and retry) or *held* (a person has it open). The card says, in one line,
-  "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links", and a release
+  "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links", and a release
   that adds or changes a pattern asks the user again. A plugin can show one line above a file
   with up to three buttons (a status chip: "2 changes waiting until PowerPoint closes",
   **Apply now**), in the file's bar above the viewer, also over files the core viewer draws.
@@ -906,12 +906,12 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     path, old and new hash, source, part counts and up to 16 names, the session, the plugin's
     note, and which kind of hold it was written over, if any.
   - **No new active content (0.6 hosts, `plugins/active.rs`).** A write may change any text,
-    picture, layout or slide, add web links (http and https) and links between slides, repeat
+    picture, layout or slide, add web links (http and https), mail links and links between slides, repeat
     what the file already does (a duplicated slide keeps its links, actions and embedded
     objects), and give a chart its own macro-free data workbook. It cannot add macros, other
     embedded (OLE) objects or controls, links to files, other presentations or other programs,
-    a web address used as a picture, media or data source (a web link is allowed only where a
-    click or hover refers to it), run-program or macro actions, or DDE fields; what the file
+    a web or mail address used as a picture, media or data source (a web or mail link is allowed
+    only where a click or hover refers to it), run-program or macro actions, or DDE fields; what the file
     already had may stay, and Office still asks before using it. The rule is "what the deck can
     do", not "how many times": a write is refused only when a part it writes holds something
     the starting package holds nowhere (a relationship with the same type, target and target
@@ -936,8 +936,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     a write made from it. Bounded: 16 MiB and 262,144 elements a part, 64 MiB of the write's
     own parts and 64 MiB of baseline scanned, payloads hashed streaming (64 MiB each, 512 MiB
     inflated a write), 4,096 distinct keys (each a hash and a 120-character clip); a workbook
-    at most 16 MiB stored, 1,024 entries and 64 MiB inflated. Known cost: a new `mailto:` link
-    is refused like the rest.
+    at most 16 MiB stored, 1,024 entries and 64 MiB inflated.
+  - **A mail link may be added** (the maintainer's decision of 2026-11-28; first built refused, like every link that was not http or https). It is accepted exactly where a web link is: an external `hyperlink` relationship that a click or hover refers to, never as a picture, media or data source and never through another relationship type. A mail link is `mailto:` (any case), one or more plain `name@host.domain` addresses (letters, digits and `. _ + -`, comma-separated, at most 32 a list), then at most a `subject`, `cc`, `bcc` and `body`, each once, percent-encoded, at most 1,024 bytes in all, with nothing before or after it but the spaces XML allows around an attribute value. Refused: `attach` and every other field (mail programs have attached the file such a field names), a line break or control character in any field however it is encoded (so a body is one line), a quote mark (`'`, `"`, `` ` ``), `&`, `<`, `>`, `\`, `|`, `$` or an invisible formatting character (bidi, zero-width) in a subject or body once decoded (a mail handler that passed a body to a program was tricked with them: CVE-2020-27748; a typographic apostrophe ’ is fine), a fragment, a space or non-ASCII character that is not percent-encoded, a quoted or non-ASCII address, and a link with no address. Such a target stays an external relationship and is refused with what a mail link may hold; one the starting file already has may be repeated whatever it holds, like any link. The card line says so ("… or links other than web and mail links"); its words are not part of a capability digest (`Caps::digest` hashes the atoms only), so no plugin asks for trust again.
   - **Not guarded.** Kinds the host does not model (Office add-ins, types Office adds later),
     changes inside active content the file already had, non-XML parts (a picture or font
     crafted for a parser), and where an allowed web link points: this refuses the known ways
@@ -1282,7 +1282,7 @@ _Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in 
 - **Problem it solves (his decision):** the PowerPoint plugin needs icon packs that are too large to carry in a 16 MiB component, and a one-time download of a pack is acceptable to him.
 - **Decided in this change by the implementing and coordinating agents, not by him (open to his correction):** a data download makes a plugin privileged, like any download (the coordinating session's default, stated to him as open for him to relax; the host guarantees that would let it be sandboxed are written above `PRIVILEGED_KINDS`); a pack is addressed by its own `pack` argument in `tool-read`; every pack update is a plugin release that asks for trust again; the caps (16 packs a plugin, 512 MiB an archive and unpacked, 65,536 entries, 16 MiB a file, 8 MiB a read); a write that adds active content is refused rather than disclosed, as first built including a new `mailto:` link (a native chart's own macro-free data workbook is the one embedded package a write may add).
 - **Decided by him on 2026-11-28:**
-  - **What a write may add.** His first reaction to the rule was "No it should be allowed to do as it please? Embedded objects as in image you mean it is not allowed to add ?". Told that pictures, icons, charts, tables, animations and web links are all written, and that what is refused is what can run something on the computer of whoever opens the deck (macros, another program's embedded document, run-program actions, links to files and programs), he kept that block and loosened one thing: "Yes, allow mailto as well". A new `mailto:` link is to be allowed where a web link is; the host change follows this capture.
+  - **What a write may add.** His first reaction to the rule was "No it should be allowed to do as it please? Embedded objects as in image you mean it is not allowed to add ?". Told that pictures, icons, charts, tables, animations and web links are all written, and that what is refused is what can run something on the computer of whoever opens the deck (macros, another program's embedded document, run-program actions, links to files and programs), he kept that block and loosened one thing: "Yes, allow mailto as well". A new `mailto:` link is to be allowed where a web link is; the host change is [#435](https://github.com/martinappberg/chimaera/pull/435). What a mail link may hold is the implementing agent's reading, not his words, and is in "A mail link may be added" under "Changing documents" above: plain addresses and at most one `subject`, `cc`, `bcc` and one-line `body`; `attach` and every other field is refused.
   - **The seven icon packs are public.** Shown the sets, their licences, what each leaves out and that Material Symbols' search tags come from an endpoint that states no licence of its own, he answered "Yes, publish all", and published them himself.
   - **Not answered:** that a data download makes a plugin privileged, and the caps, were described to him and he did not comment on them.
 - **How settled it is (intended vs provisional):** provisional. "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".

@@ -1334,7 +1334,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   video/audio (`#t=start,end`, the browser seeks natively); a notebook cell (`#cell=N`, else the
   first cell that drew a figure); a Marp slide (`#slide=N`); a PowerPoint slide (`#slide=N` or
   `#slide=id:257`, at a click with `&click=K`; the first slide when none is named), drawn live
-  by the `.pptx` viewer's renderer into a 16:9 box that is reserved before anything loads
+  by the `.pptx` viewer's renderer into a 16:9 box that is reserved before anything loads and is
+  as large as a picture embedded the same way (as wide as the column, 420 px tall at most)
   (`shared/embed/DeckBody.svelte` holds the box and one button that opens the deck there;
   `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
   loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
