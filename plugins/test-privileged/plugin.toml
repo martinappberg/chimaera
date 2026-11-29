@@ -1,23 +1,24 @@
 # Test-only: built into plugins/dist-test, embedded only by the daemon's
 # test builds. Runs stand-in programs and installs a stand-in tool
-# (fixture-tool-1.0.0.tar.gz, served by the tests from a local server).
+# (fixture-tool-1.0.0.tar.gz, served by the tests from a local server) and a
+# data pack (shapes-1.0.0.tar.gz, the same way).
 id = "test-privileged"
 name = "Privileged fixture"
 version = "0.1.0"
 summary = "Runs programs and installs a tool, for chimaera's tests."
 description = "A plugin that exists only for chimaera's own tests of plugin programs and tools: jobs under the host's limits, a download checked and unpacked, a setup step, a long agent tool."
-api = "0.5"
+api = "0.6"
 
 [access]
 files = "read"
 
 [provides]
-mcp_tools = ["build"]
+mcp_tools = ["build", "pack_read", "pack_state"]
 events = ["job-finished"]
 
 [adds]
 ui = ["A Jobs tab"]
-agents = ["1 tool: build"]
+agents = ["3 tools: build, pack_read, pack_state"]
 
 [[views]]
 id = "jobs"
@@ -79,3 +80,25 @@ bin = "bin"
 [[tools.setup]]
 program = "fixture-tool"
 args = ["--setup"]
+
+# A data tool (0.6): one pack, only ever read through `tool-read`.
+# shapes-1.0.0.tar.gz holds four plain files and nothing else (no folder
+# entries, no links): pack.json, index.json, svg/a.svg and svg/b.svg. It was
+# written with Python's tarfile (ustar, entries in that order, mtime 0,
+# owner 0:0 with no names, mode 0644) and gzip level 9 with a header mtime of
+# 0 and no file name, so rebuilding it gives the same bytes.
+[[tools]]
+id = "icons"
+name = "Icon packs"
+kind = "data"
+home = "https://example.invalid/packs"
+
+[[tools.packs]]
+id = "shapes"
+name = "Shapes"
+version = "1.0.0"
+platform = "any"
+url = "https://example.invalid/packs/shapes-1.0.0.tar.gz"
+sha256 = "88dd94a4638472a9b0b2a4006cd44d9435fc9a42e8771fb15a7479d5b1861b91"
+size = 352
+unpack = "tar.gz"

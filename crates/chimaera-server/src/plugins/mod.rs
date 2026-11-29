@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
+pub(crate) mod active;
 pub(crate) mod activity;
 pub(crate) mod browser;
 pub mod capabilities;
@@ -63,6 +64,7 @@ pub(crate) mod jobs;
 pub mod lead;
 pub(crate) mod output;
 pub(crate) mod package;
+pub(crate) mod packs;
 pub(crate) mod pdata;
 pub(crate) mod platform;
 pub(crate) mod preview;
@@ -83,12 +85,12 @@ pub(crate) mod web_headless;
 /// How long a workspace's detect result is trusted before a re-stat.
 const DETECT_TTL: Duration = Duration::from_secs(30);
 
-/// The newest WIT version (`chimaera:plugin@0.5.x`): what a new plugin targets.
-pub(crate) const API: &str = "0.5";
+/// The newest WIT version (`chimaera:plugin@0.6.x`): what a new plugin targets.
+pub(crate) const API: &str = "0.6";
 /// Every WIT version this host serves. A manifest's `api` must be one of
 /// them; a WIT bump adds a version here and keeps the old ones (each through
-/// its own bindings, `runtime::v1` … `v4`).
-pub(crate) const SERVED_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.4", API];
+/// its own bindings, `runtime::v1` … `v5`).
+pub(crate) const SERVED_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.4", "0.5", API];
 /// MCP tools one plugin may name (`provides.mcp_tools`): each is offered,
 /// with its schema, in every session's `tools/list` where it is on.
 pub(crate) const MCP_TOOLS_MAX: usize = 64;
@@ -1023,7 +1025,9 @@ mod behaviour_tests {
         assert_eq!(
             v["added"],
             serde_json::json!([{
-                "text": "Changes *.potx files in this workspace, never over a newer version on disk",
+                "text": "Changes *.potx files in this workspace, never over a newer version on disk; \
+                         it can't add macros, embedded objects, run-program actions or links other \
+                         than web links",
                 "privileged": false
             }])
         );
@@ -1077,7 +1081,7 @@ mod behaviour_tests {
         assert_eq!(keys(&v["pinned"]), side);
         assert_eq!(
             keys(&v["release"]["downloads"][0]),
-            ["platform", "sha256", "size", "tool", "url"]
+            ["pack", "platform", "sha256", "size", "tool", "url"]
         );
         assert_eq!(keys(&v["release"]["can"][0]), ["privileged", "text"]);
         assert_eq!(v["same_behaviour"], Value::Bool(true));
@@ -1775,11 +1779,20 @@ pub(crate) mod test_catalog {
     }
 
     /// A 0.4 component (`plugins/test-api-0.4`, on the frozen 0.4 SDK): the
-    /// host's 0.4 world, served beside 0.5.
+    /// host's 0.4 world, served beside 0.5 and 0.6.
     pub(crate) fn api04() -> Arc<Manifest> {
         add(
             &dist_test_text("test-api-04/plugin.toml"),
             dist_test_bytes("test-api-04/plugin.wasm"),
+        )
+    }
+
+    /// A 0.5 component (`plugins/test-api-0.5`, on the frozen 0.5 SDK): the
+    /// host's 0.5 world, served beside 0.6.
+    pub(crate) fn api05() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-api-05/plugin.toml"),
+            dist_test_bytes("test-api-05/plugin.wasm"),
         )
     }
 

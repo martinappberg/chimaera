@@ -8,8 +8,10 @@
 // the release's plugin.toml must carry the lock's id, the tag's version and
 // `[release] github` = the lock's repository. The lock then takes the new
 // version, both sha256s, and the manifest's name and summary (the cards'
-// words). Every tool download the manifest names (`[[tools.artifacts]]`) is
-// fetched and compared with its sha256, so the lock's pin covers them too.
+// words). Every tool download the manifest names (a program's
+// `[[tools.artifacts]]`, one per platform, and a data tool's `[[tools.packs]]`,
+// one for every platform) is fetched once and compared with its sha256 and
+// size, so the lock's pin covers them too.
 // CI's plugin tests install the same release against the new lock,
 // so a bump this script writes still has to pass CI to merge.
 //
@@ -172,11 +174,24 @@ export function bumpFacts(json) {
     if (!/^[0-9a-f]{64}$/.test(str(v.caps, `${where}.caps`))) fail(`${where}.caps is not a digest`);
     lines(v.can, `${where}.can`);
     if (!Array.isArray(v.downloads)) fail(`${where}.downloads is not a list`);
+    const packs = new Set();
     v.downloads.forEach((d, n) => {
       const at = `${where}.downloads[${n}]`;
-      keys(d, ["tool", "platform", "url", "sha256", "size"], at);
+      keys(d, ["tool", "pack", "platform", "url", "sha256", "size"], at);
       for (const k of ["tool", "platform", "url", "sha256"]) str(d[k], `${at}.${k}`);
       if (!Number.isSafeInteger(d.size) || d.size <= 0) fail(`${at}.size is not a positive integer`);
+      // A program's artifact names its platform (null pack); a data pack is
+      // one file for every platform. Anything between is not a row the
+      // daemon writes, and would be fetched under the wrong words.
+      if (d.pack === null) {
+        if (d.platform === PLATFORM_ANY) fail(`${at} is for every platform but names no pack`);
+      } else {
+        if (str(d.pack, `${at}.pack`) === "") fail(`${at}.pack is empty`);
+        if (d.platform !== PLATFORM_ANY) fail(`${at} is pack ${JSON.stringify(d.pack)} for ${JSON.stringify(d.platform)}, not every platform`);
+        const id = JSON.stringify([d.tool, d.pack]);
+        if (packs.has(id)) fail(`${at} repeats pack ${JSON.stringify(d.pack)} of tool ${JSON.stringify(d.tool)}`);
+        packs.add(id);
+      }
     });
     return v;
   };
@@ -244,8 +259,47 @@ export async function caps(bin, releaseToml, pinnedToml, run = execFileAsync) {
   }
 }
 
-/** The daemon's cap on one tool download (plugins::platform::DOWNLOAD_MAX). */
+/** The daemon's caps on one tool download and one data pack
+ *  (plugins::platform::DOWNLOAD_MAX, PACK_DOWNLOAD_MAX), and a pack's
+ *  platform (PLATFORM_ANY). */
 const DOWNLOAD_MAX = 2 * 1024 * 1024 * 1024;
+const PACK_DOWNLOAD_MAX = 512 * 1024 * 1024;
+const PLATFORM_ANY = "any";
+
+/** One download row in words: "tool tinytex for linux-x86_64", "tool icons
+ *  pack lucide for every platform". */
+export function downloadWords(a) {
+  const pack = a.pack === null ? "" : ` pack ${a.pack}`;
+  return `tool ${a.tool}${pack} for ${a.platform === PLATFORM_ANY ? "every platform" : a.platform}`;
+}
+
+/**
+ * Fetch every download row (`bumpFacts`' `downloads`) once and compare it
+ * with what the manifest pins: an https url, a sha256, and exactly `size`
+ * bytes within the daemon's cap for its kind (a size the manifest states is
+ * what the card and the Can line tell the person). `fetchSha(url, max)`
+ * answers `{sha256, bytes}` and throws past `max`. Throws (the bump is
+ * refused) on the first row that differs; answers how many were checked.
+ */
+export async function checkDownloads(downloads, { fetchSha = sha256Of, log = console.log, prefix = "" } = {}) {
+  for (const a of downloads) {
+    const what = downloadWords(a);
+    if (!a.url.startsWith("https://")) throw new Error(`${what} has no https url`);
+    if (!/^[0-9a-fA-F]{64}$/.test(a.sha256)) throw new Error(`${what} has no sha256`);
+    const cap = a.pack === null ? DOWNLOAD_MAX : PACK_DOWNLOAD_MAX;
+    if (a.size > cap) throw new Error(`${what} says ${a.size} bytes, over the daemon's ${cap}`);
+    const got = await fetchSha(a.url, a.size);
+    if (got.sha256 !== a.sha256.toLowerCase()) throw new Error(`${what}: ${a.url} is not the file its sha256 names`);
+    // A program's size is the daemon's cap on its download, as it always
+    // was. A pack's size is also what its card line tells the person
+    // ("about N MB"), so it must be the file's own.
+    if (got.bytes > a.size || (a.pack !== null && got.bytes !== a.size)) {
+      throw new Error(`${what}: ${a.url} is ${got.bytes} bytes, the manifest says ${a.size}`);
+    }
+    log(`${prefix}${what} checked (${got.bytes} bytes)`);
+  }
+  return downloads.length;
+}
 
 /** Download `url` (≤ `max` bytes) and answer its sha256, streamed: a tool
  *  can be hundreds of megabytes and never sits in memory. */
@@ -861,13 +915,10 @@ async function check(entry, token, bin) {
   // Every tool download it names (as the daemon reads them), fetched and
   // compared: the lock pins this manifest, the manifest pins these, so an
   // approval of the one covers the others only if they are what it says.
-  for (const a of m.downloads) {
-    const what = `tool ${a.tool} for ${a.platform}`;
-    if (!a.url.startsWith("https://")) throw refuse(`${what} has no https url`);
-    if (!/^[0-9a-fA-F]{64}$/.test(a.sha256)) throw refuse(`${what} has no sha256`);
-    const got = await sha256Of(a.url, Math.min(a.size, DOWNLOAD_MAX));
-    if (got.sha256 !== a.sha256.toLowerCase()) throw refuse(`${what}: ${a.url} is not the file its sha256 names`);
-    console.log(`${entry.id} ${tag}: ${what} checked (${got.bytes} bytes)`);
+  try {
+    await checkDownloads(m.downloads, { prefix: `${entry.id} ${tag}: ` });
+  } catch (error) {
+    throw refuse(error instanceof Error ? error.message : String(error));
   }
   return {
     id: entry.id,

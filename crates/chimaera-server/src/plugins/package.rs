@@ -61,6 +61,15 @@
 //!   resolved) and compared ASCII-case-insensitively against
 //!   `MACRO_MARKERS`, and a relationship `Type` against `STRICT_MARKER`. A
 //!   part named `vbaProject.bin` is refused by name as well.
+//! - **No new active content** (API 0.6, `active.rs`): a write that adds,
+//!   beyond what the package it starts from already had, an embedded (OLE)
+//!   object or control, an external relationship other than an http or
+//!   https hyperlink, an action other than navigating the show
+//!   (`ppaction://program`, `ppaction://macro`, unknown ones), or a DDE
+//!   field is refused, naming what it added. Counted on parsed, decoded XML
+//!   of every part the write touches, old and new versions, after the parts
+//!   are opened and before the temp exists. A template from the plugin's
+//!   output folder has no baseline: everything active in it counts.
 //! - **Caps.** The package ≤ `fs::MAX_PACKAGE_BYTES` from either origin
 //!   (workspace or output folder), and so is the package plus every new
 //!   part's bytes, summed from `fstat` before anything is deflated; ≤
@@ -94,10 +103,12 @@
 //!
 //! **What this does not protect against.**
 //!
-//! - Macro-free is not "nothing active". A plugin can still write OLE
-//!   embeddings, external relationships (`TargetMode="External"`: a remote
-//!   template, a tracking image), "run program" actions and DDE fields into
-//!   a document. Office asks before it uses each; nothing here refuses them.
+//! - Refusing new active content is not a proof that a deck is inert
+//!   (`active.rs` lists what it does not catch). Active content the file
+//!   already had may stay and be edited around (Office asks before it uses
+//!   each); an allowed web link can point anywhere; kinds the scan does not
+//!   know (Office add-ins, fields other than DDE, types Office adds later)
+//!   and parts that are not XML (pictures, media, fonts) are not judged.
 //! - A plugin that may only write learns things about files it can't read:
 //!   a covered file's sha256 from `changed`, and part names from refusals.
 //! - A daemon killed mid-write leaves its dot-temp beside the target; the
@@ -1331,6 +1342,35 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
         ));
     }
     (checks.room)(projected)?;
+    // Before the temp exists: a refusal leaves nothing behind. A template
+    // from the plugin's own output folder has no baseline; the target or a
+    // workspace source is its own.
+    {
+        let baseline = match &job.source {
+            Some(Origin::Output(_)) => super::active::Baseline::Empty,
+            _ => super::active::Baseline::Package,
+        };
+        fn new<'b>(list: &'b mut [(&str, Opened<'_>)]) -> Vec<(&'b str, super::active::New<'b>)> {
+            list.iter_mut()
+                .map(|(name, opened)| {
+                    let content = match opened {
+                        Opened::Bytes(b) => super::active::New::Bytes(&**b),
+                        Opened::Stream(r) => super::active::New::Stream(r),
+                    };
+                    (*name, content)
+                })
+                .collect()
+        }
+        super::active::refuse_added(
+            &mut source,
+            &archive,
+            baseline,
+            &mut new(&mut replace),
+            &mut new(&mut add),
+            &job.remove,
+        )
+        .map_err(|why| format!("{what}: {why}"))?;
+    }
 
     // The temp, beside the target in the same descriptor.
     let mode = seen
@@ -2778,6 +2818,36 @@ mod tests {
         ));
         let err = written_with(&root, &deck(), e).unwrap_err();
         assert!(err.contains("macro-enabled"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// New active content is refused before the temp exists: the target is
+    /// untouched and nothing is left beside it; from an output template the
+    /// whole template counts, from a workspace source it is the baseline.
+    #[test]
+    fn new_active_content_is_refused_before_anything_is_written() {
+        let root = tree("active");
+        let program = b"<p:sld><a:hlinkClick action=\"ppaction://program\"/></p:sld>";
+        let mut e = edit();
+        e.replace.push(bytes("ppt/slides/slide1.xml", program));
+        let err = written_with(&root, &deck(), e).unwrap_err();
+        assert!(
+            err.starts_with("a.pptx: the write adds active content")
+                && err.contains("the action ppaction://program (in ppt/slides/slide1.xml)"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(root.join("a.pptx")).unwrap(), deck());
+        assert_eq!(entries(&root), ["a.pptx"]);
+
+        let active = zip_of(&[(CONTENT_TYPES, TYPES), ("ppt/slides/slide1.xml", program)]);
+        std::fs::write(root.join("t.potx"), &active).unwrap();
+        std::fs::create_dir_all(root.join(".out")).unwrap();
+        std::fs::write(root.join(".out/t.potx"), &active).unwrap();
+        let err = run(&from_source(&root, "b.pptx", "output:t.potx", edit()).unwrap()).unwrap_err();
+        assert!(err.contains("the action ppaction://program"), "{err}");
+        assert!(!root.join("b.pptx").exists());
+        let done = run(&from_source(&root, "b.pptx", "t.potx", edit()).unwrap()).unwrap();
+        assert!(matches!(done, Done::Written { .. }), "{done:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

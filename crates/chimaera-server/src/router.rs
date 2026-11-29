@@ -205,6 +205,15 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/plugins/{pid}/tools/{tool}",
             delete(plugins::toolchain::remove_route),
         )
+        // A data tool's packs (0.6): each installed and removed by name.
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}/install",
+            post(plugins::toolchain::install_pack_route),
+        )
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}",
+            delete(plugins::toolchain::remove_pack_route),
+        )
         .route(
             "/workspaces/{id}/jobs/{job}",
             get(plugins::jobs::status_route).delete(plugins::jobs::cancel_route),

@@ -401,6 +401,227 @@ async fn a_held_deck_is_written_only_over_the_hold() {
     assert!(why.contains("not held now"), "{why}");
 }
 
+/// The fixture deck with `extra` parts added.
+fn deck_with(extra: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let src = deck();
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(&src)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..from.len() {
+        out.raw_copy_file(from.by_index_raw(i).unwrap()).unwrap();
+    }
+    for (name, bytes) in extra {
+        out.start_file(
+            *name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+        out.write_all(bytes).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+const SLIDE1: &str = "ppt/slides/slide1.xml";
+const SLIDE1_RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// Slide 1's relationships with `rels` added.
+fn rels_with(rels: &str) -> String {
+    let had = String::from_utf8(part(&deck(), SLIDE1_RELS)).unwrap();
+    had.replacen("</Relationships>", &format!("{rels}</Relationships>"), 1)
+}
+
+/// Slide 1 with `shape` added at the end of its shape tree.
+fn slide_with(shape: &str) -> String {
+    let had = String::from_utf8(part(&deck(), SLIDE1)).unwrap();
+    assert!(had.contains("</p:spTree>"));
+    had.replacen("</p:spTree>", &format!("{shape}</p:spTree>"), 1)
+}
+
+/// A slide part that embeds an OLE object, with its relationships and
+/// payload: what a deck holding one carries.
+fn ole_parts() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "ppt/slides/slide9.xml",
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><p:oleObj r:id="rId2" progId="Package"><p:embed/></p:oleObj></p:graphicFrame></p:spTree></p:cSld></p:sld>"#.to_vec(),
+        ),
+        (
+            "ppt/slides/_rels/slide9.xml.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="{REL}/oleObject" Target="../embeddings/oleObject1.bin"/></Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/embeddings/oleObject1.bin",
+            b"\xD0\xCF\x11\xE0 an embedded package".to_vec(),
+        ),
+    ]
+}
+
+/// API 0.6: a write may not add embedded objects, links other than web
+/// links, run-program or macro actions, however they are spelled; it may
+/// add web links, and keep what the file already had. A template from the
+/// plugin's own output folder has no baseline; the same template in the
+/// workspace is its own. A refusal changes nothing and leaves no temp.
+#[tokio::test]
+async fn a_write_may_not_add_active_content() {
+    let (state, ws, root) = package_workspace("pkg-active").await;
+    let before = deck();
+    let expect = sha(&before);
+    let unchanged = |why: &str| {
+        assert!(
+            why.contains("may not add") && why.contains("nothing was written"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(root.join("talks/a.pptx")).unwrap(), before);
+        let listing: Vec<String> = std::fs::read_dir(root.join("talks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(listing, ["a.pptx"], "a refusal leaves no temp");
+    };
+
+    // An OLE object: its relationship and its payload.
+    let ole_rel = rels_with(&format!(
+        r#"<Relationship Id="rId9" Type="{REL}/oleObject" Target="../embeddings/oleObject1.bin"/>"#
+    ));
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({
+            "target": "talks/a.pptx",
+            "expect": expect,
+            "replace": {SLIDE1_RELS: ole_rel},
+            "add": {"ppt/embeddings/oleObject1.bin": "payload"},
+        }),
+    )
+    .await;
+    assert!(
+        why.contains("an embedded object or control (oleobject relationship in ppt/slides/_rels/slide1.xml.rels to ppt/embeddings/oleobject1.bin)"),
+        "{why}"
+    );
+    unchanged(&why);
+
+    // A run-program action on hover, spelled with a character reference.
+    let hover = slide_with(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"><a:hlinkHover r:id="" action="&#112;paction://program"/></p:cNvPr></p:nvSpPr></p:sp>"#,
+    );
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/a.pptx", "expect": expect, "replace": {SLIDE1: hover}}),
+    )
+    .await;
+    assert!(why.contains("the action ppaction://program"), "{why}");
+    unchanged(&why);
+
+    // A mail link.
+    let mail = rels_with(&format!(
+        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="mailto:someone@example.org" TargetMode="External"/>"#
+    ));
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/a.pptx", "expect": expect, "replace": {SLIDE1_RELS: mail}}),
+    )
+    .await;
+    assert!(
+        why.contains("a link to mailto:someone@example.org"),
+        "{why}"
+    );
+    unchanged(&why);
+
+    // A UTF-16 slide streamed from a workspace file.
+    let macro_slide = slide_with(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"><a:hlinkClick r:id="" action="ppaction://macro?name=Run"/></p:cNvPr></p:nvSpPr></p:sp>"#,
+    )
+    .replace("UTF-8", "UTF-16");
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(macro_slide.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    std::fs::write(root.join("s16.xml"), utf16).unwrap();
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/a.pptx", "expect": expect, "add_file": {"ppt/slides/slide99.xml": "s16.xml"}}),
+    )
+    .await;
+    assert!(
+        why.contains("the action ppaction://macro?name=run"),
+        "{why}"
+    );
+    unchanged(&why);
+
+    // A web link and a slide jump are written.
+    let web = rels_with(&format!(
+        r#"<Relationship Id="rId9" Type="{REL}/hyperlink" Target="https://example.org/" TargetMode="External"/><Relationship Id="rId8" Type="{REL}/slide" Target="slide2.xml"/>"#
+    ));
+    let linked = slide_with(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="x"><a:hlinkClick r:id="rId9"/><a:hlinkHover r:id="rId8" action="ppaction://hlinksldjump"/></p:cNvPr></p:nvSpPr></p:sp>"#,
+    );
+    let written = ok(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/a.pptx", "expect": expect, "replace": {SLIDE1_RELS: web, SLIDE1: linked}}),
+    )
+    .await;
+    let after = std::fs::read(root.join("talks/a.pptx")).unwrap();
+    assert_eq!(written, json!({"written": sha(&after)}));
+
+    // A deck that already holds an OLE object: edited elsewhere, written.
+    let parts = ole_parts();
+    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let holding = deck_with(&refs);
+    std::fs::write(root.join("talks/ole.pptx"), &holding).unwrap();
+    let edited = String::from_utf8(part(&holding, SLIDE1)).unwrap().replacen(
+        "<p:sld",
+        "<!-- edited --><p:sld",
+        1,
+    );
+    let written = ok(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/ole.pptx", "expect": sha(&holding), "replace": {SLIDE1: edited}}),
+    )
+    .await;
+    let holding_after = std::fs::read(root.join("talks/ole.pptx")).unwrap();
+    assert_eq!(written, json!({"written": sha(&holding_after)}));
+
+    // The same deck as a template: from the workspace it is its own
+    // baseline; from the plugin's output folder everything in it is new.
+    let made = ok(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/made.pptx", "source": "talks/ole.pptx"}),
+    )
+    .await;
+    let made_bytes = std::fs::read(root.join("talks/made.pptx")).unwrap();
+    assert_eq!(made, json!({"written": sha(&made_bytes)}));
+    let out = crate::plugins::output::folder(&state.plugin_platform.output_root, PID, &ws);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("ole.potx"), &holding).unwrap();
+    let why = refused(
+        &state,
+        &ws,
+        "pkg_write",
+        json!({"target": "talks/themed.pptx", "source": "output:ole.potx"}),
+    )
+    .await;
+    assert!(why.contains("an embedded object or control"), "{why}");
+    assert!(!root.join("talks/themed.pptx").exists());
+}
+
 /// A plugin built against API 0.4 keeps running beside 0.5, through the
 /// frozen world's own bindings; `hold-ended` is 0.5's, so a 0.4 manifest
 /// can't declare it.
