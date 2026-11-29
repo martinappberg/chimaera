@@ -24,6 +24,7 @@ concurrency:
 jobs:
   change-impact:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write # update the one change-impact comment

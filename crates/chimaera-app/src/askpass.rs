@@ -651,7 +651,7 @@ pub fn run_helper() {
     let alias = std::env::var(chimaera_remote::ASKPASS_ALIAS_ENV)
         .ok()
         .filter(|alias| !alias.is_empty());
-    match ask(&sock, alias.as_deref(), &prompt) {
+    match ask(&sock, alias.as_deref(), &prompt, HELPER_REPLY_WAIT) {
         Ok(Reply::Secret(secret)) => print!("{secret}"),
         Ok(Reply::Cancelled) => cancelled(),
         Ok(Reply::Unanswered) | Err(_) => {}
@@ -704,9 +704,75 @@ pub fn run_helper() {
     let _ = std::io::stdout().flush();
 }
 
-/// One relay round trip: the prompt out, the relay's reply back.
+/// How long the helper waits for the relay's reply. The relay gives up on the
+/// user after [`PROMPT_TIMEOUT`] (after up to [`PROMPT_READ_TIMEOUT`] reading
+/// the request), so no reply by then means the app is wedged: the prompt is
+/// treated as one that got no answer, which ends ssh like the relay's own
+/// timeout does, rather than ssh waiting forever or asking the wedged app
+/// again.
 #[cfg(unix)]
-fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str) -> Result<Reply> {
+const HELPER_REPLY_WAIT: Duration = PROMPT_TIMEOUT
+    .saturating_add(PROMPT_READ_TIMEOUT)
+    .saturating_add(Duration::from_secs(10));
+
+/// How often a blocking read in [`read_to_eof`] wakes to look again.
+#[cfg(unix)]
+const EOF_POLL: Duration = Duration::from_millis(200);
+
+/// Read a unix socket to the peer's end, or fail once `within` has passed.
+///
+/// A thread blocked in `read(2)` on a socket macOS has just accepted can miss
+/// the wakeup for the peer's half-close: the end is recorded (the next read
+/// returns 0 at once), but the sleeping read never returns. A test's relay
+/// thread hung on this for 2 h 45 min in CI (2026-11-28); under load on a Mac
+/// it is about 1 round in 30 000. kqueue, which tokio's relay uses, still
+/// reports it. So the read wakes every [`EOF_POLL`] to look again, and gives up
+/// at the deadline.
+#[cfg(unix)]
+fn read_to_eof(stream: &mut StdUnixStream, within: Duration) -> std::io::Result<String> {
+    use std::io::ErrorKind;
+
+    let deadline = std::time::Instant::now() + within;
+    let mut bytes = Vec::new();
+    match stream.set_read_timeout(Some(EOF_POLL)) {
+        Ok(()) => {}
+        // macOS refuses every socket option (EINVAL) once the socket can
+        // neither send nor receive: our half-close, then the peer's close.
+        // A read can no longer block then, so take what is left.
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {
+            stream.read_to_end(&mut bytes)?;
+            return String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e));
+        }
+        Err(e) => return Err(e),
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            // SO_RCVTIMEO ran out (EAGAIN, i.e. WouldBlock) or a signal: look
+            // again.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("the peer did not finish within {within:?}"),
+            ));
+        }
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// One relay round trip: the prompt out, the relay's reply back within `wait`.
+#[cfg(unix)]
+fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str, wait: Duration) -> Result<Reply> {
     let mut stream = StdUnixStream::connect(sock).context("connect askpass socket")?;
     stream.write_all(SCOPE_FRAME.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -715,9 +781,12 @@ fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str) -> Result<Repl
     stream.write_all(prompt.as_bytes())?;
     // Half-close so the server's read-to-EOF returns the whole prompt.
     stream.shutdown(Shutdown::Write)?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(decode_reply(&reply))
+    match read_to_eof(&mut stream, wait) {
+        Ok(reply) => Ok(decode_reply(&reply)),
+        // See HELPER_REPLY_WAIT: past it, the prompt got no answer.
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(Reply::Cancelled),
+        Err(e) => Err(e).context("read askpass reply"),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -756,6 +825,9 @@ mod tests {
         assert_ne!(other, deep);
     }
 
+    /// How long either end of a test round trip waits before the test fails.
+    const ROUND_TRIP_WAIT: Duration = Duration::from_secs(10);
+
     /// Serve the bytes `reply` on a fresh socket and return what the helper's
     /// `ask` made of them, plus the prompt the server saw.
     fn ask_against(tag: &str, reply: Vec<u8>) -> (Reply, String) {
@@ -769,16 +841,83 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut prompt = String::new();
-            s.read_to_string(&mut prompt).unwrap(); // returns on the client's half-close
+            // Ends on the client's half-close. A plain `read_to_string` here
+            // hung CI: see `read_to_eof`.
+            let prompt = read_to_eof(&mut s, ROUND_TRIP_WAIT).unwrap();
             s.write_all(&reply).unwrap();
             prompt
         });
 
-        let got = ask(sock.as_os_str(), Some("cluster"), "user@host's password:").unwrap();
+        let got = ask(
+            sock.as_os_str(),
+            Some("cluster"),
+            "user@host's password:",
+            ROUND_TRIP_WAIT,
+        )
+        .unwrap();
         let prompt = server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
         (got, prompt)
+    }
+
+    /// A peer that never finishes fails the read at its deadline instead of
+    /// pinning the reader (the helper, and ssh behind it).
+    #[test]
+    fn a_read_to_the_end_gives_up_at_its_deadline() {
+        let (mut near, mut far) = StdUnixStream::pair().unwrap();
+        far.write_all(b"partial").unwrap();
+        let started = std::time::Instant::now();
+        let err = read_to_eof(&mut near, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// A relay that takes the prompt and never replies (a wedged app) ends
+    /// the prompt as unanswered at the helper's deadline, which ends ssh.
+    #[test]
+    fn a_relay_that_never_replies_is_a_cancel_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("askpass-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        std::fs::remove_file(&sock).ok();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_to_eof(&mut s, ROUND_TRIP_WAIT).unwrap();
+            // Hold the stream open, unanswered, until the helper gave up.
+            held.recv_timeout(ROUND_TRIP_WAIT).ok();
+        });
+
+        let started = std::time::Instant::now();
+        let got = ask(
+            sock.as_os_str(),
+            None,
+            "Password:",
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert_eq!(got, Reply::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The relay can reply and close before the helper starts reading; macOS
+    /// then refuses the read timeout, and the reply must still be read.
+    #[test]
+    fn a_reply_already_closed_before_the_read_is_still_read() {
+        let (mut near, mut far) = StdUnixStream::pair().unwrap();
+        near.shutdown(Shutdown::Write).unwrap();
+        far.write_all(b"cancelled").unwrap();
+        drop(far);
+        assert_eq!(
+            read_to_eof(&mut near, ROUND_TRIP_WAIT).unwrap(),
+            "cancelled"
+        );
     }
 
     /// The helper and server must agree on framing: the client half-closes to
