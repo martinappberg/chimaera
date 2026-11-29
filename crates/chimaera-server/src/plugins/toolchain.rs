@@ -1551,6 +1551,8 @@ pub(crate) async fn install_pack_route(
 }
 
 /// Remove a slot's folder, every version of it, unless it is installing.
+/// The error is the route's whole answer, as the upload routes return theirs.
+#[allow(clippy::result_large_err)]
 async fn remove_slot(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<bool, Response> {
     if crate::lock(&state.plugin_platform.installs.busy)
         .contains(&(pid.to_string(), slot.to_string()))

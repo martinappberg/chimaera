@@ -55,9 +55,10 @@ For an agent implementing a plugin, work in this order:
 5. Report commands, observed outcomes and any unverified platform or agent.
    Follow the [author checklist](#author-checklist) before releasing.
 
-The current SDK targets **API 0.5** (0.2, plus a plugin's own web pages in
+The current SDK targets **API 0.6** (0.2, plus a plugin's own web pages in
 0.3, plus calls to them and reveal in 0.4, plus package reads and writes and
-holds in 0.5); the host also serves the frozen 0.1, 0.2, 0.3 and 0.4 worlds.
+holds in 0.5, plus data packs and `tool-read` in 0.6); the host also serves
+the frozen 0.1, 0.2, 0.3, 0.4 and 0.5 worlds.
 For source questions, the authority is the
 [WIT](../../crates/chimaera-plugin-api/wit/chimaera.wit),
 [Rust SDK](../../crates/chimaera-plugin-api/src/lib.rs),
@@ -337,7 +338,7 @@ What each part does, and what exists today:
 | `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events, and 0.5 `hold-ended` ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
 | `provides.views` | legacy string list; does not declare a platform screen. Use top-level `[[views]]` for screens | `manifest_json`; `platform::validate` for `[[views]]` |
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
-| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged | `platform.rs`, `jobs.rs`, `toolchain.rs` |
+| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
 | `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the maintainer badge additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
@@ -950,7 +951,7 @@ else a quiet "needs a newer chimaera" with its children. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,
 to}` (the user's click copies an output file into the workspace; asks before
-replacing), `ask-agent {file?, line?, text}`, `install-tool {tool}` (the user's
+replacing), `ask-agent {file?, line?, text}`, `install-tool {tool, pack?}` (the user's
 click installs one of your `[[tools]]`, as the card's Install does: a progress
 bar with its stage and megabytes sits at the top of your screen meanwhile, the
 view draws again at once — `tool_state` then says `installing` — and when it is
@@ -1341,7 +1342,8 @@ events = ["hold-ended"]                 # only if it calls watch-hold
   to macro-free Office packages, is hash-checked, capped and logged, and runs
   nothing. It is still a change to the user's documents, so it has its own
   line on the card (`Changes *.pptx files in this workspace, never over a
-  newer version on disk`; several patterns are joined into one line), it is
+  newer version on disk; it can't add macros, embedded objects, run-program
+  actions or links other than web links`; several patterns are joined into one line), it is
   part of the digest, and a release that adds or changes a pattern asks the
   user again (a first-party update that adds one loses its verified standing
   until the lock records it). Reordering patterns is not a change: they are
@@ -1645,10 +1647,8 @@ files the core viewer draws, and updates when you publish (no polling).
 State this plainly to the person when it matters; the host does not refuse
 these.
 
-- **Macro-free is not "nothing active".** A plugin can still write OLE
-  embeddings, external relationships (`TargetMode="External"`: a remote
-  template, a tracking image), "run program" actions and DDE fields into a
-  document. Office asks before it uses each; nothing here refuses them.
+- **What a write may add, and what it may not (0.6 hosts).** A write may change any text, picture, layout or slide and add web links (http and https) and links between slides. It cannot add macros, embedded (OLE) objects or controls, links to files or other programs, run-program or macro actions, or DDE fields; active content the file already had may stay, and Office still asks before using it. The host counts each kind in the parts a write touches, on parsed and decoded XML (UTF-8 and UTF-16, entity-decoded attribute values, local names whatever the prefix, both branches of `mc:AlternateContent`), and refuses a write that adds one: `deck.pptx: the write adds active content Office could run or open: …`. A new part it cannot read as XML 1.0 in those encodings is refused too. Consequences to plan for: a new `mailto:` link is refused like any non-web link; a native chart's embedded data workbook is an embedded package, so adding one is refused (keep the chart's data in the chart part, or reuse a workbook the deck already has); a template in your output folder has no baseline, so anything active in it counts as added, while the same template in the workspace as `source` is the baseline for a write made from it.
+- **Still not caught.** Kinds the host does not model (Office add-ins, types Office adds later), changes inside active content the file already had (a kept object's verb, the inside of an embedded package that is not replaced), non-XML parts (a picture or font crafted for a parser), and where an allowed web link points. This refuses the known ways to add active content; it does not prove a deck is inert.
 - **A plugin that may only write learns a little about files it cannot
   read:** a covered file's sha256 from `changed`, and part names from
   refusals.
@@ -1738,6 +1738,39 @@ The manifest for it is the one at the top of this section with
 `mcp_tools = ["retext"]` under `[provides]`. For a complete tool per call
 (`pkg_read`, `pkg_write`, `pkg_held`, `pkg_status`, `pkg_log`), read
 [`plugins/test-package/src/lib.rs`](../../plugins/test-package/src/lib.rs).
+
+### Data packs: files your plugin only reads (API 0.6)
+
+Some data is too large for a component (16 MiB) and too static to compute: icon sets, templates, reference tables. A data pack is an archive the host downloads once, on the person's click, checks against the sha256 in your manifest, and keeps in your plugin's own folder. Your component reads it through one bounded import. Nothing in a pack is ever run.
+
+```toml
+api = "0.6"
+
+[[tools]]
+id = "icons"
+name = "Icon packs"
+kind = "data"               # a data tool: no programs, no artifacts, no setup, no version of its own
+home = "https://github.com/you/your-packs"
+
+[[tools.packs]]             # one or more; each its own click, its own line on the card
+id = "lucide"
+name = "Lucide"
+version = "1.83.0"
+platform = "any"            # the only platform a pack has
+url = "https://github.com/you/your-packs/releases/download/lucide-1.83.0/lucide.zip"   # https, a fixed release
+sha256 = "…"                # required; checked while it streams
+size = 786022               # bytes of the archive, ≤ 512 MiB; say the real size, the card shows it
+unpack = "zip"              # tar | tar.gz | tar.xz | zip
+```
+
+- **Limits.** At most 16 packs per plugin (across its data tools; a data tool counts as one of the 8 tools). Unpacked, a pack is at most 512 MiB, 65,536 entries and 16 MiB per file. The unpacker refuses every link (symbolic and hard) and anything but plain files and folders, strips execute bits, and leaves nothing behind when it refuses.
+- **Reading.** `platform::tool_read(cx, "icons", "lucide", "svg/home.svg", offset, cap)` answers at most 8 MiB a call (`tool_read_all(cx, tool, pack, path, max)` loops for you); `platform::pack_installed(cx, tool, pack)` says whether the installed copy is the one this release names. Paths are plain and relative inside that one pack: `..`, absolute paths, empty components and names starting with a dot are refused, and no link is followed at any component. 600 reads a minute per plugin and workspace, two at a time daemon-wide. Put an index file in the pack (the host offers no listing).
+- **`tool_state(cx, "icons")`** for a data tool: `{tool, declared, kind: "data", name, home, packs: [{pack, name, version, installing, progress, installed: {version, bytes, installed_ms} | null, current, download: {host, size}}]}`. `current` is false when the installed copy is not the one this release names (its sha256 differs): reads are refused until the person installs it again.
+- **Installing.** Only the person installs: the card's **Tools** section has a row per pack (Install, Update, Remove), and your screen can offer it with the built-in action `install-tool {tool, pack}`. A plugin cannot fetch a pack itself and never chooses the URL at run time.
+- **Trust.** Each pack is one capability: `Downloads the Lucide data pack 1.83.0 (about 1 MB from github.com) when you ask, into its own folder; it is only read, never run`. Its sha256 is part of it, so every pack update is a plugin release that asks the user again, by design: fetched content never changes without someone being asked. A data download makes a plugin privileged, like any download (the maintainers may relax this later; `capabilities.rs` lists what would have to hold).
+- **What a pack is not.** It is never a program (no `bin`, no setup, never on a job's PATH), never served to a page (no ticket or route reaches its folder; pass bytes to your own page yourself if it needs them), and never shared between plugins.
+
+`plugins/test-privileged` is the worked example (a data tool beside a program tool, `pack_read` and `pack_state`); `crates/chimaera-server/src/tests/plugin_jobs.rs` reads its pack through the component, and `tests/plugin_packs.rs` holds every refusal.
 
 ### Testing a 0.2 plugin
 

@@ -1354,7 +1354,7 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
             list.iter_mut()
                 .map(|(name, opened)| {
                     let content = match opened {
-                        Opened::Bytes(b) => super::active::New::Bytes(&**b),
+                        Opened::Bytes(b) => super::active::New::Bytes(b),
                         Opened::Stream(r) => super::active::New::Stream(r),
                     };
                     (*name, content)

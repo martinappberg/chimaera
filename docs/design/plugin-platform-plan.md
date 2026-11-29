@@ -2,6 +2,8 @@
 
 > **Dated design record.** The platform shipped in PR #225. Use [extensions](../features/plugins.md) and the [extension guide](../agent-guides/plugins.md) for the current interface; the phase statuses and code map below preserve earlier implementation snapshots.
 
+> **Later (2026-11-29, API 0.6).** §8's tools grew a second kind the plan did not have: a data tool (`kind = "data"`) whose `[[tools.packs]]` are platform-independent archives the plugin only reads, through `tool-read`, never runs. Each pack is its own capability atom (`data`, carrying its sha256) and, like every download, makes the plugin privileged; what would have to hold for a data download to be sandboxed instead is written above `PRIVILEGED_KINDS` in `capabilities.rs`. See [the feature page](../features/plugins.md) and [the guide](../agent-guides/plugins.md#data-packs-files-your-plugin-only-reads-api-06).
+
 Snapshot status (2026-09-29): **P6 (trust) was built**
 ([the feature page](../features/plugins.md#trust-what-a-plugin-can-do-and-who-approved-it));
 P7 onward was still planned at that snapshot. The design grows the WASM
