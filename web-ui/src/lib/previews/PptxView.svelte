@@ -49,11 +49,11 @@
    */
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
-  import { materializeSlideNodes, renderSlide } from "@aiden0z/pptx-renderer";
+  import { renderSlide } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { isOwnerFile, loadDeck, loadNotes, type Deck } from "./pptxDeck";
+  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, type Deck } from "./pptxDeck";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
   import { syncName } from "./show/showSync";
@@ -61,6 +61,7 @@
   import ClickDots from "./show/ClickDots.svelte";
   import { copyTabToWindow } from "../plugins/platform";
   import { pruneTagged, tagSlide, type TaggedSlide } from "./pptxTag";
+  import { styleBullets } from "./pptxBullets";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
   import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
@@ -356,6 +357,9 @@
     if (slide === undefined) return null;
     let handle: SlideHandle;
     try {
+      // Laid out here, not by the renderer: a placeholder first takes its
+      // fill and outline from its layout (`materializeSlide`).
+      materializeSlide(d.presentation, slide);
       handle = renderSlide(d.presentation, slide, {
         mediaUrlCache: mediaUrls,
         pdfjs: false,
@@ -373,6 +377,8 @@
     // A slide that fails after it was drawn (tagging, sanitizing) is let go
     // whole: an unsanitized slide must never reach the page.
     try {
+      // A bullet or a number is as bold as the text it introduces.
+      styleBullets(handle.element);
       // Tagged before sanitizing, which keeps `data-*` but may drop elements.
       const tagged = tag ? tagSlide(handle.element, slide.nodes) : null;
       // Defense in depth: the package was stripped of remote targets, and
@@ -751,7 +757,7 @@
     const sl = railOpen ? d?.presentation.slides[current] : undefined;
     if (d === null || sl === undefined) return NO_SHAPES;
     try {
-      materializeSlideNodes(d.presentation, sl);
+      materializeSlide(d.presentation, sl);
     } catch {
       // Named as far as it parsed.
     }
@@ -920,6 +926,8 @@
     const slides = perm.map((k) => d.presentation.slides[k]!);
     slides.forEach((sl, k) => (sl.index = k));
     d.presentation.slides.splice(0, slides.length, ...slides);
+    // The renderer finds a slide's layout by its place in the deck.
+    reindexLayouts(d.presentation);
     const notesSkipped = new Set<number>();
     for (const k of d.notesSkipped) notesSkipped.add(perm.indexOf(k));
     disposeAll();
@@ -951,7 +959,7 @@
     timings.replace(fresh, xml);
     deckMarks.put(fresh.slidePath, timings.peek(fresh));
     try {
-      materializeSlideNodes(d.presentation, fresh);
+      materializeSlide(d.presentation, fresh);
     } catch {
       nodeErrors += 1;
     }
@@ -1003,7 +1011,7 @@
     if (d === null || slide === undefined) return;
     untrack(() => (selectedShape = null));
     try {
-      materializeSlideNodes(d.presentation, slide);
+      materializeSlide(d.presentation, slide);
     } catch {
       // Drawn as far as it goes; the layer shows what parsed.
     }

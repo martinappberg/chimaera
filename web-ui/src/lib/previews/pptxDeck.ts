@@ -12,12 +12,15 @@
 import JSZip from "jszip";
 import {
   buildPresentation,
+  materializeSlideNodes,
   parseZipLazyMedia,
   RECOMMENDED_ZIP_LIMITS,
   type PptxFiles,
   type PresentationData,
+  type SlideData,
 } from "@aiden0z/pptx-renderer";
 import { stripExternalRels } from "./officeSafety";
+import { inheritLooks, placeholderLooks, type MapRel, type PlaceholderLook } from "./pptxInherit";
 
 export interface Deck {
   presentation: PresentationData;
@@ -87,7 +90,110 @@ export async function loadDeck(bytes: ArrayBuffer): Promise<Deck> {
   const files = await parseZipLazyMedia(bytes, RECOMMENDED_ZIP_LIMITS);
   const blocked = stripFiles(files);
   const presentation = buildPresentation(files, { lazySlides: true });
+  INHERIT.set(presentation, { layouts: files.slideLayouts, masters: files.slideMasters, looks: new Map(), done: new WeakSet(), rels: 0 });
   return { presentation, notes: presentation.slides.map(() => ""), notesSkipped: new Set(), blocked };
+}
+
+// --- what a placeholder takes from its layout ---------------------------------------
+
+/** A loaded deck's layout and master parts as written, and what their
+ *  placeholders pass down (`pptxInherit.ts`), read on first use. */
+interface Inherit {
+  layouts: Map<string, string>;
+  masters: Map<string, string>;
+  looks: Map<string, PlaceholderLook[]>;
+  /** Slides whose XML already carries what they inherit. */
+  done: WeakSet<SlideData>;
+  /** Relationships added to slides so far (their ids' counter). */
+  rels: number;
+}
+const INHERIT = new WeakMap<PresentationData, Inherit>();
+const NO_LOOKS: PlaceholderLook[] = [];
+/** The ids of relationships a slide is given for what it inherits. */
+const INHERITED_REL = "rIdInherited";
+
+function looksOf(inh: Inherit, parts: Map<string, string>, path: string | undefined): PlaceholderLook[] {
+  if (path === undefined) return NO_LOOKS;
+  let got = inh.looks.get(path);
+  if (got === undefined) {
+    const xml = parts.get(path);
+    inh.looks.set(path, (got = xml === undefined ? NO_LOOKS : placeholderLooks(xml)));
+  }
+  return got;
+}
+
+/** A part's relationship target as a path from the package root (a
+ *  backslash read as `/`, as the renderer reads a target). */
+export function absoluteTarget(part: string, target: string): string {
+  const t = target.replace(/\\/g, "/");
+  const base = t.startsWith("/") ? [] : part.split("/").slice(0, -1);
+  for (const seg of t.split("/")) {
+    if (seg === "..") base.pop();
+    else if (seg !== "." && seg !== "") base.push(seg);
+  }
+  return `/${base.join("/")}`;
+}
+
+/** The slide part reads as XML here: what the renderer is about to parse.
+ *  The scanner that wrote into it is laxer than a browser's parser. */
+function parses(xml: string): boolean {
+  if (typeof DOMParser === "undefined") return true;
+  return new DOMParser().parseFromString(xml, "application/xml").getElementsByTagName("parsererror").length === 0;
+}
+
+/**
+ * After the slides were put in another order: the renderer finds a slide's
+ * layout by the slide's place in the deck (`slideToLayout`), so each place
+ * is given the layout of the slide now standing there. Without it a moved
+ * slide was drawn on the background and shapes of the layout of whichever
+ * slide stood in its place before.
+ */
+export function reindexLayouts(pres: PresentationData): void {
+  pres.slideToLayout.clear();
+  for (const [k, sl] of pres.slides.entries()) if (sl.layoutIndex !== "") pres.slideToLayout.set(k, sl.layoutIndex);
+}
+
+/**
+ * Lay a slide's shapes out for drawing: the renderer's
+ * `materializeSlideNodes`, after writing into the slide's XML the fill,
+ * outline, geometry and effects its placeholders take from the layout and
+ * the master, which the renderer doesn't pass down (`inheritLooks`). Every
+ * slide the viewer draws or reads shapes from goes through here, never
+ * through the renderer's function directly (`pptxDeck.test.ts` holds that),
+ * so a slide is the same whoever lays it out first. Only the render model's
+ * copy changes; the file and the edit history's parts are untouched.
+ */
+export function materializeSlide(pres: PresentationData, slide: SlideData): void {
+  const inh = INHERIT.get(pres);
+  if (inh !== undefined && slide.nodesMaterialized !== true && slide.sourceXml !== undefined && !inh.done.has(slide)) {
+    inh.done.add(slide);
+    try {
+      const layoutPath = slide.layoutIndex === "" ? undefined : slide.layoutIndex;
+      const masterPath = layoutPath === undefined ? undefined : pres.layoutToMaster.get(layoutPath);
+      // A picture fill names a relationship of the layout's part: the slide
+      // gets one of its own to the same target.
+      const mapRel: MapRel = (from, id) => {
+        const part = from === "layout" ? layoutPath : masterPath;
+        const rel = part === undefined ? undefined : (from === "layout" ? pres.layouts.get(part) : pres.masters.get(part))?.rels.get(id);
+        if (part === undefined || rel === undefined || rel.targetMode?.trim().toLowerCase() === "external") return null;
+        const target = absoluteTarget(part, rel.target);
+        // A slide redrawn from an edit keeps its relationships: the one it
+        // was given last time is used again, so they never pile up.
+        for (const [id, have] of slide.rels) if (id.startsWith(INHERITED_REL) && have.target === target && have.type === rel.type) return id;
+        let fresh: string;
+        do fresh = `${INHERITED_REL}${(inh.rels += 1)}`;
+        while (slide.rels.has(fresh));
+        slide.rels.set(fresh, { ...rel, target });
+        return fresh;
+      };
+      const written = inheritLooks(slide.sourceXml, looksOf(inh, inh.layouts, layoutPath), looksOf(inh, inh.masters, masterPath), mapRel);
+      // Drawn as written rather than not at all, should what was copied not parse.
+      if (written !== slide.sourceXml && parses(written)) slide.sourceXml = written;
+    } catch {
+      // Drawn without what it would inherit, as before.
+    }
+  }
+  materializeSlideNodes(pres, slide);
 }
 
 /** Most bytes one notes part may inflate to. A slide's notes are a few KB

@@ -13,15 +13,11 @@
  * reads as `shape.name`, so an agent can find the shape in the file.
  */
 
-import {
-  buildTextIndex,
-  materializeSlideNodes,
-  type PresentationData,
-  type TextIndexEntry,
-} from "@aiden0z/pptx-renderer";
+import { buildTextIndex, type PresentationData, type TextIndexEntry } from "@aiden0z/pptx-renderer";
 import type { FileSelection } from "../shared/reference";
 import { xywhFragment } from "../shared/locator";
 import { dragRegion, type Point, type Region } from "./imageRegion";
+import { materializeSlide } from "./pptxDeck";
 
 /** CSS pixels (the renderer's unit, 96 dpi) to points. */
 export const PX_TO_PT = 0.75;
@@ -102,7 +98,7 @@ export function slideItems(pres: PresentationData, index: number): SlideItem[] {
   let entries: TextIndexEntry[] = [];
   try {
     // Parsed lazily: a slide's shapes exist once it has been laid out once.
-    materializeSlideNodes(pres, slide);
+    materializeSlide(pres, slide);
     // One slide's index, not the whole deck's: the index materializes every
     // slide it walks, and the slide keeps its own index for layout lookups.
     entries = buildTextIndex({ ...pres, slides: [slide] }, { includeShapes: true, includeTables: true, includeGroups: true });
