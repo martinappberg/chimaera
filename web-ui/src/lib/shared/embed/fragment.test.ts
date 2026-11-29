@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseFileRef, revealOf } from "../fileRef";
 import fixture from "../fileRefs.fixture.json";
 import {
+  deckLabel,
   fragmentLabel,
   fragmentReveal,
   parseEmbedFragment,
@@ -83,6 +84,7 @@ describe("parseEmbedFragment", () => {
     expect(parseEmbedFragment("cell=7", "de.csv")).toEqual({});
     expect(parseEmbedFragment("cell=5,2", "de.csv")).toEqual({ at: { table: { row: 5, col: 2 } } });
     expect(parseEmbedFragment("slide=3", "deck.md")).toEqual({ at: { slide: 3 } });
+    expect(parseEmbedFragment("slide=id:257&click=2", "deck.pptx")).toEqual({ at: { slideId: 257, click: 2 } });
     expect(parseEmbedFragment("Results", "notes.md")).toEqual({ anchor: "Results" });
     expect(parseEmbedFragment("#my-section%20two", "notes.md")).toEqual({ anchor: "my-section two" });
     expect(parseEmbedFragment("", "a")).toEqual({});
@@ -116,6 +118,8 @@ describe("fragmentLabel", () => {
     expect(label("t=3725")).toBe("from 1:02:05");
     expect(label("cell=2", "nb.ipynb")).toBe("cell 2");
     expect(label("slide=3", "deck.md")).toBe("slide 3");
+    expect(label("slide=6&click=1", "deck.pptx")).toBe("slide 6 · click 1");
+    expect(label("slide=id:257&click=0", "deck.pptx")).toBe("slide id 257 · click 0");
     expect(label("Results")).toBe("# Results");
     expect(fragmentLabel({})).toBe("");
   });
@@ -151,6 +155,7 @@ describe("fragmentReveal: open in a pane at the same spot", () => {
     });
     expect(reveal("cell=2", "nb.ipynb")).toEqual({ line: 1, cell: 2 });
     expect(reveal("slide=4", "deck.md")).toEqual({ line: 1, slide: 4 });
+    expect(reveal("slide=id:257&click=2", "deck.pptx")).toEqual({ line: 1, slideId: 257, click: 2 });
     expect(reveal("Results", "notes.md")).toBeUndefined();
     expect(fragmentReveal({})).toBeUndefined();
   });
@@ -315,5 +320,25 @@ describe("tableCounts", () => {
     expect(tableCounts({ columns: cols, rows: [], truncated: false }, { ...sliced, sheet: true }).empty).toBe(
       "no rows there",
     );
+  });
+});
+
+describe("deckLabel", () => {
+  const f = (frag: string | null) => parseEmbedFragment(frag, "talks/deck.pptx");
+  it("names the slide where it stands now, with the click shown", () => {
+    // An id resolves to its place; a click past the slide's last is the last.
+    expect(deckLabel(f("slide=id:257&click=9"), { slide: 6, of: 12, click: 3 })).toBe("slide 6 · click 3");
+    expect(deckLabel(f("slide=6"), { slide: 6, of: 12, click: null })).toBe("slide 6");
+    // A click asked of a slide with none: the slide as drawn.
+    expect(deckLabel(f("slide=6&click=2"), { slide: 6, of: 12, click: null })).toBe("slide 6");
+    expect(deckLabel(f("slide=6&click=0"), { slide: 6, of: 12, click: 0 })).toBe("slide 6 · click 0");
+  });
+  it("counts the slides of a deck with none named", () => {
+    expect(deckLabel(f(null), { slide: 1, of: 12, click: null })).toBe("12 slides");
+    expect(deckLabel(f(""), { slide: 1, of: 1, click: null })).toBe("1 slide");
+  });
+  it("says what was written until the deck is read", () => {
+    expect(deckLabel(f("slide=id:257&click=2"), null)).toBe("slide id 257 · click 2");
+    expect(deckLabel(f(null), null)).toBe("");
   });
 });

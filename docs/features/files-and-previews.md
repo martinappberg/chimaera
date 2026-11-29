@@ -910,7 +910,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   Space / Home / End page the deck, a thumbnail strip jumps, **present** goes full screen (a show
   skips hidden slides, as PowerPoint's does, and counts only the slides it shows; browsing walks
   every slide — `slideShow.ts`),
-  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it), the
+  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it),
+  `#slide=id:257` the slide with that id of the deck's own (`p:sldId`: the same slide after
+  others move; a deck with no such slide stays where it is) and `&click=K` lands it after that
+  many clicks (0: as it opens; held to the slide's clicks; shown at once, never played), the
   slide's **@** and the area tool point an agent at the slide or part of it ([Pointing at part of
   a file](#pointing-at-part-of-a-file)), and **speaker notes** (read straight from the
   package; the renderer doesn't model them) show under the stage — under the deck's zip entry cap,
@@ -1329,7 +1332,14 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   an HTML report (the folder-scoped raw URL, fixed height, expand — see **HTML cards in the app**
   below);
   video/audio (`#t=start,end`, the browser seeks natively); a notebook cell (`#cell=N`, else the
-  first cell that drew a figure); a Marp slide (`#slide=N`); a markdown excerpt (`#heading`, else
+  first cell that drew a figure); a Marp slide (`#slide=N`); a PowerPoint slide (`#slide=N` or
+  `#slide=id:257`, at a click with `&click=K`; the first slide when none is named), drawn live
+  by the `.pptx` viewer's renderer into a 16:9 box that is reserved before anything loads
+  (`shared/embed/DeckBody.svelte` holds the box and one button that opens the deck there;
+  `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
+  loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
+  and sanitizing, one read per deck, the click's landed state, nothing played, released when it
+  scrolls away); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);
   failed loads say why, with **try again** — never a blank box.

@@ -1,7 +1,17 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
 import type { PresentationData } from "@aiden0z/pptx-renderer";
-import { absoluteTarget, isOwnerFile, NOTES_PART_MAX, readNotesParts, reindexLayouts, type NotesSlideRef } from "./pptxDeck";
+import {
+  absoluteTarget,
+  isOwnerFile,
+  NOTES_PART_MAX,
+  readNotesParts,
+  readSlideIds,
+  reindexLayouts,
+  slideIndex,
+  type Deck,
+  type NotesSlideRef,
+} from "./pptxDeck";
 
 const NOTES_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
 
@@ -133,5 +143,34 @@ describe("a deck's parts and places", () => {
       [0, "ppt/slideLayouts/slideLayout2.xml"],
       [1, "ppt/slideLayouts/slideLayout1.xml"],
     ]);
+  });
+});
+
+describe("a slide by its own id", () => {
+  const NS = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const PRES = `<p:presentation ${NS}><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="300" r:id="rId3"/><p:sldId id="257" r:id="rId4"/></p:sldIdLst></p:presentation>`;
+  const RELS = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="m" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="s" Target="slides/slide1.xml"/><Relationship Id="rId3" Type="s" Target="slides/slide7.xml"/><Relationship Id="rId4" Type="s" Target="/ppt/slides/slide2.xml"/></Relationships>`;
+
+  it("maps each slide part to the id the deck gives it", () => {
+    expect([...readSlideIds(PRES, RELS)]).toEqual([
+      ["ppt/slides/slide1.xml", 256],
+      ["ppt/slides/slide7.xml", 300],
+      ["ppt/slides/slide2.xml", 257],
+    ]);
+    expect(readSlideIds("not xml <", RELS).size).toBe(0);
+  });
+
+  it("finds the slide wherever it stands now, and says when there is none", () => {
+    const slides = ["ppt/slides/slide1.xml", "ppt/slides/slide7.xml", "ppt/slides/slide2.xml"].map((slidePath) => ({ slidePath }));
+    const d = { presentation: { slides }, slideIds: readSlideIds(PRES, RELS) } as unknown as Deck;
+    expect(slideIndex(d, { slideId: 257 })).toBe(2);
+    expect(slideIndex(d, { slide: 2 })).toBe(1);
+    expect(slideIndex(d, {})).toBe(0);
+    // Moved in the viewer's edit mode: the id still names the same slide.
+    slides.reverse();
+    expect(slideIndex(d, { slideId: 257 })).toBe(0);
+    expect(slideIndex(d, { slideId: 999 })).toBeNull();
+    expect(slideIndex(d, { slide: 4 })).toBeNull();
+    expect(slideIndex(d, { slide: 0 })).toBeNull();
   });
 });

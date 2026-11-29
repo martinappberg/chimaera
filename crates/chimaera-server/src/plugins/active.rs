@@ -71,7 +71,7 @@
 //! `file:`, `javascript:`, UNC and drive paths are external relationships
 //! like any other non-web scheme.
 //!
-//! **A mail link** (the maintainer's decision of 2026-11-29: "allow mailto
+//! **A mail link** (the maintainer's decision of 2026-11-28: "allow mailto
 //! as well") is allowed exactly where a web link is: a `hyperlink`
 //! relationship that only a click or hover refers to, never a picture,
 //! media or data source and never another relationship type. What counts

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isLocatorKey,
   a1ToBlock,
   rfcToDataRow,
   blockToA1,
@@ -106,6 +107,28 @@ describe("parsing edge cases", () => {
     expect(parseLocator("cell=7", "NB.IPYNB")).toEqual({ cell: 7 });
     expect(parseLocator("cell=7", "de.csv")).toBeNull();
     expect(parseLocator("cell=5,2", "nb.ipynb")).toBeNull();
+  });
+  it("a slide by place or by the deck's id, and the click it stands at", () => {
+    expect(parseLocator("slide=3", "deck.pptx")).toEqual({ slide: 3 });
+    expect(parseLocator("slide=id:257", "deck.pptx")).toEqual({ slideId: 257 });
+    expect(parseLocator("slide=ID:2147483647", "deck.pptx")).toEqual({ slideId: 2147483647 });
+    expect(parseLocator("slide=3&click=2", "deck.pptx")).toEqual({ slide: 3, click: 2 });
+    // Click 0 is the slide as it opens: a state of its own, not "no click".
+    expect(parseLocator("slide=id:257&click=0", "deck.pptx")).toEqual({ slideId: 257, click: 0 });
+    expect(parseLocator("click=1&slide=6", "deck.pptx")).toEqual({ slide: 6, click: 1 });
+    // One slide: the last form written wins.
+    expect(parseLocator("slide=3&slide=id:257", "deck.pptx")).toEqual({ slideId: 257 });
+    expect(parseLocator("slide=id:257&slide=3", "deck.pptx")).toEqual({ slide: 3 });
+    // Not a slide: nothing is guessed.
+    expect(parseLocator("slide=0", "deck.pptx")).toBeNull();
+    expect(parseLocator("slide=id:0", "deck.pptx")).toBeNull();
+    expect(parseLocator("slide=id:", "deck.pptx")).toBeNull();
+    expect(parseLocator("slide=id:99999999999", "deck.pptx")).toBeNull();
+    expect(parseLocator("slide=id:25x", "deck.pptx")).toBeNull();
+    expect(parseLocator("slide=3&click=-1", "deck.pptx")).toEqual({ slide: 3 });
+    expect(parseLocator("slide=3&click=1.5", "deck.pptx")).toEqual({ slide: 3 });
+    expect(parseLocator("slide=3&click=99999", "deck.pptx")).toEqual({ slide: 3 });
+    expect(isLocatorKey("click")).toBe(true);
   });
   it("clocks", () => {
     expect(parseClock("90")).toBe(90);

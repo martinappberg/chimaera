@@ -5,7 +5,9 @@
    * tools, so a chip opens whatever the prose called the file), plus the
    * files its shell commands wrote — the paths its commands and outputs
    * mention that the daemon confirms exist and were modified during the
-   * turn (artifacts.ts). The reducer leaves out what the prose embedded or
+   * turn (artifacts.ts). A file in a plugin's output folder or among the
+   * agent CLI's tool results is neither: it is the machinery's own copy
+   * (`keptByMachinery`, decided by the folder). The reducer leaves out what the prose embedded or
    * linked, so this block adds and never repeats; its heading says "Also
    * written" when the prose showed a share. "Written", not "made": a turn
    * that edits a document wrote it too.
@@ -29,7 +31,7 @@
   import { isMissing, resolveFile, type TargetInfo, type TargetResult } from "../shared/embed/embed";
   import type { OpenPathOptions, PathKind } from "../shared/openPath";
   import { lastDiskChange, releaseDiskFile, retainDiskFile } from "../workspace/diskWatch";
-  import { chipLabels, fileStateAfter, foldedChips, isArtifactPath, writtenDuring, type FileState } from "./artifacts";
+  import { chipLabels, fileStateAfter, foldedChips, isArtifactPath, keptByMachinery, writtenDuring, type FileState } from "./artifacts";
   import type { EmbedResolver } from "./embeds";
   import type { HoverTargets } from "./hoverTargets";
 
@@ -116,6 +118,10 @@
     for (const a of answers) {
       if (a === null || isMissing(a) || a.kind !== "file" || known.has(a.path)) continue;
       if (!writtenDuring(a.mtime_ms, start, end)) continue;
+      // A relative mention that resolved into a plugin's output folder or
+      // the agent CLI's tool results: touched this turn, not written for
+      // the person (the reducer already left out the absolute ones).
+      if (keptByMachinery(a.path)) continue;
       known.add(a.path);
       out.push(a);
     }

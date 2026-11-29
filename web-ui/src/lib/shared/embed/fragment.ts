@@ -142,6 +142,8 @@ export function fragmentLabel(f: EmbedFragment, headerRow = true): string {
   const at = f.at ?? {};
   if (at.page !== undefined) parts.push(`page ${at.page}`);
   if (at.slide !== undefined) parts.push(`slide ${at.slide}`);
+  if (at.slideId !== undefined) parts.push(`slide id ${at.slideId}`);
+  if (at.click !== undefined) parts.push(`click ${at.click}`);
   if (at.cell !== undefined) parts.push(`cell ${at.cell}`);
   if (at.table !== undefined) parts.push(tableLabel(at.table, f.rowsToEnd === true, headerRow));
   if (at.sheet !== undefined || at.range !== undefined) {
@@ -155,6 +157,18 @@ export function fragmentLabel(f: EmbedFragment, headerRow = true): string {
   if (at.region !== undefined) parts.push("region");
   if (f.anchor !== undefined) parts.push(`# ${f.anchor}`);
   return parts.filter((p) => p !== "").join(" · ");
+}
+
+/**
+ * A deck card's short name for what it shows: the slide where it stands
+ * now ("slide 6 · click 1": an id resolved to its place, a click held to
+ * the slide's own), or for a deck with no slide named, how many it has.
+ * Before the deck is read (`place` null) the fragment's own words.
+ */
+export function deckLabel(f: EmbedFragment, place: { slide: number; of: number; click: number | null } | null): string {
+  if (place === null) return fragmentLabel(f);
+  if (f.at?.slide === undefined && f.at?.slideId === undefined) return place.of === 1 ? "1 slide" : `${place.of} slides`;
+  return place.click === null ? `slide ${place.slide}` : `slide ${place.slide} · click ${place.click}`;
 }
 
 // --- a table slice ---------------------------------------------------------------------

@@ -11,6 +11,8 @@ import {
   setXfrm,
   slideOrder,
   decodeEntities,
+  relTargets,
+  slideIdList,
 } from "./pptxXml";
 
 const NS =
@@ -220,6 +222,28 @@ describe("slide order", () => {
     expect(slideOrder(out)).toEqual(["rId4", "rId2", "rId3"]);
     expect(out.length).toBe(PRES.length);
     expect(out).toContain('<p:sldIdLst>\n  <p:sldId id="258" r:id="rId4"/>\n  <p:sldId id="256" r:id="rId2"/>');
+  });
+
+  it("reads each slide's own id beside its relationship", () => {
+    expect(slideIdList(PRES)).toEqual([
+      { rel: "rId2", id: 256 },
+      { rel: "rId3", id: 257 },
+      { rel: "rId4", id: 258 },
+    ]);
+    // An entry without a number or a relationship is left out, not guessed.
+    const odd = PRES.replace('id="257"', 'id="x"').replace(' r:id="rId4"', "");
+    expect(slideIdList(odd)).toEqual([{ rel: "rId2", id: 256 }]);
+    expect(slideIdList("<p:presentation")).toEqual([]);
+    expect(slideIdList("<!DOCTYPE x><p/>")).toEqual([]);
+  });
+
+  it("reads a relationships part's internal targets", () => {
+    const rels = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="t" Target="slides/slide1.xml"/><Relationship Id="rId9" Type="t" Target="https://example.com/x" TargetMode="External"/><Relationship Id="rId3" Type="t" Target="/ppt/slides/slide&amp;2.xml"/></Relationships>`;
+    expect([...relTargets(rels)]).toEqual([
+      ["rId2", "slides/slide1.xml"],
+      ["rId3", "/ppt/slides/slide&2.xml"],
+    ]);
+    expect(relTargets("<Relationships").size).toBe(0);
   });
 
   it("refuses anything but a permutation", () => {
