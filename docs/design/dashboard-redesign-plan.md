@@ -1,0 +1,160 @@
+# The dashboard, rebuilt on what already exists
+
+> **Dated design record (2026-11-29).** Decisions from the maintainer's design
+> session that day, and the contract the build lanes worked from. Use
+> [the workspace dashboard](../features/dashboard.md) for current behavior.
+> It supersedes the surface described in
+> [agent-dashboard-plan.md](agent-dashboard-plan.md) and §3 of
+> [timeline-knowledge-plugins-plan.md](timeline-knowledge-plugins-plan.md); the
+> Mastermind's daemon side described there is kept, switched off by default.
+
+## Why
+
+The dashboard owned nothing. Each of its sections was a shorter copy of another
+surface: Now repeated the rail, Since you left repeated the Timeline, Where
+things stand repeated Knowledge. The maintainer, 2026-11-29: "one doesn't
+really work with stuff like that anymore", and "I am certain nobody uses" the
+Mastermind.
+
+The rebuilt page still owns almost nothing, on purpose. It gathers what the
+workspace already records, so nothing on it can drift from the surface it came
+from. One thing is new: agents can leave **open items**.
+
+## Decisions (maintainer, 2026-11-29)
+
+1. **Five sections, each absent when empty**, in this order: Open, Running,
+   To do, Recent, Outputs. No placeholders, no prompts to set anything up.
+2. **No project goal.** A goal belongs to the chat doing the work (Claude's
+   `/goal`, a Codex goal). Several goals are several cards. "Nothing should be
+   contingent on that"; a project without a goal still has a full dashboard.
+3. **No project task list in core.** Running work is each chat's own task list.
+   A project-wide list is the knowledge plugin's to-dos, read as written, shown
+   only while a knowledge plugin is on.
+4. **Open items are notes, not questions.** One agent tool. The agent keeps
+   working with its pick; agreeing needs no action; disagreeing is a reply in
+   the chat. No settle buttons: "this is not a control board", "we don't want
+   too many moving parts". The list ends with its chat. Permissions and direct
+   questions keep today's cards and behavior.
+5. **An open item must explain itself.** What depends on the choice, what the
+   agent is going with and why, and what the alternative would mean. The tool
+   refuses an item without them. ("They explain that poorly, the why and the
+   how.")
+6. **Every open item is traceable.** From the row you can open the chat at the
+   message where the item was first raised, and at its latest version when it
+   changed.
+7. **Outputs fill themselves.** The grid shows files that turns recently
+   produced. Old ones rotate off. The user can keep or remove a tile. No agent
+   tool for it, so nothing stored can go stale.
+8. **What changed since the last look** is a dot on the thing that changed and
+   the Recent list. There is no separate section for it.
+9. **The dashboard shows work and never starts it.** Suggested tasks and
+   nested session chats are a separate, later feature.
+10. **The Mastermind is retired, not deleted.** Its entry points are hidden and
+    its daemon tier is off unless `mastermind.enabled` is set. The code, routes
+    and wire fields stay: it is the planned entry point for consolidating many
+    projects in the Pro workflow and a phone app.
+11. **Opt-out, not ask-and-allow.** `agents.openItems.enabled` (default on)
+    removes the tool.
+
+Model for all of it: the chat's task list (`update_plan`), which works because
+the agent restates the whole list as part of its work and it dies with the chat.
+
+## The page
+
+Wide windows: a left column (460 to 520 px) with Open, Running, To do and
+Recent, and Outputs as a grid on the right. Narrow panes: one column in that
+order. The header keeps the workspace name, the branch chip and the compute
+chip.
+
+| Section | Rows | Source |
+|---|---|---|
+| Open | Permissions and questions (answered in place, as before), wake requests, agents' open items, the knowledge plugin's asks | roster, chat pool, comms store, Knowledge |
+| Running | Each live agent: name, task progress, its goal when it has one, the step in progress; Slurm jobs; a one-line terminal count | roster (`plan`, `goal`), compute store |
+| To do | The knowledge provider's open to-dos, status words as written | Knowledge |
+| Recent | The newest Timeline groups, one line each, a dot on the unseen ones | Timeline store |
+| Outputs | Recently produced previewable files as tiles | Timeline (`evidence.outputs`) |
+
+Limits that keep it from swamping: Open shows every blocking row and four
+notes, then "N more" in place. Running shows cards for up to three agents and
+rows above that (`dashboard.cardDensity` can pin either), six rows then "N
+more". To do shows three then a link. Recent shows four. Outputs shows nine.
+
+A row is one line, hover or not. An open item expands in place to its
+explanation, a Reply action and the links into the chat.
+
+## Open items
+
+### The tool
+
+`open_items` in the Chimaera MCP, every chat session, pre-allowed like
+`update_plan`. Terminal sessions are refused (no transcript). The call carries
+the whole list; `[]` clears it.
+
+```json
+{"items": [{
+  "id": "batch-correction",
+  "question": "Which batch correction?",
+  "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors.",
+  "pick": "Harmony",
+  "because": "It keeps the rare populations apart and runs on CPU in minutes.",
+  "otherwise": "scVI mixes better, but needs a GPU job of about two hours."
+}]}
+```
+
+- At most 5 items. `id` up to 40 characters; `question` 120; `pick` 80; `why`,
+  `because`, `otherwise` 240 each. `otherwise` is optional; the rest are
+  required and non-empty.
+- `id` is the agent's own stable name for the item. The same `id` in the next
+  call is the same item.
+- The daemon stamps `raised_ms` when an `id` first appears and `updated_ms`
+  when its text changes. A call that changes nothing journals nothing.
+
+### The wire
+
+- Chat journal event, daemon-authored through `annotate`:
+  `{"type":"open_items","items":[{id, question, why, pick, because, otherwise?, raised_ms, updated_ms}]}`.
+- Roster: a chat row gains `open_items` (the same objects; absent when empty)
+  and `plan` (`{done, total, current?}`; absent without a plan). Both fold from
+  journal events into `ChatInfo`, are seeded again after a daemon restart, and
+  clear when the chat exits.
+- Timeline: an episode's `evidence` gains `outputs`, at most 12
+  workspace-relative paths (below).
+
+All three are additive. The wire fixtures change in the same PR.
+
+### In the chat
+
+- A pinned **Open** card above the composer, built like the Tasks card. One
+  line per item: the question and the pick. It joins the folded work strip as
+  its own kind.
+- The transcript gets a quiet line where an item is raised ("Left open ·
+  …") and where its text changes ("Updated · …"). The tool call itself draws no
+  row.
+- **Reply** quotes the question into the composer. The links scroll the
+  transcript to those lines; when the line has been trimmed from a very long
+  chat, the link says so.
+
+## Outputs
+
+An episode records the files its turn produced that a person looks at or opens:
+figures, HTML reports, PDFs, tables, notebooks, documents. It takes them from
+the turn's edit tools and from paths the turn's commands and prose mention,
+kept only when the file exists and was modified inside the turn (the rule the
+chat's "Written this turn" block already uses). The grid lists the newest
+distinct paths. Keep and remove are per browser profile, like the last-look
+mark.
+
+## The Mastermind
+
+`mastermind.enabled` (daemon scope, default off). Off means: no panel, corner
+icon, shortcut, Quick Open entry or dashboard pill; no Mastermind tier in the
+MCP; workers are not offered a Mastermind to message; a bound Mastermind is
+never woken. Bindings, routes, wire fields and the session filters are
+untouched, so turning it on restores it.
+
+## Not built here
+
+- Starting work from the dashboard (suggested tasks, nested session chats).
+- A project-level list or headline in core.
+- An agent tool that places things on the dashboard.
+- Open items for terminal (TUI) sessions.
