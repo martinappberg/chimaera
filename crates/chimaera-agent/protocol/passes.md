@@ -2149,10 +2149,14 @@ A raw ACP client (initialize with `elicitation.form` → `authenticate oauth-per
 - The usage meter's Compact is offered whenever the agent's own command list has `compact`; it sends `/compact` as typed text, as for Claude.
 - Agent communication steers a message into a busy chat whose driver lists `send_if_running` (`ChatInfo::steers_running`), not only Codex: a busy `agy acp` chat reads another agent's message at its next step instead of after the turn.
 - The standalone agy-acp server (`acp::ANTIGRAVITY`) is deprecated: it keeps working, and new Antigravity features target `agy acp`.
-- Terminal resume and the chat↔terminal switch for Antigravity, on one record and one conversation id, when the chat runs `agy acp` (a chat on the standalone server keeps its own store and is refused). An agy terminal resumes with `--conversation <id>`; a fresh one learns its id from a per-session `--settings` statusLine (the Claude heartbeat's wrapper, with `stack_with_default` when the user has no statusLine of their own). A daemon restart resumes an agy or Codex terminal whose id is known.
+- Terminal resume and the chat↔terminal switch for Antigravity, on one record and one conversation id, when the chat runs `agy acp` (a chat on the standalone server keeps its own store and is refused). An agy terminal resumes with `--conversation <id>`; a fresh one learns its id from a per-session `--settings` statusLine (the Claude heartbeat's wrapper, with `stack_with_default` when the user has no statusLine of their own). A daemon restart resumes an agy terminal whose statusLine reported its conversation (a Codex terminal still retires: it never confirms its thread). `--settings` exists from agy 1.5.0 (absent in 1.3.4), so the session settings go only to an agy at `AGY_CLI_CHAT_MIN` or newer, and the statusLine wrapper posts at once when the conversation id changes, whatever its 2 s throttle says.
 
 ### Not adopted (recorded for later)
 
 - Showing turns taken in an agy terminal in the chat after a switch back: `session/resume` replays nothing, and `session/load`'s replay is discarded at the handshake. The agent remembers them.
 - A goal or schedule card for `agy acp`: neither has a frame of its own (a text marker; a blocking tool call).
 - Nesting a subagent's rows: still no link from the child's calls to its `invoke_subagent` call.
+
+### Gate (Pass 65)
+
+- Live: `CHIMAERA_TEST_AGY_ACP=<managed>/agy/…/bin/agy` (1.5.18) `cargo test -p chimaera-agent --test acp_live antigravity -- --ignored` passed (with its question and steered turns), and so did the Grok 1.0.70 and Cursor 2026.10.22 cases, since the title and usage reads apply to every ACP agent.

@@ -207,7 +207,8 @@ pub(crate) async fn spawn_session(
             } else if agent_kind == AgentKind::Antigravity {
                 // agy has no hooks to wire per session; its statusLine
                 // reports the conversation id (`agents::write_agy_settings`).
-                crate::agents::agy_session_settings(&id, &key, state.port).await
+                crate::agents::agy_session_settings(state, &id, &key, detection.version.as_deref())
+                    .await
             } else {
                 None
             };

@@ -544,9 +544,11 @@ which the free plans still have. Once available, the host's account-specific cat
   chat still receives hooks for context, agent-message delivery and transcript integration.
 - **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
   statusLine command receives JSON that names the conversation (`conversation_id`, empty until
-  the first prompt; agy 1.5.18). Every agy terminal starts with `--settings <file>`
+  the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`
+  arrived in 1.5.0) starts with `--settings <file>`
   (`agents::write_agy_settings`, mode 0600, "settings for this session only, never saved")
-  whose statusLine is the same throttled wrapper Claude's heartbeat uses; the ingest keeps the id
+  whose statusLine is the same throttled wrapper Claude's heartbeat uses — except that a changed
+  conversation id posts at once, inside the 2 s window too; the ingest keeps the id
   as `AgentRecord::native_id` and the context/model fields as the row's `usage`. It follows a
   `/resume` or `/new` inside the TUI. The user's own statusLine (`~/.gemini/antigravity-cli/settings.json`)
   still renders through the wrapper with its other keys; with none, `stack_with_default` keeps

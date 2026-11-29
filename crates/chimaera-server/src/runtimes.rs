@@ -974,8 +974,8 @@ pub(crate) fn claude_user_statusline(settings_path: &Path) -> Option<serde_json:
 /// (`~/.gemini/antigravity-cli/settings.json`, where agy keeps its
 /// `trustedWorkspaces`). A session's `--settings` statusLine replaces it,
 /// so the wrapper runs it in turn (`agents::write_agy_settings`). Blocking.
-pub(crate) fn agy_user_statusline(home: &Path) -> Option<serde_json::Value> {
-    claude_user_statusline(&home.join(".gemini/antigravity-cli/settings.json"))
+pub(crate) fn agy_user_statusline(settings: &Path) -> Option<serde_json::Value> {
+    claude_user_statusline(settings)
 }
 
 /// The statusLine claude itself would resolve for a session at

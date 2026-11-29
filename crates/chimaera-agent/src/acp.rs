@@ -72,8 +72,7 @@ pub const GROK: AcpAdapter = AcpAdapter {
     elicitation: false,
     steers: false,
 };
-/// Google's standalone `agy-acp-server` (`agy_acp_server.par`).
-/// Google's standalone `agy_acp_server.par`. Deprecated: it serves a chat
+/// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
 /// only when the installed agy predates `agy acp` (`AGY_CLI_CHAT_MIN`) or
 /// `agents.agy.chatPath` names it. It keeps working, but new Antigravity
 /// features are built for [`ANTIGRAVITY_CLI`] alone.
@@ -493,7 +492,6 @@ pub struct AcpMapper {
     /// Open non-question forms (`agy acp`): request id → (wire id, form).
     forms: HashMap<String, (Value, crate::elicitation::Elicitation)>,
 }
-/// A context-window reading from `used` of `size` tokens.
 /// A prompt response's `usage` (ACP's unstable `PromptResponse.usage`):
 /// the turn's own tokens, which `agy acp` (1.5.18, Pass 65) and agy-acp
 /// 1.4.5 send. `inputTokens` leaves out the cached reads and writes and
@@ -512,6 +510,7 @@ fn turn_usage(usage: &Value) -> Option<Usage> {
     })
 }
 
+/// A context-window reading from `used` of `size` tokens.
 fn context_usage(used: &Value, size: &Value) -> Option<AgentEvent> {
     let (used, size) = (used.as_u64()?, size.as_u64()?);
     (size > 0).then(|| AgentEvent::ContextUsage {

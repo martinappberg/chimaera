@@ -107,6 +107,16 @@ impl AgentKind {
         matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
     }
 
+    /// Whether this agent's terminal tells the daemon which conversation it
+    /// is on, and keeps telling it after the user moves to another inside
+    /// the TUI: Claude through its hooks' transcript path, Antigravity
+    /// through its statusLine's `conversation_id`. A Codex TUI reports
+    /// nothing, so a handle the daemon holds for it (the id it was resumed
+    /// from) may be stale after an in-TUI `/new` or `/resume`.
+    pub(crate) fn terminal_reports_conversation(self) -> bool {
+        matches!(self, Self::Claude | Self::Antigravity)
+    }
+
     /// Whether this agent's terminal and a chat run by `chat_bin` keep one
     /// conversation store, so one native id moves between the two surfaces
     /// (the view switch, a terminal resuming a chat's conversation). Claude

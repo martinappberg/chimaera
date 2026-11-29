@@ -921,7 +921,10 @@ async fn switch_to_pty(
         (None, AgentKind::Antigravity) => {
             let key = crate::lock(&state.agents).get(id).map(|r| r.key.clone());
             match key {
-                Some(key) => crate::agents::agy_session_settings(id, &key, state.port).await,
+                Some(key) => {
+                    crate::agents::agy_session_settings(state, id, &key, recipe.version.as_deref())
+                        .await
+                }
                 None => None,
             }
         }
@@ -985,9 +988,12 @@ async fn switch_to_pty(
             // The terminal resumed this conversation: its durable handle for
             // the next switch back and the restart ledger, until the agent
             // reports a newer one (hooks, agy's statusLine).
+            // An id the agent reported earlier names an older surface's
+            // conversation; drop it so this handle is the one a resume reads.
             if let Some(native) = &successor_recipe.resume {
                 if let Some(record) = crate::lock(&state.agents).get_mut(id) {
                     record.resumed_from = Some(native.clone());
+                    record.native_id = None;
                 }
             }
             crate::lock(&state.chat_recipes).insert(id.to_string(), successor_recipe);
@@ -1587,6 +1593,16 @@ pub(crate) async fn switch_view(
             "only agent sessions can switch views".to_string(),
         );
     };
+    // Serialize before the first await below (judging a terminal's switch
+    // may detect the agent). Acquiring later allowed a fast competing
+    // switch/rewind to complete while this request still held a stale
+    // snapshot of the old surface.
+    let Some(_switch_guard) = ChatSwitchGuard::acquire(&state, &id, &body.ui) else {
+        return err(
+            StatusCode::CONFLICT,
+            "a view switch or rewind is already in progress for this session".to_string(),
+        );
+    };
     if !relaunch {
         // A live chat is judged by the server it runs; a terminal by the
         // chat a switch would start now (settings or the agent may have
@@ -1654,16 +1670,6 @@ pub(crate) async fn switch_view(
     // A session started in a worktree respawns there, where its transcript is.
     let workspace_root = session_root(&state, &id).unwrap_or_else(|| ws_root.clone());
 
-    // Serialize before the first await below. Acquiring after transcript
-    // validation allowed a fast competing switch/rewind to complete while
-    // this request still held a stale snapshot of the old surface.
-    let Some(_switch_guard) = ChatSwitchGuard::acquire(&state, &id, &body.ui) else {
-        return err(
-            StatusCode::CONFLICT,
-            "a view switch or rewind is already in progress for this session".to_string(),
-        );
-    };
-
     // The resume handle: chat side knows its native id from Init; TUI side
     // prefers the transcript path hooks report, then falls back to the durable
     // handle it was itself resumed from. The fallback matters immediately
@@ -1690,8 +1696,9 @@ pub(crate) async fn switch_view(
             // A relaunch of a conversation that never had a prompt starts
             // fresh under the same id: Cursor's `session/load` of an empty
             // session answers "Invalid params" (seen live), and there is
-            // nothing to resume anyway.
-            .filter(|_| !relaunch || record.first_prompt.is_some())
+            // nothing to resume anyway. A conversation an agy terminal
+            // reported has had one there, with no prompt hook to say so.
+            .filter(|_| !relaunch || record.first_prompt.is_some() || record.native_id.is_some())
     } else {
         terminal_resume_handle(&record)
     };
@@ -3455,6 +3462,7 @@ async fn cleanup_failed_fork_seed(
         paths.push(path);
         let script = crate::agents::statusline_script_path(id);
         paths.push(script.with_extension("stamp"));
+        paths.push(script.with_extension("conv"));
         paths.push(script);
         paths.push(crate::agents::statusline_header_path(id));
     }
