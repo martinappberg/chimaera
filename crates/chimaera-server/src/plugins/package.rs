@@ -61,16 +61,18 @@
 //!   resolved) and compared ASCII-case-insensitively against
 //!   `MACRO_MARKERS`, and a relationship `Type` against `STRICT_MARKER`. A
 //!   part named `vbaProject.bin` is refused by name as well.
-//! - **No new active content** (API 0.6, `active.rs`): a write that adds,
-//!   beyond what the package it starts from already had, an embedded (OLE)
-//!   object or control, an external relationship other than an http or
-//!   https hyperlink, a web hyperlink used as a picture, media or data
-//!   source, an action other than navigating the show
-//!   (`ppaction://program`, `ppaction://macro`, `hlinkfile`, `hlinkpres`,
-//!   unknown ones), or a DDE field is refused, naming what it added. Counted on parsed, decoded XML
-//!   of every part the write touches, old and new versions, after the parts
-//!   are opened and before the temp exists. A template from the plugin's
-//!   output folder has no baseline: everything active in it counts.
+//! - **No new active content** (API 0.6, `active.rs`): a write is refused,
+//!   naming what it added, when a part it writes can do something the
+//!   package it starts from can do nowhere: embed an object or control (by
+//!   relationship type and payload bytes), link outside the package other
+//!   than by an http or https hyperlink, use a web hyperlink as a picture,
+//!   media or data source, act other than by navigating the show
+//!   (`ppaction://program`, `macro`, `hlinkfile`, `hlinkpres`, unknown
+//!   ones), or hold a DDE field. A repeat of what the deck already does (a
+//!   duplicated slide, with its own copy of a payload) is written, and a
+//!   chart may bring its own macro-free data workbook. Judged on parsed,
+//!   decoded XML after the parts are opened and before the temp exists. A
+//!   template from the plugin's output folder has no baseline.
 //! - **Caps.** The package ≤ `fs::MAX_PACKAGE_BYTES` from either origin
 //!   (workspace or output folder), and so is the package plus every new
 //!   part's bytes, summed from `fstat` before anything is deflated; ≤
@@ -105,9 +107,9 @@
 //! **What this does not protect against.**
 //!
 //! - Refusing new active content is not a proof that a deck is inert
-//!   (`active.rs` lists what it does not catch). Active content the file
-//!   already had may stay and be edited around (Office asks before it uses
-//!   each); an allowed web link can point anywhere; kinds the scan does not
+//!   (`active.rs` lists what it does not catch). What the file could
+//!   already do may stay, move and be repeated anywhere (Office asks before
+//!   it uses each); an allowed web link can point anywhere; kinds the scan does not
 //!   know (Office add-ins, fields other than DDE, types Office adds later)
 //!   and parts that are not XML (pictures, media, fonts) are not judged.
 //! - A plugin that may only write learns things about files it can't read:

@@ -647,6 +647,120 @@ async fn a_write_may_not_add_active_content() {
     assert!(!root.join("talks/themed.pptx").exists());
 }
 
+/// A zip of `parts`, as a small workbook is.
+fn zip_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in parts {
+        out.start_file(
+            *name,
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+        out.write_all(bytes).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// A chart's data workbook, plain, with `extra` parts.
+fn workbook(extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let types = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
+    let root = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+    );
+    let mut parts: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", types),
+        ("_rels/.rels", root.as_bytes()),
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>"#,
+        ),
+    ];
+    parts.extend_from_slice(extra);
+    zip_of(&parts)
+}
+
+/// API 0.6 through the real component: a chart may bring its own
+/// macro-free data workbook (one with a macro project is refused), and a
+/// slide holding an embedded object may be duplicated with its own copy of
+/// the payload (a changed copy is refused).
+#[tokio::test]
+async fn a_chart_may_bring_its_workbook_and_a_slide_may_be_repeated() {
+    let (state, ws, root) = package_workspace("pkg-chart").await;
+    let before = deck();
+    let types = String::from_utf8(part(&before, "[Content_Types].xml"))
+        .unwrap()
+        .replacen(
+            "</Types>",
+            r#"<Override PartName="/ppt/charts/chart9.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>"#,
+            1,
+        );
+    let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart/><c:externalData r:id="rId1"/></c:chartSpace>"#;
+    let chart_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/package" Target="../embeddings/Microsoft_Excel_Worksheet9.xlsx"/></Relationships>"#
+    );
+    let edit = |book: &str| {
+        json!({
+            "target": "talks/a.pptx",
+            "expect": sha(&before),
+            "replace": {"[Content_Types].xml": types},
+            "add": {"ppt/charts/chart9.xml": chart, "ppt/charts/_rels/chart9.xml.rels": chart_rels},
+            "add_file": {"ppt/embeddings/Microsoft_Excel_Worksheet9.xlsx": book},
+        })
+    };
+    std::fs::write(
+        root.join("macro.xlsx"),
+        workbook(&[("xl/vbaProject.bin", b"x")]),
+    )
+    .unwrap();
+    let why = refused(&state, &ws, "pkg_write", edit("macro.xlsx")).await;
+    assert!(
+        why.contains("the workbook embedded for chart ppt/charts/chart9.xml holds a macro project"),
+        "{why}"
+    );
+    assert_eq!(std::fs::read(root.join("talks/a.pptx")).unwrap(), before);
+    std::fs::write(root.join("plain.xlsx"), workbook(&[])).unwrap();
+    let written = ok(&state, &ws, "pkg_write", edit("plain.xlsx")).await;
+    let after = std::fs::read(root.join("talks/a.pptx")).unwrap();
+    assert_eq!(written, json!({"written": sha(&after)}));
+    assert_eq!(
+        part(&after, "ppt/embeddings/Microsoft_Excel_Worksheet9.xlsx"),
+        workbook(&[])
+    );
+
+    // A slide with an embedded object, duplicated with its own payload.
+    let parts = ole_parts();
+    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let holding = deck_with(&refs);
+    std::fs::write(root.join("talks/ole.pptx"), &holding).unwrap();
+    let slide = String::from_utf8(parts[0].1.clone()).unwrap();
+    let rels = String::from_utf8(parts[1].1.clone())
+        .unwrap()
+        .replace("oleObject1.bin", "oleObject2.bin");
+    let duplicate = |payload: &str| {
+        json!({
+            "target": "talks/ole.pptx",
+            "expect": sha(&holding),
+            "add": {"ppt/slides/slide10.xml": slide, "ppt/slides/_rels/slide10.xml.rels": rels},
+            "add_file": {"ppt/embeddings/oleObject2.bin": payload},
+        })
+    };
+    let mut changed = parts[2].1.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(root.join("changed.bin"), &changed).unwrap();
+    let why = refused(&state, &ws, "pkg_write", duplicate("changed.bin")).await;
+    assert!(
+        why.contains("an embedded object or control (oleobject relationship in ppt/slides/_rels/slide10.xml.rels"),
+        "{why}"
+    );
+    assert_eq!(std::fs::read(root.join("talks/ole.pptx")).unwrap(), holding);
+    std::fs::write(root.join("copy.bin"), &parts[2].1).unwrap();
+    let written = ok(&state, &ws, "pkg_write", duplicate("copy.bin")).await;
+    let after = std::fs::read(root.join("talks/ole.pptx")).unwrap();
+    assert_eq!(written, json!({"written": sha(&after)}));
+}
+
 /// A plugin built against API 0.4 keeps running beside 0.5, through the
 /// frozen world's own bindings; `hold-ended` is 0.5's, so a 0.4 manifest
 /// can't declare it.

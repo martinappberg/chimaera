@@ -297,8 +297,14 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
             rel.display()
         ));
     }
+    // Past the end there is nothing to read. Asked of the file's own
+    // length, never of a seek: Linux answers EINVAL to a read at an offset
+    // beyond what the filesystem can address, where macOS answers nothing.
+    if offset >= meta.len() {
+        return Ok(Vec::new());
+    }
     file.seek(SeekFrom::Start(offset)).map_err(io)?;
-    let left = meta.len().saturating_sub(offset);
+    let left = meta.len() - offset;
     let mut bytes = Vec::with_capacity(cap.min(left as usize));
     file.take(cap as u64).read_to_end(&mut bytes).map_err(io)?;
     Ok(bytes)
@@ -411,6 +417,7 @@ mod tests {
         // Past the end: nothing, not an error.
         assert_eq!(read_path(&t, "index.json", 10, 4).unwrap(), b"");
         assert_eq!(read_path(&t, "index.json", u64::MAX / 2, 4).unwrap(), b"");
+        assert_eq!(read_path(&t, "index.json", u64::MAX, 4).unwrap(), b"");
         // A folder, a missing file, the record: refused.
         assert!(read_path(&t, "svg", 0, 4)
             .unwrap_err()

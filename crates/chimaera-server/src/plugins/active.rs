@@ -1,56 +1,81 @@
 //! Active content a `package-write` may not add (API 0.6): embedded (OLE)
 //! objects and controls, external relationships other than web links,
-//! run-program, macro and file actions, and DDE fields. Content the file
-//! already had may stay; an edit that keeps it, moves it between parts or
-//! removes it is written. `package.rs` calls [`refuse_added`] after the
-//! edit's parts are opened and before the temp file is made, so a refusal
-//! leaves nothing behind and never touches the target.
+//! run-program, macro and file actions, and DDE fields. What the starting
+//! package can already do may stay, move or be repeated; something new is
+//! refused. `package.rs` calls [`refuse_added`] after the edit's parts are
+//! opened and before the temp file is made, so a refusal leaves nothing
+//! behind and never touches the target.
 //!
-//! **How it counts.** Every part the write touches is scanned twice: the old
-//! version (replaced or removed) and the new one (replaced or added). Each
-//! scan yields a multiset of keys; the write is refused when any key occurs
-//! more often in the new versions than in the old ones. Untouched parts are
-//! byte-identical in the output, so they cancel. A template from the
-//! plugin's own output folder ([`Baseline::Empty`]) has no baseline: every
-//! part of it counts as new. A `source` in the workspace is the baseline for
-//! a write made from it, as the target is for an edit in place.
+//! **The rule: what the deck can do, not how many times.** Each kind below
+//! is a key. The write is refused when a part it writes (replaced or added,
+//! or every part of a template with no baseline) holds a key that the
+//! starting package holds nowhere: not in any of its XML and `.rels` parts,
+//! touched or not. A duplicated slide that repeats the original's file link,
+//! linked picture, action or embedded object (even with its own copy of the
+//! payload) adds nothing the deck could not do already. Until PR #425 the
+//! rule was a count over the touched parts (more occurrences in the new
+//! versions than in the old ones was refused), which refused such a
+//! duplicate. The starting package is the target for an edit in place and
+//! a workspace `source` for a write made from it; a template from the
+//! plugin's own output folder ([`Baseline::Empty`]) has none, so everything
+//! active in it counts as added.
 //!
-//! | Kind | What counts (key) | Allowed |
+//! | Kind | Key: what makes two the same | Allowed when new |
 //! |---|---|---|
-//! | Embedded object or control | A relationship in a `.rels` part whose `Type` ends in `oleObject`, `package`, `control` or `activeXControlBinary` (key: type and resolved target); an element named `oleObj`, `control` or `OLEObject` (key: its name) | Kept, moved, removed |
-//! | Embedded object's contents | An added or replaced part that an internal OLE relationship of the new package targets, whose bytes differ from the old part of that name (or that had none) | The same bytes written back |
-//! | External relationship | `TargetMode` other than `Internal` (trimmed, any case), or a `Target` with a URI scheme or starting with `//` or `\` (key: type and target) | A `hyperlink` relationship to `http://` or `https://` |
-//! | Web address used as a source | A reference to an external http(s) `hyperlink` relationship from any element other than `hlinkClick`, `hlinkHover` or `hlinkMouseOver`: any attribute of the relationship's source part whose value is its `Id` (key: the target) | References from those three; an `Id` nothing refers to |
-//! | Action | Any attribute named `action` (`hlinkClick`, `hlinkHover`, `hlinkMouseOver`, …) not in the allowlist (key: the value, trimmed, lower case); an animation `cmd` of type `verb`, which opens an embedded object | Empty, or `ppaction://` with the verb `hlinksldjump`, `hlinkshowjump`, `customshow`, `noaction` or `media` |
-//! | DDE field | A `fldSimple` `instr`, or the `instrText` runs of a field joined between its `fldChar` begin and separate (or end), whose first word is `DDE` or `DDEAUTO` (key: the instruction) | None |
+//! | Embedded object or control | A relationship of an internal target in a `.rels` part whose `Type` ends in `oleObject`, `package`, `control` or `activeXControlBinary`: its type and the sha256 of the bytes it targets (its own copy under a new name is the same; changed bytes are not). A payload replaced under a relationship the write did not touch is judged the same way. A dangling one (no such part) does nothing and is not counted | A chart's own data workbook (below) |
+//! | Placing element | An element named `oleObj`, `control` or `OLEObject`: its name | — |
+//! | External relationship | `TargetMode` other than `Internal` (trimmed, any case), or a `Target` with a URI scheme or starting with `//` or `\`: its type, its target and its target mode | A `hyperlink` relationship to `http://` or `https://` |
+//! | Web address used as a source | A reference to an external http(s) `hyperlink` relationship from any element but `hlinkClick`, `hlinkHover` or `hlinkMouseOver` (any attribute of its source part whose value is its `Id`): the address | References from those three; an `Id` nothing refers to |
+//! | Action | An attribute named `action` on any element: its value, trimmed, lower case. An animation `cmd` of type `verb` (opens an embedded object): its `cmd` | Empty, or `ppaction://` with the verb `hlinksldjump`, `hlinkshowjump`, `customshow`, `noaction` or `media` |
+//! | DDE field | A `fldSimple` `instr`, the `instrText` runs of a field (from its `fldChar` begin to its separate or end) whose first word is `DDE` or `DDEAUTO`, or a formula (`f`) holding `|`: the instruction | None |
+//!
+//! The placing elements are keyed by their name only: an element alone gives
+//! the deck nothing without the relationship and payload it names, and
+//! those are judged on their own, so a deck that already places an object
+//! may place another (whose relationship must then be a repeat or a chart's
+//! workbook); a deck that places none can't start. The animation verb is
+//! keyed by its command alone for the same reason: it acts on an object
+//! whose own relationship is judged.
 //!
 //! `mailto:`, `file:`, `javascript:`, UNC and drive paths are external
-//! relationships like any other non-web scheme: refused when new. The
-//! actions `ppaction://hlinkfile` (open a file) and `ppaction://hlinkpres`
-//! (open another presentation) are counted too, whatever their relationship
-//! says: a relative "internal" target can name a file beside the deck.
+//! relationships like any other non-web scheme. `ppaction://hlinkfile` and
+//! `ppaction://hlinkpres` (open a file, another presentation) are actions
+//! like `program` and `macro`: a relative "internal" target can name a file
+//! beside the deck.
 //!
-//! **Web addresses used as sources.** An http(s) `hyperlink` relationship is
-//! meant for a click. Whether PowerPoint checks a relationship's type before
-//! it fetches a picture (`a:blip r:link`), media (`a:videoFile`,
-//! `p14:media`) or data (`c:externalData`) through its `Id` was not
-//! measured, so a web hyperlink is allowed only where every reference to its
-//! `Id` in its source part (the part its `.rels` belongs to) is on a link
-//! element. Each other reference is counted, in the old and new versions of
-//! every source part that the write touches or whose `.rels` it touches, so
-//! a relationship added by one write and referenced by a later one is
-//! counted at the later write. A new source part version that can't be
-//! scanned counts every web hyperlink of its `.rels` as used. `Id`s are
-//! compared trimmed and in lower case, against every attribute, which counts
-//! more than Office would act on.
+//! **A chart may bring its data workbook.** A new embedded package is not
+//! counted when all of these hold: its relationship's type ends in `package`;
+//! the part its `.rels` belongs to is a chart by the new package's
+//! `[Content_Types].xml` (`CHART_TYPES`), not by its name; the chart's
+//! `externalData` refers to that relationship's `Id`; and the target is a
+//! macro-free workbook by its own content ([`judge_workbook`]): a zip
+//! whose content types name the plain spreadsheet main part and nothing in
+//! `WORKBOOK_TYPES` (macro-enabled, binary, add-in, macro and dialog sheets,
+//! ActiveX, OLE objects, form controls, external links, connections, query
+//! tables), no part with `vbaProject` in its name in any case, and in its
+//! parts nothing in `WORKBOOK_ELEMENTS` (external references, DDE and OLE
+//! links, connections, web queries, query tables, XML data bindings), no
+//! relationship of a type in `WORKBOOK_RELS`, no external target, no web
+//! link, no embedded object or control, no action and no DDE formula. Its
+//! file name decides nothing. Every other embedded package is refused.
+//!
+//! **Web addresses used as sources.** Whether PowerPoint checks a
+//! relationship's type before it fetches a picture (`a:blip r:link`), media
+//! (`a:videoFile`, `p14:media`) or data (`c:externalData`) through its `Id`
+//! was not measured, so a web hyperlink is allowed only where every
+//! reference to its `Id` in its source part (the part its `.rels` belongs
+//! to) is on a link element. The new side is read for every source part the
+//! write touches or whose `.rels` it touches; a new source part version
+//! that can't be scanned counts every web hyperlink of its `.rels` as used.
+//! `Id`s are compared trimmed and in lower case, against every attribute.
 //!
 //! **How it reads.** Parsed and decoded XML only, never a byte or substring
-//! scan: UTF-8 (with or without a BOM) and UTF-16 LE and BE (by BOM, or by
-//! the NUL of an ASCII first character) are decoded; a declared encoding
-//! that does not match the bytes, any other encoding, XML other than 1.0, a
-//! NUL, a DOCTYPE, an undeclared entity or malformed XML makes a part
-//! unscannable. Attribute values are read entity-decoded and normalized as
-//! XML 1.0 says (`&#112;paction://program` is `ppaction://program`).
+//! scan of raw bytes: UTF-8 (with or without a BOM) and UTF-16 LE and BE (by
+//! BOM, or by the NUL of an ASCII first character) are decoded; a declared
+//! encoding that does not match the bytes, any other encoding, XML other
+//! than 1.0, a NUL, a DOCTYPE, an undeclared entity or malformed XML makes a
+//! part unscannable. Attribute values are read entity-decoded and normalized
+//! as XML 1.0 says (`&#112;paction://program` is `ppaction://program`).
 //! Elements and attributes are matched by local name, ASCII-case-
 //! insensitively, whatever their prefix or namespace, and every branch of
 //! `mc:AlternateContent` is walked. Part names and relationship targets are
@@ -58,28 +83,42 @@
 //! part's source folder) and compared in lower case, so `slide1.xml.%72els`
 //! is a `.rels` part. A part is scanned when its decoded name ends in
 //! `.xml`, `.rels` or `.vml`, or when its first bytes look like XML (a BOM,
-//! or `<` after whitespace and NULs), since Office reads a part by its
-//! declared content type, not its name.
+//! or `<` after whitespace and NULs): Office reads a part by its declared
+//! content type, not its name.
 //!
-//! **Errs toward refusing.** A new part that can't be scanned is refused; an
-//! old one contributes nothing (so it can only make the check stricter). An
-//! untouched `.rels` part that can't be scanned refuses any write that adds
-//! or replaces a part, since a payload under it could not be judged.
-//! Matching by local name in any namespace, counting both branches, and
-//! counting unknown actions all count more than Office would act on.
+//! **Errs toward refusing.** A part the write writes that can't be scanned
+//! is refused. A part of the starting package that can't be read, scanned
+//! or hashed within the budgets is simply not in the baseline, so the check
+//! only gets stricter. An untouched `.rels` part that can't be read refuses
+//! any write that adds or replaces a part, since a payload under it could
+//! not be judged.
 //!
-//! **Bounded.** At most `PART_SCAN_MAX` bytes per scanned part and
-//! `ELEMENTS_MAX` elements in it, `SCAN_TOTAL_MAX` bytes read in all for one
-//! write (old and new versions, the untouched `.rels` parts, source parts
-//! read for web references, payload comparisons). The scan runs inside the
-//! write's blocking work, one part at a time. A key holds a value's sha256
-//! (what keys are compared on, so two values never share one) and its first
-//! `CLIPPED` characters (what a refusal shows), never the whole value; a
-//! scan and a tally hold at most `KEYS_MAX` distinct keys each (a new part
-//! or write past that is refused; an old one past it keeps what it had,
-//! which only makes the check stricter). So the keys alive at once (two
-//! tallies and one scan) stay under about 14 MiB even of 4-byte
-//! characters, beside one part and its decoded copy.
+//! **Bounded.** Per scanned part at most `PART_SCAN_MAX` bytes and
+//! `ELEMENTS_MAX` elements. The parts a write writes (and the source parts
+//! and workbooks read to judge them) share `SCAN_TOTAL_MAX`; past it the
+//! write is refused. The starting package is read only when the write holds
+//! something that could be new, `.rels` parts first, at most `BASE_SCAN_MAX`
+//! bytes of XML; past it the rest is not in the baseline. Payloads are
+//! hashed streaming, `HASH_CHUNK` at a time (never whole in memory): one of
+//! more than `PAYLOAD_HASH_MAX` bytes is not hashed, and all hashing in one
+//! write inflates at most `HASH_BUDGET` bytes (an old part is re-inflated
+//! from its start for each chunk); an unhashed old payload is not in the
+//! baseline and an unhashed new one is never a repeat. A chart's workbook is
+//! read whole only up to `WORKBOOK_MAX` bytes, with at most
+//! `WORKBOOK_PARTS_MAX` entries, `WORKBOOK_INFLATED_MAX` bytes inflated in
+//! all and `WORKBOOK_XML_MAX` bytes of its XML scanned; past any, refused.
+//! A key holds a value's sha256 (what keys are compared on, so two values
+//! never share one) and its first `CLIPPED` characters (what a refusal
+//! shows). A scan, the write's keys and the baseline each hold at most
+//! `KEYS_MAX` distinct keys, the relationships kept per write at most
+//! `KEYS_MAX` embeds and web links with targets of at most `TARGET_KEY_MAX`
+//! bytes (a longer one is never a repeat); past it a scan of a written part
+//! or the write is refused and the baseline keeps what it had. So keys and
+//! kept relationships stay under about 45 MiB in the worst case (4-byte
+//! characters in every clip, the longest kept names at every cap; a few
+//! KiB in a real deck), beside one part, its decoded copy, one hash chunk,
+//! one workbook, and a few copies of the package's part names (which
+//! `zip_splice` bounds with its 16 MiB central directory).
 //!
 //! **What this does not catch.** It refuses the known ways to add active
 //! content; it is not a proof that a deck is inert.
@@ -89,9 +128,11 @@
 //!   adds later, fields other than `DDE` / `DDEAUTO` (`INCLUDETEXT`,
 //!   `INCLUDEPICTURE`, `LINK`), and a DDE field name built from a nested
 //!   field's result.
-//! - Changes inside active content the file already had: a kept object's
-//!   `progId` or verb, a kept action moved to another shape, the bytes inside
-//!   an embedded package the write does not replace.
+//! - What the deck could already do, anywhere: a write may repeat it in any
+//!   part, attach a repeated action or object to any shape, and use a kept
+//!   object's `progId` or verb differently. A payload's bytes are compared
+//!   whole; what is inside an embedded package the deck already had is not
+//!   read.
 //! - Relative to the file a write starts from: a workspace `source` is the
 //!   baseline for a write made from it, so a plugin that may read files can
 //!   carry active content from one deck in the workspace into a new file.
@@ -99,7 +140,10 @@
 //! - Parts that do not look like XML are not read: pictures, media and fonts
 //!   added as ordinary parts (a file crafted to exploit a parser), and what
 //!   `[Content_Types].xml` declares a part to be (beyond the macro and Strict
-//!   checks in `package.rs`).
+//!   checks in `package.rs`, and the chart check above).
+//! - A chart's workbook is judged by the lists above; a formula in it is
+//!   judged only for DDE (`|`), and a workbook can still hold ordinary
+//!   formulas, defined names and hidden sheets.
 //! - Allowed links still go somewhere: an http or https hyperlink can point
 //!   anywhere, and a slide jump, a custom show or media playback stays
 //!   allowed. Office follows a hyperlink only on a click. A web hyperlink in
@@ -110,19 +154,41 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use crate::fs::zip_splice::{self, Archive};
 
 /// Bytes of one part read to be scanned. A real slide is well under 1 MiB.
 pub(super) const PART_SCAN_MAX: usize = 16 << 20;
-/// Bytes read for scanning in one write, every part together.
+/// Bytes scanned for what a write writes, every part together.
 pub(super) const SCAN_TOTAL_MAX: usize = 64 << 20;
+/// Bytes of the starting package's XML read for its baseline.
+pub(super) const BASE_SCAN_MAX: usize = 64 << 20;
 /// Elements one scanned part may hold.
 pub(super) const ELEMENTS_MAX: usize = 262_144;
-/// Distinct keys one scan, and one side of a write, may hold: a real deck
-/// has a handful of links, actions and objects that count.
+/// Distinct keys one scan, a write and a baseline may hold each: a real
+/// deck has a handful of links, actions and objects that count.
 pub(super) const KEYS_MAX: usize = 4096;
+/// A payload larger than this is not hashed.
+pub(super) const PAYLOAD_HASH_MAX: u64 = 64 << 20;
+/// Bytes inflated in all to hash payloads in one write.
+pub(super) const HASH_BUDGET: u64 = 512 << 20;
+/// Bytes of a payload hashed at a time.
+const HASH_CHUNK: usize = 8 << 20;
+/// A chart's data workbook, as stored in the deck.
+pub(super) const WORKBOOK_MAX: usize = 16 << 20;
+/// Entries a chart's data workbook may have.
+pub(super) const WORKBOOK_PARTS_MAX: usize = 1024;
+/// Bytes a chart's data workbook may inflate to, every entry together.
+pub(super) const WORKBOOK_INFLATED_MAX: u64 = 64 << 20;
+/// Bytes of a chart's data workbook's XML scanned.
+pub(super) const WORKBOOK_XML_MAX: usize = 16 << 20;
+/// A relationship target kept to find its part: a longer one is never a
+/// repeat.
+const TARGET_KEY_MAX: usize = 1024;
+/// `Id`s kept per relationship (more under other prefixes are ignored for
+/// the chart check, which then only refuses more).
+const IDS_KEPT: usize = 4;
 /// Bytes looked at to tell whether a part is XML.
 const SNIFF: usize = 4096;
 /// Added items named in a refusal.
@@ -131,20 +197,38 @@ const ITEMS_NAMED: usize = 3;
 const SHOWN_MAX: usize = 80;
 /// A value kept beside its hash, in characters.
 const CLIPPED: usize = 120;
+/// The content types part, as a part key.
+const CONTENT_TYPES: &str = "[content_types].xml";
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     part: usize,
     total: usize,
+    base: usize,
     elements: usize,
     keys: usize,
+    payload: u64,
+    hash: u64,
+    chunk: usize,
+    workbook: usize,
+    workbook_parts: usize,
+    workbook_inflated: u64,
+    workbook_xml: usize,
 }
 
 const LIMITS: Limits = Limits {
     part: PART_SCAN_MAX,
     total: SCAN_TOTAL_MAX,
+    base: BASE_SCAN_MAX,
     elements: ELEMENTS_MAX,
     keys: KEYS_MAX,
+    payload: PAYLOAD_HASH_MAX,
+    hash: HASH_BUDGET,
+    chunk: HASH_CHUNK,
+    workbook: WORKBOOK_MAX,
+    workbook_parts: WORKBOOK_PARTS_MAX,
+    workbook_inflated: WORKBOOK_INFLATED_MAX,
+    workbook_xml: WORKBOOK_XML_MAX,
 };
 
 /// Relationship types (lower case, by suffix) that embed an object or a
@@ -166,6 +250,64 @@ const NAVIGATION: &[&str] = &[
     "customshow",
     "noaction",
     "media",
+];
+/// Content types (lower case) of a chart part: a chart, and the newer chart
+/// kinds (`cx:chartSpace`).
+const CHART_TYPES: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+    "application/vnd.ms-office.chartex+xml",
+];
+/// The content type a plain workbook's main part has.
+const SHEET_MAIN: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+
+const MACRO: &str = "holds a macro project";
+const MACRO_SHEET: &str = "holds a macro or dialog sheet";
+const LINKS_FILE: &str = "links to another file";
+const FETCHES: &str = "fetches data from a connection or a web query";
+const EMBEDS: &str = "holds an embedded object or control";
+
+/// Content types (decoded, lower case, contained) a chart's workbook may not
+/// declare, and why.
+const WORKBOOK_TYPES: &[(&str, &str)] = &[
+    ("macroenabled", MACRO),
+    ("vbaproject", MACRO),
+    ("macrosheet", MACRO_SHEET),
+    ("dialogsheet", MACRO_SHEET),
+    ("addin", "is an add-in"),
+    ("sheet.binary", "is a binary workbook (.xlsb)"),
+    ("activex", EMBEDS),
+    ("oleobject", EMBEDS),
+    ("controlproperties", EMBEDS),
+    ("externallink", LINKS_FILE),
+    ("connections", FETCHES),
+    ("querytable", FETCHES),
+];
+/// Relationship types (lower case, contained) a chart's workbook may not
+/// hold, and why.
+const WORKBOOK_RELS: &[(&str, &str)] = &[
+    ("vbaproject", MACRO),
+    ("macrosheet", MACRO_SHEET),
+    ("dialogsheet", MACRO_SHEET),
+    ("externallink", LINKS_FILE),
+    ("connections", FETCHES),
+    ("querytable", FETCHES),
+];
+/// Elements (lower-case local names) a chart's workbook may not hold, and
+/// why.
+const WORKBOOK_ELEMENTS: &[(&str, &str)] = &[
+    ("externalreference", LINKS_FILE),
+    ("externalreferences", LINKS_FILE),
+    ("externalbook", LINKS_FILE),
+    ("ddelink", "holds a DDE link"),
+    ("olelink", "holds an OLE link"),
+    ("connection", FETCHES),
+    ("dbpr", FETCHES),
+    ("webpr", FETCHES),
+    ("olappr", FETCHES),
+    ("querytable", FETCHES),
+    ("querytablerefresh", FETCHES),
+    ("databinding", "binds data from another file"),
 ];
 
 /// What the new package is compared against.
@@ -191,9 +333,9 @@ pub(super) enum New<'a> {
 
 type Digest = [u8; 32];
 
-fn digest(text: &str) -> Digest {
+fn digest(bytes: &[u8]) -> Digest {
     use sha2::Digest as _;
-    sha2::Sha256::digest(text.as_bytes()).into()
+    sha2::Sha256::digest(bytes).into()
 }
 
 /// A value in a key: the sha256 of the whole decoded value, which keys are
@@ -208,33 +350,55 @@ struct Val {
 impl Val {
     fn of(text: &str) -> Val {
         Val {
-            hash: digest(text),
+            hash: digest(text.as_bytes()),
             clip: text.chars().take(CLIPPED).collect::<String>().into(),
         }
     }
 }
 
+/// An embedded object's payload: its bytes' sha256, or unknown (too large
+/// or past the budget, never the same as anything).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Payload {
+    Bytes(Digest),
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
-    OleRelationship { ty: Val, target: Val },
-    OleElement(&'static str),
-    OlePayload(Val),
-    External { ty: Val, target: Val },
+    Embed { ty: Val, payload: Payload },
+    Places(&'static str),
+    External { ty: Val, target: Val, mode: Val },
     WebSource(Val),
     Action(Val),
     Verb(Val),
     Dde(Val),
 }
 
-/// One part's keys; the parts its internal OLE relationships target; its
-/// external web hyperlinks (by `Id`); and which watched `Id`s it references
-/// from elements other than links. Each holds at most `cap` entries.
+/// An internal relationship of an embedding type.
+#[derive(Debug, Clone)]
+struct Embed {
+    ty: Val,
+    /// Its type ends in `package` (a chart's workbook may be one).
+    package: bool,
+    /// The part key it reaches; None when longer than `TARGET_KEY_MAX`.
+    target: Option<String>,
+    /// Its `Id`s (trimmed, lower case, hashed).
+    ids: Vec<Digest>,
+}
+
+/// One part's keys; its embedding relationships, external web hyperlinks
+/// (by `Id`) and `externalData` references; which watched `Id`s it
+/// references from elements other than links; and the workbook-only
+/// findings. Each holds at most `cap` entries (`full` past it).
 #[derive(Debug, Default)]
 struct Scan {
-    counts: BTreeMap<Key, u32>,
-    ole_targets: BTreeSet<Digest>,
+    keys: BTreeSet<Key>,
+    embeds: Vec<Embed>,
     web_links: BTreeMap<Digest, Val>,
     hits: BTreeSet<Digest>,
+    data_refs: BTreeSet<Digest>,
+    notes: BTreeSet<&'static str>,
     cap: usize,
     full: bool,
 }
@@ -248,10 +412,8 @@ impl Scan {
     }
 
     fn add(&mut self, key: Key) {
-        if let Some(n) = self.counts.get_mut(&key) {
-            *n += 1;
-        } else if self.counts.len() < self.cap {
-            self.counts.insert(key, 1);
+        if self.keys.len() < self.cap || self.keys.contains(&key) {
+            self.keys.insert(key);
         } else {
             self.full = true;
         }
@@ -264,66 +426,9 @@ impl Scan {
     }
 }
 
-/// Keys over several parts, each with the first part it was seen in.
-#[derive(Debug, Default)]
-struct Tally {
-    counts: BTreeMap<Key, (u32, usize)>,
-    parts: Vec<String>,
-    ole_targets: BTreeSet<Digest>,
-    cap: usize,
-    full: bool,
-}
-
-impl Tally {
-    fn new(cap: usize) -> Tally {
-        Tally {
-            cap,
-            ..Tally::default()
-        }
-    }
-
-    fn part(&mut self, part: &str) -> usize {
-        if self.parts.last().map(String::as_str) != Some(part) {
-            self.parts.push(part.to_string());
-        }
-        self.parts.len() - 1
-    }
-
-    fn bump(&mut self, key: Key, n: u32, at: usize) {
-        if let Some(entry) = self.counts.get_mut(&key) {
-            entry.0 += n;
-        } else if self.counts.len() < self.cap {
-            self.counts.insert(key, (n, at));
-        } else {
-            self.full = true;
-        }
-    }
-
-    fn merge(&mut self, part: &str, scan: Scan) {
-        if !scan.counts.is_empty() {
-            let at = self.part(part);
-            for (key, n) in scan.counts {
-                self.bump(key, n, at);
-            }
-        }
-        for target in scan.ole_targets {
-            if self.ole_targets.len() < self.cap {
-                self.ole_targets.insert(target);
-            } else {
-                self.full = true;
-            }
-        }
-    }
-
-    fn add(&mut self, part: &str, key: Key) {
-        let at = self.part(part);
-        self.bump(key, 1, at);
-    }
-}
-
 /// Refused in words when the package `archive` (read through `source`),
-/// edited by `replaced`, `added` and `removed`, holds active content beyond
-/// what `baseline` had. Streams are rewound to their start on every path.
+/// edited by `replaced`, `added` and `removed`, can do something
+/// `baseline` could not. Streams are rewound to their start on every path.
 /// The error says what was added and what a write may add; the caller
 /// prefixes the target.
 pub(super) fn refuse_added<'a, R: Read + Seek>(
@@ -378,16 +483,315 @@ fn cant(part: &str, why: &str) -> String {
     )
 }
 
-/// Which package a part version is read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Old,
-    New,
+fn over(what: &str, limit: usize) -> String {
+    format!("{what} over {} MiB, too large to check", limit >> 20)
 }
 
-/// A part's version as a pair pass reads it: `Ok(None)` when it is not
-/// there or does not look like XML; an empty error is the budget spent.
+/// Where a part of the new package is: one of the edit's parts, or a part
+/// of the starting package.
+#[derive(Debug, Clone, Copy)]
+enum Where {
+    Edit(usize),
+    Old(usize),
+}
+
+/// A part version read for a scan: `Ok(None)` when it does not look like
+/// XML; an empty error is the budget spent.
 type Version = Result<Option<Vec<u8>>, String>;
+
+/// The starting package and the edit, read part by part.
+struct Pkg<'p, 'a, R> {
+    source: &'p mut R,
+    archive: &'p Archive,
+    names: Vec<String>,
+    sizes: Vec<u64>,
+    /// The starting package's parts, by part key.
+    old: BTreeMap<String, usize>,
+    /// The edit's parts, by part key.
+    edited: BTreeMap<String, usize>,
+    /// Removed parts, by part key.
+    gone: BTreeSet<String>,
+    edits: Vec<(&'a str, &'p mut New<'a>)>,
+    limits: Limits,
+    /// Bytes inflated or read to hash payloads so far.
+    hashed: u64,
+    hashes: BTreeMap<usize, Payload>,
+    /// The new package's content types, read once.
+    types: Option<Option<Types>>,
+}
+
+impl<'a, R: Read + Seek> Pkg<'_, 'a, R> {
+    /// A part of the new package.
+    fn locate(&self, key: &str) -> Option<Where> {
+        if let Some(&i) = self.edited.get(key) {
+            return Some(Where::Edit(i));
+        }
+        if self.gone.contains(key) {
+            return None;
+        }
+        self.old.get(key).map(|&i| Where::Old(i))
+    }
+
+    fn name(&self, w: Where) -> String {
+        match w {
+            Where::Edit(i) => self.edits[i].0.to_string(),
+            Where::Old(i) => self.names[i].clone(),
+        }
+    }
+
+    /// A part's bytes when it looks like XML.
+    fn xml(&mut self, w: Where, budget: &mut Budget) -> Version {
+        match w {
+            Where::Edit(i) => {
+                let (name, content) = (self.edits[i].0, &mut *self.edits[i].1);
+                let (head, _) = take(content, SNIFF)?;
+                if !(named_xml(name) || looks_xml(&head)) {
+                    return Ok(None);
+                }
+                let (bytes, more) = take(content, self.limits.part)?;
+                if more {
+                    return Err(over("", self.limits.part).trim_start().to_string());
+                }
+                if !budget.take(bytes.len()) {
+                    return Err(String::new());
+                }
+                Ok(Some(bytes.into_owned()))
+            }
+            Where::Old(i) => {
+                let name = &self.names[i];
+                if !named_xml(name) {
+                    let (head, _) =
+                        zip_splice::read_part(&mut *self.source, self.archive, i, 0, SNIFF)
+                            .map_err(|e| e.to_string())?;
+                    if !looks_xml(&head) {
+                        return Ok(None);
+                    }
+                }
+                if self.sizes[i] > self.limits.part as u64 {
+                    return Err(over("", self.limits.part).trim_start().to_string());
+                }
+                if !budget.take(self.sizes[i] as usize) {
+                    return Err(String::new());
+                }
+                let (bytes, _) =
+                    zip_splice::read_part(&mut *self.source, self.archive, i, 0, self.limits.part)
+                        .map_err(|e| e.to_string())?;
+                Ok(Some(bytes))
+            }
+        }
+    }
+
+    /// A part's bytes whatever they are, at most `max`.
+    fn raw(&mut self, w: Where, max: usize) -> Result<Vec<u8>, String> {
+        let large = || format!("is over the {} MiB a chart's workbook may be", max >> 20);
+        match w {
+            Where::Edit(i) => {
+                let (bytes, more) = take(&mut *self.edits[i].1, max)?;
+                if more {
+                    return Err(large());
+                }
+                Ok(bytes.into_owned())
+            }
+            Where::Old(i) => {
+                if self.sizes[i] > max as u64 {
+                    return Err(large());
+                }
+                zip_splice::read_part(&mut *self.source, self.archive, i, 0, max)
+                    .map(|(bytes, _)| bytes)
+                    .map_err(|e| format!("can't be read ({e})"))
+            }
+        }
+    }
+
+    /// The sha256 of a part's bytes, streamed.
+    fn hash(&mut self, w: Where) -> Payload {
+        use sha2::Digest as _;
+        let limits = self.limits;
+        match w {
+            Where::Edit(i) => match &mut *self.edits[i].1 {
+                New::Bytes(b) => Payload::Bytes(digest(b)),
+                New::Stream(s) => {
+                    let mut hasher = sha2::Sha256::new();
+                    let mut buf = vec![0u8; 64 << 10];
+                    if s.seek(SeekFrom::Start(0)).is_err() {
+                        return Payload::Unknown;
+                    }
+                    loop {
+                        let n = match s.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return Payload::Unknown,
+                        };
+                        self.hashed += n as u64;
+                        if self.hashed > limits.hash {
+                            return Payload::Unknown;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Payload::Bytes(hasher.finalize().into())
+                }
+            },
+            Where::Old(i) => {
+                if let Some(known) = self.hashes.get(&i) {
+                    return *known;
+                }
+                let payload = self.hash_old(i);
+                self.hashes.insert(i, payload);
+                payload
+            }
+        }
+    }
+
+    /// An old part's sha256, `chunk` bytes at a time: each read inflates
+    /// from the part's start, which the budget counts.
+    fn hash_old(&mut self, i: usize) -> Payload {
+        use sha2::Digest as _;
+        let limits = self.limits;
+        if self.sizes[i] > limits.payload {
+            return Payload::Unknown;
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut offset = 0u64;
+        loop {
+            self.hashed += offset + limits.chunk as u64;
+            if self.hashed > limits.hash {
+                return Payload::Unknown;
+            }
+            match zip_splice::read_part(&mut *self.source, self.archive, i, offset, limits.chunk) {
+                Ok((bytes, more)) => {
+                    hasher.update(&bytes);
+                    offset += bytes.len() as u64;
+                    if !more || bytes.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => return Payload::Unknown,
+            }
+        }
+        Payload::Bytes(hasher.finalize().into())
+    }
+
+    /// A part's content type in the new package (lower case).
+    fn new_type(&mut self, key: &str, budget: &mut Budget) -> Option<String> {
+        if self.types.is_none() {
+            let read = self
+                .locate(CONTENT_TYPES)
+                .and_then(|w| self.xml(w, budget).ok().flatten())
+                .and_then(|bytes| content_types(&bytes, self.limits).ok());
+            self.types = Some(read);
+        }
+        self.types
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|t| t.of(key))
+            .map(str::to_string)
+    }
+}
+
+/// Where a key was first found in what the write writes.
+#[derive(Debug)]
+struct Occ {
+    at: Box<str>,
+    detail: Option<Box<str>>,
+}
+
+/// An embedded package the write writes: what the chart check needs.
+#[derive(Debug)]
+struct Use {
+    key: Key,
+    /// The `.rels` part's key; None when longer than `TARGET_KEY_MAX` (then
+    /// no chart's, which only refuses more).
+    rels: Option<String>,
+    ids: Vec<Digest>,
+    target: Option<String>,
+}
+
+/// What the write writes: keys with where each was first found, and every
+/// embedded package (each is judged on its own).
+struct Found {
+    keys: BTreeMap<Key, Occ>,
+    uses: Vec<Use>,
+    cap: usize,
+    full: bool,
+}
+
+impl Found {
+    fn add(&mut self, key: Key, at: &str, detail: Option<&str>) {
+        if self.keys.contains_key(&key) {
+            return;
+        }
+        if self.keys.len() >= self.cap {
+            self.full = true;
+            return;
+        }
+        let clip = |s: &str| s.chars().take(CLIPPED).collect::<String>().into_boxed_str();
+        self.keys.insert(
+            key,
+            Occ {
+                at: clip(at),
+                detail: detail.map(clip),
+            },
+        );
+    }
+
+    /// An embedding relationship of the `.rels` part `rels` (shown as `at`)
+    /// in the new package.
+    fn embed<R: Read + Seek>(&mut self, pkg: &mut Pkg<'_, '_, R>, rels: &str, at: &str, e: Embed) {
+        let payload = match &e.target {
+            None => Payload::Unknown,
+            Some(target) => match pkg.locate(target) {
+                // A relationship to nothing embeds nothing.
+                None => return,
+                Some(w) => pkg.hash(w),
+            },
+        };
+        let key = Key::Embed {
+            ty: e.ty.clone(),
+            payload,
+        };
+        let detail = e
+            .target
+            .as_deref()
+            .unwrap_or("a part with a very long name");
+        self.add(key.clone(), at, Some(detail));
+        if e.package {
+            if self.uses.len() >= self.cap {
+                self.full = true;
+                return;
+            }
+            self.uses.push(Use {
+                key,
+                rels: (rels.len() <= TARGET_KEY_MAX).then(|| rels.to_string()),
+                ids: e.ids,
+                target: e.target,
+            });
+        }
+    }
+}
+
+/// What the starting package can do.
+struct Base {
+    keys: BTreeSet<Key>,
+    cap: usize,
+}
+
+impl Base {
+    fn add(&mut self, key: Key) {
+        // Past the cap the rest is not in the baseline: stricter, never
+        // looser.
+        if self.keys.len() < self.cap {
+            self.keys.insert(key);
+        }
+    }
+}
+
+/// A `.rels` part of the starting package, as the baseline and the payload
+/// check need it.
+struct OldRels {
+    links: BTreeMap<Digest, Val>,
+    embeds: Vec<Embed>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn judge<'a, R: Read + Seek>(
@@ -399,277 +803,483 @@ fn judge<'a, R: Read + Seek>(
     removed: &[String],
     limits: Limits,
 ) -> Result<(), String> {
-    let mut budget = Budget(limits.total);
     let names: Vec<String> = archive
         .parts()
         .map(|p| String::from_utf8_lossy(p.name).into_owned())
         .collect();
     let sizes: Vec<u64> = archive.parts().map(|p| u64::from(p.size)).collect();
-    let touched: BTreeSet<usize> = replaced
-        .iter()
-        .map(|(n, _)| *n)
-        .chain(removed.iter().map(String::as_str))
-        .filter_map(|n| archive.find(n.as_bytes()))
+    let mut old = BTreeMap::new();
+    for (i, name) in names.iter().enumerate() {
+        old.entry(part_key(name)).or_insert(i);
+    }
+    let edits: Vec<(&'a str, &mut New<'a>)> = replaced
+        .iter_mut()
+        .chain(added.iter_mut())
+        .map(|(name, content)| (*name, content))
         .collect();
-    let read_old = |source: &mut R, index: usize, budget: &mut Budget| {
-        old_part(
-            source,
-            archive,
-            index,
-            &names[index],
-            sizes[index],
-            limits,
-            budget,
-        )
-    };
-
-    let mut old = Tally::new(limits.keys);
-    let mut new = Tally::new(limits.keys);
-    match baseline {
-        Baseline::Package => {
-            for &index in &touched {
-                // An old version that can't be read or scanned adds nothing
-                // to the baseline: the check only gets stricter.
-                if let Ok(Some(bytes)) = read_old(source, index, &mut budget) {
-                    if let Ok(scan) = scan(&names[index], &bytes, limits, &BTreeSet::new()) {
-                        old.merge(&names[index], scan);
-                    }
-                }
-            }
-        }
-        Baseline::Empty => {
-            for index in (0..names.len()).filter(|i| !touched.contains(i)) {
-                let bytes = match read_old(source, index, &mut budget) {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => continue,
-                    Err(why) if why.is_empty() => return Err(too_much(limits)),
-                    Err(why) => return Err(cant(&names[index], &why)),
-                };
-                let scan = scan(&names[index], &bytes, limits, &BTreeSet::new())
-                    .map_err(|why| cant(&names[index], &why))?;
-                new.merge(&names[index], scan);
-            }
-        }
-    }
-
-    for (name, content) in replaced.iter_mut().chain(added.iter_mut()) {
-        let (head, _) = take(content, SNIFF)?;
-        if !(named_xml(name) || looks_xml(&head)) {
-            continue;
-        }
-        let (bytes, more) = take(content, limits.part)?;
-        if more {
-            let why = format!("over {} MiB, too large to check", limits.part >> 20);
-            return Err(cant(name, &why));
-        }
-        if !budget.take(bytes.len()) {
-            return Err(too_much(limits));
-        }
-        let scan = scan(name, &bytes, limits, &BTreeSet::new()).map_err(|why| cant(name, &why))?;
-        new.merge(name, scan);
-    }
-
-    // A payload swapped under an OLE relationship the file already had: the
-    // relationship is unchanged, so only the bytes tell. With no baseline,
-    // every OLE relationship is new already.
-    if baseline == Baseline::Package && !(replaced.is_empty() && added.is_empty()) {
-        let mut targets = new.ole_targets.clone();
-        for index in (0..names.len()).filter(|i| !touched.contains(i) && is_rels(&names[*i])) {
-            let bytes = match read_old(source, index, &mut budget) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
-                Err(why) if why.is_empty() => return Err(too_much(limits)),
-                Err(why) => return Err(cant(&names[index], &why)),
-            };
-            let scan = scan(&names[index], &bytes, limits, &BTreeSet::new())
-                .map_err(|why| cant(&names[index], &why))?;
-            targets.extend(scan.ole_targets);
-        }
-        for (name, content) in replaced.iter_mut().chain(added.iter_mut()) {
-            if !targets.contains(&digest(&part_key(name))) {
-                continue;
-            }
-            let same = match archive.find(name.as_bytes()) {
-                Some(index) => same_bytes(
-                    source,
-                    archive,
-                    index,
-                    sizes[index],
-                    content,
-                    limits,
-                    &mut budget,
-                )?,
-                None => false,
-            };
-            if !same {
-                new.add(name, Key::OlePayload(Val::of(name)));
-            }
-        }
-    }
-
-    // Web hyperlinks referenced from elements other than links: for every
-    // source part the write touches, or whose `.rels` it touches (every one,
-    // with no baseline), the old pair and the new pair.
-    let old_keys: BTreeMap<String, usize> =
-        names
-            .iter()
-            .enumerate()
-            .fold(BTreeMap::new(), |mut keys, (i, name)| {
-                keys.entry(part_key(name)).or_insert(i);
-                keys
-            });
-    let edited: BTreeMap<String, usize> = replaced
+    let edited: BTreeMap<String, usize> = edits
         .iter()
-        .chain(added.iter())
         .enumerate()
         .map(|(i, (name, _))| (part_key(name), i))
         .collect();
-    let gone: BTreeSet<String> = removed.iter().map(|n| part_key(n)).collect();
-    let mut sources = BTreeSet::new();
-    let mut note = |key: &str| {
-        if is_rels_key(key) {
-            sources.extend(source_of(key));
-        } else {
-            sources.insert(key.to_string());
-        }
+    let writes_bytes = !edits.is_empty();
+    let mut pkg = Pkg {
+        source,
+        archive,
+        names,
+        sizes,
+        old,
+        edited,
+        gone: removed.iter().map(|n| part_key(n)).collect(),
+        edits,
+        limits,
+        hashed: 0,
+        hashes: BTreeMap::new(),
+        types: None,
     };
-    match baseline {
-        Baseline::Package => edited.keys().chain(&gone).for_each(|k| note(k)),
-        Baseline::Empty => old_keys
-            .keys()
-            .chain(edited.keys())
-            .filter(|k| is_rels_key(k))
-            .for_each(|k| note(k)),
-    }
-    let sides: &[Side] = match baseline {
-        Baseline::Package => &[Side::Old, Side::New],
-        Baseline::Empty => &[Side::New],
+    let none = BTreeSet::new();
+    let mut budget = Budget(limits.total);
+    let mut base_budget = Budget(limits.base);
+    let mut base = Base {
+        keys: BTreeSet::new(),
+        cap: limits.keys,
     };
-    for part in &sources {
-        let rels = rels_of(part);
-        for &side in sides {
-            let mut version = |key: &str| -> Version {
-                if side == Side::New {
-                    if let Some(&i) = edited.get(key) {
-                        let content = if i < replaced.len() {
-                            &mut replaced[i].1
-                        } else {
-                            &mut added[i - replaced.len()].1
-                        };
-                        let (head, _) = take(content, SNIFF)?;
-                        if !(named_xml(key) || looks_xml(&head)) {
-                            return Ok(None);
-                        }
-                        let (bytes, more) = take(content, limits.part)?;
-                        if more {
-                            return Err("too large to check".into());
-                        }
-                        if !budget.take(bytes.len()) {
-                            return Err(String::new());
-                        }
-                        return Ok(Some(bytes.into_owned()));
-                    }
-                    if gone.contains(key) {
-                        return Ok(None);
-                    }
-                }
-                match old_keys.get(key) {
-                    Some(&index) => read_old(source, index, &mut budget),
-                    None => Ok(None),
-                }
-            };
-            let links = match version(&rels) {
-                Ok(Some(bytes)) => match scan(&rels, &bytes, limits, &BTreeSet::new()) {
-                    Ok(scan) => scan.web_links,
-                    // Judged as a part of its own above, or refused for any
-                    // write that adds a part.
-                    Err(_) => continue,
-                },
+
+    // The starting package's relationships: part of the baseline, and what
+    // the payload and web-source checks need of the parts the write leaves.
+    let mut old_rels: BTreeMap<String, OldRels> = BTreeMap::new();
+    let mut unread: Vec<(String, String)> = Vec::new();
+    if baseline == Baseline::Package {
+        let rels: Vec<(String, usize)> = pkg
+            .old
+            .iter()
+            .filter(|(k, _)| is_rels_key(k))
+            .map(|(k, &i)| (k.clone(), i))
+            .collect();
+        let mut kept = 0usize;
+        for (key, i) in rels {
+            let scanned = match pkg.xml(Where::Old(i), &mut base_budget) {
+                Ok(Some(bytes)) => scan(&key, &bytes, limits, &none),
                 Ok(None) => continue,
-                Err(why) if why.is_empty() => return Err(too_much(limits)),
-                Err(_) => continue,
-            };
-            if links.is_empty() {
-                continue;
-            }
-            let ids: BTreeSet<Digest> = links.keys().copied().collect();
-            let hits = match version(part) {
-                Ok(Some(bytes)) => scan(part, &bytes, limits, &ids).map(|s| s.hits),
-                Ok(None) => Ok(BTreeSet::new()),
-                Err(why) if why.is_empty() => return Err(too_much(limits)),
+                Err(why) if why.is_empty() => Err("past the scan budget".to_string()),
                 Err(why) => Err(why),
             };
-            let tally = if side == Side::Old {
-                &mut old
-            } else {
-                &mut new
-            };
-            match hits {
-                Ok(hits) => {
-                    for id in hits {
-                        tally.add(part, Key::WebSource(links[&id].clone()));
+            match scanned {
+                Ok(s) if kept + s.embeds.len() + s.web_links.len() <= limits.keys => {
+                    kept += s.embeds.len() + s.web_links.len();
+                    for k in s.keys {
+                        base.add(k);
                     }
+                    old_rels.insert(
+                        key,
+                        OldRels {
+                            links: s.web_links,
+                            embeds: s.embeds,
+                        },
+                    );
                 }
-                // A source that can't be read could use any of them.
-                Err(_) if side == Side::New => {
-                    for target in links.values() {
-                        tally.add(part, Key::WebSource(target.clone()));
-                    }
-                }
-                Err(_) => {}
+                Ok(_) => unread.push((pkg.names[i].clone(), too_many(limits))),
+                Err(why) => unread.push((pkg.names[i].clone(), why)),
             }
         }
     }
 
-    if new.full {
+    // What the write writes.
+    let mut found = Found {
+        keys: BTreeMap::new(),
+        uses: Vec::new(),
+        cap: limits.keys,
+        full: false,
+    };
+    let mut new_links: BTreeMap<String, BTreeMap<Digest, Val>> = BTreeMap::new();
+    let written: Vec<String> = match baseline {
+        Baseline::Package => pkg.edited.keys().cloned().collect(),
+        Baseline::Empty => pkg
+            .old
+            .keys()
+            .filter(|k| !pkg.gone.contains(*k) && !pkg.edited.contains_key(*k))
+            .chain(pkg.edited.keys())
+            .cloned()
+            .collect(),
+    };
+    for key in &written {
+        let Some(w) = pkg.locate(key) else {
+            continue;
+        };
+        let at = pkg.name(w);
+        let bytes = match pkg.xml(w, &mut budget) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(why) if why.is_empty() => return Err(too_much(limits)),
+            Err(why) => return Err(cant(&at, &why)),
+        };
+        let s = scan(key, &bytes, limits, &none).map_err(|why| cant(&at, &why))?;
+        for k in s.keys {
+            found.add(k, &at, None);
+        }
+        if is_rels_key(key) {
+            new_links.insert(key.clone(), s.web_links);
+        }
+        for e in s.embeds {
+            found.embed(&mut pkg, key, &at, e);
+        }
+    }
+
+    // A payload replaced under a relationship the write did not touch: the
+    // relationship is unchanged, so only the bytes tell.
+    if baseline == Baseline::Package && writes_bytes {
+        let untouched = |k: &str| !pkg.edited.contains_key(k) && !pkg.gone.contains(k);
+        if let Some((name, why)) = unread.iter().find(|(n, _)| untouched(&part_key(n))) {
+            return Err(cant(name, why));
+        }
+        // One name per `.rels` part, not per relationship: names may be long.
+        let swapped: Vec<(String, Vec<Embed>)> = old_rels
+            .iter()
+            .filter(|(k, _)| untouched(k))
+            .map(|(k, r)| {
+                let embeds = r.embeds.iter().filter(|e| {
+                    e.target
+                        .as_ref()
+                        .is_some_and(|t| pkg.edited.contains_key(t))
+                });
+                (k.clone(), embeds.cloned().collect::<Vec<_>>())
+            })
+            .filter(|(_, embeds)| !embeds.is_empty())
+            .collect();
+        for (rels, embeds) in swapped {
+            let at = pkg
+                .old
+                .get(&rels)
+                .map_or(rels.clone(), |&i| pkg.names[i].clone());
+            for e in embeds {
+                found.embed(&mut pkg, &rels, &at, e);
+            }
+        }
+    }
+
+    // Web hyperlinks referenced from elements other than links, for every
+    // source part the write touches or whose `.rels` it touches (every one,
+    // with no baseline).
+    let mut sources = BTreeSet::new();
+    let touched: Vec<String> = match baseline {
+        Baseline::Package => pkg.edited.keys().chain(&pkg.gone).cloned().collect(),
+        Baseline::Empty => new_links.keys().cloned().collect(),
+    };
+    for key in touched {
+        if is_rels_key(&key) {
+            sources.extend(source_of(&key));
+        } else {
+            sources.insert(key);
+        }
+    }
+    for part in &sources {
+        let rels = rels_of(part);
+        let links = match (new_links.get(&rels), pkg.locate(&rels)) {
+            (Some(links), _) => links.clone(),
+            (None, Some(Where::Old(_))) => match old_rels.get(&rels) {
+                Some(r) => r.links.clone(),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if links.is_empty() {
+            continue;
+        }
+        let Some(w) = pkg.locate(part) else {
+            continue;
+        };
+        let at = pkg.name(w);
+        let ids: BTreeSet<Digest> = links.keys().copied().collect();
+        let hits = match pkg.xml(w, &mut budget) {
+            Ok(Some(bytes)) => scan(part, &bytes, limits, &ids).map(|s| s.hits),
+            Ok(None) => Ok(BTreeSet::new()),
+            Err(why) if why.is_empty() => return Err(too_much(limits)),
+            Err(why) => Err(why),
+        };
+        match hits {
+            Ok(hits) => {
+                for id in hits {
+                    found.add(Key::WebSource(links[&id].clone()), &at, None);
+                }
+            }
+            // A source that can't be read could use any of them.
+            Err(_) => {
+                for target in links.values() {
+                    found.add(Key::WebSource(target.clone()), &at, None);
+                }
+            }
+        }
+    }
+
+    if found.full {
         return Err(format!("{}; nothing was written", too_many(limits)));
     }
-    let more: Vec<(&Key, u32, usize)> = new
-        .counts
-        .iter()
-        .filter_map(|(key, (n, at))| {
-            let had = old.counts.get(key).map_or(0, |(n, _)| *n);
-            (*n > had).then_some((key, n - had, *at))
-        })
-        .collect();
-    if more.is_empty() {
+    if found.keys.is_empty() {
         return Ok(());
     }
-    let mut items: Vec<String> = more
-        .iter()
-        .take(ITEMS_NAMED)
-        .map(|(key, n, at)| describe(key, &new.parts[*at], *n))
-        .collect();
-    if more.len() > ITEMS_NAMED {
-        items.push(format!("{} more", more.len() - ITEMS_NAMED));
+
+    // The rest of the starting package, read only now that something could
+    // be new.
+    if baseline == Baseline::Package {
+        let parts: Vec<(String, usize)> = pkg
+            .old
+            .iter()
+            .filter(|(k, _)| !is_rels_key(k))
+            .map(|(k, &i)| (k.clone(), i))
+            .collect();
+        for (key, i) in parts {
+            let links = old_rels.get(&rels_of(&key)).map(|r| &r.links);
+            let ids: BTreeSet<Digest> = links
+                .map(|l| l.keys().copied().collect())
+                .unwrap_or_default();
+            // Not read, not scanned: not in the baseline.
+            let Ok(Some(bytes)) = pkg.xml(Where::Old(i), &mut base_budget) else {
+                continue;
+            };
+            let Ok(s) = scan(&key, &bytes, limits, &ids) else {
+                continue;
+            };
+            for k in s.keys {
+                base.add(k);
+            }
+            if let Some(links) = links {
+                for id in s.hits {
+                    base.add(Key::WebSource(links[&id].clone()));
+                }
+            }
+        }
+        if found.keys.keys().any(|k| matches!(k, Key::Embed { .. })) {
+            let embeds: Vec<Embed> = old_rels.values().flat_map(|r| r.embeds.clone()).collect();
+            for e in embeds {
+                let Some(&i) = e.target.as_ref().and_then(|t| pkg.old.get(t)) else {
+                    continue;
+                };
+                if let Payload::Bytes(hash) = pkg.hash(Where::Old(i)) {
+                    base.add(Key::Embed {
+                        ty: e.ty,
+                        payload: Payload::Bytes(hash),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut added_count = 0usize;
+    for (key, occ) in &found.keys {
+        if base.keys.contains(key) {
+            continue;
+        }
+        let uses: Vec<&Use> = found.uses.iter().filter(|u| &u.key == key).collect();
+        if !uses.is_empty() {
+            match uses
+                .iter()
+                .try_for_each(|u| chart_data(&mut pkg, u, &mut budget))
+            {
+                Ok(()) => continue,
+                Err(why) => {
+                    added_count += 1;
+                    if items.len() < ITEMS_NAMED {
+                        items.push(why);
+                    }
+                    continue;
+                }
+            }
+        }
+        added_count += 1;
+        if items.len() < ITEMS_NAMED {
+            items.push(describe(key, occ));
+        }
+    }
+    if added_count == 0 {
+        return Ok(());
+    }
+    if added_count > ITEMS_NAMED {
+        items.push(format!("{} more", added_count - ITEMS_NAMED));
     }
     Err(format!(
         "the write adds active content Office could run or open: {}. A write may change any \
-         text, picture, layout or slide and add web links (http and https) and links between \
-         slides; it may not add macros, embedded (OLE) objects or controls, links to files, \
+         text, picture, layout or slide, add web links (http and https) and links between \
+         slides, repeat what the file already does, and give a chart its own macro-free data \
+         workbook; it may not add macros, embedded (OLE) objects or controls, links to files, \
          other presentations or other programs, web addresses used as a picture, media or \
-         data source, run-program or macro actions, or DDE fields (active content the file \
-         already had may stay); nothing was written",
+         data source, run-program or macro actions, or DDE fields; nothing was written",
         items.join("; ")
     ))
 }
 
-/// One key in words, with where it was found and how many more there are.
-fn describe(key: &Key, at: &str, n: u32) -> String {
-    let at = shown(at);
-    let text = match key {
-        Key::OleRelationship { ty, target } => format!(
-            "an embedded object or control ({} relationship in {at} to {})",
+/// Whether an embedded package the write writes is a chart's own data
+/// workbook: from a chart part (by the new package's content types) whose
+/// `externalData` refers to it, reaching a macro-free workbook with nothing
+/// active in it. The error says why not.
+fn chart_data<R: Read + Seek>(
+    pkg: &mut Pkg<'_, '_, R>,
+    u: &Use,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let limits = pkg.limits;
+    let only = |from: &str| {
+        format!(
+            "an embedded package from {}: only a chart may embed its data workbook",
+            shown(from)
+        )
+    };
+    let rels = u.rels.as_deref().unwrap_or("a part with a very long name");
+    let chart = source_of(rels).ok_or_else(|| only(rels))?;
+    let is_chart = pkg
+        .new_type(&chart, budget)
+        .is_some_and(|ct| CHART_TYPES.contains(&ct.as_str()));
+    let w = pkg
+        .locate(&chart)
+        .filter(|_| is_chart)
+        .ok_or_else(|| only(&chart))?;
+    let at = pkg.name(w);
+    let refs = match pkg.xml(w, budget) {
+        Ok(Some(bytes)) => scan(&chart, &bytes, limits, &BTreeSet::new())
+            .map(|s| s.data_refs)
+            .unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
+    if !u.ids.iter().any(|id| refs.contains(id)) {
+        return Err(format!(
+            "an embedded package in {} that chart {} does not use as its data (no externalData \
+             refers to it)",
+            shown(rels),
+            shown(&at)
+        ));
+    }
+    let workbook = |why: &str| format!("the workbook embedded for chart {} {why}", shown(&at));
+    let w = u
+        .target
+        .as_ref()
+        .and_then(|t| pkg.locate(t))
+        .ok_or_else(|| workbook("can't be found"))?;
+    let bytes = pkg.raw(w, limits.workbook).map_err(|why| workbook(&why))?;
+    judge_workbook(&bytes, limits).map_err(|why| workbook(&why))
+}
+
+/// A chart's data workbook, judged by its own content: a zip whose content
+/// types name the plain spreadsheet main part and nothing that carries code
+/// or reaches outside, and whose parts hold nothing active. The error says
+/// what it holds, after "the workbook …".
+fn judge_workbook(bytes: &[u8], limits: Limits) -> Result<(), String> {
+    if bytes.len() > limits.workbook {
+        return Err(format!(
+            "is over the {} MiB a chart's workbook may be",
+            limits.workbook >> 20
+        ));
+    }
+    let mut r = Cursor::new(bytes);
+    let archive =
+        zip_splice::read_archive_within(&mut r, bytes.len() as u64, limits.workbook_parts)
+            .map_err(|e| format!("is not a workbook that can be read ({e})"))?;
+    let names: Vec<String> = archive
+        .parts()
+        .map(|p| String::from_utf8_lossy(p.name).into_owned())
+        .collect();
+    let inflated: u64 = archive.parts().map(|p| u64::from(p.size)).sum();
+    if inflated > limits.workbook_inflated {
+        return Err(format!(
+            "is over the {} MiB a chart's workbook may inflate to",
+            limits.workbook_inflated >> 20
+        ));
+    }
+    if names.iter().any(|n| {
+        part_key(n)
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains("vbaproject"))
+    }) {
+        return Err(MACRO.into());
+    }
+    let types: Vec<usize> = (0..names.len())
+        .filter(|&i| part_key(&names[i]) == CONTENT_TYPES)
+        .collect();
+    let &[types_at] = &types[..] else {
+        return Err("is not a workbook (it needs exactly one [Content_Types].xml)".into());
+    };
+    let mut budget = Budget(limits.workbook_xml);
+    let read = |r: &mut Cursor<&[u8]>, i: usize, budget: &mut Budget| -> Result<Vec<u8>, String> {
+        let size = archive.parts().nth(i).map_or(0, |p| p.size as usize);
+        if size > limits.part {
+            return Err(over(
+                &format!("can't be checked: {}", shown(&names[i])),
+                limits.part,
+            ));
+        }
+        if !budget.take(size) {
+            return Err(format!(
+                "holds more than the {} MiB of XML a chart's workbook may",
+                limits.workbook_xml >> 20
+            ));
+        }
+        zip_splice::read_part(r, &archive, i, 0, limits.part)
+            .map(|(bytes, _)| bytes)
+            .map_err(|e| format!("can't be read ({e})"))
+    };
+    let declared = read(&mut r, types_at, &mut budget)?;
+    let declared = content_types(&declared, limits)
+        .map_err(|why| format!("can't be checked: [Content_Types].xml {why}"))?;
+    for ct in declared.all() {
+        if let Some((_, why)) = WORKBOOK_TYPES.iter().find(|(m, _)| ct.contains(m)) {
+            return Err((*why).into());
+        }
+    }
+    if !declared.overrides.values().any(|ct| ct == SHEET_MAIN) {
+        return Err(
+            "is not a plain workbook (its content types name no spreadsheet main part)".into(),
+        );
+    }
+    for (i, name) in names.iter().enumerate() {
+        if !named_xml(name) {
+            let (head, _) = zip_splice::read_part(&mut r, &archive, i, 0, SNIFF)
+                .map_err(|e| format!("can't be read ({e})"))?;
+            if !looks_xml(&head) {
+                continue;
+            }
+        }
+        let bytes = read(&mut r, i, &mut budget)?;
+        let s = scan(&part_key(name), &bytes, limits, &BTreeSet::new())
+            .map_err(|why| format!("can't be checked: {} {why}", shown(name)))?;
+        if let Some(note) = s.notes.first() {
+            return Err((*note).into());
+        }
+        if !s.embeds.is_empty() || s.keys.iter().any(|k| matches!(k, Key::Places(_))) {
+            return Err(EMBEDS.into());
+        }
+        if let Some(key) = s.keys.first() {
+            return Err(match key {
+                Key::External { .. } | Key::WebSource(_) | Key::Embed { .. } => LINKS_FILE,
+                Key::Dde(_) => "holds a DDE link",
+                Key::Action(_) | Key::Verb(_) | Key::Places(_) => "holds an action",
+            }
+            .into());
+        }
+        if !s.web_links.is_empty() {
+            return Err("links to a web address".into());
+        }
+    }
+    Ok(())
+}
+
+/// One key in words, with where it was found.
+fn describe(key: &Key, occ: &Occ) -> String {
+    let at = shown(&occ.at);
+    let detail = occ.detail.as_deref().map(shown).unwrap_or_default();
+    match key {
+        Key::Embed { ty, payload } => format!(
+            "an embedded object or control ({} relationship in {at} to {detail}{})",
             shown(last_segment(&ty.clip)),
-            shown(&target.clip)
+            if *payload == Payload::Unknown {
+                ", too large to compare"
+            } else {
+                ""
+            }
         ),
-        Key::OleElement(name) => {
+        Key::Places(name) => {
             format!("an embedded object or control (a {name} element in {at})")
         }
-        Key::OlePayload(part) => {
-            format!("new contents for the embedded object {}", shown(&part.clip))
-        }
-        Key::External { ty, target } => format!(
+        Key::External { ty, target, .. } => format!(
             "a link to {} ({} relationship in {at})",
             shown(&target.clip),
             shown(last_segment(&ty.clip))
@@ -684,11 +1294,6 @@ fn describe(key: &Key, at: &str, n: u32) -> String {
             shown(&cmd.clip)
         ),
         Key::Dde(instr) => format!("a DDE field ({} in {at})", shown(&instr.clip)),
-    };
-    if n > 1 {
-        format!("{text}, {n} more than before")
-    } else {
-        text
     }
 }
 
@@ -730,63 +1335,6 @@ fn take<'b>(content: &'b mut New<'_>, max: usize) -> Result<(Cow<'b, [u8]>, bool
             bytes.truncate(max);
             Ok((Cow::Owned(bytes), more))
         }
-    }
-}
-
-/// An old part's bytes when it looks like XML (None when it does not). An
-/// error says why it can't be scanned; an empty error is the write's budget
-/// spent.
-fn old_part<R: Read + Seek>(
-    source: &mut R,
-    archive: &Archive,
-    index: usize,
-    name: &str,
-    size: u64,
-    limits: Limits,
-    budget: &mut Budget,
-) -> Result<Option<Vec<u8>>, String> {
-    if !named_xml(name) {
-        let (head, _) =
-            zip_splice::read_part(source, archive, index, 0, SNIFF).map_err(|e| e.to_string())?;
-        if !looks_xml(&head) {
-            return Ok(None);
-        }
-    }
-    if size > limits.part as u64 {
-        return Err(format!(
-            "over {} MiB, too large to check",
-            limits.part >> 20
-        ));
-    }
-    if !budget.take(size as usize) {
-        return Err(String::new());
-    }
-    let (bytes, _) =
-        zip_splice::read_part(source, archive, index, 0, limits.part).map_err(|e| e.to_string())?;
-    Ok(Some(bytes))
-}
-
-/// Whether a new part holds exactly the old part's bytes. Anything too
-/// large to compare within the limits counts as different.
-fn same_bytes<R: Read + Seek>(
-    source: &mut R,
-    archive: &Archive,
-    index: usize,
-    size: u64,
-    content: &mut New<'_>,
-    limits: Limits,
-    budget: &mut Budget,
-) -> Result<bool, String> {
-    if size > limits.part as u64 {
-        return Ok(false);
-    }
-    let (bytes, more) = take(content, limits.part)?;
-    if more || bytes.len() as u64 != size || !budget.take(2 * bytes.len()) {
-        return Ok(false);
-    }
-    match zip_splice::read_part(source, archive, index, 0, limits.part) {
-        Ok((old, _)) => Ok(old == *bytes),
-        Err(_) => Ok(false),
     }
 }
 
@@ -951,6 +1499,171 @@ fn lower(name: &[u8]) -> String {
     String::from_utf8_lossy(name).to_ascii_lowercase()
 }
 
+/// What a walk over a part's XML is told: each element (its lower-case
+/// local name, its attributes with lower-case local names and decoded
+/// values, and whether it has content), its end, and text when asked for.
+trait Visit {
+    fn element(&mut self, local: &str, attrs: &[(String, String)], start: bool);
+    fn end(&mut self, _local: &str) {}
+    fn wants_text(&self) -> bool {
+        false
+    }
+    fn text(&mut self, _text: &str) {}
+}
+
+/// Walk one part's XML as Office reads it, refusing what this reader can't
+/// judge the same way (see the module doc).
+fn walk(bytes: &[u8], limits: Limits, v: &mut dyn Visit) -> Result<(), String> {
+    use quick_xml::events::Event;
+    let (text, encoding) = decode(bytes)?;
+    let mut reader = quick_xml::Reader::from_str(&text);
+    let (mut depth, mut elements) = (0usize, 0usize);
+    loop {
+        let event = reader.read_event().map_err(|e| bad(&e))?;
+        let start = matches!(event, Event::Start(_));
+        match event {
+            Event::Eof => break,
+            Event::Decl(decl) => declared(&decl, encoding)?,
+            Event::DocType(_) => {
+                return Err("it has a DOCTYPE, and entity declarations are refused".into());
+            }
+            Event::GeneralRef(r) => {
+                let resolved = if r.is_char_ref() {
+                    r.resolve_char_ref()
+                        .map_err(|e| bad(&e))?
+                        .map(String::from)
+                        .unwrap_or_default()
+                } else {
+                    let name = r.decode().map_err(|e| bad(&e))?;
+                    quick_xml::escape::resolve_predefined_entity(&name)
+                        .ok_or_else(|| bad(&format!("an undeclared entity &{};", shown(&name))))?
+                        .to_string()
+                };
+                if v.wants_text() {
+                    v.text(&resolved);
+                }
+            }
+            Event::Text(t) => {
+                if v.wants_text() {
+                    v.text(&t.xml10_content().map_err(|e| bad(&e))?);
+                }
+            }
+            Event::CData(c) => {
+                if v.wants_text() {
+                    v.text(&c.decode().map_err(|e| bad(&e))?);
+                }
+            }
+            Event::Start(e) | Event::Empty(e) => {
+                elements += 1;
+                if elements > limits.elements {
+                    return Err(format!(
+                        "more than {} elements, too many to check",
+                        limits.elements
+                    ));
+                }
+                let local = lower(e.local_name().as_ref());
+                let mut attrs = Vec::new();
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|e| bad(&e))?;
+                    // Every value is decoded: an undeclared entity anywhere
+                    // makes the part unscannable.
+                    let value = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map_err(|e| bad(&e))?;
+                    if attr.key.as_namespace_binding().is_some() {
+                        continue;
+                    }
+                    attrs.push((lower(attr.key.local_name().as_ref()), value.into_owned()));
+                }
+                v.element(&local, &attrs, start);
+                if start {
+                    depth += 1;
+                }
+            }
+            Event::End(e) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| bad(&"an end tag with no start"))?;
+                v.end(&lower(e.local_name().as_ref()));
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(bad(&"an element is not closed"));
+    }
+    Ok(())
+}
+
+/// A package's content types: `Default` by extension and `Override` by part
+/// key, values in lower case.
+#[derive(Debug, Default)]
+struct Types {
+    defaults: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+    cap: usize,
+    full: bool,
+}
+
+impl Types {
+    fn of(&self, key: &str) -> Option<&str> {
+        if let Some(ct) = self.overrides.get(key) {
+            return Some(ct);
+        }
+        let ext = key.rsplit('/').next()?.rsplit_once('.')?.1;
+        self.defaults.get(ext).map(String::as_str)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &String> {
+        self.defaults.values().chain(self.overrides.values())
+    }
+}
+
+impl Visit for Types {
+    fn element(&mut self, local: &str, attrs: &[(String, String)], _start: bool) {
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+        };
+        let entry = match local {
+            "default" => get("extension").zip(get("contenttype")),
+            "override" => get("partname")
+                .map(|p| part_key(&p))
+                .zip(get("contenttype")),
+            _ => return,
+        };
+        let Some((name, ct)) = entry else {
+            return;
+        };
+        if self.defaults.len() + self.overrides.len() >= self.cap {
+            self.full = true;
+            return;
+        }
+        if local == "default" {
+            self.defaults.insert(name, ct);
+        } else {
+            self.overrides.insert(name, ct);
+        }
+    }
+}
+
+fn content_types(bytes: &[u8], limits: Limits) -> Result<Types, String> {
+    let mut types = Types {
+        cap: limits.keys,
+        ..Types::default()
+    };
+    walk(bytes, limits, &mut types)?;
+    if types.full {
+        return Err(format!(
+            "more than {} content types, too many to check",
+            limits.keys
+        ));
+    }
+    Ok(types)
+}
+
 /// Field instructions being read: one per open field (`fldChar` begin), and
 /// `instrText` found outside any.
 #[derive(Default)]
@@ -1029,113 +1742,105 @@ fn is_instr(local: &str) -> bool {
     local == "instrtext" || local == "delinstrtext"
 }
 
-/// The keys of one part (`part` names it; `.rels` parts are read for
-/// relationships too), and which of the `watch`ed relationship `Id`s (hashes
-/// of their trimmed, lower-case values) it references from elements other
-/// than links.
+/// The keys of one part as a walk finds them.
+struct Scanner<'w> {
+    part: &'w str,
+    rels: bool,
+    watch: &'w BTreeSet<Digest>,
+    out: Scan,
+    fields: Fields,
+    in_instr: usize,
+    in_formula: usize,
+    formula: String,
+}
+
+impl Visit for Scanner<'_> {
+    fn element(&mut self, local: &str, attrs: &[(String, String)], start: bool) {
+        if !self.watch.is_empty() && !LINK_ELEMENTS.contains(&local) {
+            for (_, value) in attrs {
+                let id = digest(value.trim().to_ascii_lowercase().as_bytes());
+                if self.watch.contains(&id) {
+                    self.out.hits.insert(id);
+                }
+            }
+        }
+        element(
+            local,
+            attrs,
+            self.part,
+            self.rels,
+            &mut self.out,
+            &mut self.fields,
+        );
+        if start {
+            if is_instr(local) {
+                self.in_instr += 1;
+            }
+            if local == "f" {
+                self.in_formula += 1;
+            }
+        }
+    }
+
+    fn end(&mut self, local: &str) {
+        if is_instr(local) {
+            self.in_instr = self.in_instr.saturating_sub(1);
+            if self.in_instr == 0 {
+                self.fields.instr_ended(&mut self.out);
+            }
+        }
+        if local == "f" && self.in_formula > 0 {
+            self.in_formula -= 1;
+            if self.in_formula == 0 {
+                // A formula naming `app|topic!item` is a DDE link.
+                let formula = std::mem::take(&mut self.formula);
+                if formula.contains('|') {
+                    let words: Vec<&str> = formula.split_whitespace().collect();
+                    self.out
+                        .add(Key::Dde(Val::of(&words.join(" ").to_ascii_lowercase())));
+                }
+            }
+        }
+    }
+
+    fn wants_text(&self) -> bool {
+        self.in_instr > 0 || self.in_formula > 0
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.in_instr > 0 {
+            self.fields.text(text);
+        }
+        if self.in_formula > 0 {
+            self.formula.push_str(text);
+        }
+    }
+}
+
+/// The keys of one part (`part` is its key; `.rels` parts are read for
+/// relationships too), and which of the `watch`ed relationship `Id`s
+/// (hashes of their trimmed, lower-case values) it references from elements
+/// other than links.
 fn scan(
     part: &str,
     bytes: &[u8],
     limits: Limits,
     watch: &BTreeSet<Digest>,
 ) -> Result<Scan, String> {
-    use quick_xml::events::Event;
-    let (text, encoding) = decode(bytes)?;
-    let rels = is_rels(part);
-    let mut reader = quick_xml::Reader::from_str(&text);
-    let mut out = Scan::new(limits.keys);
-    let mut fields = Fields::default();
-    let (mut depth, mut elements, mut in_instr) = (0usize, 0usize, 0usize);
-    loop {
-        let event = reader.read_event().map_err(|e| bad(&e))?;
-        let start = matches!(event, Event::Start(_));
-        match event {
-            Event::Eof => break,
-            Event::Decl(decl) => declared(&decl, encoding)?,
-            Event::DocType(_) => {
-                return Err("it has a DOCTYPE, and entity declarations are refused".into());
-            }
-            Event::GeneralRef(r) => {
-                let resolved = if r.is_char_ref() {
-                    r.resolve_char_ref()
-                        .map_err(|e| bad(&e))?
-                        .map(String::from)
-                        .unwrap_or_default()
-                } else {
-                    let name = r.decode().map_err(|e| bad(&e))?;
-                    quick_xml::escape::resolve_predefined_entity(&name)
-                        .ok_or_else(|| bad(&format!("an undeclared entity &{};", shown(&name))))?
-                        .to_string()
-                };
-                if in_instr > 0 {
-                    fields.text(&resolved);
-                }
-            }
-            Event::Text(t) => {
-                if in_instr > 0 {
-                    fields.text(&t.xml10_content().map_err(|e| bad(&e))?);
-                }
-            }
-            Event::CData(c) => {
-                if in_instr > 0 {
-                    fields.text(&c.decode().map_err(|e| bad(&e))?);
-                }
-            }
-            Event::Start(e) | Event::Empty(e) => {
-                elements += 1;
-                if elements > limits.elements {
-                    return Err(format!(
-                        "more than {} elements, too many to check",
-                        limits.elements
-                    ));
-                }
-                let local = lower(e.local_name().as_ref());
-                let mut attrs = Vec::new();
-                for attr in e.attributes() {
-                    let attr = attr.map_err(|e| bad(&e))?;
-                    // Every value is decoded: an undeclared entity anywhere
-                    // makes the part unscannable.
-                    let value = attr
-                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map_err(|e| bad(&e))?;
-                    if attr.key.as_namespace_binding().is_some() {
-                        continue;
-                    }
-                    attrs.push((lower(attr.key.local_name().as_ref()), value.into_owned()));
-                }
-                if !watch.is_empty() && !LINK_ELEMENTS.contains(&local.as_str()) {
-                    for (_, value) in &attrs {
-                        let id = digest(&value.trim().to_ascii_lowercase());
-                        if watch.contains(&id) {
-                            out.hits.insert(id);
-                        }
-                    }
-                }
-                element(&local, &attrs, part, rels, &mut out, &mut fields);
-                if start {
-                    depth += 1;
-                    if is_instr(&local) {
-                        in_instr += 1;
-                    }
-                }
-            }
-            Event::End(e) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| bad(&"an end tag with no start"))?;
-                if is_instr(&lower(e.local_name().as_ref())) {
-                    in_instr = in_instr.saturating_sub(1);
-                    if in_instr == 0 {
-                        fields.instr_ended(&mut out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(bad(&"an element is not closed"));
-    }
+    let mut scanner = Scanner {
+        part,
+        rels: is_rels(part),
+        watch,
+        out: Scan::new(limits.keys),
+        fields: Fields::default(),
+        in_instr: 0,
+        in_formula: 0,
+        formula: String::new(),
+    };
+    walk(bytes, limits, &mut scanner)?;
+    let Scanner {
+        mut out, fields, ..
+    } = scanner;
     fields.finish(&mut out);
     if out.full {
         return Err(too_many(limits));
@@ -1161,7 +1866,10 @@ fn element(
             .collect()
     };
     if let Some(name) = OLE_ELEMENTS.iter().find(|n| **n == local) {
-        out.add(Key::OleElement(name));
+        out.add(Key::Places(name));
+    }
+    if let Some((_, why)) = WORKBOOK_ELEMENTS.iter().find(|(n, _)| *n == local) {
+        out.notes.insert(*why);
     }
     for action in values("action") {
         if let Some(action) = counted_action(action) {
@@ -1193,6 +1901,14 @@ fn element(
                 }
             }
         }
+        "externaldata" => {
+            for id in values("id") {
+                if out.room(out.data_refs.len()) {
+                    out.data_refs
+                        .insert(digest(id.to_ascii_lowercase().as_bytes()));
+                }
+            }
+        }
         "relationship" if rels => relationship(
             &values("id"),
             &values("type"),
@@ -1216,40 +1932,49 @@ fn relationship(
     out: &mut Scan,
 ) {
     let external_mode = modes.iter().any(|m| !m.eq_ignore_ascii_case("internal"));
+    let mode = modes
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let id_hashes: Vec<Digest> = ids
+        .iter()
+        .take(IDS_KEPT)
+        .map(|id| digest(id.to_ascii_lowercase().as_bytes()))
+        .collect();
     for ty in types {
         let ty = ty.to_ascii_lowercase();
-        let ole = OLE_TYPES.iter().any(|s| ty.ends_with(s));
+        for (marker, why) in WORKBOOK_RELS {
+            if ty.contains(marker) {
+                out.notes.insert(*why);
+            }
+        }
+        let embeds = OLE_TYPES.iter().any(|s| ty.ends_with(s));
         for target in targets {
-            let external = external_mode || looks_external(target);
-            if ole {
-                let target = if external {
-                    target.to_string()
+            if external_mode || looks_external(target) {
+                if ty == HYPERLINK && is_web(target) {
+                    for id in ids {
+                        if out.room(out.web_links.len()) {
+                            out.web_links.insert(
+                                digest(id.to_ascii_lowercase().as_bytes()),
+                                Val::of(target),
+                            );
+                        }
+                    }
                 } else {
-                    let resolved = resolve(part, target);
-                    if out.room(out.ole_targets.len()) {
-                        out.ole_targets.insert(digest(&resolved));
-                    }
-                    resolved
-                };
-                out.add(Key::OleRelationship {
-                    ty: Val::of(&ty),
-                    target: Val::of(&target),
-                });
-            }
-            if !external {
-                continue;
-            }
-            if ty == HYPERLINK && is_web(target) {
-                for id in ids {
-                    if out.room(out.web_links.len()) {
-                        out.web_links
-                            .insert(digest(&id.to_ascii_lowercase()), Val::of(target));
-                    }
+                    out.add(Key::External {
+                        ty: Val::of(&ty),
+                        target: Val::of(target),
+                        mode: Val::of(&mode),
+                    });
                 }
-            } else {
-                out.add(Key::External {
+            } else if embeds && out.room(out.embeds.len()) {
+                let resolved = resolve(part, target);
+                out.embeds.push(Embed {
                     ty: Val::of(&ty),
-                    target: Val::of(target),
+                    package: ty.ends_with("package"),
+                    target: (resolved.len() <= TARGET_KEY_MAX).then_some(resolved),
+                    ids: id_hashes.clone(),
                 });
             }
         }
@@ -1504,12 +2229,18 @@ mod tests {
         assert!(err.contains("an embedded object or control"), "{err}");
         assert!(err.contains("oleobject relationship in ppt/slides/_rels/slide1.xml.rels to ppt/embeddings/oleobject1.bin"), "{err}");
         assert!(err.contains("a oleobj element"), "{err}");
-        // The element alone, or the relationship alone, is refused too.
+        // The element alone, or the relationship and its payload alone, is
+        // refused too; a relationship to nothing embeds nothing.
         refused(check(&old, &[(SLIDE, s1.as_bytes())], &[]), "oleobj");
         refused(
-            check(&old, &[(SLIDE_RELS, r1.as_bytes())], &[]),
+            check(
+                &old,
+                &[(SLIDE_RELS, r1.as_bytes())],
+                &[(PAYLOAD, b"\xD0\xCF\x11\xE0payload")],
+            ),
             "oleobject relationship",
         );
+        check(&old, &[(SLIDE_RELS, r1.as_bytes())], &[]).unwrap();
         // A control and an ActiveX binary.
         let control = slide("<p:controls><p:control name=\"x\" r:id=\"rId3\"/></p:controls>");
         refused(
@@ -1523,7 +2254,11 @@ mod tests {
             None,
         ));
         refused(
-            check(&old, &[(SLIDE_RELS, ax.as_bytes())], &[]),
+            check(
+                &old,
+                &[(SLIDE_RELS, ax.as_bytes())],
+                &[("ppt/activeX/activeX1.bin", b"ax")],
+            ),
             "activexcontrolbinary relationship",
         );
         // A legacy VML OLEObject in a new drawing part.
@@ -1789,9 +2524,8 @@ mod tests {
             LIMITS,
         )
         .unwrap();
-        // Duplicated: one more than the file had.
-        let err = check(&old, &[(SLIDE2, moved.as_bytes())], &[]).unwrap_err();
-        assert!(err.contains("the action ppaction://program"), "{err}");
+        // Duplicated: a repeat of what the file already does.
+        check(&old, &[(SLIDE2, moved.as_bytes())], &[]).unwrap();
     }
 
     #[test]
@@ -1799,7 +2533,7 @@ mod tests {
         let old = active_deck();
         refused(
             check(&old, &[(PAYLOAD, b"\xD0\xCF\x11\xE0other!!")], &[]),
-            "new contents for the embedded object ppt/embeddings/oleObject1.bin",
+            "oleobject relationship in ppt/slides/_rels/slide1.xml.rels to ppt/embeddings/oleobject1.bin)",
         );
         // Removed and added back under another spelling of its name.
         let err = with(
@@ -1811,10 +2545,7 @@ mod tests {
             LIMITS,
         )
         .unwrap_err();
-        assert!(
-            err.contains("new contents for the embedded object"),
-            "{err}"
-        );
+        assert!(err.contains("oleobject relationship"), "{err}");
         // A relationship spelled with percent-encoding and `..` reaches the
         // same part.
         let odd = deck(
@@ -1829,7 +2560,7 @@ mod tests {
         );
         refused(
             check(&odd, &[(PAYLOAD, b"new")], &[]),
-            "new contents for the embedded object",
+            "oleobject relationship",
         );
         // A streamed payload is compared too.
         let mut r = Cursor::new(&old);
@@ -1846,7 +2577,7 @@ mod tests {
             &[],
         )
         .unwrap_err();
-        assert!(err.contains("new contents"), "{err}");
+        assert!(err.contains("oleobject relationship"), "{err}");
         assert_eq!(stream.position(), 0, "rewound");
     }
 
@@ -2072,6 +2803,7 @@ mod tests {
             total: 16 << 10,
             elements: 64,
             keys: 64,
+            ..LIMITS
         };
         let many = slide(&"<p:sp/>".repeat(70));
         let err = with(
@@ -2105,6 +2837,7 @@ mod tests {
             total: 2048,
             elements: 64,
             keys: 64,
+            ..LIMITS
         };
         let err = with(&old, Baseline::Package, &[], &eight, &[], tiny).unwrap_err();
         assert!(err.contains("of XML to check for active content"), "{err}");
@@ -2191,6 +2924,7 @@ mod tests {
             total: 4 << 20,
             elements: 4096,
             keys: 64,
+            ..LIMITS
         };
         let actions = |from: usize, n: usize| -> String {
             (from..from + n)
@@ -2362,5 +3096,552 @@ mod tests {
             &[],
         );
         with(&clicking, Baseline::Empty, &[], &[], &[], LIMITS).unwrap();
+    }
+
+    const PACKAGE_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
+    const SLIDE3: &str = "ppt/slides/slide3.xml";
+    const SLIDE3_RELS: &str = "ppt/slides/_rels/slide3.xml.rels";
+    const SHEET: &str = "ppt/embeddings/Microsoft_Excel_Worksheet.xlsx";
+    const SHEET1: &str = "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx";
+    const PAYLOAD_BYTES: &[u8] = b"PK\x03\x04 a person's own embedded workbook";
+
+    /// Slide 1 of a deck a person made: a run-program action on a file
+    /// link, a mail link, a linked picture, and an embedded workbook.
+    fn rich() -> (String, String) {
+        let body = format!(
+            "{}{}<p:pic><p:blipFill><a:blip r:link=\"rId4\"/></p:blipFill></p:pic>\
+             <p:graphicFrame><p:oleObj r:id=\"rId5\" progId=\"Excel.Sheet.12\"/></p:graphicFrame>",
+            shape("<a:hlinkClick r:id=\"rId2\" action=\"ppaction://program\"/>"),
+            shape("<a:hlinkHover r:id=\"rId3\"/>"),
+        );
+        let r = format!(
+            "{}{}{}{}",
+            rel(
+                "rId2",
+                LINK_REL,
+                "file:///C:/data/run.exe",
+                Some("External")
+            ),
+            rel("rId3", LINK_REL, "mailto:a@example.org", Some("External")),
+            rel(
+                "rId4",
+                IMAGE_REL,
+                "https://img.example/p.png",
+                Some("External")
+            ),
+            rel(
+                "rId5",
+                PACKAGE_REL,
+                "../embeddings/Microsoft_Excel_Worksheet.xlsx",
+                None
+            ),
+        );
+        (body, r)
+    }
+
+    fn rich_deck() -> Vec<u8> {
+        let (body, r) = rich();
+        deck(&body, &r, &[(SHEET, PAYLOAD_BYTES)])
+    }
+
+    /// Slide 1 duplicated as slide 3, with `rels` and the payload copy
+    /// `payload` under a new name.
+    fn duplicate(old: &[u8], body: &str, rels_body: &str, payload: &[u8]) -> Result<(), String> {
+        let (s3, r3) = (slide(body), rels(rels_body));
+        check(
+            old,
+            &[],
+            &[
+                (SLIDE3, s3.as_bytes()),
+                (SLIDE3_RELS, r3.as_bytes()),
+                (SHEET1, payload),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_duplicated_slide_repeats_what_the_deck_already_does() {
+        let old = rich_deck();
+        let (body, r) = rich();
+        let own_copy = r.replace(
+            "Microsoft_Excel_Worksheet.xlsx",
+            "Microsoft_Excel_Worksheet1.xlsx",
+        );
+        duplicate(&old, &body, &own_copy, PAYLOAD_BYTES).unwrap();
+        // Sharing the original payload is a repeat too.
+        let (s3, r3) = (slide(&body), rels(&r));
+        check(
+            &old,
+            &[],
+            &[(SLIDE3, s3.as_bytes()), (SLIDE3_RELS, r3.as_bytes())],
+        )
+        .unwrap();
+        // One target changed.
+        for (from, to, says) in [
+            (
+                "file:///C:/data/run.exe",
+                "file:///C:/data/other.exe",
+                "a link to file:///C:/data/other.exe",
+            ),
+            (
+                "mailto:a@example.org",
+                "mailto:b@example.org",
+                "a link to mailto:b@example.org",
+            ),
+            (
+                "https://img.example/p.png",
+                "https://img.example/q.png",
+                "a link to https://img.example/q.png (image relationship",
+            ),
+        ] {
+            refused(
+                duplicate(&old, &body, &own_copy.replace(from, to), PAYLOAD_BYTES),
+                says,
+            );
+        }
+        // A target mode changed is not the same link.
+        let internal = own_copy.replacen(
+            "Target=\"file:///C:/data/run.exe\" TargetMode=\"External\"",
+            "Target=\"file:///C:/data/run.exe\"",
+            1,
+        );
+        refused(
+            duplicate(&old, &body, &internal, PAYLOAD_BYTES),
+            "a link to file:///C:/data/run.exe",
+        );
+        // One byte of the payload changed.
+        let mut changed = PAYLOAD_BYTES.to_vec();
+        changed[10] ^= 1;
+        refused(
+            duplicate(&old, &body, &own_copy, &changed),
+            "an embedded package from ppt/slides/slide3.xml: only a chart may embed its data workbook",
+        );
+        // The action changed.
+        refused(
+            duplicate(
+                &old,
+                &body.replace("ppaction://program", "ppaction://macro?name=x"),
+                &own_copy,
+                PAYLOAD_BYTES,
+            ),
+            "the action ppaction://macro?name=x",
+        );
+        // An OLE object of another type, duplicated with its own payload, and
+        // with one byte changed.
+        let ole_deck = active_deck();
+        let ole_rels = rel("rId9", OLE_REL, "../embeddings/oleObject2.bin", None);
+        let (s3, r3) = (slide(&ole()), rels(&ole_rels));
+        let copy = |payload: &[u8]| {
+            check(
+                &ole_deck,
+                &[],
+                &[
+                    (SLIDE3, s3.as_bytes()),
+                    (SLIDE3_RELS, r3.as_bytes()),
+                    ("ppt/embeddings/oleObject2.bin", payload),
+                ],
+            )
+        };
+        copy(b"\xD0\xCF\x11\xE0payload").unwrap();
+        refused(
+            copy(b"\xD0\xCF\x11\xE0paylOad"),
+            "an embedded object or control (oleobject relationship in ppt/slides/_rels/slide3.xml.rels to ppt/embeddings/oleobject2.bin)",
+        );
+    }
+
+    #[test]
+    fn a_repeat_of_what_an_untouched_part_does_passes() {
+        let action = shape("<a:hlinkClick r:id=\"\" action=\"ppaction://program\"/>");
+        let (s1, s2) = (slide(""), slide(&action));
+        let old = zip_of(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (SLIDE, s1.as_bytes()),
+            (SLIDE2, s2.as_bytes()),
+        ]);
+        let s1 = slide(&action);
+        check(&old, &[(SLIDE, s1.as_bytes())], &[]).unwrap();
+        // What the baseline could not read is not in it: stricter.
+        let tight = Limits { base: 16, ..LIMITS };
+        refused(
+            with(
+                &old,
+                Baseline::Package,
+                &[(SLIDE, s1.as_bytes())],
+                &[],
+                &[],
+                tight,
+            ),
+            "the action ppaction://program",
+        );
+        let unreadable = zip_of(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (SLIDE, slide("").as_bytes()),
+            (SLIDE2, format!("<!DOCTYPE x>{s2}").as_bytes()),
+        ]);
+        refused(
+            check(&unreadable, &[(SLIDE, s1.as_bytes())], &[]),
+            "the action ppaction://program",
+        );
+    }
+
+    #[test]
+    fn payloads_are_hashed_streaming_and_unhashed_ones_are_never_repeats() {
+        let old = rich_deck();
+        let (body, r) = rich();
+        let own_copy = r.replace(
+            "Microsoft_Excel_Worksheet.xlsx",
+            "Microsoft_Excel_Worksheet1.xlsx",
+        );
+        let (s3, r3) = (slide(&body), rels(&own_copy));
+        let parts = [
+            (SLIDE3, s3.as_bytes()),
+            (SLIDE3_RELS, r3.as_bytes()),
+            (SHEET1, PAYLOAD_BYTES),
+        ];
+        // A few bytes at a time hashes the same.
+        let chunked = Limits { chunk: 3, ..LIMITS };
+        with(&old, Baseline::Package, &[], &parts, &[], chunked).unwrap();
+        // Too large to hash, or past the hashing budget: not a repeat.
+        for limits in [
+            Limits {
+                payload: 8,
+                ..LIMITS
+            },
+            Limits { hash: 16, ..LIMITS },
+        ] {
+            refused(
+                with(&old, Baseline::Package, &[], &parts, &[], limits),
+                "only a chart may embed its data workbook",
+            );
+        }
+        // A streamed copy is hashed as it streams.
+        let mut r = Cursor::new(&old);
+        let archive = zip_splice::read_archive(&mut r, old.len() as u64).unwrap();
+        let mut stream = Cursor::new(PAYLOAD_BYTES.to_vec());
+        let mut added = [
+            (SLIDE3, New::Bytes(s3.as_bytes())),
+            (SLIDE3_RELS, New::Bytes(r3.as_bytes())),
+            (SHEET1, New::Stream(&mut stream)),
+        ];
+        refuse_added(
+            &mut r,
+            &archive,
+            Baseline::Package,
+            &mut [],
+            &mut added,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(stream.position(), 0, "rewound");
+    }
+
+    const CHART: &str = "ppt/charts/chart1.xml";
+    const CHART_RELS: &str = "ppt/charts/_rels/chart1.xml.rels";
+    const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+
+    fn chart(id: &str) -> String {
+        format!(
+            "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <c:chart><c:plotArea/></c:chart><c:externalData r:id=\"{id}\"><c:autoUpdate val=\"0\"/>\
+             </c:externalData></c:chartSpace>"
+        )
+    }
+
+    /// Content types naming `charts` as chart parts.
+    fn types(charts: &[&str]) -> String {
+        let overrides: String = charts
+            .iter()
+            .map(|c| format!("<Override PartName=\"/{c}\" ContentType=\"{CHART_CT}\"/>"))
+            .collect();
+        format!(
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>{overrides}</Types>"
+        )
+    }
+
+    /// A workbook: `main` as its main part's content type, `more` types,
+    /// `sheet` as its sheet, and `extra` parts.
+    fn workbook_with(main: &str, more: &str, sheet: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let types = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"{main}\"/>{more}</Types>"
+        );
+        let root = rels(&rel(
+            "rId1",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+            "xl/workbook.xml",
+            None,
+        ));
+        let book = rels(&rel(
+            "rId1",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "worksheets/sheet1.xml",
+            None,
+        ));
+        let workbook =
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+        let sheet = format!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+             <sheetData><row r=\"1\"><c r=\"A1\">{sheet}</c></row></sheetData></worksheet>"
+        );
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", types.as_bytes()),
+            ("_rels/.rels", root.as_bytes()),
+            ("xl/workbook.xml", workbook.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", book.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ];
+        parts.extend_from_slice(extra);
+        zip_of(&parts)
+    }
+
+    fn workbook() -> Vec<u8> {
+        workbook_with(SHEET_MAIN, "", "<f>SUM(B1:B2)</f><v>3</v>", &[])
+    }
+
+    /// A new chart on `old` with its data workbook `bytes`.
+    fn with_chart(old: &[u8], chart_xml: &str, bytes: &[u8], limits: Limits) -> Result<(), String> {
+        let (t, r) = (
+            types(&[CHART]),
+            rels(&rel(
+                "rId1",
+                PACKAGE_REL,
+                "../embeddings/Microsoft_Excel_Worksheet.xlsx",
+                None,
+            )),
+        );
+        with(
+            old,
+            Baseline::Package,
+            &[("[Content_Types].xml", t.as_bytes())],
+            &[
+                (CHART, chart_xml.as_bytes()),
+                (CHART_RELS, r.as_bytes()),
+                (SHEET, bytes),
+            ],
+            &[],
+            limits,
+        )
+    }
+
+    #[test]
+    fn a_chart_may_bring_its_own_macro_free_workbook() {
+        let old = plain();
+        with_chart(&old, &chart("rId1"), &workbook(), LIMITS).unwrap();
+        // From an output template too, where everything else counts.
+        let template = zip_of(&[
+            ("[Content_Types].xml", types(&[CHART]).as_bytes()),
+            (CHART, chart("rId1").as_bytes()),
+            (
+                CHART_RELS,
+                rels(&rel(
+                    "rId1",
+                    PACKAGE_REL,
+                    "../embeddings/Microsoft_Excel_Worksheet.xlsx",
+                    None,
+                ))
+                .as_bytes(),
+            ),
+            (SHEET, &workbook()),
+        ]);
+        with(&template, Baseline::Empty, &[], &[], &[], LIMITS).unwrap();
+        // Duplicated with its own copy (a repeat), and a second chart with a
+        // workbook of its own (judged afresh).
+        let t2 = types(&[CHART, "ppt/charts/chart2.xml"]);
+        let r2 = rels(&rel(
+            "rId1",
+            PACKAGE_REL,
+            "../embeddings/Microsoft_Excel_Worksheet1.xlsx",
+            None,
+        ));
+        let other = workbook_with(SHEET_MAIN, "", "<v>7</v>", &[]);
+        for payload in [workbook(), other] {
+            with(
+                &template,
+                Baseline::Package,
+                &[("[Content_Types].xml", t2.as_bytes())],
+                &[
+                    ("ppt/charts/chart2.xml", chart("rId1").as_bytes()),
+                    ("ppt/charts/_rels/chart2.xml.rels", r2.as_bytes()),
+                    (SHEET1, &payload),
+                ],
+                &[],
+                LIMITS,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_workbook_that_is_not_plain_or_not_a_chart_s_is_refused() {
+        let old = plain();
+        let macro_main = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+        let vba_type = "<Override PartName=\"/xl/stuff.bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>";
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            // An .xlsm under an .xlsx name.
+            (workbook_with(macro_main, "", "", &[]), "holds a macro project"),
+            (workbook_with(SHEET_MAIN, "", "", &[("xl/vbaProject.bin", b"x")]), "holds a macro project"),
+            (workbook_with(SHEET_MAIN, "", "", &[("XL/MyVBAPROJECT2.BIN", b"x")]), "holds a macro project"),
+            (workbook_with(SHEET_MAIN, vba_type, "", &[("xl/stuff.bin", b"x")]), "holds a macro project"),
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "<Override PartName=\"/xl/macrosheets/sheet2.xml\" ContentType=\"application/vnd.ms-excel.macrosheet+xml\"/>",
+                    "",
+                    &[],
+                ),
+                "holds a macro or dialog sheet",
+            ),
+            (workbook_with("application/vnd.ms-excel.sheet.binary.macroEnabled.main", "", "", &[]), "holds a macro project"),
+            (workbook_with("application/xml", "", "", &[]), "name no spreadsheet main part"),
+            // Its own external link, by relationship.
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "",
+                    "",
+                    &[(
+                        "xl/externalLinks/_rels/externalLink1.xml.rels",
+                        rels(&rel("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath", "file:///C:/other.xlsx", Some("External"))).as_bytes(),
+                    )],
+                ),
+                "links to another file",
+            ),
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "<Override PartName=\"/xl/externalLinks/externalLink1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>",
+                    "",
+                    &[],
+                ),
+                "links to another file",
+            ),
+            // DDE: a link part, and a formula.
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "",
+                    "",
+                    &[("xl/externalLinks/externalLink1.xml", b"<externalLink><ddeLink ddeService=\"cmd\" ddeTopic=\"/c calc\"/></externalLink>")],
+                ),
+                "holds a DDE link",
+            ),
+            (workbook_with(SHEET_MAIN, "", "<f>cmd|'/c calc'!A0</f>", &[]), "holds a DDE link"),
+            // An embedded object of its own.
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "",
+                    "",
+                    &[
+                        (
+                            "xl/worksheets/_rels/sheet1.xml.rels",
+                            rels(&rel("rId1", OLE_REL, "../embeddings/oleObject1.bin", None)).as_bytes(),
+                        ),
+                        ("xl/embeddings/oleObject1.bin", b"\xD0\xCF\x11\xE0"),
+                    ],
+                ),
+                "holds an embedded object or control",
+            ),
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "<Override PartName=\"/xl/connections.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml\"/>",
+                    "",
+                    &[],
+                ),
+                "fetches data from a connection or a web query",
+            ),
+            (
+                workbook_with(
+                    SHEET_MAIN,
+                    "",
+                    "",
+                    &[("xl/x.xml", b"<connections><connection id=\"1\"><webPr url=\"https://x.example/\"/></connection></connections>")],
+                ),
+                "fetches data from a connection or a web query",
+            ),
+            (b"not a zip at all".to_vec(), "is not a workbook that can be read"),
+            (workbook_with(SHEET_MAIN, "", "", &[("xl/x.xml", b"<x><!DOCTYPE y></x>")]), "can't be checked"),
+        ];
+        for (bytes, says) in &cases {
+            let err = with_chart(&old, &chart("rId1"), bytes, LIMITS).unwrap_err();
+            assert!(
+                err.contains(&format!("the workbook embedded for chart {CHART} "))
+                    && err.contains(says),
+                "{says}: {err}"
+            );
+        }
+        // Over its caps.
+        let wb = workbook();
+        for (limits, says) in [
+            (
+                Limits {
+                    workbook: 64,
+                    ..LIMITS
+                },
+                "is over the",
+            ),
+            (
+                Limits {
+                    workbook_parts: 3,
+                    ..LIMITS
+                },
+                "is not a workbook that can be read",
+            ),
+            (
+                Limits {
+                    workbook_inflated: 64,
+                    ..LIMITS
+                },
+                "may inflate to",
+            ),
+            (
+                Limits {
+                    workbook_xml: 64,
+                    ..LIMITS
+                },
+                "of XML a chart's workbook may",
+            ),
+        ] {
+            let err = with_chart(&old, &chart("rId1"), &wb, limits).unwrap_err();
+            assert!(err.contains(says), "{says}: {err}");
+        }
+        // A chart that does not use it as its data.
+        refused(
+            with_chart(&old, &chart("rId7"), &wb, LIMITS),
+            "does not use as its data",
+        );
+        // A part named like a chart that the content types don't call one.
+        let (r, s) = (
+            rels(&rel(
+                "rId1",
+                PACKAGE_REL,
+                "../embeddings/Microsoft_Excel_Worksheet.xlsx",
+                None,
+            )),
+            chart("rId1"),
+        );
+        refused(
+            check(&old, &[], &[(CHART, s.as_bytes()), (CHART_RELS, r.as_bytes()), (SHEET, &wb)]),
+            "an embedded package from ppt/charts/chart1.xml: only a chart may embed its data workbook",
+        );
+        // An embedded package from a slide, even a clean workbook.
+        let r1 = rels(&rel(
+            "rId5",
+            PACKAGE_REL,
+            "../embeddings/Microsoft_Excel_Worksheet.xlsx",
+            None,
+        ));
+        refused(
+            check(&old, &[(SLIDE_RELS, r1.as_bytes())], &[(SHEET, &wb)]),
+            "an embedded package from ppt/slides/slide1.xml: only a chart may embed its data workbook",
+        );
     }
 }

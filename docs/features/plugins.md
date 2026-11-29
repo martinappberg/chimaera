@@ -882,21 +882,31 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     path, old and new hash, source, part counts and up to 16 names, the session, the plugin's
     note, and which kind of hold it was written over, if any.
   - **No new active content (0.6 hosts, `plugins/active.rs`).** A write may change any text,
-    picture, layout or slide and add web links (http and https) and links between slides. It
-    cannot add macros, embedded (OLE) objects or controls, links to files, other presentations
-    or other programs, a web address used as a picture, media or data source (a web link is
-    allowed only where a click or hover refers to it), run-program or macro actions, or DDE
-    fields; active content the file already had may stay, and Office still asks before using it. Each kind is counted in the old and new versions of
-    the parts a write touches, on parsed and decoded XML only (UTF-8 and UTF-16; attribute
-    values entity-decoded; elements and attributes by local name whatever the prefix; both
-    branches of `mc:AlternateContent`; relationship targets percent-decoded and resolved), and
-    a write whose count of any kind grows is refused before anything is written, naming what was
-    added. A new part that cannot be read that way is refused; an old one adds nothing to the
-    baseline. A template in the plugin's output folder has no baseline; a `source` in the
-    workspace is the baseline for a write made from it. Bounded: 16 MiB and 262,144 elements a
-    part, 64 MiB a write, 4,096 distinct keys (each a hash and 120 characters, never the whole
-    value). Known cost: a new `mailto:` link and a native chart's embedded data
-    workbook are refused like the rest.
+    picture, layout or slide, add web links (http and https) and links between slides, repeat
+    what the file already does (a duplicated slide keeps its links, actions and embedded
+    objects), and give a chart its own macro-free data workbook. It cannot add macros, other
+    embedded (OLE) objects or controls, links to files, other presentations or other programs,
+    a web address used as a picture, media or data source (a web link is allowed only where a
+    click or hover refers to it), run-program or macro actions, or DDE fields; what the file
+    already had may stay, and Office still asks before using it. The rule is "what the deck can
+    do", not "how many times": a write is refused only when a part it writes holds something
+    the starting package holds nowhere (a relationship with the same type, target and target
+    mode, an action with the same decoded value, or an embedded object with the same payload
+    bytes by sha256, is a repeat). Judged on parsed and decoded XML only (UTF-8 and UTF-16;
+    attribute values entity-decoded; elements and attributes by local name whatever the prefix;
+    both branches of `mc:AlternateContent`; relationship targets percent-decoded and resolved).
+    A chart's data workbook is the one embedded package a write may add: the relationship comes
+    from a part the content types call a chart, the chart's `c:externalData` refers to it, and
+    the workbook's own content (never its name) is a plain spreadsheet with no macro project,
+    macro sheets, external links, DDE or OLE links, embedded objects, connections or query
+    tables. A new part that cannot be read is refused; what the baseline scan cannot read,
+    scan or hash is left out of the baseline, so the check only gets stricter. A template in
+    the plugin's output folder has no baseline; a `source` in the workspace is the baseline for
+    a write made from it. Bounded: 16 MiB and 262,144 elements a part, 64 MiB of the write's
+    own parts and 64 MiB of baseline scanned, payloads hashed streaming (64 MiB each, 512 MiB
+    inflated a write), 4,096 distinct keys (each a hash and a 120-character clip); a workbook
+    at most 16 MiB stored, 1,024 entries and 64 MiB inflated. Known cost: a new `mailto:` link
+    is refused like the rest.
   - **Not guarded.** Kinds the host does not model (Office add-ins, types Office adds later),
     changes inside active content the file already had, non-XML parts (a picture or font
     crafted for a parser), and where an allowed web link points: this refuses the known ways
