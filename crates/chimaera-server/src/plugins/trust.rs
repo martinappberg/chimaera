@@ -1072,7 +1072,11 @@ mod tests {
             .collect();
         assert_eq!(
             grown,
-            ["Changes *.pptx files in this workspace, never over a newer version on disk"]
+            [
+                "Changes *.pptx files in this workspace, never over a newer version on disk; it \
+              can't add macros, embedded objects, run-program actions or links other than web \
+              links"
+            ]
         );
     }
 }

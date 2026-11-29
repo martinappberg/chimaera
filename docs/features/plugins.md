@@ -301,7 +301,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
 - **Where it lives.** `plugins/runtime.rs` (engine, instances, deadlines, faults; the entry
   points `offer` / `call_tool` / `knowledge` / `on_event`, `hook`, `session_ended`),
   `plugins/hostfns.rs` (the WIT `host` interface), `crates/chimaera-plugin-api/wit/chimaera.wit`
-  (the 0.5 world; `wit-0.1/` … `wit-0.4/` retain the older ones; the daemon binds all five, `runtime::v1` … `v5`). Tests:
+  (the 0.6 world; `wit-0.1/` … `wit-0.5/` retain the older ones; the daemon binds all six, `runtime::v1` … `v6`). Tests:
   `crates/chimaera-server/src/tests/plugin_host.rs`, against `plugins/test-fixture` (embedded
   only by test builds, from `plugins/dist-test`, never shipped).
 - **Key behaviors** (every limit is the host's, so no plugin can forget one):
@@ -582,7 +582,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   platform plan's phase P6; nothing changed for Mycelium (verified, asking for nothing new).
 - **How it's used.**
   - **The Can list** is a row of every card's facts ("Can"), in plain words: "Reads files in this
-    workspace" · "Changes *.pptx files in this workspace, never over a newer version on disk" ·
+    workspace" · "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links" ·
     "Reads the Timeline and posts notes to it" · "Sees this workspace's sessions" ·
     "Gives agents 2 tools: knowledge_search · knowledge_get" · "Fills the Knowledge view" · "Offers an
     agent-side plugin for claude: …" · "Has a setup prompt it sends to an agent you choose". A
@@ -795,7 +795,7 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 - **How it's used.** A tool calls `package-read` (hash, part list, named parts) and then
   `package-write` with the hash it read; the answer is *written*, *changed* (the file moved on:
   read again and retry) or *held* (a person has it open). The card says, in one line,
-  "Changes *.pptx files in this workspace, never over a newer version on disk", and a release
+  "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links", and a release
   that adds or changes a pattern asks the user again. A plugin can show one line above a file
   with up to three buttons (a status chip: "2 changes waiting until PowerPoint closes",
   **Apply now**), in the file's bar above the viewer, also over files the core viewer draws.
@@ -881,10 +881,44 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     makes an open viewer reload) and one `package-write` entry in the plugin's activity log:
     path, old and new hash, source, part counts and up to 16 names, the session, the plugin's
     note, and which kind of hold it was written over, if any.
-  - **Not guarded.** Macro-free is not "nothing active": OLE embeddings, external
-    relationships, run-program actions and DDE fields can still be written (Office asks before
-    using each). A write-only plugin learns a covered file's hash from `changed` and part names
-    from refusals. A killed process leaves its dot-temp. A write hung on a stalled network
+  - **No new active content (0.6 hosts, `plugins/active.rs`).** A write may change any text,
+    picture, layout or slide, add web links (http and https) and links between slides, repeat
+    what the file already does (a duplicated slide keeps its links, actions and embedded
+    objects), and give a chart its own macro-free data workbook. It cannot add macros, other
+    embedded (OLE) objects or controls, links to files, other presentations or other programs,
+    a web address used as a picture, media or data source (a web link is allowed only where a
+    click or hover refers to it), run-program or macro actions, or DDE fields; what the file
+    already had may stay, and Office still asks before using it. The rule is "what the deck can
+    do", not "how many times": a write is refused only when a part it writes holds something
+    the starting package holds nowhere (a relationship with the same type, target and target
+    mode, an action with the same decoded value and the same relationship target, or an
+    embedded object with the same payload bytes by sha256, is a repeat). Two part names Office
+    reads as one (a percent-encoded or case-differing alias), a content-types part naming one
+    part twice, and a `.rels` part with two relationships sharing an Id are refused outright,
+    in the starting package and in the one the write makes, so nothing written is judged
+    through a stand-in; an element that places an embedded object must name an embedding
+    relationship. Judged on parsed and decoded XML only (UTF-8 and UTF-16;
+    attribute values entity-decoded; elements and attributes by local name whatever the prefix;
+    both branches of `mc:AlternateContent`; relationship targets percent-decoded and resolved).
+    A chart's data workbook is the one embedded package a write may add: the relationship comes
+    from a part the content types call a chart, the chart's `c:externalData` refers to it, and
+    the workbook's own content (never its name) is a plain spreadsheet with no macro project,
+    macro sheets, external links, DDE or OLE links, embedded objects, connections, query
+    tables, formulas that reach out (`WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, a `HYPERLINK`
+    to anything but a web address), macros assigned to drawings, or web publishing; each
+    workbook is judged once and at most 64 a write. A new part that cannot be read is refused; what the baseline scan cannot read,
+    scan or hash is left out of the baseline, so the check only gets stricter. A template in
+    the plugin's output folder has no baseline; a `source` in the workspace is the baseline for
+    a write made from it. Bounded: 16 MiB and 262,144 elements a part, 64 MiB of the write's
+    own parts and 64 MiB of baseline scanned, payloads hashed streaming (64 MiB each, 512 MiB
+    inflated a write), 4,096 distinct keys (each a hash and a 120-character clip); a workbook
+    at most 16 MiB stored, 1,024 entries and 64 MiB inflated. Known cost: a new `mailto:` link
+    is refused like the rest.
+  - **Not guarded.** Kinds the host does not model (Office add-ins, types Office adds later),
+    changes inside active content the file already had, non-XML parts (a picture or font
+    crafted for a parser), and where an allowed web link points: this refuses the known ways
+    to add active content, it does not prove a deck inert. A write-only plugin learns a covered
+    file's hash from `changed` and part names from refusals. A killed process leaves its dot-temp. A write hung on a stalled network
     mount holds the single writer until the mount answers.
 - **Not verified here.** The owner-file facts (always the full name, decomposed Unicode) were
   measured on one Mac with PowerPoint 16; Word shortens the owner name and Excel's was never
@@ -917,6 +951,11 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   programs' "Runs programs" line: the job limits don't apply to it), and the engine runs it only for sessions in workspaces where the plugin
   is active and its tool is installed (`plugins/browser.rs`). The first-party Chromium plugin
   is the one that does.
+- **Data packs: files a plugin only reads (API 0.6).** A plugin can also name data it needs but cannot carry in its 16 MiB component, such as icon sets: a tool with `kind = "data"` and one or more `[[tools.packs]]`, each a platform-independent archive pinned by sha256 in the manifest. A pack is downloaded once, only when you click, checked while it streams, unpacked into the plugin's own folder and from then on only read by the plugin; nothing in it is ever run.
+  - **On the card.** Each pack is its own line under **Can** ("Downloads the Lucide data pack 1.83.0 (about 1 MB from github.com) when you ask, into its own folder; it is only read, never run") and its own row in the **Tools** section, grouped under the tool's name when there are several, with **Install**, **Update** (the release names another copy) or **Remove**. A pack works on every computer, so a row never says "No build for this computer". A plugin's screen can offer the same install with `install-tool {tool, pack}`.
+  - **Trust.** A pack's sha256, version, size and host are in its capability (`["data", tool, pack, name, version, host, sha256, size, unpack]`), so every pack update is a plugin release that asks the user again and a lock bump that waits for a maintainer. A data download makes a plugin privileged, like any download; `capabilities.rs` says above `PRIVILEGED_KINDS` which host guarantees would have to hold for it to be sandboxed instead.
+  - **What the host guarantees.** No programs, artifacts, setup steps or `bin` on a data tool (refused at parse); at most 16 packs a plugin, 512 MiB an archive; unpacked at most 512 MiB, 65,536 entries and 16 MiB a file, every link and anything but plain files and folders refused, execute bits stripped, nothing left behind on a refusal (`toolchain::unpack_data`). The plugin reaches a pack only through `tool-read(cx, tool, pack, path, offset, cap)` (`plugins/packs.rs`): at most 8 MiB a call, 600 a minute per plugin and workspace, two readers at a time daemon-wide (taken before the shared file-work permits, so pack reads cannot crowd them), plain relative paths with no `..`, no absolute path and no dot-name, the version folder opened by descriptor from the slot's `current` name with no link followed at any component (`download::open_beneath`), regular files with one link only, and only while the installed record carries the sha256 this release names (a stale copy is refused until installed again; the record ties a read to the copy the host installed, it is not a signature, so the tools folder must be writable only by the person). No job gets a pack on its PATH (the job resolver finds tools by their programs, and a data tool has none), and no route or ticket serves a pack's folder.
+  - **Wiring.** Routes `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install` and `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}` (the tool routes answer 400 on a data tool); `GET /plugins/{pid}/tools` lists one row per pack (`kind: "data"`, `pack`, `tool_name`). On disk a pack is the slot `<tools>/<plugin>/<tool>+<pack>/<version>` behind `current`, like a tool's. The plugin-lock workflow fetches each pack once (`platform: "any"`) and requires its sha256 and exact size (`.github/scripts/plugin-lock.mjs`). Tests: `tests/plugin_packs.rs` (every refusal), `tests/plugin_jobs.rs` (the fixture component reads its pack only once installed), `plugins/packs.rs` (a link planted at every component).
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
     POSIX `sh` preamble that sets them, the captured login environment, process-group kills,
@@ -1199,3 +1238,12 @@ promise and what must not change are still his to answer._
   as such; the chip is a general `status/1` surface for any plugin with a file action, not a
   PowerPoint-only feature.
 - **How settled it is / do not change:** _pending capture._
+
+### Data packs and no new active content in a write (API 0.6) — why it exists
+_Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in the brief for this change (his words on icon packs: "one time download for icon packs are good"). The four intent questions were put to him in the implementing session on 2026-11-29; his answers are not in yet._
+
+- **Problem it solves (his decision):** the PowerPoint plugin needs icon packs that are too large to carry in a 16 MiB component, and a one-time download of a pack is acceptable to him.
+- **Decided in this change by the implementing and coordinating agents, not by him (open to his correction):** a data download makes a plugin privileged, like any download (the coordinating session's default, stated to him as open for him to relax; the host guarantees that would let it be sandboxed are written above `PRIVILEGED_KINDS`); a pack is addressed by its own `pack` argument in `tool-read`; every pack update is a plugin release that asks for trust again; the caps (16 packs a plugin, 512 MiB an archive and unpacked, 65,536 entries, 16 MiB a file, 8 MiB a read); a write that adds active content is refused rather than disclosed, including a new `mailto:` link and a native chart's embedded data workbook.
+- **How settled it is (intended vs provisional):** _pending capture._
+- **Deliberately open / where it may go:** _pending capture._
+- **Do not change (or: open to change):** _pending capture._

@@ -686,7 +686,12 @@
         "crates/chimaera-server/src/tests/plugin_holds.rs",
         "plugins/test-package/**",
         "plugins/api-0.4/**",
-        "plugins/test-api-0.4/**"
+        "plugins/test-api-0.4/**",
+        "plugins/api-0.5/**",
+        "plugins/test-api-0.5/**",
+        "plugins/test-privileged/**",
+        "crates/chimaera-server/src/tests/plugin_packs.rs",
+        "crates/chimaera-server/src/tests/plugin_jobs.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",

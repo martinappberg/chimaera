@@ -54,13 +54,31 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use super::Manifest;
 use crate::AppState;
 
-/// The 0.5 world (`wit/`): what the host implements and speaks inside.
-pub(crate) mod v5 {
+/// The 0.6 world (`wit/`): what the host implements and speaks inside.
+pub(crate) mod v6 {
     wasmtime::component::bindgen!({
         world: "chimaera-plugin",
         path: "../chimaera-plugin-api/wit",
         imports: { default: async },
         exports: { default: async },
+    });
+}
+
+/// The 0.5 world (`wit-0.5/`), served unchanged beside 0.6: the same
+/// exports, and the imports without 0.6's `tool-read`, under its own
+/// package version. Its `types` interface is 0.6's word for word, so the
+/// bindings reuse 0.6's Rust types (a component's values are checked by
+/// shape, not by package name) and nothing is translated at the edge
+/// (`hostfns::v5_host`, `invoke_v5`).
+pub(crate) mod v5 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.5",
+        imports: { default: async },
+        exports: { default: async },
+        with: {
+            "chimaera:plugin/types@0.5.0": super::v6::chimaera::plugin::types,
+        },
     });
 }
 
@@ -115,7 +133,7 @@ pub(crate) mod v1 {
     });
 }
 
-pub(crate) use v5::chimaera::plugin::types as wit;
+pub(crate) use v6::chimaera::plugin::types as wit;
 
 /// Wall-clock budget for `tools`, `instructions`, `call-tool`, `query` and
 /// `on-event`; `knowledge` (a whole reader pass) gets `KNOWLEDGE_BUDGET`.
@@ -177,6 +195,7 @@ enum Pre {
     V3(v3::ChimaeraPluginPre<HostState>),
     V4(v4::ChimaeraPluginPre<HostState>),
     V5(v5::ChimaeraPluginPre<HostState>),
+    V6(v6::ChimaeraPluginPre<HostState>),
 }
 
 /// A live instance's bindings, of the world it was built against.
@@ -186,6 +205,7 @@ enum Bindings {
     V3(v3::ChimaeraPlugin),
     V4(v4::ChimaeraPlugin),
     V5(v5::ChimaeraPlugin),
+    V6(v6::ChimaeraPlugin),
 }
 
 /// One plugin's compiled builds by SHA-256, most recently used first. Only
@@ -271,12 +291,13 @@ fn build_shared() -> wasmtime::Result<Shared> {
     let mut linker: Linker<HostState> = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     // Every world in one linker: their imports are versioned
-    // (`chimaera:plugin/host@0.1.0`, … `…@0.5.0`), so they never collide.
+    // (`chimaera:plugin/host@0.1.0`, … `…@0.6.0`), so they never collide.
     v1::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v2::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v3::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v4::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v5::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v6::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     // The daemon's one ticker: it only bumps an atomic, 10 times a second,
     // and only once a plugin has been used.
     let ticking = engine.clone();
@@ -358,7 +379,8 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
             "0.2" => Pre::V2(v2::ChimaeraPluginPre::new(pre)?),
             "0.3" => Pre::V3(v3::ChimaeraPluginPre::new(pre)?),
             "0.4" => Pre::V4(v4::ChimaeraPluginPre::new(pre)?),
-            _ => Pre::V5(v5::ChimaeraPluginPre::new(pre)?),
+            "0.5" => Pre::V5(v5::ChimaeraPluginPre::new(pre)?),
+            _ => Pre::V6(v6::ChimaeraPluginPre::new(pre)?),
         })
     })
     .await
@@ -897,12 +919,49 @@ enum Reply {
 async fn invoke(live: &mut Live, cx: &wit::Context, call: Call) -> wasmtime::Result<Reply> {
     let store = &mut live.store;
     let plugin = match &live.plugin {
-        Bindings::V5(plugin) => plugin,
+        Bindings::V6(plugin) => plugin,
+        Bindings::V5(old) => return invoke_v5(old, store, cx, call).await,
         Bindings::V4(old) => return invoke_v4(old, store, cx, call).await,
         Bindings::V3(old) => return invoke_v3(old, store, cx, call).await,
         Bindings::V2(old) => return invoke_v2(old, store, cx, call).await,
         Bindings::V1(old) => return invoke_v1(old, store, cx, call).await,
     };
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    Ok(match call {
+        Call::Tools => Reply::Tools(exports.call_tools(store).await?),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => {
+            Reply::ToolResult(exports.call_call_tool(store, cx, &name, &args).await?)
+        }
+        Call::Knowledge(known) => {
+            Reply::Knowledge(exports.call_knowledge(store, cx, known.as_ref()).await?)
+        }
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, cx, &name, &args).await?),
+        Call::OnEvent(event) => Reply::Event(exports.call_on_event(store, cx, &event).await?),
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => {
+            Reply::ToolResult(screens.call_tool_resume(store, cx, &name, &job).await?)
+        }
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.5 build: the same exports and, through the bindings'
+/// `with`, the same Rust types as 0.6, so nothing is translated.
+async fn invoke_v5(
+    plugin: &v5::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
     let exports = plugin.chimaera_plugin_plugin();
     let screens = plugin.chimaera_plugin_screens();
     Ok(match call {
@@ -1943,6 +2002,7 @@ async fn instantiate(pre: &Pre, store: &mut Store<HostState>) -> wasmtime::Resul
         Pre::V3(pre) => pre.instantiate_async(store).await.map(Bindings::V3),
         Pre::V4(pre) => pre.instantiate_async(store).await.map(Bindings::V4),
         Pre::V5(pre) => pre.instantiate_async(store).await.map(Bindings::V5),
+        Pre::V6(pre) => pre.instantiate_async(store).await.map(Bindings::V6),
     }
 }
 

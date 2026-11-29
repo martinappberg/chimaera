@@ -6,7 +6,7 @@ id = "test-web"
 name = "Web fixture"
 version = "0.1.0"
 summary = "Draws its own web view and lends a library to agents' pages, for chimaera's tests."
-api = "0.5"
+api = "0.6"
 
 [access]
 files = "read"
