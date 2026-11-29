@@ -39,7 +39,7 @@ OUT = os.path.normpath(os.path.join(HERE, "..", "decks"))
 #   shapes: [(name, kind, {box?, text?, rot?, fill?, line?})]   kind: rect oval text
 #           table chart picture group line; fill: gradient | picture; line: width in pt
 #   fx:     [(shape, effect, trigger, {dir?, exit?, dur?, level?, amount?, size?, autorev?, color?, to?, path?})]
-#           amount: a spin's degrees; size: a grow's percent; autorev: plays back
+#           amount: a spin's degrees, a wheel's spokes; size: a grow's percent; autorev: plays back
 #           color: (r, g, b) a colour effect changes to; path: a motion path's string
 #           to: DrawingML a colour effect's p:to is rewritten to after PowerPoint's save
 #           (its scripting sets only RGB), then saved again by PowerPoint, which keeps it
@@ -480,6 +480,95 @@ DECKS = {
                  {"dur": 1.0, "to": ACCENT2 % '<a:lumMod val="60000"/><a:lumOff val="40000"/>'}),
                 ("FontRgbShade", "change font color", "with",
                  {"dur": 1.0, "to": '<a:srgbClr val="00A000"><a:shade val="50000"/></a:srgbClr>'}),
+            ],
+        },
+    ],
+    # Exits to each side and of every filter, and the effect options
+    # PowerPoint's scripting can set (its "direction", and "amount" for a
+    # wheel's spokes), as entrances and exits, so a writer can record each
+    # as PowerPoint saves it. Blinds' vertical option is not settable by
+    # the scripting (it writes horizontal): no slide has it.
+    "exits-options": [
+        {
+            "shapes": row(["FlyOutTop", "FlyOutRight", "FlyOutBottom", "WipeOutRight", "WipeOutBottom", "WipeOutLeft"]),
+            "fx": [
+                ("FlyOutTop", "fly", "click", {"exit": True, "dir": "up"}),
+                ("FlyOutRight", "fly", "click", {"exit": True, "dir": "right"}),
+                ("FlyOutBottom", "fly", "click", {"exit": True, "dir": "down"}),
+                ("WipeOutRight", "wipe", "click", {"exit": True, "dir": "right"}),
+                ("WipeOutBottom", "wipe", "click", {"exit": True, "dir": "down"}),
+                ("WipeOutLeft", "wipe", "click", {"exit": True, "dir": "left"}),
+            ],
+        },
+        {
+            "shapes": row(["FloatOut", "SplitOut", "WheelOut", "CircleOut", "BoxOut", "BlindsOut"]),
+            "fx": [
+                ("FloatOut", "ascend", "click", {"exit": True}),
+                ("SplitOut", "split", "click", {"exit": True}),
+                ("WheelOut", "wheel", "click", {"exit": True}),
+                ("CircleOut", "circle", "click", {"exit": True}),
+                ("BoxOut", "box", "click", {"exit": True}),
+                ("BlindsOut", "blinds", "click", {"exit": True}),
+            ],
+        },
+        {
+            "shapes": row(["SplitOutHorizontalIn", "SplitOutHorizontalOut", "SplitOutVerticalOut",
+                           "CircleOutOut", "BoxOutOut", "ZoomOutSlideCenter"]),
+            "fx": [
+                ("SplitOutHorizontalIn", "split", "click", {"exit": True, "dir": "horizontal in"}),
+                ("SplitOutHorizontalOut", "split", "click", {"exit": True, "dir": "horizontal out"}),
+                ("SplitOutVerticalOut", "split", "click", {"exit": True, "dir": "vertical out"}),
+                ("CircleOutOut", "circle", "click", {"exit": True, "dir": "out"}),
+                ("BoxOutOut", "box", "click", {"exit": True, "dir": "out"}),
+                ("ZoomOutSlideCenter", "zoom", "click", {"exit": True, "dir": "out center"}),
+            ],
+        },
+        {
+            "shapes": row(["SplitHorizontalIn", "SplitHorizontalOut", "SplitVerticalOut", "BoxOut", "ZoomSlideCenter"]),
+            "fx": [
+                ("SplitHorizontalIn", "split", "click", {"dir": "horizontal in"}),
+                ("SplitHorizontalOut", "split", "click", {"dir": "horizontal out"}),
+                ("SplitVerticalOut", "split", "click", {"dir": "vertical out"}),
+                ("BoxOut", "box", "click", {"dir": "out"}),
+                ("ZoomSlideCenter", "zoom", "click", {"dir": "in center"}),
+            ],
+        },
+        {
+            "shapes": row(["Wheel2", "Wheel3", "Wheel4", "Wheel8", "WheelOut2", "WheelOut3", "WheelOut4", "WheelOut8"]),
+            "fx": [
+                ("Wheel2", "wheel", "click", {"amount": 2}),
+                ("Wheel3", "wheel", "click", {"amount": 3}),
+                ("Wheel4", "wheel", "click", {"amount": 4}),
+                ("Wheel8", "wheel", "click", {"amount": 8}),
+                ("WheelOut2", "wheel", "click", {"exit": True, "amount": 2}),
+                ("WheelOut3", "wheel", "click", {"exit": True, "amount": 3}),
+                ("WheelOut4", "wheel", "click", {"exit": True, "amount": 4}),
+                ("WheelOut8", "wheel", "click", {"exit": True, "amount": 8}),
+            ],
+        },
+    ],
+    # The motion path presets beyond `paths`: lines left and up, the other
+    # diagonal, arcs, turns and a loop, as PowerPoint's scripting names them.
+    "paths-more": [
+        {
+            "shapes": row(["Left", "Up", "DiagonalUpRight", "ArcDown", "ArcLeft", "ArcRight"]),
+            "fx": [
+                ("Left", "left path", "click", {}),
+                ("Up", "up path", "click", {}),
+                ("DiagonalUpRight", "diagonal up right path", "click", {}),
+                ("ArcDown", "arc down path", "click", {}),
+                ("ArcLeft", "arc left path", "click", {}),
+                ("ArcRight", "arc right path", "click", {}),
+            ],
+        },
+        {
+            "shapes": row(["TurnRight", "TurnUp", "TurnDown", "TurnUpRight", "LoopDeLoop"]),
+            "fx": [
+                ("TurnRight", "turn right path", "click", {}),
+                ("TurnUp", "turn up path", "click", {}),
+                ("TurnDown", "turn down path", "click", {}),
+                ("TurnUpRight", "turn up right path", "click", {}),
+                ("LoopDeLoop", "loop de loop path", "click", {}),
             ],
         },
     ],

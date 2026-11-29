@@ -35,6 +35,10 @@
 //!   there). `held` and `watch-hold` (files read or a covering `writes`
 //!   pattern, no symlink in the path; `watch-hold` needs `hold-ended`
 //!   declared and the file held now) answer through `holds.rs`.
+//! - Data packs (0.6, `packs.rs`): `tool-read` reads a file of an installed
+//!   pack of the manifest's own data tool (≤ 8 MiB a call, 600 a minute,
+//!   confined to the pack's folder by `packs::read`), inside
+//!   `HostState::host_work` like `package-read` (no grant inside `render`).
 //! - Guest JSON is measured before it is parsed (`bounded_json`): a parsed
 //!   `Value` costs many times its text, and a guest's string can be most of
 //!   its 64 MiB memory.
@@ -47,8 +51,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::capabilities::{FilesAccess, SessionsAccess, TimelineAccess};
-use super::runtime::v5::chimaera::plugin::{host, platform};
-use super::runtime::{v1, v2, v3, v4, wit, CallKind, CallScope, HostState, EVENT_MAX};
+use super::runtime::v6::chimaera::plugin::{host, platform};
+use super::runtime::{v1, v2, v3, v4, v5, wit, CallKind, CallScope, HostState, EVENT_MAX};
 use crate::timeline;
 
 /// A read's ceiling, whatever `cap` the plugin asks for.
@@ -1264,6 +1268,229 @@ mod v3_host {
 /// 0.4's `host` and `platform`: 0.5's but `package-read`, `package-write`,
 /// `held` and `watch-hold` (the `cx` a guest passes is ignored either way),
 /// under 0.4's package version and types.
+/// The frozen 0.5 world's imports. Its `types` are 0.6's own Rust types
+/// (`runtime::v5`'s bindgen `with`), so each call is forwarded unchanged;
+/// 0.5 has every import 0.6 has but `tool-read`.
+mod v5_host {
+    use super::*;
+    use v5::chimaera::plugin::{host as old_host, platform as old_platform};
+
+    impl old_host::Host for HostState {
+        async fn read(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            cap: u32,
+        ) -> Result<Vec<u8>, String> {
+            host::Host::read(self, cx, path, cap).await
+        }
+
+        async fn read_at(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            offset: u64,
+            cap: u32,
+        ) -> Result<Vec<u8>, String> {
+            host::Host::read_at(self, cx, path, offset, cap).await
+        }
+
+        async fn stat(&mut self, cx: wit::Context, path: String) -> Result<wit::Stat, String> {
+            host::Host::stat(self, cx, path).await
+        }
+
+        async fn list(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            cap: u32,
+        ) -> Result<Vec<wit::Entry>, String> {
+            host::Host::list(self, cx, path, cap).await
+        }
+
+        async fn state_get(&mut self, cx: wit::Context, key: String) -> Option<String> {
+            host::Host::state_get(self, cx, key).await
+        }
+
+        async fn state_put(
+            &mut self,
+            cx: wit::Context,
+            key: String,
+            value: String,
+        ) -> Result<(), String> {
+            host::Host::state_put(self, cx, key, value).await
+        }
+
+        async fn sessions(&mut self, cx: wit::Context) -> Vec<wit::Session> {
+            host::Host::sessions(self, cx).await
+        }
+
+        async fn timeline_append(
+            &mut self,
+            cx: wit::Context,
+            entry: String,
+        ) -> Result<u64, String> {
+            host::Host::timeline_append(self, cx, entry).await
+        }
+
+        async fn timeline_recent(
+            &mut self,
+            cx: wit::Context,
+            kinds: Vec<String>,
+            limit: u32,
+        ) -> Vec<String> {
+            host::Host::timeline_recent(self, cx, kinds, limit).await
+        }
+
+        async fn emit(&mut self, cx: wit::Context, event: String) {
+            host::Host::emit(self, cx, event).await
+        }
+
+        async fn now_ms(&mut self) -> u64 {
+            host::Host::now_ms(self).await
+        }
+
+        async fn log(&mut self, level: wit::Level, message: String) {
+            host::Host::log(self, level, message).await
+        }
+    }
+
+    impl old_platform::Host for HostState {
+        async fn output_read(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            offset: u64,
+            cap: u32,
+        ) -> Result<Vec<u8>, String> {
+            platform::Host::output_read(self, cx, path, offset, cap).await
+        }
+
+        async fn output_list(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            cap: u32,
+        ) -> Result<Vec<wit::Entry>, String> {
+            platform::Host::output_list(self, cx, path, cap).await
+        }
+
+        async fn output_write(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            bytes: Vec<u8>,
+        ) -> Result<(), String> {
+            platform::Host::output_write(self, cx, path, bytes).await
+        }
+
+        async fn output_remove(&mut self, cx: wit::Context, path: String) -> Result<(), String> {
+            platform::Host::output_remove(self, cx, path).await
+        }
+
+        async fn publish(
+            &mut self,
+            cx: wit::Context,
+            surface: String,
+            key: String,
+            data: String,
+        ) -> Result<(), String> {
+            platform::Host::publish(self, cx, surface, key, data).await
+        }
+
+        async fn invalidate(&mut self, cx: wit::Context, view: String) {
+            platform::Host::invalidate(self, cx, view).await
+        }
+
+        async fn watch(&mut self, cx: wit::Context, paths: Vec<String>) -> Result<(), String> {
+            platform::Host::watch(self, cx, paths).await
+        }
+
+        async fn setting_get(&mut self, cx: wit::Context, key: String) -> Option<String> {
+            platform::Host::setting_get(self, cx, key).await
+        }
+
+        async fn state_keep(
+            &mut self,
+            cx: wit::Context,
+            key: String,
+            value: String,
+        ) -> Result<(), String> {
+            platform::Host::state_keep(self, cx, key, value).await
+        }
+
+        async fn roots(&mut self, cx: wit::Context) -> String {
+            platform::Host::roots(self, cx).await
+        }
+
+        async fn job_start(&mut self, cx: wit::Context, spec: String) -> Result<String, String> {
+            platform::Host::job_start(self, cx, spec).await
+        }
+
+        async fn job_status(&mut self, cx: wit::Context, id: String) -> String {
+            platform::Host::job_status(self, cx, id).await
+        }
+
+        async fn job_cancel(&mut self, cx: wit::Context, id: String) {
+            platform::Host::job_cancel(self, cx, id).await
+        }
+
+        async fn tool_state(&mut self, cx: wit::Context, tool: String) -> String {
+            platform::Host::tool_state(self, cx, tool).await
+        }
+
+        async fn web_call(&mut self, cx: wit::Context, spec: String) -> Result<String, String> {
+            platform::Host::web_call(self, cx, spec).await
+        }
+
+        async fn web_call_result(
+            &mut self,
+            cx: wit::Context,
+            call: String,
+        ) -> Result<Option<String>, String> {
+            platform::Host::web_call_result(self, cx, call).await
+        }
+
+        async fn reveal(&mut self, cx: wit::Context, spec: String) -> Result<String, String> {
+            platform::Host::reveal(self, cx, spec).await
+        }
+
+        async fn package_read(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+            parts: Vec<String>,
+            offset: u64,
+            cap: u32,
+        ) -> Result<wit::PackageView, String> {
+            platform::Host::package_read(self, cx, path, parts, offset, cap).await
+        }
+
+        async fn package_write(
+            &mut self,
+            cx: wit::Context,
+            target: String,
+            source: Option<String>,
+            expect: Option<String>,
+            edit: wit::PackageEdit,
+        ) -> Result<wit::WriteOutcome, String> {
+            platform::Host::package_write(self, cx, target, source, expect, edit).await
+        }
+
+        async fn held(
+            &mut self,
+            cx: wit::Context,
+            path: String,
+        ) -> Result<Option<wit::HoldBy>, String> {
+            platform::Host::held(self, cx, path).await
+        }
+
+        async fn watch_hold(&mut self, cx: wit::Context, path: String) -> Result<(), String> {
+            platform::Host::watch_hold(self, cx, path).await
+        }
+    }
+}
+
 mod v4_host {
     use super::*;
     use v4::chimaera::plugin::{host as old_host, platform as old_platform, types as old};
@@ -1721,6 +1948,36 @@ impl platform::Host for HostState {
             .ok_or_else(|| "no manifest is loaded for this instance".to_string())?;
         self.current(&app, true)?;
         super::reveal::reveal(&app, &m, &self.workspace, session.as_deref(), &spec).await
+    }
+
+    /// `tool-read`: like `package-read`, up to `packs::READ_GRANT` of host
+    /// time beyond the guest's budget, except inside a view's `render`,
+    /// which gets none. The manifest and workspace are the instance's own,
+    /// never the guest's `cx`.
+    async fn tool_read(
+        &mut self,
+        _cx: wit::Context,
+        tool: String,
+        pack: String,
+        path: String,
+        offset: u64,
+        cap: u32,
+    ) -> Result<Vec<u8>, String> {
+        let scope = self.scope()?;
+        let (app, render) = (scope.app.clone(), scope.kind == CallKind::Render);
+        let m = self
+            .manifest
+            .clone()
+            .ok_or_else(|| "no manifest is loaded for this instance".to_string())?;
+        let ws = self.workspace.clone();
+        super::still_current(&app, &m, Some(&ws))?;
+        let read = super::packs::read(&app, &m, &ws, &tool, &pack, &path, offset, cap);
+        // A render gets no host-time grant: a view must draw within its own
+        // budget, so a read there runs on it (and is abandoned with it).
+        if render {
+            return read.await;
+        }
+        self.host_work(super::packs::READ_GRANT, read).await
     }
 
     /// `package-read`: up to `package::READ_GRANT` of host time beyond the

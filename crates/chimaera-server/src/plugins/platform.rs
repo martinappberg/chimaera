@@ -272,14 +272,40 @@ pub(crate) const SHELLS: &[&str] = &[
     "node", "env", "xargs",
 ];
 
-/// `[[tools]]`: a side program the host downloads on the user's click.
+/// What a `[[tools]]` entry downloads: programs (the default), or data
+/// packs that are only ever read (0.6).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ToolKind {
+    #[default]
+    Programs,
+    Data,
+}
+
+impl ToolKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ToolKind::Programs => "programs",
+            ToolKind::Data => "data",
+        }
+    }
+}
+
+/// `[[tools]]`: a side program the host downloads on the user's click, or
+/// (`kind = "data"`, 0.6) a set of data packs the plugin reads through the
+/// host and nothing runs.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolDecl {
     pub(crate) id: String,
     pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) kind: ToolKind,
+    /// A program tool's version (a data tool's packs carry their own).
+    #[serde(default)]
     pub(crate) version: String,
-    /// The `[[programs]]` it provides.
+    /// The `[[programs]]` it provides (none for a data tool).
+    #[serde(default)]
     pub(crate) programs: Vec<String>,
     #[serde(default)]
     pub(crate) home: Option<String>,
@@ -288,6 +314,27 @@ pub(crate) struct ToolDecl {
     /// Run once after unpacking, as jobs (programs of this tool only).
     #[serde(default)]
     pub(crate) setup: Vec<SetupStep>,
+    /// A data tool's packs, each installed on its own click.
+    #[serde(default)]
+    pub(crate) packs: Vec<PackDecl>,
+}
+
+/// `[[tools.packs]]`: one data pack, the same download on every platform.
+/// No `bin`, `setup` or `programs`: unknown keys are refused at parse.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackDecl {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    /// Always `"any"`: a pack is data, the same bytes everywhere.
+    pub(crate) platform: String,
+    pub(crate) url: String,
+    pub(crate) sha256: String,
+    /// Bytes; the download stops past it.
+    pub(crate) size: u64,
+    /// `tar`, `tar.gz`, `tar.xz` or `zip`.
+    pub(crate) unpack: String,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -322,10 +369,21 @@ pub(crate) const PLATFORMS: &[&str] = &[
     "macos-aarch64",
 ];
 const UNPACKS: &[&str] = &["tar", "tar.gz", "tar.xz", "zip", "none"];
+/// A pack is an archive of files: `none` would name a lone file after a
+/// program, and a pack has none.
+const PACK_UNPACKS: &[&str] = &["tar", "tar.gz", "tar.xz", "zip"];
 /// A tool download's ceiling, whatever it declares.
 pub(crate) const DOWNLOAD_MAX: u64 = 2 << 30;
 const PROGRAMS_MAX: usize = 32;
 const TOOLS_MAX: usize = 8;
+/// A data pack's platform: the only one it may name.
+pub(crate) const PLATFORM_ANY: &str = "any";
+/// Packs per plugin, all its data tools together.
+pub(crate) const PACKS_MAX: usize = 16;
+/// A pack download's ceiling.
+pub(crate) const PACK_DOWNLOAD_MAX: u64 = 512 << 20;
+/// The first API with data tools (and `tool-read`).
+const DATA_API: (u64, u64) = (0, 6);
 
 /// This host's platform, as artifacts name it.
 pub(crate) fn this_platform() -> Option<&'static str> {
@@ -339,11 +397,50 @@ pub(crate) fn this_platform() -> Option<&'static str> {
 }
 
 impl ToolDecl {
-    /// The artifact for this host, if the tool has one.
+    /// The artifact for this host, if the tool has one (a data tool has
+    /// none: its packs are its downloads).
     pub(crate) fn artifact(&self) -> Option<&ArtifactDecl> {
         let here = this_platform()?;
         self.artifacts.iter().find(|a| a.platform == here)
     }
+
+    pub(crate) fn is_data(&self) -> bool {
+        self.kind == ToolKind::Data
+    }
+
+    pub(crate) fn pack(&self, id: &str) -> Option<&PackDecl> {
+        self.packs.iter().find(|p| p.id == id)
+    }
+}
+
+/// A tool's or pack's version: what names its folder, so never `.`, `..`
+/// or another dot-name (the plugin's own folder, or a name swept as an
+/// install's leftover and refused by `tool-read`).
+fn valid_version(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+}
+
+/// A URL that names a release that moves (a pinned sha256 would then stop
+/// matching, or worse, match only by accident of timing).
+fn moving_release(url: &str) -> bool {
+    [
+        "/latest/",
+        "/latest",
+        "/daily/",
+        "/nightly/",
+        "/main/",
+        "/master/",
+    ]
+    .iter()
+    .any(|m| url.contains(m))
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A program name: what the host looks up on a PATH, never a path.
@@ -406,6 +503,7 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
         }
     }
     let mut ids = BTreeSet::new();
+    let mut packs = 0;
     for t in &m.tools {
         if !super::valid_id(&t.id) {
             return Err(format!(
@@ -417,12 +515,28 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
             return Err(format!("tool {:?} is declared twice", t.id));
         }
         short(&format!("tool {}'s name", t.id), &t.name, TITLE_MAX)?;
-        let version_ok = !t.version.is_empty()
-            && t.version.len() <= 64
-            && t.version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
-        if !version_ok {
+        if let Some(home) = &t.home {
+            if https_host(home).is_none() {
+                return Err(format!("tool {}: home must be an https URL", t.id));
+            }
+        }
+        if t.is_data() {
+            packs += t.packs.len();
+            if packs > PACKS_MAX {
+                return Err(format!(
+                    "at most {PACKS_MAX} data packs a plugin (all its data tools together)"
+                ));
+            }
+            validate_data_tool(m, t)?;
+            continue;
+        }
+        if !t.packs.is_empty() {
+            return Err(format!(
+                "tool {}: only a data tool (kind = \"data\") has packs",
+                t.id
+            ));
+        }
+        if !valid_version(&t.version) {
             return Err(format!(
                 "tool {}: version {:?} is not a version",
                 t.id, t.version
@@ -437,11 +551,6 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
                     "tool {}: program {p:?} is not in [[programs]] (only declared programs run)",
                     t.id
                 ));
-            }
-        }
-        if let Some(home) = &t.home {
-            if https_host(home).is_none() {
-                return Err(format!("tool {}: home must be an https URL", t.id));
             }
         }
         if t.artifacts.is_empty() {
@@ -466,21 +575,13 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
             if https_host(&a.url).is_none() {
                 return Err(format!("tool {}: {} is not an https URL", t.id, a.url));
             }
-            let moving = [
-                "/latest/",
-                "/latest",
-                "/daily/",
-                "/nightly/",
-                "/main/",
-                "/master/",
-            ];
-            if moving.iter().any(|m| a.url.contains(m)) {
+            if moving_release(&a.url) {
                 return Err(format!(
                     "tool {}: {} names a moving release; pin a fixed one",
                     t.id, a.url
                 ));
             }
-            if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_sha256(&a.sha256) {
                 return Err(format!("tool {}: every artifact needs its sha256", t.id));
             }
             if a.size == 0 || a.size > DOWNLOAD_MAX {
@@ -510,6 +611,85 @@ fn validate_programs(m: &Manifest) -> Result<(), String> {
                     t.id, step.program
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A data tool (0.6): packs only, each a fixed, checked download of plain
+/// files for every platform.
+fn validate_data_tool(m: &Manifest, t: &ToolDecl) -> Result<(), String> {
+    if super::api_parts(&m.api).is_none_or(|v| v < DATA_API) {
+        return Err(format!(
+            "tool {}: kind = \"data\" needs api = \"0.6\" or later",
+            t.id
+        ));
+    }
+    for (field, empty) in [
+        ("programs", t.programs.is_empty()),
+        ("artifacts", t.artifacts.is_empty()),
+        ("setup", t.setup.is_empty()),
+        ("version", t.version.is_empty()),
+    ] {
+        if !empty {
+            return Err(format!(
+                "tool {}: a data tool has no {field} (it lists [[tools.packs]], each with its \
+                 own version, and nothing in it runs)",
+                t.id
+            ));
+        }
+    }
+    if t.packs.is_empty() {
+        return Err(format!(
+            "tool {}: a data tool lists its packs ([[tools.packs]])",
+            t.id
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for p in &t.packs {
+        if !super::valid_id(&p.id) {
+            return Err(format!(
+                "tool {}: pack id {:?} must be lowercase letters, digits and dashes",
+                t.id, p.id
+            ));
+        }
+        if !ids.insert(p.id.as_str()) {
+            return Err(format!("tool {}: pack {:?} is declared twice", t.id, p.id));
+        }
+        let what = format!("tool {} pack {}", t.id, p.id);
+        short(&format!("{what}'s name"), &p.name, TITLE_MAX)?;
+        // "current" is the name of the link that points at a version.
+        if !valid_version(&p.version) || p.version == "current" {
+            return Err(format!("{what}: version {:?} is not a version", p.version));
+        }
+        if p.platform != PLATFORM_ANY {
+            return Err(format!(
+                "{what}: platform is \"{PLATFORM_ANY}\" (a pack is the same data everywhere)"
+            ));
+        }
+        if https_host(&p.url).is_none() {
+            return Err(format!("{what}: {} is not an https URL", p.url));
+        }
+        if moving_release(&p.url) {
+            return Err(format!(
+                "{what}: {} names a moving release; pin a fixed one",
+                p.url
+            ));
+        }
+        if !valid_sha256(&p.sha256) {
+            return Err(format!("{what}: sha256 is 64 hex digits"));
+        }
+        if p.size == 0 || p.size > PACK_DOWNLOAD_MAX {
+            return Err(format!(
+                "{what}: size is 1 byte to {} MiB",
+                PACK_DOWNLOAD_MAX >> 20
+            ));
+        }
+        if !PACK_UNPACKS.contains(&p.unpack.as_str()) {
+            return Err(format!(
+                "{what}: unpack is one of {}",
+                PACK_UNPACKS.join(", ")
+            ));
         }
     }
     Ok(())
@@ -780,10 +960,28 @@ pub(crate) fn wire(m: &Manifest) -> Value {
         "settings": m.settings.iter().map(SettingDecl::json).collect::<Vec<_>>(),
         "programs": m.programs.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
         "tools": m.tools.iter().map(|t| {
+            if t.is_data() {
+                return json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "kind": t.kind.as_str(),
+                    "version": "",
+                    "programs": [],
+                    "home": t.home,
+                    "download": null,
+                    "packs": t.packs.iter().map(|p| json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "version": p.version,
+                        "download": {"host": https_host(&p.url), "size": p.size},
+                    })).collect::<Vec<_>>(),
+                });
+            }
             let a = t.artifact();
             json!({
                 "id": t.id,
                 "name": t.name,
+                "kind": t.kind.as_str(),
                 "version": t.version,
                 "programs": t.programs,
                 "home": t.home,
@@ -829,6 +1027,9 @@ pub(crate) struct Platform {
     /// Package writes: per-plugin rate windows and the writer limit
     /// (`package`).
     pub(crate) package: super::package::Writes,
+    /// Data pack reads: per-plugin rate windows and the reader limit
+    /// (`packs`).
+    pub(crate) packs: super::packs::PackReads,
 }
 
 impl Platform {
@@ -850,6 +1051,7 @@ impl Platform {
             reveals: Default::default(),
             holds: Default::default(),
             package: Default::default(),
+            packs: Default::default(),
         }
     }
 }
@@ -1031,6 +1233,283 @@ label = "Engine"
         .err()
         .unwrap();
         assert!(err.contains("0.2"), "{err}");
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A 0.6 manifest with a data tool whose one pack has `pack` as its
+    /// body (TOML lines), after `tool` lines on the tool itself.
+    fn data_manifest(api: &str, tool: &str, pack: &str) -> Result<Manifest, String> {
+        super::super::parse_manifest(&format!(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"{api}\"\n[[tools]]\nid = \"icons\"\nname = \"Icon packs\"\n\
+             kind = \"data\"\n{tool}\n[[tools.packs]]\n{pack}\n"
+        ))
+    }
+
+    fn pack_lines(over: &[(&str, &str)]) -> String {
+        let mut fields = vec![
+            ("id", "\"lucide\"".to_string()),
+            ("name", "\"Lucide\"".to_string()),
+            ("version", "\"1.83.0\"".to_string()),
+            ("platform", "\"any\"".to_string()),
+            (
+                "url",
+                "\"https://example.org/packs/lucide-1.83.0.zip\"".to_string(),
+            ),
+            ("sha256", format!("\"{SHA}\"")),
+            ("size", "786022".to_string()),
+            ("unpack", "\"zip\"".to_string()),
+        ];
+        for (k, v) in over {
+            match fields.iter_mut().find(|(f, _)| f == k) {
+                Some(slot) => slot.1 = v.to_string(),
+                None => fields.push((k, v.to_string())),
+            }
+        }
+        fields
+            .into_iter()
+            .filter(|(_, v)| v != "-")
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_data_tool_declares_packs_and_the_card_says_them() {
+        let m = data_manifest(
+            "0.6",
+            "home = \"https://example.org/packs\"",
+            &pack_lines(&[]),
+        )
+        .unwrap();
+        let t = &m.tools[0];
+        assert_eq!(t.kind, ToolKind::Data);
+        assert!(t.version.is_empty() && t.programs.is_empty());
+        assert_eq!(t.pack("lucide").unwrap().size, 786022);
+        assert!(t.artifact().is_none());
+        let card = wire(&m);
+        assert_eq!(
+            card["tools"][0],
+            json!({
+                "id": "icons", "name": "Icon packs", "kind": "data", "version": "",
+                "programs": [], "home": "https://example.org/packs", "download": null,
+                "packs": [{"id": "lucide", "name": "Lucide", "version": "1.83.0",
+                           "download": {"host": "example.org", "size": 786022}}],
+            })
+        );
+        // A program tool says its kind too, and is otherwise as before.
+        let p = manifest(
+            "[[programs]]\nname = \"jq\"\n[[tools]]\nid = \"jq\"\nname = \"jq\"\n\
+             version = \"1.7\"\nprograms = [\"jq\"]\n[[tools.artifacts]]\n\
+             platform = \"linux-x86_64\"\nurl = \"https://example.org/jq\"\n\
+             sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\
+             size = 10\nunpack = \"none\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.tools[0].kind, ToolKind::Programs);
+        assert_eq!(wire(&p)["tools"][0]["kind"], "programs");
+        assert!(wire(&p)["tools"][0].get("packs").is_none());
+    }
+
+    #[test]
+    fn a_data_tool_is_refused_what_it_may_not_have() {
+        let ok = pack_lines(&[]);
+        let second = |id: &str| {
+            format!(
+                "{ok}\n[[tools.packs]]\n{}",
+                pack_lines(&[("id", &format!("\"{id}\""))])
+            )
+        };
+        let seventeen = (0..17)
+            .map(|i| pack_lines(&[("id", &format!("\"p{i}\""))]))
+            .collect::<Vec<_>>()
+            .join("\n[[tools.packs]]\n");
+        let too_big = (PACK_DOWNLOAD_MAX + 1).to_string();
+        let cases: Vec<(&str, String, String, &str)> = vec![
+            (
+                "programs",
+                "0.6".into(),
+                "programs = [\"x\"]".into(),
+                "has no programs",
+            ),
+            (
+                "artifacts",
+                "0.6".into(),
+                format!(
+                    "[[tools.artifacts]]\nplatform = \"linux-x86_64\"\n\
+                     url = \"https://example.org/x\"\nsha256 = \"{SHA}\"\nsize = 1\n\
+                     unpack = \"zip\""
+                ),
+                "has no artifacts",
+            ),
+            (
+                "setup",
+                "0.6".into(),
+                "[[tools.setup]]\nprogram = \"x\"".into(),
+                "has no setup",
+            ),
+            (
+                "version",
+                "0.6".into(),
+                "version = \"1.0\"".into(),
+                "has no version",
+            ),
+            (
+                "old api",
+                "0.5".into(),
+                String::new(),
+                "needs api = \"0.6\"",
+            ),
+        ];
+        for (label, api, tool, why) in cases {
+            // `[[tools.artifacts]]` / `[[tools.setup]]` must come after the
+            // tool's own keys and before its packs.
+            let err = data_manifest(&api, &tool, &ok).unwrap_err();
+            assert!(err.contains(why), "{label}: {err}");
+        }
+        // No packs at all.
+        let err = super::super::parse_manifest(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.6\"\n[[tools]]\nid = \"icons\"\nname = \"Icons\"\nkind = \"data\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("lists its packs"), "{err}");
+        for (label, pack, why) in [
+            ("duplicate", second("lucide"), "declared twice"),
+            ("bad id", pack_lines(&[("id", "\"A+b\"")]), "pack id"),
+            (
+                "platform",
+                pack_lines(&[("platform", "\"linux-x86_64\"")]),
+                "platform is \"any\"",
+            ),
+            (
+                "unpack none",
+                pack_lines(&[("unpack", "\"none\"")]),
+                "unpack is one of",
+            ),
+            (
+                "unpack rar",
+                pack_lines(&[("unpack", "\"rar\"")]),
+                "unpack is one of",
+            ),
+            (
+                "http",
+                pack_lines(&[("url", "\"http://example.org/p.zip\"")]),
+                "not an https URL",
+            ),
+            (
+                "moving",
+                pack_lines(&[("url", "\"https://example.org/releases/latest/p.zip\"")]),
+                "moving release",
+            ),
+            ("short sha", pack_lines(&[("sha256", "\"abc\"")]), "64 hex"),
+            (
+                "not hex",
+                pack_lines(&[("sha256", &format!("\"{}\"", "g".repeat(64)))]),
+                "64 hex",
+            ),
+            ("zero size", pack_lines(&[("size", "0")]), "size is 1 byte"),
+            (
+                "over the cap",
+                pack_lines(&[("size", &too_big)]),
+                "size is 1 byte",
+            ),
+            (
+                "version",
+                pack_lines(&[("version", "\"1 0\"")]),
+                "not a version",
+            ),
+            (
+                "current",
+                pack_lines(&[("version", "\"current\"")]),
+                "not a version",
+            ),
+            ("dot", pack_lines(&[("version", "\".\"")]), "not a version"),
+            (
+                "dotdot",
+                pack_lines(&[("version", "\"..\"")]),
+                "not a version",
+            ),
+            (
+                "dot-name",
+                pack_lines(&[("version", "\".x\"")]),
+                "not a version",
+            ),
+            ("bin", pack_lines(&[("bin", "\"bin\"")]), "unknown field"),
+            ("setup", pack_lines(&[("setup", "[]")]), "unknown field"),
+            ("no platform", pack_lines(&[("platform", "-")]), "platform"),
+            ("too many", seventeen, "at most 16 data packs"),
+        ] {
+            let err = data_manifest("0.6", "", &pack).unwrap_err();
+            assert!(err.contains(why), "{label}: {err}");
+        }
+        // Sixteen is the cap, across every data tool of the plugin.
+        let eight = |prefix: &str| {
+            (0..8)
+                .map(|i| pack_lines(&[("id", &format!("\"{prefix}{i}\""))]))
+                .collect::<Vec<_>>()
+                .join("\n[[tools.packs]]\n")
+        };
+        let two_tools = |second_count: usize| {
+            let more = (0..second_count)
+                .map(|i| pack_lines(&[("id", &format!("\"b{i}\""))]))
+                .collect::<Vec<_>>()
+                .join("\n[[tools.packs]]\n");
+            super::super::parse_manifest(&format!(
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"0.6\"\n[[tools]]\nid = \"a\"\nname = \"A\"\nkind = \"data\"\n\
+                 [[tools.packs]]\n{}\n[[tools]]\nid = \"b\"\nname = \"B\"\n\
+                 kind = \"data\"\n[[tools.packs]]\n{more}\n",
+                eight("a")
+            ))
+        };
+        two_tools(8).expect("sixteen packs in two tools");
+        assert!(two_tools(9).unwrap_err().contains("at most 16 data packs"));
+    }
+
+    #[test]
+    fn a_program_tool_has_no_packs_and_no_any_platform() {
+        let base = format!(
+            "[[programs]]\nname = \"jq\"\n[[tools]]\nid = \"jq\"\nname = \"jq\"\n\
+             version = \"1.7\"\nprograms = [\"jq\"]\n[[tools.artifacts]]\n\
+             url = \"https://example.org/jq\"\nsha256 = \"{SHA}\"\nsize = 10\n\
+             unpack = \"none\"\n"
+        );
+        let with = |platform: &str, extra: &str| {
+            super::super::parse_manifest(&format!(
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"0.6\"\n{base}platform = \"{platform}\"\n{extra}"
+            ))
+        };
+        with("linux-x86_64", "").unwrap();
+        let err = with("any", "").unwrap_err();
+        assert!(err.contains("platform \"any\" is one of"), "{err}");
+        let err = with(
+            "linux-x86_64",
+            &format!("[[tools.packs]]\n{}", pack_lines(&[])),
+        )
+        .unwrap_err();
+        assert!(err.contains("only a data tool"), "{err}");
+        // A program tool still needs its version and programs.
+        let err = super::super::parse_manifest(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.6\"\n[[tools]]\nid = \"jq\"\nname = \"jq\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("is not a version"), "{err}");
+        // Nor may a program tool's version name a dot-folder.
+        for v in [".", "..", ".x"] {
+            let err = super::super::parse_manifest(
+                &format!(
+                    "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"0.6\"\n{base}platform = \"linux-x86_64\"\n"
+                )
+                .replace("version = \"1.7\"", &format!("version = \"{v}\"")),
+            )
+            .unwrap_err();
+            assert!(err.contains("is not a version"), "{v}: {err}");
+        }
     }
 
     #[test]

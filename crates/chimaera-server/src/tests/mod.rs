@@ -30,6 +30,7 @@ mod plugin_holds;
 mod plugin_host;
 mod plugin_jobs;
 mod plugin_package;
+mod plugin_packs;
 mod plugin_platform;
 mod plugin_retired;
 mod plugin_status;
