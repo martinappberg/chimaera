@@ -925,6 +925,30 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   renderer finishes text layout asynchronously and a detached slide measures as empty and loses
   its text — and the strip mounts only the thumbnails near its visible span, two per tick. Charts
   draw with ECharts (most of the viewer's ~1.1 MB / 345 KB-gzip chunk, loaded only by a deck).
+  **A placeholder looks as its layout says.** PowerPoint draws a slide's placeholder with every
+  shape property the slide leaves unsaid taken from the layout's placeholder of the same `idx`,
+  and from the master's of its kind after that; a theme builds its panels this way (a title
+  layout whose title placeholder is filled dark with white text, a "takeaways" column on a
+  tinted box). The renderer passes down a placeholder's position, size and text properties but
+  not its fill, outline, geometry, effects or style, so such a slide lost its panel and its
+  white title sat on white. Before a slide is laid out the viewer writes those properties into
+  the render model's copy of the slide (`pptxInherit.ts` `inheritLooks`, pure, over the
+  offset-carrying scan; called by `pptxDeck.ts` `materializeSlide`, the one way a slide's shapes
+  are laid out), so the renderer parses them as the shape's own: each in its place in `p:spPr`,
+  what the slide states (`a:noFill` included) kept, a picture fill given a relationship of the
+  slide's own to the same target, namespaces declared on what is copied. It is bounded and
+  fails safe: an element past 128 KiB, or one a browser's XML parser would refuse, is not
+  copied; a slide whose placeholders would take more than 1 MiB together, or whose result does
+  not parse, is drawn as written. Only the picture changes: the file, the edit history's parts
+  (a save writes the edit and nothing inherited), the timing extract and Morph's shapes keep
+  the slide as written. A bullet or a list number also takes the weight and slant of its
+  paragraph's first run, as PowerPoint draws it (`pptxBullets.ts`, on the drawn slide). And a
+  slide moved in edit mode keeps its own layout: the renderer finds a slide's layout by its
+  place in the deck, so after a reorder each place is given the layout of the slide now
+  standing there (`reindexLayouts`; before, two swapped slides were drawn on each other's
+  background and layout shapes). Held to the PowerPoint extension's eight curated themes,
+  every layout of each drawn in Chrome and WKWebView and compared with LibreOffice's rendering
+  of the same slide.
   **Builds step click by click.** The show opens each slide as PowerPoint's
   does, before its first click; each click (→, Space, Enter, PageDown) lands on the state
   PowerPoint's show reaches after it (shapes and paragraphs appear and disappear, motion paths

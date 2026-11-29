@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { isOwnerFile, NOTES_PART_MAX, readNotesParts, type NotesSlideRef } from "./pptxDeck";
+import type { PresentationData } from "@aiden0z/pptx-renderer";
+import { absoluteTarget, isOwnerFile, NOTES_PART_MAX, readNotesParts, reindexLayouts, type NotesSlideRef } from "./pptxDeck";
 
 const NOTES_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
 
@@ -89,5 +90,48 @@ describe("PowerPoint's owner file", () => {
     expect(isOwnerFile(prefix + composed, decomposed)).toBe(true);
     expect(isOwnerFile(composed, composed)).toBe(false);
     expect(isOwnerFile(prefix + "Other talk.pptx", composed)).toBe(false);
+  });
+});
+
+describe("every slide is laid out through materializeSlide", () => {
+  // A slide laid out by the renderer's own function first would be drawn
+  // without what its placeholders take from the layout, for good.
+  type Fs = { readdirSync(p: URL, o: { recursive: true }): string[]; readFileSync(p: URL, e: "utf8"): string };
+  const fs = (globalThis as unknown as { process: { getBuiltinModule(id: "node:fs"): Fs } }).process.getBuiltinModule("node:fs");
+
+  it("nothing in the previews calls the renderer's materializeSlideNodes but pptxDeck.ts", () => {
+    const dir = new URL("./", import.meta.url);
+    const callers = fs
+      .readdirSync(dir, { recursive: true })
+      .filter((f) => /\.(ts|svelte)$/.test(f) && !/\.test\.ts$/.test(f) && !f.includes("fixtures"))
+      .filter((f) => /\bmaterialize(All)?SlideNodes\b/.test(fs.readFileSync(new URL(f, dir), "utf8")));
+    expect(callers).toEqual(["pptxDeck.ts"]);
+  });
+});
+
+describe("a deck's parts and places", () => {
+  it("a relationship target is read from the package root, as the renderer reads one", () => {
+    expect(absoluteTarget("ppt/slideLayouts/slideLayout1.xml", "../media/image1.png")).toBe("/ppt/media/image1.png");
+    expect(absoluteTarget("ppt/slideLayouts/slideLayout1.xml", "media/image1.png")).toBe("/ppt/slideLayouts/media/image1.png");
+    expect(absoluteTarget("ppt/slideLayouts/slideLayout1.xml", "/ppt/media/image1.png")).toBe("/ppt/media/image1.png");
+    expect(absoluteTarget("ppt/slideLayouts/slideLayout1.xml", "..\\media\\image1.png")).toBe("/ppt/media/image1.png");
+    expect(absoluteTarget("ppt/slideLayouts/slideLayout1.xml", "/ppt/a/../media/./x.png")).toBe("/ppt/media/x.png");
+    // Above the root stays at the root.
+    expect(absoluteTarget("a.xml", "../../x.png")).toBe("/x.png");
+  });
+
+  it("after a reorder each place has the layout of the slide now standing there", () => {
+    const slides = [
+      { index: 0, layoutIndex: "ppt/slideLayouts/slideLayout2.xml" },
+      { index: 1, layoutIndex: "ppt/slideLayouts/slideLayout1.xml" },
+      { index: 2, layoutIndex: "" },
+    ];
+    // As loaded: slide 0 on layout 1, slide 1 on layout 2, and a stale third place.
+    const pres = { slides, slideToLayout: new Map([[0, "ppt/slideLayouts/slideLayout1.xml"], [1, "ppt/slideLayouts/slideLayout2.xml"], [2, "ppt/slideLayouts/slideLayout9.xml"]]) } as unknown as PresentationData;
+    reindexLayouts(pres);
+    expect([...pres.slideToLayout]).toEqual([
+      [0, "ppt/slideLayouts/slideLayout2.xml"],
+      [1, "ppt/slideLayouts/slideLayout1.xml"],
+    ]);
   });
 });
