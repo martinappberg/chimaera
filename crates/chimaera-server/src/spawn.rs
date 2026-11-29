@@ -125,7 +125,10 @@ pub(crate) async fn spawn_session(
                 .await
                 .map_err(SpawnFailure::Internal)?
                 .0;
-            match chimaera_core::shellint::shell_launch() {
+            match chimaera_core::shellint::shell_launch_for(
+                &chimaera_core::login_shell(),
+                &state.runtime_dir(),
+            ) {
                 Ok(launch) => {
                     opts.command = Some(launch.argv);
                     opts.env.extend(launch.env);
@@ -189,6 +192,7 @@ pub(crate) async fn spawn_session(
                 // PTY TUI spawns are never the Mastermind (a chat-only role);
                 // only active plugins' tools may ride a permissions block.
                 match crate::agents::write_settings(
+                    &state.runtime_dir(),
                     &id,
                     &key,
                     state.port,
@@ -221,7 +225,7 @@ pub(crate) async fn spawn_session(
             // Claude also carries the linked-terminals MCP config (per-session
             // endpoint + key); other agents' MCP integrations come later.
             let mcp_config = if agent_kind == AgentKind::Claude {
-                match crate::agents::write_mcp_config(&id, &key, state.port) {
+                match crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port) {
                     Ok(path) => Some(path),
                     Err(err) => {
                         tracing::error!(%err, "failed to write agent mcp config");

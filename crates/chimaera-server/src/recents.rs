@@ -423,8 +423,8 @@ fn retire_inner(
     crate::upload::prune_session_uploads(state, session_id);
     // And its prelude file (runtime tmp — night-scrub would get leftovers,
     // but tidy is tidy).
-    crate::environment::remove_prelude_file(session_id);
-    crate::agents::remove_fork_context(session_id);
+    crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
+    crate::agents::remove_fork_context(&state.runtime_dir(), session_id);
 
     // A dead Mastermind must not stay bound (the dock would show a ghost),
     // and it never lands in Recents: it is the observer, not a roster

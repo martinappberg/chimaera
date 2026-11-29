@@ -85,7 +85,7 @@ pub(crate) async fn run(
     let prepare_sid = sid.clone();
     let prepare_ws = ws.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let completion = chimaera_core::runtime_dir().join(format!(
+        let completion = prepare_state.runtime_dir().join(format!(
             "extension-action-{}",
             chimaera_core::generate_token()
         ));

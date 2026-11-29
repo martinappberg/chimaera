@@ -896,7 +896,7 @@ async fn run_login(
     let prelude = crate::agent_probe::ProbePrelude::write(state, Some(&workspace)).await;
     let mut env = crate::api::session_env(state, &id, "dark", prelude.path());
     if no_browser {
-        match no_browser_dir().await {
+        match no_browser_dir(state.runtime_dir()).await {
             Ok(dir) => env = with_path_prefix(env, &dir),
             Err(err) => {
                 return (
@@ -978,8 +978,8 @@ fn marked(argv: Vec<String>) -> Vec<String> {
 /// A folder whose `open` and `xdg-open` do nothing, for a login that would
 /// open a browser itself (the app opens the page). Under the runtime dir;
 /// rewritten when missing.
-async fn no_browser_dir() -> std::io::Result<PathBuf> {
-    let dir = chimaera_core::runtime_dir().join("no-browser");
+async fn no_browser_dir(runtime: PathBuf) -> std::io::Result<PathBuf> {
+    let dir = runtime.join("no-browser");
     tokio::task::spawn_blocking(move || {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir)?;
