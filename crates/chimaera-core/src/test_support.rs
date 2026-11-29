@@ -114,7 +114,12 @@ fn release(path: &Path) {
         ));
         let gone = PathBuf::from(gone);
         match std::fs::rename(path, &gone) {
-            Ok(()) => gone,
+            Ok(()) => {
+                // Noted for the exit sweep: a thread no test joins that
+                // still writes there can make this removal fail.
+                paths.insert(gone.clone(), 0);
+                gone
+            }
             Err(_) => {
                 // Nothing there, or it would not move: remove it in place,
                 // still under the lock.
@@ -170,9 +175,10 @@ fn sweep_at_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         SWEEPER.store(std::process::id(), Ordering::Relaxed);
-        // SAFETY: `sweep` is a plain `extern "C" fn()` that never unwinds
-        // (no panicking call, and the lock's poison is taken, not unwrapped),
-        // which is all `atexit` asks of its argument.
+        // SAFETY: `atexit` asks for a function pointer that stays valid
+        // until the process exits, which a fn item is. `sweep` also never
+        // panics (the lock's poison is taken, not unwrapped): a panic leaving
+        // an `extern "C"` fn would abort a run that was exiting cleanly.
         unsafe {
             nix::libc::atexit(sweep);
         }
@@ -207,6 +213,12 @@ mod tests {
         format!("chimaera-test-support-{label}-{}", std::process::id())
     }
 
+    /// With the keep variable set for this very run nothing is removed, so
+    /// the tests that prove removal have nothing to prove.
+    fn kept() -> bool {
+        keeps(std::env::var_os(KEEP_ENV).as_deref())
+    }
+
     /// Run `test` the way libtest does: on a thread of its own, joined.
     fn on_a_thread<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         std::thread::spawn(test).join().ok()
@@ -214,6 +226,9 @@ mod tests {
 
     #[test]
     fn a_folder_goes_when_its_thread_ends() {
+        if kept() {
+            return;
+        }
         let path = on_a_thread(|| {
             let path = temp_path(name("pass"));
             std::fs::create_dir_all(path.join("deep/er")).unwrap();
@@ -227,6 +242,9 @@ mod tests {
 
     #[test]
     fn a_file_goes_and_a_path_never_made_is_no_error() {
+        if kept() {
+            return;
+        }
         let (file, never) = on_a_thread(|| {
             let file = temp_path(name("file"));
             std::fs::write(&file, b"x").unwrap();
@@ -239,6 +257,9 @@ mod tests {
 
     #[test]
     fn a_folder_goes_when_its_thread_panics() {
+        if kept() {
+            return;
+        }
         let made = name("panic");
         let outcome = on_a_thread({
             let made = made.clone();
@@ -253,6 +274,9 @@ mod tests {
 
     #[test]
     fn a_shared_folder_stays_until_its_last_user_ends() {
+        if kept() {
+            return;
+        }
         let shared = name("shared");
         let (made, hold) = std::sync::mpsc::channel::<()>();
         let (release, held) = std::sync::mpsc::channel::<()>();
@@ -280,6 +304,9 @@ mod tests {
 
     #[test]
     fn a_name_is_free_for_the_next_test_once_its_folder_went() {
+        if kept() {
+            return;
+        }
         let again = name("again");
         for round in 0..3 {
             let path = on_a_thread({
@@ -299,6 +326,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_folder_left_locked_still_goes() {
+        if kept() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let path = on_a_thread(|| {
             let path = temp_path(name("locked"));
@@ -315,6 +345,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_goes_and_what_it_points_at_stays() {
+        if kept() {
+            return;
+        }
         let target = temp_path(name("link-target"));
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("kept"), b"x").unwrap();
