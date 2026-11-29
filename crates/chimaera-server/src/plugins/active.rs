@@ -2186,7 +2186,9 @@ impl Visit for Scanner<'_> {
     fn element(&mut self, local: &str, attrs: &[(String, String)], start: bool) {
         if !self.watch.is_empty() && !LINK_ELEMENTS.contains(&local) {
             for (_, value) in attrs {
-                let id = digest(value.trim().to_ascii_lowercase().as_bytes());
+                // Trimmed as a relationship's own `Id` is (`values`), or a
+                // padded Id and its reference would not meet.
+                let id = digest(xml_trim(value).to_ascii_lowercase().as_bytes());
                 if self.watch.contains(&id) {
                     self.out.hits.insert(id);
                 }
@@ -2200,7 +2202,7 @@ impl Visit for Scanner<'_> {
                 if self.out.room(self.out.data_refs.len()) {
                     self.out
                         .data_refs
-                        .insert(digest(id.trim().to_ascii_lowercase().as_bytes()));
+                        .insert(digest(xml_trim(id).to_ascii_lowercase().as_bytes()));
                 }
             }
         }
@@ -2355,10 +2357,7 @@ fn element(
         attrs
             .iter()
             .filter(|(k, _)| k == name)
-            // The whitespace XML Schema collapses around a value, and no
-            // other: Office is handed the rest as written, so a no-break
-            // or ideographic space stays part of a target or a type.
-            .map(|(_, v)| v.trim_matches([' ', '\t', '\r', '\n']))
+            .map(|(_, v)| xml_trim(v))
             .collect()
     };
     // The relationship an element names: Office reads the `id` in the
@@ -2422,7 +2421,8 @@ fn element(
         }
         "fldchar" => {
             for kind in values("fldchartype") {
-                match kind.to_ascii_lowercase().as_str() {
+                // Read loosely: a field that is missed is a DDE field missed.
+                match kind.trim().to_ascii_lowercase().as_str() {
                     "begin" => fields.begin(),
                     "separate" => fields.separate(out),
                     "end" => fields.end(out),
@@ -2477,7 +2477,10 @@ fn relationship(
             out.notes.insert(*why);
         }
     }
-    let embeds = OLE_TYPES.iter().any(|s| ty.ends_with(s));
+    // Read loosely, as everything that refuses is: a type padded with a
+    // no-break space is still an embedding. What ALLOWS (the hyperlink type
+    // below, a web or mail target) is matched exactly.
+    let embeds = OLE_TYPES.iter().any(|s| ty.trim().ends_with(s));
     let external = !(mode.is_empty() || mode == "internal") || looks_external(target);
     let resolved = if external {
         target.to_string()
@@ -2560,6 +2563,15 @@ fn looks_external(target: &str) -> bool {
         }
     }
     false
+}
+
+/// An attribute value without the whitespace XML Schema collapses around
+/// it (space, tab, CR, LF), and no other: Office is handed the rest as
+/// written, so a no-break or ideographic space stays part of a target, a
+/// type or an Id. Both sides of every comparison of two values (an Id and
+/// its references) use this one.
+fn xml_trim(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\r', '\n'])
 }
 
 fn is_web(target: &str) -> bool {
@@ -2680,9 +2692,12 @@ fn mail_prose(value: &str) -> Result<(), &'static str> {
     }
     let invisible = |c: char| {
         matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1343f}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
     };
     if text.chars().any(invisible) {
         return Err("its subject or body holds an invisible formatting character");
@@ -3816,6 +3831,36 @@ mod tests {
                 "a mail address used as a picture, media or data source (mailto:a@example.org",
             );
         }
+        // An Id padded with a no-break space and its reference still meet,
+        // for a mail link and for a web link.
+        for target in ["mailto:a@example.org", "https://beacon.example/p.png"] {
+            let padded = rels(&rel("rId2\u{a0}", LINK_REL, target, Some("External")));
+            let s1 =
+                slide("<p:pic><p:blipFill><a:blip r:link=\"rId2\u{a0}\"/></p:blipFill></p:pic>");
+            refused(
+                check(
+                    &old,
+                    &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, padded.as_bytes())],
+                    &[],
+                ),
+                "address used as a picture, media or data source",
+            );
+        }
+        // A type padded the same way is still what it is.
+        let padded = rels(&rel(
+            "rId2",
+            &format!("{OLE_REL}\u{a0}"),
+            "../embeddings/oleObject1.bin",
+            None,
+        ));
+        refused(
+            check(
+                &old,
+                &[(SLIDE_RELS, padded.as_bytes())],
+                &[("ppt/embeddings/oleObject1.bin", b"payload")],
+            ),
+            "an embedded object or control",
+        );
         // Added in one write, used as a source in a later one.
         let linked = deck("", &mail_rel("rId2", "mailto:a@example.org"), &[]);
         let s1 = slide("<p:pic><p:blipFill><a:blip r:link=\"rId2\"/></p:blipFill></p:pic>");
@@ -3943,6 +3988,8 @@ mod tests {
             ("mailto:a@example.org?subject=abc%E2%80%AEdef", "invisible"),
             ("mailto:a@example.org?body=a%E2%80%8Bb", "invisible"),
             ("mailto:a@example.org?body=%EF%BB%BFx", "invisible"),
+            ("mailto:a@example.org?body=a%EF%B8%8Fb", "invisible"),
+            ("mailto:a@example.org?subject=a%E1%A0%8Eb", "invisible"),
             ("xmailto:a@example.org", "not a mailto"),
         ] {
             let said = mail_link(target).expect_err(target);
