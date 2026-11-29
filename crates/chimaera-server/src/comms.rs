@@ -15,9 +15,12 @@
 //!   (`BackgroundTool {for_message}`, the CLI's Ctrl-B): the Agent call
 //!   returns, PostToolUse fires on the main thread, and the message rides it
 //!   (PROTOCOL.md Pass 44).
-//! - codex chat: `SendIfRunning` — steered into the running turn, settled
-//!   `Dropped` (back in the inbox) when it misses. A steer ends the parent's
-//!   collab `wait` at once (Pass 44); a running command keeps it until then.
+//! - a chat whose driver takes `SendIfRunning` (codex; Antigravity's
+//!   `agy acp`, PROTOCOL.md Pass 62): steered into the running turn, settled
+//!   `Dropped` (back in the inbox) when it misses. A codex steer ends the
+//!   parent's collab `wait` at once (Pass 44); a running command keeps it
+//!   until then. agy refuses a steer while an approval or question is open,
+//!   which settles it `Dropped` too.
 //! - codex (and other hook-less) terminals: the inbox only (`read_messages`).
 //!
 //! An idle chat reader is woken — a real, billed turn — only as the user's
@@ -693,6 +696,9 @@ pub(crate) struct Reader {
     /// `agents.communication.freeSubagents`: a message may move this claude
     /// chat's foreground subagent to the background.
     pub(crate) free_subagents: bool,
+    /// A chat whose driver takes `SendIfRunning` into its running turn
+    /// (`ChatInfo::steers_running`): a message is steered in mid-turn.
+    pub(crate) steers: bool,
 }
 
 /// What a busy reader's next step waits on, as the message's fate turns on it.
@@ -789,7 +795,7 @@ impl Reader {
 
     /// Where a message to it goes while it works / while idle, in words.
     fn reach(&self, policy: WakePolicy, mastermind_auto: bool) -> &'static str {
-        if self.busy && (self.claude() || (self.chat && self.agent == "codex")) {
+        if self.busy && (self.claude() || (self.chat && self.steers)) {
             return match self.blocked() {
                 Blocked::SubagentPassable if self.claude() => {
                     "a message moves its subagent to the background and reaches it now"
@@ -803,7 +809,7 @@ impl Reader {
         }
         match (self.chat, self.claude(), self.busy) {
             (_, true, true) => "reads messages at its next step",
-            (true, false, true) if self.agent == "codex" => "reads messages at its next step",
+            (true, false, true) if self.steers => "reads messages at its next step",
             (true, false, true) => "messages wait until its current turn finishes",
             (false, true, false) => "sees messages with the user's next prompt there",
             (false, false, _) if self.agent == "codex" => {
@@ -869,6 +875,7 @@ pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
                 None
             },
             free_subagents: free_subagents(state),
+            steers: info.steers_running,
         });
     }
     let info = state.sessions.get(sid)?;
@@ -890,6 +897,7 @@ pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
         created_ms: info.created_at.saturating_mul(1000),
         wait: hook_wait.filter(|_| busy),
         free_subagents: false,
+        steers: false,
     })
 }
 
@@ -1286,7 +1294,7 @@ fn plan_for(
             }
         }
         (_, true, true) => Plan::Carrier,
-        (true, false, true) if reader.agent == "codex" => Plan::Steer,
+        (true, false, true) if reader.steers => Plan::Steer,
         (true, false, true) => Plan::Inbox("its current turn is still running"),
         (false, true, false) => Plan::Carrier,
         (false, false, _) => Plan::Inbox("a terminal without hooks"),
@@ -2247,6 +2255,7 @@ fn reader_or_ghost(state: &AppState, sid: &str, ws: &str, note: &timeline::Note)
         created_ms: 0,
         wait: None,
         free_subagents: false,
+        steers: false,
     })
 }
 
@@ -3067,6 +3076,7 @@ mod tests {
             created_ms: 0,
             wait: None,
             free_subagents: true,
+            steers: false,
         }
     }
 
@@ -3332,6 +3342,36 @@ mod tests {
         }
     }
 
+    /// `agy acp` takes a prompt into its running turn and says so with
+    /// `send_if_running` (PROTOCOL.md Pass 62): a busy chat that steers gets
+    /// the message mid-turn, whatever the agent is called.
+    #[test]
+    fn a_busy_chat_that_steers_reads_messages_at_its_next_step() {
+        let mut st = CommsState::default();
+        let from = reader("s-from");
+        let mut to = reader("s-to");
+        to.agent = "agy".into();
+        to.busy = true;
+        to.steers = true;
+        assert_eq!(
+            plan_for(
+                &mut st,
+                WakePolicy::Never,
+                &from,
+                &to,
+                false,
+                false,
+                false,
+                None
+            ),
+            Plan::Steer
+        );
+        assert_eq!(
+            to.reach(WakePolicy::Never, false),
+            "reads messages at its next step"
+        );
+    }
+
     #[test]
     fn plans_follow_surface_state_and_policy() {
         let mut st = CommsState::default();
@@ -3343,6 +3383,7 @@ mod tests {
         to.busy = true;
         assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Carrier);
         to.agent = "codex".into();
+        to.steers = true;
         assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Steer);
         to.chat = false;
         assert!(matches!(
@@ -3494,6 +3535,7 @@ mod tests {
         // A codex chat's steer ends its collab wait; a command keeps it.
         let mut codex = to.clone();
         codex.agent = "codex".into();
+        codex.steers = true;
         assert_eq!(plan(&mut st, &codex, false), Plan::Steer);
         assert_eq!(codex.blocked(), Blocked::SubagentPassable);
         codex.wait = Some(waiting(WaitKind::Command, "cmd"));

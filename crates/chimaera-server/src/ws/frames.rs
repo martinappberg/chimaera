@@ -354,6 +354,7 @@ pub(crate) mod samples {
             }),
             // Never serialized: a rich row proves it stays off the wire.
             conversation_auto_compact: rich.then_some(false),
+            steers_running: false,
         }
     }
 }

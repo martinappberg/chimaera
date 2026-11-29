@@ -2126,3 +2126,33 @@ The newest agy the managed installer offered was 1.5.18. It was installed throug
 ### Gate (Pass 64)
 
 - Live: `CHIMAERA_TEST_AGY_ACP=<managed>/agy/1.5.18/bin/agy cargo test -p chimaera-agent --test acp_live antigravity -- --ignored` passed on this branch before and after merging main (Pass 63).
+
+## Pass 65 — 2026-11-28: `agy acp` parity with the native drivers (agy 1.5.18)
+
+A raw ACP client (initialize with `elicitation.form` → `authenticate oauth-personal` → `session/new` → prompts, permissions allowed once) against the managed agy 1.5.18's `agy acp`, in throwaway workspaces, plus one print-mode run of the CLI. Probed: what a turn's response carries, `session_info_update`, a delegated subagent, `/compact`, `/goal`, `/schedule`, `session/list`, and whether the CLI resumes an ACP conversation. Facts are in [acp.md](acp.md).
+
+### Findings
+
+- **Turn tokens.** Every `session/prompt` response carries `usage {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}` for that turn alone. `inputTokens` leaves out the cached reads; `outputTokens` includes the thought tokens (total = input + cached read + cached write + output: 9807 + 23 = 9830; 15600 + 15632 + 420 = 31652).
+- **Title.** `session_info_update {title}` arrives once, during the first turn ("Request To Reply Pong"), the same title `session/list` reports.
+- **Subagent.** Unchanged from Pass 64: `invoke_subagent` completes at dispatch with no `rawOutput`, `content` or child id; the child's calls arrive as `<child conversation uuid>:call_<n>` with nothing naming the parent call.
+- **`/compact`** as a prompt is a normal turn: no frames but the agent's summary text and the usage, then `end_turn`; the next turn's input is smaller.
+- **`/goal <objective>`** runs ordinary tool calls and ends the reply with the literal text `<!-- GOAL_COMPLETE -->`; no structured frame reports the goal or its state.
+- **`/schedule in 1 minute, …`** is a `schedule` tool call `{DurationSeconds: 60, Prompt}` that stays `in_progress` for the whole delay inside the running turn, then completes; the agent then answers and the turn ends. Nothing fires outside a turn.
+- **Shared conversation store.** `agy -p "…" --conversation <ACP session id>` answered from that ACP conversation's history and reported the same `conversation_id`: the CLI (`--conversation` / `-r` / `--resume`, present from 1.2.16) and `agy acp` keep one store. A conversation the TUI started resumes in `agy acp` by `session/resume`, with no history replay.
+- **The TUI's statusLine names its conversation.** With `--settings` naming a statusLine command, the command's JSON input carries `conversation_id` (empty before the first prompt), a Claude-shaped `model` and `context_window`, and a `transcript_path` that is one shared log for every conversation. A custom statusLine hides agy's default line unless it sets `stack_with_default: true`.
+
+### Adopted
+
+- `TurnCompleted.usage` from the prompt response's `usage` (`acp::turn_usage`, read for any ACP agent that sends it; input = input + cached read + cached write), and session history sums it per turn as it does for Claude chats; an ACP agent that reports none stays `null`.
+- `session_info_update {title}` → `SessionTitle` for every ACP agent.
+- The usage meter's Compact is offered whenever the agent's own command list has `compact`; it sends `/compact` as typed text, as for Claude.
+- Agent communication steers a message into a busy chat whose driver lists `send_if_running` (`ChatInfo::steers_running`), not only Codex: a busy `agy acp` chat reads another agent's message at its next step instead of after the turn.
+- The standalone agy-acp server (`acp::ANTIGRAVITY`) is deprecated: it keeps working, and new Antigravity features target `agy acp`.
+- Terminal resume and the chat↔terminal switch for Antigravity, on one record and one conversation id, when the chat runs `agy acp` (a chat on the standalone server keeps its own store and is refused). An agy terminal resumes with `--conversation <id>`; a fresh one learns its id from a per-session `--settings` statusLine (the Claude heartbeat's wrapper, with `stack_with_default` when the user has no statusLine of their own). A daemon restart resumes an agy or Codex terminal whose id is known.
+
+### Not adopted (recorded for later)
+
+- Showing turns taken in an agy terminal in the chat after a switch back: `session/resume` replays nothing, and `session/load`'s replay is discarded at the handshake. The agent remembers them.
+- A goal or schedule card for `agy acp`: neither has a frame of its own (a text marker; a blocking tool call).
+- Nesting a subagent's rows: still no link from the child's calls to its `invoke_subagent` call.

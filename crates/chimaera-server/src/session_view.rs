@@ -267,7 +267,7 @@ pub(crate) fn sessions_json(state: &AppState) -> Vec<serde_json::Value> {
 
 /// One PTY-backed row: [`session_json`] plus the surface fields a terminal
 /// row carries — `ui` (always `term` here), `chat_capable` (the agent kind
-/// has a chat adapter) and `view_switchable` (claude/codex native controls).
+/// has a chat adapter) and `view_switchable` (`AgentRecord::view_switchable`).
 pub(crate) fn pty_row(
     info: &chimaera_pty::SessionInfo,
     workspace_id: Option<String>,
@@ -294,7 +294,7 @@ pub(crate) fn pty_row(
         );
         map.insert(
             "view_switchable".to_string(),
-            json!(agent.is_some_and(|a| a.kind.native_chat_controls())),
+            json!(agent.is_some_and(|a| a.view_switchable(false))),
         );
     }
     row
@@ -339,7 +339,8 @@ pub(crate) fn switching_row(
         "display_name": record.display_name(None),
         "ui": target,
         "chat_capable": true,
-        "view_switchable": record.kind.native_chat_controls(),
+        // A switch in flight already passed the route's check.
+        "view_switchable": record.shares_conversations,
     })
 }
 

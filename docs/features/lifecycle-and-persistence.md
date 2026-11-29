@@ -34,7 +34,10 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   continuously-reconciled `sessions.json` records each session's *semantic* identity (workspace, cwd,
   agent kind, **surface** (term/chat), native conversation/thread id + transcript path, chat model,
   pinned name, dims, theme, linked-terminal edges). On boot the daemon **resurrects**: shells respawn at
-  their last cwd, claude TUI agents respawn with `--resume`, **chat sessions respawn as chat** through
+  their last cwd, claude TUI agents respawn with `--resume`, a Codex or Antigravity TUI whose id the
+  ledger knows (the one it was resumed from, a chat it was switched from, or agy's statusLine report)
+  respawns with `codex resume <id>` / `agy --conversation <id>` (`AgentKind::terminal_resume`; with
+  no id it retires to Recents as before), **chat sessions respawn as chat** through
   `chat::resurrect_chat`, retaining all five providers' native handles (Claude `--resume`, Codex
   `thread/resume`, ACP session load/resume) and replaying the on-disk journal. Native resume
   still depends on the provider accepting that handle. Sessions Chimaera cannot resurrect live retire

@@ -305,6 +305,13 @@ pub struct ChatInfo {
     /// wire.
     #[serde(skip)]
     pub conversation_auto_compact: Option<bool>,
+    /// The driver takes `SendIfRunning` into a running turn (its
+    /// capabilities list `send_if_running`): agent communication steers a
+    /// message to it mid-turn instead of holding it for the turn's end.
+    /// Folded from the latest `Capabilities`. Daemon-internal, never on the
+    /// wire.
+    #[serde(skip)]
+    pub steers_running: bool,
 }
 
 /// [`ChatInfo::next_wake`].
@@ -722,6 +729,9 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
         } => {
             info.current_mode = Some(mode_id.clone());
         }
+        AgentEvent::Capabilities { capabilities } => {
+            info.steers_running = capabilities.commands.iter().any(|c| c == "send_if_running");
+        }
         AgentEvent::Schedule { wakeup, jobs } => {
             info.next_wake = NextWake::of(wakeup.as_ref(), jobs);
         }
@@ -997,6 +1007,7 @@ impl ChatManager {
             next_wake: None,
             goal: None,
             conversation_auto_compact: spec.conversation_auto_compact,
+            steers_running: false,
         };
         let session = Arc::new(ChatSession {
             unused_startup: AtomicBool::new(journal.last_seq() == 0),
@@ -1665,6 +1676,7 @@ mod tests {
             next_wake: None,
             goal: None,
             conversation_auto_compact: None,
+            steers_running: false,
         }
     }
 

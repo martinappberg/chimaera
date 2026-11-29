@@ -1059,8 +1059,75 @@ async fn a_settle_wakes_a_sender_waiting_for_the_read() {
     }
 }
 
-/// ACP chats cannot be steered mid-turn. Their direct messages must still meet
-/// the wake policy at turn end, without being lost or asking more than once.
+/// Replaces a chat's controls with an ACP driver's: `send_if_running` only
+/// when it takes a prompt into its running turn (`agy acp`, PROTOCOL.md
+/// Pass 62). Waits until the session's info has folded them.
+async fn acp_controls(state: &Arc<AppState>, sid: &str, steers: bool) {
+    let mut commands: Vec<String> = ["send", "permission", "interrupt", "send_after_turn"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if steers {
+        commands.push("send_if_running".into());
+    }
+    state
+        .chat
+        .annotate(
+            sid,
+            chimaera_agent::model::AgentEvent::Capabilities {
+                capabilities: chimaera_agent::capabilities::ChatCapabilities {
+                    commands,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.chat.get(sid).unwrap().steers_running != steers {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "controls not folded"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A busy `agy acp` chat lists `send_if_running`: another agent's message
+/// is steered into its running turn, as into a codex chat's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_agy_chat_that_steers_reads_messages_at_its_next_step() {
+    let state = test_state();
+    set_comms(&state, true, "ask").await;
+    let ws = make_workspace(&state, "comms-agy-steer").await;
+    let a = tui(&state, &ws, "ka");
+    let (c, _) = chat(&state, &ws, "comms-agy-fake").await;
+    acp_controls(&state, &c, true).await;
+    {
+        let mut agents = lock(&state.agents);
+        let record = agents.get_mut(&c).unwrap();
+        record.kind = agents::AgentKind::Antigravity;
+        record.state = agent_state::AgentState::Running;
+    }
+    let (failed, text) = send(
+        &state,
+        &a,
+        "ka",
+        serde_json::json!({"to":c,"text":"steered-agy-message"}),
+    )
+    .await;
+    assert!(!failed, "{text}");
+    assert!(text.contains("next step"), "{text}");
+    assert!(comms(&state, &ws).await["wake_requests"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    state.chat.kill(&c);
+    state.sessions.kill(&a).ok();
+}
+
+/// ACP chats that take no input mid-turn cannot be steered. Their direct
+/// messages must still meet the wake policy at turn end, without being lost
+/// or asking more than once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_acp_messages_reach_the_wake_policy_after_the_turn() {
     for kind in [agents::AgentKind::Antigravity, agents::AgentKind::Grok] {
@@ -1068,9 +1135,11 @@ async fn busy_acp_messages_reach_the_wake_policy_after_the_turn() {
         set_comms(&state, true, "ask").await;
         let ws = make_workspace(&state, "comms-acp-busy").await;
         let a = tui(&state, &ws, "ka");
-        // The fake supplies a live chat transport; the reader's native identity
-        // drives delivery, independently of the driver behind that transport.
+        // The fake supplies a live chat transport; an ACP driver without
+        // mid-turn input (Grok, the standalone agy server) lists no
+        // `send_if_running`, so the fake is given that driver's controls.
         let (c, _) = chat(&state, &ws, "comms-acp-fake").await;
+        acp_controls(&state, &c, false).await;
         {
             let mut agents = lock(&state.agents);
             let record = agents.get_mut(&c).unwrap();

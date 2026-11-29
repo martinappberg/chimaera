@@ -42,7 +42,8 @@ pub(crate) struct CreateSession {
     #[serde(default)]
     model: Option<String>,
     /// Native conversation handle to resume (Claude session id / Codex thread
-    /// id), from Recents or the Claude transcript catalog.
+    /// id / Antigravity conversation id), from Recents or the Claude
+    /// transcript catalog.
     #[serde(default)]
     resume: Option<String>,
     /// A display title to seed a resumed conversation with — the recents row's
@@ -361,12 +362,7 @@ async fn spawn_requested(
                     }
                 },
             };
-            if body.resume.is_some()
-                && !matches!(
-                    agent_kind,
-                    crate::agents::AgentKind::Claude | crate::agents::AgentKind::Codex
-                )
-            {
+            if body.resume.is_some() && !agent_kind.terminal_resume() {
                 return bad_request(format!(
                     "resume is not supported for {} sessions",
                     agent_kind.as_str()
@@ -665,6 +661,11 @@ async fn spawn_chat_ui(
                 crate::history::StartedBy::You,
             );
             state.changes.notify_waiters();
+            // The spawn judged the record (`shares_conversations`).
+            let record = crate::lock(&state.agents)
+                .get(&id)
+                .cloned()
+                .unwrap_or(record);
             Json(crate::chat::chat_session_json(
                 &info,
                 Some(workspace.id),
