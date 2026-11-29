@@ -1161,7 +1161,7 @@ fn element(
             .collect()
     };
     if let Some(name) = OLE_ELEMENTS.iter().find(|n| **n == local) {
-        out.add(Key::OleElement(*name));
+        out.add(Key::OleElement(name));
     }
     for action in values("action") {
         if let Some(action) = counted_action(action) {
