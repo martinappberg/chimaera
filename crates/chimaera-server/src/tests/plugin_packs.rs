@@ -6,7 +6,10 @@
 //! stripped; an update that changes a pack is not read until it is
 //! installed again; a held plugin installs no pack; two packs of one tool
 //! install and remove independently; the program-tool routes refuse a data
-//! tool.
+//! tool. A slot keeps one version: an update removes the old one once the
+//! new one is current and never under a read, a failed update keeps it,
+//! Remove takes every version, and what an earlier update left is swept at
+//! the next install and at daemon start.
 
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -503,6 +506,188 @@ async fn a_hostile_pack_installs_and_leaves_nothing() {
     }
 }
 
+/// The same build with `upd`'s next release declared (what an update that
+/// changes only the pack looks like to the host), held to `sha256` when one
+/// is given in place of the file's own.
+fn next_release(m: &Manifest, sha256: Option<&str>) -> Arc<Manifest> {
+    let next = &archives().upd_next;
+    let mut updated = m.clone();
+    let decl = updated.tools[0]
+        .packs
+        .iter_mut()
+        .find(|p| p.id == "upd")
+        .unwrap();
+    decl.version = next.version.into();
+    decl.url = format!("{HOST}{}", next.path());
+    decl.sha256 = sha256.map_or_else(|| next.declared.clone(), str::to_string);
+    decl.size = next.bytes.len() as u64;
+    Arc::new(updated)
+}
+
+/// A folder in a slot as an install leaves a version: one file, and a
+/// record of `platform` when one is given.
+fn plant(slot: &std::path::Path, version: &str, platform: Option<&str>) {
+    let dir = slot.join(version);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/v.txt"), version.as_bytes()).unwrap();
+    if let Some(platform) = platform {
+        let record = json!({
+            "version": version, "platform": platform, "sha256": sha256(version.as_bytes()),
+            "bytes": 5, "bin": null, "installed_ms": 1,
+        });
+        std::fs::write(dir.join(".chimaera-tool.json"), record.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_failed_update_keeps_the_installed_pack() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-update-fails").await;
+    let (status, body) = install(&state, "upd").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // What an update before a slot kept one version left beside it.
+    plant(&slot(&state, "upd"), "0.9.0", Some("any"));
+
+    // The next release, held to a sha256 its file does not have.
+    let broken = next_release(&m, Some(&sha256(b"another file")));
+    let tool = &broken.tools[0];
+    let err =
+        crate::plugins::toolchain::install_pack(&state, &broken, tool, tool.pack("upd").unwrap())
+            .await
+            .unwrap_err();
+    assert!(err.contains("checksum"), "{err}");
+    // The installed version is still there, current and read; the leftover
+    // went at the install's start, failed or not.
+    assert_eq!(entries(&slot(&state, "upd")), ["1.0.0", "current"]);
+    assert_eq!(read(&state, &m, &ws, "upd", "v.txt").await.unwrap(), b"one");
+    assert_eq!(row(&state, "upd").await["installed"]["version"], "1.0.0");
+}
+
+#[tokio::test]
+async fn an_update_waits_for_a_read_and_a_read_never_sees_it_half_done() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-update-read").await;
+    let (status, body) = install(&state, "upd").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let updated = next_release(&m, None);
+    let packs = &state.plugin_platform.packs;
+
+    // A read inside the old version: the update downloads and unpacks, then
+    // waits; the old version stays whole and current meanwhile.
+    let reading = packs.reading_for_tests(PID, "icons+upd").await;
+    let update = {
+        let (state, updated) = (state.clone(), updated.clone());
+        tokio::spawn(async move {
+            let tool = &updated.tools[0];
+            crate::plugins::toolchain::install_pack(
+                &state,
+                &updated,
+                tool,
+                tool.pack("upd").unwrap(),
+            )
+            .await
+        })
+    };
+    let started = std::time::Instant::now();
+    while !entries(&slot(&state, "upd"))
+        .iter()
+        .any(|n| n.starts_with(".unpack-"))
+    {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!update.is_finished(), "the update waits for the read");
+    let dir = slot(&state, "upd");
+    assert_eq!(
+        std::fs::read_link(dir.join("current")).unwrap(),
+        PathBuf::from("1.0.0")
+    );
+    assert_eq!(std::fs::read(dir.join("1.0.0/v.txt")).unwrap(), b"one");
+    // The read ends: the update lands, and the old folder goes after it.
+    drop(reading);
+    update.await.unwrap().unwrap();
+    assert_eq!(entries(&dir), ["2.0.0", "current"]);
+    assert_eq!(
+        read(&state, &updated, &ws, "upd", "v.txt").await.unwrap(),
+        b"two"
+    );
+
+    // While a change has the pack to itself, a read waits and then fails in
+    // words the plugin can show, never with part of a file.
+    let alone = packs.alone(PID, "icons+upd").await.unwrap();
+    let err = read(&state, &updated, &ws, "upd", "v.txt")
+        .await
+        .unwrap_err();
+    assert!(err.contains("is being updated or removed"), "{err}");
+    drop(alone);
+    assert_eq!(
+        read(&state, &updated, &ws, "upd", "v.txt").await.unwrap(),
+        b"two"
+    );
+    // And a removal that can't have the pack to itself changes nothing.
+    let reading = packs.reading_for_tests(PID, "icons+upd").await;
+    assert!(packs.alone_now(PID, "icons+upd").is_none());
+    drop(reading);
+}
+
+#[tokio::test]
+async fn remove_takes_every_version_and_a_sweep_takes_what_an_update_left() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-sweep").await;
+    let (status, body) = install(&state, "good").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dir = slot(&state, "good");
+    // Beside the current version: two old versions of the pack, a folder
+    // that is no version of it, and one with a program tool's record.
+    plant(&dir, "0.8.0", Some("any"));
+    plant(&dir, "0.9.0", Some("any"));
+    plant(&dir, "notes", None);
+    plant(&dir, "0.7.0", Some("linux-x86_64"));
+    // A program tool's folder and another plugin's are not packs' slots.
+    let tools = crate::plugins::toolchain::tools_root(&state);
+    plant(&tools.join(PID).join("jq"), "0.9.0", Some("any"));
+    plant(&tools.join(PID).join("jq"), "1.0.0", Some("any"));
+    std::os::unix::fs::symlink("1.0.0", tools.join(PID).join("jq/current")).unwrap();
+
+    // Daemon start.
+    {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || crate::plugins::toolchain::sweep_all_leftovers(&state))
+            .await
+            .unwrap();
+    }
+    assert_eq!(entries(&dir), ["0.7.0", "1.0.0", "current", "notes"]);
+    assert_eq!(
+        entries(&tools.join(PID).join("jq")),
+        ["0.9.0", "1.0.0", "current"]
+    );
+    assert_eq!(
+        read(&state, &m, &ws, "good", "svg/a.svg").await.unwrap(),
+        b"<svg/>"
+    );
+
+    // Remove: the whole slot, whatever is current and whatever is beside it.
+    plant(&dir, "0.9.0", Some("any"));
+    let (status, body) = remove(&state, "good").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    assert!(!dir.exists());
+    assert_eq!(row(&state, "good").await["installing"], false);
+    assert!(read(&state, &m, &ws, "good", "svg/a.svg")
+        .await
+        .unwrap_err()
+        .contains("not installed"));
+    // Nothing else of the plugin's went with it.
+    assert_eq!(
+        entries(&tools.join(PID).join("jq")),
+        ["0.9.0", "1.0.0", "current"]
+    );
+    let (status, body) = remove(&state, "good").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], false);
+}
+
 #[tokio::test]
 async fn an_update_that_changes_a_pack_is_not_read_until_installed_again() {
     let _one = PACK_DOWNLOADS.lock().await;
@@ -511,20 +696,9 @@ async fn an_update_that_changes_a_pack_is_not_read_until_installed_again() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(read(&state, &m, &ws, "upd", "v.txt").await.unwrap(), b"one");
 
-    // The same build with the pack's next release declared (what an update
-    // that changes only the pack looks like to the host).
-    let next = &archives().upd_next;
-    let mut updated = (*m).clone();
-    let decl = updated.tools[0]
-        .packs
-        .iter_mut()
-        .find(|p| p.id == "upd")
-        .unwrap();
-    decl.version = next.version.into();
-    decl.url = format!("{HOST}{}", next.path());
-    decl.sha256 = next.declared.clone();
-    decl.size = next.bytes.len() as u64;
-    let updated = Arc::new(updated);
+    assert_eq!(entries(&slot(&state, "upd")), ["1.0.0", "current"]);
+
+    let updated = next_release(&m, None);
     let tool = &updated.tools[0];
     let upd = |v: &Value| {
         v["packs"]
@@ -555,6 +729,8 @@ async fn an_update_that_changes_a_pack_is_not_read_until_installed_again() {
         read(&state, &updated, &ws, "upd", "v.txt").await.unwrap(),
         b"two"
     );
+    // The old version's folder went with the update: one version a slot.
+    assert_eq!(entries(&slot(&state, "upd")), ["2.0.0", "current"]);
     // And the build that declared the old pack no longer reads the new one.
     assert!(read(&state, &m, &ws, "upd", "v.txt")
         .await

@@ -33,6 +33,26 @@
 //!   each taking its reader before the shared `fs::FILESYSTEM_WORK` permit
 //!   (never inside it), so pack reads never fill the permits every UI file
 //!   route waits on.
+//! - **One version a pack, and no read inside a folder that is going.** A
+//!   slot keeps the version its `current` link names and no other: an
+//!   install that made a new version current, a removal, and the sweeps at
+//!   an install's start and at daemon start set every other version aside
+//!   and remove it. Each read holds its pack's gate shared from before it
+//!   looks at `current` until its bytes are read; whoever moves or removes
+//!   a version holds it alone (`PackReads::alone`), and only renames while
+//!   it does (the new version in, `current` over, the old ones to a
+//!   leftover's name), so no read ever sees a slot half changed or a folder
+//!   half removed. The removal itself runs after the gate is let go: what
+//!   it removes can no longer be reached from `current`, and every read
+//!   that was inside has ended. A read that waits past `READER_WAIT` for
+//!   the gate fails in words ("is being updated or removed"); one that
+//!   comes after reads the new version, or is told the pack is not
+//!   installed.
+//! - **Removal never leaves the slot.** Every step is relative to the
+//!   slot's descriptor (`root → plugin → slot`, the last two opened
+//!   `O_NOFOLLOW`): a version is a folder, never a link, with a version's
+//!   name and a pack's record; a tree is removed entry by entry beneath its
+//!   own descriptor, a link in it unlinked and never followed.
 //! - **Never run.** Nothing here executes, hands a path to a job, or mints
 //!   a ticket or route that serves the folder.
 
@@ -43,7 +63,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 pub(crate) const READ_MAX: usize = 8 << 20;
 pub(crate) const READS_PER_MINUTE: usize = 600;
@@ -55,8 +78,26 @@ const READERS: usize = 2;
 /// time the call may take beyond the guest's budget.
 const READER_WAIT: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(60);
+/// How long an install or a removal waits to have a pack to itself: the
+/// reads inside are a few (`READERS`) and each at most `READ_MAX` bytes.
+const ALONE_WAIT: Duration = Duration::from_secs(30);
+/// Entries of a slot one pass looks at (a slot holds a version, `current`
+/// and an install's few leftovers).
+const SLOT_SCAN_MAX: usize = 256;
+/// Names read from a folder before they are removed and it is read again.
+const REMOVE_BATCH: usize = 1024;
+/// Folders deep a removal goes, one descriptor a level. A pack's paths are
+/// far shallower; deeper is not something an install made.
+const TREE_DEPTH_MAX: usize = 64;
+/// What an install names a version it set aside (`toolchain`'s leftover
+/// names, so a stop before it is removed leaves what the next sweep takes).
+const ASIDE: &str = ".old-";
 /// A path's length, in bytes.
 const PATH_MAX: usize = 1024;
+
+/// One pack's gate: reads share it, whoever moves or removes a version
+/// holds it alone.
+type Gate = Arc<RwLock<()>>;
 
 /// Pack reads, daemon-wide (`plugin_platform.packs`).
 pub(crate) struct PackReads {
@@ -64,6 +105,9 @@ pub(crate) struct PackReads {
     readers: Arc<tokio::sync::Semaphore>,
     /// Reads in the last minute, per (plugin, workspace).
     windows: Mutex<HashMap<(String, String), VecDeque<Instant>>>,
+    /// One gate per (plugin, slot) in use: reads share it, whoever moves or
+    /// removes a version holds it alone. An entry nobody holds is dropped.
+    gates: Mutex<HashMap<(String, String), Gate>>,
 }
 
 impl Default for PackReads {
@@ -71,6 +115,7 @@ impl Default for PackReads {
         PackReads {
             readers: Arc::new(tokio::sync::Semaphore::new(READERS)),
             windows: Mutex::default(),
+            gates: Mutex::default(),
         }
     }
 }
@@ -109,6 +154,58 @@ impl PackReads {
             .await
             .map_err(|_| "other data pack reads are still running; try again shortly".to_string())?
             .map_err(|_| "the data pack reader is closed".to_string())
+    }
+
+    fn gate(&self, plugin: &str, slot: &str) -> Gate {
+        let mut gates = crate::lock(&self.gates);
+        // A gate somebody holds or waits on has a second owner.
+        gates.retain(|_, g| Arc::strong_count(g) > 1);
+        gates
+            .entry((plugin.to_string(), slot.to_string()))
+            .or_default()
+            .clone()
+    }
+
+    /// A read's hold on its pack, with the other reads: None when whoever
+    /// is changing the pack has not let go within `wait`.
+    async fn shared(
+        &self,
+        plugin: &str,
+        slot: &str,
+        wait: Duration,
+    ) -> Option<OwnedRwLockReadGuard<()>> {
+        let gate = self.gate(plugin, slot);
+        tokio::time::timeout(wait, gate.read_owned()).await.ok()
+    }
+
+    /// The pack to oneself, once every read inside has ended (a read that
+    /// comes meanwhile waits behind): None when they have not within
+    /// `ALONE_WAIT`. Held only across renames, never across a removal.
+    pub(crate) async fn alone(
+        &self,
+        plugin: &str,
+        slot: &str,
+    ) -> Option<OwnedRwLockWriteGuard<()>> {
+        let gate = self.gate(plugin, slot);
+        tokio::time::timeout(ALONE_WAIT, gate.write_owned())
+            .await
+            .ok()
+    }
+
+    /// Tests only: a read's hold on a pack, as a read in flight has it.
+    #[cfg(test)]
+    pub(crate) async fn reading_for_tests(
+        &self,
+        plugin: &str,
+        slot: &str,
+    ) -> OwnedRwLockReadGuard<()> {
+        self.shared(plugin, slot, ALONE_WAIT).await.unwrap()
+    }
+
+    /// `alone` without waiting: None while a read is inside (the boot
+    /// sweep, which leaves that pack for the next install).
+    pub(crate) fn alone_now(&self, plugin: &str, slot: &str) -> Option<OwnedRwLockWriteGuard<()>> {
+        self.gate(plugin, slot).try_write_owned().ok()
     }
 }
 
@@ -183,9 +280,23 @@ pub(crate) async fn read(
         name: declared.name.clone(),
     };
     let cap = clamp(cap);
-    let reader = packs.reader(READER_WAIT).await?;
+    // The gate before a reader's turn, so a pack that is being changed
+    // never holds up the reads of another; both inside one `READER_WAIT`.
+    let started = Instant::now();
+    let gate = packs
+        .shared(&m.id, &target.slot, READER_WAIT)
+        .await
+        .ok_or_else(|| {
+            format!(
+                "{} is being updated or removed; try again shortly",
+                target.name
+            )
+        })?;
+    let reader = packs
+        .reader(READER_WAIT.saturating_sub(started.elapsed()))
+        .await?;
     super::hostfns::blocking(move || {
-        let _reader = reader;
+        let (_reader, _gate) = (reader, gate);
         read_blocking(&target, &rel, offset, cap)
     })
     .await
@@ -324,6 +435,233 @@ fn read_record(version: &File) -> Option<super::toolchain::Record> {
         .read_to_end(&mut text)
         .ok()?;
     super::toolchain::parse_record(&text)
+}
+
+// --- one version a pack ---------------------------------------------------------
+
+/// A pack's slot by descriptor: the tools folder (the person's setting may
+/// make it a link, the one component followed), then the plugin's folder
+/// and the slot, neither through a link.
+fn open_slot(root: &Path, plugin: &str, slot: &str) -> rustix::io::Result<OwnedFd> {
+    let root = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let plugin = rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty())?;
+    rustix::fs::openat(&plugin, slot, dir_flags(), Mode::empty())
+}
+
+/// Up to `max` names in `dir`, read through a descriptor of its own.
+fn names(dir: &impl AsFd, max: usize) -> rustix::io::Result<Vec<std::ffi::CString>> {
+    let mut out = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        out.push(name.to_owned());
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `name` in `slot` is a version of a pack this host installed: a
+/// folder (never a link) with a version's name whose record says a pack.
+fn is_pack_version(slot: &impl AsFd, name: &str) -> bool {
+    version_name(name.as_bytes()).is_some()
+        && rustix::fs::openat(slot, name, dir_flags(), Mode::empty())
+            .ok()
+            .and_then(|fd| read_record(&File::from(fd)))
+            .is_some_and(|r| r.platform == super::platform::PLATFORM_ANY)
+}
+
+/// The version `slot`'s `current` link names, when it is a pack's.
+fn current_version(slot: &impl AsFd) -> Option<String> {
+    let target = rustix::fs::readlinkat(slot, "current", Vec::new()).ok()?;
+    let name = version_name(target.as_bytes())?;
+    is_pack_version(slot, name).then(|| name.to_string())
+}
+
+/// Set aside every version of the pack in `slot` but `keep`: each is
+/// renamed to a leftover's name, so it is out of every read's reach at
+/// once, and a stop before it is removed leaves what the next sweep takes.
+/// Only what `is_pack_version` says is one; anything else in the slot is
+/// left as it is. The caller holds the pack alone. Answers the new names.
+fn set_aside_others(slot: &impl AsFd, keep: &str, nonce: &str) -> Vec<String> {
+    let Ok(found) = names(slot, SLOT_SCAN_MAX) else {
+        return Vec::new();
+    };
+    let mut aside = Vec::new();
+    for name in found {
+        let Ok(name) = name.to_str() else { continue };
+        if name == keep || !is_pack_version(slot, name) {
+            continue;
+        }
+        let to = format!("{ASIDE}{nonce}-{}", aside.len());
+        match rustix::fs::renameat(slot, name, slot, &to) {
+            Ok(()) => aside.push(to),
+            Err(err) => tracing::warn!(version = name, %err, "old data pack version not set aside"),
+        }
+    }
+    aside
+}
+
+/// Make the unpacked folder `staging` (a name in the slot, its record
+/// already in it) the pack's one version, `version`. Renames only, in this
+/// order, so a failure leaves the pack as it was and readable: a copy of
+/// the same version there already (a reinstall) is set aside; `staging`
+/// takes the version's name; `current` moves to it; every other version is
+/// set aside. The caller holds the pack alone and its install slot. Answers
+/// the names set aside, for `remove_aside` once the pack is let go.
+pub(crate) fn place(
+    root: &Path,
+    plugin: &str,
+    slot: &str,
+    staging: &str,
+    version: &str,
+    nonce: &str,
+) -> Result<Vec<String>, String> {
+    let io = |e: Errno| std::io::Error::from(e).to_string();
+    if version_name(version.as_bytes()).is_none() {
+        return Err(format!("{version:?} is not a version"));
+    }
+    let dir = open_slot(root, plugin, slot).map_err(io)?;
+    let mut aside = Vec::new();
+    let same = format!("{ASIDE}{nonce}");
+    let had = match rustix::fs::renameat(&dir, version, &dir, &same) {
+        Ok(()) => true,
+        Err(Errno::NOENT) => false,
+        Err(err) => return Err(io(err)),
+    };
+    let back = |dir: &OwnedFd| {
+        if had {
+            let _ = rustix::fs::renameat(dir, &same, dir, version);
+        }
+    };
+    if let Err(err) = rustix::fs::renameat(&dir, staging, &dir, version) {
+        back(&dir);
+        return Err(io(err));
+    }
+    let link = format!(".current-{nonce}");
+    let pointed = rustix::fs::symlinkat(version, &dir, &link)
+        .and_then(|()| rustix::fs::renameat(&dir, &link, &dir, "current"));
+    if let Err(err) = pointed {
+        let _ = rustix::fs::unlinkat(&dir, &link, AtFlags::empty());
+        let _ = rustix::fs::renameat(&dir, version, &dir, staging);
+        back(&dir);
+        return Err(io(err));
+    }
+    if had {
+        aside.push(same);
+    }
+    aside.extend(set_aside_others(&dir, version, &format!("{nonce}-v")));
+    Ok(aside)
+}
+
+/// Versions of the pack other than the one `current` names, set aside: what
+/// an update before this rule, or a daemon stopped between "made current"
+/// and "old removed", left. Nothing when the slot has no current version
+/// (nothing says which copy to keep). The caller holds the pack alone and
+/// its install slot.
+pub(crate) fn set_aside_stale(root: &Path, plugin: &str, slot: &str) -> Vec<String> {
+    let Ok(dir) = open_slot(root, plugin, slot) else {
+        return Vec::new();
+    };
+    let Some(keep) = current_version(&dir) else {
+        return Vec::new();
+    };
+    let nonce = format!("{}-s", &chimaera_core::generate_token()[..10]);
+    set_aside_others(&dir, &keep, &nonce)
+}
+
+/// Remove what was set aside in a slot (`place`, `set_aside_stale`): slow
+/// for a large pack, so off the reactor and with the pack let go. A name
+/// that is not one a set-aside makes is not touched.
+pub(crate) fn remove_aside(root: &Path, plugin: &str, slot: &str, aside: &[String]) {
+    if aside.is_empty() {
+        return;
+    }
+    let dir = match open_slot(root, plugin, slot) {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::warn!(plugin, slot, %err, "old data pack versions not removed");
+            return;
+        }
+    };
+    for name in aside {
+        if !name.starts_with(ASIDE) || name.contains('/') {
+            continue;
+        }
+        if let Err(err) = remove_tree(&dir, name.as_str(), 0) {
+            tracing::warn!(plugin, slot, name, %err, "old data pack version not removed");
+        }
+    }
+}
+
+/// A pack stops being installed: its `current` link goes, so every later
+/// read is told so. Whether there is a slot to remove (a slot that is a
+/// link is not one). The caller holds the pack alone and its install slot.
+pub(crate) fn uninstall(root: &Path, plugin: &str, slot: &str) -> Result<bool, String> {
+    match open_slot(root, plugin, slot) {
+        Ok(dir) => match rustix::fs::unlinkat(&dir, "current", AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(true),
+            Err(err) => Err(std::io::Error::from(err).to_string()),
+        },
+        // Not there, or a link where the slot would be: nothing of ours.
+        Err(Errno::NOENT) | Err(Errno::LOOP) | Err(Errno::NOTDIR) => Ok(false),
+        Err(err) => Err(std::io::Error::from(err).to_string()),
+    }
+}
+
+/// Remove a pack's whole slot, every version in it, after `uninstall` and
+/// with the pack let go (blocking, slow for a large pack).
+pub(crate) fn remove_slot(root: &Path, plugin: &str, slot: &str) -> Result<(), String> {
+    let io = |e: Errno| std::io::Error::from(e).to_string();
+    let root = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    let plugin = rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty()).map_err(io)?;
+    remove_tree(&plugin, slot, 0).map_err(io)
+}
+
+/// Remove `name` in `dir` and all beneath it, never through a link: a
+/// folder is opened `O_NOFOLLOW` and emptied by its own descriptor, anything
+/// else (a link included) is unlinked itself. Names are read in batches
+/// before they are removed, so removing never disturbs the listing.
+fn remove_tree<P: rustix::path::Arg + Copy>(
+    dir: &impl AsFd,
+    name: P,
+    depth: usize,
+) -> rustix::io::Result<()> {
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return rustix::fs::unlinkat(dir, name, AtFlags::empty());
+    }
+    if depth >= TREE_DEPTH_MAX {
+        return Err(Errno::NAMETOOLONG);
+    }
+    let sub = rustix::fs::openat(dir, name, dir_flags(), Mode::empty())?;
+    loop {
+        let batch = names(&sub, REMOVE_BATCH)?;
+        if batch.is_empty() {
+            break;
+        }
+        for entry in &batch {
+            remove_tree(&sub, entry.as_c_str(), depth + 1)?;
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)
 }
 
 #[cfg(test)]
@@ -578,5 +916,231 @@ mod tests {
         assert!(err.contains("still running"), "{err}");
         drop(a);
         let _c = reads.reader(Duration::from_millis(10)).await.unwrap();
+    }
+
+    /// A version's folder in `slot` with one file and a record of `platform`.
+    fn plant(slot: &Path, version: &str, platform: Option<&str>) {
+        let dir = slot.join(version);
+        std::fs::create_dir_all(dir.join("svg")).unwrap();
+        std::fs::write(dir.join("svg/a.svg"), version.as_bytes()).unwrap();
+        if let Some(platform) = platform {
+            std::fs::write(
+                dir.join(super::super::toolchain::RECORD),
+                record(platform, SHA),
+            )
+            .unwrap();
+        }
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_placed_version_is_the_only_one_left() {
+        let (t, slot) = installed("place");
+        plant(&slot, "0.9.0", Some("any"));
+        plant(&slot, ".unpack-n1", Some("any"));
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n1", "2.0.0", "n1").unwrap();
+        // Renames only so far: both old versions are out of reach, not gone.
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        assert!(aside.iter().all(|n| n.starts_with(".old-n1")), "{aside:?}");
+        assert_eq!(
+            std::fs::read_link(slot.join("current")).unwrap(),
+            PathBuf::from("2.0.0")
+        );
+        assert_eq!(listing(&slot).len(), 4);
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n1");
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert_eq!(listing(&slot), ["2.0.0", "current"]);
+    }
+
+    #[test]
+    fn a_reinstall_of_the_same_version_replaces_it() {
+        let (t, slot) = installed("replace");
+        plant(&slot, ".unpack-n2", Some("any"));
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n2", "1.0.0", "n2").unwrap();
+        assert_eq!(aside, [".old-n2"]);
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n2");
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+    }
+
+    #[test]
+    fn a_failed_place_leaves_the_old_version_current() {
+        let (t, slot) = installed("place-fails");
+        let before = listing(&slot);
+        // Nothing unpacked under that name: a new version, then the same one.
+        assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-none", "2.0.0", "n3").is_err());
+        assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-none", "1.0.0", "n3").is_err());
+        // `current` can't be made: a folder is where its link would go.
+        plant(&slot, ".unpack-n4", Some("any"));
+        std::fs::remove_file(slot.join("current")).unwrap();
+        std::fs::create_dir_all(slot.join("current/x")).unwrap();
+        assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-n4", "2.0.0", "n4").is_err());
+        assert!(slot.join(".unpack-n4/svg/a.svg").exists(), "put back");
+        assert!(!slot.join("2.0.0").exists());
+        std::fs::remove_dir_all(slot.join("current")).unwrap();
+        std::fs::remove_dir_all(slot.join(".unpack-n4")).unwrap();
+        std::os::unix::fs::symlink("1.0.0", slot.join("current")).unwrap();
+        assert_eq!(listing(&slot), before);
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
+        // A name that is not a version is refused before anything moves.
+        for bad in ["current", ".hidden", "a/b", ""] {
+            assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-none", bad, "n5").is_err());
+        }
+        assert_eq!(listing(&slot), before);
+    }
+
+    #[test]
+    fn only_a_packs_own_old_versions_are_swept() {
+        let (t, slot) = installed("stale");
+        let outside = temp("stale-outside");
+        plant(&outside, "9.9.9", Some("any"));
+        // Two old versions of the pack, as an earlier update left them.
+        plant(&slot, "0.8.0", Some("any"));
+        plant(&slot, "0.9.0", Some("any"));
+        // Not a pack's version: no record, a program tool's record, a file
+        // with a version's name, a link to a pack's version elsewhere, a
+        // dot-name.
+        plant(&slot, "notes", None);
+        plant(&slot, "0.7.0", Some("linux-x86_64"));
+        std::fs::write(slot.join("0.6.0"), b"a file").unwrap();
+        std::os::unix::fs::symlink(outside.join("9.9.9"), slot.join("0.5.0")).unwrap();
+        plant(&slot, ".keep", Some("any"));
+        let aside = set_aside_stale(&t.root, &t.plugin, &t.slot);
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert_eq!(
+            listing(&slot),
+            [".keep", "0.5.0", "0.6.0", "0.7.0", "1.0.0", "current", "notes"]
+        );
+        assert!(outside.join("9.9.9/svg/a.svg").exists());
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
+        // Swept again: nothing more to take.
+        assert!(set_aside_stale(&t.root, &t.plugin, &t.slot).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_swept_without_a_current_version() {
+        let (t, slot) = installed("stale-nocurrent");
+        plant(&slot, "0.9.0", Some("any"));
+        let before = listing(&slot);
+        // `current` names something that is not a pack's version.
+        for target in ["nowhere", "../1.0.0", ".keep"] {
+            std::fs::remove_file(slot.join("current")).unwrap();
+            std::os::unix::fs::symlink(target, slot.join("current")).unwrap();
+            assert!(set_aside_stale(&t.root, &t.plugin, &t.slot).is_empty());
+        }
+        std::fs::remove_file(slot.join("current")).unwrap();
+        assert!(set_aside_stale(&t.root, &t.plugin, &t.slot).is_empty());
+        std::os::unix::fs::symlink("1.0.0", slot.join("current")).unwrap();
+        assert_eq!(listing(&slot), before);
+        // No slot, no plugin folder, and a slot that is a link elsewhere.
+        assert!(set_aside_stale(&t.root, &t.plugin, "icons+none").is_empty());
+        assert!(set_aside_stale(&t.root, "nobody", &t.slot).is_empty());
+        std::os::unix::fs::symlink(&slot, t.root.join("demo/icons+link")).unwrap();
+        assert!(set_aside_stale(&t.root, &t.plugin, "icons+link").is_empty());
+        assert_eq!(listing(&slot), before);
+    }
+
+    #[test]
+    fn a_removal_never_follows_a_link_or_leaves_the_slot() {
+        let (t, slot) = installed("remove");
+        let outside = temp("remove-outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep/keep"), b"x").unwrap();
+        // A set-aside version with links planted in it, to a folder and to
+        // a file outside; many entries, so the listing is read in batches.
+        let old = slot.join(".old-n6");
+        std::fs::create_dir_all(old.join("a/b/c")).unwrap();
+        for i in 0..(REMOVE_BATCH + 10) {
+            std::fs::write(old.join(format!("a/f{i}")), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, old.join("a/b/out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("deep/keep"), old.join("a/b/c/file")).unwrap();
+        // Names a set-aside never makes are not touched.
+        remove_aside(
+            &t.root,
+            &t.plugin,
+            &t.slot,
+            &[
+                "1.0.0".to_string(),
+                "current".to_string(),
+                "../icons+lucide".to_string(),
+                ".old-x/../1.0.0".to_string(),
+                ".old-n6".to_string(),
+                ".old-gone".to_string(),
+            ],
+        );
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(outside.join("deep/keep").exists(), "a link is unlinked");
+        // A set-aside name that is itself a link: the link goes, not its target.
+        std::os::unix::fs::symlink(&outside, slot.join(".old-link")).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-link".to_string()]);
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert!(outside.join("deep/keep").exists());
+        // Deeper than an install makes: refused, not followed down.
+        let mut deep = slot.join(".old-deep");
+        for _ in 0..(TREE_DEPTH_MAX + 2) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &[".old-deep".to_string()]);
+        assert!(slot.join(".old-deep").exists());
+        std::fs::remove_dir_all(slot.join(".old-deep")).unwrap();
+    }
+
+    #[test]
+    fn a_removed_pack_loses_every_version() {
+        let (t, slot) = installed("uninstall");
+        plant(&slot, "0.9.0", Some("any"));
+        plant(&slot, "notes", None);
+        assert!(uninstall(&t.root, &t.plugin, &t.slot).unwrap());
+        // From here every read is told so, before a folder has gone.
+        assert!(read_path(&t, "svg/a.svg", 0, 100)
+            .unwrap_err()
+            .contains("is not installed"));
+        remove_slot(&t.root, &t.plugin, &t.slot).unwrap();
+        assert!(!slot.exists());
+        assert_eq!(listing(&t.root.join("demo")), Vec::<String>::new());
+        // Nothing there: nothing removed, and no error.
+        assert!(!uninstall(&t.root, &t.plugin, &t.slot).unwrap());
+        assert!(!uninstall(&t.root, "nobody", &t.slot).unwrap());
+        // A link where the slot would be is not a slot: left, and its
+        // target untouched.
+        let outside = temp("uninstall-outside");
+        plant(&outside, "1.0.0", Some("any"));
+        std::os::unix::fs::symlink("1.0.0", outside.join("current")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.root.join("demo/icons+lucide")).unwrap();
+        assert!(!uninstall(&t.root, &t.plugin, &t.slot).unwrap());
+        assert_eq!(listing(&outside), ["1.0.0", "current"]);
+    }
+
+    #[tokio::test]
+    async fn a_pack_is_changed_only_when_no_read_is_inside() {
+        let reads = PackReads::default();
+        let wait = Duration::from_millis(20);
+        // A read inside: nobody has the pack alone, other reads come in.
+        let reading = reads.shared("p", "icons+a", wait).await.unwrap();
+        assert!(reads.alone_now("p", "icons+a").is_none());
+        let also = reads.shared("p", "icons+a", wait).await.unwrap();
+        // Another pack is its own.
+        let other = reads.alone_now("p", "icons+b").unwrap();
+        drop((reading, also, other));
+        // Alone: a read waits, and gives up in its own time.
+        let alone = reads.alone("p", "icons+a").await.unwrap();
+        assert!(reads.shared("p", "icons+a", wait).await.is_none());
+        assert!(reads.alone_now("p", "icons+a").is_none());
+        drop(alone);
+        assert!(reads.shared("p", "icons+a", wait).await.is_some());
+        // Gates nobody holds are not kept.
+        let _ = reads.gate("p", "icons+c");
+        assert_eq!(crate::lock(&reads.gates).len(), 1);
     }
 }

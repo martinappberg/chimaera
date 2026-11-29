@@ -29,7 +29,12 @@
 //!   Nothing in a pack runs: no job resolves it (`jobs` and `browser` look
 //!   for tools by their programs, and a data tool has none), no route or
 //!   ticket serves its folder, and the plugin reads it only through
-//!   `packs::read`.
+//!   `packs::read`. A pack's slot keeps one version, not two: the install
+//!   that makes a new version current removes every other (a pack is up to
+//!   512 MiB, and nothing reads the old copy), in an order that leaves the
+//!   old one current and readable when anything fails (`place_pack`), and
+//!   never under a read (`packs`' gate). What an earlier daemon or a stop
+//!   in between left is taken at the next install and at daemon start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -71,8 +76,9 @@ pub(crate) struct Installs {
     progress: Mutex<HashMap<(String, String), Progress>>,
 }
 
-/// An install's stage (`downloading`, `unpacking`, `setting up`) and, while
-/// downloading, the bytes so far of the declared size.
+/// An install's stage (`downloading`, `unpacking`, `setting up`; a pack
+/// being removed holds its slot too, as `removing`) and, while downloading,
+/// the bytes so far of the declared size.
 #[derive(Clone, Copy)]
 struct Progress {
     stage: &'static str,
@@ -1205,9 +1211,13 @@ async fn install_inner(
         let dir = dir.clone();
         let _ = tokio::task::spawn_blocking(move || sweep_leftovers(&dir)).await;
     }
+    if target.is_data() {
+        sweep_stale_pack(state, &m.id, &target.slot).await;
+    }
     let nonce = &chimaera_core::generate_token()[..10];
     let archive = dir.join(format!(".download-{nonce}"));
-    let staging = dir.join(format!(".unpack-{nonce}"));
+    let staging_name = format!(".unpack-{nonce}");
+    let staging = dir.join(&staging_name);
     let cleanup = |paths: Vec<PathBuf>| async move {
         for p in paths {
             let _ = tokio::fs::remove_dir_all(&p).await;
@@ -1269,6 +1279,29 @@ async fn install_inner(
             return Err(format!("{} could not be unpacked: {err}", target.name));
         }
     };
+    if target.is_data() {
+        let staged = Staged {
+            dir: &staging,
+            name: staging_name,
+            nonce,
+        };
+        return match place_pack(state, m, target, staged, unpacked).await {
+            Ok(()) => {
+                tracing::info!(plugin = %m.id, slot = %target.slot, version = %target.version, bytes, unpacked, "plugin data pack installed");
+                Ok(json!({
+                    "tool": target.tool,
+                    "pack": target.pack,
+                    "version": target.version,
+                    "downloaded": bytes,
+                    "bytes": unpacked,
+                }))
+            }
+            Err(err) => {
+                cleanup(vec![staging]).await;
+                Err(err)
+            }
+        };
+    }
     let version_dir = dir.join(target.version);
     // A version there already (a reinstall) is set aside, then replaced.
     let aside = dir.join(format!(".old-{nonce}"));
@@ -1337,16 +1370,134 @@ async fn install_inner(
             .map_err(|e| e.to_string())??;
     }
     tracing::info!(plugin = %m.id, slot = %target.slot, version = %target.version, bytes, unpacked, "plugin tool installed");
-    let mut done = json!({
+    Ok(json!({
         "tool": target.tool,
         "version": target.version,
         "downloaded": bytes,
         "bytes": unpacked,
-    });
-    if let Some(pack) = target.pack {
-        done["pack"] = json!(pack);
+    }))
+}
+
+/// An unpacked pack, not yet in place: its folder, that folder's name in
+/// the slot, and the install's nonce.
+struct Staged<'a> {
+    dir: &'a Path,
+    name: String,
+    nonce: &'a str,
+}
+
+/// An unpacked pack becomes the slot's one version. The order is what
+/// keeps a failure harmless: the record is written into the unpacked
+/// folder while nothing can read it; then, with the pack to itself (every
+/// read inside has ended, later ones wait), `packs::place` renames it into
+/// place, moves `current` and sets every other version aside; only after
+/// the pack is let go are the old copies removed, off the reactor. Any
+/// failure before `current` moves leaves the old version current and
+/// readable, and the caller removes the unpacked folder.
+async fn place_pack(
+    state: &Arc<AppState>,
+    m: &Arc<Manifest>,
+    target: &Target<'_>,
+    staged: Staged<'_>,
+    unpacked: u64,
+) -> Result<(), String> {
+    let record = Record {
+        version: target.version.to_string(),
+        platform: target.platform.to_string(),
+        sha256: target.sha256.to_string(),
+        bytes: unpacked,
+        bin: None,
+        installed_ms: crate::timeline::now_ms(),
+    };
+    let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    // The unpacker refuses a dot-name, so nothing is there; replaced, never
+    // written through, all the same.
+    let record_path = staged.dir.join(RECORD);
+    let _ = tokio::fs::remove_file(&record_path).await;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&record_path)
+        .await
+        .map_err(|e| format!("{}: {e}", target.name))?;
+    {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&text)
+            .await
+            .map_err(|e| format!("{}: {e}", target.name))?;
+        file.flush()
+            .await
+            .map_err(|e| format!("{}: {e}", target.name))?;
     }
-    Ok(done)
+    drop(file);
+    super::still_current(state, m, None)?;
+    let alone = state
+        .plugin_platform
+        .packs
+        .alone(&m.id, &target.slot)
+        .await
+        .ok_or_else(|| {
+            format!(
+                "{} is being read and could not be replaced; the installed copy is unchanged, \
+                 try again shortly",
+                target.name
+            )
+        })?;
+    // The wait may have been long: a plugin removed, updated or blocked
+    // meanwhile installs nothing (the gate goes with the error).
+    super::still_current(state, m, None)?;
+    let root = tools_root(state);
+    let (plugin, slot) = (m.id.clone(), target.slot.clone());
+    let (staging, version, nonce) = (
+        staged.name,
+        target.version.to_string(),
+        staged.nonce.to_string(),
+    );
+    let aside = {
+        let (root, plugin, slot) = (root.clone(), plugin.clone(), slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let _alone = alone;
+            super::packs::place(&root, &plugin, &slot, &staging, &version, &nonce)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{}: {e}", target.name))?
+    };
+    // The new version is current. The old ones are out of every read's
+    // reach; a large pack takes a while to remove.
+    if !aside.is_empty() {
+        tracing::info!(plugin = %m.id, slot = %target.slot, old = aside.len(), "old data pack versions being removed");
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        super::packs::remove_aside(&root, &plugin, &slot, &aside)
+    })
+    .await;
+    Ok(())
+}
+
+/// Other versions of a pack than its current one, left by an update before
+/// a slot kept one version or by a daemon stopped between "made current"
+/// and "old removed": removed, unless a read is inside right now (the
+/// install that follows takes them). The caller holds the install slot.
+async fn sweep_stale_pack(state: &Arc<AppState>, plugin: &str, slot: &str) {
+    let Some(alone) = state.plugin_platform.packs.alone_now(plugin, slot) else {
+        return;
+    };
+    let (root, plugin, slot) = (tools_root(state), plugin.to_string(), slot.to_string());
+    let _ = tokio::task::spawn_blocking(move || {
+        let aside = super::packs::set_aside_stale(&root, &plugin, &slot);
+        drop(alone);
+        super::packs::remove_aside(&root, &plugin, &slot, &aside);
+    })
+    .await;
+}
+
+/// Whether a tools folder's entry is a data pack's slot by its name:
+/// `<tool>+<pack>`, two ids (`pack_slot`). What is removed inside one is
+/// decided by `packs`, from each version's own record.
+fn pack_slot_name(name: &str) -> bool {
+    name.split_once('+')
+        .is_some_and(|(tool, pack)| super::valid_id(tool) && super::valid_id(pack))
 }
 
 /// A failed install: the new copy goes and the one it replaced (a
@@ -1390,8 +1541,9 @@ fn sweep_leftovers(dir: &Path) {
     }
 }
 
-/// At boot: every tool folder's leftovers, each swept holding its tool's
-/// install slot (one that is installing is left alone) (blocking).
+/// At boot: every tool folder's leftovers, and every data pack's versions
+/// but its current one, each swept holding its tool's install slot (one
+/// that is installing is left alone) (blocking).
 pub(crate) fn sweep_all_leftovers(state: &AppState) {
     let Ok(plugins) = std::fs::read_dir(tools_root(state)) else {
         return;
@@ -1416,6 +1568,16 @@ pub(crate) fn sweep_all_leftovers(state: &AppState) {
                 continue;
             }
             sweep_leftovers(&t.path());
+            // A pack's slot keeps one version: what an older daemon, or a
+            // stop between "made current" and "old removed", left goes.
+            if super::valid_id(&key.0) && pack_slot_name(&key.1) {
+                if let Some(alone) = state.plugin_platform.packs.alone_now(&key.0, &key.1) {
+                    let root = tools_root(state);
+                    let aside = super::packs::set_aside_stale(&root, &key.0, &key.1);
+                    drop(alone);
+                    super::packs::remove_aside(&root, &key.0, &key.1, &aside);
+                }
+            }
             crate::lock(&installs.busy).remove(&key);
         }
     }
@@ -1579,6 +1741,56 @@ async fn remove_slot(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<boo
     }
 }
 
+/// Remove a data pack: every version of it, whatever is current. It holds
+/// the pack's install slot for as long as it runs (an install can't start
+/// into a folder that is going; the row shows `removing`), and detached, so
+/// a window that goes away doesn't strand a half-removed slot. With the
+/// pack to itself it only takes `current` away, so every later read is told
+/// the pack is not installed; the folders go after, off the reactor.
+#[allow(clippy::result_large_err)]
+async fn remove_pack(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<bool, Response> {
+    let conflict = |why: &str| (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response();
+    let key = (pid.to_string(), slot.to_string());
+    if !crate::lock(&state.plugin_platform.installs.busy).insert(key.clone()) {
+        return Err(conflict("it is installing now"));
+    }
+    state.plugin_platform.installs.set(&key, "removing", 0, 0);
+    let work = {
+        let state = state.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let packs = &state.plugin_platform.packs;
+            let removed = match packs.alone(&key.0, &key.1).await {
+                None => Err(None),
+                Some(alone) => {
+                    let (root, plugin, slot) = (tools_root(&state), key.0.clone(), key.1.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let present = super::packs::uninstall(&root, &plugin, &slot)?;
+                        drop(alone);
+                        if present {
+                            super::packs::remove_slot(&root, &plugin, &slot)?;
+                        }
+                        Ok::<bool, String>(present)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+                    .map_err(Some)
+                }
+            };
+            crate::lock(&state.plugin_platform.installs.busy).remove(&key);
+            crate::lock(&state.plugin_platform.installs.progress).remove(&key);
+            removed
+        })
+    };
+    match work.await {
+        Ok(Ok(removed)) => Ok(removed),
+        Ok(Err(None)) => Err(conflict("it is being read now; try again shortly")),
+        Ok(Err(Some(err))) => Err(super::bad_request(err)),
+        Err(err) => Err(super::bad_request(err.to_string())),
+    }
+}
+
 /// `DELETE /plugins/{pid}/tools/{tool}`: Remove — every version of it. A
 /// data tool removes one pack at a time (`remove_pack_route`).
 pub(crate) async fn remove_route(
@@ -1620,7 +1832,7 @@ pub(crate) async fn remove_pack_route(
             ));
         }
     }
-    match remove_slot(&state, &pid, &pack_slot(&tool, &pack)).await {
+    match remove_pack(&state, &pid, &pack_slot(&tool, &pack)).await {
         Ok(removed) => {
             super::activity::record(
                 &state,
