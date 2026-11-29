@@ -1,10 +1,10 @@
 //! Active content a `package-write` may not add (API 0.6): embedded (OLE)
 //! objects and controls, external relationships other than web links,
-//! run-program and macro actions, and DDE fields. Content the file already
-//! had may stay; an edit that keeps it, moves it between parts or removes it
-//! is written. `package.rs` calls [`refuse_added`] after the edit's parts are
-//! opened and before the temp file is made, so a refusal leaves nothing
-//! behind and never touches the target.
+//! run-program, macro and file actions, and DDE fields. Content the file
+//! already had may stay; an edit that keeps it, moves it between parts or
+//! removes it is written. `package.rs` calls [`refuse_added`] after the
+//! edit's parts are opened and before the temp file is made, so a refusal
+//! leaves nothing behind and never touches the target.
 //!
 //! **How it counts.** Every part the write touches is scanned twice: the old
 //! version (replaced or removed) and the new one (replaced or added). Each
@@ -20,11 +20,29 @@
 //! | Embedded object or control | A relationship in a `.rels` part whose `Type` ends in `oleObject`, `package`, `control` or `activeXControlBinary` (key: type and resolved target); an element named `oleObj`, `control` or `OLEObject` (key: its name) | Kept, moved, removed |
 //! | Embedded object's contents | An added or replaced part that an internal OLE relationship of the new package targets, whose bytes differ from the old part of that name (or that had none) | The same bytes written back |
 //! | External relationship | `TargetMode` other than `Internal` (trimmed, any case), or a `Target` with a URI scheme or starting with `//` or `\` (key: type and target) | A `hyperlink` relationship to `http://` or `https://` |
-//! | Action | Any attribute named `action` (`hlinkClick`, `hlinkHover`, `hlinkMouseOver`, …) not in the allowlist (key: the value, trimmed, lower case); an animation `cmd` of type `verb`, which opens an embedded object | Empty, or `ppaction://` with the verb `hlinksldjump`, `hlinkshowjump`, `customshow`, `noaction`, `media`, `hlinkpres` or `hlinkfile` (the last two reach files only through their relationship, counted above) |
+//! | Web address used as a source | A reference to an external http(s) `hyperlink` relationship from any element other than `hlinkClick`, `hlinkHover` or `hlinkMouseOver`: any attribute of the relationship's source part whose value is its `Id` (key: the target) | References from those three; an `Id` nothing refers to |
+//! | Action | Any attribute named `action` (`hlinkClick`, `hlinkHover`, `hlinkMouseOver`, …) not in the allowlist (key: the value, trimmed, lower case); an animation `cmd` of type `verb`, which opens an embedded object | Empty, or `ppaction://` with the verb `hlinksldjump`, `hlinkshowjump`, `customshow`, `noaction` or `media` |
 //! | DDE field | A `fldSimple` `instr`, or the `instrText` runs of a field joined between its `fldChar` begin and separate (or end), whose first word is `DDE` or `DDEAUTO` (key: the instruction) | None |
 //!
 //! `mailto:`, `file:`, `javascript:`, UNC and drive paths are external
-//! relationships like any other non-web scheme: refused when new.
+//! relationships like any other non-web scheme: refused when new. The
+//! actions `ppaction://hlinkfile` (open a file) and `ppaction://hlinkpres`
+//! (open another presentation) are counted too, whatever their relationship
+//! says: a relative "internal" target can name a file beside the deck.
+//!
+//! **Web addresses used as sources.** An http(s) `hyperlink` relationship is
+//! meant for a click. Whether PowerPoint checks a relationship's type before
+//! it fetches a picture (`a:blip r:link`), media (`a:videoFile`,
+//! `p14:media`) or data (`c:externalData`) through its `Id` was not
+//! measured, so a web hyperlink is allowed only where every reference to its
+//! `Id` in its source part (the part its `.rels` belongs to) is on a link
+//! element. Each other reference is counted, in the old and new versions of
+//! every source part that the write touches or whose `.rels` it touches, so
+//! a relationship added by one write and referenced by a later one is
+//! counted at the later write. A new source part version that can't be
+//! scanned counts every web hyperlink of its `.rels` as used. `Id`s are
+//! compared trimmed and in lower case, against every attribute, which counts
+//! more than Office would act on.
 //!
 //! **How it reads.** Parsed and decoded XML only, never a byte or substring
 //! scan: UTF-8 (with or without a BOM) and UTF-16 LE and BE (by BOM, or by
@@ -35,11 +53,12 @@
 //! XML 1.0 says (`&#112;paction://program` is `ppaction://program`).
 //! Elements and attributes are matched by local name, ASCII-case-
 //! insensitively, whatever their prefix or namespace, and every branch of
-//! `mc:AlternateContent` is walked. Relationship targets are percent-decoded,
-//! resolved from the `.rels` part's source folder (`..` resolved, `\` read
-//! as `/`), and compared in lower case. A part is scanned when its name ends
-//! in `.xml`, `.rels` or `.vml`, or when its first bytes look like XML (a
-//! BOM, or `<` after whitespace and NULs), since Office reads a part by its
+//! `mc:AlternateContent` is walked. Part names and relationship targets are
+//! percent-decoded (`\` read as `/`, `..` resolved, targets from the `.rels`
+//! part's source folder) and compared in lower case, so `slide1.xml.%72els`
+//! is a `.rels` part. A part is scanned when its decoded name ends in
+//! `.xml`, `.rels` or `.vml`, or when its first bytes look like XML (a BOM,
+//! or `<` after whitespace and NULs), since Office reads a part by its
 //! declared content type, not its name.
 //!
 //! **Errs toward refusing.** A new part that can't be scanned is refused; an
@@ -51,9 +70,16 @@
 //!
 //! **Bounded.** At most `PART_SCAN_MAX` bytes per scanned part and
 //! `ELEMENTS_MAX` elements in it, `SCAN_TOTAL_MAX` bytes read in all for one
-//! write (old and new versions, the untouched `.rels` parts, payload
-//! comparisons). The scan runs inside the write's blocking work, one part at
-//! a time; memory is one part, its decoded copy, and the keys.
+//! write (old and new versions, the untouched `.rels` parts, source parts
+//! read for web references, payload comparisons). The scan runs inside the
+//! write's blocking work, one part at a time. A key holds a value's sha256
+//! (what keys are compared on, so two values never share one) and its first
+//! `CLIPPED` characters (what a refusal shows), never the whole value; a
+//! scan and a tally hold at most `KEYS_MAX` distinct keys each (a new part
+//! or write past that is refused; an old one past it keeps what it had,
+//! which only makes the check stricter). So the keys alive at once (two
+//! tallies and one scan) stay under about 14 MiB even of 4-byte
+//! characters, beside one part and its decoded copy.
 //!
 //! **What this does not catch.** It refuses the known ways to add active
 //! content; it is not a proof that a deck is inert.
@@ -66,13 +92,19 @@
 //! - Changes inside active content the file already had: a kept object's
 //!   `progId` or verb, a kept action moved to another shape, the bytes inside
 //!   an embedded package the write does not replace.
+//! - Relative to the file a write starts from: a workspace `source` is the
+//!   baseline for a write made from it, so a plugin that may read files can
+//!   carry active content from one deck in the workspace into a new file.
+//!   "Can't add" means beyond what that file already had.
 //! - Parts that do not look like XML are not read: pictures, media and fonts
 //!   added as ordinary parts (a file crafted to exploit a parser), and what
 //!   `[Content_Types].xml` declares a part to be (beyond the macro and Strict
 //!   checks in `package.rs`).
 //! - Allowed links still go somewhere: an http or https hyperlink can point
 //!   anywhere, and a slide jump, a custom show or media playback stays
-//!   allowed. Office follows a hyperlink only on a click.
+//!   allowed. Office follows a hyperlink only on a click. A web hyperlink in
+//!   the root relationships (`_rels/.rels`, which has no source part) is not
+//!   judged as a source.
 //! - Office still asks before it runs or fetches any of the kinds above that
 //!   a file already had.
 
@@ -88,26 +120,31 @@ pub(super) const PART_SCAN_MAX: usize = 16 << 20;
 pub(super) const SCAN_TOTAL_MAX: usize = 64 << 20;
 /// Elements one scanned part may hold.
 pub(super) const ELEMENTS_MAX: usize = 262_144;
+/// Distinct keys one scan, and one side of a write, may hold: a real deck
+/// has a handful of links, actions and objects that count.
+pub(super) const KEYS_MAX: usize = 4096;
 /// Bytes looked at to tell whether a part is XML.
 const SNIFF: usize = 4096;
 /// Added items named in a refusal.
 const ITEMS_NAMED: usize = 3;
 /// A value shown in a refusal, in characters.
 const SHOWN_MAX: usize = 80;
-/// A DDE instruction kept as a key, in characters.
-const INSTR_KEPT: usize = 512;
+/// A value kept beside its hash, in characters.
+const CLIPPED: usize = 120;
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     part: usize,
     total: usize,
     elements: usize,
+    keys: usize,
 }
 
 const LIMITS: Limits = Limits {
     part: PART_SCAN_MAX,
     total: SCAN_TOTAL_MAX,
     elements: ELEMENTS_MAX,
+    keys: KEYS_MAX,
 };
 
 /// Relationship types (lower case, by suffix) that embed an object or a
@@ -116,6 +153,8 @@ const OLE_TYPES: &[&str] = &["oleobject", "package", "control", "activexcontrolb
 /// Elements (lower-case local names) that place an embedded object or a
 /// control.
 const OLE_ELEMENTS: &[&str] = &["oleobj", "control", "oleobject"];
+/// Elements (lower-case local names) a web hyperlink may be referenced from.
+const LINK_ELEMENTS: &[&str] = &["hlinkclick", "hlinkhover", "hlinkmouseover"];
 /// The only relationship type that may point outside the package, to a web
 /// address.
 const HYPERLINK: &str =
@@ -127,8 +166,6 @@ const NAVIGATION: &[&str] = &[
     "customshow",
     "noaction",
     "media",
-    "hlinkpres",
-    "hlinkfile",
 ];
 
 /// What the new package is compared against.
@@ -152,54 +189,135 @@ pub(super) enum New<'a> {
     Stream(&'a mut dyn Stream),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
-    OleRelationship { ty: String, target: String },
-    OleElement(String),
-    OlePayload(String),
-    External { ty: String, target: String },
-    Action(String),
-    Verb(String),
-    Dde(String),
+type Digest = [u8; 32];
+
+fn digest(text: &str) -> Digest {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes()).into()
 }
 
-/// One part's keys, and the parts its internal OLE relationships target.
+/// A value in a key: the sha256 of the whole decoded value, which keys are
+/// compared on, and its first `CLIPPED` characters, which a refusal shows.
+/// The clip follows from the value, so equal hashes mean equal keys.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Val {
+    hash: Digest,
+    clip: Box<str>,
+}
+
+impl Val {
+    fn of(text: &str) -> Val {
+        Val {
+            hash: digest(text),
+            clip: text.chars().take(CLIPPED).collect::<String>().into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    OleRelationship { ty: Val, target: Val },
+    OleElement(&'static str),
+    OlePayload(Val),
+    External { ty: Val, target: Val },
+    WebSource(Val),
+    Action(Val),
+    Verb(Val),
+    Dde(Val),
+}
+
+/// One part's keys; the parts its internal OLE relationships target; its
+/// external web hyperlinks (by `Id`); and which watched `Id`s it references
+/// from elements other than links. Each holds at most `cap` entries.
 #[derive(Debug, Default)]
 struct Scan {
     counts: BTreeMap<Key, u32>,
-    ole_targets: BTreeSet<String>,
+    ole_targets: BTreeSet<Digest>,
+    web_links: BTreeMap<Digest, Val>,
+    hits: BTreeSet<Digest>,
+    cap: usize,
+    full: bool,
 }
 
 impl Scan {
+    fn new(cap: usize) -> Scan {
+        Scan {
+            cap,
+            ..Scan::default()
+        }
+    }
+
     fn add(&mut self, key: Key) {
-        *self.counts.entry(key).or_default() += 1;
+        if let Some(n) = self.counts.get_mut(&key) {
+            *n += 1;
+        } else if self.counts.len() < self.cap {
+            self.counts.insert(key, 1);
+        } else {
+            self.full = true;
+        }
+    }
+
+    fn room(&mut self, len: usize) -> bool {
+        let room = len < self.cap;
+        self.full |= !room;
+        room
     }
 }
 
-/// Keys over several parts, with the first part each was seen in.
+/// Keys over several parts, each with the first part it was seen in.
 #[derive(Debug, Default)]
 struct Tally {
-    counts: BTreeMap<Key, u32>,
-    at: BTreeMap<Key, String>,
-    ole_targets: BTreeSet<String>,
+    counts: BTreeMap<Key, (u32, usize)>,
+    parts: Vec<String>,
+    ole_targets: BTreeSet<Digest>,
+    cap: usize,
+    full: bool,
 }
 
 impl Tally {
-    fn merge(&mut self, part: &str, scan: Scan) {
-        for (key, n) in scan.counts {
-            self.at
-                .entry(key.clone())
-                .or_insert_with(|| part.to_string());
-            *self.counts.entry(key).or_default() += n;
+    fn new(cap: usize) -> Tally {
+        Tally {
+            cap,
+            ..Tally::default()
         }
-        self.ole_targets.extend(scan.ole_targets);
+    }
+
+    fn part(&mut self, part: &str) -> usize {
+        if self.parts.last().map(String::as_str) != Some(part) {
+            self.parts.push(part.to_string());
+        }
+        self.parts.len() - 1
+    }
+
+    fn bump(&mut self, key: Key, n: u32, at: usize) {
+        if let Some(entry) = self.counts.get_mut(&key) {
+            entry.0 += n;
+        } else if self.counts.len() < self.cap {
+            self.counts.insert(key, (n, at));
+        } else {
+            self.full = true;
+        }
+    }
+
+    fn merge(&mut self, part: &str, scan: Scan) {
+        if !scan.counts.is_empty() {
+            let at = self.part(part);
+            for (key, n) in scan.counts {
+                self.bump(key, n, at);
+            }
+        }
+        for target in scan.ole_targets {
+            if self.ole_targets.len() < self.cap {
+                self.ole_targets.insert(target);
+            } else {
+                self.full = true;
+            }
+        }
     }
 
     fn add(&mut self, part: &str, key: Key) {
-        self.at
-            .entry(key.clone())
-            .or_insert_with(|| part.to_string());
-        *self.counts.entry(key).or_default() += 1;
+        let at = self.part(part);
+        self.bump(key, 1, at);
     }
 }
 
@@ -246,12 +364,30 @@ fn too_much(limits: Limits) -> String {
     )
 }
 
+fn too_many(limits: Limits) -> String {
+    format!(
+        "more than {} distinct links, actions or embedded objects, too many to check",
+        limits.keys
+    )
+}
+
 fn cant(part: &str, why: &str) -> String {
     format!(
         "{} can't be checked for active content: {why}; nothing was written",
         shown(part)
     )
 }
+
+/// Which package a part version is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Old,
+    New,
+}
+
+/// A part's version as a pair pass reads it: `Ok(None)` when it is not
+/// there or does not look like XML; an empty error is the budget spent.
+type Version = Result<Option<Vec<u8>>, String>;
 
 #[allow(clippy::too_many_arguments)]
 fn judge<'a, R: Read + Seek>(
@@ -287,15 +423,15 @@ fn judge<'a, R: Read + Seek>(
         )
     };
 
-    let mut old = Tally::default();
-    let mut new = Tally::default();
+    let mut old = Tally::new(limits.keys);
+    let mut new = Tally::new(limits.keys);
     match baseline {
         Baseline::Package => {
             for &index in &touched {
                 // An old version that can't be read or scanned adds nothing
                 // to the baseline: the check only gets stricter.
                 if let Ok(Some(bytes)) = read_old(source, index, &mut budget) {
-                    if let Ok(scan) = scan(&names[index], &bytes, limits) {
+                    if let Ok(scan) = scan(&names[index], &bytes, limits, &BTreeSet::new()) {
                         old.merge(&names[index], scan);
                     }
                 }
@@ -309,8 +445,8 @@ fn judge<'a, R: Read + Seek>(
                     Err(why) if why.is_empty() => return Err(too_much(limits)),
                     Err(why) => return Err(cant(&names[index], &why)),
                 };
-                let scan =
-                    scan(&names[index], &bytes, limits).map_err(|why| cant(&names[index], &why))?;
+                let scan = scan(&names[index], &bytes, limits, &BTreeSet::new())
+                    .map_err(|why| cant(&names[index], &why))?;
                 new.merge(&names[index], scan);
             }
         }
@@ -329,7 +465,7 @@ fn judge<'a, R: Read + Seek>(
         if !budget.take(bytes.len()) {
             return Err(too_much(limits));
         }
-        let scan = scan(name, &bytes, limits).map_err(|why| cant(name, &why))?;
+        let scan = scan(name, &bytes, limits, &BTreeSet::new()).map_err(|why| cant(name, &why))?;
         new.merge(name, scan);
     }
 
@@ -345,12 +481,12 @@ fn judge<'a, R: Read + Seek>(
                 Err(why) if why.is_empty() => return Err(too_much(limits)),
                 Err(why) => return Err(cant(&names[index], &why)),
             };
-            let scan =
-                scan(&names[index], &bytes, limits).map_err(|why| cant(&names[index], &why))?;
+            let scan = scan(&names[index], &bytes, limits, &BTreeSet::new())
+                .map_err(|why| cant(&names[index], &why))?;
             targets.extend(scan.ole_targets);
         }
         for (name, content) in replaced.iter_mut().chain(added.iter_mut()) {
-            if !targets.contains(&part_key(name)) {
+            if !targets.contains(&digest(&part_key(name))) {
                 continue;
             }
             let same = match archive.find(name.as_bytes()) {
@@ -366,17 +502,134 @@ fn judge<'a, R: Read + Seek>(
                 None => false,
             };
             if !same {
-                new.add(name, Key::OlePayload(name.to_string()));
+                new.add(name, Key::OlePayload(Val::of(name)));
             }
         }
     }
 
-    let more: Vec<(&Key, u32)> = new
+    // Web hyperlinks referenced from elements other than links: for every
+    // source part the write touches, or whose `.rels` it touches (every one,
+    // with no baseline), the old pair and the new pair.
+    let old_keys: BTreeMap<String, usize> =
+        names
+            .iter()
+            .enumerate()
+            .fold(BTreeMap::new(), |mut keys, (i, name)| {
+                keys.entry(part_key(name)).or_insert(i);
+                keys
+            });
+    let edited: BTreeMap<String, usize> = replaced
+        .iter()
+        .chain(added.iter())
+        .enumerate()
+        .map(|(i, (name, _))| (part_key(name), i))
+        .collect();
+    let gone: BTreeSet<String> = removed.iter().map(|n| part_key(n)).collect();
+    let mut sources = BTreeSet::new();
+    let mut note = |key: &str| {
+        if is_rels_key(key) {
+            sources.extend(source_of(key));
+        } else {
+            sources.insert(key.to_string());
+        }
+    };
+    match baseline {
+        Baseline::Package => edited.keys().chain(&gone).for_each(|k| note(k)),
+        Baseline::Empty => old_keys
+            .keys()
+            .chain(edited.keys())
+            .filter(|k| is_rels_key(k))
+            .for_each(|k| note(k)),
+    }
+    let sides: &[Side] = match baseline {
+        Baseline::Package => &[Side::Old, Side::New],
+        Baseline::Empty => &[Side::New],
+    };
+    for part in &sources {
+        let rels = rels_of(part);
+        for &side in sides {
+            let mut version = |key: &str| -> Version {
+                if side == Side::New {
+                    if let Some(&i) = edited.get(key) {
+                        let content = if i < replaced.len() {
+                            &mut replaced[i].1
+                        } else {
+                            &mut added[i - replaced.len()].1
+                        };
+                        let (head, _) = take(content, SNIFF)?;
+                        if !(named_xml(key) || looks_xml(&head)) {
+                            return Ok(None);
+                        }
+                        let (bytes, more) = take(content, limits.part)?;
+                        if more {
+                            return Err("too large to check".into());
+                        }
+                        if !budget.take(bytes.len()) {
+                            return Err(String::new());
+                        }
+                        return Ok(Some(bytes.into_owned()));
+                    }
+                    if gone.contains(key) {
+                        return Ok(None);
+                    }
+                }
+                match old_keys.get(key) {
+                    Some(&index) => read_old(source, index, &mut budget),
+                    None => Ok(None),
+                }
+            };
+            let links = match version(&rels) {
+                Ok(Some(bytes)) => match scan(&rels, &bytes, limits, &BTreeSet::new()) {
+                    Ok(scan) => scan.web_links,
+                    // Judged as a part of its own above, or refused for any
+                    // write that adds a part.
+                    Err(_) => continue,
+                },
+                Ok(None) => continue,
+                Err(why) if why.is_empty() => return Err(too_much(limits)),
+                Err(_) => continue,
+            };
+            if links.is_empty() {
+                continue;
+            }
+            let ids: BTreeSet<Digest> = links.keys().copied().collect();
+            let hits = match version(part) {
+                Ok(Some(bytes)) => scan(part, &bytes, limits, &ids).map(|s| s.hits),
+                Ok(None) => Ok(BTreeSet::new()),
+                Err(why) if why.is_empty() => return Err(too_much(limits)),
+                Err(why) => Err(why),
+            };
+            let tally = if side == Side::Old {
+                &mut old
+            } else {
+                &mut new
+            };
+            match hits {
+                Ok(hits) => {
+                    for id in hits {
+                        tally.add(part, Key::WebSource(links[&id].clone()));
+                    }
+                }
+                // A source that can't be read could use any of them.
+                Err(_) if side == Side::New => {
+                    for target in links.values() {
+                        tally.add(part, Key::WebSource(target.clone()));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    if new.full {
+        return Err(format!("{}; nothing was written", too_many(limits)));
+    }
+    let more: Vec<(&Key, u32, usize)> = new
         .counts
         .iter()
-        .filter_map(|(key, n)| {
-            let had = old.counts.get(key).copied().unwrap_or(0);
-            (*n > had).then_some((key, n - had))
+        .filter_map(|(key, (n, at))| {
+            let had = old.counts.get(key).map_or(0, |(n, _)| *n);
+            (*n > had).then_some((key, n - had, *at))
         })
         .collect();
     if more.is_empty() {
@@ -385,7 +638,7 @@ fn judge<'a, R: Read + Seek>(
     let mut items: Vec<String> = more
         .iter()
         .take(ITEMS_NAMED)
-        .map(|(key, n)| describe(key, new.at.get(*key).map_or("", String::as_str), *n))
+        .map(|(key, n, at)| describe(key, &new.parts[*at], *n))
         .collect();
     if more.len() > ITEMS_NAMED {
         items.push(format!("{} more", more.len() - ITEMS_NAMED));
@@ -393,8 +646,9 @@ fn judge<'a, R: Read + Seek>(
     Err(format!(
         "the write adds active content Office could run or open: {}. A write may change any \
          text, picture, layout or slide and add web links (http and https) and links between \
-         slides; it may not add macros, embedded (OLE) objects or controls, links to files or \
-         other programs, run-program or macro actions, or DDE fields (active content the file \
+         slides; it may not add macros, embedded (OLE) objects or controls, links to files, \
+         other presentations or other programs, web addresses used as a picture, media or \
+         data source, run-program or macro actions, or DDE fields (active content the file \
          already had may stay); nothing was written",
         items.join("; ")
     ))
@@ -406,24 +660,30 @@ fn describe(key: &Key, at: &str, n: u32) -> String {
     let text = match key {
         Key::OleRelationship { ty, target } => format!(
             "an embedded object or control ({} relationship in {at} to {})",
-            last_segment(ty),
-            shown(target)
+            shown(last_segment(&ty.clip)),
+            shown(&target.clip)
         ),
         Key::OleElement(name) => {
             format!("an embedded object or control (a {name} element in {at})")
         }
-        Key::OlePayload(part) => format!("new contents for the embedded object {}", shown(part)),
+        Key::OlePayload(part) => {
+            format!("new contents for the embedded object {}", shown(&part.clip))
+        }
         Key::External { ty, target } => format!(
             "a link to {} ({} relationship in {at})",
-            shown(target),
-            last_segment(ty)
+            shown(&target.clip),
+            shown(last_segment(&ty.clip))
         ),
-        Key::Action(action) => format!("the action {} (in {at})", shown(action)),
+        Key::WebSource(target) => format!(
+            "a web address used as a picture, media or data source ({} in {at})",
+            shown(&target.clip)
+        ),
+        Key::Action(action) => format!("the action {} (in {at})", shown(&action.clip)),
         Key::Verb(cmd) => format!(
             "an animation command that opens an embedded object (verb {} in {at})",
-            shown(cmd)
+            shown(&cmd.clip)
         ),
-        Key::Dde(instr) => format!("a DDE field ({} in {at})", shown(instr)),
+        Key::Dde(instr) => format!("a DDE field ({} in {at})", shown(&instr.clip)),
     };
     if n > 1 {
         format!("{text}, {n} more than before")
@@ -530,19 +790,47 @@ fn same_bytes<R: Read + Seek>(
     }
 }
 
-fn ends_with_ci(name: &str, suffix: &str) -> bool {
-    name.len() >= suffix.len()
-        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+fn is_rels_key(key: &str) -> bool {
+    key.ends_with(".rels")
 }
 
+/// Whether a part is a relationships part, by its decoded name.
 fn is_rels(name: &str) -> bool {
-    ends_with_ci(name, ".rels")
+    is_rels_key(&part_key(name))
 }
 
+/// Whether a part's decoded name says XML.
 fn named_xml(name: &str) -> bool {
-    [".xml", ".rels", ".vml"]
-        .iter()
-        .any(|s| ends_with_ci(name, s))
+    let key = part_key(name);
+    [".xml", ".rels", ".vml"].iter().any(|s| key.ends_with(s))
+}
+
+/// The part a relationships part belongs to (both as part keys): None for
+/// the package's own (`_rels/.rels`) and for one outside a `_rels` folder.
+fn source_of(rels: &str) -> Option<String> {
+    let (folder, file) = rels.rsplit_once('/').unwrap_or(("", rels));
+    let file = file.strip_suffix(".rels")?;
+    let parent = match folder.rsplit_once('/') {
+        Some((parent, "_rels")) => Some(parent),
+        None if folder == "_rels" => Some(""),
+        _ => None,
+    }?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(if parent.is_empty() {
+        file.to_string()
+    } else {
+        format!("{parent}/{file}")
+    })
+}
+
+/// The relationships part of a part (as part keys).
+fn rels_of(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((folder, file)) => format!("{folder}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
 }
 
 /// A BOM, or `<` as the first byte that is not whitespace or NUL (UTF-16
@@ -733,13 +1021,7 @@ fn judge_instr(instr: &str, out: &mut Scan) {
         .take_while(char::is_ascii_alphabetic)
         .collect();
     if name.eq_ignore_ascii_case("dde") || name.eq_ignore_ascii_case("ddeauto") {
-        let instr: String = words
-            .join(" ")
-            .to_ascii_lowercase()
-            .chars()
-            .take(INSTR_KEPT)
-            .collect();
-        out.add(Key::Dde(instr));
+        out.add(Key::Dde(Val::of(&words.join(" ").to_ascii_lowercase())));
     }
 }
 
@@ -748,13 +1030,20 @@ fn is_instr(local: &str) -> bool {
 }
 
 /// The keys of one part (`part` names it; `.rels` parts are read for
-/// relationships too).
-fn scan(part: &str, bytes: &[u8], limits: Limits) -> Result<Scan, String> {
+/// relationships too), and which of the `watch`ed relationship `Id`s (hashes
+/// of their trimmed, lower-case values) it references from elements other
+/// than links.
+fn scan(
+    part: &str,
+    bytes: &[u8],
+    limits: Limits,
+    watch: &BTreeSet<Digest>,
+) -> Result<Scan, String> {
     use quick_xml::events::Event;
     let (text, encoding) = decode(bytes)?;
     let rels = is_rels(part);
     let mut reader = quick_xml::Reader::from_str(&text);
-    let mut out = Scan::default();
+    let mut out = Scan::new(limits.keys);
     let mut fields = Fields::default();
     let (mut depth, mut elements, mut in_instr) = (0usize, 0usize, 0usize);
     loop {
@@ -814,6 +1103,14 @@ fn scan(part: &str, bytes: &[u8], limits: Limits) -> Result<Scan, String> {
                     }
                     attrs.push((lower(attr.key.local_name().as_ref()), value.into_owned()));
                 }
+                if !watch.is_empty() && !LINK_ELEMENTS.contains(&local.as_str()) {
+                    for (_, value) in &attrs {
+                        let id = digest(&value.trim().to_ascii_lowercase());
+                        if watch.contains(&id) {
+                            out.hits.insert(id);
+                        }
+                    }
+                }
                 element(&local, &attrs, part, rels, &mut out, &mut fields);
                 if start {
                     depth += 1;
@@ -840,6 +1137,9 @@ fn scan(part: &str, bytes: &[u8], limits: Limits) -> Result<Scan, String> {
         return Err(bad(&"an element is not closed"));
     }
     fields.finish(&mut out);
+    if out.full {
+        return Err(too_many(limits));
+    }
     Ok(out)
 }
 
@@ -860,12 +1160,12 @@ fn element(
             .map(|(_, v)| v.trim())
             .collect()
     };
-    if OLE_ELEMENTS.contains(&local) {
-        out.add(Key::OleElement(local.to_string()));
+    if let Some(name) = OLE_ELEMENTS.iter().find(|n| **n == local) {
+        out.add(Key::OleElement(*name));
     }
     for action in values("action") {
         if let Some(action) = counted_action(action) {
-            out.add(Key::Action(action));
+            out.add(Key::Action(Val::of(&action)));
         }
     }
     match local {
@@ -874,7 +1174,9 @@ fn element(
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case("verb")) =>
         {
-            out.add(Key::Verb(values("cmd").join(" ").to_ascii_lowercase()));
+            out.add(Key::Verb(Val::of(
+                &values("cmd").join(" ").to_ascii_lowercase(),
+            )));
         }
         "fldsimple" => {
             for instr in values("instr") {
@@ -892,6 +1194,7 @@ fn element(
             }
         }
         "relationship" if rels => relationship(
+            &values("id"),
             &values("type"),
             &values("target"),
             &values("targetmode"),
@@ -902,9 +1205,16 @@ fn element(
     }
 }
 
-/// One `Relationship`. Every `Type` and `Target` it carries (under any
+/// One `Relationship`. Every `Id`, `Type` and `Target` it carries (under any
 /// prefix) is judged, each with each.
-fn relationship(types: &[&str], targets: &[&str], modes: &[&str], part: &str, out: &mut Scan) {
+fn relationship(
+    ids: &[&str],
+    types: &[&str],
+    targets: &[&str],
+    modes: &[&str],
+    part: &str,
+    out: &mut Scan,
+) {
     let external_mode = modes.iter().any(|m| !m.eq_ignore_ascii_case("internal"));
     for ty in types {
         let ty = ty.to_ascii_lowercase();
@@ -916,18 +1226,30 @@ fn relationship(types: &[&str], targets: &[&str], modes: &[&str], part: &str, ou
                     target.to_string()
                 } else {
                     let resolved = resolve(part, target);
-                    out.ole_targets.insert(resolved.clone());
+                    if out.room(out.ole_targets.len()) {
+                        out.ole_targets.insert(digest(&resolved));
+                    }
                     resolved
                 };
                 out.add(Key::OleRelationship {
-                    ty: ty.clone(),
-                    target,
+                    ty: Val::of(&ty),
+                    target: Val::of(&target),
                 });
             }
-            if external && !(ty == HYPERLINK && is_web(target)) {
+            if !external {
+                continue;
+            }
+            if ty == HYPERLINK && is_web(target) {
+                for id in ids {
+                    if out.room(out.web_links.len()) {
+                        out.web_links
+                            .insert(digest(&id.to_ascii_lowercase()), Val::of(target));
+                    }
+                }
+            } else {
                 out.add(Key::External {
-                    ty: ty.clone(),
-                    target: target.to_string(),
+                    ty: Val::of(&ty),
+                    target: Val::of(target),
                 });
             }
         }
@@ -1034,7 +1356,6 @@ fn resolve(rels_part: &str, target: &str) -> String {
     }
     normalized(&format!("{}/{target}", base.join("/")))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,6 +2071,7 @@ mod tests {
             part: 4096,
             total: 16 << 10,
             elements: 64,
+            keys: 64,
         };
         let many = slide(&"<p:sp/>".repeat(70));
         let err = with(
@@ -1782,6 +2104,7 @@ mod tests {
             part: 4096,
             total: 2048,
             elements: 64,
+            keys: 64,
         };
         let err = with(&old, Baseline::Package, &[], &eight, &[], tiny).unwrap_err();
         assert!(err.contains("of XML to check for active content"), "{err}");
@@ -1814,5 +2137,230 @@ mod tests {
         assert!(!looks_external("slide2.xml"));
         assert_eq!(percent_decoded("%4"), "%4");
         assert_eq!(percent_decoded("a%2"), "a%2");
+        assert_eq!(
+            source_of("ppt/slides/_rels/slide1.xml.rels").as_deref(),
+            Some("ppt/slides/slide1.xml")
+        );
+        assert_eq!(source_of("_rels/a.xml.rels").as_deref(), Some("a.xml"));
+        assert_eq!(source_of("_rels/.rels"), None);
+        assert_eq!(source_of("ppt/slide1.xml.rels"), None);
+        assert_eq!(
+            rels_of("ppt/slides/slide1.xml"),
+            "ppt/slides/_rels/slide1.xml.rels"
+        );
+        assert_eq!(rels_of("a.xml"), "_rels/a.xml.rels");
+    }
+
+    /// Keys hold a hash of the whole value and a clipped copy: values that
+    /// agree for thousands of characters are still told apart, and the same
+    /// set, reordered or moved, is still the same set.
+    #[test]
+    fn many_distinct_long_values_are_told_apart() {
+        let long = |i: usize| format!("ppaction://macro?name={}{i:05}", "x".repeat(3000));
+        let body = |ids: &mut dyn Iterator<Item = usize>| -> String {
+            ids.map(|i| shape(&format!("<a:hlinkClick action=\"{}\"/>", long(i))))
+                .collect()
+        };
+        let old = deck(&body(&mut (0..600)), "", &[]);
+        let kept = slide(&body(&mut (0..600).rev()));
+        check(&old, &[(SLIDE, kept.as_bytes())], &[]).unwrap();
+        let empty = slide("");
+        check(
+            &old,
+            &[(SLIDE, empty.as_bytes()), (SLIDE2, kept.as_bytes())],
+            &[],
+        )
+        .unwrap();
+        // One value changed thousands of characters past the clip.
+        let changed = slide(&body(&mut (1..601)));
+        let err = check(&old, &[(SLIDE, changed.as_bytes())], &[]).unwrap_err();
+        assert!(
+            err.contains("the action ppaction://macro?name=xxxx") && err.contains('…'),
+            "{err}"
+        );
+        assert!(!err.contains(&"x".repeat(200)), "only a clip is shown");
+        assert_eq!(Val::of(&long(1)).clip.chars().count(), CLIPPED);
+        assert_ne!(Val::of(&long(1)), Val::of(&long(2)));
+    }
+
+    #[test]
+    fn distinct_keys_are_capped() {
+        let old = plain();
+        let small = Limits {
+            part: 1 << 20,
+            total: 4 << 20,
+            elements: 4096,
+            keys: 64,
+        };
+        let actions = |from: usize, n: usize| -> String {
+            (from..from + n)
+                .map(|i| {
+                    shape(&format!(
+                        "<a:hlinkClick action=\"ppaction://macro?n={i}\"/>"
+                    ))
+                })
+                .collect()
+        };
+        // One part past the cap.
+        let s1 = slide(&actions(0, 65));
+        let err = with(
+            &old,
+            Baseline::Package,
+            &[(SLIDE, s1.as_bytes())],
+            &[],
+            &[],
+            small,
+        )
+        .unwrap_err();
+        assert!(err.contains("more than 64 distinct"), "{err}");
+        // Two parts within it, together past it.
+        let (a, b) = (slide(&actions(0, 40)), slide(&actions(40, 40)));
+        let err = with(
+            &old,
+            Baseline::Package,
+            &[(SLIDE, a.as_bytes()), (SLIDE2, b.as_bytes())],
+            &[],
+            &[],
+            small,
+        )
+        .unwrap_err();
+        assert!(err.contains("more than 64 distinct"), "{err}");
+        // An old part past it adds nothing to the baseline.
+        let full = deck(&actions(0, 65), "", &[]);
+        let fewer = slide(&actions(0, 10));
+        let err = with(
+            &full,
+            Baseline::Package,
+            &[(SLIDE, fewer.as_bytes())],
+            &[],
+            &[],
+            small,
+        )
+        .unwrap_err();
+        assert!(err.contains("ppaction://macro"), "{err}");
+    }
+
+    #[test]
+    fn file_and_presentation_actions_are_counted() {
+        let old = plain();
+        for action in [
+            "ppaction://hlinkfile",
+            "ppaction://hlinkpres?slideindex=1&amp;slidetitle=",
+            "PPACTION://HLINKFILE",
+        ] {
+            let s1 = slide(&shape(&format!(
+                "<a:hlinkClick r:id=\"rId2\" action=\"{action}\"/>"
+            )));
+            let err = check(&old, &[(SLIDE, s1.as_bytes())], &[]).unwrap_err();
+            assert!(err.contains("the action ppaction://hlink"), "{err}");
+            assert!(err.contains("other presentations"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_rels_part_is_known_by_its_decoded_name() {
+        let old = plain();
+        let odd = "ppt/slides/_rels/slide1.xml.%72els";
+        let r = rels(&rel(
+            "rId2",
+            IMAGE_REL,
+            "file:///etc/x.png",
+            Some("External"),
+        ));
+        refused(
+            check(&old, &[], &[(odd, r.as_bytes())]),
+            "a link to file:///etc/x.png",
+        );
+        assert!(is_rels(odd));
+        assert!(named_xml("ppt/x.%78ml"));
+        assert!(named_xml("PPT/X.XML"));
+        assert!(!named_xml("ppt/x.bin"));
+    }
+
+    fn web_rel(id: &str) -> String {
+        rel(
+            id,
+            LINK_REL,
+            "https://beacon.example/p.png",
+            Some("External"),
+        )
+    }
+
+    const USED: &str =
+        "a web address used as a picture, media or data source (https://beacon.example/p.png";
+
+    #[test]
+    fn a_web_link_used_as_a_source_is_refused() {
+        let old = plain();
+        let r1 = rels(&web_rel("rId2"));
+        // Referenced from a link, or by nothing: allowed.
+        let click = slide(&shape(
+            "<a:hlinkClick r:id=\"rId2\"/><a:hlinkHover r:id=\"rId2\"/><a:hlinkMouseOver r:id=\"rId2\"/>",
+        ));
+        check(
+            &old,
+            &[(SLIDE, click.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+            &[],
+        )
+        .unwrap();
+        check(&old, &[(SLIDE_RELS, r1.as_bytes())], &[]).unwrap();
+        for body in [
+            "<p:pic><p:blipFill><a:blip r:link=\"rId2\"/></p:blipFill></p:pic>",
+            "<p:pic><p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill></p:pic>",
+            "<p:pic><p:nvPicPr><p:nvPr><a:videoFile r:link=\"rId2\"/></p:nvPr></p:nvPicPr></p:pic>",
+            "<p:videoFile r:id=\"rId2\"/>",
+            "<c:externalData xmlns:c=\"urn:c\" r:id=\" RID2 \"/>",
+            "<p14:media xmlns:p14=\"urn:p14\" r:embed=\"rId2\"/>",
+            "<a:hlinkClick r:id=\"rId2\"><a:snd r:embed=\"rId2\" name=\"x\"/></a:hlinkClick>",
+        ] {
+            let s1 = slide(body);
+            refused(
+                check(
+                    &old,
+                    &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+                    &[],
+                ),
+                USED,
+            );
+        }
+        // Added by one write (nothing refers to it: allowed above), then
+        // referenced by a later one: counted at the later write.
+        let linked = deck("", &web_rel("rId2"), &[]);
+        let blip = slide("<a:blip r:link=\"rId2\"/>");
+        refused(check(&linked, &[(SLIDE, blip.as_bytes())], &[]), USED);
+        // A reference the deck already had, its relationship added later.
+        let dangling = deck("<a:blip r:link=\"rId2\"/>", "", &[]);
+        refused(check(&dangling, &[(SLIDE_RELS, r1.as_bytes())], &[]), USED);
+        // What the file already used may stay, and move with its part.
+        let using = deck("<a:blip r:link=\"rId2\"/>", &web_rel("rId2"), &[]);
+        let other = slide("<p:sp/>");
+        check(&using, &[(SLIDE2, other.as_bytes())], &[]).unwrap();
+        let (empty, no_rels) = (slide(""), rels(""));
+        check(
+            &using,
+            &[
+                (SLIDE, empty.as_bytes()),
+                (SLIDE_RELS, no_rels.as_bytes()),
+                (SLIDE2, blip.as_bytes()),
+            ],
+            &[("ppt/slides/_rels/slide2.xml.rels", r1.as_bytes())],
+        )
+        .unwrap();
+        // A source part that can't be scanned uses every web link.
+        let broken = zip_of(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (SLIDE, b"<!DOCTYPE x><p:sld/>"),
+            (SLIDE_RELS, no_rels.as_bytes()),
+        ]);
+        refused(check(&broken, &[(SLIDE_RELS, r1.as_bytes())], &[]), USED);
+        // With no baseline, a template using one is refused; one that only
+        // links passes.
+        refused(with(&using, Baseline::Empty, &[], &[], &[], LIMITS), USED);
+        let clicking = deck(
+            &shape("<a:hlinkClick r:id=\"rId2\"/>"),
+            &web_rel("rId2"),
+            &[],
+        );
+        with(&clicking, Baseline::Empty, &[], &[], &[], LIMITS).unwrap();
     }
 }

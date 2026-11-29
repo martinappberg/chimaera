@@ -413,9 +413,12 @@ impl ToolDecl {
     }
 }
 
-/// A tool's or pack's version: what names its folder.
+/// A tool's or pack's version: what names its folder, so never `.`, `..`
+/// or another dot-name (the plugin's own folder, or a name swept as an
+/// install's leftover and refused by `tool-read`).
 fn valid_version(v: &str) -> bool {
     !v.is_empty()
+        && !v.starts_with('.')
         && v.len() <= 64
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
@@ -1422,6 +1425,17 @@ label = "Engine"
                 pack_lines(&[("version", "\"current\"")]),
                 "not a version",
             ),
+            ("dot", pack_lines(&[("version", "\".\"")]), "not a version"),
+            (
+                "dotdot",
+                pack_lines(&[("version", "\"..\"")]),
+                "not a version",
+            ),
+            (
+                "dot-name",
+                pack_lines(&[("version", "\".x\"")]),
+                "not a version",
+            ),
             ("bin", pack_lines(&[("bin", "\"bin\"")]), "unknown field"),
             ("setup", pack_lines(&[("setup", "[]")]), "unknown field"),
             ("no platform", pack_lines(&[("platform", "-")]), "platform"),
@@ -1484,6 +1498,18 @@ label = "Engine"
         )
         .unwrap_err();
         assert!(err.contains("is not a version"), "{err}");
+        // Nor may a program tool's version name a dot-folder.
+        for v in [".", "..", ".x"] {
+            let err = super::super::parse_manifest(
+                &format!(
+                    "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"0.6\"\n{base}platform = \"linux-x86_64\"\n"
+                )
+                .replace("version = \"1.7\"", &format!("version = \"{v}\"")),
+            )
+            .unwrap_err();
+            assert!(err.contains("is not a version"), "{v}: {err}");
+        }
     }
 
     #[test]

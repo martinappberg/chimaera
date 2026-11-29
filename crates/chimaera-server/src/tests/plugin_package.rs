@@ -577,6 +577,31 @@ async fn a_write_may_not_add_active_content() {
     let after = std::fs::read(root.join("talks/a.pptx")).unwrap();
     assert_eq!(written, json!({"written": sha(&after)}));
 
+    // That web link used by a later write as a picture's source, and an
+    // action that opens a file: refused, the deck as it was.
+    let had = String::from_utf8(part(&after, SLIDE1)).unwrap();
+    for (shape, says) in [
+        (
+            r#"<p:pic><p:blipFill><a:blip r:link="rId9"/></p:blipFill></p:pic>"#,
+            "a web address used as a picture, media or data source (https://example.org/",
+        ),
+        (
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="98" name="y"><a:hlinkClick r:id="rId9" action="ppaction://hlinkfile"/></p:cNvPr></p:nvSpPr></p:sp>"#,
+            "the action ppaction://hlinkfile",
+        ),
+    ] {
+        let slide = had.replacen("</p:spTree>", &format!("{shape}</p:spTree>"), 1);
+        let why = refused(
+            &state,
+            &ws,
+            "pkg_write",
+            json!({"target": "talks/a.pptx", "expect": sha(&after), "replace": {SLIDE1: slide}}),
+        )
+        .await;
+        assert!(why.contains(says), "{why}");
+        assert_eq!(std::fs::read(root.join("talks/a.pptx")).unwrap(), after);
+    }
+
     // A deck that already holds an OLE object: edited elsewhere, written.
     let parts = ole_parts();
     let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (*n, b.as_slice())).collect();

@@ -883,9 +883,10 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     note, and which kind of hold it was written over, if any.
   - **No new active content (0.6 hosts, `plugins/active.rs`).** A write may change any text,
     picture, layout or slide and add web links (http and https) and links between slides. It
-    cannot add macros, embedded (OLE) objects or controls, links to files or other programs,
-    run-program or macro actions, or DDE fields; active content the file already had may stay,
-    and Office still asks before using it. Each kind is counted in the old and new versions of
+    cannot add macros, embedded (OLE) objects or controls, links to files, other presentations
+    or other programs, a web address used as a picture, media or data source (a web link is
+    allowed only where a click or hover refers to it), run-program or macro actions, or DDE
+    fields; active content the file already had may stay, and Office still asks before using it. Each kind is counted in the old and new versions of
     the parts a write touches, on parsed and decoded XML only (UTF-8 and UTF-16; attribute
     values entity-decoded; elements and attributes by local name whatever the prefix; both
     branches of `mc:AlternateContent`; relationship targets percent-decoded and resolved), and
@@ -893,7 +894,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     added. A new part that cannot be read that way is refused; an old one adds nothing to the
     baseline. A template in the plugin's output folder has no baseline; a `source` in the
     workspace is the baseline for a write made from it. Bounded: 16 MiB and 262,144 elements a
-    part, 64 MiB a write. Known cost: a new `mailto:` link and a native chart's embedded data
+    part, 64 MiB a write, 4,096 distinct keys (each a hash and 120 characters, never the whole
+    value). Known cost: a new `mailto:` link and a native chart's embedded data
     workbook are refused like the rest.
   - **Not guarded.** Kinds the host does not model (Office add-ins, types Office adds later),
     changes inside active content the file already had, non-XML parts (a picture or font
@@ -934,8 +936,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   is the one that does.
 - **Data packs: files a plugin only reads (API 0.6).** A plugin can also name data it needs but cannot carry in its 16 MiB component, such as icon sets: a tool with `kind = "data"` and one or more `[[tools.packs]]`, each a platform-independent archive pinned by sha256 in the manifest. A pack is downloaded once, only when you click, checked while it streams, unpacked into the plugin's own folder and from then on only read by the plugin; nothing in it is ever run.
   - **On the card.** Each pack is its own line under **Can** ("Downloads the Lucide data pack 1.83.0 (about 1 MB from github.com) when you ask, into its own folder; it is only read, never run") and its own row in the **Tools** section, grouped under the tool's name when there are several, with **Install**, **Update** (the release names another copy) or **Remove**. A pack works on every computer, so a row never says "No build for this computer". A plugin's screen can offer the same install with `install-tool {tool, pack}`.
-  - **Trust.** A pack's sha256, version, size and host are in its capability (`["data", tool, pack, name, version, host, sha256, size]`), so every pack update is a plugin release that asks the user again and a lock bump that waits for a maintainer. A data download makes a plugin privileged, like any download; `capabilities.rs` says above `PRIVILEGED_KINDS` which host guarantees would have to hold for it to be sandboxed instead.
-  - **What the host guarantees.** No programs, artifacts, setup steps or `bin` on a data tool (refused at parse); at most 16 packs a plugin, 512 MiB an archive; unpacked at most 512 MiB, 65,536 entries and 16 MiB a file, every link and anything but plain files and folders refused, execute bits stripped, nothing left behind on a refusal (`toolchain::unpack_data`). The plugin reaches a pack only through `tool-read(cx, tool, pack, path, offset, cap)` (`plugins/packs.rs`): at most 8 MiB a call, 600 a minute per plugin and workspace, two readers at a time daemon-wide (taken before the shared file-work permits, so pack reads cannot crowd them), plain relative paths with no `..`, no absolute path and no dot-name, the version folder opened by descriptor from the slot's `current` name with no link followed at any component (`download::open_beneath`), regular files only, and only while the installed record carries the sha256 this release names (a stale copy is refused until installed again). No job gets a pack on its PATH (the job resolver finds tools by their programs, and a data tool has none), and no route or ticket serves a pack's folder.
+  - **Trust.** A pack's sha256, version, size and host are in its capability (`["data", tool, pack, name, version, host, sha256, size, unpack]`), so every pack update is a plugin release that asks the user again and a lock bump that waits for a maintainer. A data download makes a plugin privileged, like any download; `capabilities.rs` says above `PRIVILEGED_KINDS` which host guarantees would have to hold for it to be sandboxed instead.
+  - **What the host guarantees.** No programs, artifacts, setup steps or `bin` on a data tool (refused at parse); at most 16 packs a plugin, 512 MiB an archive; unpacked at most 512 MiB, 65,536 entries and 16 MiB a file, every link and anything but plain files and folders refused, execute bits stripped, nothing left behind on a refusal (`toolchain::unpack_data`). The plugin reaches a pack only through `tool-read(cx, tool, pack, path, offset, cap)` (`plugins/packs.rs`): at most 8 MiB a call, 600 a minute per plugin and workspace, two readers at a time daemon-wide (taken before the shared file-work permits, so pack reads cannot crowd them), plain relative paths with no `..`, no absolute path and no dot-name, the version folder opened by descriptor from the slot's `current` name with no link followed at any component (`download::open_beneath`), regular files with one link only, and only while the installed record carries the sha256 this release names (a stale copy is refused until installed again; the record ties a read to the copy the host installed, it is not a signature, so the tools folder must be writable only by the person). No job gets a pack on its PATH (the job resolver finds tools by their programs, and a data tool has none), and no route or ticket serves a pack's folder.
   - **Wiring.** Routes `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install` and `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}` (the tool routes answer 400 on a data tool); `GET /plugins/{pid}/tools` lists one row per pack (`kind: "data"`, `pack`, `tool_name`). On disk a pack is the slot `<tools>/<plugin>/<tool>+<pack>/<version>` behind `current`, like a tool's. The plugin-lock workflow fetches each pack once (`platform: "any"`) and requires its sha256 and exact size (`.github/scripts/plugin-lock.mjs`). Tests: `tests/plugin_packs.rs` (every refusal), `tests/plugin_jobs.rs` (the fixture component reads its pack only once installed), `plugins/packs.rs` (a link planted at every component).
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
@@ -1219,3 +1221,12 @@ promise and what must not change are still his to answer._
   as such; the chip is a general `status/1` surface for any plugin with a file action, not a
   PowerPoint-only feature.
 - **How settled it is / do not change:** _pending capture._
+
+### Data packs and no new active content in a write (API 0.6) — why it exists
+_Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in the brief for this change (his words on icon packs: "one time download for icon packs are good"). The four intent questions were put to him in the implementing session on 2026-11-29; his answers are not in yet._
+
+- **Problem it solves (his decision):** the PowerPoint plugin needs icon packs that are too large to carry in a 16 MiB component, and a one-time download of a pack is acceptable to him.
+- **Decided in this change by the implementing and coordinating agents, not by him (open to his correction):** a data download makes a plugin privileged, like any download (the coordinating session's default, stated to him as open for him to relax; the host guarantees that would let it be sandboxed are written above `PRIVILEGED_KINDS`); a pack is addressed by its own `pack` argument in `tool-read`; every pack update is a plugin release that asks for trust again; the caps (16 packs a plugin, 512 MiB an archive and unpacked, 65,536 entries, 16 MiB a file, 8 MiB a read); a write that adds active content is refused rather than disclosed, including a new `mailto:` link and a native chart's embedded data workbook.
+- **How settled it is (intended vs provisional):** _pending capture._
+- **Deliberately open / where it may go:** _pending capture._
+- **Do not change (or: open to change):** _pending capture._

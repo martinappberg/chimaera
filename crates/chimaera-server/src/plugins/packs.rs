@@ -20,7 +20,14 @@
 //! - **Only the declared copy.** The install record must say platform
 //!   `"any"` and the sha256 the manifest declares now: after an update that
 //!   changes a pack, the old copy is not read until the person installs
-//!   the new one.
+//!   the new one. The record binds a read to the copy the host installed
+//!   for this release; it is not a signature. The declared sha256 is
+//!   public, so anyone who can write in the tools folder could plant a slot
+//!   with a matching record: that folder must be writable only by the
+//!   person (`plugins.toolsDir` on a shared group folder needs the same
+//!   care). The checks below hold even against a planted slot: no link is
+//!   followed, and a file with more than one link (a hard link to
+//!   something outside) is refused.
 //! - **Bounded.** At most `READ_MAX` bytes a call, `READS_PER_MINUTE` calls
 //!   per (plugin, workspace), and `READERS` reads at a time daemon-wide,
 //!   each taking its reader before the shared `fs::FILESYSTEM_WORK` permit
@@ -282,6 +289,14 @@ fn read_blocking(t: &Target, rel: &Path, offset: u64, cap: usize) -> Result<Vec<
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", rel.display()));
     }
+    // The unpacker never makes a hard link: one here was planted, and may
+    // name a file outside the pack.
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(format!(
+            "{}: a hard link (never read through)",
+            rel.display()
+        ));
+    }
     file.seek(SeekFrom::Start(offset)).map_err(io)?;
     let left = meta.len().saturating_sub(offset);
     let mut bytes = Vec::with_capacity(cap.min(left as usize));
@@ -471,6 +486,11 @@ mod tests {
             let err = read_path(&t, path, 0, 10).unwrap_err();
             assert!(err.contains("never followed"), "{path}: {err}");
         }
+        // A hard link planted inside the pack to a file outside it.
+        let (t, slot) = installed("hard-link");
+        std::fs::hard_link(outside.join("secret"), slot.join("1.0.0/hard")).unwrap();
+        let err = read_path(&t, "hard", 0, 10).unwrap_err();
+        assert!(err.contains("a hard link"), "{err}");
         // A record that is a link isn't the record.
         let (t, slot) = installed("record-link");
         let rec = slot.join("1.0.0").join(super::super::toolchain::RECORD);

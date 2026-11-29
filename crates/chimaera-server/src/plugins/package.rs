@@ -64,9 +64,10 @@
 //! - **No new active content** (API 0.6, `active.rs`): a write that adds,
 //!   beyond what the package it starts from already had, an embedded (OLE)
 //!   object or control, an external relationship other than an http or
-//!   https hyperlink, an action other than navigating the show
-//!   (`ppaction://program`, `ppaction://macro`, unknown ones), or a DDE
-//!   field is refused, naming what it added. Counted on parsed, decoded XML
+//!   https hyperlink, a web hyperlink used as a picture, media or data
+//!   source, an action other than navigating the show
+//!   (`ppaction://program`, `ppaction://macro`, `hlinkfile`, `hlinkpres`,
+//!   unknown ones), or a DDE field is refused, naming what it added. Counted on parsed, decoded XML
 //!   of every part the write touches, old and new versions, after the parts
 //!   are opened and before the temp exists. A template from the plugin's
 //!   output folder has no baseline: everything active in it counts.

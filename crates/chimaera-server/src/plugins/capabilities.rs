@@ -379,8 +379,10 @@ impl Caps {
             }
             // A data tool's packs (0.6), one atom each: the tool and pack ids
             // say which, the size is in it because the Can line names it
-            // (lines are built from atoms only), and the sha256 changes with
-            // every pack update, which then asks again.
+            // (lines are built from atoms only), the sha256 changes with
+            // every pack update, which then asks again, and `unpack` is in it
+            // because one file valid as two kinds of archive can unpack to
+            // different contents under the same sha256.
             for p in &tool.packs {
                 let host = super::platform::https_host(&p.url).unwrap_or("");
                 atoms.insert(atom(&[
@@ -392,6 +394,7 @@ impl Caps {
                     host,
                     &p.sha256,
                     &p.size.to_string(),
+                    &p.unpack,
                 ]));
             }
         }
@@ -640,7 +643,7 @@ impl Caps {
             }
         }
         for p in of_kind("data") {
-            if let [_, _tool, _pack, name, version, host, _sha, size] = p.as_slice() {
+            if let [_, _tool, _pack, name, version, host, _sha, size, _unpack] = p.as_slice() {
                 let mb = size.parse::<u64>().unwrap_or(0).div_ceil(1_000_000).max(1);
                 lines.push(Line {
                     text: format!(
@@ -1202,7 +1205,8 @@ mod tests {
                 "1.83.0",
                 "example.org",
                 SHA_A,
-                "786022"
+                "786022",
+                "zip"
             ])
             .as_str()]
         );
@@ -1237,13 +1241,14 @@ mod tests {
     }
 
     #[test]
-    fn a_packs_sha256_version_size_or_host_changes_its_atom() {
+    fn a_packs_sha256_version_size_unpack_or_host_changes_its_atom() {
         let base = super::super::parse_manifest(&data_text("data", &[one_pack()])).unwrap();
         let (id, version, url, sha, size, unpack) = one_pack();
         for (label, pack) in [
             ("sha256", (id, version, url, SHA_B, size, unpack)),
             ("version", (id, "1.84.0", url, sha, size, unpack)),
             ("size", (id, version, url, sha, size + 1, unpack)),
+            ("unpack", (id, version, url, sha, size, "tar")),
             (
                 "host",
                 (
