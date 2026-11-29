@@ -1763,6 +1763,34 @@ fn chat_events_fixture() {
                 sign_in: true,
             },
         ),
+        (
+            "open_items",
+            "the agent's open items (daemon-journaled from its open_items tool)",
+            AgentEvent::OpenItems {
+                items: vec![
+                    chimaera_agent::model::OpenItem {
+                        id: "batch-correction".into(),
+                        question: "Which batch correction?".into(),
+                        why: "Batches 1 and 2 still separate by donor, so clusters would follow donors.".into(),
+                        pick: "Harmony".into(),
+                        because: "It keeps the rare populations apart and runs on CPU in minutes.".into(),
+                        otherwise: Some("scVI mixes better, but needs a GPU job of about two hours.".into()),
+                        raised_ms: 1_700_000_000_000,
+                        updated_ms: 1_700_000_060_000,
+                    },
+                    chimaera_agent::model::OpenItem {
+                        id: "min-genes".into(),
+                        question: "Minimum genes per cell?".into(),
+                        why: "It sets how many low-quality cells stay in.".into(),
+                        pick: "200".into(),
+                        because: "The usual floor for this chemistry.".into(),
+                        otherwise: None,
+                        raised_ms: 1_700_000_030_000,
+                        updated_ms: 1_700_000_030_000,
+                    },
+                ],
+            },
+        ),
     ];
 
     // Exhaustiveness: a new variant must get a case here. Written as a
@@ -1827,6 +1855,7 @@ fn chat_events_fixture() {
             AgentEvent::Schedule { .. } => "schedule",
             AgentEvent::Goal { .. } => "goal",
             AgentEvent::TurnCause { .. } => "turn_cause",
+            AgentEvent::OpenItems { .. } => "open_items",
         }
     }
     let covered: std::collections::BTreeSet<&str> =
@@ -1859,7 +1888,7 @@ fn chat_events_fixture() {
         .collect();
     assert_eq!(
         covered.len(),
-        58,
+        59,
         "every AgentEvent variant has at least one case"
     );
     pin(

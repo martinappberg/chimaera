@@ -121,7 +121,9 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// `update_plan` only draws the chat's plan card (a journaled level-set, no
 /// workspace effect); a prompt before every plan update would defeat it. It
 /// is offered to Claude chats alone (`plan_tool_for`); the pre-allow is
-/// harmless where it isn't listed.
+/// harmless where it isn't listed. `open_items` likewise only draws the
+/// chat's Open card (a journaled level-set the user reads; the agent never
+/// waits on it), so a prompt per call would make a note into a question.
 ///
 /// The agent browser's read tools (`snapshot`, `screenshot`, `inspect`,
 /// `source`, `console`, `network`, `wait`, and `pages`, the list) only read; `show` hands the
@@ -130,12 +132,13 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// it can navigate or reload a pane the user shared, logged in. It and the
 /// act tools (`click`, `type`, `press`, `scroll`, `select`, `eval`) follow
 /// the user's permission mode: a click can run a notebook cell.
-pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 15] = [
+pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 16] = [
     "notify",
     "document_guide",
     "check_document",
     "open_browser",
     "update_plan",
+    "open_items",
     "browser_snapshot",
     "browser_screenshot",
     "browser_inspect",
@@ -294,6 +297,14 @@ work that is still running, including work continuing in the background. \
 Do not leave a finished step in_progress or mark unfinished work completed \
 just to clear the list.";
 
+/// The open-items sentence, for a chat offered the tool. It follows the
+/// documents paragraph, behind chimaera's opening text and the plan
+/// paragraph, so it cannot push either out of Claude Code's 4096-character
+/// window; the tool's own description carries the rules.
+const OPEN_ITEMS_INSTRUCTIONS: &str = "\n\n\
+Open items: when you make a choice on the user's behalf that they may want \
+to change, note it with open_items and keep working with your pick.";
+
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
 This session is the workspace's Mastermind: the one agent the user \
@@ -364,11 +375,14 @@ pub(crate) async fn mcp(
     // message (the endpoint is stateless): the setting, or re-binding the
     // workspace's Mastermind, changes what the very next call sees.
     let comms_on = crate::comms::enabled(&state);
-    let mastermind = comms_on && mastermind_of(&state, &agent_id);
+    let mastermind = comms_on && mastermind_tier(&state, &agent_id);
     // The runtime and surface decide the plan paragraph and tool: only a chat
     // has a card to draw, and only Claude lacks a plan tool of its own.
     let kind = crate::lock(&state.agents).get(&agent_id).map(|r| r.kind);
     let chat = state.chat.contains(&agent_id);
+    // Open items are a chat's notes (a card beside the transcript): every
+    // chat runtime, never a terminal, and off with the setting.
+    let open_items = chat && open_items_enabled(&state);
     // Active workbench plugins decide extra tools + instructions. Computed
     // (awaiting a fresh footprint detect when stale) only for the methods
     // that decide what the agent sees — never on the ping flood.
@@ -377,13 +391,14 @@ pub(crate) async fn mcp(
     } else {
         Vec::new()
     };
-    // Whether the workspace has a Mastermind (the instructions name it) —
-    // only at initialize: it costs a second `workspace_of` (two locks + a
-    // Workspace clone), wasted on the ping flood a busy worker sends.
+    // Whether the workspace has an enabled Mastermind (the instructions and
+    // the comms tool descriptions name it) — only at initialize and
+    // tools/list: it costs a second `workspace_of` (two locks + a Workspace
+    // clone), wasted on the ping flood a busy worker sends.
     let mastermind_here = comms_on
-        && method == "initialize"
+        && matches!(method, "initialize" | "tools/list")
         && workspace_of(&state, &agent_id)
-            .and_then(|w| w.mastermind)
+            .and_then(|w| crate::workspaces::agent_mastermind(&state, &w))
             .is_some();
     // What the active plugins add (guidance, tool defs) — asked of them
     // only when one is active, so a plugin-free workspace hands agents
@@ -416,6 +431,7 @@ pub(crate) async fn mcp(
             &agent_id,
             kind,
             chat,
+            open_items,
             comms_on,
             mastermind,
             mastermind_here,
@@ -423,7 +439,14 @@ pub(crate) async fn mcp(
         )),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": tool_defs(plan_tool_for(kind, chat), comms_on, mastermind, plugin_tools)
+            "tools": tool_defs(
+                plan_tool_for(kind, chat),
+                open_items,
+                comms_on,
+                mastermind,
+                mastermind_here || mastermind,
+                plugin_tools
+            )
         })),
         "tools/call" => {
             tools_call(&state, &agent_id, comms_on, mastermind, &plugins, &params).await
@@ -455,8 +478,18 @@ pub(crate) fn workspace_of(
     crate::lock(&state.workspaces).get(&ws_id)
 }
 
-/// Whether this session is its workspace's bound Mastermind — the ONE
-/// predicate the whole tier hangs on.
+/// Whether this session holds the Mastermind tier: its workspace's bound
+/// Mastermind while `mastermind.enabled` is on (`workspaces::agent_mastermind`)
+/// — the ONE predicate the whole tier hangs on.
+pub(crate) fn mastermind_tier(state: &AppState, agent_id: &str) -> bool {
+    workspace_of(state, agent_id)
+        .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
+        .is_some_and(|m| m.session_id == agent_id)
+}
+
+/// Whether this session is its workspace's bound Mastermind, whatever the
+/// setting: what the roster-side filters ("the observer, not the observed")
+/// read, so they never change with it.
 pub(crate) fn mastermind_of(state: &AppState, agent_id: &str) -> bool {
     workspace_of(state, agent_id)
         .and_then(|w| w.mastermind)
@@ -469,6 +502,7 @@ fn initialize_result(
     agent_id: &str,
     kind: Option<crate::agents::AgentKind>,
     chat: bool,
+    open_items: bool,
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
@@ -508,6 +542,9 @@ fn initialize_result(
     }
     instructions.push_str(INSTRUCTIONS);
     instructions.push_str(DOCUMENTS_INSTRUCTIONS);
+    if open_items {
+        instructions.push_str(OPEN_ITEMS_INSTRUCTIONS);
+    }
     if comms_on {
         instructions.push_str(&crate::comms::instructions(
             agent_id,
@@ -663,7 +700,14 @@ fn plan_tool_for(kind: Option<crate::agents::AgentKind>, chat: bool) -> bool {
     chat && matches!(kind, Some(AgentKind::Claude | AgentKind::Antigravity))
 }
 
-fn tool_defs(plan_tool: bool, comms_on: bool, mastermind: bool, plugin_tools: Vec<Value>) -> Value {
+fn tool_defs(
+    plan_tool: bool,
+    open_items: bool,
+    comms_on: bool,
+    mastermind: bool,
+    mastermind_here: bool,
+    plugin_tools: Vec<Value>,
+) -> Value {
     let mut tools = base_tool_defs();
     tools.push(notify_tool_def());
     tools.push(open_browser_tool_def());
@@ -671,8 +715,11 @@ fn tool_defs(plan_tool: bool, comms_on: bool, mastermind: bool, plugin_tools: Ve
     if plan_tool {
         tools.push(update_plan_tool_def());
     }
+    if open_items {
+        tools.push(open_items_tool_def());
+    }
     if comms_on {
-        tools.extend(crate::comms::tool_defs());
+        tools.extend(crate::comms::tool_defs(mastermind_here));
     }
     if mastermind {
         tools.extend(mastermind_tool_defs());
@@ -729,6 +776,13 @@ fn tool_annotations(name: &str) -> Option<Value> {
             "destructiveHint": false,
             "idempotentHint": false,
         })),
+        // A whole-list level-set: a repeat of the same list changes nothing
+        // (it journals nothing and keeps every stamp).
+        "open_items" => Some(json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+        })),
         // It settles every message it shows. A retry of a call whose answer
         // was lost would read "No messages waiting" while the batch the
         // agent never saw is already settled, so it must never be retried.
@@ -745,7 +799,7 @@ fn tool_annotations(name: &str) -> Option<Value> {
 pub(crate) fn is_core_tool(name: &str) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
         std::sync::LazyLock::new(|| {
-            tool_defs(true, true, true, Vec::new())
+            tool_defs(true, true, true, true, true, Vec::new())
                 .as_array()
                 .expect("tool definitions are an array")
                 .iter()
@@ -1138,6 +1192,281 @@ fn update_plan(state: &AppState, agent_id: &str, args: &Value) -> Value {
         ),
     }
 }
+/// The daemon setting that offers `open_items` (default on; opt-out).
+pub(crate) const OPEN_ITEMS_ENABLED_KEY: &str = "agents.openItems.enabled";
+
+/// Whether chats are offered `open_items`. Reads the CACHED settings map,
+/// as `comms::enabled` does: this runs on every MCP message.
+pub(crate) fn open_items_enabled(state: &AppState) -> bool {
+    crate::lock(&state.settings)
+        .map_cached()
+        .get(OPEN_ITEMS_ENABLED_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// The `open_items` tool def (every chat session while the setting is on).
+fn open_items_tool_def() -> Value {
+    use chimaera_agent::model::{
+        OPEN_ITEMS_CAP, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX, OPEN_ITEM_QUESTION_MAX,
+        OPEN_ITEM_TEXT_MAX,
+    };
+    let text =
+        |max: usize, what: &str| json!({ "type": "string", "maxLength": max, "description": what });
+    json!({
+        "name": "open_items",
+        "description": "Tell the user about a decision you made on their behalf that they may \
+                        want to change, or a question you are leaving open while you keep \
+                        working. It shows as a small Open card beside the chat and on the \
+                        workspace dashboard. It is a note, not a question: do not wait for an \
+                        answer and do not ask again; keep working with your pick. Send `items`, \
+                        the WHOLE list each time (it replaces the last one). Add an item when a \
+                        choice changes what gets built and the user would want a say. Drop it \
+                        when it no longer matters or the user has answered. Send [] to clear. \
+                        Not for things you can check yourself, not for progress, and not for \
+                        anything that blocks you (ask the user directly for that). Write each \
+                        field in plain words for a reader who was not following: `why` says \
+                        what depends on the choice, `pick` what you are going with, `because` \
+                        why, `otherwise` what the alternative would mean. Reuse an item's `id` \
+                        when you update it.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "maxItems": OPEN_ITEMS_CAP,
+                    "description": "The whole list (at most 5); [] clears it.",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "question", "why", "pick", "because"],
+                        "properties": {
+                            "id": text(OPEN_ITEM_ID_MAX, "Your own stable name for the item, e.g. \"batch-correction\"."),
+                            "question": text(OPEN_ITEM_QUESTION_MAX, "The choice, as a short question."),
+                            "why": text(OPEN_ITEM_TEXT_MAX, "What depends on the choice."),
+                            "pick": text(OPEN_ITEM_PICK_MAX, "What you are going with."),
+                            "because": text(OPEN_ITEM_TEXT_MAX, "Why you picked it."),
+                            "otherwise": text(OPEN_ITEM_TEXT_MAX, "What the alternative would mean (optional)."),
+                        },
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// The last list `open_items` journaled for each chat: what the next call's
+/// stamps carry over from (`raised_ms` of an id seen before, `updated_ms` of
+/// unchanged text) and what an unchanged call is compared with. Seeded from
+/// the chat's row (`ChatInfo::open_items`, itself seeded from the journal on
+/// a resume) when it has no entry, so a daemon restart keeps the stamps.
+/// Forgotten on chat exit (`forget_open_items`) and bounded like [`PLANS`];
+/// every call holds the lock from reading the list to journaling the next.
+static OPEN_ITEMS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<chimaera_agent::model::OpenItem>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Drop a chat's stored open items: its driver exited.
+pub(crate) fn forget_open_items(agent_id: &str) {
+    crate::lock(&OPEN_ITEMS).remove(agent_id);
+}
+
+/// One item from the call, checked: every required field present and
+/// non-empty after trimming, each within its cap (an error names the field,
+/// so the agent rewrites it rather than losing the end of a sentence).
+fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::OpenItem, String> {
+    use chimaera_agent::model::{
+        OpenItem, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX, OPEN_ITEM_QUESTION_MAX, OPEN_ITEM_TEXT_MAX,
+    };
+    const FIELDS: [(&str, usize, bool); 6] = [
+        ("id", OPEN_ITEM_ID_MAX, true),
+        ("question", OPEN_ITEM_QUESTION_MAX, true),
+        ("why", OPEN_ITEM_TEXT_MAX, true),
+        ("pick", OPEN_ITEM_PICK_MAX, true),
+        ("because", OPEN_ITEM_TEXT_MAX, true),
+        ("otherwise", OPEN_ITEM_TEXT_MAX, false),
+    ];
+    let Some(object) = item.as_object() else {
+        return Err(format!("item {n} is not an object"));
+    };
+    if let Some(extra) = object
+        .keys()
+        .find(|k| !FIELDS.iter().any(|(f, _, _)| f == k))
+    {
+        return Err(format!(
+            "item {n} has an unknown field `{extra}`; an item has id, question, why, pick, \
+             because and, optionally, otherwise"
+        ));
+    }
+    let mut values: [Option<String>; 6] = Default::default();
+    for (slot, (field, max, required)) in values.iter_mut().zip(FIELDS) {
+        let value = match object.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+            Some(_) => return Err(format!("item {n}: `{field}` must be a string")),
+        };
+        match value {
+            None if required => {
+                return Err(format!(
+                    "item {n} needs `{field}`: an open item must say what depends on the \
+                     choice (why), what you are going with (pick) and why (because)"
+                ))
+            }
+            Some(v) if v.chars().count() > max => {
+                return Err(format!(
+                    "item {n}: `{field}` is {} characters, over its {max}; rewrite it shorter",
+                    v.chars().count()
+                ))
+            }
+            v => *slot = v.map(str::to_string),
+        }
+    }
+    let [id, question, why, pick, because, otherwise] = values;
+    Ok(OpenItem {
+        id: id.unwrap_or_default(),
+        question: question.unwrap_or_default(),
+        why: why.unwrap_or_default(),
+        pick: pick.unwrap_or_default(),
+        because: because.unwrap_or_default(),
+        otherwise,
+        raised_ms: 0,
+        updated_ms: 0,
+    })
+}
+
+/// `open_items`: the whole list becomes the chat's `OpenItems` event
+/// through the pump's own queue (journaled, replayed, folded into the row).
+/// The daemon stamps each item: an id the last list held keeps its
+/// `raised_ms`, and its `updated_ms` moves only when its text changed. A
+/// call that changes nothing journals nothing. A terminal session has no
+/// card to show the items on, and is told so.
+fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
+    use chimaera_agent::model::{AgentEvent, OPEN_ITEMS_CAP};
+    if !open_items_enabled(state) {
+        return tool_error(
+            "open items are switched off in this workspace's settings: mention the choice in \
+             your reply instead"
+                .to_string(),
+        );
+    }
+    let Some(info) = state.chat.get(agent_id) else {
+        return tool_error(
+            "this session has no chat to show open items beside (a terminal session): mention \
+             the choice in your reply instead"
+                .to_string(),
+        );
+    };
+    let Some(items) = args.get("items").and_then(Value::as_array) else {
+        return tool_error(
+            "open_items needs `items`: the whole list (it replaces the last one), or [] to clear"
+                .to_string(),
+        );
+    };
+    if items.len() > OPEN_ITEMS_CAP {
+        return tool_error(format!(
+            "open_items holds at most {OPEN_ITEMS_CAP} items (got {}): drop the one that matters \
+             least first",
+            items.len()
+        ));
+    }
+    let mut next = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match parse_open_item(i + 1, item) {
+            Ok(item) => {
+                if next
+                    .iter()
+                    .any(|o: &chimaera_agent::model::OpenItem| o.id == item.id)
+                {
+                    return tool_error(format!(
+                        "two items share the id `{}`: give each item its own id",
+                        item.id
+                    ));
+                }
+                next.push(item);
+            }
+            Err(e) => return tool_error(e),
+        }
+    }
+    let mut stored = crate::lock(&OPEN_ITEMS);
+    let previous = stored
+        .get(agent_id)
+        .cloned()
+        .unwrap_or_else(|| info.open_items.clone());
+    let now = crate::session_view::now_ms();
+    let (mut raised, mut updated) = (0, 0);
+    for item in &mut next {
+        match previous.iter().find(|p| p.id == item.id) {
+            Some(before) => {
+                item.raised_ms = before.raised_ms;
+                item.updated_ms = if before.same_text(item) {
+                    before.updated_ms
+                } else {
+                    updated += 1;
+                    now.max(before.raised_ms)
+                };
+            }
+            None => {
+                raised += 1;
+                (item.raised_ms, item.updated_ms) = (now, now);
+            }
+        }
+    }
+    if next == previous {
+        return tool_text(match next.len() {
+            0 => "Nothing changed: there are no open items.".to_string(),
+            n => format!("Nothing changed: the Open card already shows these {n}."),
+        });
+    }
+    let dropped = previous
+        .iter()
+        .filter(|p| !next.iter().any(|n| n.id == p.id))
+        .count();
+    let count = next.len();
+    if state
+        .chat
+        .annotate(
+            agent_id,
+            AgentEvent::OpenItems {
+                items: next.clone(),
+            },
+        )
+        .is_err()
+    {
+        return tool_error(
+            "this session has no chat to show open items beside (a terminal session): mention \
+             the choice in your reply instead"
+                .to_string(),
+        );
+    }
+    if !stored.contains_key(agent_id) && stored.len() >= PLANS_MAX {
+        stored.retain(|id, _| state.chat.get(id).is_some_and(|info| info.alive));
+        if stored.len() >= PLANS_MAX {
+            stored.clear();
+        }
+    }
+    stored.insert(agent_id.to_string(), next);
+    if count == 0 {
+        return tool_text("Open items cleared.".to_string());
+    }
+    let mut changes = Vec::new();
+    for (n, what) in [(raised, "new"), (updated, "updated"), (dropped, "dropped")] {
+        if n > 0 {
+            changes.push(format!("{n} {what}"));
+        }
+    }
+    if changes.is_empty() {
+        changes.push("reordered".to_string());
+    }
+    tool_text(format!(
+        "Open card shows {count} item{} ({}). Keep working with your picks; do not wait for an \
+         answer.",
+        if count == 1 { "" } else { "s" },
+        changes.join(", ")
+    ))
+}
+
 /// The `open_browser` tool def (base tier — every session has it).
 fn open_browser_tool_def() -> Value {
     json!({
@@ -1206,7 +1535,11 @@ async fn tools_call(
     // dispatch (one shared list; a tool missing from a match arm fails
     // closed as "unknown tool", never as an open gate).
     if MASTERMIND_TOOL_NAMES.contains(&name) && !mastermind {
-        if !comms_on && mastermind_of(state, agent_id) {
+        // Off, the tier does not exist: its tools are as unknown as any.
+        if !crate::workspaces::mastermind_enabled(state) {
+            return Err((-32602, format!("unknown tool: {name}")));
+        }
+        if !comms_on && mastermind_tier(state, agent_id) {
             return Ok(tool_error(crate::comms::OFF.to_string()));
         }
         return Err((
@@ -1241,6 +1574,7 @@ async fn tools_call(
         "check_document" => Ok(check_document(state, agent_id, &args).await),
         "notify" => Ok(notify(state, agent_id, &args)),
         "update_plan" => Ok(update_plan(state, agent_id, &args)),
+        "open_items" => Ok(open_items(state, agent_id, &args)),
         "open_browser" => Ok(open_browser(state, agent_id, &args).await),
         name if crate::agent_browser::tools::TOOL_NAMES.contains(&name) => {
             Ok(crate::agent_browser::tools::call(state, agent_id, name, &args).await)
@@ -2646,6 +2980,7 @@ mod tests {
                     "test-agent",
                     Some(kind),
                     chat,
+                    chat,
                     false,
                     false,
                     false,
@@ -2660,6 +2995,7 @@ mod tests {
             &json!({}),
             "test-agent",
             Some(AgentKind::Antigravity),
+            true,
             true,
             false,
             false,
@@ -2702,8 +3038,17 @@ mod tests {
         let deck = [guidance("PowerPoint", "deck_guide", &paragraph)];
         for kind in KINDS {
             for chat in [false, true] {
-                let result =
-                    initialize_result(&json!({}), "a", Some(kind), chat, true, false, false, &deck);
+                let result = initialize_result(
+                    &json!({}),
+                    "a",
+                    Some(kind),
+                    chat,
+                    chat,
+                    true,
+                    false,
+                    false,
+                    &deck,
+                );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), chat);
                 let plan = plan.trim_start();
@@ -2736,8 +3081,17 @@ mod tests {
             .collect();
         for plugins in [&many[..1], &many[..2], &many[..]] {
             for kind in KINDS {
-                let result =
-                    initialize_result(&json!({}), "a", Some(kind), true, true, true, true, plugins);
+                let result = initialize_result(
+                    &json!({}),
+                    "a",
+                    Some(kind),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    plugins,
+                );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), true);
                 let plan = plan.trim_start();
@@ -2772,8 +3126,17 @@ mod tests {
     #[test]
     fn without_plugins_the_instructions_open_as_before() {
         for kind in KINDS {
-            let result =
-                initialize_result(&json!({}), "a", Some(kind), true, false, false, false, &[]);
+            let result = initialize_result(
+                &json!({}),
+                "a",
+                Some(kind),
+                true,
+                true,
+                false,
+                false,
+                false,
+                &[],
+            );
             let text = result["instructions"].as_str().unwrap();
             let plan = task_list_instructions(Some(kind), true);
             assert!(text.starts_with(plan.trim_start()), "{kind:?}: {text}");
@@ -2783,7 +3146,17 @@ mod tests {
                 text.len()
             );
         }
-        let plain = initialize_result(&json!({}), "a", None, false, false, false, false, &[]);
+        let plain = initialize_result(
+            &json!({}),
+            "a",
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(plain["instructions"]
             .as_str()
             .unwrap()
@@ -2871,7 +3244,7 @@ mod tests {
         assert!(plan_tool_for(Some(AgentKind::Claude), true));
         assert!(!plan_tool_for(Some(AgentKind::Codex), true));
         let listed = |plan: bool| {
-            tool_defs(plan, false, false, Vec::new())
+            tool_defs(plan, false, false, false, false, Vec::new())
                 .as_array()
                 .unwrap()
                 .iter()

@@ -48,6 +48,10 @@ pub const COLLAB_WAIT_TITLE: &str = "waiting for subagents";
 /// the driver adopts the turn the answer named (`start_ack`). A fresh turn's
 /// start lands within milliseconds of the answer (hermetic 0.158.0); the
 /// grace only bounds a start that never comes.
+/// The name the daemon registers its MCP server under for codex
+/// (`mcp_servers.chimaera`, chimaera-server's Codex MCP injection).
+const CHIMAERA_MCP_SERVER: &str = "chimaera";
+
 const START_ACK_GRACE_TICKS: u32 = (3000 / crate::model::COALESCE_INTERVAL_MS) as u32;
 
 /// The `initialize` request both the probe client and the driver handshake
@@ -3789,6 +3793,11 @@ impl CodexMapper {
                     });
                 }
             }
+            // Chimaera's own open-items tool draws no row: the daemon
+            // journals `OpenItems` itself and the Open card is the whole
+            // surface (as claude's and ACP's drivers hide it).
+            Some("mcpToolCall")
+                if item["server"] == CHIMAERA_MCP_SERVER && item["tool"] == "open_items" => {}
             Some("mcpToolCall") => {
                 let server = item["server"].as_str().unwrap_or("mcp");
                 let tool = item["tool"].as_str().unwrap_or("tool");
@@ -11409,6 +11418,42 @@ mod tests {
     /// An agent-communication call's card says who it went to (the item's
     /// `arguments`, codex 0.157.1 ThreadItem); other MCP calls keep the bare
     /// `server.tool`.
+    #[test]
+    fn chimaera_open_items_call_draws_no_row() {
+        let mut m = mapper();
+        active_turn(&mut m);
+        for method in ["item/started", "item/completed"] {
+            let step = m.on_frame(&json!({
+                "method": method,
+                "params": { "item": {
+                    "id": "oi1", "type": "mcpToolCall", "server": "chimaera",
+                    "tool": "open_items", "status": "completed", "arguments": {"items": []},
+                    "result": {"content": [{"type": "text", "text": "Open items cleared."}]},
+                }},
+            }));
+            assert!(
+                !step.events.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::ToolCall { .. } | AgentEvent::ToolCallUpdate { .. }
+                )),
+                "{:?}",
+                step.events
+            );
+        }
+        // Another server's tool of that name still draws.
+        let step = m.on_frame(&json!({
+            "method": "item/started",
+            "params": { "item": {
+                "id": "oi2", "type": "mcpToolCall", "server": "other",
+                "tool": "open_items", "status": "inProgress", "arguments": {},
+            }},
+        }));
+        assert!(step
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolCall { .. })));
+    }
+
     #[test]
     fn a_chimaera_message_call_names_its_recipient() {
         let mut m = mapper();

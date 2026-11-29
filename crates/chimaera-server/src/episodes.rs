@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chimaera_agent::model::{AgentEvent, ToolKind, ToolStatus, UserMessageState};
+use chimaera_agent::model::{AgentEvent, ToolContent, ToolKind, ToolStatus, UserMessageState};
 
 use crate::timeline::{self, Entry, Evidence, Kind};
 use crate::AppState;
@@ -46,6 +46,9 @@ pub(crate) struct Draft {
     pub(crate) prompt: Option<String>,
     pub(crate) text: String,
     pub(crate) files: Vec<String>,
+    /// Output candidates in the order the turn produced them, as written:
+    /// (path, from an edit tool). See [`OutputCandidates`].
+    pub(crate) outputs: Vec<(String, bool)>,
     pub(crate) tools: usize,
     pub(crate) start_ts: u64,
     pub(crate) end_ts: u64,
@@ -64,6 +67,7 @@ struct TurnAcc {
     /// segment (narration before tool calls is not the answer).
     text_stale: bool,
     files: Vec<String>,
+    outputs: OutputCandidates,
     announced: HashMap<String, Vec<String>>,
     tools: usize,
     /// Calls already counted: a driver re-emits a call to retitle it
@@ -130,7 +134,7 @@ impl ChatEpisodes {
                 let closed = acc
                     .turn
                     .open
-                    .then(|| close(&mut acc.turn, ts, "unknown", None));
+                    .then(|| close_chat(&mut acc.turn, ts, "unknown", None));
                 acc.turn = TurnAcc {
                     open: true,
                     prompts: std::mem::take(&mut acc.next_prompts),
@@ -174,15 +178,22 @@ impl ChatEpisodes {
                 kind,
                 locations,
                 status,
+                command,
                 ..
             } => {
                 if acc.turn.counted.len() >= COUNTED_MAX || acc.turn.counted.insert(id.clone()) {
                     acc.turn.tools += 1;
                 }
                 acc.turn.text_stale = true;
+                if let Some(command) = command {
+                    acc.turn.outputs.mentions(command);
+                }
                 if *kind == ToolKind::Edit {
                     match status {
-                        ToolStatus::Completed => add_files(&mut acc.turn.files, locations),
+                        ToolStatus::Completed => {
+                            add_files(&mut acc.turn.files, locations);
+                            acc.turn.outputs.edits(locations);
+                        }
                         ToolStatus::Pending | ToolStatus::InProgress => {
                             acc.turn.announced.insert(id.clone(), locations.clone());
                         }
@@ -191,11 +202,19 @@ impl ChatEpisodes {
                 }
                 None
             }
-            AgentEvent::ToolCallUpdate { id, status, .. } if acc.turn.open => {
+            AgentEvent::ToolCallUpdate {
+                id,
+                status,
+                content,
+            } if acc.turn.open => {
+                if let Some(ToolContent::Output { text, .. }) = content {
+                    acc.turn.outputs.mentions(text);
+                }
                 match status {
                     ToolStatus::Completed => {
                         if let Some(paths) = acc.turn.announced.remove(id) {
                             add_files(&mut acc.turn.files, &paths);
+                            acc.turn.outputs.edits(&paths);
                         }
                     }
                     ToolStatus::Failed => {
@@ -205,7 +224,7 @@ impl ChatEpisodes {
                 }
                 None
             }
-            AgentEvent::TurnCompleted { usage, .. } if acc.turn.open => close(
+            AgentEvent::TurnCompleted { usage, .. } if acc.turn.open => close_chat(
                 &mut acc.turn,
                 ts,
                 "finished",
@@ -217,7 +236,7 @@ impl ChatEpisodes {
                 } else {
                     "errored"
                 };
-                close(&mut acc.turn, ts, end, None)
+                close_chat(&mut acc.turn, ts, end, None)
             }
             _ => None,
         }
@@ -233,7 +252,7 @@ impl ChatEpisodes {
     pub(crate) fn flush(&mut self, sid: &str, ts: u64) -> Option<Draft> {
         let mut acc = self.sessions.remove(sid)?;
         if acc.turn.open {
-            close(&mut acc.turn, ts, "exited", None)
+            close_chat(&mut acc.turn, ts, "exited", None)
         } else {
             None
         }
@@ -248,6 +267,20 @@ fn add_files(files: &mut Vec<String>, paths: &[String]) {
     }
 }
 
+/// Close a chat turn: its final prose's mentions are output candidates
+/// too (a hooks turn gets its edit tools' files only).
+fn close_chat(
+    turn: &mut TurnAcc,
+    ts: u64,
+    end: &'static str,
+    duration: Option<u64>,
+) -> Option<Draft> {
+    let text = std::mem::take(&mut turn.text);
+    turn.outputs.mentions(&text);
+    turn.text = text;
+    close(turn, ts, end, duration)
+}
+
 /// Close the turn. A turn with no prompt, no prose, and no tools (a
 /// no-op wake, a /compact) is not history.
 fn close(turn: &mut TurnAcc, ts: u64, end: &'static str, duration: Option<u64>) -> Option<Draft> {
@@ -260,6 +293,7 @@ fn close(turn: &mut TurnAcc, ts: u64, end: &'static str, duration: Option<u64>) 
         prompt,
         text: taken.text,
         files: taken.files,
+        outputs: taken.outputs.0,
         tools: taken.tools,
         start_ts: taken.start_ts,
         end_ts: ts,
@@ -298,6 +332,7 @@ impl TuiEpisodes {
             turn.tools += 1;
             if let Some(file) = file {
                 add_files(&mut turn.files, &[file.to_string()]);
+                turn.outputs.edits(&[file.to_string()]);
             }
         }
     }
@@ -333,8 +368,13 @@ const BACKLOG_SKIP: usize = 16;
 enum Job {
     /// A turn started: take the Knowledge baseline if none exists yet.
     Prime,
-    /// A turn ended: what it recorded, then the entry.
-    Episode { sid: String, entry: Entry },
+    /// A turn ended: what it recorded and the files it produced, then the
+    /// entry.
+    Episode {
+        sid: String,
+        entry: Entry,
+        outputs: Vec<Output>,
+    },
     /// An entry that only needs its place in line (a crash after the
     /// session's last turn).
     Append(Entry),
@@ -454,7 +494,20 @@ async fn drain(state: Arc<AppState>, ws: String) {
         match job {
             Job::Prime if catching_up => {}
             Job::Prime => crate::knowledge::prime_workspace(&state, &ws).await,
-            Job::Episode { sid, mut entry } => {
+            Job::Episode {
+                sid,
+                mut entry,
+                outputs,
+            } => {
+                if let Some(evidence) = entry.evidence.as_mut() {
+                    // Catching up, nothing is stat'ed: only the edit tools'
+                    // files, which the tools themselves confirmed.
+                    let window = (!catching_up)
+                        .then_some(entry.start_ts)
+                        .flatten()
+                        .map(|start| (start, entry.ts));
+                    evidence.outputs = confirm_outputs(outputs, window).await;
+                }
                 if catching_up {
                     crate::knowledge::forget_baseline(&state, &ws);
                 } else if let Some(evidence) = entry.evidence.as_mut() {
@@ -526,6 +579,17 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
     let root = crate::lock(&state.workspaces).get(&ws).map(|w| w.root);
     let (agent, ui) = session_kind(state, sid);
     let name = crate::session_view::display_name_now(state, sid);
+    // Relative mentions resolve against the session's own folder.
+    let cwd = state
+        .chat
+        .get(sid)
+        .map(|c| c.cwd)
+        .or_else(|| state.sessions.get(sid).map(|i| i.cwd))
+        .or_else(|| root.clone());
+    let outputs = match (root.as_deref(), cwd.as_deref()) {
+        (Some(root), Some(cwd)) => resolve_outputs(&draft.outputs, root, cwd),
+        _ => Vec::new(),
+    };
 
     let mut entry = Entry::new(Kind::Episode);
     entry.sid = Some(sid.to_string());
@@ -557,10 +621,12 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
         files_n,
         tools: draft.tools,
         recorded: None,
+        outputs: Vec::new(),
     });
     let job = Job::Episode {
         sid: sid.to_string(),
         entry,
+        outputs,
     };
     state.episode_queue.push(state, &ws, job);
 }
@@ -886,6 +952,334 @@ fn session_kind(state: &AppState, sid: &str) -> (Option<String>, &'static str) {
     (agent, ui)
 }
 
+// ---- Outputs: the files a turn produced that a person looks at or opens ----
+//
+// The rules are the chat's "Written this turn" gallery's, ported from the web
+// UI so the dashboard's Outputs and the chat agree: `web-ui/src/lib/chat/
+// artifacts.ts` (`artifactShape`, `keptByMachinery`, `artifactMentions`,
+// `writtenDuring`, `MTIME_SLACK_MS`) over `previews/files.ts` (`viewKindFor`).
+
+/// Candidates one turn keeps (edit files and mentions together).
+const OUTPUT_CANDIDATES_MAX: usize = 48;
+/// Bytes of one text scanned for mentions: its head and its tail (commands
+/// name their files up front, outputs announce them at the end).
+const SCAN_HEAD: usize = 4096;
+const SCAN_TAIL: usize = 4096;
+/// Slack between the journal's clock and a file's mtime (NFS stamps with
+/// the file server's clock).
+const MTIME_SLACK_MS: u64 = 3000;
+/// How long one turn's stats may take before the mentions are given up
+/// (a hung NFS mount must not hold the workspace's queue).
+const OUTPUT_STAT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A turn's output candidates, deduped as written, bounded.
+#[derive(Default)]
+struct OutputCandidates(Vec<(String, bool)>);
+
+impl OutputCandidates {
+    fn push(&mut self, path: &str, edit: bool) {
+        if let Some(seen) = self.0.iter_mut().find(|(p, _)| p == path) {
+            seen.1 |= edit;
+            return;
+        }
+        if self.0.len() < OUTPUT_CANDIDATES_MAX {
+            self.0.push((path.to_string(), edit));
+        }
+    }
+
+    /// An edit tool's files: the artifact-shaped ones.
+    fn edits(&mut self, paths: &[String]) {
+        for p in paths {
+            if is_artifact_path(p) {
+                self.push(p, true);
+            }
+        }
+    }
+
+    /// Artifact-shaped paths a text mentions.
+    fn mentions(&mut self, text: &str) {
+        if self.0.len() >= OUTPUT_CANDIDATES_MAX {
+            return;
+        }
+        for path in artifact_mentions(text) {
+            self.push(&path, false);
+        }
+    }
+}
+
+/// A resolved candidate: where it is, how the entry names it, and whether
+/// its mtime must still be checked (a mention; an edit tool's file was
+/// confirmed by the tool).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Output {
+    abs: PathBuf,
+    rel: String,
+    check: bool,
+}
+
+/// The extension that decides a path's view kind: a gzip wrapper's inner
+/// one (`x.tsv.gz` is a table), as `previews/files.ts` `innerExtension`.
+fn inner_extension(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    let ext_of = |name: &str| match name.rfind('.') {
+        Some(i) if i > 0 => name[i + 1..].to_string(),
+        _ => String::new(),
+    };
+    let ext = ext_of(&name);
+    if ext != "gz" && ext != "bgz" {
+        return ext;
+    }
+    let stem = &name[..name.len() - ext.len() - 1];
+    match ext_of(stem) {
+        inner if !inner.is_empty() => inner,
+        _ => ext,
+    }
+}
+
+/// Delimited text the table view pages (and the only gzip it opens).
+const TABLE_EXTS: [&str; 11] = [
+    "csv",
+    "tsv",
+    "vcf",
+    "bed",
+    "bedgraph",
+    "narrowpeak",
+    "broadpeak",
+    "gff",
+    "gff3",
+    "gtf",
+    "sam",
+];
+/// The other artifact kinds: image, markdown, html, spreadsheet, pdf,
+/// video, audio, notebook, docx, pptx (`artifactShape`'s view kinds).
+const ARTIFACT_EXTS: [&str; 39] = [
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "md", "markdown", "html",
+    "htm", "xlsx", "xls", "xlsm", "ods", "pdf", "mp4", "webm", "m4v", "ogv", "mov", "mp3", "wav",
+    "m4a", "flac", "ogg", "oga", "opus", "aac", "ipynb", "docx", "docm", "dotx", "pptx", "pptm",
+    "ppsx", "potx",
+];
+
+/// Whether a path is a file a person looks at or opens (a figure, a
+/// report, a PDF, a table, a notebook, a document), by extension.
+pub(crate) fn is_artifact_path(path: &str) -> bool {
+    let gz = {
+        let lower = path.to_lowercase();
+        lower.ends_with(".gz") || lower.ends_with(".bgz")
+    };
+    let ext = inner_extension(path);
+    if gz {
+        return TABLE_EXTS.contains(&ext.as_str());
+    }
+    TABLE_EXTS.contains(&ext.as_str()) || ARTIFACT_EXTS.contains(&ext.as_str())
+}
+
+/// Whether `path` (absolute) lives where machinery keeps files for itself:
+/// the daemon's plugin output cache (`…/chimaera|cache/plugins/<plugin>/
+/// <workspace>/…`) or an agent CLI's copy of a tool's result
+/// (`…/projects/<project>/<session uuid>/tool-results/…`). By folder alone.
+pub(crate) fn kept_by_machinery(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    let workspace_dir = |s: &str| {
+        s == "_"
+            || (s.len() == 10
+                && s.starts_with("w-")
+                && s[2..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    };
+    let session_dir = |s: &str| {
+        let groups: Vec<&str> = s.split('-').collect();
+        groups.len() == 5
+            && groups
+                .iter()
+                .zip([8, 4, 4, 4, 12])
+                .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    for i in 0..parts.len().saturating_sub(1) {
+        if parts[i] == "plugins"
+            && i >= 1
+            && (parts[i - 1] == "chimaera" || parts[i - 1] == "cache")
+            && i + 3 < parts.len()
+            && !parts[i + 1].is_empty()
+            && workspace_dir(parts[i + 2])
+        {
+            return true;
+        }
+        if parts[i] == "tool-results"
+            && i >= 3
+            && session_dir(parts[i - 1])
+            && parts[i - 3] == "projects"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The head and tail of a long text, cut on char boundaries.
+fn scanned(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= SCAN_HEAD + SCAN_TAIL {
+        return text.into();
+    }
+    let mut head = SCAN_HEAD;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - SCAN_TAIL;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n{}", &text[..head], &text[tail..]).into()
+}
+
+/// Artifact-shaped paths `text` mentions, as written, deduped, in order:
+/// whitespace/quote/bracket-delimited tokens, trailing sentence punctuation
+/// and markdown emphasis off, URLs and hidden files skipped.
+pub(crate) fn artifact_mentions(text: &str) -> Vec<String> {
+    const DELIMS: &[char] = &[
+        '"', '\'', '`', '<', '>', '(', ')', '[', ']', '{', '}', '|', ',', ';', '=',
+    ];
+    let pathlike = |t: &str| {
+        t.chars()
+            .all(|c| c.is_alphanumeric() || "_./~@+%-".contains(c))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for raw in scanned(text).split(|c: char| c.is_whitespace() || DELIMS.contains(&c)) {
+        let t = raw
+            .trim_start_matches(['*', '_'])
+            .trim_end_matches(['.', ':', '!', '?', '*', '_']);
+        if t.chars().count() < 3 || !pathlike(t) || out.iter().any(|o| o == t) {
+            continue;
+        }
+        if t.starts_with("//") || !is_artifact_path(t) {
+            continue;
+        }
+        if t.starts_with('.') && !t.starts_with("./") && !t.starts_with("../") {
+            continue;
+        }
+        out.push(t.to_string());
+        if out.len() >= OUTPUT_CANDIDATES_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// `path` with `.` and `..` folded away, lexically (no filesystem).
+fn normalized(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// The candidates as workspace files: resolved against the session's
+/// folder, inside the workspace root, never in a machinery folder, deduped
+/// by where they are (an edit's confirmation wins over a mention's check).
+fn resolve_outputs(candidates: &[(String, bool)], root: &Path, cwd: &Path) -> Vec<Output> {
+    let mut out: Vec<Output> = Vec::new();
+    for (written, edit) in candidates {
+        if written.starts_with('~') {
+            continue;
+        }
+        let joined = if Path::new(written).is_absolute() {
+            PathBuf::from(written)
+        } else {
+            cwd.join(written)
+        };
+        let Some(abs) = normalized(&joined) else {
+            continue;
+        };
+        if kept_by_machinery(&abs.to_string_lossy()) {
+            continue;
+        }
+        let Ok(rel) = abs.strip_prefix(root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel = rel.to_string_lossy().into_owned();
+        if let Some(seen) = out.iter_mut().find(|o| o.abs == abs) {
+            seen.check &= !edit;
+            continue;
+        }
+        out.push(Output {
+            abs,
+            rel,
+            check: !edit,
+        });
+    }
+    out
+}
+
+/// Whether a file modified at `mtime_ms` was written during a turn that ran
+/// from `start` to `end` (journal stamps), within the clock slack.
+fn written_during(mtime_ms: u64, start: u64, end: u64) -> bool {
+    mtime_ms + MTIME_SLACK_MS >= start && mtime_ms <= end + MTIME_SLACK_MS
+}
+
+/// The first [`timeline::OUTPUTS_MAX`] outputs, in the turn's order: an
+/// edit tool's file as the tool reported it, a mention only when the file
+/// exists and was modified inside `window`. The stats run on the blocking
+/// pool, within a budget; without a window (or past the budget) the
+/// mentions are left out.
+async fn confirm_outputs(outputs: Vec<Output>, window: Option<(u64, u64)>) -> Vec<String> {
+    let checks: Vec<PathBuf> = match window {
+        Some(_) => outputs
+            .iter()
+            .filter(|o| o.check)
+            .map(|o| o.abs.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    let confirmed: HashSet<PathBuf> = if checks.is_empty() {
+        HashSet::new()
+    } else {
+        let (start, end) = window.unwrap_or_default();
+        let stat = tokio::task::spawn_blocking(move || {
+            checks
+                .into_iter()
+                .filter(|path| {
+                    std::fs::metadata(path)
+                        .ok()
+                        .filter(std::fs::Metadata::is_file)
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .is_some_and(|d| written_during(d.as_millis() as u64, start, end))
+                })
+                .collect::<HashSet<_>>()
+        });
+        match tokio::time::timeout(OUTPUT_STAT_BUDGET, stat).await {
+            Ok(Ok(found)) => found,
+            _ => {
+                tracing::debug!("output stats timed out or failed; mentions left out");
+                HashSet::new()
+            }
+        }
+    };
+    outputs
+        .into_iter()
+        .filter(|o| !o.check || confirmed.contains(&o.abs))
+        .map(|o| o.rel)
+        .take(timeline::OUTPUTS_MAX)
+        .collect()
+}
+
 fn relative_to(root: Option<&Path>, path: &str) -> String {
     root.and_then(|r| Path::new(path).strip_prefix(r).ok())
         .map(|p| p.to_string_lossy().into_owned())
@@ -942,6 +1336,276 @@ mod tests {
             turn_id: "t".into(),
             usage: Usage::default(),
         }
+    }
+
+    /// Which paths count as outputs: the artifact view kinds (a gzipped
+    /// table too), never source, logs or a bare gzip.
+    #[test]
+    fn artifact_paths_follow_the_previews_view_kinds() {
+        for yes in [
+            "figs/umap.PNG",
+            "report.html",
+            "paper.pdf",
+            "notes.md",
+            "de.tsv",
+            "calls.vcf.gz",
+            "sheet.xlsx",
+            "run.ipynb",
+            "deck.pptx",
+            "memo.docx",
+            "clip.mp4",
+            "tone.wav",
+        ] {
+            assert!(is_artifact_path(yes), "{yes}");
+        }
+        for no in [
+            "qc.R",
+            "main.rs",
+            "slurm-1.out",
+            "data.gz",
+            "x.json",
+            "README",
+            "a.log",
+        ] {
+            assert!(!is_artifact_path(no), "{no}");
+        }
+    }
+
+    /// Mentions: tokens out of commands, outputs and prose, punctuation and
+    /// emphasis off, URLs, hidden files and non-artifacts skipped, deduped.
+    #[test]
+    fn mentions_find_artifact_paths_in_text() {
+        let text = "python plot.py --out figs/umap.png && echo done\n\
+                    Saved figs/umap.png. Also wrote **results/de.tsv** and `report.html`;\n\
+                    see https://example.org/x.png and .hidden.png, ./local.pdf, ../up/a.svg!\n\
+                    (tables/counts.csv) [x](notes/plan.md) main.rs";
+        assert_eq!(
+            artifact_mentions(text),
+            [
+                "figs/umap.png",
+                "results/de.tsv",
+                "report.html",
+                "./local.pdf",
+                "../up/a.svg",
+                "tables/counts.csv",
+                "notes/plan.md",
+            ]
+        );
+        // A long output is scanned at its head and its tail only.
+        let long = format!(
+            "head.png {} middle.png {} tail.png",
+            "x ".repeat(5000),
+            "y ".repeat(5000)
+        );
+        assert_eq!(artifact_mentions(&long), ["head.png", "tail.png"]);
+    }
+
+    /// The machinery folders, by folder alone: a plugin's output cache and
+    /// an agent CLI's tool-results copy; a person's own look-alike is kept.
+    #[test]
+    fn machinery_folders_are_never_outputs() {
+        assert!(kept_by_machinery(
+            "/home/u/.cache/chimaera/plugins/pptx/w-0a1b2c3d/slide-1.png"
+        ));
+        assert!(kept_by_machinery("/scratch/cache/plugins/latex/_/page.png"));
+        assert!(kept_by_machinery(
+            "/home/u/.claude/projects/-home-u-proj/3f2c7e1a-0000-4000-8000-000000000001/tool-results/img.png"
+        ));
+        assert!(!kept_by_machinery(
+            "/home/u/proj/plugins/pptx/w-notes/a.png"
+        ));
+        assert!(!kept_by_machinery("/home/u/proj/figs/a.png"));
+        assert!(!kept_by_machinery(
+            "/home/u/.cache/chimaera/plugins/pptx/w-0a1b2c3d"
+        ));
+    }
+
+    /// Candidates resolve against the session's folder, stay inside the
+    /// workspace and out of machinery folders, and dedupe by where they are.
+    #[test]
+    fn outputs_resolve_inside_the_workspace() {
+        let root = Path::new("/w");
+        let cwd = Path::new("/w/analysis");
+        let candidates: Vec<(String, bool)> = [
+            ("figs/a.png", false),
+            ("/w/analysis/figs/a.png", true),
+            ("../report.html", false),
+            ("../../etc/x.png", false),
+            ("/other/b.png", false),
+            ("~/c.png", false),
+            ("/w/.cache/chimaera/plugins/p/w-0a1b2c3d/s.png", true),
+        ]
+        .iter()
+        .map(|(p, e)| (p.to_string(), *e))
+        .collect();
+        let out = resolve_outputs(&candidates, root, cwd);
+        assert_eq!(
+            out,
+            [
+                Output {
+                    abs: PathBuf::from("/w/analysis/figs/a.png"),
+                    rel: "analysis/figs/a.png".into(),
+                    check: false,
+                },
+                Output {
+                    abs: PathBuf::from("/w/report.html"),
+                    rel: "report.html".into(),
+                    check: true,
+                },
+            ]
+        );
+    }
+
+    /// A mention is kept only when its file exists and was modified inside
+    /// the turn (with the clock slack); an edit tool's file needs no stat;
+    /// at most twelve, in order.
+    #[tokio::test]
+    async fn outputs_keep_mentions_written_during_the_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "chimaera-server-test-{}-episode-outputs",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("fresh.png");
+        let old = dir.join("old.png");
+        std::fs::write(&fresh, b"x").unwrap();
+        std::fs::write(&old, b"x").unwrap();
+        let now = crate::session_view::now_ms();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let out = |name: &str, check: bool| Output {
+            abs: dir.join(name),
+            rel: name.to_string(),
+            check,
+        };
+        let outputs = vec![
+            out("edited.pdf", false),
+            out("fresh.png", true),
+            out("old.png", true),
+            out("missing.png", true),
+        ];
+        let window = Some((now - 1000, now + 1000));
+        assert_eq!(
+            confirm_outputs(outputs.clone(), window).await,
+            ["edited.pdf", "fresh.png"]
+        );
+        // The slack: a turn that ended 2 s before the write still owns it.
+        assert_eq!(
+            confirm_outputs(vec![out("fresh.png", true)], Some((now - 9000, now - 2000))).await,
+            ["fresh.png"]
+        );
+        assert!(confirm_outputs(
+            vec![out("fresh.png", true)],
+            Some((now - 20_000, now - 10_000))
+        )
+        .await
+        .is_empty());
+        // No window (no start stamp, or a backlog): edits only.
+        assert_eq!(confirm_outputs(outputs, None).await, ["edited.pdf"]);
+        let many: Vec<Output> = (0..20).map(|i| out(&format!("e{i}.png"), false)).collect();
+        assert_eq!(
+            confirm_outputs(many, None).await.len(),
+            timeline::OUTPUTS_MAX
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `outputs` rides an episode's evidence only when there are some.
+    #[test]
+    fn evidence_outputs_are_additive_on_the_wire() {
+        let mut ev = Evidence {
+            files: vec!["qc.R".into()],
+            files_n: 1,
+            tools: 3,
+            recorded: None,
+            outputs: Vec::new(),
+        };
+        assert!(serde_json::to_value(&ev).unwrap().get("outputs").is_none());
+        ev.outputs = vec!["figs/umap.png".into(), "report.html".into()];
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            serde_json::json!({"files": ["qc.R"], "files_n": 1, "tools": 3,
+                "outputs": ["figs/umap.png", "report.html"]})
+        );
+        let old: Evidence = serde_json::from_str(r#"{"files_n":0,"tools":0}"#).unwrap();
+        assert!(old.outputs.is_empty());
+    }
+
+    /// A chat turn collects its edit tools' artifact files (all of them, not
+    /// the first ten) and the paths its commands, their output and its
+    /// final prose mention, in order; a hooks turn its edit files only.
+    #[test]
+    fn a_turn_collects_output_candidates_in_order() {
+        let mut eps = ChatEpisodes::default();
+        let s = "s-out";
+        eps.observe(s, 1, &user("plot it", Some("u"), false));
+        eps.observe(s, 2, &started());
+        eps.observe(
+            s,
+            3,
+            &AgentEvent::ToolCall {
+                id: "b1".into(),
+                kind: ToolKind::Execute,
+                title: "Bash".into(),
+                locations: Vec::new(),
+                status: ToolStatus::InProgress,
+                cross_turn: false,
+                command: Some("Rscript plot.R --out figs/umap.png".into()),
+            },
+        );
+        eps.observe(
+            s,
+            4,
+            &AgentEvent::ToolCallUpdate {
+                id: "b1".into(),
+                status: ToolStatus::Completed,
+                content: Some(ToolContent::Output {
+                    text: "wrote tables/de.tsv".into(),
+                    truncated: false,
+                }),
+            },
+        );
+        for i in 0..12 {
+            eps.observe(
+                s,
+                5,
+                &edit(
+                    &format!("e{i}"),
+                    &format!("/w/src{i}.R"),
+                    ToolStatus::Completed,
+                ),
+            );
+        }
+        eps.observe(
+            s,
+            6,
+            &edit("e-doc", "/w/report.html", ToolStatus::Completed),
+        );
+        eps.observe(s, 7, &chunk("Done: see figs/umap.png and notes.md."));
+        let d = eps.observe(s, 8, &completed()).expect("closed");
+        assert_eq!(
+            d.outputs,
+            [
+                ("figs/umap.png".to_string(), false),
+                ("tables/de.tsv".to_string(), false),
+                ("/w/report.html".to_string(), true),
+                ("notes.md".to_string(), false),
+            ]
+        );
+
+        let mut tui = TuiEpisodes::default();
+        tui.prompt("t", 1, "plot");
+        tui.tool("t", Some("/w/fig.png"));
+        tui.tool("t", Some("/w/plot.R"));
+        let d = tui
+            .stop("t", 2, "finished", Some("Saved other.png"))
+            .unwrap();
+        assert_eq!(d.outputs, [("/w/fig.png".to_string(), true)]);
     }
 
     #[test]

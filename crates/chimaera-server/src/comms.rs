@@ -834,8 +834,8 @@ impl Reader {
     }
 }
 
-/// A live-or-dead agent session's comms view; None for shells and
-/// sessions without a workspace.
+/// A live-or-dead agent session's comms view; None for shells, sessions
+/// without a workspace, and a bound Mastermind while the Mastermind is off.
 pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
     let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
     let (agent, record_state, hook_wait) = {
@@ -854,6 +854,12 @@ pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
         .get(&ws)
         .and_then(|w| w.mastermind)
         .is_some_and(|m| m.session_id == sid);
+    // A Mastermind still bound while `mastermind.enabled` is off is out of
+    // agent communication altogether: never listed, addressed, woken or
+    // delivered to, and "mastermind" resolves as with none bound.
+    if mastermind && !crate::workspaces::mastermind_enabled(state) {
+        return None;
+    }
     let turn = matches!(
         record_state,
         AgentState::Running | AgentState::NeedsPermission
@@ -1168,7 +1174,14 @@ fn resolve(state: &AppState, from: &Reader, to: &str) -> Result<Addressee, Strin
             .into_iter()
             .find(|r| r.mastermind)
             .map(Addressee::One)
-            .ok_or_else(|| "this workspace has no Mastermind (the user appoints one)".into());
+            .ok_or_else(|| {
+                if crate::workspaces::mastermind_enabled(state) {
+                    "this workspace has no Mastermind (the user appoints one)".into()
+                } else {
+                    "this workspace has no Mastermind: message an agent by its id, or \"everyone\""
+                        .into()
+                }
+            });
     }
     if to == from.sid {
         return Err("that session is you".into());
@@ -1351,9 +1364,18 @@ pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &
         Err(e) => return error(e),
     };
     let Some(to) = args.get("to").and_then(Value::as_str) else {
-        return error(
-            "missing required argument: to (an agent's id, \"mastermind\" or \"everyone\")".into(),
-        );
+        let mastermind_here = crate::lock(&state.workspaces)
+            .get(&from.ws)
+            .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
+            .is_some();
+        return error(format!(
+            "missing required argument: to (an agent's id, {}or \"everyone\")",
+            if mastermind_here {
+                "\"mastermind\" "
+            } else {
+                ""
+            }
+        ));
     };
     let addressee = match resolve(state, &from, to) {
         Ok(a) => a,
@@ -1391,7 +1413,7 @@ pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &
     let policy = wake_policy(state);
     let mastermind_auto = crate::lock(&state.workspaces)
         .get(&from.ws)
-        .and_then(|w| w.mastermind)
+        .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
         .is_some_and(|m| m.mode == crate::workspaces::MastermindMode::Auto);
     let thread_key = thread.map(|root| (from.ws.clone(), root));
     // Decide first: the Timeline entry records how it was delivered.
@@ -2164,7 +2186,7 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
     let policy = wake_policy(state);
     let mastermind_auto = crate::lock(&state.workspaces)
         .get(&reader.ws)
-        .and_then(|w| w.mastermind)
+        .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
         .is_some_and(|m| m.mode == crate::workspaces::MastermindMode::Auto);
     let plan = {
         let mut st = crate::lock(&state.comms.inner);
@@ -2262,17 +2284,26 @@ fn reader_or_ghost(state: &AppState, sid: &str, ws: &str, note: &timeline::Note)
 // ---- Tools ------------------------------------------------------------------
 
 /// The four comms tool definitions (every agent, while enabled).
-pub(crate) fn tool_defs() -> Vec<Value> {
+/// `mastermind_here`: the caller's workspace has an enabled, bound
+/// Mastermind (`workspaces::agent_mastermind`) — only then do the
+/// descriptions name it, as the instructions paragraph does. The `to`
+/// schema stays a plain string either way.
+pub(crate) fn tool_defs(mastermind_here: bool) -> Vec<Value> {
+    let (is_mastermind, to_mastermind) = if mastermind_here {
+        (" whether it is the Mastermind,", ", \"mastermind\",")
+    } else {
+        ("", "")
+    };
     vec![
         json!({
             "name": "workspace_agents",
-            "description": "Who is working in this chimaera workspace: every agent session \
+            "description": format!("Who is working in this chimaera workspace: every agent session \
                             (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) \
                             with its id, what it is doing \
-                            right now, its branch and recent files, whether it is the \
-                            Mastermind, and how a message reaches it. Not your harness's own \
+                            right now, its branch and recent files,{is_mastermind} and how a \
+                            message reaches it. Not your harness's own \
                             peers or subagents. Check it before starting work that could \
-                            overlap someone else's.",
+                            overlap someone else's."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2320,7 +2351,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote), \"mastermind\", or \"everyone\"",
+                        "description": format!("An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote){to_mastermind} or \"everyone\""),
                     },
                     "text": {
                         "type": "string",
@@ -2366,8 +2397,8 @@ pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool
          user may write it, and you may when you name one to the user (it shows as that \
          agent). workspace_agents shows who is \
          here and what each is doing; read_agent reads one's recent work (it costs them \
-         nothing, so try it before asking). message_agent sends one of them (by id, \
-         \"mastermind\", or \"everyone\") a short message: a finding it needs, a blocker, a \
+         nothing, so try it before asking). message_agent sends one of them (by id\
+         {}or \"everyone\") a short message: a finding it needs, a blocker, a \
          heads-up like \"I'm changing the loader API\", or a question (set expect_reply to get \
          the answer back) — not progress chatter. A message can wake an idle agent, a turn \
          billed to the user, so send no thanks or acknowledgements and answer a reply only \
@@ -2381,6 +2412,12 @@ pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool
             ", and a Mastermind the user appointed to coordinate them"
         } else {
             ""
+        },
+        // "mastermind" is an addressee only where there is one to reach.
+        if mastermind_here {
+            ", \"mastermind\", "
+        } else {
+            " "
         }
     );
     if mastermind_here && !is_mastermind {
@@ -2414,7 +2451,7 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
     let policy = wake_policy(state);
     let mastermind_auto = crate::lock(&state.workspaces)
         .get(&me.ws)
-        .and_then(|w| w.mastermind)
+        .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
         .is_some_and(|m| m.mode == crate::workspaces::MastermindMode::Auto);
     // The roster builder, so names, states and git facts never drift from
     // what the user sees.
@@ -2924,7 +2961,7 @@ pub(crate) async fn deliver(
         return fail(StatusCode::BAD_REQUEST, "that entry is not a note");
     };
     let target = match note.to.as_deref() {
-        Some("mastermind") => match workspace.mastermind.as_ref() {
+        Some("mastermind") => match crate::workspaces::agent_mastermind(&state, &workspace) {
             Some(cfg) => cfg.session_id.clone(),
             None => return fail(StatusCode::CONFLICT, "this workspace has no Mastermind"),
         },
@@ -2943,7 +2980,8 @@ pub(crate) async fn deliver(
              (chimaera never types into a terminal agent)",
         );
     }
-    let reader_is_mastermind = workspace.mastermind.is_some_and(|m| m.session_id == target);
+    let reader_is_mastermind = crate::workspaces::agent_mastermind(&state, &workspace)
+        .is_some_and(|m| m.session_id == target);
     let body = if note.delivery.is_some() {
         let mut out = String::from(
             "[the user handed you this message from another agent in this workspace]\n",

@@ -298,6 +298,17 @@ pub struct ChatInfo {
     /// rows and cards with no warm store. `None` without one. Additive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalBrief>,
+    /// The task list at a glance (done of total, the step in progress), for
+    /// rows and cards with no warm store; the entries live on the chat
+    /// socket's `Plan` level-set. `None` without a plan or once the process
+    /// is gone. Additive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanBrief>,
+    /// The agent's open items as they stand (the latest `OpenItems`), whole:
+    /// at most [`model::OPEN_ITEMS_CAP`], each capped. Empty without any or
+    /// once the process is gone. Additive.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_items: Vec<model::OpenItem>,
     /// The conversation's own auto-compact pick: the reopened parent's at
     /// spawn (`SpawnSpec::conversation_auto_compact`), then the user's
     /// latest. Recorded under each native id the session reports, so a
@@ -335,6 +346,39 @@ pub struct NextWake {
 pub struct GoalBrief {
     pub objective: String,
     pub status: String,
+}
+
+/// [`ChatInfo::plan`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PlanBrief {
+    pub done: usize,
+    pub total: usize,
+    /// The in-progress entry's text, capped at [`PLAN_BRIEF_CURRENT_MAX`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+/// Cap on [`PlanBrief::current`].
+pub const PLAN_BRIEF_CURRENT_MAX: usize = 200;
+
+impl PlanBrief {
+    /// `None` for an empty plan: a cleared list is no plan.
+    pub fn of(entries: &[model::PlanEntry]) -> Option<Self> {
+        if entries.is_empty() {
+            return None;
+        }
+        Some(PlanBrief {
+            done: entries
+                .iter()
+                .filter(|e| e.status == model::PlanStatus::Done)
+                .count(),
+            total: entries.len(),
+            current: entries
+                .iter()
+                .find(|e| e.status == model::PlanStatus::InProgress)
+                .map(|e| model::truncate_label(&e.content, PLAN_BRIEF_CURRENT_MAX)),
+        })
+    }
 }
 
 impl NextWake {
@@ -741,12 +785,18 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
                 status: g.status.clone(),
             });
         }
+        AgentEvent::Plan { entries } => info.plan = PlanBrief::of(entries),
+        AgentEvent::OpenItems { items } => info.open_items = items.clone(),
         // The bridge is process-owned: a dead process has no live link, even
         // if the driver never got to journal its Off (a hard kill). Nothing
         // resumes a dead process on its own either.
+        // The task list and the open items end with their chat; a resumed
+        // process is seeded with them again at spawn (`Journal::reopened`).
         AgentEvent::Exited { .. } => {
             info.remote_control_url = None;
             info.next_wake = None;
+            info.plan = None;
+            info.open_items.clear();
         }
         _ => {}
     }
@@ -918,6 +968,16 @@ impl ChatManager {
         // interleaves: `Exited` is the harness's last event, so the previous
         // pump appends nothing after it.
         let journal = self.journal_for(&id)?;
+        // A resumed conversation's row starts with the task list and open
+        // items its journal last held, so a restart does not blank them
+        // until the agent next restates them. Nothing is journaled for it:
+        // the replay already carries both events.
+        let (seed_plan, seed_open_items) = if spec.resumes {
+            let reopened = journal.reopened();
+            (reopened.plan, reopened.open_items)
+        } else {
+            (None, Vec::new())
+        };
         // Claude's `--resume` keeps the conversation's jobs and goal, so a
         // respawn the restart ledger did not seed (a view switch, a relaunch,
         // a reopen) starts from what this journal last said about them —
@@ -1006,6 +1066,8 @@ impl ChatManager {
             background_running: 0,
             next_wake: None,
             goal: None,
+            plan: seed_plan,
+            open_items: seed_open_items,
             conversation_auto_compact: spec.conversation_auto_compact,
             steers_running: false,
         };
@@ -1675,9 +1737,75 @@ mod tests {
             background_running: 0,
             next_wake: None,
             goal: None,
+            plan: None,
+            open_items: Vec::new(),
             conversation_auto_compact: None,
             steers_running: false,
         }
+    }
+
+    /// The row carries the task list's brief and the open items as they
+    /// stand, and loses both when the process exits.
+    #[test]
+    fn session_metadata_folds_the_plan_brief_and_open_items() {
+        use model::{OpenItem, PlanEntry, PlanStatus};
+        let mut info = chat_info_with_metadata(None, None);
+        let entry = |content: &str, status| PlanEntry {
+            content: content.into(),
+            status,
+            ..PlanEntry::default()
+        };
+        fold_session_metadata(
+            &mut info,
+            &AgentEvent::Plan {
+                entries: vec![
+                    entry("Read the data", PlanStatus::Done),
+                    entry("Fit the model", PlanStatus::InProgress),
+                    entry("Plot", PlanStatus::Todo),
+                ],
+            },
+        );
+        assert_eq!(
+            info.plan,
+            Some(PlanBrief {
+                done: 1,
+                total: 3,
+                current: Some("Fit the model".into()),
+            })
+        );
+        fold_session_metadata(&mut info, &AgentEvent::Plan { entries: vec![] });
+        assert_eq!(info.plan, None, "an empty plan is no plan");
+        fold_session_metadata(
+            &mut info,
+            &AgentEvent::Plan {
+                entries: vec![entry("Plot", PlanStatus::Todo)],
+            },
+        );
+        let item = OpenItem {
+            id: "a".into(),
+            question: "Which?".into(),
+            why: "w".into(),
+            pick: "p".into(),
+            because: "b".into(),
+            otherwise: None,
+            raised_ms: 1,
+            updated_ms: 1,
+        };
+        fold_session_metadata(
+            &mut info,
+            &AgentEvent::OpenItems {
+                items: vec![item.clone()],
+            },
+        );
+        assert_eq!(info.open_items, vec![item]);
+        let row = serde_json::to_value(&info).unwrap();
+        assert_eq!(row["plan"], serde_json::json!({"done": 0, "total": 1}));
+        assert_eq!(row["open_items"][0]["id"], "a");
+        fold_session_metadata(&mut info, &AgentEvent::Exited { status: Some(0) });
+        assert_eq!(info.plan, None);
+        assert!(info.open_items.is_empty());
+        let row = serde_json::to_value(&info).unwrap();
+        assert!(row.get("plan").is_none() && row.get("open_items").is_none());
     }
 
     #[test]

@@ -406,3 +406,358 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     .await;
     assert!(is_error && text.contains("terminal session"), "{text}");
 }
+
+/// The `open_items` lines in a chat's journal, once there are `want` of them.
+async fn open_items_events(
+    state: &Arc<crate::AppState>,
+    sid: &str,
+    want: usize,
+) -> Vec<serde_json::Value> {
+    let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let content = std::fs::read_to_string(&journal).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = content
+            .lines()
+            .filter(|l| l.contains("\"type\":\"open_items\""))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if lines.len() >= want {
+            return lines;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} open_items events, wanted {want}: {content}",
+            lines.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The chat's roster row from GET /sessions.
+async fn roster_row(state: &Arc<crate::AppState>, sid: &str) -> serde_json::Value {
+    let (status, list) = request(state, Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(status, StatusCode::OK);
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid)
+        .cloned()
+        .unwrap_or_else(|| panic!("{sid} not in {list}"))
+}
+
+/// `open_items` journals the chat's whole list as one `open_items` event,
+/// stamps it (an id keeps `raised_ms`; `updated_ms` moves only with its
+/// text), journals nothing for an unchanged call, refuses an item that does
+/// not explain itself, clears on [], is absent and refused with the setting
+/// off, refuses a terminal session, and the roster row carries the items
+/// and the plan brief until the chat exits.
+#[tokio::test]
+async fn open_items_journals_a_stamped_level_set_for_chats_only() {
+    let state = test_state();
+    let root = test_dir("mcp-open-items-ws");
+    let (status, ws) = request(
+        &state,
+        Method::POST,
+        "/api/v1/workspaces",
+        Some(serde_json::json!({"root": root.to_string_lossy()})),
+    )
+    .await;
+    assert!(status.is_success(), "{ws}");
+    let ws = ws["id"].as_str().unwrap().to_string();
+    preset_agent(
+        &state,
+        crate::agents::AgentKind::Claude,
+        Ok(write_fake_claude("mcp-open-items-fake")),
+        Some("9.9.9-fake"),
+    );
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sid = body["id"].as_str().unwrap().to_string();
+    let key = crate::lock(&state.agents).get(&sid).unwrap().key.clone();
+
+    // Offered, pre-allowed, annotated idempotent, and named in the
+    // instructions.
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        &key,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
+    let text = out["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("open_items"), "{text}");
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        &key,
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let tool = out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "open_items")
+        .cloned()
+        .unwrap_or_else(|| panic!("no open_items: {out}"));
+    assert_eq!(
+        tool["annotations"],
+        serde_json::json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true})
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["items"]["maxItems"], 5);
+    assert!(crate::mcp::ALWAYS_ALLOWED_TOOLS.contains(&"open_items"));
+
+    let item = |id: &str, pick: &str| {
+        serde_json::json!({
+            "id": id,
+            "question": format!("Which {id}?"),
+            "why": "  It decides what the figures show.  ",
+            "pick": pick,
+            "because": "It is the usual choice here.",
+        })
+    };
+
+    // First call: one item, raised = updated, text trimmed.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "Harmony")]}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("1 new"), "{text}");
+    let first = open_items_events(&state, &sid, 1).await;
+    let a0 = first[0]["ev"]["items"][0].clone();
+    assert_eq!(first[0]["ev"]["type"], "open_items");
+    assert_eq!(a0["why"], "It decides what the figures show.");
+    assert!(a0.get("otherwise").is_none(), "{a0}");
+    assert_eq!(a0["raised_ms"], a0["updated_ms"]);
+    let a_raised = a0["raised_ms"].as_u64().unwrap();
+
+    // Second call: `a` unchanged keeps both stamps, `b` is new.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut b = item("b", "200");
+    b["otherwise"] = serde_json::json!("A higher floor drops more cells.");
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "Harmony"), b.clone()]}),
+    )
+    .await;
+    assert!(!is_error && text.contains("1 new"), "{text}");
+    let second = open_items_events(&state, &sid, 2).await;
+    let items = &second[1]["ev"]["items"];
+    assert_eq!(items[0], a0, "an unchanged item keeps its stamps");
+    let b_raised = items[1]["raised_ms"].as_u64().unwrap();
+    assert!(b_raised > a_raised);
+    assert_eq!(items[1]["otherwise"], "A higher floor drops more cells.");
+
+    // Third call: `a`'s pick changes, so only its `updated_ms` moves.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "scVI"), b.clone()]}),
+    )
+    .await;
+    assert!(!is_error && text.contains("1 updated"), "{text}");
+    let third = open_items_events(&state, &sid, 3).await;
+    let items = &third[2]["ev"]["items"];
+    assert_eq!(items[0]["raised_ms"].as_u64().unwrap(), a_raised);
+    assert!(items[0]["updated_ms"].as_u64().unwrap() > b_raised);
+    assert_eq!(items[1]["raised_ms"].as_u64().unwrap(), b_raised);
+    assert_eq!(items[1]["updated_ms"].as_u64().unwrap(), b_raised);
+
+    // The same list again journals nothing.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "scVI"), b.clone()]}),
+    )
+    .await;
+    assert!(!is_error && text.contains("Nothing changed"), "{text}");
+
+    // Refused with the reason, nothing journaled.
+    let long = "x".repeat(121);
+    let mut missing = item("c", "p");
+    missing.as_object_mut().unwrap().remove("because");
+    let mut too_long = item("c", "p");
+    too_long["question"] = serde_json::json!(long);
+    let mut blank = item("c", "p");
+    blank["why"] = serde_json::json!("   ");
+    let mut extra = item("c", "p");
+    extra["note"] = serde_json::json!("x");
+    let six: Vec<_> = (0..6).map(|i| item(&format!("i{i}"), "p")).collect();
+    for (args, hint) in [
+        (serde_json::json!({}), "needs `items`"),
+        (serde_json::json!({"items": [missing]}), "needs `because`"),
+        (serde_json::json!({"items": [blank]}), "needs `why`"),
+        (
+            serde_json::json!({"items": [too_long]}),
+            "`question` is 121 characters",
+        ),
+        (
+            serde_json::json!({"items": [extra]}),
+            "unknown field `note`",
+        ),
+        (
+            serde_json::json!({"items": [item("d", "p"), item("d", "q")]}),
+            "share the id",
+        ),
+        (serde_json::json!({"items": six}), "drop the one"),
+    ] {
+        let (is_error, text) = mcp_tool_call(&state, &sid, &key, "open_items", args).await;
+        assert!(is_error && text.contains(hint), "{hint}: {text}");
+    }
+
+    // The row carries the items and, after a plan, its brief.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "update_plan",
+        serde_json::json!({"items": [
+            {"content": "Load", "status": "completed"},
+            {"content": "Fit", "status": "in_progress"},
+        ]}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let row = loop {
+        let row = roster_row(&state, &sid).await;
+        if !row["plan"].is_null() {
+            break row;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{row}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        row["plan"],
+        serde_json::json!({"done": 1, "total": 2, "current": "Fit"})
+    );
+    assert_eq!(row["open_items"].as_array().unwrap().len(), 2);
+    assert_eq!(row["open_items"][0]["pick"], "scVI");
+    open_items_events(&state, &sid, 3).await;
+    let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    let count = std::fs::read_to_string(&journal)
+        .unwrap()
+        .matches("\"type\":\"open_items\"")
+        .count();
+    assert_eq!(count, 3, "unchanged and refused calls journal nothing");
+
+    // [] clears the list.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": []}),
+    )
+    .await;
+    assert_eq!((is_error, text.as_str()), (false, "Open items cleared."));
+    let cleared = open_items_events(&state, &sid, 4).await;
+    assert_eq!(cleared[3]["ev"]["items"], serde_json::json!([]));
+    assert!(state.chat.get(&sid).unwrap().open_items.is_empty());
+
+    // The setting off: absent from tools/list, refused on call.
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.openItems.enabled": false})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        &key,
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    )
+    .await;
+    assert!(
+        !out["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "open_items"),
+        "{out}"
+    );
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "p")]}),
+    )
+    .await;
+    assert!(is_error && text.contains("switched off"), "{text}");
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    // The row loses both when the chat exits.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [item("a", "p")]}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    open_items_events(&state, &sid, 5).await;
+    assert_eq!(state.chat.get(&sid).unwrap().open_items.len(), 1);
+    assert!(state.chat.kill(&sid));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Until the dead entry shows it (or the exit path removes the entry).
+    while let Some(info) = state.chat.get(&sid) {
+        if !info.alive {
+            assert!(info.open_items.is_empty() && info.plan.is_none());
+            let row = crate::chat::chat_session_json(&info, None, None, false);
+            assert!(
+                row["open_items"].is_null() && row["plan"].is_null(),
+                "{row}"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // A terminal agent (hook key, no chat journal) is told, not pretended,
+    // and is never offered the tool.
+    let tui = inject_agent(&state, "open-items-key");
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &tui,
+        "open-items-key",
+        "open_items",
+        serde_json::json!({"items": [item("a", "p")]}),
+    )
+    .await;
+    assert!(is_error && text.contains("terminal session"), "{text}");
+    state.sessions.kill(&tui).ok();
+}

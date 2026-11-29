@@ -52,16 +52,35 @@ fn worker_tools() -> Vec<&'static str> {
         .collect()
 }
 
-/// Switch agent communication (and with it the Mastermind) on or off.
+/// Switch agent communication (and with it the Mastermind) on or off. The
+/// PUT replaces the whole map, so it keeps `mastermind.enabled` on.
 async fn set_comms(state: &Arc<AppState>, on: bool) {
     let (status, body) = request(
         state,
         Method::PUT,
         "/api/v1/settings",
-        Some(serde_json::json!({"agents.communication.enabled": on})),
+        Some(serde_json::json!({
+            "agents.communication.enabled": on,
+            "mastermind.enabled": true,
+        })),
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
+}
+
+/// A test state with the Mastermind switched on (`mastermind.enabled`
+/// defaults off: retired, not deleted).
+async fn mastermind_state() -> Arc<AppState> {
+    let state = test_state();
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"mastermind.enabled": true})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    state
 }
 
 /// PUT the mastermind and return (status, body).
@@ -110,7 +129,7 @@ async fn wait_session_gone(state: &Arc<AppState>, id: &str) {
 
 #[tokio::test]
 async fn put_mastermind_validates_and_rolls_back() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-validate").await;
 
     // Unknown workspace.
@@ -210,7 +229,7 @@ async fn put_mastermind_validates_and_rolls_back() {
 /// and rebinds with auto settings, DELETE unbinds and kills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn put_mastermind_creates_binds_reputs_and_deletes() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-lifecycle").await;
     preset_agent(
         &state,
@@ -332,7 +351,7 @@ async fn tool_names(state: &Arc<AppState>, sid: &str, key: &str) -> Vec<String> 
 /// agent communication off the Mastermind is off too.
 #[tokio::test]
 async fn mcp_tier_gates_on_the_binding() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-tier").await;
     let mastermind = inject_agent(&state, "mmk");
     let worker = inject_agent(&state, "wk");
@@ -469,7 +488,7 @@ async fn mcp_tier_gates_on_the_binding() {
 /// and open to the Mastermind; other workspaces are walled off.
 #[tokio::test]
 async fn read_agent_scopes_to_the_workspace_and_the_leash() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-read").await;
     let other_ws = make_workspace(&state, "mm-read-other").await;
     let worker = inject_agent(&state, "wk");
@@ -548,7 +567,7 @@ async fn read_agent_scopes_to_the_workspace_and_the_leash() {
 /// interrupt_agent still stops at the TUI wall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-msg").await;
     let mastermind = inject_agent(&state, "mmk");
     bind_as_mastermind(&state, &ws, &mastermind);
@@ -659,7 +678,7 @@ async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
 /// junk and spawns a scripted worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_tools_create_workspace_sessions() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-spawn").await;
     let mastermind = inject_agent(&state, "mmk");
     bind_as_mastermind(&state, &ws, &mastermind);
@@ -750,7 +769,7 @@ async fn spawn_tools_create_workspace_sessions() {
 /// a 409 instead of racing — and the guard releases on every exit path.
 #[tokio::test]
 async fn mastermind_changes_are_serialized_per_workspace() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-race").await;
     preset_agent(
         &state,
@@ -808,7 +827,7 @@ async fn mastermind_changes_are_serialized_per_workspace() {
 /// inbox (never a wake) and its next hook carries it.
 #[tokio::test]
 async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "tell-mm").await;
     let mm = inject_silent_agent(&state, "kmm");
     let worker = inject_agent(&state, "kw");
@@ -872,6 +891,178 @@ async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
     assert!(
         context.contains("to the Mastermind") && context.contains("the loader API changed"),
         "{answer}"
+    );
+
+    for sid in [mm, worker] {
+        state.sessions.kill(&sid).ok();
+    }
+}
+
+/// `mastermind.enabled` defaults off, and off a bound Mastermind is retired
+/// for everything agents see: no tier listed or callable, no Mastermind
+/// paragraph, workers neither told of it nor able to reach it ("mastermind"
+/// answers as with none bound), and a message to everyone never reaches
+/// it. The binding and the wire flag stay; turning the setting on restores
+/// the tier.
+#[tokio::test]
+async fn by_default_a_bound_mastermind_is_retired_for_agents() {
+    let state = test_state();
+    let ws = make_workspace(&state, "mm-off").await;
+    let mm = inject_silent_agent(&state, "kmm-off");
+    let worker = inject_agent(&state, "kw-off");
+    lock(&state.session_workspaces).insert(worker.clone(), ws.clone());
+    bind_as_mastermind(&state, &ws, &mm);
+
+    // No tier, listed or called.
+    assert_eq!(tool_names(&state, &mm, "kmm-off").await, worker_tools());
+    let (status, out) = mcp_post(
+        &state,
+        &mm,
+        "kmm-off",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "workspace_status", "arguments": {}},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["error"]["message"], "unknown tool: workspace_status",
+        "{out}"
+    );
+
+    // No Mastermind in anyone's instructions.
+    for (sid, key) in [(&mm, "kmm-off"), (&worker, "kw-off")] {
+        let (_, init) = mcp_post(
+            &state,
+            sid,
+            key,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"}}),
+        )
+        .await;
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(!text.contains("Mastermind"), "{text}");
+        assert!(!text.contains("\"mastermind\""), "{text}");
+    }
+
+    // Nor in the tool descriptions, nor in the refusal for a missing `to`;
+    // the schema still takes any string.
+    let (_, out) = mcp_post(
+        &state,
+        &worker,
+        "kw-off",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    for tool in out["result"]["tools"].as_array().unwrap() {
+        let text = tool.to_string();
+        assert!(!text.to_lowercase().contains("mastermind"), "{text}");
+    }
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"text": "hello?"}),
+    )
+    .await;
+    assert!(
+        is_err && text.contains("missing required argument: to"),
+        "{text}"
+    );
+    assert!(!text.contains("mastermind"), "{text}");
+
+    // Workers cannot reach it, by role or by id, and never see it listed.
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": "mastermind", "text": "hello?"}),
+    )
+    .await;
+    assert!(is_err && text.contains("no Mastermind"), "{text}");
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": mm, "text": "hello?"}),
+    )
+    .await;
+    assert!(is_err, "{text}");
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "workspace_agents",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(!is_err && !text.contains(mm.as_str()), "{text}");
+
+    // A message to everyone is not delivered to it, and its next hook
+    // carries nothing.
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": "everyone", "text": "the loader API changed"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let (_, comms) = request(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/comms"),
+        None,
+    )
+    .await;
+    assert!(comms["unread"].get(&mm).is_none(), "{comms}");
+    let (_, answer) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{mm}?key=kmm-off"),
+        Some(serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "brief me"})),
+    )
+    .await;
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!context.contains("the loader API changed"), "{answer}");
+
+    // The binding and the wire flag stay; switched on, the tier is back.
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        mm.as_str()
+    );
+    set_comms(&state, true).await;
+    assert!(tool_names(&state, &mm, "kmm-off")
+        .await
+        .contains(&"workspace_status".to_string()));
+    // And the workers' descriptions name it again.
+    let (_, out) = mcp_post(
+        &state,
+        &worker,
+        "kw-off",
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    )
+    .await;
+    let message_agent = out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "message_agent")
+        .unwrap()
+        .clone();
+    assert!(
+        message_agent["inputSchema"]["properties"]["to"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("\"mastermind\""),
+        "{message_agent}"
     );
 
     for sid in [mm, worker] {

@@ -2160,3 +2160,19 @@ A raw ACP client (initialize with `elicitation.form` → `authenticate oauth-per
 ### Gate (Pass 65)
 
 - Live: `CHIMAERA_TEST_AGY_ACP=<managed>/agy/…/bin/agy` (1.5.18) `cargo test -p chimaera-agent --test acp_live antigravity -- --ignored` passed (with its question and steered turns), and so did the Grok 1.0.70 and Cursor 2026.10.22 cases, since the title and usage reads apply to every ACP agent.
+
+## Pass 66 — 2026-11-29: chimaera's `open_items` tool draws no row (no CLI probed)
+
+No new CLI behavior was probed: every shape below is one an earlier pass captured live, applied to a new daemon tool.
+
+### Adopted
+
+- The daemon's new `open_items` MCP tool (`chimaera-server` `mcp.rs`) journals `AgentEvent::OpenItems` itself, so its call draws no transcript row, as `update_plan` does: Claude by name (`mcp__chimaera__open_items`, `claude.rs` `CHIMAERA_OPEN_ITEMS_TOOL`); Codex by the `mcpToolCall` item's `server: "chimaera"` + `tool: "open_items"` (`codex.rs`, both `item/started` and `item/completed`); Antigravity in both MCP-call shapes (Pass 45, Pass 62); Grok by its `use_tool` frame's `rawInput.tool_name: "chimaera__open_items"` (Pass 45).
+
+### Not adopted (recorded for later)
+
+- Cursor: it opens every MCP call as "MCP: tool" and names it only on a later `tool_call_update` (Pass 45), so its `open_items` row is already drawn when the name arrives; the row still shows.
+
+### Gate (Pass 66)
+
+- Hermetic driver tests only (`chimaera_open_items_renders_no_row`, `chimaera_open_items_call_draws_no_row`, `chimaera_open_items_calls_draw_no_row`); the live smoke is the coordinator's call.

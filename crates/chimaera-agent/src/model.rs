@@ -91,6 +91,18 @@ pub const PLAN_DESC_MAX: usize = 500;
 /// Bound on a plan entry's `blocked_by` list. Ids are tiny ("1", "2"); this
 /// only stops a hostile stream from growing the set without end.
 pub const PLAN_BLOCKED_CAP: usize = 16;
+/// Bound on a chat's open items (`AgentEvent::OpenItems`): a glance list the
+/// agent restates whole, so the list size is the event size. The daemon's
+/// `open_items` tool refuses a longer list rather than shedding one.
+pub const OPEN_ITEMS_CAP: usize = 5;
+/// An open item's `id`: the agent's own stable name for it.
+pub const OPEN_ITEM_ID_MAX: usize = 40;
+/// An open item's `question`, one line.
+pub const OPEN_ITEM_QUESTION_MAX: usize = 120;
+/// An open item's `pick`: what the agent is going with.
+pub const OPEN_ITEM_PICK_MAX: usize = 80;
+/// An open item's `why`, `because` and `otherwise`, a sentence or two each.
+pub const OPEN_ITEM_TEXT_MAX: usize = 240;
 /// Per-workflow bound on stored per-agent entries — exactly the client's
 /// dot-row budget (`DOTS_MAX` in BackgroundTray), so nothing is journaled
 /// that never paints. A workflow can spawn up to 1000 agents lifetime; the
@@ -836,6 +848,16 @@ pub enum AgentEvent {
         /// A job's schedule in the agent's words ("Every 10 minutes").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<String>,
+    },
+    /// Decisions the agent made on the user's behalf and questions it left
+    /// open while it keeps working: notes, never blocking. Journal-only: the
+    /// DAEMON appends it (`ChatManager::annotate`) from the agent's
+    /// `open_items` MCP tool; no driver emits it. LEVEL-SET: every event
+    /// carries the whole list (empty = none), consumers replace. At most
+    /// [`OPEN_ITEMS_CAP`] items, each field capped (`OPEN_ITEM_*`), checked
+    /// by the tool before the event is built. APPENDED last: additive.
+    OpenItems {
+        items: Vec<OpenItem>,
     },
 }
 
@@ -1867,6 +1889,35 @@ pub enum PlanStatus {
     Todo,
     InProgress,
     Done,
+}
+
+/// One entry of [`AgentEvent::OpenItems`]. `raised_ms` is when the daemon
+/// first saw this `id` in the chat's list; `updated_ms` when any of its text
+/// last changed (equal to `raised_ms` until then). Both are daemon stamps
+/// (epoch ms), never the agent's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenItem {
+    pub id: String,
+    pub question: String,
+    pub why: String,
+    pub pick: String,
+    pub because: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<String>,
+    pub raised_ms: u64,
+    pub updated_ms: u64,
+}
+
+impl OpenItem {
+    /// Same text, stamps aside: whether an update leaves `updated_ms` alone.
+    pub fn same_text(&self, other: &OpenItem) -> bool {
+        self.id == other.id
+            && self.question == other.question
+            && self.why == other.why
+            && self.pick == other.pick
+            && self.because == other.because
+            && self.otherwise == other.otherwise
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

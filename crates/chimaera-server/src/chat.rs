@@ -722,8 +722,10 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
 
 /// Settle the driver's exit without changing the user's chosen surface.
 async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
-    // What `update_plan`'s `advance` steps from belongs to this process.
+    // What `update_plan`'s `advance` steps from, and the open items the
+    // next `open_items` call stamps from, belong to this process.
     crate::mcp::forget_plan(id);
+    crate::mcp::forget_open_items(id);
     // A daemon stop ends every live driver on purpose (`stop_all_for_exit`,
     // after the ledger's final flush): those sessions resurrect on the next
     // boot, so nothing here may retire, degrade or reroute them. A dead entry
@@ -1052,7 +1054,7 @@ pub(crate) fn chat_session_json(
     let display_name = agent
         .map(|a| a.display_name(None))
         .unwrap_or_else(|| info.agent.clone());
-    json!({
+    let mut row = json!({
         "id": info.id,
         "name": info.agent,
         "cwd": info.cwd,
@@ -1116,7 +1118,18 @@ pub(crate) fn chat_session_json(
         // `session_url`): the rail's "take it with you" badge. Null when off.
         "remote_control_url": info.remote_control_url,
         "mastermind": if mastermind { json!(true) } else { serde_json::Value::Null },
-    })
+    });
+    // And the task list at a glance and the agent's open items, for the
+    // dashboard's Running and Open rows. Null (like `goal`) when there is no
+    // plan, no item, or the process is gone. Set after the literal, which is
+    // at `json!`'s recursion limit.
+    row["plan"] = json!(info.plan);
+    row["open_items"] = if info.open_items.is_empty() {
+        serde_json::Value::Null
+    } else {
+        json!(info.open_items)
+    };
+    row
 }
 
 /// UUID v4 for claude's `--session-id` (pins the native session id at spawn,
@@ -4174,11 +4187,15 @@ pub(crate) async fn resurrect_chat(
     // A resurrected Mastermind must come back AS the Mastermind: the mode is
     // persisted on the Workspace (the binding survives the restart), so the
     // regenerated settings carry the same harness gating.
-    let mastermind_mode = workspace
-        .mastermind
-        .as_ref()
+    let mastermind_mode = crate::workspaces::agent_mastermind(state, &workspace)
         .filter(|m| m.session_id == entry.id)
         .map(|m| m.mode);
+    // Bound, whatever `mastermind.enabled` says: a retired Mastermind is
+    // never woken, so the restart's pick-up message skips it too.
+    let bound_mastermind = workspace
+        .mastermind
+        .as_ref()
+        .is_some_and(|m| m.session_id == entry.id);
     // Regenerate the per-session hook/mcp files (claude only) against THIS
     // daemon's port — the runtime dir is not durable across a restart.
     let (settings, mcp_config) = if agent.kind == AgentKind::Claude {
@@ -4344,7 +4361,7 @@ pub(crate) async fn resurrect_chat(
                 &entry.id,
                 carry.as_ref(),
                 resumed,
-                mastermind_mode.is_some(),
+                bound_mastermind,
                 enabled,
                 crate::session_view::now_ms(),
             );
@@ -4611,7 +4628,7 @@ mod tests {
 
     /// Codex elicits every MCP call; the driver answers the prompt-free
     /// tools (`mcp::ALWAYS_ALLOWED_TOOLS`: notify, the read-only document
-    /// tools, open_browser, update_plan) for every session.
+    /// tools, open_browser, update_plan, open_items) for every session.
     #[test]
     fn chat_consent_pre_approves_the_prompt_free_tools_for_every_session() {
         use crate::workspaces::MastermindMode;
@@ -4625,6 +4642,7 @@ mod tests {
                 "check_document".to_string(),
                 "open_browser".to_string(),
                 "update_plan".to_string(),
+                "open_items".to_string(),
                 "browser_snapshot".to_string(),
                 "browser_screenshot".to_string(),
                 "browser_inspect".to_string(),
@@ -4684,6 +4702,8 @@ mod tests {
             background_running,
             next_wake: None,
             goal: None,
+            plan: None,
+            open_items: Vec::new(),
             conversation_auto_compact: None,
             steers_running: false,
         }

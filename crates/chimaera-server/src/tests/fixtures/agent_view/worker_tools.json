@@ -603,7 +603,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Who is working in this chimaera workspace: every agent session (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) with its id, what it is doing right now, its branch and recent files, whether it is the Mastermind, and how a message reaches it. Not your harness's own peers or subagents. Check it before starting work that could overlap someone else's.",
+      "description": "Who is working in this chimaera workspace: every agent session (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) with its id, what it is doing right now, its branch and recent files, and how a message reaches it. Not your harness's own peers or subagents. Check it before starting work that could overlap someone else's.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -658,7 +658,7 @@
             "type": "string"
           },
           "to": {
-            "description": "An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote), \"mastermind\", or \"everyone\"",
+            "description": "An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote) or \"everyone\"",
             "type": "string"
           }
         },

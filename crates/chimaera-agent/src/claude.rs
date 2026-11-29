@@ -3435,8 +3435,9 @@ impl ClaudeMapper {
         // Chimaera's own plan tool (the MCP server's `update_plan`, what a
         // headless claude has instead of TaskCreate): the daemon journals the
         // plan level-set itself, and the card is the whole surface — a
-        // "mcp__chimaera__update_plan" row under it would say nothing.
-        if name == CHIMAERA_PLAN_TOOL {
+        // "mcp__chimaera__update_plan" row under it would say nothing. The
+        // same for its `open_items` (the Open card).
+        if name == CHIMAERA_PLAN_TOOL || name == CHIMAERA_OPEN_ITEMS_TOOL {
             self.tool_kinds.insert(id, ToolKind::Think);
             return;
         }
@@ -5651,6 +5652,9 @@ const PENDING_TASK_CAP: usize = 64;
 ///
 /// The chimaera MCP server's plan tool as claude names it (`mcp__<server>__<tool>`).
 const CHIMAERA_PLAN_TOOL: &str = "mcp__chimaera__update_plan";
+/// The chimaera MCP server's open-items tool, as claude names it. Like the
+/// plan tool it draws no row: the daemon journals `OpenItems` itself.
+const CHIMAERA_OPEN_ITEMS_TOOL: &str = "mcp__chimaera__open_items";
 
 /// Usage windows from a `get_usage` control response (`{rate_limits:
 /// {five_hour, seven_day, seven_day_sonnet, seven_day_opus, extra_usage:
@@ -8558,6 +8562,34 @@ pub(crate) mod tests {
     /// its plan with) draws the card through the daemon's journal, so the
     /// call itself renders no row; its result is still absorbed, not
     /// reported as an update to a row that never was.
+    #[test]
+    fn chimaera_open_items_renders_no_row() {
+        let mut m = mapper();
+        m.turn_active = true;
+        let step = m.on_frame(&json!({
+            "type": "assistant",
+            "message": { "id": "m1", "content": [
+                { "type": "tool_use", "id": "tu-open", "name": CHIMAERA_OPEN_ITEMS_TOOL,
+                  "input": { "items": [] } },
+            ]},
+        }));
+        let step2 = m.on_frame(&json!({
+            "type": "user",
+            "message": { "content": [
+                { "type": "tool_result", "tool_use_id": "tu-open",
+                  "content": "Open items cleared." },
+            ]},
+        }));
+        for events in [&step.events, &step2.events] {
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ToolCall { .. })),
+                "{events:?}"
+            );
+        }
+    }
+
     #[test]
     fn chimaera_update_plan_renders_no_row() {
         let mut m = mapper();
