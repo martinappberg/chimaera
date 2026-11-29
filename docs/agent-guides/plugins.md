@@ -764,7 +764,9 @@ advertised tools, switch it off, watch them go).
 `plugins::tests::every_locked_release_is_what_the_lock_says` checks each
 locked release the script downloaded against the lock: both sha256s, the id,
 the version, the name, `[release] github` equal to the lock's `repo`, the
-gates, and that it says what it adds.
+gates, and that it says what it adds. The `requires.chimaera` gate is checked
+against the test's `NEWEST_RELEASED`: when a plugin's release needs a newer
+chimaera, raise that constant in the bump PR, and only to a published version.
 
 **Third-party** plugins live in their own repository and install on a daemon's
 host:
