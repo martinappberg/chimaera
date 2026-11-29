@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn entries_append_rotate_and_read_back_newest_first() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-activity-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

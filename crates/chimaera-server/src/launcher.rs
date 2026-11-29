@@ -2136,7 +2136,10 @@ mod tests {
 
     #[test]
     fn agy_shim_detection_spans_platforms() {
-        let dir = std::env::temp_dir().join(format!("chimaera-agy-shim-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agy-shim-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(dir.join("Antigravity.app/Contents/bin")).unwrap();
         std::fs::create_dir_all(dir.join("plain")).unwrap();
 
@@ -2560,7 +2563,7 @@ mod tests {
     /// interactive shell had, shims first, and drops its handle.
     #[tokio::test]
     async fn the_wrap_restores_the_interactive_path_after_the_profile() {
-        let home = std::env::temp_dir().join(format!(
+        let home = chimaera_core::test_support::temp_path(format!(
             "chimaera-wrap-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -2843,7 +2846,7 @@ mod tests {
     fn cache_hits_are_validated_against_the_binary_on_disk() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-cache-validate-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -2908,7 +2911,7 @@ mod tests {
     fn is_executable_follows_symlinks_and_checks_mode() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-isexec-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -2995,7 +2998,7 @@ mod tests {
 
     #[test]
     fn summarize_transcript_resolves_title_chain_and_counts() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-launcher-test-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

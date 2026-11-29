@@ -1150,7 +1150,10 @@ mod tests {
     /// "No conversation found" pane.
     #[test]
     fn resume_requires_a_transcript_on_disk() {
-        let dir = std::env::temp_dir().join(format!("chimaera-resume-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-resume-test-{}",
+            std::process::id()
+        ));
         let store = dir.join("projects");
         let cwd = dir.join("ws");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -1350,8 +1353,10 @@ mod tests {
 
     #[test]
     fn every_chat_provider_keeps_its_surface_and_resume_handle_across_restart() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-provider-ledger-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-provider-ledger-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sessions.json");
         let mut store = LedgerStore::new(path.clone());
@@ -1376,7 +1381,10 @@ mod tests {
 
     #[test]
     fn ledger_round_trips_through_disk() {
-        let dir = std::env::temp_dir().join(format!("chimaera-ledger-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-ledger-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sessions.json");
         let mut store = LedgerStore::new(path.clone());

@@ -5298,8 +5298,10 @@ mod tests {
     /// TurnStarted shape mirrors what the drivers emit.
     #[test]
     fn truncate_journal_drops_selected_message_and_counts_turns() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-fork-truncate-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-fork-truncate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         let lines = [
@@ -5415,7 +5417,7 @@ mod tests {
     /// queued bubble, and still roll back the promoted turn exactly once.
     #[test]
     fn truncate_journal_neutralizes_early_queued_echo_at_late_checkpoint() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-queued-truncate-{}",
             std::process::id()
         ));
@@ -5535,7 +5537,7 @@ mod tests {
     #[test]
     fn truncate_journal_neutralizes_every_undelivered_queued_echo() {
         use chimaera_agent::model::UserMessageState::{Cancelled, Sent};
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-batch-truncate-{}",
             std::process::id()
         ));
@@ -5787,7 +5789,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-mcp-attention-{}-{nonce}",
             std::process::id()
         ));
@@ -5881,7 +5883,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-init-after-hook-{}-{nonce}",
             std::process::id()
         ));
@@ -5969,7 +5971,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-view-switch-seed-{}-{nonce}",
             std::process::id()
         ));

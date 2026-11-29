@@ -1692,7 +1692,7 @@ mod tests {
 
     /// A fresh workspace-like directory.
     fn tree(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-pkg-{tag}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

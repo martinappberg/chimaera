@@ -1549,7 +1549,7 @@ mod tests {
     /// so the refetch it triggers recomputes instead of reusing pre-save data.
     #[tokio::test]
     async fn mark_path_dirty_flushes_the_share_end_to_end() {
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-test-git-e2e-{}-{}",
             std::process::id(),
             now_nanos()

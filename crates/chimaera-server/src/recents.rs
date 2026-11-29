@@ -654,7 +654,10 @@ mod tests {
     /// one per resume) still finds where it ran, like its transcripts do.
     #[test]
     fn cwd_of_follows_the_resume_lineage() {
-        let dir = std::env::temp_dir().join(format!("chimaera-recents-cwd-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-recents-cwd-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = RecentsStore::load(dir.join("recents.json"));
         store.push("w", entry("old", Some("/wt/a")), None);
@@ -668,7 +671,10 @@ mod tests {
 
     #[test]
     fn worktree_top_walks_up_only_inside_the_managed_root() {
-        let dir = std::env::temp_dir().join(format!("chimaera-recents-top-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-recents-top-{}",
+            std::process::id()
+        ));
         let managed = dir.join("worktrees");
         let top = managed
             .join("repo-1")

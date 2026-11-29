@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn a_programs_usual_folder_is_searched_as_a_path() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-also-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1398,7 +1398,7 @@ mod tests {
 
     #[test]
     fn a_relative_path_entry_is_never_searched() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-onpath-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1453,7 +1453,7 @@ mod tests {
     /// A program that ignores SIGTERM gets SIGKILL `TERM_GRACE` later.
     #[tokio::test]
     async fn a_job_that_ignores_sigterm_is_killed_after_the_grace() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-jobs-term-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1487,7 +1487,7 @@ mod tests {
     }
 
     fn tempfile_for(label: &str) -> std::fs::File {
-        let path = std::env::temp_dir().join(format!(
+        let path = chimaera_core::test_support::temp_path(format!(
             "chimaera-jobs-{label}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

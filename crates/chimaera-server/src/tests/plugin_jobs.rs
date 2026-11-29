@@ -512,7 +512,7 @@ async fn a_tools_folder_setting_moves_where_tools_install() {
         "{body}"
     );
     // A folder elsewhere (a cluster's $SCRATCH) is where it goes.
-    let elsewhere = std::env::temp_dir().join(format!(
+    let elsewhere = chimaera_core::test_support::temp_path(format!(
         "chimaera-tools-dir-{}",
         &chimaera_core::generate_token()[..8]
     ));

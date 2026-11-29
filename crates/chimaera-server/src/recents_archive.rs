@@ -467,7 +467,10 @@ mod tests {
 
     #[test]
     fn the_cap_drops_the_oldest_and_rearchiving_moves_to_newest() {
-        let dir = std::env::temp_dir().join(format!("chimaera-archive-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-archive-{}",
+            std::process::id()
+        ));
         let mut store = ArchiveStore::load(dir.join("a.json"));
         let many: Vec<Archived> = (0..CAP_PER_WORKSPACE + 5)
             .map(|i| entry(&format!("k{i}")))

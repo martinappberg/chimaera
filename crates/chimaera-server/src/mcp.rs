@@ -2907,7 +2907,10 @@ mod tests {
     /// the session being blocked.
     #[test]
     fn journal_tail_marks_asks_as_history_and_liveness_from_the_flag() {
-        let dir = std::env::temp_dir().join(format!("chimaera-mcp-tail-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-mcp-tail-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s-test.jsonl");
         let lines = [
@@ -2944,7 +2947,10 @@ mod tests {
     /// once, and a call drained out of the window is listed again.
     #[test]
     fn journal_tail_lists_a_re_emitted_call_once() {
-        let dir = std::env::temp_dir().join(format!("chimaera-mcp-retitle-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-mcp-retitle-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s-test.jsonl");
         let call = |seq: u64, id: &str, title: &str, status: &str| {

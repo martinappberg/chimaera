@@ -3253,7 +3253,7 @@ id = "future-kit"
 
     #[test]
     fn detect_needs_a_real_footprint_and_ignores_symlinks() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-plugins-detect-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

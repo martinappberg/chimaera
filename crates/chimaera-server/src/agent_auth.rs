@@ -1489,8 +1489,10 @@ mod tests {
     }
 
     fn state() -> Arc<AppState> {
-        let root =
-            std::env::temp_dir().join(format!("chimaera-auth-{}", chimaera_core::generate_token()));
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-auth-{}",
+            chimaera_core::generate_token()
+        ));
         Arc::new(AppState::new(
             "token".into(),
             "test".into(),
@@ -1550,7 +1552,7 @@ mod tests {
         let state = state();
         // The verdict after a clean exit is the CLI's status command, here a
         // stand-in that answers nothing readable (never the host's real codex).
-        let stand_in = std::env::temp_dir().join(format!(
+        let stand_in = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-codex-{}",
             chimaera_core::generate_token()
         ));
@@ -1640,7 +1642,7 @@ mod tests {
     async fn antigravity_s_pasted_code_reaches_it_through_a_terminal() {
         let state = state();
         // The verdict's status command: a stand-in, never the host's agy.
-        let stand_in = std::env::temp_dir().join(format!(
+        let stand_in = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-agy-{}",
             chimaera_core::generate_token()
         ));
