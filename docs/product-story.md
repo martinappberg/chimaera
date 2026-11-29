@@ -1,152 +1,263 @@
 # The Chimaera product story
 
-Public-messaging decisions and evidence from the 2026-10-01 refresh. This is an
-editorial guide; the [feature catalog](features/README.md) owns behavior.
+Public-messaging decisions and the evidence behind them, as of the 2026-11-29
+refresh. This is an editorial guide for anyone writing the README, the website or
+a release note; the [feature catalog](features/README.md) owns behavior. The
+2026-10-01 version of this page is in git history.
 
 ## Agreed direction
 
-The maintainer selected **“A workspace for everything you do with agents.”**
-The audience should remain broad. Lead with what people can do and why the
-workspace helps. Persistence is operating detail, not the lead selling point.
-Public copy should describe implemented capabilities confidently rather than
-organize itself around caveats, missing features, or future products.
+The maintainer decided on 2026-11-29 to write the public face for **research, data
+and document work**: people whose work ends as a slide deck, a paper, a figure, a
+report or a dataset, often on a server or a cluster, and who already use coding
+agents to get there. Software engineers remain welcome and well served; they are
+no longer who the page is written for.
 
-**Agent workbench** remains the category. **Workspace** is the visitor's concrete
-mental model: open a folder, work with agents, inspect outputs, and keep context.
-**Extension platform** describes how tools and workflows can grow around that
-workspace. Use it where extensibility is the subject, backed by actual plugins,
-tools, and views.
+What Chimaera offers that audience is one sentence:
 
-## The value proposition
+> Whatever your agent makes opens as the real thing beside the conversation, where
+> both of you can see it and point at it, on the machine that holds the work.
 
-> Work with your agents, open what they make, and keep the whole project in view.
+**The frame stays workspace-first.** Chimaera is an **agent workbench**: the
+workspace is the home, and agents do the work inside it. The page must show
+agentic work happening, agents running things, making things and being steered,
+not a gallery of file viewers. Workspace-first is not unique on its own, and it
+is still the right frame: the views, the extensions and the cluster placement
+are what make this workspace worth choosing, and they only make sense inside it.
+The October headline, “A workspace for everything you do with agents”, stays:
+the maintainer kept it after reading the alternatives.
 
-An agent conversation is part of a larger activity. Someone still needs to direct
-the work, inspect the result, decide what changes, and return to the project later.
-Chimaera puts those actions in the same environment, with the project folder as
-their common home.
+### What changed since October, and why
 
-Lead with three connected benefits:
+In October the audience was broad and the pitch was the combination of agent
+choice, file viewers, remote hosts and extensions. A November survey of the field
+(below) found that each of those, stated generally, is now offered by larger
+projects aimed at software engineers. A general pitch competes on their ground.
+The capabilities nobody else offers all serve work that is not a pull request, so
+the page is written for the people doing that work.
 
-1. **Your project, in view.** Open the folder, see its files, and arrange documents,
-   tables, images, apps, and conversations side by side.
-2. **Your choice of agent.** Use Claude Code, Codex, or another supported agent in
-   the same project environment. These are the user’s own agents, with their
-   accounts, skills, and connections on the workspace host. Chimaera provides
-   the workspace around them. Add a second agent when it helps.
-3. **Local or remote.** Bring that workspace to your machine or the host with the
-   project's files and tools.
+## Voice: a workbench, not an AI scientist
 
-References into files connect the first two: show the agent the document, passage,
-cell, or region that matters. Agent communication, project history, Knowledge,
-and extensions add depth after that basic working environment is understood.
+Chimaera does no science and sells no agent. It is a tool, in the sense that an
+editor or a lab bench is a tool: the person does the work, with the agents they
+already use.
 
-The follow-up discussion prioritized **workspace layout, files as usable context,
-agent choice, and remote workspaces** over elaborate scenarios. Public examples
-should show the environment in use. Naming a knowledge integration is useful in
-setup documentation, but it distracts from the central promise in the hero.
+- Never describe Chimaera as doing research, making discoveries, speeding up
+  science, or acting as a scientist, co-scientist, analyst or assistant. No
+  “AI for science”, “AI for biology”, “autonomous” or “end to end”.
+- Describe the audience by its work (“a talk”, “a manuscript”, “an analysis”),
+  not by a label (“for scientists”, “for researchers”). The words research, data
+  and documents are fine as descriptions of work.
+- Show work, not file types. An example is a piece of agent work with a person
+  steering it: an agent runs an analysis in a cluster job and the figure opens
+  beside the chat; the person points at a panel; a second agent turns the result
+  into slides and checks them. Verbs carry the examples (run, build, check,
+  point, compile), and the outputs appear as what that work produced.
+- Keep the homepage general. Draw the work from more than one field. One
+  field-specific example (a genome view) appears once, as proof that any field
+  can have its own view.
+- Extension names (PowerPoint, LaTeX, Typst, GenomeSpy, Manimble, Mycelium,
+  Chromium) do not appear in headlines or lead paragraphs. Say what the person
+  sees: slides, a paper, genome tracks. Names belong in the extension list, the
+  README, the docs, and in short clips made for a specific audience.
+- Short, concrete sentences. No em or en dashes. No slogans, no superlatives, no
+  “first” or “only”, no comparisons with named products.
+- State what works. The page is not a list of caveats, and it is not a roadmap.
 
-## What gives that story substance
+## What leads, what supports, what stays off the page
 
-| Capability | Why someone would use it | Current reference |
-|---|---|---|
-| Multiple agent providers and workspace messaging | Give different tasks to different agents while keeping their work connected | [Agents](features/agents.md), [communication](features/agent-communication.md) |
-| Dashboard and Mastermind | See what needs a decision and get a briefing across ongoing work | [Dashboard](features/dashboard.md) |
-| Rich file viewing and references into outputs | Inspect a result and show an agent exactly what to change | [Files and previews](features/files-and-previews.md) |
-| Markdown with linked notes, diagrams, and editing | Read and develop project documents in the working environment | [Files and previews](features/files-and-previews.md) |
-| Session records, Timeline, and Git history | Trace the work and return to its outputs | [Session history](features/session-history.md), [Git](features/git.md) |
-| Knowledge providers | Browse recorded project findings, decisions, and handoffs beside the agents | [Timeline and Knowledge](features/timeline-and-knowledge.md) |
-| Terminals, browser panes, and linked shells | Run and inspect the project's tools where the conversation is happening | [Terminals](features/terminals.md), [browser panes](features/browser-pane.md), [linked terminals](features/linked-terminals.md) |
-| Remote hosts and Slurm workspaces | Work on the machine with the files, environment, and compute | [Remote connect](features/remote-connect.md), [compute](features/compute.md) |
-| Workbench extensions and agent integrations | Adapt the environment to a workflow and develop new capabilities | [Extensions](features/plugins.md), [authoring guide](agent-guides/plugins.md) |
+**Leads** (nobody else offers these; see the survey):
 
-## Explaining the category
+1. **Slide decks as real PowerPoint files.** A deck opens in the workspace and
+   plays its builds, transitions and Morph. The person edits it in place or opens
+   the same file in PowerPoint. The agent sees every slide it writes, as pictures.
+2. **A view made for your field.** An extension can give a specialist file its own
+   view and give the agent tools for the same file. The example is a genome view.
+3. **A workspace inside a cluster job.** The whole workspace runs on the compute
+   node of a Slurm job the person starts from the app.
 
-These are mental models for understanding Chimaera, not competitive claims about
-the current feature sets of other products.
+**Supports** (real, and worth showing, but others have versions of them): papers
+compiled beside their source; tables, spreadsheets and notebooks; pointing at a
+passage, cell, region or shape; five agent runtimes under the person's own
+accounts; SSH hosts; agents that message each other; switching a conversation
+between chat and the agent's own terminal interface.
 
-| Familiar starting point | What Chimaera puts around it |
-|---|---|
-| An editor | A project where agents do work and people inspect, guide, and refine it |
-| An agent chat | Files, tools, other agents, activity, and project records in the same workspace |
-| A file browser | Conversations and actions next to the files being read or produced |
-| A notes or knowledge tool | Recorded project context beside the agents and outputs it informs |
-| A remote terminal | The same visual project workspace on the machine doing the work |
+**Off the story:** the dashboard and Mastermind. The maintainer expects to
+retire them; do not feature or mention them on the homepage or in the README's
+story text. The docs page keeps their usage section while they ship. The agent
+browser gets one line in the README and nothing on the homepage, because agents
+driving a browser is common.
 
-“The next IDE, built around agents” is a useful design ambition. For public copy,
-the concrete workspace story explains more with less assumed knowledge. A new
-acronym adds a category for visitors to decode. Claims to be first or uniquely
-complete would need current market evidence and do not help explain the workflow.
+## Fact sheet
 
-## Page structure and examples
+Every claim here was checked against the feature catalog on main on 2026-11-29.
+Write from this list and the linked pages, not from older public copy.
 
-The homepage moves from the workspace promise to an illustrative project, then
-the three-step work loop, the capability groups, project knowledge and extensions,
-local/remote workspaces, download, and practical questions. Keep knowledge and
-extensions together: Timeline shows project activity, Knowledge extensions expose
-recorded project context, and the platform adds useful tools and views. Give local
-and remote workspaces their own section rather than mixing deployment and extensions. The README gives the same story in a scannable
-form, with links into the deeper guides. Usage docs explain setup and feature
-behavior; agent maps explain where and how to change the implementation.
+**Agents** ([agents](features/agents.md), [chat](features/chat-mode.md),
+[communication](features/agent-communication.md))
 
-Use concrete actions rather than an industry label: prepare a report, inspect a
-table, build an app, review changes, follow a decision. Rotate examples across
-documents, data, and code. Cluster support is a substantial capability further
-down the page, not a restriction on who should use the product.
+- Runs the person's own Claude Code, Codex, Antigravity, Grok Build and Cursor CLI,
+  with the accounts, skills and connections on the workspace host. Chimaera
+  provides no model and resells nothing. Sign-in and install are offered in the app.
+- All five have structured chat. Claude Code and Codex can switch one conversation
+  between chat and their real terminal interface.
+- Agents in a workspace can see and message each other. A message can reference
+  another agent.
+- Chat shows the agent's plan, its loops and goals where the agent has them, and
+  context and plan usage where the provider reports it.
 
-The homepage uses a labeled interactive preview with sample files and conversations.
-Keep an agent beside the work. Let visitors open different file types, inspect a
-browser pane, and bring a file reference into the conversation. Match the app's
-current visual structure and keep the preview within a stable page height.
+**Files and views** ([files and previews](features/files-and-previews.md))
 
-## Competitive positioning check
+- Opens Markdown (with live editing, linked notes, callouts, math and diagrams),
+  PDF, Word, PowerPoint, spreadsheets, CSV and TSV, Parquet, Jupyter notebooks,
+  images, video, audio, HTML reports, code in common and research formats, and
+  diagram boards.
+- Text and Markdown are edited in place.
+- Pointing: a code or text selection, a PDF passage or a box on a PDF page, a
+  region of an image, table cells or rows, a notebook cell, a moment or range in
+  video or audio, a slide, a shape or area on a slide. Each goes to the agent as a
+  reference chip in the message.
+- An agent's answer can show a file, an HTML page or a slide in place in the chat.
 
-Current first-party apps already overlap with file previews, context references,
-arrangeable panes, remote work, and session coordination. Do not claim those
-individual affordances are exclusive. The October check used
-[Claude desktop documentation](https://code.claude.com/docs/en/desktop),
-[OpenAI's file tools](https://learn.chatgpt.com/docs/artifacts-viewer), and
-[OpenAI's project documentation](https://learn.chatgpt.com/docs/projects).
-Those surfaces evolve; revisit the sources before making a specific comparison.
+**PowerPoint** (viewer and editing are built in; authoring help is the extension)
 
-The proposed reason to choose Chimaera is the combination: a project workspace
-with a choice of agent harnesses, varied file viewers and direct references,
-local and remote deployment, and an extension platform. This is a positioning
-judgment based on Chimaera's implementation, not a claim that every user should
-switch or that every feature is unique.
+- A `.pptx` opens as slides. A show steps through builds click by click, and plays
+  entrance, exit and emphasis effects, slide transitions and Morph as motion.
+  There is a presenter view, a show window, and a read-only animation timeline.
+- Behind an Edit switch: move, resize and retype shapes, reorder slides, delete
+  shapes. Edits change only what was touched in the file.
+- One button opens the same deck in Microsoft PowerPoint, including a deck on a
+  remote host. A change made there is never overwritten silently: when both
+  sides changed, the viewer asks which to keep.
+- With the PowerPoint extension, an agent sees its slides as pictures (including
+  each build), reads every shape and its animation, is told what changed in the
+  file since it last looked, runs a deck check, and builds on curated themes or
+  the person's own template.
 
-## Copy and showcase refinements
+**Extensions** ([extensions](features/plugins.md), [web views](features/web-views.md))
 
-Use short, concrete sentences. Avoid em and en dashes in public copy. Keep the
-“Inside the workspace” feature section detailed; the maintainer values its breadth.
-Elsewhere, explain the task and the benefit without slogans or dense lists.
-Knowledge and extensions deserve their own section. Describe the platform through
-new views, file viewers, and agent tools; document compilers are examples, not its
-identity.
+- An extension is a WebAssembly component that runs in a sandbox, is installed
+  per host and switched on per workspace, and states what it can do. It can add
+  a view for the person and tools for the agents, for the same files.
+- First-party, each installed on a click: Writing (LaTeX, Typst: PDF beside the
+  source, errors marked in the source, a compile tool for agents, the compiler
+  installed for you), Presentations (PowerPoint; Manimble decks as slides beside
+  their code), Biology (genome views of BAM, VCF, BigWig, BigBed, GFF3 and FASTA
+  files; the agent reads file headers, checks a view, and knows where the person
+  is looking; a locus written in chat opens the view there), Knowledge (project
+  memory agents record as they work, browsable in the workspace), Agent tools (a
+  headless browser for hosts that have none).
+- Anyone can write one; the [authoring guide](agent-guides/plugins.md) is written
+  for people and for agents.
+- The Extensions view also lists the agents' own plugins, skills and connections.
 
-The maintainer now prefers a faithful interactive workspace to the simplified
-animated illustration. Use the current app's rail, compact tabs, panes, file glyphs,
-and colors. Include varied file types and a browser. Natural file and pane
-navigation is welcome; playback controls and a tutorial remain unnecessary.
+**Where it runs** ([remote](features/remote-connect.md), [clusters](features/compute.md),
+[browser panes](features/browser-pane.md), [environment](features/environment.md))
+
+- Local folders on macOS, Linux and Windows (beta, through WSL2).
+- A remote host through the person's existing SSH configuration. Chimaera
+  installs its server there with no root access and no containers, and opens the
+  workspace through a tunnel. Files, agents and tools run on that host.
+- On a Slurm cluster, nothing of Chimaera's stays running on the login node. The
+  person starts a job from the app and opens workspaces on its compute node,
+  several per job.
+- A web app running on the host or on the compute node (Jupyter, marimo,
+  Streamlit) opens as a pane, with no port forwarding to set up.
+- Startup commands per host, workspace or launch (`module load`, `conda activate`)
+  run before each shell or agent.
+- Closing a window or losing the connection leaves the work running while its host
+  and server stay up. A job's work is bounded by its allocation.
+
+**Also true** ([terminals](features/terminals.md), [git](features/git.md),
+[session history](features/session-history.md), [timeline](features/timeline-and-knowledge.md))
+
+- Terminals that persist and reconnect. An agent can be given a specific terminal,
+  with its commands visible to the person.
+- Git status, diffs, history and worktrees, and a chat started on its own branch
+  and worktree. There is no commit or push interface.
+- A record of each agent session and what it changed, with or without Git, and a
+  Timeline of activity in the workspace.
+- Agents can see and drive web pages to check their own work.
+- Open source under AGPL-3.0. One Rust binary serves the same interface locally,
+  remotely and in the native app.
+
+**Do not claim:** that work survives the host sleeping or that every process
+survives a restart; that billing matches any provider's terminal pricing; commit,
+push or pull-request features; a mobile app; Gemini as a launchable agent; PBS or
+LSF workspaces (they are detected, Slurm is what runs).
+
+## Page structure
+
+The homepage as built in the 2026-11-29 refresh, top to bottom. The README tells
+the same story in scannable form and then covers everything in the fact sheet;
+the docs page explains setup and use.
+
+1. **Hero.** The headline, the download action, and one line of facts under it.
+   Below them a scripted workspace plays: a file is open beside a conversation,
+   part of it is selected, the selection becomes a reference in the message, the
+   agent answers, and the file changes. It moves through a slide shape, a figure
+   region, table rows, a PDF passage, a genome region and lines of notes, and it
+   shows more than one agent in the workspace, with one message handed to
+   another agent. One sentence under the window says what the visitor just saw.
+2. **Your agents.** The five runtimes under the person's own accounts; one line
+   each for messaging and the chat and terminal switch.
+3. **The work.** Four real captures of the app, one piece of work each: run the
+   analysis, build the talk, write the paper, explore domain data. The full
+   window shows on wide screens so the visitor sees the app itself.
+4. **Files.** What opens, and that any part of it can be pointed at.
+5. **Extensions.** What an extension is, the first-party list by name, and
+   building your own.
+6. **Where it runs.** Your computer, SSH servers, Slurm clusters, and a running
+   notebook or app from that machine as a pane.
+7. **Download.**
+8. **Questions.**
+
+Decisions the maintainer made while it was built, so the next pass keeps them:
+
+- The headline stays “A workspace for everything you do with agents.” The hero
+  carries no second sentence; the scripted workspace does that job.
+- No small labels above headings, and no lines that explain the page itself.
+  Every sentence states something the product does, with the real nouns.
+  Sayings and neat reversals read as filler and were removed each time.
+- “Your agents”, never “several agents”.
+- The top bar has Download, GitHub and Star, with no star count.
+- The extensions heading is the maintainer's: rich, agent-first extensions you
+  can customize. The where-it-runs heading is also the maintainer's.
+- Captures and the scripted workspace use one fictional sample project, never
+  anyone's real work.
+
+The dashboard and Mastermind are documented on the docs page while they ship,
+and appear nowhere in the story text of the homepage or the README.
+
+Short clips for social posts are a separate piece of work once the PowerPoint
+program has landed: one feature and one audience each (the cluster workspace, the
+genome view, PowerPoint), where the specific names are an advantage.
+
+## Competitive check, November 2026
+
+Read from live product pages, docs and repositories on 2026-11-28 and 29 by a
+research agent, and not re-verified by a person. Recheck before repeating any of
+it. None of it is published: the public pages name no other product.
+
+Offered by several projects, so stated generally it sets nobody apart: the
+person's own agent CLIs and subscriptions across many vendors; parallel sessions
+in Git worktrees with diff review; SSH hosts with a server installed for you;
+agents that message or delegate across vendors; moving a conversation between a
+chat view and the agent's terminal; read-only previews of PDF, Office files and
+notebooks; pointing at a region of a preview; LaTeX source beside its PDF; an
+embedded browser the agent can drive; sandboxed plugins that add panels; a mobile
+companion.
+
+Found nowhere else: a full workspace inside a scheduler job; PowerPoint decks
+edited in place with builds and transitions playing, and an agent that sees them;
+an extension that adds a field-specific view together with agent tools for the
+same file; a multi-vendor workbench aimed at research, data and document work.
+The products aimed at general knowledge work are each tied to one vendor's agent.
 
 ## Maintenance
 
-Keep the headline and core story aligned across the README, homepage, and usage
-docs. Tie new feature claims to the catalog and implementation. Provider lists,
-permissions, and setup requirements belong in the relevant guides so they can be
-kept precise without turning the homepage into a specification. Revisit framing
-with the maintainer when the product changes substantially.
-
-Keep the dedicated knowledge and extensions section broad. Document compilers are
-examples, not the platform story. Preserve the larger hero download action and
-keep the social preview image aligned with the approved workspace headline.
-The 2026-10-16 follow-up keeps this framing and refreshes the public guides for
-Cursor, in-app sign-in, chat plans, loops and goals, usage indicators, Finder
-previews, and starting chats in worktrees.
-
-At the maintainer's request, the demo scrolls internally only after a click inside
-its container; clicking outside disables internal scrolling again. Tabbing into
-the demo also enables it for keyboard use, and Escape releases it. While active,
-a short wheel-scroll hold at a pane boundary releases to the page with continued
-scrolling. Touch gestures remain native; swiping over an inactive demo scrolls
-the page until the visitor taps inside.
+Keep the headline and core story aligned across the README, homepage and usage
+docs, and update the versioned social image when the headline changes. Tie every
+claim to the catalog and the code. When a lead capability gains a rival, move it
+to the supporting tier rather than defending it with qualifiers. Revisit the
+direction with the maintainer when the product or the field changes substantially.

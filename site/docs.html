@@ -10,7 +10,7 @@
       content="Install Chimaera, start your first workspace, connect remote hosts over SSH, and use agents, file viewers, extensions, and Slurm jobs."
     />
     <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="assets/css/styles.css?v=20261001" />
+    <link rel="stylesheet" href="assets/css/styles.css?v=20261129c" />
     <link rel="canonical" href="https://chimaera.sh/docs.html" />
     <link rel="sitemap" type="application/xml" href="sitemap.xml" />
     <meta property="og:type" content="website" />
@@ -113,9 +113,9 @@
           <span class="wordmark">chimaera</span>
         </a>
         <nav class="nav__links" aria-label="Primary">
-          <a href="./#features">Features</a>
-          <a href="./#how">How it works</a>
-          <a href="./#download">Download</a>
+          <a href="./#features">Workspace</a>
+          <a href="./#extensions">Extensions</a>
+          <a href="./#how">Where it runs</a>
           <a href="docs.html" aria-current="page">Docs</a>
         </nav>
         <div class="nav__actions">
@@ -123,9 +123,14 @@
             <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
             <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /></svg>
           </button>
+          <a class="btn btn--solid btn--sm nav__get" href="./#download">Download</a>
           <a class="btn btn--ghost btn--sm" href="https://github.com/martinappberg/chimaera" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.34-1.3-1.7-1.3-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.79 2.73 1.27 3.4.97.1-.76.41-1.27.74-1.56-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.38-5.25 5.67.42.36.8 1.08.8 2.18v3.23c0 .31.2.66.8.55A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z" /></svg>
             <span>GitHub</span>
+          </a>
+          <a class="btn btn--ghost btn--sm nav__star" href="https://github.com/martinappberg/chimaera" target="_blank" rel="noopener" aria-label="Star chimaera on GitHub">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>
+            <span>Star</span>
           </a>
           <button class="icon-btn nav__burger" id="burger" type="button" aria-label="Open menu" aria-controls="sheet" aria-expanded="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18" /></svg>
@@ -143,9 +148,9 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
           </button>
         </div>
-        <a href="./#features" data-close>Features</a>
-        <a href="./#how" data-close>How it works</a>
-        <a href="./#download" data-close>Download</a>
+        <a href="./#features" data-close>Workspace</a>
+        <a href="./#extensions" data-close>Extensions</a>
+        <a href="./#how" data-close>Where it runs</a>
         <a href="docs.html" data-close>Docs</a>
         <a class="btn btn--primary" href="./#download" data-close>Get chimaera</a>
       </div>
@@ -196,7 +201,7 @@
 
         <h2 id="what">What it is</h2>
         <p>Chimaera is an <strong>agent workbench</strong>: your agents, the files they work on, and the context of your project in one workspace. Use it to build software, prepare documents, work with data, and carry a project across those activities.</p>
-        <p>A workspace starts with a folder. Open conversations, file previews, terminals, Git views, and web apps beside one another. The dashboard helps you direct several agents; Timeline and Knowledge help you return to the work. Extensions add tools and workflows to the same environment.</p>
+        <p>A workspace starts with a folder. Open agent chats, slide decks, PDFs, tables, terminals, Git views, and live web apps beside one another, and select any passage, cell, region, or shape to pass it to your agents. Your agents can message each other in the workspace. Timeline and Knowledge record project activity and findings, and extensions pair specialist file views with agent tools.</p>
         <p>The native app and browser share the same UI. A server on the workspace’s host owns the sessions and files. It can run on your machine, on a remote server over SSH, or inside a Slurm compute job.</p>
 
         <h2 id="install">Install</h2>
@@ -233,7 +238,7 @@
           <li><strong>Start an agent.</strong> Choose a provider in the launcher. Install its CLI if needed, then choose Sign in to follow the provider’s login flow from the app. The login belongs to the host where the workspace runs.</li>
           <li><strong>Give it a concrete task.</strong> For example, summarize the files in this folder, improve a document, or make a change to an app.</li>
           <li><strong>Open the result beside the conversation.</strong> Click a file in the tree or an output in the chat. Select the part you want changed and refer to it in a follow-up.</li>
-          <li><strong>Shape the workspace.</strong> Split a pane, add a terminal, start another agent, or open the dashboard to see where things stand.</li>
+          <li><strong>Shape the workspace.</strong> Split panes to keep files and chats in view, add a terminal, or start another of your agents and reference it by name to hand off work.</li>
         </ol>
         <p>Add Knowledge and document tools from <a href="#extensions">Extensions</a> as you need them. The <a href="https://github.com/martinappberg/chimaera/blob/main/docs/features/README.md">feature catalog</a> gives the detailed behavior of each surface.</p>
 
@@ -502,7 +507,7 @@
       </div>
     </footer>
 
-    <script src="assets/js/site.js?v=20261001" defer></script>
+    <script src="assets/js/site.js?v=20261129c" defer></script>
     <script>
       // Highlight the docs section currently in view.
       (function () {
