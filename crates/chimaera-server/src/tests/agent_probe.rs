@@ -391,7 +391,7 @@ esac
 }
 
 #[tokio::test]
-async fn plugin_details_share_one_login_shell_and_prelude_run() {
+async fn plugin_details_and_the_list_share_one_prelude_run() {
     let state = test_state();
     let ws = make_workspace(&state, "probe-details-batch").await;
     let root = root_of(&state, &ws);
@@ -429,8 +429,8 @@ esac
     }
     assert_eq!(
         prelude_runs(&root),
-        2,
-        "once for `plugin list`, once for the whole details batch"
+        1,
+        "one capture of the prelude's environment serves the list and every details call"
     );
 }
 
@@ -487,14 +487,24 @@ async fn probe_prelude_file_is_removed_after_the_probe() {
     let state = test_state();
     let ws = make_workspace(&state, "probe-prelude-cleanup").await;
     let root = root_of(&state, &ws);
-    put_environment(&state, counting_prelude(&root)).await;
+    // The prelude records the file it was read from: the capture's.
+    let runs = root.join("prelude-runs");
+    put_environment(
+        &state,
+        serde_json::json!({"host": {"text": format!(
+            "echo run >> '{}'\nprintf '%s\\n' \"$CHIMAERA_PRELUDE\" > '{}'\n",
+            runs.display(),
+            root.join("prelude-path").display()
+        )}}),
+    )
+    .await;
     let bin = fake_cli(
         &root,
         "claude",
         r#"#!/bin/bash
 cd -- "${0%/*}" || exit 1
 case "$2" in
-    list) printf '%s\n' "${CHIMAERA_PRELUDE:-}" > prelude-path; printf '[]\n';;
+    list) printf '%s\n' "${CHIMAERA_PRELUDE:-none}" > cli-prelude; printf '[]\n';;
 esac
 "#,
     );
@@ -517,7 +527,12 @@ esac
         name.starts_with("probe-") && path.parent().unwrap().ends_with("preludes"),
         "{path:?}"
     );
-    assert_eq!(prelude_runs(&root), 1, "the file was there for the probe");
+    assert_eq!(prelude_runs(&root), 1, "the file was there for the capture");
+    assert_eq!(
+        std::fs::read_to_string(root.join("cli-prelude")).unwrap(),
+        "none\n",
+        "the CLI runs in the captured environment, with no prelude of its own"
+    );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while path.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -527,8 +542,275 @@ esac
     .expect("the probe's prelude file outlived the probe");
 }
 
+/// A fake claude whose `plugin list` takes `delay` seconds and names its own
+/// run (`run-<n>@m`), counting runs in `list-runs`.
+fn counting_claude(root: &std::path::Path, delay: &str) -> PathBuf {
+    fake_cli(
+        root,
+        "claude",
+        &format!(
+            r#"#!/bin/bash
+cd -- "${{0%/*}}" || exit 1
+case "$2" in
+    list)
+        echo run >> list-runs
+        n=$(wc -l < list-runs | tr -d ' ')
+        printf '%s\n' "${{PROBE_MARK:-unset}}" > list-env
+        sleep {delay}
+        printf '[{{"id":"run-%s@m","enabled":true}}]\n' "$n";;
+    details) exit 1;;
+esac
+"#
+        ),
+    )
+}
+
+fn list_runs(root: &std::path::Path) -> usize {
+    std::fs::read_to_string(root.join("list-runs"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// A stale answer is served at once, to every reader, while ONE background
+/// probe — joined by all of them — asks again; the next read has its answer.
 #[tokio::test]
-async fn codex_probe_gets_the_workspace_prelude_and_claude_the_host_alone() {
+async fn a_stale_answer_serves_at_once_and_one_probe_revalidates_it() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-swr").await;
+    let root = root_of(&state, &ws);
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "1")),
+        Some("test"),
+    );
+    let first = claude_rows(&state, &ws).await;
+    assert_eq!(first[0]["id"], "run-1@m");
+    assert_eq!(list_runs(&root), 1);
+
+    state
+        .probes
+        .age_for_tests(std::time::Duration::from_secs(120));
+    let started = std::time::Instant::now();
+    let url = format!("/api/v1/workspaces/{ws}/agent-plugins");
+    let partial = format!("{url}?partial=true");
+    let (a, b, c) = tokio::join!(
+        request(&state, Method::GET, &url, None),
+        request(&state, Method::GET, &url, None),
+        request(&state, Method::GET, &partial, None),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(900),
+        "the stale answer did not wait for the 1 s probe: {:?}",
+        started.elapsed()
+    );
+    for (status, body) in [&a, &b, &c] {
+        assert_eq!(*status, StatusCode::OK);
+        assert_eq!(body["agents"][0]["plugins"][0]["id"], "run-1@m", "{body}");
+        assert_eq!(body["agents"][0]["refreshing"], true, "{body}");
+    }
+    // A partial reader asks again, naming what it shows, while anything is
+    // refreshing (each ask answers when something it shows changed).
+    let mut next = c.1.clone();
+    for _ in 0..10 {
+        if next["agents"][0].get("refreshing").is_none() {
+            break;
+        }
+        let shown: Vec<String> = next["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| format!("{}:{}", a["agent"].as_str().unwrap(), a["seq"]))
+            .collect();
+        let have = format!("{partial}&have={}", shown.join(","));
+        next = request(&state, Method::GET, &have, None).await.1;
+    }
+    assert_eq!(next["agents"][0]["plugins"][0]["id"], "run-2@m", "{next}");
+    assert!(next["agents"][0].get("refreshing").is_none(), "{next}");
+    assert_eq!(list_runs(&root), 2, "three readers joined one probe");
+}
+
+/// A real change (an install, a trust write) drops the answers: nothing
+/// from before it is served, stale or not.
+#[tokio::test]
+async fn invalidation_drops_the_stale_answer() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-swr-invalidate").await;
+    let root = root_of(&state, &ws);
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "0")),
+        Some("test"),
+    );
+    assert_eq!(claude_rows(&state, &ws).await[0]["id"], "run-1@m");
+    state
+        .probes
+        .age_for_tests(std::time::Duration::from_secs(120));
+    state.probes.changed();
+    assert_eq!(
+        claude_rows(&state, &ws).await[0]["id"],
+        "run-2@m",
+        "the read after an install waits for the agent's new answer"
+    );
+}
+
+/// `partial=true` answers as agents finish: a slow agent is `pending` while
+/// the others are shown, the next ask (naming what is shown) brings it, and
+/// one naming everything is answered at once with nothing pending.
+#[tokio::test]
+async fn partial_answers_fill_in_as_agents_finish() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-partial").await;
+    let root = root_of(&state, &ws);
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "1")),
+        Some("test"),
+    );
+    let cursor = fake_cli(&root, "cursor-agent", "#!/bin/bash\nexit 0\n");
+    preset_agent(&state, AgentKind::Cursor, Ok(cursor), Some("test"));
+    let url = format!("/api/v1/workspaces/{ws}/agent-plugins?partial=true");
+    let started = std::time::Instant::now();
+    let (status, first) = request(&state, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(900),
+        "the first answer did not wait for claude"
+    );
+    assert_eq!(first["agents"][0]["pending"], true, "{first}");
+    assert!(
+        first["agents"][0]["error"].is_null(),
+        "a partial reader is not told to check again: {first}"
+    );
+    let mut answer = first;
+    let mut asks = 0;
+    while answer["agents"][0]["pending"] == true {
+        asks += 1;
+        assert!(asks < 10, "claude never landed: {answer}");
+        let have: Vec<String> = answer["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a.get("pending").is_none())
+            .map(|a| format!("{}:{}", a["agent"].as_str().unwrap(), a["seq"]))
+            .collect();
+        let (_, next) = request(
+            &state,
+            Method::GET,
+            &format!("{url}&have={}", have.join(",")),
+            None,
+        )
+        .await;
+        answer = next;
+    }
+    assert_eq!(
+        answer["agents"][0]["plugins"][0]["id"], "run-1@m",
+        "{answer}"
+    );
+    assert_eq!(answer["agents"][4]["agent"], "cursor");
+    assert_eq!(answer["agents"][4]["available"], true);
+    let have: Vec<String> = answer["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| format!("{}:{}", a["agent"].as_str().unwrap(), a["seq"]))
+        .collect();
+    let started = std::time::Instant::now();
+    let (_, settled) = request(
+        &state,
+        Method::GET,
+        &format!("{url}&have={}", have.join(",")),
+        None,
+    )
+    .await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    for agent in settled["agents"].as_array().unwrap() {
+        assert!(
+            agent.get("pending").is_none() && agent.get("refreshing").is_none(),
+            "{settled}"
+        );
+    }
+    assert_eq!(list_runs(&root), 1, "every ask joined one claude probe");
+}
+
+/// Claude's plugin rows once its answer is settled: partial asks naming
+/// what was shown, each held by the daemon until an answer lands (its
+/// `landed` notification), until claude is neither pending nor refreshing.
+async fn settled_claude_rows(state: &Arc<AppState>, ws: &str) -> Vec<serde_json::Value> {
+    let url = format!("/api/v1/workspaces/{ws}/agent-plugins?partial=true");
+    let (_, mut body) = request(state, Method::GET, &url, None).await;
+    for _ in 0..40 {
+        let claude = &body["agents"][0];
+        if claude.get("pending").is_none() && claude.get("refreshing").is_none() {
+            return claude["plugins"].as_array().unwrap().clone();
+        }
+        let have: Vec<String> = body["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a.get("pending").is_none())
+            .map(|a| format!("{}:{}", a["agent"].as_str().unwrap(), a["seq"]))
+            .collect();
+        body = request(
+            state,
+            Method::GET,
+            &format!("{url}&have={}", have.join(",")),
+            None,
+        )
+        .await
+        .1;
+    }
+    panic!("claude never settled: {body}");
+}
+
+/// A probe reuses its environment while the prelude is unchanged; saving an
+/// edited prelude drops the answers, so the very next read asks again under
+/// it — no re-check, no waiting out the freshness window.
+#[tokio::test]
+async fn a_prelude_change_reaches_the_next_probe() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-env-reuse").await;
+    let root = root_of(&state, &ws);
+    let runs = root.join("prelude-runs");
+    let prelude = |mark: &str| {
+        serde_json::json!({"host": {"text": format!(
+            "export PROBE_MARK={mark}\necho run >> '{}'\n",
+            runs.display()
+        )}})
+    };
+    put_environment(&state, prelude("one")).await;
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "0")),
+        Some("test"),
+    );
+    let list_env = || std::fs::read_to_string(root.join("list-env")).unwrap();
+    assert_eq!(claude_rows(&state, &ws).await[0]["id"], "run-1@m");
+    assert_eq!(list_env(), "one\n");
+    // Another probe under the same prelude: the capture is reused.
+    state
+        .probes
+        .age_for_tests(std::time::Duration::from_secs(120));
+    assert_eq!(settled_claude_rows(&state, &ws).await[0]["id"], "run-2@m");
+    assert_eq!(
+        prelude_runs(&root),
+        1,
+        "an unchanged prelude is not run again"
+    );
+    // An edit lands while the answer is still fresh: the next read waits
+    // for the agent's answer under the edited prelude.
+    put_environment(&state, prelude("two")).await;
+    assert_eq!(claude_rows(&state, &ws).await[0]["id"], "run-3@m");
+    assert_eq!(list_env(), "two\n");
+    assert_eq!(prelude_runs(&root), 2, "the edited prelude ran once");
+}
+
+#[tokio::test]
+async fn both_probes_get_the_workspace_prelude_and_cwd() {
     let state = test_state();
     let ws = make_workspace(&state, "probe-prelude-scopes").await;
     let root = root_of(&state, &ws);
@@ -540,13 +822,17 @@ async fn codex_probe_gets_the_workspace_prelude_and_claude_the_host_alone() {
         }),
     )
     .await;
+    // Outside the workspace, so its cwd can't pass for the binary's folder.
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
     let claude = fake_cli(
-        &root,
+        &bin_dir,
         "claude",
         r#"#!/bin/bash
-cd -- "${0%/*}" || exit 1
+here=$PWD
+cd -- "${0%/*}/.." || exit 1
 case "$2" in
-    list) printf '%s|%s\n' "${PROBE_MARK:-}" "${WS_MARK:-}" > claude-env; printf '[]\n';;
+    list) printf '%s|%s|%s\n' "${PROBE_MARK:-}" "${WS_MARK:-}" "$here" > claude-env; printf '[]\n';;
 esac
 "#,
     );
@@ -575,10 +861,12 @@ done
     assert!(body["agents"][1]["error"].is_null(), "{body}");
     let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
     assert_eq!(read("codex-env"), "host|workspace\n");
+    // claude's plugin list depends on its cwd (project and local scopes):
+    // asked in the workspace, under the workspace's prelude too.
+    let canonical = std::fs::canonicalize(&root).unwrap();
     assert_eq!(
         read("claude-env"),
-        "host|\n",
-        "claude's answer is host-wide"
+        format!("host|workspace|{}\n", canonical.display()),
     );
 }
 
@@ -673,6 +961,45 @@ esac
     );
     assert!(!connections.to_string().contains("private.invalid"));
     assert!(!connections.to_string().contains("secret"));
+}
+
+/// A failed `claude plugin list` (no plugin skills) and a codex that never
+/// answered (no codex skills) are said in fixed words, never read as "no
+/// skills" and never as the CLI's own stderr.
+#[tokio::test]
+async fn skills_say_which_agent_could_not_list() {
+    let state = test_state();
+    let ws = make_workspace(&state, "skills-probe-failures").await;
+    let root = root_of(&state, &ws);
+    for kind in [AgentKind::Antigravity, AgentKind::Grok, AgentKind::Cursor] {
+        preset_agent(&state, kind, Err("not installed".into()), None);
+    }
+    let claude = fake_cli(
+        &root,
+        "claude",
+        "#!/bin/bash\necho 'token=secret-stderr' >&2\nexit 1\n",
+    );
+    let codex = fake_cli(&root, "codex", "#!/bin/bash\nexit 3\n");
+    preset_agent(&state, AgentKind::Claude, Ok(claude), Some("test"));
+    preset_agent(&state, AgentKind::Codex, Ok(codex), Some("test"));
+    let url = format!("/api/v1/workspaces/{ws}/skills");
+    let (status, body) = request(&state, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let errors = body["errors"].as_array().unwrap();
+    let said = |agent: &str| {
+        errors
+            .iter()
+            .find(|e| e["agent"] == agent)
+            .and_then(|e| e["message"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        said("claude").contains("couldn't list its plugins"),
+        "{body}"
+    );
+    assert!(said("codex").contains("couldn't list its skills"), "{body}");
+    assert!(!body.to_string().contains("secret"), "{body}");
 }
 
 #[tokio::test]
@@ -788,4 +1115,44 @@ async fn native_extension_action_preserves_arguments_and_invalidates_inventory()
     );
     assert!(!root.join("should-not-exist").exists());
     state.sessions.kill(sid).ok();
+}
+
+/// A re-check while a probe waits at the gate: the waiting probe stops when
+/// it gets the gate (its answer could never land), so the CLI runs ONCE,
+/// for the re-check, and the abandoned flight gives its gate slot back.
+#[tokio::test]
+async fn a_refresh_supersedes_a_queued_probe_without_running_it() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-superseded").await;
+    let root = root_of(&state, &ws);
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "0")),
+        Some("test"),
+    );
+    let url = format!("/api/v1/workspaces/{ws}/agent-plugins?partial=true");
+    let held = state.probes.hold_gate_for_tests().await;
+    // Cold: claude's probe starts and queues behind the held gate.
+    let (_, first) = request(&state, Method::GET, &url, None).await;
+    assert_eq!(first["agents"][0]["pending"], true, "{first}");
+    // The re-check (answered as the unavailable agents land again).
+    let (status, _) = request(&state, Method::GET, &format!("{url}&refresh=true"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_runs(&root), 0, "nothing ran while the gate was held");
+    drop(held);
+    let rows = settled_claude_rows(&state, &ws).await;
+    assert_eq!(rows[0]["id"], "run-1@m");
+    assert_eq!(
+        list_runs(&root),
+        1,
+        "the superseded probe never ran its CLI"
+    );
+    // Both flights are over: every slot of the gate is free again.
+    let free = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.probes.hold_gate_for_tests(),
+    )
+    .await;
+    assert!(free.is_ok(), "a gate slot was never given back");
 }

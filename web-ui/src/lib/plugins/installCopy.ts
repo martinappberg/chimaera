@@ -1,8 +1,8 @@
 /**
  * The words on a plugin card, shared by the card and the attach sheet's
  * install step (one flow, one wording): the Install button's version and
- * tooltip, the state beside the switch, the "Here" line, the outcome lines,
- * the quiet "checked 2 hours ago", and when Reinstall applies. Pure;
+ * tooltip, the opened card's meta line, the install outcome, the quiet "checked 2 hours ago", and when Reinstall
+ * applies. Pure;
  * `installCopy.test.ts`.
  */
 import type { ActivityEntry, PluginChange, TrustAsk, WorkspacePlugin } from "./store";
@@ -21,7 +21,7 @@ export function pinnedVersion(p: WorkspacePlugin): string {
 /** The Install button's tooltip for a first-party plugin not installed yet. */
 export function installTitle(p: WorkspacePlugin): string {
   const from = p.repo !== null ? `github.com/${p.repo}` : "its release";
-  return `Downloads it from ${from} into this host's ~/.chimaera/plugins. It does nothing until you switch it on in a workspace.`;
+  return `Downloads it from ${from} into this host's ~/.chimaera/plugins`;
 }
 
 /** A download's size as a person reads it: "≈ 130 KB", "≈ 1.2 MB" — with
@@ -33,12 +33,29 @@ export function approxSize(bytes: number): string {
   return `≈${nb}${mb < 10 ? mb.toFixed(1).replace(/\.0$/, "") : Math.round(mb)}${nb}MB`;
 }
 
-/** The line under a card opened before install: where Install downloads
- *  from (and how much, when the daemon knows), and that it stays off. */
-export function installLine(repo: string | null, wasmBytes: number | null): string {
-  const from = repo !== null ? `github.com/${repo}` : "its release";
-  const size = wasmBytes !== null ? ` (${approxSize(wasmBytes)})` : "";
-  return `Installing downloads it from ${from}${size} into this host's ~/.chimaera/plugins. It does nothing until you switch it on in a workspace.`;
+/** The opened card's last line, quiet: `0.2.4 · verified by Chimaera ·
+ *  github.com/owner/repo · ≈ 8 MB` — the version, "verified by Chimaera"
+ *  for a curated plugin, "local build", where it comes from (`url` for the
+ *  link) and the download's size only when the daemon knows it. */
+export function metaLine(
+  p: Pick<WorkspacePlugin, "version" | "repo" | "local_path" | "first_party">,
+  wasmBytes: number | null,
+): {
+  version: string;
+  verified: boolean;
+  local: boolean;
+  repo: { label: string; url: string } | null;
+  size: string | null;
+} {
+  return {
+    version: p.version,
+    // The positive fact, said once in words (the head marks only a plugin
+    // outside the curated list).
+    verified: p.first_party,
+    local: p.local_path !== null,
+    repo: p.repo !== null ? { label: `github.com/${p.repo}`, url: `https://github.com/${p.repo}` } : null,
+    size: wasmBytes !== null ? approxSize(wasmBytes) : null,
+  };
 }
 
 /** "installed Agent notes 0.1.1". */
@@ -46,20 +63,6 @@ export function installedOutcome(c: PluginChange, fallbackName: string): Outcome
   const raw = (c.plugin as { name?: unknown } | null | undefined)?.name;
   const name = typeof raw === "string" && raw !== "" ? raw : fallbackName;
   return { text: `installed ${name}${c.version ? ` ${c.version}` : ""}` };
-}
-
-/** "updated to 0.1.1". */
-export function updatedOutcome(c: PluginChange): Outcome {
-  return { text: `updated to ${c.version ?? ""}` };
-}
-
-/** The words beside the switch: what the switch means in THIS workspace. */
-export function stateWords(p: WorkspacePlugin): string {
-  if (p.hold?.kind === "untrusted") return "waiting for your trust";
-  if (p.hold !== null) return "off on this host";
-  if (p.active) return "active here";
-  if (p.on) return "on · not set up here yet";
-  return "off";
 }
 
 /** The folder or file a plugin's footprint names, as a person would say
@@ -81,25 +84,6 @@ export function footprints(p: WorkspacePlugin): string[] {
 }
 
 const plural = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : "s"}`;
-
-/** The card's "Here" line: what the plugin found in this workspace, only
- *  when that means something — `kind` says which way the line reads (the
- *  card adds "Set it up" to `setup`). A plugin with no footprint (it is
- *  always present) has none. */
-export function hereLine(
-  p: WorkspacePlugin,
-  counts: { findings: number; decisions: number } | null,
-): { text: string; kind: "using" | "found" | "setup" } | null {
-  const where = footprint(p);
-  if (where === null) return null;
-  if (p.active) {
-    const tail = counts !== null ? ` · ${plural(counts.findings, "finding")} · ${plural(counts.decisions, "decision")}` : "";
-    return { text: `using ${where} in this workspace${tail}`, kind: "using" };
-  }
-  if (p.detected) return { text: `found ${where} in this workspace — switch it on to use it`, kind: "found" };
-  if (p.on && p.setup !== null) return { text: "not set up in this workspace yet", kind: "setup" };
-  return null;
-}
 
 /** "checked just now" · "checked 5 minutes ago" · "checked 2 hours ago". */
 export function checkedWords(checkedMs: number, nowMs: number): string {
@@ -153,9 +137,20 @@ export function trustAskFor(p: WorkspacePlugin): TrustAsk {
     can: p.can,
     grown: null,
     from_version: null,
-    confirm: p.tier === "privileged" ? p.name : null,
+    // A curated copy (the lock's id, released from the lock's repository):
+    // the daemon asks for a click, never the typed name.
+    confirm: p.tier === "privileged" && !curatedCopy(p) ? p.name : null,
+    curated: curatedCopy(p),
+    checked_version: curatedCopy(p) ? p.pinned_version : null,
   };
 }
+
+/** An installed copy of a curated plugin from its own repository (the
+ *  daemon sends `pinned_version` only for those). */
+function curatedCopy(p: WorkspacePlugin): boolean {
+  return p.pinned_version !== null && p.local_path === null && p.repo !== null;
+}
+
 
 /** The card's callout for a plugin that can't run on this host: why, in
  *  plain words, and the one thing the user can do about it (if any). */
@@ -190,6 +185,16 @@ export function trustWords(ask: TrustAsk, mode: "install" | "update" | "trust"):
           ? `${who} would also do things ${ask.from_version} doesn't. ${ask.from_version} keeps running until you decide.`
           : `${who} would also do things the version you have doesn't. It keeps running until you decide.`,
       confirm: "Allow update",
+    };
+  }
+  if (ask.curated) {
+    // The daemon's versions, named, never compared here (the map's rule).
+    const checked = ask.checked_version;
+    const which = checked === null ? "another version" : checked;
+    return {
+      title: `Trust ${ask.name}?`,
+      lead: `${who} is from Chimaera's curated list; the maintainers checked ${which}, not this one.`,
+      confirm: mode === "install" ? "Trust and install" : mode === "update" ? "Trust and update" : "Trust it",
     };
   }
   return {

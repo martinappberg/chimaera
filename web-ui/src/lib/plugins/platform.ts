@@ -726,21 +726,6 @@ export function progressWords(p: ToolState["progress"]): { text: string; fractio
   return { text: stage, fraction: null };
 }
 
-/** A tool's one line before install: "TeX Live 2026.09 · 152 MB from
- *  github.com", or that this host has no build of it. A data tool's packs,
- *  each its own ("Icon packs: Lucide 1.83.0 · 768 KB from example.org;
- *  Tabler 3.31 · 2.1 MB from example.org"), are for every computer. */
-export function downloadWords(t: ToolDecl): string {
-  const one = (name: string, version: string, d: ToolDecl["download"]): string => {
-    if (d === null) return `${name} ${version}`;
-    const size = d.size !== null ? ` · ${sizeWords(d.size)}` : "";
-    return `${name} ${version}${size} from ${d.host}`;
-  };
-  if (t.kind === "data") return `${t.name}: ${t.packs.map((p) => one(p.name, p.version, p.download)).join("; ")}`;
-  if (t.download === null) return `${t.name} ${t.version} · no build for this computer`;
-  return one(t.name, t.version, t.download);
-}
-
 /** "about 12 MB": a download's size rounded up to whole megabytes (10^6
  *  bytes, as the daemon counts them in a data pack's Can line), at least 1. */
 export function aboutMegabytes(bytes: number): string {

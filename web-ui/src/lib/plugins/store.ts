@@ -5,7 +5,9 @@
  *   PUT  /workspaces/{id}/plugins/{pid}          {on}
  *   GET  /workspaces/{id}/agent-plugins          what each agent CLI reports (installed, hooks)
  *   GET  /workspaces/{id}/skills                 every skill each agent can use here
- *   POST /workspaces/{id}/plugins/{pid}/install  {agent} → a visible terminal session
+ *   POST /workspaces/{id}/plugins/{pid}/install  {agent, agent_plugin_id, update?, background: true} → {job}
+ *                                                (an older daemon: a visible terminal session, {session_id})
+ *   POST /agent-plugin-installs/{agent}/{job}/ack  a finished background install, seen
  *   POST /workspaces/{id}/plugins/{pid}/setup    {agent} → a chat session with the setup prompt
  *   POST /workspaces/{id}/plugins/{pid}/trust-hooks {hooks:[{key,hash}]}
  *   POST /plugins/install {github, version?}      install a plugin from its GitHub release
@@ -37,6 +39,7 @@ import { derived, get, writable, type Readable } from "svelte/store";
 import { api, ApiError } from "../net/api";
 import { refreshKnowledge } from "../workspace/knowledge";
 import { normalizePlatform, type PlatformTables } from "./platform";
+import { probeMarks, probeQuery, type ProbeMarks } from "./probeFollow";
 import { agentProductName } from "../shared/agentNames";
 
 /** Stable provider identity; extension surfaces never default unknown IDs to Codex. */
@@ -105,8 +108,15 @@ export interface TrustAsk {
   /** An update: what it would do beyond `from_version` (null otherwise). */
   grown: CanLine[] | null;
   from_version: string | null;
-  /** For a plugin that runs programs, the name the user types to confirm. */
+  /** For a plugin that runs programs, the name the user types to confirm
+   *  (null for a curated one: a click confirms it). */
   confirm: string | null;
+  /** The id is in Chimaera's curated list and this release comes from its
+   *  repository: a version other than the one the maintainers checked.
+   *  False from a daemon that doesn't say. */
+  curated: boolean;
+  /** The version the maintainers checked (the pin), when curated. */
+  checked_version: string | null;
 }
 
 /** This host's plugin policy: the Unverified Plugins setting and an
@@ -261,7 +271,9 @@ export interface AgentHook {
   hash: string;
 }
 
-export interface AgentPluginsEntry {
+/** Each agent's section also carries the daemon's `ProbeMarks` (`seq`,
+ *  `pending`, `refreshing`) when it answered a partial read. */
+export interface AgentPluginsEntry extends ProbeMarks {
   agent: AgentId | string;
   available: boolean;
   version?: string;
@@ -273,13 +285,36 @@ export interface AgentPluginsEntry {
   hooks?: AgentHook[];
 }
 
+/** A background agent-plugin install or update (`plugins/agent_install.rs`):
+ *  listed in the agent-plugins report while it runs and, once finished,
+ *  until acknowledged, replaced or half an hour old. `output` is a failed
+ *  run's captured tail, plain text. */
+export interface AgentInstallJob {
+  id: string;
+  agent: string;
+  plugin: string;
+  workspace_id: string;
+  agent_plugin_id: string;
+  mode: "install" | "update";
+  phase: "running" | "done" | "failed" | "cancelled";
+  message: string;
+  output: string | null;
+  truncated: boolean;
+  exit_status: number | null;
+  started_ms: number;
+  ended_ms: number | null;
+}
+
 export interface AgentPlugins {
   schema: number;
   host: string;
   agents: AgentPluginsEntry[];
+  /** Background installs (an older daemon: none). */
+  installs?: AgentInstallJob[];
 }
 
-export type SkillSource = "project" | "plugin" | "user" | "builtin" | "system";
+/** `account`: synced to this host from the user's claude.ai account. */
+export type SkillSource = "project" | "plugin" | "user" | "account" | "builtin" | "system";
 export type SkillState = "available" | "off" | "absent";
 
 export interface SkillAgentState {
@@ -301,7 +336,7 @@ export interface Skill {
 export interface SkillsReport {
   schema: number;
   host: string;
-  agents: Record<string, { available: boolean; version?: string; live?: boolean }>;
+  agents: Record<string, { available: boolean; version?: string; live?: boolean } & ProbeMarks>;
   skills: Skill[];
   errors: { agent: string; path?: string; message: string }[];
 }
@@ -348,6 +383,8 @@ export function normalizeTrustAsk(raw: unknown): TrustAsk | null {
     grown: t.grown === null || t.grown === undefined ? null : canLines(t.grown),
     from_version: str(t.from_version),
     confirm: str(t.confirm),
+    curated: t.curated === true,
+    checked_version: t.curated === true ? str(t.checked_version) : null,
   };
 }
 
@@ -471,23 +508,114 @@ export async function putWorkspacePlugin(
   );
 }
 
-export async function fetchAgentPlugins(workspaceId: string, refresh = false): Promise<AgentPlugins> {
-  const body = await json<AgentPlugins>(await api(`${ws(workspaceId)}/agent-plugins${refresh ? "?refresh=true" : ""}`));
-  return {
+/** The daemon asks the agents' own CLIs (bounded on its side); a read
+ *  that hangs past this gives up, so a view never stays "loading". */
+const AGENT_PROBE_TIMEOUT_MS = 65_000;
+
+/** With `have` (null on a chain's first read), one read of a partial chain
+ *  (`probeFollow.ts`) naming the answers already shown; without it, the
+ *  whole report at once (the attach sheet's read). */
+export async function fetchAgentPlugins(workspaceId: string, refresh = false, have?: string | null): Promise<AgentPlugins> {
+  const body = await json<AgentPlugins>(
+    await api(`${ws(workspaceId)}/agent-plugins${probeQuery(refresh, have)}`, { signal: AbortSignal.timeout(AGENT_PROBE_TIMEOUT_MS) }),
+  );
+  const report = {
     schema: body.schema ?? 1,
     host: typeof body.host === "string" ? body.host : "",
     agents: arr<AgentPluginsEntry>(body.agents).map((a) => ({
       ...a,
+      pending: undefined,
+      refreshing: undefined,
+      seq: undefined,
+      ...probeMarks(a),
       available: a.available === true,
       plugins: arr<AgentPlugin>(a.plugins),
       hooks: a.hooks === undefined ? undefined : arr<AgentHook>(a.hooks),
     })),
+    installs: arr<unknown>((body as { installs?: unknown }).installs)
+      .map(normalizeInstallJob)
+      .filter((j): j is AgentInstallJob => j !== null),
+  };
+  // The report is the truth for its daemon's jobs: whoever fetched it.
+  noteInstallJobs(workspaceId, report.installs ?? []);
+  return report;
+}
+
+const installJobsStore = writable<ReadonlyMap<string, readonly AgentInstallJob[]>>(new Map());
+/** Each workspace's background installs as its daemon last reported them
+ *  (the agent-plugins report, or an install's answer since). */
+export const agentInstallJobs: Readable<ReadonlyMap<string, readonly AgentInstallJob[]>> = installJobsStore;
+
+/** When this window started a job (its POST's answer), by job id. */
+const seededAt = new Map<string, number>();
+/** A report asked before a job started can arrive after its answer: a job
+ *  this window started this recently, missing from a report, is kept. */
+const SEED_GRACE_MS = 15_000;
+
+export function mergeReportedJobs(
+  known: readonly AgentInstallJob[],
+  reported: readonly AgentInstallJob[],
+  seeded: ReadonlyMap<string, number>,
+  now: number,
+): AgentInstallJob[] {
+  const kept = known.filter(
+    (j) => j.phase === "running" && now - (seeded.get(j.id) ?? -Infinity) < SEED_GRACE_MS && !reported.some((r) => r.agent === j.agent),
+  );
+  return [...reported, ...kept];
+}
+
+function noteInstallJobs(workspaceId: string, jobs: readonly AgentInstallJob[]): void {
+  const now = Date.now();
+  for (const [id, at] of seededAt) if (now - at >= SEED_GRACE_MS) seededAt.delete(id);
+  installJobsStore.update((m) => new Map(m).set(workspaceId, mergeReportedJobs(m.get(workspaceId) ?? [], jobs, seededAt, now)));
+}
+
+/** An install's answer: its job replaces that agent's (one per agent). */
+function noteInstallJob(workspaceId: string, job: AgentInstallJob): void {
+  seededAt.set(job.id, Date.now());
+  installJobsStore.update((m) => {
+    const others = (m.get(workspaceId) ?? []).filter((j) => j.agent !== job.agent);
+    return new Map(m).set(workspaceId, [...others, job]);
+  });
+}
+
+const JOB_PHASES = ["running", "done", "failed", "cancelled"] as const;
+
+/** A job from the wire, checked: null when it isn't one. */
+export function normalizeInstallJob(raw: unknown): AgentInstallJob | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const j = raw as Record<string, unknown>;
+  const phase = JOB_PHASES.find((p) => p === j.phase);
+  if (typeof j.id !== "string" || typeof j.agent !== "string" || typeof j.plugin !== "string" || typeof j.agent_plugin_id !== "string" || phase === undefined) {
+    return null;
+  }
+  return {
+    id: j.id,
+    agent: j.agent,
+    plugin: j.plugin,
+    workspace_id: typeof j.workspace_id === "string" ? j.workspace_id : "",
+    agent_plugin_id: j.agent_plugin_id,
+    mode: j.mode === "update" ? "update" : "install",
+    phase,
+    message: typeof j.message === "string" ? j.message : "",
+    output: typeof j.output === "string" ? j.output : null,
+    truncated: j.truncated === true,
+    exit_status: typeof j.exit_status === "number" ? j.exit_status : null,
+    started_ms: typeof j.started_ms === "number" ? j.started_ms : 0,
+    ended_ms: typeof j.ended_ms === "number" ? j.ended_ms : null,
   };
 }
 
-export async function fetchSkills(workspaceId: string, refresh = false): Promise<SkillsReport> {
-  const body = await json<SkillsReport>(await api(`${ws(workspaceId)}/skills${refresh ? "?refresh=true" : ""}`));
-  const agents = (body.agents ?? {}) as Partial<SkillsReport["agents"]>;
+export async function fetchSkills(workspaceId: string, refresh = false, have?: string | null): Promise<SkillsReport> {
+  const body = await json<SkillsReport>(
+    await api(`${ws(workspaceId)}/skills${probeQuery(refresh, have)}`, { signal: AbortSignal.timeout(AGENT_PROBE_TIMEOUT_MS) }),
+  );
+  const raw = (body.agents ?? {}) as Partial<SkillsReport["agents"]>;
+  const agents: Partial<SkillsReport["agents"]> = {};
+  for (const [id, a] of Object.entries(raw)) {
+    if (a === undefined) continue;
+    agents[id] = { ...a, pending: undefined, refreshing: undefined, seq: undefined, ...probeMarks(a) };
+  }
   return {
     schema: body.schema ?? 1,
     host: typeof body.host === "string" ? body.host : "",
@@ -495,7 +623,7 @@ export async function fetchSkills(workspaceId: string, refresh = false): Promise
       claude: { available: false, live: false, ...(agents.claude ?? {}) },
       codex: { available: false, ...(agents.codex ?? {}) },
       ...agents,
-    },
+    } as SkillsReport["agents"],
     skills: arr<Skill>(body.skills).map((s) => ({
       ...s,
       paths: s.paths ?? {},
@@ -509,32 +637,42 @@ export async function fetchSkills(workspaceId: string, refresh = false): Promise
   };
 }
 
-/** Keep the handoff from the card or setup sheet after its terminal opens.
- *  One pending continuation, scoped to the workspace that requested it. */
-export const agentInstallContinuation = writable<{
-  workspaceId: string; pluginId: string; agent: AgentId; agentPluginId: string;
-  /** The agent's update of an installed copy, not an install. */
-  update?: boolean;
-} | null>(null);
-
 /** The agent's own install of its plugin (or, with `update`, its update of
- *  the installed copy) in a visible terminal; answers that terminal's id. */
+ *  the installed copy), asked for as a background job. A daemon that runs
+ *  it so answers the job; an older one (and an agent whose installs are its
+ *  own terminal actions) answers the visible terminal it opened instead. */
 export async function installPlugin(
   workspaceId: string,
   pluginId: string,
   agent: AgentId,
   agentPluginId: string,
   update = false,
-): Promise<{ session_id: string }> {
-  const result = await json<{ session_id: string }>(
+): Promise<{ job: AgentInstallJob | null; session_id: string | null }> {
+  const result = await json<{ job?: unknown; session_id?: unknown }>(
     await api(`${ws(workspaceId)}/plugins/${encodeURIComponent(pluginId)}/install`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update ? { agent, agent_plugin_id: agentPluginId, update: true } : { agent, agent_plugin_id: agentPluginId }),
+      body: JSON.stringify({ agent, agent_plugin_id: agentPluginId, update, background: true }),
     }),
   );
-  agentInstallContinuation.set({ workspaceId, pluginId, agent, agentPluginId, update });
-  return result;
+  const job = normalizeInstallJob(result.job);
+  if (job !== null) noteInstallJob(workspaceId, job);
+  return { job, session_id: typeof result.session_id === "string" ? result.session_id : null };
+}
+
+/** The user has seen a finished background install: it leaves the report. */
+/** Stop one running background install (`DELETE /agent-plugin-installs/
+ *  {agent}/{job}`): only that job, never a newer one. Gone (404: finished,
+ *  expired, or a daemon without the route) is nothing to do; its end
+ *  arrives with the next agent-plugins report. */
+export async function cancelInstall(agent: string, jobId: string): Promise<void> {
+  const res = await api(`/agent-plugin-installs/${encodeURIComponent(agent)}/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) await json(res);
+}
+
+export async function acknowledgeInstall(agent: string, jobId: string): Promise<void> {
+  const res = await api(`/agent-plugin-installs/${encodeURIComponent(agent)}/${encodeURIComponent(jobId)}/ack`, { method: "POST" });
+  if (!res.ok && res.status !== 404) await json(res);
 }
 
 export async function setupPlugin(
@@ -881,6 +1019,22 @@ export async function setWorkspacePluginOn(pluginId: string, on: boolean): Promi
   // A knowledge provider switched on/off changes what Knowledge (and the
   // dashboard's Where things stand) holds — don't wait for a Timeline nudge.
   refreshKnowledge();
+}
+
+/** After an Install from a workspace's Extensions tab: switch the plugin on
+ *  here through the switch's own path — unless switching it on needs the
+ *  user first (its setup, their trust, a hold or a fault), when it stays
+ *  off as installed. Never opens a prompt: a trust question leaves it off.
+ *  Any other refusal is thrown (the install itself still stands). */
+export async function switchOnAfterInstall(pluginId: string): Promise<void> {
+  const x = get(pluginsStore)?.plugins.find((q) => q.id === pluginId);
+  if (currentWs === null || x === undefined || !x.installed || x.on) return;
+  if (x.hold !== null || x.fault !== null || (x.setup !== null && !x.detected)) return;
+  try {
+    await setWorkspacePluginOn(pluginId, true);
+  } catch (e) {
+    if (!(e instanceof TrustNeeded)) throw e;
+  }
 }
 
 // ---- the attach sheet request ------------------------------------------------

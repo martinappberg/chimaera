@@ -4,26 +4,32 @@
    * (design §6.2): 0 install the plugin itself when it isn't on this host
    * yet (the card's Install x.y.z flow), 1 the agent plugins it requires or
    * recommends, for the agents installed here (requirementsModel.ts — the
-   * CLIs' own installs, in a visible terminal; a recommendation reads as
-   * optional), 2 trust codex's hooks right here (§6.6 — each hook in plain
+   * CLIs' own installs, run by the daemon in the background with progress
+   * on the row; a recommendation reads as optional), 2 trust codex's hooks right here (§6.6 — each hook in plain
    * words, hash-pinned, never automated), 3 set up this workspace (the
    * plugin's own setup prompt sent to a new agent session of the user's
    * choosing — their click, their billing). Completing also switches the
-   * plugin ON for the workspace. Re-checks every time it opens.
+   * plugin ON for the workspace. Re-checks every time it opens: the daemon's
+   * cached answer at once, then its revalidation as it lands; the primary
+   * action waits for that before it writes anything.
    */
   import { onMount } from "svelte";
+  import { pageVisible } from "../shared/visibility";
+  import { followProbe, stillComing } from "./probeFollow";
   import { ApiError } from "../net/api";
   import { focusOnMount } from "../shared/focusOnMount";
   import { modalFocus } from "../shared/modalFocus";
   import { refreshKnowledge } from "../workspace/knowledge";
   import { footprint, footprints, installedOutcome, installTitle, pinnedVersion, type Outcome } from "./installCopy";
+  import { agentInstalls, dismissAgentInstall, installCommandTitle, installState, runAgentInstall } from "./agentInstall";
+  import InstallFailure from "./InstallFailure.svelte";
+  import InstallStop from "./InstallStop.svelte";
   import { agentsForSetup, hooksAwaitingTrust, requirementsModel, sheetText, type AgentsState, type RequirementRow } from "./requirementsModel";
   import {
-    agentInstallContinuation,
+    agentPluginsRevision,
     fetchAgentPlugins,
     fetchWorkspacePlugins,
     installFirstPartyPlugin,
-    installPlugin,
     isMissingRoute,
     putWorkspacePlugin,
     refreshWorkspacePlugins,
@@ -38,7 +44,8 @@
   interface Props {
     wsId: string;
     pluginId: string;
-    /** An install/setup started a session: open it (the caller closes us). */
+    /** Setup (or an older daemon's install terminal) started a session:
+     *  open it (the caller closes us). */
     onOpenSession: (id: string) => void;
     onClose: () => void;
   }
@@ -67,25 +74,51 @@
     return e instanceof Error ? e.message : String(e);
   }
 
-  async function check(): Promise<void> {
+  /** The agents report being followed (`probeFollow.ts`) past its first
+   *  answer, while the daemon still has a newer one coming. */
+  let following: Promise<void> | null = null;
+  let checkSeq = 0;
+
+  /** Read the plugin and the agents' report. `fresh` (Check again, and
+   *  after a write this sheet made) asks past the daemon's cached answers;
+   *  otherwise the cached answer shows at once and, when the daemon is
+   *  revalidating it, the newer one replaces it as it lands. Resolves once
+   *  the plugin and a first answer (or the failure) are in. */
+  async function check(fresh = false): Promise<void> {
+    const mine = ++checkSeq;
     loadError = null;
+    let answered = false;
+    let landed!: () => void;
+    const first = new Promise<void>((resolve) => (landed = resolve));
+    const chain = followProbe({
+      ask: (have, isFirst) => fetchAgentPlugins(wsId, fresh && isFirst, have),
+      agents: (a) => a.agents,
+      onAnswer: (a) => {
+        agentsAvailable = true;
+        agents = a;
+        answered = true;
+        landed();
+      },
+      current: () => mine === checkSeq,
+      shown: () => $pageVisible,
+    }).then(
+      () => undefined,
+      (e: unknown) => {
+        if (mine !== checkSeq) return;
+        agentsAvailable = !(e instanceof ApiError && e.status === 404);
+        if (agentsAvailable) loadError = message(e);
+        // A later ask failing keeps the answer shown, with the error.
+        if (!answered) agents = null;
+      },
+    );
+    following = chain;
+    void chain.finally(() => {
+      if (following === chain) following = null;
+    });
     try {
-      const [wp, ap] = await Promise.all([
-        fetchWorkspacePlugins(wsId),
-        fetchAgentPlugins(wsId, true).then(
-          (a) => {
-            agentsAvailable = true;
-            return a;
-          },
-          (e: unknown) => {
-            agentsAvailable = !(e instanceof ApiError && e.status === 404);
-            if (agentsAvailable) loadError = message(e);
-            return null;
-          },
-        ),
-      ]);
+      const [wp] = await Promise.all([fetchWorkspacePlugins(wsId), Promise.race([first, chain])]);
+      if (mine !== checkSeq) return;
       plugin = wp.plugins.find((p) => p.id === pluginId) ?? null;
-      agents = ap;
       if (plugin === null) loadError = `no plugin “${pluginId}” on this daemon`;
       // Use the same readiness decision as the chooser, including every
       // required add-on and any ambiguous marketplace report. A re-check
@@ -97,10 +130,41 @@
       }
       rechecked = true;
     } catch (e) {
-      loadError = message(e);
+      if (mine === checkSeq) loadError = message(e);
     }
   }
   onMount(() => void check());
+  // Closed: its chain asks no more and writes nothing.
+  $effect(() => () => {
+    checkSeq++;
+  });
+
+  /** What the primary action acts on: the hooks it would trust (by hash),
+   *  whether setup can run and with whom, and whether the plugin is here. */
+  function actingOn(): string {
+    return JSON.stringify([hooks.map((h) => `${h.key}:${h.hash}`), setupAgents, setupBlocked, notInstalled, identityUncertain]);
+  }
+
+  /** Before the primary action: the answer it acts on is current. A cached
+   *  answer the daemon is still revalidating is waited for (asked again if
+   *  its chain stopped), so a click never acts on an hours-old report. */
+  async function upToDate(): Promise<void> {
+    if (following === null && agents !== null && stillComing(agents.agents)) await check();
+    if (following !== null) await following;
+  }
+
+  // An install started or finished (here or in another window): re-check,
+  // so a finished install's row reads from the agent's own report.
+  let seenRevision: number | null = null;
+  $effect(() => {
+    const revision = $agentPluginsRevision;
+    if (seenRevision !== null && revision !== seenRevision) void check(false);
+    seenRevision = revision;
+  });
+
+  function rowInstall(r: RequirementRow) {
+    return installState($agentInstalls, wsId, pluginId, r.agent, r.id);
+  }
 
   /** The agents report's state, in the card's terms. */
   const agentsState = $derived.by((): AgentsState => {
@@ -225,7 +289,7 @@
     try {
       const res = await installFirstPartyPlugin(plugin.id);
       installNote = installedOutcome(res, plugin.name);
-      await check();
+      await check(true);
     } catch (e) {
       installError = isMissingRoute(e) ? "this daemon can't install plugins yet — update chimaera" : message(e);
     } finally {
@@ -233,17 +297,11 @@
     }
   }
 
-  async function install(agent: AgentId, agentPluginId: string, update = false): Promise<void> {
-    busy = `install:${agent}`;
+  /** The one agent-install path (the card's rows use it too): its row shows
+   *  progress and any failure; the sheet stays open. */
+  function install(agent: AgentId, agentPluginId: string, update = false): void {
     error = null;
-    try {
-      const res = await installPlugin(wsId, pluginId, agent, agentPluginId, update);
-      onOpenSession(res.session_id);
-    } catch (e) {
-      const what = update ? "updates" : "installs";
-      error = isMissingRoute(e) ? `this daemon can't run ${what} yet — run ${agent}'s own plugin manager instead` : message(e);
-      busy = null;
-    }
+    void runAgentInstall(wsId, pluginId, agent, agentPluginId, update, onOpenSession);
   }
 
   async function complete(): Promise<void> {
@@ -256,6 +314,15 @@
     error = null;
     skipped = [];
     try {
+      const shown = actingOn();
+      await upToDate();
+      if (actingOn() !== shown) {
+        // The agents' answer changed under the sheet: the user looks at the
+        // new one before anything is written.
+        error = "This changed since it was shown. Look it over, then try again.";
+        busy = null;
+        return;
+      }
       if (needsTrust && trust) {
         // Exactly the {key, hash} pairs the user saw — the daemon writes
         // only those whose current hash still matches.
@@ -269,7 +336,7 @@
           // A hook changed after it was shown: nothing past this step
           // runs on a trust the user didn't give. Re-read the hooks so
           // the list (and the next click) carries their current hashes.
-          await check();
+          await check(true);
           busy = null;
           return;
         }
@@ -279,26 +346,18 @@
       if (needsSetup) {
         const res = await setupPlugin(wsId, pluginId, setupAgent);
         refreshKnowledge();
-        clearContinuation();
         onOpenSession(res.session_id);
         return;
       }
       refreshKnowledge();
-      clearContinuation();
       onClose();
     } catch (e) {
       error = isMissingRoute(e) ? "this daemon can't finish that step yet — update chimaera" : message(e);
       refreshWorkspacePlugins();
       // Steps before the failure may have landed (hooks trusted, switched
       // on): show where things are now, so a retry doesn't redo them.
-      await check();
+      await check(true);
       busy = null;
-    }
-  }
-
-  function clearContinuation(): void {
-    if ($agentInstallContinuation?.workspaceId === wsId && $agentInstallContinuation.pluginId === pluginId) {
-      agentInstallContinuation.set(null);
     }
   }
 
@@ -378,36 +437,38 @@
               {#if rows.length > 0}
                 <div class="arows">
                   {#each rows as r (`${r.kind}:${r.agent}:${r.id}`)}
+                    {@const st = rowInstall(r)}
+                    {@const update = !r.offerInstall && r.action === "update"}
                     <div class="arow">
                       <span class={rowClass(r)} title={r.scope ?? undefined}>{sheetText(r, plugin.provides.knowledge)}</span>
-                      {#if r.offerInstall}
+                      {#if st.state === "failed" && (r.offerInstall || update)}
+                        <InstallFailure
+                          message={st.message}
+                          output={st.output}
+                          disabled={busy !== null}
+                          onRetry={() => install(r.agent as AgentId, r.id, update)}
+                          onDismiss={() => dismissAgentInstall(wsId, pluginId, r.agent, r.id, st)}
+                        />
+                      {:else if r.offerInstall || update}
                         <button
                           class="opt"
-                          disabled={busy !== null}
-                          onclick={() => void install(r.agent as AgentId, r.id)}
-                          title="runs {r.agent}'s own plugin manager in a visible terminal"
+                          disabled={busy !== null || st.state === "busy"}
+                          aria-busy={st.state === "busy"}
+                          onclick={() => install(r.agent as AgentId, r.id, update)}
+                          title={installCommandTitle(r.agent, r.id, update)}
                         >
-                          {busy === `install:${r.agent}` ? "starting…" : `Install for ${r.agent}`}
+                          {st.state === "busy" ? (update ? "Updating…" : "Installing…") : `${update ? "Update" : "Install"} for ${r.agent}`}
                         </button>
-                      {:else if r.action === "update"}
-                        <button
-                          class="opt"
-                          disabled={busy !== null}
-                          onclick={() => void install(r.agent as AgentId, r.id, true)}
-                          title="runs {r.agent}'s own plugin update in a visible terminal"
-                        >
-                          {busy === `install:${r.agent}` ? "starting…" : `Update for ${r.agent}`}
-                        </button>
+                        <InstallStop {st} reserve />
                       {/if}
                     </div>
                   {/each}
                 </div>
               {/if}
-              {#if rows.some((r) => r.offerInstall || r.action === "update")}
-                <div class="smuted">An install or update opens a terminal running the agent's own commands; come back here when it finishes.</div>
-              {/if}
             {/if}
-            {#if loadError !== null}<div class="err">{loadError}</div>{/if}
+            {#if loadError !== null}
+              <div class="err">{loadError} <button class="opt-link" onclick={() => void check(true)}>Check again</button></div>
+            {/if}
           </div>
         </li>
 

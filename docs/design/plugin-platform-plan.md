@@ -224,10 +224,30 @@ The platform's rule:
 - **A sandboxed plugin** keeps today's behaviour: verified at the pinned version, and
   an update from its own repository keeps the badge **when its capability digest is
   unchanged**. A digest that grows asks the user ([below](#an-update-that-asks-for-more)).
-- **A privileged plugin** is verified only at a version the lock pins. Its updates
+- **A privileged plugin** is verified only at a version the lock pins or has pinned
+  (below), byte for byte. Its updates
   reach users through the lock: the plugin's release, then a lock bump, then a
   chimaera release. A user can still install a newer release early, through the trust
   prompt, as an unverified version.
+- **"Verified" means the release the lock pins or has pinned, byte for byte.**
+  `plugins/plugins.history`, embedded like the lock, lists every release the lock pinned
+  before its current pins (id, version, both sha256s); the `plugin-lock` workflow appends
+  the pin each bump replaces, in the bump's own PR, and `scripts/plugin-history.mjs`
+  rebuilds it from the lock's history on main. A first-party copy whose version and both
+  files are one of these, from the lock's repository, intact, stays verified when a newer
+  chimaera pins a later version: the plugin keeps running, the card offers the pinned
+  version (no network check: the lock is embedded) and Update installs it, verified; Use
+  previous back to it, or installing it again, asks nothing. It never covers another
+  release with the same digest. The evidence is in the binary, not on the host: nothing a
+  host writes, loses or rewrites (a withdrawn trust, a corrupt `trust.json`, an older
+  daemon's rewrite) can make a build verified, and a past pin missing from the list only
+  costs the user one click on the trust prompt. Two rules for people who edit these files
+  by hand: a pin replaced by hand needs its `[[pinned]]` entry added in the same change
+  (the workflow only appends for its own bumps), and **taking a release out of the lock
+  does not un-verify it**. A release that was pinned and should no longer run needs an
+  entry in the revocation list ([the kill switch](#the-kill-switch)); deleting its history
+  entry only helps hosts that update chimaera, and a rebuild of the history from git puts
+  it back.
 - **Lock bumps** (the `plugin-lock` workflow): the bump writes the release's own tier
   and digest, read by the daemon's own code (the `chimaera` CLI built from the checkout,
   `chimaera plugin caps --against`; no second reader), and auto-merges only when the
@@ -279,7 +299,12 @@ The platform's rule:
 - **Unverified** plugins (any other repository, a version past a privileged pin, a
   local build without a matching lock entry) install only through a **trust prompt**:
   the source, the version and its sha256, the tier, and the full **Can** list. For a
-  privileged plugin the user types the plugin's name to confirm. The record lands in
+  privileged plugin the user types the plugin's name to confirm — unless the release comes
+  from a curated plugin's own repository (the lock's id and repository, a version the lock
+  doesn't pin): the lock is the maintainers' approval of that plugin, so the prompt says it is
+  newer (or other) than the checked version and a click confirms. The normal flows — Install,
+  Update, Use previous, the workspace switch — never ask for a curated plugin at all; only a
+  release the user seeks out ahead of the pin does. The record lands in
   `~/.chimaera/plugins/trust.json` (small, capped, rewritten atomically):
   `{id, repo, version, caps, granted_ms}`.
 - **The CLI** asks the same question (`chimaera plugin add owner/repo` prints the list
@@ -289,7 +314,8 @@ The platform's rule:
 - **Admin policy.** A host setting, `plugins.allowUnverified` (default `true`), turns
   unverified installs off: the trust prompt is replaced by "This host only allows
   verified plugins". A machine-wide file, `/etc/chimaera/policy.json`, can set the
-  same key plus `allowPrivileged` (`all`, `verified` or `none`) and `blocked` (plugin
+  same key plus `allowPrivileged` (`all`, `verified` or `none`; `verified` therefore
+  admits a privileged build the lock pinned in the past, never one it didn't) and `blocked` (plugin
   ids), and wins over the user's settings. It can only tighten. A file that does not
   parse **fails closed**: unverified and privileged plugins are refused, and Settings
   says why (VS Code's extension policy is ignored when it has a syntax error; this one
@@ -307,7 +333,9 @@ would also: run `git`". **Allow** records the new trust and switches; **Skip thi
 version** keeps the previous build until a later release. Nothing stops working while
 the user decides. This is Firefox's model; Chrome installs such an update and disables
 the extension until the user agrees, which leaves them with nothing
-([prior art](#prior-art)). A digest that only shrinks is covered. When the running
+([prior art](#prior-art)). A digest that only shrinks is covered. A curated plugin is
+never offered such an update: its update is the pinned release, and a release ahead of the pin
+is offered only when it would install without asking. When the running
 build is itself blocked ([below](#the-kill-switch)), there is nothing to keep: the
 plugin stays off until the user allows the update or removes the plugin.
 
