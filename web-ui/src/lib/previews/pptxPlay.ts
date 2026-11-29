@@ -1241,9 +1241,10 @@ const STRIP = 40 / 3;
 const DISSOLVE_TILE = 192;
 /** Picture px per slide px for checkerboard cells and strips' squares
  *  (soft-edged: a picture scaled up stays true); past `MASK_MAX` px a side
- *  fewer, for bounded memory and a few ms a picture. */
+ *  fewer, for bounded memory: a set's pictures are all kept loaded while
+ *  it is cached (`preload`), 121 of them for a two-second click. */
 const MASK_SCALE = 1;
-const MASK_MAX = 384;
+const MASK_MAX = 256;
 /** Most bars a random-bars picture draws, most strips squares a side, most
  *  picture px a checkerboard cell is drawn with: past them bars, squares
  *  and cells are drawn wider, so a picture's size is bounded whatever the
