@@ -469,6 +469,52 @@ export function slideOrder(xml: string): string[] {
   return lst.children.filter((c) => isP(c, "sldId")).map((c) => relId(xml, c) ?? fail("a slide without r:id"));
 }
 
+/**
+ * Each slide in `presentation.xml`'s `p:sldIdLst`, in order: its `r:id` and
+ * the id the deck gives it (`p:sldId@id`, which stays the slide's when it
+ * moves and is what a tool that reads the deck holds). An entry without
+ * either is left out; a list that doesn't scan reads as empty.
+ */
+export function slideIdList(xml: string): { rel: string; id: number }[] {
+  let root: XmlEl;
+  try {
+    root = scan(xml);
+  } catch {
+    return [];
+  }
+  const lst = childP(root, "sldIdLst");
+  if (lst === undefined) return [];
+  const out: { rel: string; id: number }[] = [];
+  for (const c of lst.children) {
+    if (!isP(c, "sldId")) continue;
+    const rel = relId(xml, c);
+    const raw = attr(xml, c, "id") ?? "";
+    if (rel === null || !/^\d{1,10}$/.test(raw)) continue;
+    out.push({ rel, id: Number(raw) });
+  }
+  return out;
+}
+
+/** A relationships part's internal targets by relationship id, as written
+ *  (`Target`; an external one is left out). Unreadable: empty. */
+export function relTargets(xml: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let root: XmlEl;
+  try {
+    root = scan(xml);
+  } catch {
+    return out;
+  }
+  for (const c of root.children) {
+    if (c.local !== "Relationship") continue;
+    const id = attr(xml, c, "Id");
+    const target = attr(xml, c, "Target");
+    if (id === null || target === null || (attr(xml, c, "TargetMode") ?? "").trim().toLowerCase() === "external") continue;
+    out.set(id, target);
+  }
+  return out;
+}
+
 function relId(xml: string, el: XmlEl): string | null {
   for (const a of el.attrs) {
     const colon = a.qname.indexOf(":");

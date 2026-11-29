@@ -930,8 +930,31 @@ unused week reads 0%); an
   one — `![the plan](analysis/PLAN.md)`, a `.docx`/`.pptx` — draws as a **chip** where it stands
   (`embedsAsChip`; several in a row share one line), the same chip the turn-end block uses: click
   opens it, a rest previews it. Results keep their cards, and so does a deck's slide
-  (`deck.md#slide=3`). Agents mostly write an ordinary link for a document now (the host frame);
-  the chip is for the ones that still embed it, and for transcripts from before.
+  (`deck.md#slide=3`, `deck.pptx#slide=3`). Agents mostly write an ordinary link for a document
+  now (the host frame); the chip is for the ones that still embed it, and for transcripts from
+  before.
+- **A PowerPoint slide draws where the reply names it.** `![Click 1](talks/deck.pptx#slide=6)`
+  is a tile: that slide drawn live by the `.pptx` viewer's own renderer, the caption under it,
+  and beside the caption which slide and click it shows. The slide is named by its place
+  (`#slide=6`) or by the id the deck gives it (`#slide=id:257`, the `p:sldId` a tool that reads
+  the deck holds, still the same slide after others move), and `&click=K` shows it after that
+  many clicks: `click=0` is the slide as it opens, a click past the slide's last is its last, and
+  with no `click` the slide is shown as drawn, with everything on it. It is a still: the state
+  lands at once and nothing plays. A click on the tile opens the deck at that slide and click; a
+  rest on it previews the same slide larger. Tiles share a line, so slides on consecutive lines,
+  or in paragraphs of nothing else that follow one another, are a **strip** three across that
+  wraps (the sanitize pass marks such a paragraph, so the streamed and the settled reply lay out
+  alike). A tile's box is fixed from the first streamed chunk: a third of the reply's width, a
+  16:9 slide (a deck of another shape is fitted inside) and one caption line; the placeholder,
+  the tile before its file resolves, a missing deck ("Not found", with a check again), a slide
+  the deck doesn't have ("this deck has 4 slides") and the drawn slide are all that same box, so
+  nothing in the transcript moves. A slide is drawn only while its tile is near the viewport and
+  let go when it scrolls well away or its tab has been parked half a minute; a deck is read once
+  however many of its slides show (`previews/pptxEmbedDecks.ts`, at most 48 MB, kept 20 s after
+  its last slide goes); slides arriving together are drawn a few per frame; and a message draws
+  its first 24 slides (the rest keep their tile, which opens the deck). The deck is untrusted
+  input here as in the viewer: it goes through the viewer's loader and sanitizing, the drawn
+  slide takes no focus or pointer, and the caption is only ever text.
 - **Hover previews.** Rest the pointer (400 ms) on a file the transcript names — a path link the
   daemon resolved (`notes.md`, `src/a.rs:12`, `[plan](PLAN.md#Results)`), a document chip in the
   prose, a chip on the turn-end line — and the document view's own hover preview opens over the
@@ -939,10 +962,19 @@ unused week reads 0%); an
   file the compact body its card would show, at the link's fragment or line. Mod+K on a focused
   link or chip shows it from the keyboard; Escape, a scroll, a press elsewhere or leaving closes
   it. Directories, names with several matches, and links the chat could not resolve preview
-  nothing. A chip whose file changed after its turn says so at the top of the preview.
+  nothing. A chip whose file changed after its turn says so at the top of the preview. A `.pptx`
+  previews as a slide, not an icon: the slide and click its reference names
+  (`talks/deck.pptx#slide=3&click=2` written in the prose, a slide tile), else the deck's first
+  slide with how many it has.
 - **Written this turn.** After a turn's closing prose, the files the turn wrote — created or
   changed, by its edit tools or by **shell commands** (a plot saved by a script, a rendered
-  report); never source code (its diff is in the tool card). The block **adds, never repeats**:
+  report); never source code (its diff is in the tool card), and never a file that lives where
+  machinery keeps its own copies, whatever touched it during the turn: a plugin's output folder
+  (the daemon's `<cache>/plugins/<plugin>/<workspace>/`, where a plugin renders the pictures an
+  agent looks at) and the agent CLI's tool results (claude's
+  `<config>/projects/<project>/<session>/tool-results/`, its own copy of an image a tool
+  returned). Decided by the folder, never by the file's name (`artifacts.ts` `keptByMachinery`):
+  the same picture saved into the workspace is the turn's work. The block **adds, never repeats**:
   the prose is the reader's first view of the turn, so a file it embeds inline
   (`![](figs/plot.png)`) or names (a path link, which previews on a rest just as a chip would)
   is not listed again (a name claims the shallowest match, so `notes.md` covers the one at the
@@ -1189,6 +1221,14 @@ _Captured 2026-09-28 from the maintainer's own words in the session that built t
 - **Why (maintainer, verbatim):** on an agent reply that embedded two plan documents in full: "This shows the full .md files in the preview. I am thinking that is too much and clutters ? maybe a hover is actually what we need ? similar to how the rest of the .md files are handled in the app." And: "That preview would also let you hover the other 'Written this turn' files and see them a tiny bit before going all in on them. But figures etc. is stil nice if the agent can include in a good way when talking about results ? as well as tables. So maybe this is more a system prompt issue."
 - **Decision:** the earlier "no hover-peek on chips" call is retracted — "I retract my earlier call because the fact that we do 'preview' and it shows all of them at the same time now is even worse UI / UX". The chips' "preview" fold is gone; a rest on a chip previews that one file.
 - **What it changed:** documents in prose are chips (results keep their cards), every resolved file the transcript names previews on a rest the way a document's links do, and the host frame tells agents to embed results and link documents.
+- _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked._
+
+### PowerPoint slides drawn in the reply — why they exist
+_Captured 2026-11-28. The maintainer's sentence is verbatim; it and the two observations reached the session that built this through the session coordinating the work, not from the maintainer directly. The settled/open questions are still pending._
+
+- **Why (maintainer, verbatim, from his own test of two chats with the PowerPoint extension):** "One can not see the slides in view."
+- **What he saw, as relayed:** an agent wrote `![Click 1](click-preview/coffee-clicks.pptx#slide=6)` and the chat drew a file chip whose hover card showed an icon, the size and the date, no slide; another reply described three clicks in a table while the pictures the plugin's `render_slides` tool had given the agent appeared only under "Written this turn", as files with hash names, each twice (the plugin's cache picture and the agent CLI's copy of it).
+- **What it changed:** a slide a reply embeds is drawn where it stands, at the click the reference names, several as a strip; a `.pptx` chip or path previews its slide on a rest; and "Written this turn" no longer lists a plugin's rendered pictures or the agent CLI's copies of a tool's result, told by the folder they live in.
 - _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked._
 
 ### Conversation branching — why it exists

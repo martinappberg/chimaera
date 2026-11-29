@@ -11,6 +11,14 @@ describe("refFragment", () => {
     expect(refFragment({ path: "notes.md" }, "notes.md#")).toBeNull();
     expect(refFragment({ path: "notes.md" })).toBeNull();
   });
+  it("names the slide a path written in prose points at", () => {
+    expect(refFragment({ path: "deck.pptx", at: { slide: 3, click: 2 } })).toBe("slide=3&click=2");
+    expect(refFragment({ path: "deck.pptx", at: { slideId: 257 } })).toBe("slide=id:257");
+    expect(refFragment({ path: "deck.pptx", at: { slideId: 257, click: 0 } })).toBe("slide=id:257&click=0");
+    // A click with no slide names none: the deck's first slide, as drawn.
+    expect(refFragment({ path: "deck.pptx", at: { click: 2 } })).toBeNull();
+    expect(refFragment({ path: "paper.pdf", at: { page: 3 } })).toBeNull();
+  });
 });
 
 describe("HoverTargets", () => {

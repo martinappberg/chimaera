@@ -21,6 +21,7 @@ import {
 } from "@aiden0z/pptx-renderer";
 import { stripExternalRels } from "./officeSafety";
 import { inheritLooks, placeholderLooks, type MapRel, type PlaceholderLook } from "./pptxInherit";
+import { relTargets, slideIdList } from "./pptxXml";
 
 export interface Deck {
   presentation: PresentationData;
@@ -30,6 +31,37 @@ export interface Deck {
   notesSkipped: Set<number>;
   /** External load targets removed from the package. */
   blocked: number;
+  /** Each slide's own id (`p:sldId@id`) by its part path: what
+   *  `#slide=id:257` names, and still the slide's after a reorder. */
+  slideIds: Map<string, number>;
+}
+
+/** The package part the slide list lives in. */
+const PRESENTATION_PART = "ppt/presentation.xml";
+
+/** Every slide's id by its part path, from the slide list and its
+ *  relationships as written. */
+export function readSlideIds(presentationXml: string, relsXml: string): Map<string, number> {
+  const targets = relTargets(relsXml);
+  const out = new Map<string, number>();
+  for (const { rel, id } of slideIdList(presentationXml)) {
+    const target = targets.get(rel);
+    if (target !== undefined) out.set(absoluteTarget(PRESENTATION_PART, target).slice(1), id);
+  }
+  return out;
+}
+
+/** Where the slide a reference names stands in the deck now (0-based):
+ *  by its id when the reference gives one, else by its 1-based place.
+ *  Null when the deck has no such slide. */
+export function slideIndex(deck: Deck, at: { slide?: number; slideId?: number }): number | null {
+  const slides = deck.presentation.slides;
+  if (at.slideId !== undefined) {
+    const i = slides.findIndex((sl) => deck.slideIds.get(sl.slidePath) === at.slideId);
+    return i >= 0 ? i : null;
+  }
+  const n = at.slide ?? 1;
+  return Number.isInteger(n) && n >= 1 && n <= slides.length ? n - 1 : null;
 }
 
 function stripMap(map: Map<string, string> | undefined): number {
@@ -91,7 +123,13 @@ export async function loadDeck(bytes: ArrayBuffer): Promise<Deck> {
   const blocked = stripFiles(files);
   const presentation = buildPresentation(files, { lazySlides: true });
   INHERIT.set(presentation, { layouts: files.slideLayouts, masters: files.slideMasters, looks: new Map(), done: new WeakSet(), rels: 0 });
-  return { presentation, notes: presentation.slides.map(() => ""), notesSkipped: new Set(), blocked };
+  return {
+    presentation,
+    notes: presentation.slides.map(() => ""),
+    notesSkipped: new Set(),
+    blocked,
+    slideIds: readSlideIds(files.presentation, files.presentationRels),
+  };
 }
 
 // --- what a placeholder takes from its layout ---------------------------------------

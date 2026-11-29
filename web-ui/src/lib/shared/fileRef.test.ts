@@ -69,6 +69,16 @@ describe("findFileRef offsets", () => {
   });
 });
 
+describe("a deck's slide in prose", () => {
+  it("keeps the id form and the click with the reference", () => {
+    const t = "see talks/deck.pptx#slide=id:257&click=2, then talks/deck.pptx#slide=3.";
+    expect(extractFileRefs(t).map((f) => [t.slice(f.start, f.end), f.ref.path, f.ref.at])).toEqual([
+      ["talks/deck.pptx#slide=id:257&click=2", "talks/deck.pptx", { slideId: 257, click: 2 }],
+      ["talks/deck.pptx#slide=3", "talks/deck.pptx", { slide: 3 }],
+    ]);
+  });
+});
+
 describe("quoted mentions", () => {
   it("never offers claude's agent mention, even to the terminal's bare hover", () => {
     expect(extractFileRefs('> @"code-reviewer (agent)"', { bare: true })).toEqual([]);

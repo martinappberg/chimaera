@@ -49,19 +49,18 @@
    */
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
-  import { renderSlide } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, type Deck } from "./pptxDeck";
+  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
   import { syncName } from "./show/showSync";
   import PresenterView from "./show/PresenterView.svelte";
   import ClickDots from "./show/ClickDots.svelte";
   import { copyTabToWindow } from "../plugins/platform";
-  import { pruneTagged, tagSlide, type TaggedSlide } from "./pptxTag";
-  import { styleBullets } from "./pptxBullets";
+  import type { TaggedSlide } from "./pptxTag";
+  import { drawSlide } from "./pptxDraw";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
   import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
@@ -70,7 +69,6 @@
   import { DeckMarks, marksTitle, shapeIndex, type RailShape } from "./pptxTimelineRows";
   import { markBox, targetElements, type MarkBox } from "./pptxTimelineMark";
   import type { Target } from "./pptxTiming";
-  import { sanitizeRendered } from "./officeSafety";
   import { revealRequest, takeReveal } from "../shared/reveal";
   import { activateUrl } from "../shared/urlOpen";
   import { getActiveWorkspaceId, isRemoteHost } from "../net/api";
@@ -121,7 +119,17 @@
   let showNotes = $state(true);
   let hasNotes = $state(false);
   let nodeErrors = $state(0);
-  let pendingSlide: number | null = null;
+  /** Where a reference lands: a slide by place (0-based) or by the deck's
+   *  own id, the click it stands at, the box it outlines. */
+  interface Landing {
+    slide?: number;
+    slideId?: number;
+    click?: number;
+    region?: Region & { percent?: boolean };
+  }
+  /** A landing that arrived before the deck was read (or, with only a
+   *  place, the slide a re-read keeps). */
+  let pendingLanding: Landing | null = null;
   /** Bumped when a new deck lands, so the mount effects start over. */
   let deckGen = $state(0);
   /** The view's root: what a show window copies (its pane's tab). */
@@ -314,10 +322,9 @@
       hasNotes = false;
       // A re-read mid-show stays on the same slide part (both windows do),
       // the build held to the slide's clicks.
-      const want = pendingSlide;
-      pendingSlide = null;
-      if (want !== null) go(want);
-      else show.relocate();
+      const want = pendingLanding;
+      pendingLanding = null;
+      if (want === null || !land(want)) show.relocate();
       void loadNotes(bytes, d).then(
         (any) => {
           if (still()) hasNotes = any;
@@ -349,52 +356,28 @@
 
   // --- rendering ------------------------------------------------------------------
 
-  /** Draw slide `i`. `tag`: a stage slide, whose shapes builds act on. */
+  /** Draw slide `i` (`pptxDraw.ts`: the one pipeline, sanitized). `tag`: a
+   *  stage slide, whose shapes builds act on. */
   function render(i: number, tag = false): SlideHandle | null {
     const d = deck;
     if (d === null) return null;
-    const slide = d.presentation.slides[i];
-    if (slide === undefined) return null;
-    let handle: SlideHandle;
-    try {
-      // Laid out here, not by the renderer: a placeholder first takes its
-      // fill and outline from its layout (`materializeSlide`).
-      materializeSlide(d.presentation, slide);
-      handle = renderSlide(d.presentation, slide, {
-        mediaUrlCache: mediaUrls,
-        pdfjs: false,
-        onNodeError: () => (nodeErrors += 1),
-        onNavigate: (t) => {
-          navigatedAt = performance.now();
-          if (t.slideIndex !== undefined) go(t.slideIndex);
-          else if (t.url !== undefined) activateUrl(t.url);
-        },
-      });
-    } catch {
+    if (d.presentation.slides[i] === undefined) return null;
+    const got = drawSlide(d.presentation, i, {
+      mediaUrlCache: mediaUrls,
+      tag,
+      onNodeError: () => (nodeErrors += 1),
+      onNavigate: (t) => {
+        navigatedAt = performance.now();
+        if (t.slideIndex !== undefined) go(t.slideIndex);
+        else if (t.url !== undefined) activateUrl(t.url);
+      },
+    });
+    if (got === null) {
       nodeErrors += 1;
       return null;
     }
-    // A slide that fails after it was drawn (tagging, sanitizing) is let go
-    // whole: an unsanitized slide must never reach the page.
-    try {
-      // A bullet or a number is as bold as the text it introduces.
-      styleBullets(handle.element);
-      // Tagged before sanitizing, which keeps `data-*` but may drop elements.
-      const tagged = tag ? tagSlide(handle.element, slide.nodes) : null;
-      // Defense in depth: the package was stripped of remote targets, and
-      // this makes sure nothing in the laid-out slide still points out.
-      sanitizeRendered([handle.element]);
-      if (tagged !== null) {
-        pruneTagged(handle.element, tagged);
-        stageTags.set(handle.element, tagged);
-      }
-      return handle;
-    } catch {
-      handle.dispose();
-      handle.element.remove();
-      nodeErrors += 1;
-      return null;
-    }
+    if (got.tagged !== null) stageTags.set(got.handle.element, got.tagged);
+    return got.handle;
   }
 
   /** Stage handles by slide index, most recently used last. */
@@ -460,22 +443,46 @@
     return () => clearTimeout(warm);
   });
 
-  // `#slide=N`: on mount and whenever a reveal for this deck arrives.
+  // `#slide=N`, `#slide=id:257`, `&click=K`: on mount and whenever a
+  // reveal for this deck arrives.
   $effect(() => {
     void $revealRequest;
     const req = takeReveal(path);
+    if (req === null) return;
     // A plain line (a check's problem on "slide N", `deck.pptx:3`) is a slide.
-    const slideNo = req?.slide ?? req?.line;
-    if (req === null || slideNo === undefined || !(slideNo >= 1)) return;
-    const i = slideNo - 1;
+    const slideNo = req.slide ?? req.line;
+    if (req.slideId === undefined && !(slideNo >= 1)) return;
+    const to: Landing = req.slideId !== undefined ? { slideId: req.slideId } : { slide: slideNo - 1 };
+    if (req.click !== undefined) to.click = req.click;
+    if (req.region !== undefined) to.region = req.region;
     untrack(() => {
-      revealed = req.region === undefined ? null : { slide: i, region: req.region };
-      // The followed box replaces a pick, even on the slide already shown.
-      if (revealed !== null) clearPick();
-      if (deck === null) pendingSlide = i;
-      else go(i);
+      if (deck === null) pendingLanding = to;
+      else land(to);
     });
   });
+
+  /** Land where a reference points: its slide (by id, wherever it stands
+   *  now), at the click it names (without one, as drawn), its box outlined.
+   *  False when the deck has no such slide: the view stays where it is. */
+  function land(to: Landing): boolean {
+    const d = deck;
+    if (d === null) return false;
+    const i = to.slideId !== undefined ? slideIndex(d, { slideId: to.slideId }) : Math.min(Math.max(0, to.slide ?? 0), count - 1);
+    if (i === null) return false;
+    revealed = to.region === undefined ? null : { slide: i, region: to.region };
+    // The followed box replaces a pick, even on the slide already shown.
+    if (revealed !== null) clearPick();
+    // A click is a state of the slide, shown at once and never played
+    // (the controller holds it to the slide's own clicks); an edit acts on
+    // the slide as drawn.
+    if (to.click !== undefined && !editMode) {
+      show.go({ slide: i, build: to.click });
+      // After the move: arriving on another slide while browsing shows it
+      // as drawn (`arrive`), and this reference asks for a click.
+      asDrawn = false;
+    } else go(i);
+    return true;
+  }
 
   /** Land on slide `i`: in the show at its first state (a jump, as
    *  PowerPoint's), browsing as drawn. */
