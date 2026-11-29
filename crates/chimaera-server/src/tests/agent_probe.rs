@@ -656,6 +656,70 @@ async fn invalidation_drops_the_stale_answer() {
     );
 }
 
+/// The cached read (the rail's update mark) answers only what the daemon
+/// holds: nothing starts — no probe, no flight, no gate — whether there is
+/// no answer yet or a stale one.
+#[tokio::test]
+async fn the_cached_read_never_asks_an_agent() {
+    let state = test_state();
+    let ws = make_workspace(&state, "probe-cached").await;
+    let root = root_of(&state, &ws);
+    preset_agent(
+        &state,
+        AgentKind::Claude,
+        Ok(counting_claude(&root, "0")),
+        Some("test"),
+    );
+    let cached = format!("/api/v1/workspaces/{ws}/agent-plugins/cached");
+    let no_flight = |state: &Arc<AppState>| state.probes.flights_for_tests() == 0;
+
+    // Nothing cached: claude reads `pending`, with nothing asked. The whole
+    // gate is held meanwhile: a read that took it would never answer.
+    {
+        let _all = state.probes.hold_gate_for_tests().await;
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request(&state, Method::GET, &cached, None),
+        )
+        .await
+        .expect("the cached read waited for the probe gate");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agents"][0]["agent"], "claude", "{body}");
+        assert_eq!(body["agents"][0]["pending"], true, "{body}");
+        assert_eq!(
+            body["agents"][0]["plugins"],
+            serde_json::json!([]),
+            "{body}"
+        );
+        assert!(body["installs"].is_array(), "{body}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(list_runs(&root), 0, "the cached read ran claude");
+    assert!(no_flight(&state));
+
+    // A real read caches an answer; the cached read serves it, even stale,
+    // and starts no revalidation.
+    assert_eq!(claude_rows(&state, &ws).await[0]["id"], "run-1@m");
+    state
+        .probes
+        .age_for_tests(std::time::Duration::from_secs(120));
+    let (status, body) = request(&state, Method::GET, &cached, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agents"][0]["plugins"][0]["id"], "run-1@m", "{body}");
+    assert!(body["agents"][0].get("pending").is_none(), "{body}");
+    assert!(body["agents"][0].get("refreshing").is_none(), "{body}");
+    assert!(no_flight(&state));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(list_runs(&root), 1, "the cached read revalidated");
+
+    // Bearer-authed like its sibling.
+    let response = app(state.clone())
+        .oneshot(Request::builder().uri(&cached).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// `partial=true` answers as agents finish: a slow agent is `pending` while
 /// the others are shown, the next ask (naming what is shown) brings it, and
 /// one naming everything is answered at once with nothing pending.

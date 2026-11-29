@@ -55,6 +55,11 @@ const ACCEPT_GITHUB: &str = "Accept: application/vnd.github+json";
 pub(crate) struct Releases {
     /// plugin id → the newer, gate-passing release a check found.
     offers: Mutex<HashMap<String, Offer>>,
+    /// Moves whenever what a workspace's plugin list says may have changed
+    /// (an offer, an install or removal, trust, a hold): `/ws/events`
+    /// pushes it as the `plugins` frame and windows re-pull their list —
+    /// the rail's update mark follows without the Extensions tab open.
+    epoch: std::sync::atomic::AtomicU64,
     /// Tests only: the API and download bases (the env knobs are
     /// process-wide, and tests run in parallel).
     api_override: Mutex<Option<String>>,
@@ -116,6 +121,11 @@ impl Releases {
         std::env::var("CHIMAERA_PLUGIN_DOWNLOADS").unwrap_or_else(|_| GITHUB_DOWNLOADS.to_string())
     }
 
+    /// The `plugins` frame's epoch.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Drop what is known about `id` (it was removed).
     pub(crate) fn forget(&self, id: &str) {
         crate::lock(&self.offers).remove(id);
@@ -149,6 +159,16 @@ fn pinned_offer(m: &Manifest) -> Option<Offer> {
         url: format!("https://github.com/{}/releases/tag/v{}", l.repo, l.version),
         checked_ms: crate::timeline::now_ms(),
     })
+}
+
+/// What the plugin lists say may have changed: windows re-pull theirs
+/// (the `plugins` frame), and every waiter wakes.
+pub(crate) fn announce(state: &AppState) {
+    state
+        .plugin_releases
+        .epoch
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.changes.notify_waiters();
 }
 
 /// `candidate` is strictly newer than `running` (both plain semver; an
@@ -353,7 +373,7 @@ pub(crate) async fn check(state: &Arc<AppState>, id: &str) -> Result<Option<Offe
         before != offer.as_ref().map(|o| o.version.clone())
     };
     if changed {
-        state.changes.notify_waiters();
+        announce(state);
     }
     Ok(offer)
 }

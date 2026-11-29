@@ -233,6 +233,11 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/workspaces/{id}/agent-plugins",
             get(agent_probe::agent_plugins),
         )
+        // Only what the daemon already knows (never asks an agent).
+        .route(
+            "/workspaces/{id}/agent-plugins/cached",
+            get(agent_probe::agent_plugins_cached),
+        )
         .route("/workspaces/{id}/skills", get(agent_probe::skills))
         .route(
             "/workspaces/{id}/agent-extensions/action",

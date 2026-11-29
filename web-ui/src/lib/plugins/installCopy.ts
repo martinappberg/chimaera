@@ -5,7 +5,8 @@
  * applies. Pure;
  * `installCopy.test.ts`.
  */
-import type { ActivityEntry, PluginChange, TrustAsk, WorkspacePlugin } from "./store";
+import type { PluginChange, TrustAsk, WorkspacePlugin } from "./store";
+import type { ActivityEntry } from "./pluginActions";
 
 /** A one-line outcome. No checksums in it: the daemon verifies every
  *  download, and only a failure is news (the refusal, or the card's fault). */

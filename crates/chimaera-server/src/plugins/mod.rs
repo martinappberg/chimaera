@@ -2455,7 +2455,7 @@ pub(crate) async fn put_workspace_plugin(
             });
         }
     }
-    state.changes.notify_waiters();
+    releases::announce(&state);
     Json(json!({"workspace_id": id, "plugins_on": workspace.plugins_on})).into_response()
 }
 

@@ -287,6 +287,55 @@ fn slot(state: &Arc<AppState>, ws: &str, root: &Path, part: Part) -> Slot {
     }
 }
 
+/// `part`'s answer as it stands, whatever its age up to [`STALE_MAX`] and
+/// whichever generation, without starting anything: no probe, no flight,
+/// no gate (the `cached` read).
+fn peek(state: &AppState, ws: &str, root: &Path, part: Part) -> Slot {
+    let probes = &state.probes;
+    let key = part.key(ws, root);
+    let generation = probes.generation.load(Ordering::Relaxed);
+    let busy = crate::lock(&probes.flights)
+        .get(&key)
+        .is_some_and(|f| f.generation == generation);
+    match crate::lock(&probes.cache)
+        .get(&key)
+        .filter(|e| e.at.elapsed() < STALE_MAX)
+    {
+        Some(e) => Slot {
+            value: Some(e.value.clone()),
+            seq: e.seq,
+            age: e.at.elapsed(),
+            current: e.generation == generation,
+            busy,
+            provisional: e.provisional,
+        },
+        None => Slot {
+            value: None,
+            seq: 0,
+            age: Duration::ZERO,
+            current: false,
+            busy,
+            provisional: false,
+        },
+    }
+}
+
+/// Each agent's parts as the cache holds them now, in `plan` order —
+/// never starting a probe (see [`peek`]).
+pub(super) fn cached(
+    state: &AppState,
+    ws: &str,
+    root: &Path,
+    plan: &[(AgentKind, &[Part])],
+) -> Vec<AgentView> {
+    plan.iter()
+        .map(|(kind, parts)| AgentView {
+            kind: *kind,
+            parts: parts.iter().map(|p| peek(state, ws, root, *p)).collect(),
+        })
+        .collect()
+}
+
 /// One agent's parts in a route.
 #[derive(Debug)]
 pub(super) struct AgentView {

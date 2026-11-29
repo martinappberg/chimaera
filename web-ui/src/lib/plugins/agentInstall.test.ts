@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { agentInstallKey, deriveInstallStates, installAnswer, installState } from "./agentInstall";
-import { normalizeInstallJob, type AgentInstallJob } from "./store";
+import { type AgentInstallJob } from "./store";
+import { normalizeInstallJob } from "./pluginActions";
 
 function job(phase: AgentInstallJob["phase"], extra: Partial<AgentInstallJob> = {}): AgentInstallJob {
   return {
@@ -95,7 +96,7 @@ describe("agent install state", () => {
 
 describe("a report asked before the job started", () => {
   it("keeps a job this window just started, and nothing else, when the report lacks it", async () => {
-    const { mergeReportedJobs } = await import("./store");
+    const { mergeReportedJobs } = await import("./pluginActions");
     const mine = job("running", { id: "new" });
     const seeded = new Map([["new", 1_000]]);
     expect(mergeReportedJobs([mine], [], seeded, 2_000)).toEqual([mine]);

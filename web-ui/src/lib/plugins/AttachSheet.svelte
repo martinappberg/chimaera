@@ -27,19 +27,16 @@
   import { agentsForSetup, hooksAwaitingTrust, requirementsModel, sheetText, type AgentsState, type RequirementRow } from "./requirementsModel";
   import {
     agentPluginsRevision,
-    fetchAgentPlugins,
     fetchWorkspacePlugins,
-    installFirstPartyPlugin,
     isMissingRoute,
     putWorkspacePlugin,
     refreshWorkspacePlugins,
-    setupPlugin,
-    trustHooks,
     type AgentHook,
     type AgentId,
     type AgentPlugins,
     type WorkspacePlugin,
   } from "./store";
+  import { fetchAgentPlugins, installFirstPartyPlugin, setupPlugin, trustHooks } from "./pluginActions";
 
   interface Props {
     wsId: string;

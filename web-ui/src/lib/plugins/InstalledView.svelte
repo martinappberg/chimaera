@@ -22,14 +22,8 @@
   import { cleanVersion } from "./connections";
   import {
     agentName,
-    agentExtensionAction,
-    changeWorkbenchPlugin,
-    checkedAt,
-    installWorkbenchPlugin,
     isMissingRoute,
     pluginPolicy,
-    previewPlugin,
-    switchOnAfterInstall,
     type AgentHook,
     type AgentPlugin,
     type AgentPlugins,
@@ -38,6 +32,14 @@
     type PluginDetails,
     type WorkspacePlugin,
   } from "./store";
+  import {
+    agentExtensionAction,
+    changeWorkbenchPlugin,
+    checkedAt,
+    installWorkbenchPlugin,
+    previewPlugin,
+    switchOnAfterInstall,
+  } from "./pluginActions";
 
   interface Props {
     /** null while the first list is on its way. */

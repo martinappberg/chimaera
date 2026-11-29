@@ -26,8 +26,7 @@
   import { NO_ANSWER, followOutcome, followProbe, markedAgents, settlePending } from "./probeFollow";
   import {
     agentPluginsRevision,
-    fetchAgentPlugins,
-    fetchSkills,
+    noteAgentReport,
     openAttachSheet,
     pluginsAvailable,
     refreshWorkspacePlugins,
@@ -35,6 +34,7 @@
     type AgentPlugins,
     type SkillsReport,
   } from "./store";
+  import { fetchAgentPlugins, fetchSkills } from "./pluginActions";
 
   interface Props {
     dash: DashCtx;
@@ -78,7 +78,11 @@
       const end = await followProbe({
         ask: (have, first) => fetchAgentPlugins(ws, refresh && first, have),
         agents: (data) => data.agents,
-        onAnswer: (data) => (agentPlugins = { state: "loading", data, error: null }),
+        onAnswer: (data) => {
+          agentPlugins = { state: "loading", data, error: null };
+          // The rail's update mark reads the same answer.
+          noteAgentReport(ws, data);
+        },
         current: () => mine === apSeq,
         shown: () => visible && $pageVisible && view === "plugins",
       });

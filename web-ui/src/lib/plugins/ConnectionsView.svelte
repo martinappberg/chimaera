@@ -11,7 +11,8 @@
   import { pageVisible } from "../shared/visibility";
   import { openInSystemBrowser } from "../shared/urlOpen";
   import Chevron from "../shared/Chevron.svelte";
-  import { agentExtensionAction, agentName, agentPluginsRevision, type AgentId } from "./store";
+  import { agentName, agentPluginsRevision, type AgentId } from "./store";
+  import { agentExtensionAction } from "./pluginActions";
   import {
     arrangeConnections,
     cleanVersion,

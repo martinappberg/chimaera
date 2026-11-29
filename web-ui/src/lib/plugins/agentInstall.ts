@@ -15,7 +15,8 @@
  * which goes to `onOpenSession` as before.
  */
 import { derived, writable, type Readable } from "svelte/store";
-import { acknowledgeInstall, agentInstallJobs, cancelInstall, installPlugin, isMissingRoute, type AgentId, type AgentInstallJob } from "./store";
+import { isMissingRoute, type AgentId, type AgentInstallJob } from "./store";
+import { acknowledgeInstall, agentInstallJobs, cancelInstall, installPlugin } from "./pluginActions";
 
 export type AgentInstallState =
   | { state: "idle" }

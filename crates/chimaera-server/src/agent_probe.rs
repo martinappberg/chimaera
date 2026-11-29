@@ -269,6 +269,12 @@ impl ProbeState {
         }
     }
 
+    /// Tests: probes running now.
+    #[cfg(test)]
+    pub(crate) fn flights_for_tests(&self) -> usize {
+        crate::lock(&self.flights).len()
+    }
+
     /// Tests: take every gate slot (a probe queued behind it waits).
     #[cfg(test)]
     pub(crate) async fn hold_gate_for_tests(&self) -> tokio::sync::SemaphorePermit<'_> {
@@ -1351,23 +1357,52 @@ pub(crate) async fn agent_plugins(
     // (the row would offer Install again until the next report).
     let installs = crate::plugins::agent_install::report(&state);
     let views = answers::settle(&state, &id, &root, &PLUGINS_PLAN, &query).await;
+    axum::Json(plugins_report(&state, &views, query.partial, installs).await).into_response()
+}
+
+/// The agent-plugins report from each agent's answer (`pending` where there
+/// is none yet) and the background installs.
+async fn plugins_report(
+    state: &AppState,
+    views: &[answers::AgentView],
+    partial: bool,
+    installs: Vec<Value>,
+) -> Value {
     let mut agents = Vec::with_capacity(views.len());
-    for view in &views {
+    for view in views {
         let mut section = match view.value(0) {
-            None => pending_section(&state, view.kind, query.partial),
+            None => pending_section(state, view.kind, partial),
             Some(raw) if view.kind == AgentKind::Codex => codex_state(raw).await,
             Some(answer) => answer.clone(),
         };
         view.mark(&mut section);
         agents.push(section);
     }
-    axum::Json(json!({
+    json!({
         "schema": 1,
         "host": state.hostname,
         "agents": agents,
         "installs": installs,
-    }))
-    .into_response()
+    })
+}
+
+/// GET /workspaces/{id}/agent-plugins/cached — the agent-plugins report
+/// from what the daemon already holds (any cached answer up to `STALE_MAX`,
+/// a missing one as `pending`), with the background installs. It never
+/// asks an agent: no probe starts, no revalidation, no gate, no CLI — the
+/// rail's update mark reads it on its own, and only a view the user opened
+/// asks the agents.
+pub(crate) async fn agent_plugins_cached(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(root) = workspace_root(&state, &id) else {
+        return not_found();
+    };
+    let installs = crate::plugins::agent_install::report(&state);
+    let views = answers::cached(&state, &id, &root, &PLUGINS_PLAN);
+    axum::Json(plugins_report(&state, &views, true, installs).await).into_response()
 }
 
 #[derive(serde::Deserialize)]

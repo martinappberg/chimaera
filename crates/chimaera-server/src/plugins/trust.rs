@@ -959,7 +959,7 @@ pub(crate) async fn trust_route(
     // Trusted now: compiled, and its offer asked and kept, before a session
     // or a window first needs it (`warm` skips a build still held).
     super::runtime::warm(&state, Some(m.id.clone()), std::time::Duration::ZERO);
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 
@@ -1006,7 +1006,7 @@ pub(crate) async fn untrust_route(
     crate::lock(&state.plugin_platform.surfaces).forget_plugin(&pid);
     crate::lock(&state.knowledge).forget_provider(&pid, None);
     super::activity::record(&state, &pid, json!({"kind": "untrust"})).await;
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 
@@ -1042,7 +1042,7 @@ pub(crate) async fn skip_route(
         json!({"kind": "skip", "version": body.version}),
     )
     .await;
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 

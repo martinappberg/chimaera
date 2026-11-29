@@ -469,7 +469,21 @@ login node up to three agents are asked side by side
   Update installs the pinned release, verified; at or past the pin, a newer release is offered
   only if it would install without asking (a sandboxed one with the lock's digest, or one the
   user already trusts), never a plain Update that ends in a trust prompt. A third-party
-  plugin's update may ask (with **Skip this version**). The **…** menu holds **Check for updates** (afterwards a muted "No newer
+  plugin's update may ask (with **Skip this version**). When an update could be taken here — an
+  installed plugin's offer that is neither held nor the skipped version, or an agent-side plugin
+  an installed agent runs behind the version the plugin names — the sidebar's **extensions** row
+  carries one faint muted dot (the count only in its tooltip, "2 updates available"); it goes by
+  itself once nothing is left to take. It follows without the tab open: the daemon pushes a
+  `plugins` frame when an offer, install, trust or hold changes, and the window re-pulls its
+  list (a hidden window on return); the agent half reads only the report the daemon already
+  holds, so no agent is asked for the mark. That half is best-effort: it reflects the last time
+  something asked the agents (an open Extensions tab) and says nothing otherwise — an
+  agent-plugin change empties that cache until the agents are asked again. A held or
+  catalog-faulted plugin offers and counts no agent-side update (the daemon would refuse it). Folded, a card whose agent-side plugin is behind
+  says so on one quiet line ("decks 0.3.0 for claude" · **Update**), the details row's Update.
+  The daemon checks releases once after boot and then daily, under `update.autoCheck`; a curated
+  copy behind the lock's pin is offered from the embedded lock without asking anything, so its
+  mark shows with the check turned off too. The **…** menu holds **Check for updates** (afterwards a muted "No newer
   version · checked just now" line, which ages — "checked 2 hours ago"), **Use previous version
   (0.1.1)**, **Open on GitHub** and **Remove…** (a dialog naming the versions it deletes). A
   change that worked says nothing: the card changes (Install becomes the switch, the new version
@@ -494,9 +508,10 @@ login node up to three agents are asked side by side
   `plugins/installed.rs` (`scan`, which reads each copy and checks its files; `install_route`
   — a release or `{path}` —, `pinned_install_route`, `update_route`, `rollback_route`,
   `remove_route`), `plugins/releases.rs` (`check`, `check_all`,
-  `check_route`; run from `update.rs::run_checker`), `plugins/preview.rs` (`details_route`,
+  `check_route`; run from `update.rs::run_checker`; `announce`, the `plugins` frame's epoch), `plugins/preview.rs` (`details_route`,
   `preview_route`, the `Previews` caches), `crates/chimaera/src/plugin.rs`; UI
-  `PluginCard.svelte`, `InstalledView.svelte`, `store.ts`. Tests: `crates/chimaera-server/src/tests/plugin_updates.rs`,
+  `PluginCard.svelte`, `InstalledView.svelte`, `store.ts`, `extensionUpdates.ts` (the rail's
+  count), App.svelte's extensions row. Tests: `crates/chimaera-server/src/tests/plugin_updates.rs`,
   against a fake releases server and the locked releases in `plugins/dist-test`. The wire — one
   entry shape (`manifest_json`) on `GET /plugins`, `GET /workspaces/{id}/plugins` and in the
   `plugin` field of every change answer:

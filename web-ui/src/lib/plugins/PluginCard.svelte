@@ -68,20 +68,11 @@
     type AgentsState,
     type RequirementRow,
   } from "./requirementsModel";
+  import { agentSideActionable } from "./extensionUpdates";
   import {
-    changeWorkbenchPlugin,
-    checkedAt,
-    detailsKey,
-    expandedPlugins,
-    installFirstPartyPlugin,
-    installWorkbenchPlugin,
     isMissingRoute,
-    pluginDetails,
     setWorkspacePluginOn,
-    switchOnAfterInstall,
-    toggleExpanded,
     TrustNeeded,
-    trustChange,
     type AgentId,
     type AgentPlugins,
     type PluginChange,
@@ -91,6 +82,18 @@
     type WorkspacePlugin,
     workspacePlugins,
   } from "./store";
+  import {
+    changeWorkbenchPlugin,
+    checkedAt,
+    detailsKey,
+    expandedPlugins,
+    installFirstPartyPlugin,
+    installWorkbenchPlugin,
+    pluginDetails,
+    switchOnAfterInstall,
+    toggleExpanded,
+    trustChange,
+  } from "./pluginActions";
 
   interface Props {
     plugin: WorkspacePlugin | PluginDetails;
@@ -231,10 +234,17 @@
   const settable = $derived(!previewing && p.installed && plan.steps.length > 0);
   /** The folded line: setup genuinely unfinished. */
   const setupLeft = $derived(settable && !panelOpen ? plan.left : 0);
+  /** Folded, an installed card names its agent-side update on one quiet
+   *  line (the first agent behind; the others are in the details). */
+  const agentUpdate = $derived(
+    open || previewing || !agentSideActionable(p) ? null : (model.rows.find((r) => r.action === "update") ?? null),
+  );
   /** A failed agent install for this plugin, as the card's error: a refusal
-   *  always, a run that failed while its row (Retry · Details) is folded away. */
+   *  always, a run that failed while its row (Retry · Details) is folded away
+   *  — not the folded update line's, which shows its own. */
   const agentFailure = $derived.by(() => {
     for (const r of model.rows) {
+      if (r === agentUpdate) continue;
       const st = installState($agentInstalls, wsId, p.id, r.agent, r.id);
       if (st.state === "failed" && (st.job === null || !open)) return st.message;
     }
@@ -246,7 +256,7 @@
     const doing = working === "rollback" || working === "check";
     const said = error !== null || agentFailure !== null;
     const checkedNow = checked !== undefined && working !== "check";
-    return callout || doing || said || checkedNow || setupLeft > 0 || panelOpen;
+    return callout || doing || said || checkedNow || setupLeft > 0 || panelOpen || agentUpdate !== null;
   });
 
   const WORKING: Partial<Record<Change, string>> = {
@@ -847,7 +857,7 @@
   {/if}
   {@render facts(x)}
   {@render permissions(x)}
-  {@render sides(x.installed && !previewing)}
+  {@render sides(!previewing && agentSideActionable(x))}
   {#if x.installed && !previewing}
     {@render platformBlock()}
   {:else}
@@ -898,7 +908,11 @@
               <span class="sstate" title={r.state}
                 >{added ? (r.status === "disabled" ? "added, disabled" : "added") : r.action === "install" ? "not added" : r.state}</span
               >
-              {#if !added && r.action === "install" && inst.state === "failed"}
+              <!-- The daemon refuses an agent-side install for a held or
+                   faulted plugin: the panel offers none either. -->
+              {#if !agentSideActionable(p)}
+                <!-- nothing to offer until the hold or fault above is cleared -->
+              {:else if !added && r.action === "install" && inst.state === "failed"}
                 <InstallFailure
                   message={inst.message}
                   output={inst.output}
@@ -980,6 +994,36 @@
       >
         {working === "update" ? "Updating…" : "Update"}
       </button>
+    </div>
+  {/if}
+  {#if agentUpdate !== null}
+    {@const r = agentUpdate}
+    {@const st = rowInstall(r)}
+    <!-- The agent-side plugin is behind the version this plugin names:
+         quieter than the plugin's own update, the same Update path as the
+         details row. -->
+    <div class="callout agent-update" title={r.state}>
+      <span class="ctext"><b>{r.name} {r.wanted}</b> for {r.agent}</span>
+      {#if st.state === "failed"}
+        <InstallFailure
+          message={st.message}
+          output={st.output}
+          onRetry={() => installForAgent(r, true)}
+          onDismiss={() => wsId !== null && dismissAgentInstall(wsId, p.id, r.agent, r.id, st)}
+        />
+      {:else}
+        <span class="aact">
+          <InstallStop {st} />
+          <button
+            class="opt small"
+            aria-busy={busyRow(r)}
+            title={installCommandTitle(r.agent, r.id, true)}
+            onclick={() => installForAgent(r, true)}
+          >
+            {busyRow(r) ? "Updating…" : "Update"}
+          </button>
+        </span>
+      {/if}
     </div>
   {/if}
   {#if p.installed}
@@ -1698,6 +1742,23 @@
     font-family: var(--mono);
     font-weight: 600;
     font-size: 0.95em;
+  }
+  /* An agent-side update: the update callout's language, quieter — no
+     fill, a fainter edge, muted words. */
+  .callout.agent-update {
+    padding: 5px 8px 5px 12px;
+    color: var(--muted);
+    border: 1px solid color-mix(in srgb, var(--accent) 14%, var(--edge));
+  }
+  .callout.agent-update b {
+    font-family: var(--mono);
+    font-weight: 500;
+    font-size: 0.95em;
+    color: var(--fg);
+  }
+  .callout.agent-update .aact,
+  .callout.agent-update :global(.failure) {
+    margin-left: auto;
   }
   .callout.fault {
     background: color-mix(in srgb, var(--err) 7%, transparent);

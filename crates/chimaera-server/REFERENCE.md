@@ -451,6 +451,10 @@ CLI arguments always come from the matched manifest entry.
 
 **Agent-plugin changes invalidate and push.** Install and update completion and hook-trust writes clear the probe cache and advance the `agent_plugins` epoch on `/ws/events`; a background install's start and acknowledgement advance the epoch only (`announce`: the refetch is a cache hit plus the merged jobs); every connection receives the current epoch after auth. Visible Extensions views refetch; hidden views catch up on return. Explicit refreshes only mark every answer stale (a new generation: served while asked again), never broadcast (no refetch loop). Explicit retries also re-probe missing CLI versions at their already resolved paths. Cache generations prevent a pre-change probe from repopulating it after invalidation.
 
+**`GET /workspaces/{id}/agent-plugins/cached` asks no agent.** The same report from what the cache holds now (`answers::cached` → `peek`: any answer up to `STALE_MAX`, whatever its generation; one missing reads `pending`), plus the background installs. It starts no probe or flight, takes no gate and spawns no CLI, so a stale answer stays stale until a view that asks the agents reads it. Bearer-authed beside its sibling; an older daemon answers a bare 404. The window's update mark reads it on workspace open and each `agent_plugins` epoch.
+
+**Workbench-plugin list pushes.** `plugins::releases::announce` advances `Releases::epoch` and wakes `/ws/events`, which sends `{"type":"plugins","epoch":N}` after auth and on each move: a changed offer (`releases::check`), any install, update, rollback or removal (`after_change`), trust, untrust and Skip, a hold applied (`revoke::apply`) and a workspace switch. A window re-pulls its own workspace's list (hidden: on return); the list never rides the bus.
+
 ### Auth every new route
 
 **Auth every new route.** Chat WS uses first-frame token auth (`chat_authenticate`), same token as the rest. Don't add an unauthenticated endpoint.

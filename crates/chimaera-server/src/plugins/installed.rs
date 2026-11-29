@@ -481,7 +481,7 @@ async fn after_change(state: &Arc<AppState>, id: &str) {
     // The new build compiled, and its offer asked and kept, before a window
     // or a session asks for it — switched on anywhere yet or not.
     super::runtime::warm(state, Some(id.to_string()), std::time::Duration::ZERO);
-    state.changes.notify_waiters();
+    super::releases::announce(state);
 }
 
 /// What an install or update did.
@@ -1218,7 +1218,7 @@ async fn remove(state: &Arc<AppState>, pid: &str) -> Result<(), Refusal> {
     crate::lock(&state.plugin_state).forget_plugin(pid);
     super::platform::forget_plugin(state, pid).await;
     super::trust::forget(state, pid).await;
-    state.changes.notify_waiters();
+    super::releases::announce(state);
     tracing::info!(plugin = %pid, "plugin removed");
     super::activity::record(state, pid, json!({"kind": "remove"})).await;
     // A third-party plugin's switches go with it: nothing is left to show
