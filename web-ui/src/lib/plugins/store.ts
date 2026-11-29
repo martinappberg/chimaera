@@ -51,6 +51,14 @@ export interface PluginRequirement {
   agent: string;
   id: string;
   marketplace: string;
+  /** The agent-side version this release was written for (null: none, or
+   *  an older daemon). */
+  version: string | null;
+}
+
+/** Defensive: an older daemon sends no `version`. */
+function requirements(v: unknown): PluginRequirement[] {
+  return arr<PluginRequirement>(v).map((r) => ({ ...r, version: typeof r.version === "string" ? r.version : null }));
 }
 
 /** An installed copy on this host, or a first-party plugin chimaera pins
@@ -392,8 +400,8 @@ function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
       views: arr<string>(provides.views),
     },
     detect: arr<string>(raw.detect),
-    requires: arr<PluginRequirement>(raw.requires),
-    recommends: arr<PluginRequirement>(raw.recommends),
+    requires: requirements(raw.requires),
+    recommends: requirements(raw.recommends),
     description: str(raw.description),
     homepage: str(raw.homepage),
     requires_summary: str(raw.requires_summary),
@@ -505,22 +513,27 @@ export async function fetchSkills(workspaceId: string, refresh = false): Promise
  *  One pending continuation, scoped to the workspace that requested it. */
 export const agentInstallContinuation = writable<{
   workspaceId: string; pluginId: string; agent: AgentId; agentPluginId: string;
+  /** The agent's update of an installed copy, not an install. */
+  update?: boolean;
 } | null>(null);
 
+/** The agent's own install of its plugin (or, with `update`, its update of
+ *  the installed copy) in a visible terminal; answers that terminal's id. */
 export async function installPlugin(
   workspaceId: string,
   pluginId: string,
   agent: AgentId,
   agentPluginId: string,
+  update = false,
 ): Promise<{ session_id: string }> {
   const result = await json<{ session_id: string }>(
     await api(`${ws(workspaceId)}/plugins/${encodeURIComponent(pluginId)}/install`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent, agent_plugin_id: agentPluginId }),
+      body: JSON.stringify(update ? { agent, agent_plugin_id: agentPluginId, update: true } : { agent, agent_plugin_id: agentPluginId }),
     }),
   );
-  agentInstallContinuation.set({ workspaceId, pluginId, agent, agentPluginId });
+  agentInstallContinuation.set({ workspaceId, pluginId, agent, agentPluginId, update });
   return result;
 }
 

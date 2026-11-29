@@ -963,7 +963,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   wedge, checkerboard and strips laid out as PowerPoint's own film shows them, each moving edge
   a soft band 15% of its sweep as in that film (gradient masks; checkerboard's cells and strips'
   squares as pictures); dissolve and random bars through a random pattern of fine cells or bars,
-  the same each time for a shape, filling at the film's pace; with the file's delays, durations, repeats, auto-reverse and ease in/out. An
+  the same each time for a shape, filling at the film's pace (pattern pictures change 60 times
+  a second, drawn one at a time while the show is idle); with the file's delays, durations, repeats, auto-reverse and ease in/out. An
   arrival by a click plays the slide's on-entry step first, and "after previous" chains run on
   their own times. A filter the viewer does not draw (the contract lists them in
   `fixtures/pptx-timing/fallbacks.json`, under `filters`: only `slide`) fades; an entrance or exit
@@ -1103,6 +1104,43 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   view, the timer, the sync and the invite are the shared show controller
   (`show/showController.svelte.ts`, messages and the leading rule in `show/showSync.ts`); the
   layout is `show/PresenterView.svelte` and the dots `show/ClickDots.svelte`.
+- **A deck's animation timeline.** The bar's timeline switch (offered when any slide of the deck
+  has an animation or a transition; off until asked for, and kept while the view lives, as the
+  notes and thumbnails switches are) opens a rail beside the stage, under it in a narrow pane
+  (`PptxTimeline.svelte`). It lists what PowerPoint's Animation Pane would for the slide on the
+  stage, read-only: a deck's timeline is edited in PowerPoint, and nothing here writes `p:timing`.
+  On top, one quiet line for the slide's transition: its name with its direction (`push up`,
+  `split vertical in`, `morph by word`), a mark and a time when the show moves on by itself, and
+  its duration. Then each click, numbered as the dots count them (a `start` row stands for the
+  slide before its first click; what runs there by itself is listed in its place), one row an
+  effect: the effect by the contract's name (`fly-in` `from left`, `wipe-out` `to top`,
+  `other entrance` for a preset outside the vocabulary), its target (the shape's name, `¶2` or
+  `¶2–4` and the paragraph's first words for a paragraph build, `background` for a text box's
+  fill; a shape the deck doesn't name goes by `#id`), a clock where it starts after the previous
+  effect (none where it starts with it), its own delay (`+0.5s`, in a column of its own on a
+  slide that has any) and its duration (`∞` for one that lasts until the slide ends). An effect
+  or transition the viewer plays as a fade carries `≈`, and every row's tooltip says all of it in
+  words. In a narrow rail a row's parts give way in turn: the shape's name first, then the
+  paragraph's words, the effect's name never. Sequences that a click on a shape starts are listed
+  last, each under "on a click of <shape>", outside the click order. Pointing at a row (or moving
+  to it with the keys) outlines its target on the stage, where the build on screen has put it and
+  turned as it is: an overlay of the view's own, never a style on the slide's shapes; a paragraph
+  is outlined on its own lines, and a member of a group by itself where the renderer drew one
+  element a member, else by its group. A click on a row shows the slide after that row's click (a
+  jump, so nothing plays), and the rail marks the click on the stage and keeps it in view as the
+  dots step. In edit mode the stage shows the slide as drawn, so a row selects its shape instead
+  (the rows of the selected shape are lit; nothing is selected while a shape's text is being
+  typed) and no state changes. One Tab stop among the rows; ↑ ↓ Home End move along them, Enter
+  or Space acts, Escape goes back to the slide as drawn. The rail is not part of the show, the
+  presenter's view or a show window. Its rows are worked out only while it is open
+  (`pptxTimelineRows.ts`, held to every corpus slide's golden by `pptxTimelineRows.test.ts`), 300
+  effects of a slide at a time with the rest listed on request, and a deck's strings (shape
+  names, paragraph words) are cut short and only ever rendered as text.
+  **Thumbnails are marked**: a small picture for a transition (another for Morph) and one for
+  builds with the number of clicks (`PptxSlideMarks.svelte`), laid over the thumbnail's corner so
+  the strip's layout never changes; the thumbnail's tooltip says what they are (`fade 2s · 3
+  clicks (5 effects)`). Each slide's marks are read from its timing a few slides at a time after
+  the deck opens (`DeckMarks`, without building any slide's states).
 - **Editing a deck.** The bar's **edit** turns the stage into an editor (`PptxEditLayer.svelte`):
   click a shape to select it (the grey around the slide deselects), drag it (snapping to the
   slide's edges and centre and to other shapes, with guides and a position readout in points;

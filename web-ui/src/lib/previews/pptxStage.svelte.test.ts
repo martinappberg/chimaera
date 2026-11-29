@@ -178,6 +178,23 @@ describe("palettes and timings", () => {
     t.replace(slides[0]!, xml);
     expect(t.has("a")).toBe(false);
   });
+
+  it("a peek reads a slide's timeline and keeps nothing: the slide is still unparsed, and parses the same after", () => {
+    const xml = fs.readFileSync(new URL("split-any-behaviour.xml", CASES), "utf8");
+    const t = new SlideTimings();
+    const slides = [{ slidePath: "a", sourceXml: xml }, { slidePath: "b" }];
+    t.reset(slides);
+    const seen = t.peek(slides[0])!;
+    expect(seen.steps.length).toBe(3);
+    expect(t.has("a")).toBe(false);
+    expect(t.counts(slides)).toEqual([1, 1]);
+    const got = t.of(slides[0], () => null)!;
+    expect(got.timeline).toEqual(seen);
+    // Once parsed, the peek is the parsed timeline itself.
+    expect(t.peek(slides[0])).toBe(got.timeline);
+    expect(t.peek(slides[1])).toBeNull();
+    expect(t.peek(undefined)).toBeNull();
+  });
 });
 
 describe("a click onto another slide (playArrival)", () => {

@@ -179,9 +179,27 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     active, a plugin's tools join `tools/list`, pass the call gate (elsewhere a call is refused,
     JSON-RPC -32602, "… isn't switched on in this workspace …"), and its instruction paragraph
     joins `initialize`, in catalog (id) order, **before** chimaera's own text: Claude Code
-    keeps only the first ~4 KB of a server's instructions, which chimaera's text alone
-    fills, so a paragraph after it never reached Claude (`mcp.rs::initialize_result`). A
+    keeps only the first 4096 characters of a server's instructions and Codex shows little but
+    their opening, so a paragraph after chimaera's text never reached an agent. A
     plugin that can't answer (refused, faulted) adds nothing.
+  - **The plugins' lead is a budget of their own, shared fairly, and a cut is marked**
+    (`plugins/lead.rs`, used by `mcp.rs::initialize_result`). All active plugins' paragraphs
+    together lead with at most 2048 bytes; a chat's plan paragraph follows and no longer counts
+    against it (sharing one budget left a chat about 1000 bytes for every plugin together, and a
+    longer paragraph was moved behind chimaera's text, where Claude never saw it: the PowerPoint
+    plugin's guidance reached no Claude chat). The budget is split evenly between the plugins
+    that have a paragraph, and what a short one leaves goes to the longer ones. A paragraph over
+    its share is cut at a sentence end and says so in place, naming the plugin's guide tool (a
+    tool called `guide` or `…_guide`): ` [Cut to fit: call deck_guide for all of PowerPoint's
+    guidance.]`; the rest follows chimaera's own text as `PowerPoint, continued: …`. With two or
+    more plugins on, one host-written line names them and the tool to start with first (at most
+    256 bytes on top), which is what Codex shows of the lead. What a full lead pushes past
+    Claude Code's window is the end of chimaera's own text, whose tools each carry their own
+    description. `chimaera plugin caps <plugin.toml>` (with the built `plugin.wasm` beside it, or
+    `--wasm`) and `chimaera plugin add` / `update` (`GET /plugins/{id}/guidance`) print a
+    paragraph's size against this budget, the 160 characters Codex shows, and a warning for
+    each thing that keeps an agent from reading it
+    ([author's guide](../agent-guides/plugins.md#what-agents-read-of-your-guidance)).
   - **Pre-allowed at spawn:** claude — `mcp__chimaera__<tool>` in the generated settings'
     `permissions.allow` (chat and TUI); codex chat — the driver's `mcp_auto_approve`; codex
     TUI — `-c mcp_servers.chimaera.url=…` + `bearer_token_env_var="CHIMAERA_MCP_KEY"` (the key
@@ -219,8 +237,17 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     on this host." when none is). `recommends` helps the
     agents the user runs but is never needed — mycelium's `mycelium@mycelium` is the example:
     the Knowledge reader works with no agent plugin at all. Both ride
-    `GET /workspaces/{id}/plugins` as lists of `{agent, id, marketplace}`, beside
+    `GET /workspaces/{id}/plugins` as lists of `{agent, id, marketplace, version}`, beside
     `requires_summary` / `recommends_summary`.
+  - **An agent-side plugin that fell behind is offered its update, never updated unasked.** When
+    the plugin's release names the agent-side plugin's `version` and the agent reports an older
+    installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's line reads
+    "claude · installed 0.1.0 · 0.2.1 available [Update]" (the attach sheet: "claude has decks
+    0.1.0 (0.2.1 available)"). Update runs the agent's own commands in a visible terminal,
+    refreshing the plugin's marketplace first (claude: `plugin marketplace update`, then `plugin
+    update`; codex: `plugin marketplace upgrade`, then `plugin add`), and only on that click.
+    Before this an installed agent-side plugin stayed at the version it was first installed at:
+    the card offered Install and nothing after.
   - **Agent-plugin installs are the agent's own CLI** in a visible `install <plugin> for
     <agent>` terminal (ids and marketplace sources charset-gated, never flag-shaped); 409 when
     the agent binary is missing. `plugins/install-agent.sh` receives metadata as arguments,

@@ -1508,31 +1508,11 @@ impl PluginRuntime {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "all plugin instances are busy — retry shortly".to_string())?;
-            let access = super::capabilities::Access::of(m);
-            let mut host = HostState::new(&m.id, ws, access);
-            host.manifest = Some(Arc::new(m.clone()));
-            let mut store = Store::new(&shared()?.engine, host);
-            store.limiter(|s| &mut s.limits);
-            // Yield to tokio on every tick; stop the guest past its budget.
-            store.epoch_deadline_callback(|ctx| {
-                Ok(if Instant::now() < ctx.data().deadline {
-                    UpdateDeadline::Yield(1)
-                } else {
-                    UpdateDeadline::Interrupt
-                })
-            });
+            let mut store = store_for(m, ws)?;
             store.data_mut().begin(state, &cx, budget, kind);
             store.set_epoch_deadline(1);
-            let made = tokio::time::timeout(budget + HOST_GRACE, async {
-                match &pre {
-                    Pre::V1(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V1),
-                    Pre::V2(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V2),
-                    Pre::V3(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V3),
-                    Pre::V4(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V4),
-                    Pre::V5(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V5),
-                }
-            })
-            .await;
+            let made =
+                tokio::time::timeout(budget + HOST_GRACE, instantiate(&pre, &mut store)).await;
             store.data_mut().end();
             match made {
                 Ok(Ok(plugin)) => {
@@ -1624,6 +1604,59 @@ impl PluginRuntime {
             unreachable!("instructions answers Instructions")
         };
         let offer = check_offer(m, defs, instructions);
+        if let Err(refused) = &offer {
+            tracing::error!(plugin = %m.id, %refused, "plugin refused");
+        }
+        crate::lock(&self.offers).insert(offer_key(m), offer.clone());
+        offer
+    }
+
+    /// `m`'s offer for a reader that is no session (the install step's
+    /// guidance line): the one a session was already handed, else asked of
+    /// a detached instance and kept. The same gate as every call: a build
+    /// that is faulted, held or no longer current never runs.
+    pub(crate) async fn guidance(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+    ) -> Result<Offer, String> {
+        if let Some(fault) = &m.origin.fault {
+            return Err(format!("{} can't run on this daemon: {fault}", m.name));
+        }
+        if super::trust::hold(state, m).is_some() {
+            return Err(format!(
+                "{} can't run here until it is trusted and allowed",
+                m.name
+            ));
+        }
+        super::still_current(state, m, None)?;
+        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
+            return known.clone();
+        }
+        if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
+            return Err(refused.clone());
+        }
+        // A build that can't compile is remembered, as `run` remembers it.
+        let pre = match component(m).await {
+            Ok(pre) => pre,
+            Err(refused) => {
+                crate::lock(&self.refused).insert(offer_key(m), refused.clone());
+                return Err(refused);
+            }
+        };
+        // From the daemon's own pool: the cap on live instances holds for
+        // this reader as for every call.
+        let permit = self
+            .instances
+            .0
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "all plugin instances are busy — retry shortly".to_string())?;
+        // The check against the manifest is kept, pass or fail, as `offer`
+        // keeps it. A build that did not answer is not: no workspace is
+        // involved to count a fault against, and the first session to ask
+        // records why.
+        let offer = ask_detached(m, pre, permit).await?;
         if let Err(refused) = &offer {
             tracing::error!(plugin = %m.id, %refused, "plugin refused");
         }
@@ -1882,6 +1915,93 @@ impl PluginRuntime {
 
 fn tool_error(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+/// A fresh store for `m` in `ws`: nothing granted, the limits armed, the
+/// guest stopped past its deadline (the caller sets one before each call).
+fn store_for(m: &Manifest, ws: &str) -> Result<Store<HostState>, String> {
+    let access = super::capabilities::Access::of(m);
+    let mut host = HostState::new(&m.id, ws, access);
+    host.manifest = Some(Arc::new(m.clone()));
+    let mut store = Store::new(&shared()?.engine, host);
+    store.limiter(|s| &mut s.limits);
+    // Yield to tokio on every tick; stop the guest past its budget.
+    store.epoch_deadline_callback(|ctx| {
+        Ok(if Instant::now() < ctx.data().deadline {
+            UpdateDeadline::Yield(1)
+        } else {
+            UpdateDeadline::Interrupt
+        })
+    });
+    Ok(store)
+}
+
+async fn instantiate(pre: &Pre, store: &mut Store<HostState>) -> wasmtime::Result<Bindings> {
+    match pre {
+        Pre::V1(pre) => pre.instantiate_async(store).await.map(Bindings::V1),
+        Pre::V2(pre) => pre.instantiate_async(store).await.map(Bindings::V2),
+        Pre::V3(pre) => pre.instantiate_async(store).await.map(Bindings::V3),
+        Pre::V4(pre) => pre.instantiate_async(store).await.map(Bindings::V4),
+        Pre::V5(pre) => pre.instantiate_async(store).await.map(Bindings::V5),
+    }
+}
+
+/// What `m` offers, asked of an instance that belongs to no workspace and
+/// is dropped once it answered: `tools` and `instructions` take no context,
+/// and with no call in flight every host import answers an error, so the
+/// component reads and writes nothing. For measuring a build's guidance
+/// where no session is involved (`chimaera plugin caps` with no daemon at
+/// all, `PluginRuntime::guidance`).
+pub(crate) async fn detached_offer(m: &Manifest) -> Result<Offer, String> {
+    let pre = component(m).await?;
+    // No daemon's instance pool to draw from: the one instance of a
+    // `chimaera plugin caps` run.
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .expect("a fresh semaphore has its permit");
+    ask_detached(m, pre, permit).await?
+}
+
+/// `detached_offer` on a compiled build, holding `permit` while the
+/// instance lives. The outer error is a build that did not answer (a trap,
+/// its budget); the inner result is the offer's check against the manifest,
+/// which is the same for every caller and may be kept.
+async fn ask_detached(
+    m: &Manifest,
+    pre: Pre,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Result<Offer, String>, String> {
+    let mut store = store_for(m, "")?;
+    store.data_mut().deadline = Instant::now() + CALL_BUDGET;
+    store.set_epoch_deadline(1);
+    let cx = wit::Context {
+        workspace: String::new(),
+        session: None,
+        mastermind: false,
+    };
+    let asked = tokio::time::timeout(CALL_BUDGET + HOST_GRACE, async {
+        let plugin = instantiate(&pre, &mut store).await?;
+        let mut live = Live {
+            store,
+            plugin,
+            sha256: m.wasm.sha256.clone(),
+            _permit: permit,
+        };
+        let Reply::Tools(defs) = invoke(&mut live, &cx, Call::Tools).await? else {
+            unreachable!("tools answers Tools")
+        };
+        let Reply::Instructions(instructions) = invoke(&mut live, &cx, Call::Instructions).await?
+        else {
+            unreachable!("instructions answers Instructions")
+        };
+        Ok::<_, wasmtime::Error>((defs, instructions))
+    })
+    .await;
+    match asked {
+        Ok(Ok((defs, instructions))) => Ok(check_offer(m, defs, instructions)),
+        Ok(Err(err)) => Err(format!("{} did not answer: {err:#}", m.name)),
+        Err(_) => Err(format!("{} did not answer within its budget", m.name)),
+    }
 }
 
 fn offer_key(m: &Manifest) -> BuildKey {
