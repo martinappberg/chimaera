@@ -90,11 +90,12 @@ export type SettingsMap = {
   "agents.communication.enabled": boolean;
   "agents.communication.wakes": "never" | "ask" | "auto" | "always";
   "agents.communication.freeSubagents": boolean;
+  "agents.openItems.enabled": boolean;
+  "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
   "dashboard.landing": "auto" | "never";
   "dashboard.cardDensity": "auto" | "comfortable" | "compact";
-  "dashboard.roster": "line" | "cards";
   "notifications.turnFinished": boolean;
   "notifications.needsYou": boolean;
   "notifications.agentMessages": boolean;
@@ -254,7 +255,7 @@ const DEFS = {
     title: "Agents can see and message each other",
     category: "Agents",
     description:
-      "Agents can see who else is working in the workspace and exchange messages. Works in Chat for every built-in agent, and in Terminal for Claude Code and Codex. Messages wait in an inbox when they cannot be delivered immediately. Off also turns the Mastermind off.",
+      "Agents can see who else is working in the workspace and exchange messages. Works in Chat for every built-in agent, and in Terminal for Claude Code and Codex. Messages wait in an inbox when they cannot be delivered immediately.",
     type: "boolean",
     default: true,
     scope: "daemon",
@@ -286,6 +287,27 @@ const DEFS = {
     default: false,
     scope: "daemon",
     note: "Claude chats. Codex reads a message while it waits on its subagents either way.",
+  },
+  "agents.openItems.enabled": {
+    title: "Open items",
+    category: "Agents",
+    description:
+      "Agents can note decisions they made and questions they left open.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
+    note: "New sessions get the tools; running ones stop at once and keep them listed until they restart.",
+  },
+  // Retired from the UI for now, its code kept: off hides every way in (the
+  // panel, the pane-bar icon, the shortcut, Quick Open); the daemon reads it too.
+  "mastermind.enabled": {
+    title: "Mastermind",
+    category: "Agents",
+    description:
+      "One agent per workspace that sees every session and can direct the others.",
+    type: "boolean",
+    default: false,
+    scope: "daemon",
   },
 
   // Claude Code's own switch, set per session through the generated
@@ -351,26 +373,13 @@ const DEFS = {
     title: "Agent Card Density",
     category: "Dashboard",
     description:
-      "Auto switches to compact rows once seven or more agents are present.",
+      "Whether running agents show as cards or rows. Auto shows cards for up to three agents.",
     type: "enum",
     default: "auto",
     options: [
       { value: "auto", label: "Auto" },
       { value: "comfortable", label: "Comfortable" },
       { value: "compact", label: "Compact" },
-    ],
-    scope: "client",
-  },
-  "dashboard.roster": {
-    title: "Now",
-    category: "Dashboard",
-    description:
-      "How the dashboard shows who is running.",
-    type: "enum",
-    default: "line",
-    options: [
-      { value: "line", label: "One line" },
-      { value: "cards", label: "Cards" },
     ],
     scope: "client",
   },
@@ -438,7 +447,7 @@ const DEFS = {
     title: "Font Size",
     category: "Chat",
     description:
-      "The whole chat surface: transcript, composer, tool cards, trays and the dashboard's Mastermind.",
+      "The whole chat surface: transcript, composer, tool cards and trays.",
     type: "number",
     default: 14,
     min: 11,
