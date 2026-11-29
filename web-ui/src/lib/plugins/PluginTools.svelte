@@ -157,7 +157,7 @@
           title={canInstall ? installTitle(t, name) : `${name} has to be able to run here first`}
           onclick={() => void run(t, "install")}
         >
-          {#if busy && working?.what !== "remove"}
+          {#if busy && working?.what !== "remove" && t.progress?.stage !== "removing"}
             {t.installed === null ? "Installing…" : "Updating…"}
           {:else}
             {t.installed === null ? "Install" : "Update"}

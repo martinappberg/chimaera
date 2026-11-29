@@ -639,7 +639,9 @@ export interface ToolState {
   programs: string[];
   installing: boolean;
   /** While installing: the stage (`downloading`, `unpacking`, `setting
-   *  up`) and, downloading, the bytes so far of the declared size. */
+   *  up`; for a data pack also `replacing`, while it waits for reads to
+   *  end, and `removing`, while a removal does: it holds the row the same
+   *  way) and, downloading, the bytes so far of the declared size. */
   progress: { stage: string; done: number; total: number } | null;
   installed: { version: string; bytes: number; installed_ms: number } | null;
   current: boolean;
