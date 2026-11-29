@@ -1877,6 +1877,156 @@ async fn create_codex_agent_is_plain_tui_with_agent_kind() {
     assert!(!settings_path.exists(), "codex must not get hook settings");
 }
 
+/// An Antigravity terminal resumes by id (`--conversation`) and carries its
+/// session settings; its statusLine names the conversation, and once it has
+/// one, and chat runs `agy acp` (from AGY_CLI_CHAT_MIN), the row offers the
+/// switch to chat. The fake agy records its argv.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_terminal_resumes_by_id_and_switches_once_its_conversation_is_known() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = test_state();
+    let dir = test_dir("agy-terminal-resume");
+    let argv_file = dir.join("argv.txt");
+    let fake = dir.join("agy");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 600\n",
+            argv_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    preset_agent(
+        &state,
+        agents::AgentKind::Antigravity,
+        Ok(fake.clone()),
+        Some("1.5.18"),
+    );
+    let (_, ws) = request(
+        &state,
+        Method::POST,
+        "/api/v1/workspaces",
+        Some(serde_json::json!({"root": dir.to_string_lossy()})),
+    )
+    .await;
+    let argv_of = || async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(argv) = std::fs::read_to_string(&argv_file) {
+                let _ = std::fs::remove_file(&argv_file);
+                break argv.lines().map(str::to_string).collect::<Vec<_>>();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "agy never started");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+
+    let (status, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws["id"], "kind": "agent", "agent": "agy",
+            "resume": "conv-1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let id = session["id"].as_str().unwrap().to_string();
+    let argv = argv_of().await;
+    let settings = agents::settings_path(&id);
+    assert_eq!(
+        argv,
+        [
+            "--settings".to_string(),
+            settings.to_string_lossy().into_owned(),
+            "--conversation".into(),
+            "conv-1".into(),
+        ]
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(written["statusLine"]["stack_with_default"], true);
+    // Resumed: the id is known, and `agy acp` serves chat at 1.5.18.
+    assert_eq!(session_entry(&state, &id).await["view_switchable"], true);
+
+    // A fresh terminal: no id until its statusLine names one.
+    let (_, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws["id"], "kind": "agent", "agent": "agy"})),
+    )
+    .await;
+    let fresh = session["id"].as_str().unwrap().to_string();
+    assert!(!argv_of().await.iter().any(|a| a == "--conversation"));
+    assert_eq!(
+        session_entry(&state, &fresh).await["view_switchable"],
+        false
+    );
+    let key = crate::lock(&state.agents)[&fresh].key.clone();
+    let statusline = |conversation: &str| {
+        serde_json::json!({
+            "conversation_id": conversation,
+            "transcript_path": "/h/.gemini/antigravity/brain/.system_generated/logs/transcript.jsonl",
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 3},
+        })
+    };
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{fresh}?key={key}&event=statusline"),
+        Some(statusline("")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        session_entry(&state, &fresh).await["view_switchable"],
+        false
+    );
+    request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{fresh}?key={key}&event=statusline"),
+        Some(statusline("conv-2")),
+    )
+    .await;
+    let row = session_entry(&state, &fresh).await;
+    assert_eq!(row["view_switchable"], true);
+    assert_eq!(row["usage"]["context_pct"], 3);
+    let record = crate::lock(&state.agents)[&fresh].clone();
+    assert_eq!(record.resume_id().as_deref(), Some("conv-2"));
+    // agy's transcript_path is not a per-conversation file: never recorded.
+    assert_eq!(record.transcript_path, None);
+
+    // Below AGY_CLI_CHAT_MIN chat runs the standalone server, which keeps
+    // its own store: no switch, id or not.
+    preset_agent(
+        &state,
+        agents::AgentKind::Antigravity,
+        Ok(fake.clone()),
+        Some("1.5.12"),
+    );
+    let (_, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws["id"], "kind": "agent", "agent": "agy",
+            "resume": "conv-3",
+        })),
+    )
+    .await;
+    let old = session["id"].as_str().unwrap().to_string();
+    argv_of().await;
+    assert_eq!(session_entry(&state, &old).await["view_switchable"], false);
+    for id in [id, fresh, old] {
+        let _ = state.sessions.kill(&id);
+    }
+}
+
 #[tokio::test]
 async fn create_agent_validates_agent_model_and_resume() {
     let state = test_state();

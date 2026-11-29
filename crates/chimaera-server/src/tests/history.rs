@@ -691,3 +691,47 @@ async fn acp_turns_without_usage_do_not_claim_zero_tokens() {
         assert_eq!(row.usage.tokens_out, None);
     }
 }
+
+/// `agy acp` answers each prompt with the turn's own tokens (PROTOCOL.md
+/// Pass 65): the record sums them, as a claude chat's results are summed.
+#[tokio::test]
+async fn acp_turns_with_usage_sum_their_tokens() {
+    use chimaera_agent::model::{AgentEvent, Usage};
+    let state = test_state();
+    let ws = make_workspace(&state, "history-acp-summed").await;
+    let sid = "s-agy-summed";
+    plant_agent_record(
+        &state,
+        sid,
+        &ws,
+        agents::AgentKind::Antigravity,
+        Some("Usage sum"),
+        None,
+    );
+    history::open(&state, sid, StartedBy::You);
+    for (input, output) in [(9_807, 23), (31_232, 420)] {
+        history::observe_chat(
+            &state,
+            sid,
+            &AgentEvent::TurnCompleted {
+                turn_id: "turn".into(),
+                usage: Usage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    ..Usage::default()
+                },
+            },
+        );
+    }
+    recents::retire(
+        &state,
+        sid,
+        None,
+        None,
+        chimaera_agent::model::SessionUi::Chat,
+    );
+    let rows = records(&state, &ws);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage.tokens_in, Some(41_039));
+    assert_eq!(rows[0].usage.tokens_out, Some(443));
+}

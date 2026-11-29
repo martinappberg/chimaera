@@ -18,8 +18,8 @@ use crate::AppState;
 pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
-    /// An agent TUI. `resume` is a claude conversation id (`--resume <id>`);
-    /// callers guarantee it is only set for [`AgentKind::Claude`].
+    /// An agent TUI. `resume` is a native conversation id; callers
+    /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
     Agent {
         kind: AgentKind,
         model: Option<String>,
@@ -154,6 +154,15 @@ pub(crate) async fn spawn_session(
                 agent_kind,
                 detection.managed,
             ));
+            // Whether a chat would open this terminal's conversations now
+            // (the row's view switch), judged on the activation path.
+            let shares_conversations = crate::launcher::chat_shares_conversations(
+                state,
+                agent_kind,
+                &bin,
+                detection.version.as_deref(),
+            )
+            .await;
             let (guard, mut binaries) =
                 crate::runtime_retention::acquire(state, Some(agent_kind), vec![bin])
                     .await
@@ -195,6 +204,11 @@ pub(crate) async fn spawn_session(
                         return Err(SpawnFailure::Internal(err));
                     }
                 }
+            } else if agent_kind == AgentKind::Antigravity {
+                // agy has no hooks to wire per session; its statusLine
+                // reports the conversation id (`agents::write_agy_settings`).
+                crate::agents::agy_session_settings(state, &id, &key, detection.version.as_deref())
+                    .await
             } else {
                 None
             };
@@ -227,8 +241,9 @@ pub(crate) async fn spawn_session(
                 Vec::new()
             };
             // Codex resume is a subcommand (`codex resume <thread>`), not a
-            // flag. Fresh Codex and every Claude/Gemini spawn keep the normal
-            // builder; the dedicated resume builder pins Codex's argv order.
+            // flag. Fresh Codex and every other spawn keep the normal builder
+            // (claude `--resume`, agy `--conversation`); the dedicated resume
+            // builder pins Codex's argv order.
             let mut argv = if agent_kind == AgentKind::Codex && resume.is_some() {
                 crate::launcher::build_agent_resume_command(
                     agent_kind,
@@ -293,6 +308,7 @@ pub(crate) async fn spawn_session(
             // keeps it); remember the ancestor so recents can hide (and later
             // supersede) the old conversation either way.
             record.resumed_from = resume.clone();
+            record.shares_conversations = shares_conversations;
             // A carried-over title slots in as the provisional first-prompt
             // name: it loses to any real title the agent produces, exactly
             // like a first prompt would.

@@ -902,10 +902,13 @@ enum RestorePlan {
 
 /// Pure restore policy, split out for tests: shells and claude respawn
 /// (claude resumes its conversation; a claude that never got a transcript
-/// has nothing to lose and boots fresh). The ledger does not capture a fresh
-/// Codex TUI's native thread id, so it cannot target `codex resume <id>`
-/// precisely; respawning fresh while pretending continuity would be a lie,
-/// so that entry retires into Recents instead.
+/// has nothing to lose and boots fresh). An Antigravity terminal respawns
+/// with `agy --conversation <id>` when the ledger knows its id: agy's
+/// statusLine reports the conversation it is on, including after an
+/// in-TUI `/resume` or `/new` (`AgentKind::terminal_reports_conversation`).
+/// A Codex TUI reports nothing, so any id the ledger holds for it is only
+/// the one it started from; respawning that while pretending continuity
+/// would be a lie, so that entry retires into Recents instead.
 ///
 /// A **chat** session respawns for BOTH agents: the chat drivers resume
 /// in-band (claude `--resume`, codex `thread/resume`) and the on-disk journal
@@ -924,7 +927,11 @@ fn plan_restore(entry: &LedgerEntry, restore_enabled: bool, workspace_exists: bo
             }
         }
         Some(agent) => {
-            if restore_enabled && workspace_exists && agent.kind == AgentKind::Claude {
+            let resumable = agent.kind == AgentKind::Claude
+                || (agent.kind.terminal_resume()
+                    && agent.kind.terminal_reports_conversation()
+                    && agent.resume.is_some());
+            if restore_enabled && workspace_exists && resumable {
                 RestorePlan::Respawn
             } else {
                 RestorePlan::Retire
@@ -983,7 +990,9 @@ async fn respawn(
     let kind = match &entry.agent {
         None => crate::spawn::SpawnKind::Shell,
         Some(agent) => {
-            let resume = {
+            // Claude's id needs its transcript on disk; the others keep
+            // conversations in their own store by id and resume it as given.
+            let resume = if agent.kind == AgentKind::Claude {
                 let store = state.claude_projects_dir.clone();
                 let entry = entry.clone();
                 let root = workspace.root.clone();
@@ -991,6 +1000,8 @@ async fn respawn(
                     .await
                     .ok()
                     .flatten()
+            } else {
+                agent.resume.clone()
             };
             if resume.is_none() && agent.resume.is_some() {
                 tracing::info!(session = %entry.id,
@@ -1063,12 +1074,12 @@ fn retire_to_recents(state: &Arc<AppState>, entry: &LedgerEntry, last_active: u6
     let recent = crate::recents::RecentEntry {
         kind: agent.kind,
         title,
-        // Only promise resumption the handle can actually deliver. Codex chat
-        // resumes its thread in-protocol (no transcript file to check), so its
-        // native id passes straight through; claude (chat or TUI) needs the
-        // transcript on disk (`resolve_resume`), else the row honestly starts
-        // fresh (existing UI rule).
-        resume: if is_chat && agent.kind != AgentKind::Claude {
+        // Only promise resumption the handle can actually deliver. The other
+        // agents resume by id from their own store (no transcript file to
+        // check), so their native id passes straight through; claude (chat or
+        // TUI) needs the transcript on disk (`resolve_resume`), else the row
+        // honestly starts fresh (existing UI rule).
+        resume: if agent.kind != AgentKind::Claude {
             agent.resume.clone()
         } else {
             resolve_resume(&state.claude_projects_dir, entry, root.as_deref())
@@ -1198,7 +1209,7 @@ mod tests {
 
     #[test]
     fn restore_policy() {
-        // Shells and claude respawn; other agents retire (no verified resume).
+        // Shells and claude respawn; other agents retire unless their id is known.
         assert_eq!(
             plan_restore(&shell_entry(), true, true),
             RestorePlan::Respawn
@@ -1214,6 +1225,30 @@ mod tests {
         );
         assert_eq!(
             plan_restore(&agent_entry(AgentKind::Codex, None), true, true),
+            RestorePlan::Retire
+        );
+        // A Codex TUI never confirms its thread: an id held for it may be
+        // stale, so it still retires.
+        assert_eq!(
+            plan_restore(&agent_entry(AgentKind::Codex, Some("thread-1")), true, true),
+            RestorePlan::Retire
+        );
+        // agy's statusLine reports its conversation: it comes back by id.
+        assert_eq!(
+            plan_restore(
+                &agent_entry(AgentKind::Antigravity, Some("conv-1")),
+                true,
+                true
+            ),
+            RestorePlan::Respawn
+        );
+        assert_eq!(
+            plan_restore(&agent_entry(AgentKind::Antigravity, None), true, true),
+            RestorePlan::Retire
+        );
+        // Grok's terminal takes no id: its entry retires even with one.
+        assert_eq!(
+            plan_restore(&agent_entry(AgentKind::Grok, Some("g-1")), true, true),
             RestorePlan::Retire
         );
         // Chat sessions respawn for BOTH agents (both chat drivers resume

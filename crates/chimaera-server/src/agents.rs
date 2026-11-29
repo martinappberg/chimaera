@@ -261,6 +261,100 @@ pub(crate) fn write_settings(
     Ok(path)
 }
 
+/// Write an Antigravity terminal's session settings (`agy --settings <file>`,
+/// "settings for this session only, never saved"; mode 0600, the wrapper it
+/// names holds the session key's header file): the same statusLine wrapper
+/// a Claude TUI gets ([`write_statusline_script`]), here for the
+/// conversation id agy puts in the statusLine input (`conversation_id`,
+/// empty until the first prompt; agy 1.5.18), plus the usage fields its
+/// Claude-shaped input carries. The user's own statusLine (`user`, from
+/// `runtimes::agy_user_statusline`) keeps rendering through the wrapper,
+/// with its other keys as they were; with none, `stack_with_default` keeps
+/// agy's default status line, so the empty wrapper leaves the TUI as it was
+/// (seen live: a custom line without it replaces the default). `None` when
+/// the user's statusLine cannot be reproduced: their own config stays in
+/// charge and the id stays unknown.
+pub(crate) fn write_agy_settings(
+    session_id: &str,
+    key: &str,
+    port: u16,
+    user: Option<&serde_json::Value>,
+) -> anyhow::Result<Option<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(passthrough) = statusline_passthrough(user) else {
+        return Ok(None);
+    };
+    let script = write_statusline_script(session_id, key, port, passthrough.as_deref())?;
+    let mut statusline = user
+        .and_then(|u| u.as_object())
+        .cloned()
+        .unwrap_or_default();
+    statusline.insert("type".into(), json!("command"));
+    statusline.insert("command".into(), json!(sh_quote(&script)));
+    if passthrough.is_none() {
+        statusline.insert("stack_with_default".into(), json!(true));
+    }
+    let settings = json!({ "statusLine": statusline });
+    let path = settings_path(session_id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&settings)?)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// An Antigravity terminal's `--settings` file, written off the reactor
+/// ([`write_agy_settings`]). Only for an agy at `AGY_CLI_CHAT_MIN` or newer
+/// (`version`, the probed `--version` line): `--settings` arrived in 1.5.0
+/// (1.3.4 has none, and an unknown flag would stop the TUI), and the
+/// conversation id only matters where a chat runs `agy acp` and can share
+/// the conversation. A failure costs only that id, never the spawn: `None`,
+/// logged.
+pub(crate) async fn agy_session_settings(
+    state: &AppState,
+    session_id: &str,
+    key: &str,
+    version: Option<&str>,
+) -> Option<PathBuf> {
+    if !version.is_some_and(|v| {
+        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
+    }) {
+        return None;
+    }
+    let (id, key, port) = (session_id.to_string(), key.to_string(), state.port);
+    let user_settings = state.agy_settings_path.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let user = crate::runtimes::agy_user_statusline(&user_settings);
+        write_agy_settings(&id, &key, port, user.as_ref())
+    })
+    .await;
+    match written {
+        Ok(Ok(path)) => path,
+        Ok(Err(error)) => {
+            tracing::warn!(session = %session_id, %error, "agy session settings not written");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(session = %session_id, %error, "agy session settings task failed");
+            None
+        }
+    }
+}
+
+/// The conversation id an Antigravity statusLine input names, when it is
+/// one a resume could pass (`launcher::safe_arg`, bounded).
+fn agy_conversation_id(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| id.len() <= 128 && crate::launcher::safe_arg(id))
+}
+
 /// Bring a session's existing generated settings file up to date for a
 /// respawn that reuses it (a view switch or rewind): `enabled`, when set, is
 /// the conversation's latest pick, which a live toggle changed only in the
@@ -373,11 +467,13 @@ fn write_statusline_script(
     std::fs::set_permissions(&hdr_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to chmod {}", hdr_path.display()))?;
     let stamp = statusline_script_path(session_id).with_extension("stamp");
+    let conv_stamp = statusline_script_path(session_id).with_extension("conv");
     // The runtime dir usually has a safe charset, but a user-set
     // CHIMAERA_HOME (or a dev build's home dir) can carry spaces or quotes —
     // embed it shell-quoted so the script never breaks on its own path.
     // The URL is generated hex/digits; quoted anyway for uniformity.
     let stamp = sh_quote(&stamp.to_string_lossy());
+    let conv_stamp = sh_quote(&conv_stamp.to_string_lossy());
     let url_q = sh_quote(&url);
     let hdr_q = sh_quote(&hdr_path.to_string_lossy());
     // The POST is throttled to one per 2s via an epoch stamp file: claude
@@ -390,19 +486,31 @@ fn write_statusline_script(
     // reports EOF-without-newline as failure while still filling the
     // variable, so the value survives `|| :` and the case guards empty or
     // corrupt content.
+    //
+    // A changed conversation id (agy's `conversation_id`: empty before the
+    // first prompt, then the id, a new one after `/resume` or `/new`) posts
+    // at once, whatever the throttle says: the id decides the view switch
+    // and the restart's resume, and agy may not repaint again soon. It is
+    // cut out with parameter expansion (no fork); Claude's input has no such
+    // key, so its id stays empty and only the throttle applies.
     let mut script = format!(
         "#!/bin/sh\n\
          # generated by chimaera — do not edit (rewritten on session spawn)\n\
-         # Tees claude's statusline JSON to the chimaera daemon (usage telemetry\n\
-         # for the dashboard, at most one POST per 2s); your own statusline, if\n\
-         # configured, still renders exactly as before.\n\
+         # Tees the agent's statusline JSON to the chimaera daemon (usage and\n\
+         # conversation id, at most one POST per 2s unless the id changed);\n\
+         # your own statusline, if configured, still renders exactly as before.\n\
          input=$(cat)\n\
          now=$(date +%s)\n\
          last=0\n\
          if [ -f {stamp} ]; then IFS= read -r last < {stamp} || :; fi\n\
          case $last in ''|*[!0-9]*) last=0;; esac\n\
-         if [ \"$((now - last))\" -ge 2 ]; then\n\
+         conv=\n\
+         case $input in *'\"conversation_id\"'*) conv=${{input#*'\"conversation_id\"'}}; conv=${{conv#*'\"'}}; conv=${{conv%%'\"'*}};; esac\n\
+         lastconv=\n\
+         if [ -f {conv_stamp} ]; then IFS= read -r lastconv < {conv_stamp} || :; fi\n\
+         if [ \"$((now - last))\" -ge 2 ] || [ \"$conv\" != \"$lastconv\" ]; then\n\
          printf '%s' \"$now\" > {stamp}\n\
+         printf '%s' \"$conv\" > {conv_stamp}\n\
          printf '%s' \"$input\" | curl -s -m 5 -H @{hdr_q} -H 'Content-Type: application/json' \
          --data-binary @- {url_q} >/dev/null 2>&1 &\n\
          fi\n"
@@ -562,16 +670,26 @@ pub(crate) async fn ingest(
             if record.key != presented_key {
                 return (StatusCode::FORBIDDEN, Json(json!({"error": "bad key"}))).into_response();
             }
+            // An Antigravity terminal names its conversation here (its
+            // only report of it); it follows a `/resume` or `/new` inside
+            // the TUI. Empty until the first prompt: nothing to keep yet.
+            let mut changed = false;
+            if record.kind == AgentKind::Antigravity {
+                if let Some(native) = agy_conversation_id(&payload) {
+                    if record.native_id.as_deref() != Some(native) {
+                        record.native_id = Some(native.to_string());
+                        changed = true;
+                    }
+                }
+            }
             let usage = statusline_usage(&payload);
             if usage.is_empty() {
                 tracing::debug!(session = %id, "statusline payload carried no usage fields; dropped");
-                false
             } else if record.usage.as_ref() != Some(&usage) {
                 record.usage = Some(usage);
-                true
-            } else {
-                false
+                changed = true;
             }
+            changed
         };
         // Key checked above: the record's running totals (history).
         crate::history::observe_statusline(&state, &id, &payload);
@@ -1346,6 +1464,126 @@ mod tests {
         assert_eq!(value["permissions"]["allow"], json!(["mcp__chimaera"]));
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&sid)).ok();
+    }
+
+    /// An agy terminal's session settings: the same heartbeat wrapper, which
+    /// reports the conversation id, with agy's default line kept when the
+    /// user has no statusLine of their own.
+    #[test]
+    fn agy_settings_report_the_conversation_and_keep_the_tui_as_it_was() {
+        // No statusLine of the user's: the wrapper prints nothing and agy's
+        // default line stays (stack_with_default).
+        let sid = fresh_session_id();
+        let path = write_agy_settings(&sid, "k", 43999, None).unwrap().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let script_path = statusline_script_path(&sid);
+        assert_eq!(
+            value,
+            json!({"statusLine": {
+                "type": "command",
+                "command": format!("'{}'", script_path.to_string_lossy()),
+                "stack_with_default": true,
+            }})
+        );
+        let script = std::fs::read_to_string(&script_path).unwrap();
+        assert!(script.contains("?event=statusline"), "{script}");
+        assert!(
+            !script.contains("printf '%s\\n'"),
+            "no passthrough: {script}"
+        );
+        let first = sid;
+
+        // The user's own line keeps rendering through the wrapper, with its
+        // other keys (and its own stacking choice) as they were.
+        let sid = fresh_session_id();
+        let user = json!({"type": "command", "command": "my-line --short", "padding": 1});
+        let path = write_agy_settings(&sid, "k", 43999, Some(&user))
+            .unwrap()
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["statusLine"]["padding"], 1);
+        assert!(value["statusLine"].get("stack_with_default").is_none());
+        let script = std::fs::read_to_string(statusline_script_path(&sid)).unwrap();
+        assert!(script.contains("| my-line --short"), "{script}");
+        for sid in [first, sid] {
+            std::fs::remove_file(settings_path(&sid)).ok();
+            std::fs::remove_file(statusline_script_path(&sid)).ok();
+            std::fs::remove_file(statusline_header_path(&sid)).ok();
+        }
+
+        // A line the wrapper can't reproduce stays the user's: no settings.
+        let multi = json!({"type": "command", "command": "a\nb"});
+        assert!(
+            write_agy_settings(&fresh_session_id(), "k", 43999, Some(&multi))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The wrapper's throttle lets a changed conversation id through at
+    /// once (agy names it on the paint after the first prompt, which may
+    /// fall inside the 2 s window), parsed with no fork in either spacing.
+    #[test]
+    fn a_changed_conversation_id_passes_the_statusline_throttle() {
+        use std::io::Write;
+        let sid = fresh_session_id();
+        let script = write_statusline_script(&sid, "k", 9, None).unwrap();
+        let conv = statusline_script_path(&sid).with_extension("conv");
+        let run = |input: &str| {
+            let mut child = std::process::Command::new("sh")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            std::fs::read_to_string(&conv).unwrap_or_default()
+        };
+        assert_eq!(run(r#"{"conversation_id": "", "model": {}}"#), "");
+        assert_eq!(
+            run(r#"{"conversation_id": "1f0c2a9e-77b1", "model": {}}"#),
+            "1f0c2a9e-77b1",
+            "a new id inside the window still posts"
+        );
+        assert_eq!(run(r#"{"model":{},"conversation_id":"conv-2"}"#), "conv-2");
+        // Claude's input names no conversation: the throttle alone decides.
+        assert_eq!(run(r#"{"session_id": "abc"}"#), "");
+        for path in [
+            statusline_script_path(&sid),
+            statusline_script_path(&sid).with_extension("stamp"),
+            conv,
+            statusline_header_path(&sid),
+        ] {
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    #[test]
+    fn agy_conversation_ids_are_resume_arguments() {
+        assert_eq!(
+            agy_conversation_id(
+                &json!({"conversation_id": "1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10"})
+            ),
+            Some("1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10")
+        );
+        // Before the first prompt agy sends an empty id.
+        assert_eq!(agy_conversation_id(&json!({"conversation_id": ""})), None);
+        assert_eq!(
+            agy_conversation_id(&json!({"conversation_id": "--evil"})),
+            None
+        );
+        assert_eq!(
+            agy_conversation_id(&json!({"conversation_id": "a b"})),
+            None
+        );
+        assert_eq!(agy_conversation_id(&json!({})), None);
     }
 
     /// The statusline heartbeat: the settings point `statusLine` at a

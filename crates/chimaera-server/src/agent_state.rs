@@ -99,8 +99,36 @@ impl AgentKind {
         matches!(self, Self::Antigravity | Self::Grok | Self::Cursor)
     }
 
-    pub(crate) fn native_chat_controls(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
+    /// Whether a terminal session of this agent can resume a conversation
+    /// by its native id: `claude --resume <id>`, `codex resume <id>`,
+    /// `agy --conversation <id>` (`launcher::build_agent_command` /
+    /// `build_agent_resume_command`). Grok and Cursor TUIs take none here.
+    pub(crate) fn terminal_resume(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+    }
+
+    /// Whether this agent's terminal tells the daemon which conversation it
+    /// is on, and keeps telling it after the user moves to another inside
+    /// the TUI: Claude through its hooks' transcript path, Antigravity
+    /// through its statusLine's `conversation_id`. A Codex TUI reports
+    /// nothing, so a handle the daemon holds for it (the id it was resumed
+    /// from) may be stale after an in-TUI `/new` or `/resume`.
+    pub(crate) fn terminal_reports_conversation(self) -> bool {
+        matches!(self, Self::Claude | Self::Antigravity)
+    }
+
+    /// Whether this agent's terminal and a chat run by `chat_bin` keep one
+    /// conversation store, so one native id moves between the two surfaces
+    /// (the view switch, a terminal resuming a chat's conversation). Claude
+    /// and Codex chat through their own CLI. Antigravity does when chat is
+    /// the CLI's own `agy acp`; the standalone ACP server keeps its own
+    /// store (`~/.gemini/antigravity-acp`), whose ids the CLI cannot open.
+    pub(crate) fn shares_conversations(self, chat_bin: &std::path::Path) -> bool {
+        match self {
+            Self::Claude | Self::Codex => true,
+            Self::Antigravity => !chimaera_agent::acp::is_agy_standalone_server(chat_bin),
+            Self::Gemini | Self::Grok | Self::Cursor => false,
+        }
     }
 
     /// Explicit registration: a new identity must never fall through to the
@@ -220,6 +248,17 @@ pub(crate) struct AgentRecord {
     /// continues the same thread id; Recents needs the ancestor to recognize
     /// the live continuation.
     pub(crate) resumed_from: Option<String>,
+    /// The conversation id the agent itself reports for this session, where
+    /// it reports one apart from a transcript path: an Antigravity terminal's
+    /// statusLine input (`conversation_id`, empty until the first prompt;
+    /// it follows a `/resume` or `/new` inside the TUI). Wins over the
+    /// transcript stem in [`Self::resume_id`].
+    pub(crate) native_id: Option<String>,
+    /// Whether this session's chat and terminal share one conversation store
+    /// ([`AgentKind::shares_conversations`]), judged at each spawn: a chat by
+    /// the executable it runs, a terminal by the one a chat would run now.
+    /// Gates the view switch ([`Self::view_switchable`]).
+    pub(crate) shares_conversations: bool,
     /// Files this session has written (PostToolUse hooks for file-writing
     /// tools): ordered, de-duplicated, most recently touched last, capped at
     /// [`FILES_TOUCHED_CAP`]. Never cleared — the list lives as long as the
@@ -368,6 +407,9 @@ impl AgentRecord {
             ai_title: None,
             first_prompt: None,
             resumed_from: None,
+            native_id: None,
+            // Until a spawn judges it: true where every chat shares the store.
+            shares_conversations: matches!(kind, AgentKind::Claude | AgentKind::Codex),
             files_touched: Vec::new(),
             compute_ctx_delivered: false,
             signed_out_at_start: false,
@@ -538,14 +580,38 @@ impl AgentRecord {
             .unwrap_or_else(|| self.kind.as_str().to_string())
     }
 
-    /// The session id `claude --resume` accepts: the transcript filename stem
-    /// (hooks report the transcript as `<store>/<cwd-key>/<session-id>.jsonl`).
+    /// The conversation id the agent reported for this session: an
+    /// agent-reported [`Self::native_id`], else the transcript filename stem
+    /// `claude --resume` accepts (hooks report the transcript as
+    /// `<store>/<cwd-key>/<session-id>.jsonl`).
     pub(crate) fn resume_id(&self) -> Option<String> {
-        self.transcript_path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
+        self.native_id.clone().or_else(|| {
+            self.transcript_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+    }
+
+    /// Whether the session row offers the chat/terminal switch (`view_switchable`).
+    /// The chat and terminal must share the conversation store. Claude and
+    /// Codex switch either way (a terminal with no known id opens a fresh
+    /// chat, as it always has); an ACP agent's terminal switches only once
+    /// its conversation id is known, since a chat started without one would
+    /// leave the terminal's conversation behind.
+    pub(crate) fn view_switchable(&self, on_chat: bool) -> bool {
+        self.switchable_with(self.shares_conversations, on_chat)
+    }
+
+    /// [`Self::view_switchable`] with the store verdict given: the switch
+    /// route judges a terminal's by the chat a switch would start now.
+    pub(crate) fn switchable_with(&self, shares_conversations: bool, on_chat: bool) -> bool {
+        shares_conversations
+            && (on_chat
+                || !self.kind.is_acp()
+                || self.resume_id().is_some()
+                || self.resumed_from.is_some())
     }
 }
 

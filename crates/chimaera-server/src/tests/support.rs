@@ -35,14 +35,19 @@ pub(super) fn test_state_with_port(port: u16) -> Arc<AppState> {
 
 pub(super) fn test_state_with_data_dir(port: u16, data_dir: PathBuf) -> Arc<AppState> {
     let config_dir = data_dir.join("config");
-    Arc::new(AppState::new(
+    // Never the developer's own agy settings: a statusLine there would
+    // change what an agy terminal's session settings hold.
+    let agy_settings = data_dir.join("agy-user-settings.json");
+    let mut state = AppState::new(
         "test-token".to_string(),
         "testhost".to_string(),
         4242,
         port,
         data_dir,
         config_dir,
-    ))
+    );
+    state.agy_settings_path = agy_settings;
+    Arc::new(state)
 }
 
 /// Test state with the Claude transcript store pointed at a fixture dir

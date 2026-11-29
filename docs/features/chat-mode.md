@@ -74,10 +74,14 @@ control the available header/composer actions. ACP model choices come from the a
 provider; unsupported actions are not guessed from the agent's brand. An Antigravity model
 remembered from its older combined ids (`gemini-3.8-flash-high`) comes back as that model and
 thinking level. A finished shell command shows its output on every runtime, including the ones
-that report it only in the command's raw result (Antigravity, Cursor). Forking works across all
+that report it only in the command's raw result (Antigravity, Cursor). An ACP agent that names
+the conversation (`session_info_update`: Antigravity, Grok, Cursor) feeds the same title chain as
+Claude's and Codex's own titles, and a prompt response that reports its tokens (Antigravity) counts
+in [session history](session-history.md). Forking works across all
 four using native history where available or a conversation copy. Same-session chat/terminal
-switching and rewind remain Claude/Codex-only until the new providers' native boundaries are
-verified. See [integration design](../agent-guides/agent-integrations.md) for the plugin boundary.
+switching works for Claude, Codex and Antigravity on `agy acp`
+([view switch](#view-switch-rewind-and-branch)); rewind remains Claude/Codex-only until the new
+providers' native boundaries are verified. See [integration design](../agent-guides/agent-integrations.md) for the plugin boundary.
 
 ## Composing & sending
 
@@ -376,7 +380,8 @@ verified. See [integration design](../agent-guides/agent-integrations.md) for th
   reading, with no number. Once a reading reaches 80% it says which and how full ("weekly 86%",
   "context 84%") in the warn colour; a limit the agent reports as spent reads "weekly limit reached"
   in the error colour. A click opens the detail: the context window (tokens used of the window, and
-  **Compact** while the agent is idle — the same path as typing `/compact` — and, in a Claude chat,
+  **Compact** while the agent is idle — the same path as typing `/compact`, offered for Claude,
+  Codex and any agent whose own command list has `compact` (Antigravity on `agy acp`) — and, in a Claude chat,
   an **Auto-compact** switch for this chat: Claude's session flag, showing what the CLI reports.
   The pick is remembered for the conversation and goes into the generated settings file whenever it
   starts again (reopen, view switch to the terminal and back, rewind, restart), so it never shows the
@@ -1035,8 +1040,22 @@ unused week reads 0%); an
 ## View switch, rewind, and branch
 
 - **View switch.** `POST /api/v1/sessions/{id}/view {ui:"chat"|"term", force?}` flips a session
-  between chat and TUI for Claude/Codex on the same id (same AgentRecord, resume target).
-  ACP providers do not support this transition. Kill-then-respawn is **not
+  between chat and TUI on the same id (same AgentRecord, resume target) when the two keep one
+  conversation store (`AgentKind::shares_conversations`): Claude and Codex always, and Antigravity
+  when its chat runs the CLI's own `agy acp` (from agy 1.5.15, or an `agents.agy.chatPath` naming an
+  agy binary), whose sessions live in the CLI's store. A chat on the deprecated standalone `.par`
+  server keeps its own store and never switches (400); Grok and Cursor neither. The row's
+  `view_switchable` carries the verdict per session (`AgentRecord::view_switchable`, judged at each
+  spawn), and the route judges a terminal again by the chat it would start now. An Antigravity
+  terminal switches to chat only once its conversation id is known — resumed from one, switched from
+  a chat, or reported by its statusLine after the first prompt
+  ([agents.md](agents.md#attention-hooks-claude-tui)); before that the toggle is hidden and the route
+  answers 409. Chat→terminal runs `agy --conversation <id>` with the managed agy's updater off;
+  terminal→chat opens the id with `session/resume`. agy's `session/resume` replays no history, so turns
+  taken in the terminal are in the agent's memory but not in the chat transcript, which shows the
+  chat's own earlier turns and the “continued in …” markers. Every switch to the terminal records the
+  id it resumed (`AgentRecord::resumed_from`), so a switch back, and a restart, reopen that
+  conversation even when the terminal reports none (a Codex TUI). Kill-then-respawn is **not
   atomic** — every respawn precondition is resolved before the kill; concurrent toggles serialize on
   `chat_switching` (double-click → 409). On term→chat, native or earlier Chimaera history is imported
   before the transition marker, so the chat reopens with its transcript rather than only “continued

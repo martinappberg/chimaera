@@ -40,8 +40,11 @@ reads an ended session's record; the same-file line rides the claude hook answer
 - **Usage sources.** A claude TUI: its statusline heartbeat's running totals
   (`cost.total_cost_usd`, `context_window.total_*_tokens`) and its prompts for turns. A claude
   chat: each result's running cost total and per-turn tokens. A codex chat: the thread's running
-  token totals, no cost. ACP chats currently record turns but no token/cost totals.
-  Hook-less agent TUIs record neither — `null`, never zero. A running total
+  token totals, no cost. An ACP chat whose prompt responses report usage (Antigravity) sums
+  each turn's tokens, no cost; Grok and Cursor chats record turns but no token/cost totals.
+  An Antigravity TUI's statusLine (its session settings, [agents.md](agents.md#attention-hooks-claude-tui))
+  names its model, but carries no token or cost totals. Other hook-less agent TUIs record neither —
+  `null`, never zero. A running total
   counts only what THIS record spent: its increases, the first value as the baseline when it was
   painted before any turn, a drop read as a counter restart, and a resumed conversation's previous
   total (kept as the record's `totals`) subtracted.

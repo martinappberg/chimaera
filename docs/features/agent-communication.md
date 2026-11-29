@@ -109,9 +109,13 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     answers, then waits again. One that misses its turn settles `dropped` at that turn's end
     (even while the user's own waiting input is held) and goes back to the inbox — its card
     reads "not delivered — still in this agent's inbox"; it never opens a turn.
-  - **Antigravity, Grok and Cursor chats, mid-turn:** messages stay in the inbox. Unread direct
-    messages meet the wake policy after the current turn; these agents do not support
-    Codex steering.
+  - **Antigravity chat on `agy acp`, mid-turn:** `send_if_running`, as for Codex — the message
+    goes into the running turn and is read at its next step. agy refuses it while an approval
+    or question is open; it then settles `dropped` and goes back to the inbox. Which chats
+    steer comes from the driver's capabilities (`send_if_running`), not the agent's name.
+  - **Grok, Cursor and the deprecated standalone Antigravity server, mid-turn:** messages stay
+    in the inbox. Unread direct messages meet the wake policy after the current turn; these
+    agents take no input mid-turn.
   - **Codex terminals:** the inbox only — it sees messages when it calls
     `read_messages` (`workspace_agents` says so, and says how many wait).
   - **Antigravity, Grok and Cursor terminals:** automatic Chimaera MCP injection is not available
@@ -145,7 +149,8 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 | Claude chat | read when the subagent returns; with `freeSubagents` on, read now: the subagent moves to the background and keeps working | read when the command ends | what it waits on, for how long, and when (or, freed, whether) it read it |
 | Codex chat | read now: the steer ends the `wait`, the subagent keeps working | read when the command ends | the same |
 | Claude terminal | read when the subagent returns: nothing can move a terminal's subagent | read when the command ends | "waiting on a subagent for N min (…); a terminal can't be interrupted, so it reads this when that subagent returns" |
-| Antigravity / Grok / Cursor chat | no subagent surface; nothing reaches a running ACP turn | read after the turn, by the wake policy | "it waits in its inbox (its current turn is still running; it is …) until that turn ends, when the user's wake setting decides whether it reads it then" |
+| Antigravity chat (`agy acp`) | no subagent surface; read at its next step (a steer), unless an approval or question is open | read at its next step | "reads messages at its next step" |
+| Grok / Cursor chat, standalone Antigravity server | no subagent surface; nothing reaches a running ACP turn | read after the turn, by the wake policy | "it waits in its inbox (its current turn is still running; it is …) until that turn ends, when the user's wake setting decides whether it reads it then" |
 | Codex terminal | inbox only (`read_messages`) | inbox only | "sees messages when it calls read_messages" |
 
 Claude Code's own queued input (stdin messages, its cross-session peer messages, its task
