@@ -20,15 +20,19 @@
   <img alt="Platforms: macOS, Linux, Windows beta" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20(beta)-lightgrey.svg">
 </p>
 
-Chimaera is an open-source **agent workbench**. Open a project folder and put your
-agents, files, and tools side by side. Read a document while an agent works on it.
-Inspect a table, review a diff, or run a web app beside the conversation. Work on
-your own machine or connect to a remote host.
+**A workspace for everything you do with agents.**
 
-It runs your own **Claude Code, Codex, Antigravity, Grok Build, or Cursor CLI**, with the
-accounts, skills, and connections configured on that host. Your agents do the
-work. Chimaera gives you a place to direct it, see the results, and keep the
-project in view.
+Chimaera is an open-source **agent workbench** for research, data, documents,
+and software. Open a project folder and keep your agent conversations side by
+side with editable `.pptx` slide decks, compiled papers, figures, spreadsheets,
+notebooks, terminals, and live web apps. Select a slide shape, PDF passage,
+table row, or image region to pass it straight into your prompt instead of
+describing where to look.
+
+It runs your own **Claude Code, Codex, Antigravity, Grok Build, and Cursor
+CLI**, with the accounts, skills, and connections you already set up. Chimaera
+provides no model and resells nothing. Run workspaces on your own machine, on a
+remote server over SSH, or inside a Slurm cluster job.
 
 [Get started](#get-started) · [Inside the workspace](#inside-the-workspace) ·
 [Run from the command line](#run-from-the-command-line) · [Build from source](#build-from-source) ·
@@ -55,67 +59,106 @@ project in view.
 
 ## Inside the workspace
 
-### Your agents, working together
+### Use the agents and accounts you already have
 
-Keep several agents in the same project. Use structured chat or an agent terminal,
-see questions and approvals in the dashboard, and follow recent activity. Agents
-can exchange messages within the workspace. An optional **Mastermind** coordinator
-helps brief you and direct the work.
+Chimaera runs your own agent CLIs with the skills and connections you already
+set up, and you can install or sign in to one from the app. All five run as a
+chat, and Claude Code and Codex can switch a live conversation to their own
+terminal interface and back. Usage limits and billing stay with each provider.
 
-All five supported agents have structured chat. Claude Code and Codex also let you
-switch the same conversation between chat and their real terminal interfaces.
-Provider authentication, usage limits, and billing apply to the mode you use.
-
-Follow an agent's plan as it works. Claude Code's loops and goals, and Codex goals,
-show what will happen next and why a conversation resumed. Check context and plan
-usage from the chat header and Agent settings where the provider reports it.
+Your agents can see and message each other in a workspace, and any prompt can
+reference another agent by name. Chat shows the agent's plan, its loops and
+goals where the agent has them, and context and plan usage where the provider
+reports it.
 
 [Agents](docs/features/agents.md) · [Coordination](docs/features/agent-communication.md) ·
 [Loops and goals](docs/features/loops-and-goals.md)
 
-### Files you can see and work with
+### Open project files in place and point at any part of them
 
-Open Markdown, PDFs, Word documents, spreadsheets, slide decks, tables, images,
-notebooks, diagrams, video, audio, and HTML reports. Keep a live web app in a
-browser pane. Edit text and Markdown directly. Give an agent a file reference,
-text selection, table cell, image region, or media timestamp as context.
+Inspect Markdown (with live editing, linked notes, callouts, math, and
+diagrams), PDF, Word, PowerPoint, spreadsheets, CSV and TSV, Parquet, Jupyter
+notebooks, images, video, audio, HTML reports, code in common and research
+formats, and diagram boards without copying files off the host. Text and
+Markdown are edited in place, and an agent's answer can show a file, an HTML
+page, or a slide directly in the chat.
 
-Browse files with a preview beside the folder listing. The file manager handles
-uploads, downloads, moves, and copies. Git views bring status, diffs, history, and
-worktrees into the workspace. Start a chat on its own branch and worktree from the
-launcher. Session history records changes even in folders without a Git repository.
+Slide decks open as editable `.pptx` files that step through builds click by
+click and play entrance, exit, and emphasis effects, slide transitions, and
+Morph, with a presenter view, a show window, and a read-only animation
+timeline. Switch on Edit to move, resize, retype, or delete shapes and reorder
+slides while touching only what you changed. One button opens the same file in
+Microsoft PowerPoint, even on a remote host. If both sides changed the file,
+Chimaera asks which version to keep.
 
-[Files and previews](docs/features/files-and-previews.md) ·
-[Browser panes](docs/features/browser-pane.md) · [Git](docs/features/git.md)
+Select code or text lines, a PDF passage or page box, an image region, table
+cells or rows, a notebook cell, a video or audio timestamp range, or a slide
+and its shapes to attach a reference chip straight to your message.
 
-### Project context, close to the work
+[Files and previews](docs/features/files-and-previews.md)
 
-Follow activity in Timeline and catch up through the dashboard. Keep source files,
-notes, and decisions beside the conversation. Knowledge extensions make findings,
-decisions, and handoffs recorded in project files browsable in the workspace.
+### Rich, agent-first extensions you can customize
 
-[Timeline and Knowledge](docs/features/timeline-and-knowledge.md) ·
-[Dashboard](docs/features/dashboard.md) · [Session history](docs/features/session-history.md)
+Each extension pairs an interactive view for you with native tools for your
+agents on the same files. It is a WebAssembly component that runs in a sandbox,
+is installed per host, and is switched on per workspace after it shows what it
+can access. Curated extensions install on a click:
 
-### Local folders and remote machines
+- **LaTeX and Typst:** compiles the PDF beside its source with build errors
+  marked inline, gives your agents a compile tool, and installs the compiler
+  for you.
+- **PowerPoint and Manimble:** your agents see every slide and build as a
+  picture, read each shape and its animation, see what changed in the file
+  since they last looked, run a deck check, and build on curated themes or your
+  own template. Manimble decks open as slides beside their code.
+- **GenomeSpy:** opens BAM, VCF, BigWig, BigBed, GFF3, and FASTA files as
+  interactive genome tracks. Your agents read file headers, check a view, and
+  see which region you have open. A locus written in chat opens the view there.
+- **Mycelium:** structured project memory that your agents record and search as
+  they work, with findings and decisions browsable in the workspace.
+- **Chromium:** installs a headless browser on servers or cluster nodes that
+  have none.
 
-Connect through your existing SSH configuration. Chimaera installs its server on
-the remote host and opens the workspace through a tunnel. Files, agents, and tools
-run on that host. On Slurm clusters, start a job and open workspaces on its compute
-node from the same app.
-
-[SSH connections](docs/features/remote-connect.md) · [Slurm workspaces](docs/features/compute.md)
-
-### A workspace you can extend
-
-Extensions add views, file viewers, and tools for your agents. Workbench plugins
-are WebAssembly components installed separately and enabled per workspace. They
-can reuse Chimaera's UI, publish project context and diagnostics, and expose tools
-to agents through declared capabilities. The Extensions view also brings together
-your agents' plugins, skills, and connections.
+Anyone can package a custom view and matching agent tools with the authoring
+guide, written for both people and agents. The Extensions view also lists your
+agents' own plugins, skills, and connections.
 
 [Using extensions](docs/features/plugins.md) ·
 [Extension authoring guide for people and agents](docs/agent-guides/plugins.md)
+
+### Run Chimaera where the work lives
+
+Open local folders on macOS, Linux, or Windows (beta, through WSL2), or pick
+any host from your SSH configuration. Chimaera deploys a static binary in your
+home directory with no root access and no containers, and opens the workspace
+through an SSH tunnel so files, agents, and tools run on that host.
+
+On a Slurm cluster, Chimaera leaves nothing running on the login node. Start a
+Slurm job from the app and open one or more workspaces directly on its compute
+node, with per-host, per-workspace, or per-launch startup commands
+(`module load`, `conda activate`) running before each shell and agent.
+
+Live web apps running on the host or compute node (Jupyter, marimo, Streamlit)
+open right in a pane with no port forwarding to set up. Closing a window or
+losing your connection leaves work running while that host stays awake and its
+server stays up, or until a cluster job's allocation ends.
+
+[SSH connections](docs/features/remote-connect.md) · [Slurm workspaces](docs/features/compute.md) ·
+[Browser panes](docs/features/browser-pane.md)
+
+### Terminals, Git review, and workspace history
+
+Persistent terminals reconnect after network drops, and you can grant an agent
+access to a specific terminal where its commands stay visible to you. Git views
+show status, diffs, commit history, and worktrees, and the launcher can start a
+chat on its own branch and worktree.
+
+Session history keeps a record of each agent session and what it changed, with
+or without Git, alongside a workspace Timeline of activity. Agents can see and
+drive web pages to check their own work.
+
+[Git](docs/features/git.md) · [Timeline and Knowledge](docs/features/timeline-and-knowledge.md) ·
+[Session history](docs/features/session-history.md) · [Dashboard](docs/features/dashboard.md)
 
 ## Run from the command line
 

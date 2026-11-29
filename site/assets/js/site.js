@@ -199,6 +199,19 @@
         var relEl = document.getElementById("release-tag");
         if (relEl) relEl.textContent = tag + " · native app";
       }
+
+      // The hero's button downloads for this desktop directly; on a phone or
+      // an unknown system it stays a link to the download section.
+      var heroDl = document.getElementById("hero-dl");
+      var mainDl = document.getElementById("dl-app");
+      var desktop = !/iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+      if (heroDl && mainDl && desktop && /^https:/.test(mainDl.getAttribute("href") || "")) {
+        heroDl.setAttribute("href", mainDl.getAttribute("href"));
+        var heroLabel = document.getElementById("hero-dl-label");
+        if (heroLabel && label) heroLabel.textContent = label.textContent;
+        var heroNote = document.getElementById("hero-dl-note");
+        if (heroNote && tag) heroNote.textContent = "Free and open source · " + tag;
+      }
     })
     .catch(function () {
       /* Keep the shipped fallbacks (→ /releases/latest). Nothing to do. */

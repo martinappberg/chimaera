@@ -108,7 +108,7 @@ session; record them in the PR body so the next run knows what was deliberate.
 - Keep page titles and descriptions specific to each page, use canonical URLs in internal
   links and `site/sitemap.xml`, and update the versioned social image when the message changes.
   Structured data describes real project facts; never add invented ratings. Sample workspace
-  content stays inside a static `div` with `data-nosnippet` so it cannot supply search snippets.
+  content stays inside an element with `data-nosnippet` so it cannot supply search snippets.
 - **Eyeball it:** serve the static site and look at the hero, a new feature card, and the changed
   FAQ in **both** light and dark. Use the existing `site` entry in `.claude/launch.json`
   (`preview_start`, then a screenshot) when that tooling is available, or run
