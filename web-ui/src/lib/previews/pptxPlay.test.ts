@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, maskCacheStats, maskImages, paintedKeyframes, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
+import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, fadedPattern, MASK_MAX_LEVELS, maskCacheStats, maskImages, maskLevels, paintedKeyframes, prepareMaskImages, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
 import type { Pattern } from "./pptxMotion";
 import type { TaggedSlide } from "./pptxTag";
 import { buildStates, parseTimeline, type BuildState, type GoldenSlide } from "./pptxTiming";
@@ -421,20 +421,30 @@ function withCanvas<T>(run: (sizes: [number, number][]) => T): T {
         height: 0,
         getContext: () => ({ createImageData: (w: number, h: number) => (sizes.push([w, h]), { data: new Uint8ClampedArray(w * h * 4) }), putImageData() {} }),
         toDataURL: () => "data:image/png;base64,AAAA",
+        toBlob: (done: (b: Blob | null) => void) => void Promise.resolve().then(() => done(new Blob(["png"]))),
       };
       return c;
     },
   };
   URL.createObjectURL = () => `blob:test/${n++}`;
   URL.revokeObjectURL = (u: string) => void revoked.push(u);
-  try {
-    return run(Object.assign(sizes, { revoked }) as [number, number][]);
-  } finally {
+  const restore = () => {
     g.document = had;
     URL.createObjectURL = urls.create;
     URL.revokeObjectURL = urls.revoke;
     clearMasks();
+  };
+  let out: T;
+  try {
+    out = run(Object.assign(sizes, { revoked }) as [number, number][]);
+  } catch (e) {
+    restore();
+    throw e;
   }
+  // An async run keeps the stand-in canvas until it settles.
+  if (out instanceof Promise) return out.finally(restore) as T;
+  restore();
+  return out;
 }
 
 describe("pattern pictures are bounded and outlive no click", () => {
@@ -462,7 +472,115 @@ describe("pattern pictures are bounded and outlive no click", () => {
   it("refuses a box that is not finite, and caps the levels", () => {
     withCanvas(() => {
       expect(maskImages(kinds[0]!, Number.POSITIVE_INFINITY, 10, 0, "4", 12)).toBeNull();
-      expect(maskImages(kinds[0]!, 100, 100, 0, "4", 1e9)!.urls.length).toBe(51);
+      expect(maskImages(kinds[0]!, 100, 100, 0, "4", 1e9)!.urls.length).toBe(MASK_MAX_LEVELS + 1);
+    });
+  });
+
+  it("pictures change 60 times a second (a two-second dissolve stepped at 25 before), up to the cap", () => {
+    expect(maskLevels(2000)).toBe(120);
+    expect(maskLevels(500)).toBe(30);
+    expect(maskLevels(100)).toBe(12);
+    expect(maskLevels(60_000)).toBe(MASK_MAX_LEVELS);
+  });
+
+  it("draws the next click's pictures while idle without holding the page, and drops them if let go meanwhile", async () => {
+    const saved = (globalThis as { document?: unknown }).document;
+    let draws = 0;
+    await withCanvas(async (sizes) => {
+      const pattern: Pattern = { kind: "checker", horizontal: true, out: false };
+      const drawn = prepareMaskImages(pattern, 120, 80, 4, "7", 30);
+      // Nothing is cached until every picture is encoded.
+      expect(maskCacheStats().size).toBe(0);
+      await drawn;
+      expect(maskCacheStats().size).toBe(1);
+      draws = sizes.length;
+      // The click finds them: nothing drawn again.
+      const set = maskImages(pattern, 120, 80, 4, "7", 30)!;
+      expect(set.urls.length).toBe(31);
+      expect(sizes.length).toBe(draws);
+      // Let go (leaving the show) while drawing: the set is dropped, its URLs revoked.
+      const again = prepareMaskImages({ ...pattern, out: true }, 120, 80, 4, "7", 30);
+      clearMasks();
+      await again;
+      expect(maskCacheStats().size).toBe(0);
+      expect((sizes as unknown as { revoked: string[] }).revoked.length).toBeGreaterThan(0);
+    });
+    expect((globalThis as { document?: unknown }).document).toBe(saved);
+  });
+
+  it("loads every picture before a run may use it, and lets go of them when cleared (a picture's first paint as a mask was blank: a strobe)", async () => {
+    const g = globalThis as unknown as { document?: unknown; Image?: unknown; requestAnimationFrame?: unknown };
+    const saved = { Image: g.Image, raf: g.requestAnimationFrame };
+    const helpers: { style: { cssText: string }; removed: boolean }[] = [];
+    let decodes = 0;
+    g.Image = class {
+      src = "";
+      decode() {
+        decodes++;
+        return Promise.resolve();
+      }
+    };
+    g.requestAnimationFrame = (f: () => void) => void Promise.resolve().then(f);
+    try {
+      await withCanvas(async () => {
+        const doc = g.document as { body?: unknown; createElement: (t: string) => unknown };
+        const make = doc.createElement;
+        doc.createElement = (t: string) => {
+          if (t !== "div") return make(t);
+          const h = { style: { cssText: "" }, dataset: {}, removed: false, setAttribute() {}, remove() { h.removed = true; } };
+          helpers.push(h);
+          return h;
+        };
+        doc.body = { appendChild() {} };
+        const set = maskImages({ kind: "dissolve", horizontal: false, out: false }, 100, 100, 0, "9", 12)!;
+        // Not playable until every picture is decoded, then a frame later.
+        expect(set.ready).toBeFalsy();
+        expect(helpers.length).toBe(1);
+        for (const u of set.urls) expect(helpers[0]!.style.cssText).toContain(u);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(decodes).toBe(13);
+        expect(set.ready).toBe(true);
+        clearMasks();
+        expect(helpers[0]!.removed).toBe(true);
+        expect(set.ready).toBe(false);
+      });
+    } finally {
+      g.Image = saved.Image;
+      g.requestAnimationFrame = saved.raf;
+    }
+  });
+
+  it("a pattern whose pictures aren't loaded plays as a fade: never a mask that isn't there", () => {
+    const kf = [
+      { offset: 0, opacity: 1, mask: 0 },
+      { offset: 0.5, mask: 0.5 },
+      { offset: 1, mask: 1 },
+    ];
+    const faded = fadedPattern(kf, false);
+    expect(faded.every((f) => !("mask" in f) && !("maskImage" in f))).toBe(true);
+    expect(faded.map((f) => f.opacity)).toEqual([0, 0.5, 1]);
+    expect(fadedPattern(kf, true).map((f) => f.opacity)).toEqual([1, 0.5, 0]);
+  });
+
+  it("a slide transition's pictures are bounded whatever the slide's size", () => {
+    withCanvas((sizes) => {
+      for (const [w, h] of [[1280, 720], [96_000, 54_000], [3, 2]] as const) {
+        sizes.length = 0;
+        const cells = maskImages({ kind: "cells", horizontal: false, out: false }, w, h, 0, "slide", 60)!;
+        expect(cells.size).toEqual([w, h]);
+        expect(sizes[0]).toEqual([54, 42]);
+        expect(cells.crisp).toBe(true);
+        sizes.length = 0;
+        maskImages({ kind: "lines", horizontal: true, out: false }, w, h, 0, "slide", 120);
+        maskImages({ kind: "lines", horizontal: false, out: false }, w, h, 0, "slide", 120);
+        expect([sizes[0], sizes.at(-1)]).toEqual([[1, 540], [960, 1]]);
+        for (const shape of ["diamond", "plus", "box-in", "box-out"] as const) {
+          sizes.length = 0;
+          const set = maskImages({ kind: "field", horizontal: false, out: false, shape }, w, h, 0, "slide", 120)!;
+          expect(set.urls.length).toBe(121);
+          expect(Math.max(...sizes[0]!)).toBeLessThanOrEqual(480);
+        }
+      }
     });
   });
 

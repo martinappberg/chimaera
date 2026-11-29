@@ -13,7 +13,7 @@ import { playMorph } from "./pptxMorph";
 import { morphPairs, morphShapes, type MorphPairs, type MorphShape } from "./pptxMorphPairs";
 import type { TaggedSlide } from "./pptxTag";
 import { buildStates, extractTiming, parseTimeline, type BuildState, type SlideTimeline, type TimingExtract, type Transition } from "./pptxTiming";
-import { playTransition, transitionPlayed } from "./pptxTransition";
+import { playTransition, prepareTransition, transitionPlayed } from "./pptxTransition";
 
 /** Forward clicks closer together than this land without playing (the
  *  plugin deck viewer's flick rule). */
@@ -160,7 +160,11 @@ export class StageMotion {
       const t = src.timeline(n.slide);
       if (tagged === undefined || t === null) return;
       try {
-        const p = prepareStep(tagged, t.timeline, n.build, { ...src.options(n.slide), states: t.states });
+        const o = src.options(n.slide);
+        // A click onto another slide plays its transition first: its pictures too.
+        const tr = t.timeline.transition;
+        if (n.build === 0 && transitionPlays(tr)) prepareTransition(tr, o.w, o.h);
+        const p = prepareStep(tagged, t.timeline, n.build, { ...o, states: t.states });
         if (p !== null) this.warmed = { slide: n.slide, build: n.build, gen, p };
       } catch {
         // Planned again at the click.

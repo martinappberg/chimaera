@@ -390,6 +390,13 @@ describe("parseTimeline on hand-written slides", () => {
     });
   });
 
+  it("keeps a wheel's spokes for the player, only when written, never in a golden", () => {
+    const tr = (inner: string) => parseTimeline(slide(`<p:transition>${inner}</p:transition>`)).transition!;
+    expect(tr('<p:wheel spokes="8"/>').spokes).toBe(8);
+    expect("spokes" in tr("<p:wheel/>")).toBe(false);
+    expect("spokes" in tr('<p:wheel spokes="x"/>')).toBe(false);
+  });
+
   it("names a transition by its PresentationML element, `fade` and `cut` through black apart (R14)", () => {
     const kind = (inner: string) => parseTimeline(slide(`<p:transition>${inner}</p:transition>`)).transition;
     expect(kind('<p:cut thruBlk="1"/>')).toMatchObject({ kind: "cut-black" });

@@ -136,11 +136,33 @@ function curOf(ch: Channel, g: Geom): number {
  */
 export const FEATHER = 0.15;
 
+/**
+ * A moving edge: a ramp `feather` levels wide (a share of the sweep), its
+ * near end at level 0 when the sweep starts and its far end at level 1
+ * when it ends, drawn linear or on smoothstep. A click's filter is the
+ * linear `FEATHER`; a slide transition's edges are far softer, and smooth
+ * (PowerPoint's films: `pptxTransition.ts`).
+ */
+export interface Edge {
+  feather: number;
+  smooth: boolean;
+}
+
+/** The edge every click effect's filter draws. */
+export const CLICK_EDGE: Edge = { feather: FEATHER, smooth: false };
+
 /** How much of a point at level `level` (0: the sweep reaches it first,
- *  1: last) shows at progress `p`; going `out`, how much is left. */
-export function revealAt(level: number, p: number, out: boolean): number {
-  const a = Math.min(1, Math.max(0, (p * (1 + FEATHER) - level) / FEATHER));
+ *  1: last) shows at progress `p` with `edge`; going `out`, how much is left. */
+export function edgeShare(edge: Edge, level: number, p: number, out: boolean): number {
+  const f = edge.feather;
+  const x = Math.min(1, Math.max(0, (p * (1 + f) - level) / f));
+  const a = edge.smooth ? x * x * (3 - 2 * x) : x;
   return out ? 1 - a : a;
+}
+
+/** `edgeShare` with a click's own edge. */
+export function revealAt(level: number, p: number, out: boolean): number {
+  return edgeShare(CLICK_EDGE, level, p, out);
 }
 
 /** A level as a piecewise-linear function of one coordinate: `[t0, t1,
@@ -202,10 +224,10 @@ function layerT(l: Layer, x: number, y: number, w: number, h: number): number {
 
 /** How much of the point (`x`, `y`) in the box shows, by the same layers
  *  the mask draws (tests read the model through this). */
-export function revealPoint(filter: string, out: boolean, p: number, x: number, y: number, w: number, h: number): number | null {
-  const r = revealOf(filter, w, h);
+export function revealPoint(filter: string, out: boolean, p: number, x: number, y: number, w: number, h: number, edge: Edge = CLICK_EDGE, round = false): number | null {
+  const r = revealOf(filter, w, h, round);
   if (r === null) return null;
-  const as = r.layers.map((l) => revealAt(levelAt(l.pieces, layerT(l, x, y, w, h)), p, out));
+  const as = r.layers.map((l) => edgeShare(edge, levelAt(l.pieces, layerT(l, x, y, w, h)), p, out));
   const op = out ? (r.op === "add" ? "intersect" : "add") : r.op;
   return as.reduce((a, b) => (op === "intersect" ? a * b : a + b - a * b));
 }
@@ -214,15 +236,20 @@ const px = (n: number) => `${Math.round(n * 100) / 100}px`;
 const deg = (n: number) => `${Math.round(n * 100) / 100}deg`;
 const alpha = (a: number) => `rgba(0,0,0,${Math.round(a * 1000) / 1000})`;
 
+/** Stops inside a smooth edge's ramp (linear between them: within 0.4% of smoothstep). */
+const SMOOTH_STOPS = 12;
+
 /** The stops of one piece: its ends and where the ramp starts and stops.
  *  `at` maps `t` to the gradient's own position; `bend`: extra stops
- *  inside the ramp where `at` is not linear (a conic squared up). */
-function pieceStops(piece: Piece, p: number, out: boolean, at: (t: number) => string, bend: number): string[] {
+ *  inside the ramp where `at` is not linear (a conic squared up) or the
+ *  edge is smooth. */
+function pieceStops(piece: Piece, p: number, out: boolean, at: (t: number) => string, bend: number, edge: Edge): string[] {
   const [t0, t1, l0, l1] = piece;
   const ts = [t0, t1];
+  if (edge.smooth) bend = Math.max(bend, SMOOTH_STOPS);
   if (l1 !== l0) {
-    const lo = p * (1 + FEATHER) - FEATHER;
-    const hi = p * (1 + FEATHER);
+    const lo = p * (1 + edge.feather) - edge.feather;
+    const hi = p * (1 + edge.feather);
     for (const l of [lo, hi]) {
       const t = t0 + ((l - l0) * (t1 - t0)) / (l1 - l0);
       if (t > Math.min(t0, t1) && t < Math.max(t0, t1)) ts.push(t);
@@ -233,12 +260,12 @@ function pieceStops(piece: Piece, p: number, out: boolean, at: (t: number) => st
     }
   }
   const lv = (t: number) => (t1 > t0 ? l0 + ((l1 - l0) * (t - t0)) / (t1 - t0) : l1);
-  return [...new Set(ts)].sort((a, b) => (t1 >= t0 ? a - b : b - a)).map((t) => `${alpha(revealAt(lv(t), p, out))} ${at(t)}`);
+  return [...new Set(ts)].sort((a, b) => (t1 >= t0 ? a - b : b - a)).map((t) => `${alpha(edgeShare(edge, lv(t), p, out))} ${at(t)}`);
 }
 
 /** A layer as a CSS gradient on an image of `W`×`H` px whose centre is the box's. */
-function layerCss(l: Layer, p: number, out: boolean, w: number, h: number, W: number, H: number): string {
-  const stops = (at: (t: number) => string, bend = 0) => l.pieces.flatMap((pc) => pieceStops(pc, p, out, at, bend)).join(", ");
+function layerCss(l: Layer, p: number, out: boolean, w: number, h: number, W: number, H: number, edge: Edge): string {
+  const stops = (at: (t: number) => string, bend = 0) => l.pieces.flatMap((pc) => pieceStops(pc, p, out, at, bend, edge)).join(", ");
   if (l.kind === "linear") {
     const a = (l.angle * Math.PI) / 180;
     const len = Math.abs(W * Math.sin(a)) + Math.abs(H * Math.cos(a));
@@ -262,8 +289,10 @@ const BLINDS = 6;
 /** Rows of checkerboard cells (PowerPoint's film: cells h/6 square). */
 export const CHECKER_ROWS = 6;
 
-/** A filter's reveal on a `w`×`h` box, else null (a filter it doesn't draw). */
-function revealOf(filter: string, w: number, h: number): Reveal | null {
+/** A filter's reveal on a `w`×`h` box, else null (a filter it doesn't draw).
+ *  `round`: a circle is round, through the box's corners (a slide
+ *  transition's), not an ellipse of the box's shape (a click's). */
+function revealOf(filter: string, w: number, h: number, round = false): Reveal | null {
   const m = /^([a-z]+)(?:\(([A-Za-z0-9]*)\))?$/.exec(filter.trim());
   if (m === null) return null;
   const name = m[1]!;
@@ -312,8 +341,9 @@ function revealOf(filter: string, w: number, h: number): Reveal | null {
   // `out` opens from the centre; `in` closes from the edges onto it.
   const closes = arg === "in";
   if (name === "circle") {
-    // An ellipse with the shape's aspect, through its corners at the end.
-    const [rx, ry] = [(w / 2) * Math.SQRT2, (h / 2) * Math.SQRT2];
+    // An ellipse with the shape's aspect, through its corners at the end;
+    // round, a circle through them.
+    const [rx, ry] = round ? [Math.hypot(w / 2, h / 2), Math.hypot(w / 2, h / 2)] : [(w / 2) * Math.SQRT2, (h / 2) * Math.SQRT2];
     return one({ kind: "radial", rx, ry, pieces: [[0, 1, closes ? 1 : 0, closes ? 0 : 1]] });
   }
   const bandX = across(90, fromCentre(w / 2, closes));
@@ -339,21 +369,22 @@ function revealOf(filter: string, w: number, h: number): Reveal | null {
  * Null: a filter with no gradient here (`fade`, a pattern, or one it
  * doesn't draw: it fades). The mask covers the box pushed out by a margin
  * on each side, holding the edge's value there, so a shadow or an outline
- * drawn past the box comes with it.
+ * drawn past the box comes with it. `edge` and `round`: a slide
+ * transition's own (`revealOf`, `Edge`); a click's by default.
  */
-export function clipRegion(filter: string, out: boolean): Region | null {
+export function clipRegion(filter: string, out: boolean, edge: Edge = CLICK_EDGE, round = false): Region | null {
   if (revealOf(filter, 100, 100) === null) return null;
   return (p, w, h, ox = 0, oy = 0) => {
     const whole = out ? p <= 0 : p >= 1;
     const e = clipMargin(w, h);
     const [W, H] = [w + 2 * e, h + 2 * e];
     const frame = { maskSize: `${px(W)} ${px(H)}`, maskPosition: `${px(ox - e)} ${px(oy - e)}`, maskRepeat: "no-repeat" };
-    const r = whole ? null : revealOf(filter, w, h);
+    const r = whole ? null : revealOf(filter, w, h, round);
     if (r === null) return { maskImage: "none", maskComposite: "add", ...frame };
     // The image's px are the box's, shifted by the margin; a linear layer's
     // gradient line runs through the image's centre, which is the box's.
     const op = out ? (r.op === "add" ? "intersect" : "add") : r.op;
-    return { maskImage: r.layers.map((l) => layerCss(l, p, out, w, h, W, H)).join(", "), maskComposite: op, ...frame };
+    return { maskImage: r.layers.map((l) => layerCss(l, p, out, w, h, W, H, edge)).join(", "), maskComposite: op, ...frame };
   };
 }
 
@@ -370,10 +401,39 @@ export function clipMargin(w: number, h: number): number {
  * fractions) fill with the soft edge every filter has. `out`: it hides.
  */
 export interface Pattern {
-  kind: "dissolve" | "bars" | "checker" | "strips";
+  kind: "dissolve" | "bars" | "checker" | "strips" | "cells" | "lines" | "field";
   horizontal: boolean;
   out: boolean;
   corner?: [number, number];
+  /** `field`: the shape a slide transition grows (`fieldShare`). */
+  shape?: FieldShape;
+}
+
+/** Slide transitions drawn as pictures of their exact share, because CSS
+ *  masks can only multiply or add layers and PowerPoint's diamond, plus
+ *  and box take the larger or smaller of two distances (`fieldShare`). */
+export type FieldShape = "diamond" | "plus" | "box-in" | "box-out";
+
+/** How wide a slide transition's diamond's and plus's edge is, a share of
+ *  their sweep; and its box's (`pptxTransition.ts`, PowerPoint's film). */
+export const GROW_EDGE: Edge = { feather: 1 / 3, smooth: true };
+export const BOX_EDGE: Edge = { feather: 0.074, smooth: true };
+
+/**
+ * How much of the incoming slide shows at (`x`, `y`) on a `w`×`h` slide
+ * when a field shape has swept `q` of its way (0–1):
+ * - `diamond`: |x|/w + |y|/h from the centre, through the corners;
+ * - `plus`: the nearer of |x|/(w/2) and |y|/(h/2): arms the whole slide long;
+ * - `box-out`: the farther of them: a box of the slide's shape opening;
+ * - `box-in`: the outgoing slide inside that box closing.
+ */
+export function fieldShare(shape: FieldShape, x: number, y: number, w: number, h: number, q: number): number {
+  const ax = Math.abs(x - w / 2) / (w / 2);
+  const ay = Math.abs(y - h / 2) / (h / 2);
+  if (shape === "diamond") return edgeShare(GROW_EDGE, (ax + ay) / 2, q, false);
+  if (shape === "plus") return edgeShare(GROW_EDGE, Math.min(ax, ay), q, false);
+  if (shape === "box-out") return edgeShare(BOX_EDGE, Math.max(ax, ay), q, false);
+  return edgeShare(BOX_EDGE, Math.max(ax, ay), 1 - q, true);
 }
 
 /** A pattern filter, else null. */

@@ -207,6 +207,10 @@ describe("the rail's rows on the corpus", async () => {
     const of = (deck: string, n: number) => timelineModel(slides.find((s) => s.deck === deck && s.n === n)!.timeline).transition!;
     expect(of("transitions", 2).note).toBeNull();
     expect(of("transitions", 8).note).toBe("this slide's checkerboard transition plays as a fade");
+    // Random bars and box are drawn as PowerPoint draws them: no note.
+    for (const n of [9, 10, 11]) expect(of("transition-kinds", n).note, `transition-kinds ${n}`).toBeNull();
+    expect(transitionWords(of("transition-kinds", 9))).toBe("random bars vertical, 1s");
+    expect(of("transition-kinds", 12).note).toBe("this slide's transition plays as a fade");
     expect(of("morph", 2).note).toBeNull();
     expect(of("morph", 3).note).toBe("this slide's Morph by word plays by object");
     expect(transitionWords(of("triggers", 3))).toBe("fade, 2s, moves on by itself after 3s");
