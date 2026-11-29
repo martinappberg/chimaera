@@ -406,8 +406,13 @@ fn begin_compile(m: &Manifest) -> Result<Begun, String> {
         // and the waits bounded by `OFFER_WAIT` / `COMPILE_WAIT` go on.
         let slot = COMPILE_SLOTS.acquire().await;
         #[cfg(test)]
-        let _in_slot = InSlot::enter(&m.id);
+        let in_slot = InSlot::enter(&m.id);
         let result = compile(shared, &m).await;
+        // The test count leaves before the slot does and before the answer
+        // goes out: the next build never counts beside this one, and a
+        // waiter the answer wakes reads the count settled.
+        #[cfg(test)]
+        drop(in_slot);
         drop(slot);
         // Recorded and released in one step: a caller that misses the
         // cache after this finds the build there, never a second compile.
@@ -504,9 +509,10 @@ static COMPILES: TestHook<usize> = Mutex::new(Vec::new());
 #[cfg(test)]
 static INSTANCES: TestHook<usize> = Mutex::new(Vec::new());
 /// Tests only: builds with a `COMPILE_HOLD` in a compile slot now, and the
-/// most there were since `reset_slot_peak`. Counted by the task that holds
-/// the slot (left when it drops, a runtime shutting down included), and
-/// only for held builds, so other tests' compiles never count.
+/// most there were since the test reset it. Counted by the task that holds
+/// the slot, and left as its compile returns (or when the task is dropped,
+/// a runtime shutting down included). Only held builds count, so other
+/// tests' compiles never do.
 #[cfg(test)]
 static IN_SLOT: Mutex<(usize, usize)> = Mutex::new((0, 0));
 
