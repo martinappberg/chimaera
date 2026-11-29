@@ -1,0 +1,105 @@
+import { describe, expect, it } from "vitest";
+import type { Session } from "../workspace/sessions";
+import { jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+
+function s(over: Partial<Session>): Session {
+  return {
+    id: "a",
+    name: "a",
+    cwd: "/w",
+    cols: 80,
+    rows: 24,
+    created_at: 1,
+    alive: true,
+    exit_status: null,
+    title: null,
+    workspace_id: "w",
+    kind: "agent",
+    agent_state: "running",
+    agent_title: null,
+    ui: "chat",
+    ...over,
+  };
+}
+
+describe("runningAgents", () => {
+  it("lists live agents of the workspace by creation, never the Mastermind", () => {
+    const list = runningAgents(
+      [
+        s({ id: "b", created_at: 2 }),
+        s({ id: "a", created_at: 1 }),
+        s({ id: "mm", created_at: 0, mastermind: true }),
+        s({ id: "dead", alive: false }),
+        s({ id: "other", workspace_id: "x" }),
+        s({ id: "sh", kind: "shell", agent_state: null }),
+      ],
+      "w",
+    );
+    expect(list.map((x) => x.id)).toEqual(["a", "b"]);
+  });
+});
+
+describe("useCards", () => {
+  it("follows the density setting", () => {
+    expect(useCards(3, "auto")).toBe(true);
+    expect(useCards(4, "auto")).toBe(false);
+    expect(useCards(8, "comfortable")).toBe(true);
+    expect(useCards(1, "compact")).toBe(false);
+  });
+});
+
+describe("planLabel", () => {
+  it("reads done/total", () => {
+    expect(planLabel({ done: 3, total: 7 })).toBe("3/7");
+    expect(planLabel({ done: 0, total: 0 })).toBeNull();
+    expect(planLabel(null)).toBeNull();
+    expect(planLabel(undefined)).toBeNull();
+  });
+});
+
+describe("runningPhrase", () => {
+  const now = 1_000_000;
+  it("prefers the step in progress while running", () => {
+    expect(runningPhrase(s({ plan: { done: 1, total: 3, current: "Rerun batch 2" } }), now)).toMatchObject({
+      text: "Rerun batch 2",
+      markdown: true,
+    });
+  });
+  it("says waiting on you and errors in the rail's words", () => {
+    expect(runningPhrase(s({ agent_state: "idle_prompt" }), now)).toMatchObject({ text: "waiting on you", tone: "warn" });
+    expect(runningPhrase(s({ agent_state: "errored" }), now).tone).toBe("err");
+  });
+  it("says when a looping chat wakes, never finished", () => {
+    const p = runningPhrase(
+      s({ agent_state: "finished", next_wake: { at_ms: now + 4 * 60_000, label: "check the job", count: 1 } }),
+      now,
+    );
+    expect(p.text).toBe("wakes in 4m · check the job");
+  });
+  it("calls out a stalled claim", () => {
+    expect(runningPhrase(s({ stalled: true, ui: "term" }), now).text).toBe("no output for a while");
+  });
+  it("uses the agent's status line, else the dot's words", () => {
+    expect(runningPhrase(s({ agent_state: "finished", status_detail: "review ready" }), now).text).toBe("review ready");
+    expect(runningPhrase(s({ agent_state: "finished" }), now).text).toBe("finished");
+  });
+});
+
+describe("jobs and terminals", () => {
+  it("keeps running jobs and words their time left", () => {
+    const jobs = [
+      { id: "1", name: "align", partition: "p", state: "RUNNING", time_left: "2:14:00", nodes: "n1" },
+      { id: "2", name: "wait", partition: "p", state: "PENDING", time_left: "4:00:00", nodes: "" },
+    ];
+    expect(runningJobs(jobs).map((j) => j.id)).toEqual(["1"]);
+    expect(jobTimeLeft("2:14:00")).toBe("2h 14m left");
+    expect(jobTimeLeft("UNLIMITED")).toBe("UNLIMITED");
+    expect(jobTimeLeft("NOT_SET")).toBe("");
+  });
+  it("counts terminals and busy ones", () => {
+    const shell = (id: string, phase: Session["phase"]) => s({ id, kind: "shell", agent_state: null, ui: "term", phase });
+    expect(terminalsLine([shell("t1", "ready"), shell("t2", "running")], "w")).toBe("2 terminals · 1 running a command");
+    expect(terminalsLine([shell("t1", "ready")], "w")).toBe("1 terminal");
+    expect(terminalsLine([], "w")).toBeNull();
+  });
+});

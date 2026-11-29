@@ -31,7 +31,14 @@ export interface TimelineEvidence {
   files_n: number;
   tools: number;
   recorded?: TimelineRecorded;
+  /** Files the turn produced that a person looks at (figures, reports,
+   *  tables…): workspace-relative, at most 12 (`OUTPUTS_MAX`). Absent on
+   *  older rows. */
+  outputs?: string[];
 }
+
+/** The daemon's cap on an episode's `evidence.outputs`. */
+export const OUTPUTS_MAX = 12;
 
 export interface TimelineCommand {
   text: string;
@@ -142,6 +149,15 @@ export function parseEntry(raw: unknown): TimelineEntry | null {
   const r = raw as Record<string, unknown>;
   if (typeof r.seq !== "number" || typeof r.ts !== "number" || typeof r.kind !== "string") {
     return null;
+  }
+  const ev = r.evidence as Record<string, unknown> | undefined;
+  if (typeof ev === "object" && ev !== null && "outputs" in ev) {
+    // Paths render as tiles and become file opens: only strings, bounded.
+    const raw = ev.outputs;
+    const outputs = Array.isArray(raw)
+      ? raw.filter((p): p is string => typeof p === "string" && p !== "").slice(0, OUTPUTS_MAX)
+      : [];
+    return { ...(r as unknown as TimelineEntry), evidence: { ...(ev as unknown as TimelineEvidence), outputs } };
   }
   return r as unknown as TimelineEntry;
 }
