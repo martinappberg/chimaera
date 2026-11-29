@@ -7,7 +7,7 @@ its `plugin.toml`, and each publishing a GitHub release per version:
 - Mycelium, the Knowledge provider: [martinappberg/chimaera-plugin-mycelium](https://github.com/martinappberg/chimaera-plugin-mycelium)
 - LaTeX (privileged: latexmk, TinyTeX): [martinappberg/chimaera-plugin-latex](https://github.com/martinappberg/chimaera-plugin-latex)
 - Typst (privileged: typst): [martinappberg/chimaera-plugin-typst](https://github.com/martinappberg/chimaera-plugin-typst)
-- PowerPoint (privileged: LibreOffice): [martinappberg/chimaera-plugin-pptx](https://github.com/martinappberg/chimaera-plugin-pptx)
+- PowerPoint (privileged: LibreOffice; changes `*.pptx` files in place with `[access] writes`; seven icon data packs, downloaded when asked and only read): [martinappberg/chimaera-plugin-pptx](https://github.com/martinappberg/chimaera-plugin-pptx)
 - Chromium (privileged: a downloaded chrome-headless-shell, `provides.browser`): [martinappberg/chimaera-plugin-chromium](https://github.com/martinappberg/chimaera-plugin-chromium)
 - Manimble (privileged: python3, which drives the Manimble engine installed on the host): [martinappberg/chimaera-plugin-manimble](https://github.com/martinappberg/chimaera-plugin-manimble)
 - GenomeSpy (sandboxed: reads files, draws its own web view): [martinappberg/chimaera-plugin-genomespy](https://github.com/martinappberg/chimaera-plugin-genomespy)

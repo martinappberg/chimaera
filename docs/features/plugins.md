@@ -100,7 +100,11 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   agents their slides, `deck_read` gives every slide and shape a stable id with its animation
   timeline and Morph pairs and says what changed in the file since the agent last looked,
   `render_slides` with `builds` shows a slide as it stands after each click,
-  `check_deck` finds layout and animation problems, and plain themes or the user's own),
+  `check_deck` finds layout and animation problems, `deck_edit` changes a deck in place
+  (slides, text and its formatting, pictures, SVG as native shapes, links, animation and
+  Morph) and never over a version of the file it has not seen, queueing while PowerPoint has
+  the deck open, `deck_icons` searches the icon packs a person chose to download, and plain
+  themes or the user's own),
   **Chromium** (a headless `chrome-headless-shell` for the
   [agent browser](agent-browser.md#engines-and-how-one-is-chosen) on a host with none, downloaded
   only from its Tools' Install), **Manimble** (a Manimble deck's slides beside its code in the
@@ -309,7 +313,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     in separate repositories and install from locked releases; the daemon carries no plugin
     bytes. Capability trust, both WIT worlds, plugin screens and file views, query routes,
     switch events, program jobs and tool downloads are implemented (sections below).
-    LaTeX, Typst, PowerPoint, Chromium and Manimble use the 0.2 platform, and GenomeSpy the 0.3 one (web views). **Browse** remains disabled, "later".
+    LaTeX, Typst, Chromium and Manimble use the 0.2 platform, GenomeSpy the 0.3 one (web views), and PowerPoint the 0.6 one (package writes and data packs; it asks for Chimaera 0.79.0 or later). **Browse** remains disabled, "later".
 
 ## The plugin host
 
