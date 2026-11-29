@@ -40,9 +40,11 @@
 //!   and remove it. Each read holds its pack's gate shared from before it
 //!   looks at `current` until its bytes are read; whoever moves or removes
 //!   a version holds it alone (`PackReads::alone`), and only renames while
-//!   it does (the new version in, `current` over, the old ones to a
-//!   leftover's name), so no read ever sees a slot half changed or a folder
-//!   half removed. The removal itself runs after the gate is let go: what
+//!   it does (the new version in under a name of its own, `current` over
+//!   in one step, the old ones to a leftover's name), so no read ever sees
+//!   a slot half changed or a folder half removed, and `current` names a
+//!   whole folder at every instant, whoever looks and whenever the daemon
+//!   stops. The removal itself runs after the gate is let go: what
 //!   it removes can no longer be reached from `current`, and every read
 //!   that was inside has ended. A read takes the gate last, with its
 //!   reader's turn and its file-work permit in hand, so it holds the gate
@@ -205,7 +207,7 @@ impl PackReads {
 
     /// A read's hold on its pack, with the other reads: None when whoever
     /// is changing the pack has not let go within `wait`.
-    pub(crate) async fn shared(
+    async fn shared(
         &self,
         plugin: &str,
         slot: &str,
@@ -565,11 +567,15 @@ fn set_aside_others(slot: &impl AsFd, keep: &str, nonce: &str) -> Vec<String> {
 
 /// Make the unpacked folder `staging` (a name in the slot, its record
 /// already in it) the pack's one version, `version`. Renames only, in this
-/// order, so a failure leaves the pack as it was and readable: a copy of
-/// the same version there already (a reinstall) is set aside; `staging`
-/// takes the version's name; `current` moves to it; every other version is
-/// set aside. The caller holds the pack alone and its install slot. Answers
-/// the names set aside, for `remove_aside` once the pack is let go.
+/// order: `staging` takes a name no folder has, `current` moves to it in
+/// one step, and every other version is set aside. `current` therefore
+/// names a whole folder at every instant, also if the daemon stops between
+/// any two steps, and a failure leaves the pack as it was. The folder is
+/// named for the version; when a copy of that version is already there (a
+/// reinstall) the new one is named `<version>+<nonce>` beside it (the
+/// record says the version, never the folder's name). The caller holds the
+/// pack alone and its install slot. Answers the names set aside, for
+/// `remove_aside` once the pack is let go.
 pub(crate) fn place(
     root: &Path,
     plugin: &str,
@@ -583,36 +589,33 @@ pub(crate) fn place(
         return Err(format!("{version:?} is not a version"));
     }
     let dir = open_slot(root, plugin, slot).map_err(io)?;
-    let mut aside = Vec::new();
-    let same = format!("{ASIDE}{nonce}");
-    let had = match rustix::fs::renameat(&dir, version, &dir, &same) {
-        Ok(()) => true,
-        Err(Errno::NOENT) => false,
-        Err(err) => return Err(io(err)),
+    let taken = |name: &str| {
+        !matches!(
+            rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(Errno::NOENT)
+        )
     };
-    let back = |dir: &OwnedFd| {
-        if had {
-            let _ = rustix::fs::renameat(dir, &same, dir, version);
+    let name = if taken(version) {
+        // A version's characters are ASCII; cut so the whole stays a name
+        // `version_name` takes.
+        let beside = format!("{}+{nonce}", &version[..version.len().min(32)]);
+        if version_name(beside.as_bytes()).is_none() || taken(&beside) {
+            return Err(format!("no free folder name for {version}"));
         }
+        beside
+    } else {
+        version.to_string()
     };
-    if let Err(err) = rustix::fs::renameat(&dir, staging, &dir, version) {
-        back(&dir);
-        return Err(io(err));
-    }
+    rustix::fs::renameat(&dir, staging, &dir, &name).map_err(io)?;
     let link = format!(".current-{nonce}");
-    let pointed = rustix::fs::symlinkat(version, &dir, &link)
+    let pointed = rustix::fs::symlinkat(&name, &dir, &link)
         .and_then(|()| rustix::fs::renameat(&dir, &link, &dir, "current"));
     if let Err(err) = pointed {
         let _ = rustix::fs::unlinkat(&dir, &link, AtFlags::empty());
-        let _ = rustix::fs::renameat(&dir, version, &dir, staging);
-        back(&dir);
+        let _ = rustix::fs::renameat(&dir, &name, &dir, staging);
         return Err(io(err));
     }
-    if had {
-        aside.push(same);
-    }
-    aside.extend(set_aside_others(&dir, version, &format!("{nonce}-v")));
-    Ok(aside)
+    Ok(set_aside_others(&dir, &name, nonce))
 }
 
 /// Versions of the pack other than the one `current` names, set aside: what
@@ -1091,7 +1094,7 @@ mod tests {
         let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n1", "2.0.0", "n1").unwrap();
         // Renames only so far: both old versions are out of reach, not gone.
         assert_eq!(aside.len(), 2, "{aside:?}");
-        assert!(aside.iter().all(|n| n.starts_with(".old-n1")), "{aside:?}");
+        assert!(aside.iter().all(|n| n.starts_with(".old-n1-")), "{aside:?}");
         assert_eq!(
             std::fs::read_link(slot.join("current")).unwrap(),
             PathBuf::from("2.0.0")
@@ -1107,10 +1110,34 @@ mod tests {
         let (t, slot) = installed("replace");
         plant(&slot, ".unpack-n2", Some("any"));
         let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n2", "1.0.0", "n2").unwrap();
-        assert_eq!(aside, [".old-n2"]);
+        // The new copy took a name of its own, so `current` moved in one
+        // step from one whole folder to another; the old copy is aside.
+        assert_eq!(aside, [".old-n2-0"]);
+        assert_eq!(
+            std::fs::read_link(slot.join("current")).unwrap(),
+            PathBuf::from("1.0.0+n2")
+        );
         assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n2");
         remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert_eq!(listing(&slot), ["1.0.0+n2", "current"]);
+        // Installed once more, the version's own name is free again.
+        plant(&slot, ".unpack-n3", Some("any"));
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n3", "1.0.0", "n3").unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
         assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b".unpack-n3");
+        // The longest version there is still gets a name beside itself.
+        let long = "9".repeat(64);
+        plant(&slot, ".unpack-n4", Some("any"));
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n4", &long, "n4").unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        plant(&slot, ".unpack-n5", Some("any"));
+        let aside = place(&t.root, &t.plugin, &t.slot, ".unpack-n5", &long, "n5").unwrap();
+        remove_aside(&t.root, &t.plugin, &t.slot, &aside);
+        assert_eq!(
+            listing(&slot),
+            [format!("{}+n5", "9".repeat(32)), "current".into()]
+        );
     }
 
     #[test]
@@ -1120,6 +1147,7 @@ mod tests {
         // Nothing unpacked under that name: a new version, then the same one.
         assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-none", "2.0.0", "n3").is_err());
         assert!(place(&t.root, &t.plugin, &t.slot, ".unpack-none", "1.0.0", "n3").is_err());
+        assert_eq!(listing(&slot), before);
         // `current` can't be made: a folder is where its link would go.
         plant(&slot, ".unpack-n4", Some("any"));
         std::fs::remove_file(slot.join("current")).unwrap();

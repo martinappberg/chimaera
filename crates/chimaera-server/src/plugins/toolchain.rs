@@ -329,26 +329,10 @@ fn installed_json(r: &Record) -> Value {
 /// file this manifest declares (its sha256), the only copy `packs::read`
 /// serves.
 async fn pack_json(state: &AppState, m: &Manifest, tool: &ToolDecl, pack: &PackDecl) -> Value {
-    let slot = pack_slot(&tool.id, &pack.id);
-    // With the reads, so a reinstall's two renames are never seen between
-    // (it would read as not installed for an instant). Not waited for long:
-    // a state a moment old beats a card that hangs.
-    let gate = state
-        .plugin_platform
-        .packs
-        .shared(&m.id, &slot, std::time::Duration::from_millis(250))
-        .await;
-    let (busy, progress, mut installed) = slot_state(state, &m.id, &slot).await;
-    // Read without the gate (a change was already waiting for it) and
-    // `current` names a folder that is not there: the instant between a
-    // reinstall's two renames, over in microseconds. Read once more.
-    if gate.is_none() && installed.is_none() {
-        let link = tool_dir(state, &m.id, &slot).join("current");
-        if tokio::fs::symlink_metadata(&link).await.is_ok() {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            installed = slot_state(state, &m.id, &slot).await.2;
-        }
-    }
+    // No gate needed: `current` only ever moves in one step from one whole
+    // version to another (`packs::place`), or goes with its slot.
+    let (busy, progress, installed) =
+        slot_state(state, &m.id, &pack_slot(&tool.id, &pack.id)).await;
     json!({
         "pack": pack.id,
         "name": pack.name,
@@ -1430,11 +1414,13 @@ struct Staged<'a> {
 /// An unpacked pack becomes the slot's one version. The order is what
 /// keeps a failure harmless: the record is written into the unpacked
 /// folder while nothing can read it; then, with the pack to itself (every
-/// read inside has ended, later ones wait), `packs::place` renames it into
-/// place, moves `current` and sets every other version aside; only after
-/// the pack is let go are the old copies removed, off the reactor. Any
-/// failure before `current` moves leaves the old version current and
-/// readable, and the caller removes the unpacked folder.
+/// read inside has ended, later ones wait), `packs::place` renames it to a
+/// name no folder has, moves `current` to it in one step and sets every
+/// other version aside; only after the pack is let go are the old copies
+/// removed, off the reactor. Any failure before `current` moves leaves the
+/// old version current and readable, and the caller removes the unpacked
+/// folder; a daemon stopped at any point leaves `current` on a whole
+/// version.
 async fn place_pack(
     state: &Arc<AppState>,
     m: &Arc<Manifest>,

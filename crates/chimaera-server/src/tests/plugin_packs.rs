@@ -750,14 +750,27 @@ async fn reads_during_an_update_get_a_whole_file_or_a_reason() {
 async fn a_pack_reinstalls_over_itself_and_the_deepest_one_removes() {
     let _one = PACK_DOWNLOADS.lock().await;
     let (state, ws, m, _fake) = setup("packs-reinstall").await;
-    for _ in 0..2 {
+    // Over itself the new copy takes a folder beside the old one, so
+    // `current` moves in one step; the old copy goes, and the next
+    // reinstall has the version's own name again.
+    for round in 0..3 {
         let (status, body) = install(&state, "good").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(entries(&slot(&state, "good")), ["1.0.0", "current"]);
+        assert_eq!(status, StatusCode::OK, "{round}: {body}");
+        let names = entries(&slot(&state, "good"));
+        assert_eq!(names.len(), 2, "{round}: {names:?}");
+        assert_eq!(names[1], "current");
+        if round == 1 {
+            assert!(names[0].starts_with("1.0.0+"), "{names:?}");
+        } else {
+            assert_eq!(names[0], "1.0.0");
+        }
         assert_eq!(
             read(&state, &m, &ws, "good", "svg/a.svg").await.unwrap(),
             b"<svg/>"
         );
+        let r = row(&state, "good").await;
+        assert_eq!(r["installed"]["version"], "1.0.0", "{r}");
+        assert_eq!(r["current"], true, "{r}");
     }
     // A pack as deep as one may be installs, reads and is removed whole.
     let (status, body) = install(&state, "deepest").await;
