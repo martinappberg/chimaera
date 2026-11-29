@@ -200,17 +200,27 @@
         if (relEl) relEl.textContent = tag + " · native app";
       }
 
-      // The hero's button downloads for this desktop directly; on a phone or
-      // an unknown system it stays a link to the download section.
+      // The hero's button downloads directly only for a system this page
+      // recognised. Anything else (a phone, a tablet, ChromeOS, a Windows or
+      // Linux visitor when that build is missing) keeps the link to the
+      // download section. iPadOS reports itself as a Mac, so touch rules it out.
+      var isMac =
+        /Macintosh|Mac OS X/.test(ua) && !/iPhone|iPad|iPod/.test(ua) &&
+        !(navigator.maxTouchPoints > 1);
+      var known =
+        (isWindows && winSetup) || (isLinux && appimage) || (isMac && dmg);
       var heroDl = document.getElementById("hero-dl");
       var mainDl = document.getElementById("dl-app");
-      var desktop = !/iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-      if (heroDl && mainDl && desktop && /^https:/.test(mainDl.getAttribute("href") || "")) {
+      if (heroDl && mainDl && known && /^https:/.test(mainDl.getAttribute("href") || "")) {
         heroDl.setAttribute("href", mainDl.getAttribute("href"));
         var heroLabel = document.getElementById("hero-dl-label");
         if (heroLabel && label) heroLabel.textContent = label.textContent;
         var heroNote = document.getElementById("hero-dl-note");
-        if (heroNote && tag) heroNote.textContent = "Free and open source · " + tag;
+        // The Mac build is Apple Silicon only, and a Mac cannot be told apart
+        // from its user agent, so the note says which build this is.
+        if (heroNote && tag)
+          heroNote.textContent =
+            "Free and open source · " + tag + (isMac ? " · Apple Silicon" : "");
       }
     })
     .catch(function () {

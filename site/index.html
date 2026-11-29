@@ -10,9 +10,9 @@
       content="Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs."
     />
     <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="assets/css/styles.css?v=20261129b" />
-    <link rel="stylesheet" href="assets/css/asks.css?v=20261129b" />
-    <link rel="stylesheet" href="assets/css/home.css?v=20261129b" />
+    <link rel="stylesheet" href="assets/css/styles.css?v=20261129c" />
+    <link rel="stylesheet" href="assets/css/asks.css?v=20261129c" />
+    <link rel="stylesheet" href="assets/css/home.css?v=20261129c" />
     <link rel="canonical" href="https://chimaera.sh/" />
     <link rel="sitemap" type="application/xml" href="sitemap.xml" />
 
@@ -207,13 +207,13 @@
               </div>
               <div class="ask-pane">
                 <div class="ask-pane__bar">
-                  <div class="ask-pane__tabs" role="tablist" aria-label="Sample files">
-                    <button type="button" role="tab" data-scene="slide" aria-selected="true">talk.pptx</button>
-                    <button type="button" role="tab" data-scene="figure" aria-selected="false">yield.png</button>
-                    <button type="button" role="tab" data-scene="table" aria-selected="false">results.csv</button>
-                    <button type="button" role="tab" data-scene="pdf" aria-selected="false">manuscript.pdf</button>
-                    <button type="button" role="tab" data-scene="genome" aria-selected="false">chr3H</button>
-                    <button type="button" role="tab" data-scene="notes" aria-selected="false" hidden>notes.md</button>
+                  <div class="ask-pane__tabs" role="group" aria-label="Sample files">
+                    <button type="button" data-scene="slide" aria-pressed="true">talk.pptx</button>
+                    <button type="button" data-scene="figure" aria-pressed="false">yield.png</button>
+                    <button type="button" data-scene="table" aria-pressed="false">results.csv</button>
+                    <button type="button" data-scene="pdf" aria-pressed="false">manuscript.pdf</button>
+                    <button type="button" data-scene="genome" aria-pressed="false">chr3H</button>
+                    <button type="button" data-scene="notes" aria-pressed="false" hidden>notes.md</button>
                   </div>
                 </div>
                 <div class="ask-pane__body">
@@ -560,7 +560,7 @@
       </div>
     </footer>
 
-    <script src="assets/js/site.js?v=20261129b" defer></script>
-    <script src="assets/js/asks.js?v=20261129b" defer></script>
+    <script src="assets/js/site.js?v=20261129c" defer></script>
+    <script src="assets/js/asks.js?v=20261129c" defer></script>
   </body>
 </html>

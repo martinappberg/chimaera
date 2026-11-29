@@ -1,7 +1,7 @@
 /* chimaera site: the hero's scripted workspace.
    In the file pane part of a file is selected; the selection becomes a
    reference chip in the composer, the message types and sends, the agent
-   answers in the chat, and the file changes. A tab jumps to that file's ask.
+   answers in the chat, and the file changes. A file's button jumps to its ask.
    Hovering the window holds it on a finished ask. With reduced motion each
    ask is shown finished, without typing. No dependencies. */
 (function () {
@@ -52,7 +52,7 @@
   Array.prototype.forEach.call(win.querySelectorAll(".ask-scene"), function (el) {
     scenes[el.getAttribute("data-scene")] = el;
   });
-  var tabs = Array.prototype.slice.call(win.querySelectorAll("[role=tab]"));
+  var tabs = Array.prototype.slice.call(win.querySelectorAll(".ask-pane__tabs button"));
   // The other agents in the rail: the one a message goes to works for a moment.
   var peers = {};
   Array.prototype.forEach.call(win.querySelectorAll(".ask-rail__row[data-agent]"), function (el) {
@@ -110,7 +110,7 @@
     el.classList.add("is-shown");
     tabs.forEach(function (t) {
       var on = t.getAttribute("data-scene") === a.scene;
-      t.setAttribute("aria-selected", on ? "true" : "false");
+      t.setAttribute("aria-pressed", on ? "true" : "false");
       // The notes tab opens with its ask and then stays, like any opened file.
       if (on) t.hidden = false;
       // Keep the active tab in view inside its strip (never scrolls the page).
@@ -140,6 +140,15 @@
     // One conversation: older turns leave from the top.
     while (log.children.length > 9) log.removeChild(log.firstChild);
     return el;
+  }
+
+  // A jump can land in the middle of an ask: the row that was still working
+  // would spin for good, and the composer would stay in its sending state.
+  function settle() {
+    box.classList.remove("is-sending");
+    Array.prototype.forEach.call(log.querySelectorAll(".is-running"), function (row) {
+      log.removeChild(row);
+    });
   }
 
   function composer(empty) {
@@ -229,6 +238,7 @@
       for (var k = 0; k < asks.length; k++) {
         if (asks[k].scene !== scene) continue;
         run++;
+        settle();
         if (calm) { show(k); slideshow(); } else play(k);
         return;
       }

@@ -459,7 +459,7 @@
 .ask-pane__tabs button:hover {
   color: var(--fg);
 }
-.ask-pane__tabs button[aria-selected="true"] {
+.ask-pane__tabs button[aria-pressed="true"] {
   color: var(--fg);
   box-shadow: inset 0 -2px 0 var(--accent);
 }
