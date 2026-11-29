@@ -1569,7 +1569,7 @@ mod tests {
             value,
             json!({"statusLine": {
                 "type": "command",
-                "command": format!("'{}'", script_path.to_string_lossy()),
+                "command": statusline_command(&script_path.to_string_lossy()),
                 "stack_with_default": true,
             }})
         );
@@ -1585,15 +1585,24 @@ mod tests {
         // other keys (and its own stacking choice) as they were.
         let sid = fresh_session_id();
         let user = json!({"type": "command", "command": "my-line --short", "padding": 1});
-        let path = write_agy_settings(&sid, "k", 43999, Some(&user))
+        // Windows: which shell would run their command can't be known, so
+        // it is not re-run from the wrapper and their line stays theirs.
+        #[cfg(windows)]
+        assert!(write_agy_settings(&sid, "k", 43999, Some(&user))
             .unwrap()
-            .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["statusLine"]["padding"], 1);
-        assert!(value["statusLine"].get("stack_with_default").is_none());
-        let script = std::fs::read_to_string(statusline_script_path(&sid)).unwrap();
-        assert!(script.contains("| my-line --short"), "{script}");
+            .is_none());
+        #[cfg(unix)]
+        {
+            let path = write_agy_settings(&sid, "k", 43999, Some(&user))
+                .unwrap()
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(value["statusLine"]["padding"], 1);
+            assert!(value["statusLine"].get("stack_with_default").is_none());
+            let script = std::fs::read_to_string(statusline_script_path(&sid)).unwrap();
+            assert!(script.contains("| my-line --short"), "{script}");
+        }
         for sid in [first, sid] {
             std::fs::remove_file(settings_path(&sid)).ok();
             std::fs::remove_file(statusline_script_path(&sid)).ok();
@@ -1612,6 +1621,8 @@ mod tests {
     /// The wrapper's throttle lets a changed conversation id through at
     /// once (agy names it on the paint after the first prompt, which may
     /// fall inside the 2 s window), parsed with no fork in either spacing.
+    // Runs the sh wrapper.
+    #[cfg(unix)]
     #[test]
     fn a_changed_conversation_id_passes_the_statusline_throttle() {
         use std::io::Write;
