@@ -2789,6 +2789,13 @@ mod tests {
         );
     }
 
+    /// The newest published chimaera the lock has had to count on. The
+    /// lock ships inside the next release, so a pinned plugin may require
+    /// up to this and still run there; one that requires more would be
+    /// pinned for a daemon that does not exist. Raise it only to a version
+    /// that is published, in the PR that pins the plugin that needs it.
+    const NEWEST_RELEASED: &str = "0.79.0";
+
     #[test]
     fn every_locked_release_is_what_the_lock_says() {
         for (l, m, toml, wasm) in locked_releases() {
@@ -2815,7 +2822,11 @@ mod tests {
                 "{id}: it updates from the repository the lock pins"
             );
             assert!(SERVED_APIS.contains(&m.api.as_str()), "{id}: api {}", m.api);
-            assert_eq!(gate(&m, "0.4.1"), None, "{id} runs on a released daemon");
+            assert_eq!(
+                gate(&m, NEWEST_RELEASED),
+                None,
+                "{id} runs on a released daemon"
+            );
             // What the maintainers approved it to do is what it can do:
             // `chimaera plugin caps` prints both for a release's manifest.
             assert_eq!(
