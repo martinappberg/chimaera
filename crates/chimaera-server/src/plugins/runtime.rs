@@ -5,7 +5,18 @@
 //! - **One engine per process**, built on first use (Cranelift, epoch
 //!   interruption, a 64 MiB virtual reservation per memory instead of 4 GiB:
 //!   login nodes run under `ulimit -v`). Each component compiles once per
-//!   cache lifetime, off the reactor (two builds per id, 32 ids).
+//!   cache lifetime, off the reactor (two builds per id, 32 ids), as a task
+//!   of its own that no waiter can cancel: a caller that gives up leaves the
+//!   compile running for the next one.
+//! - **What a build offers agents never waits past an agent's patience.**
+//!   The offer (tools, paragraph) is kept in memory and on disk
+//!   (`offers.rs`), found by one un-cancellable task per build; a session
+//!   whose build has no offer yet waits `OFFER_WAIT`, then gets a
+//!   provisional one from the manifest (never kept). A call waits for its
+//!   compile at most `COMPILE_WAIT` (a hook `HOOK_COMPILE_WAIT`; background
+//!   events as long as it takes), then says the plugin is still starting.
+//!   No compiled component is kept on disk: wasmtime's `deserialize`
+//!   trusts its input, which needs its own review first.
 //! - **One ticker thread** bumps the engine's epoch every 100 ms; a store's
 //!   deadline callback yields to tokio on each tick and interrupts the guest
 //!   once the call's wall-clock budget is spent. The deadline starts at 0, so
@@ -51,6 +62,7 @@ use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use super::offers::RawOffer;
 use super::Manifest;
 use crate::AppState;
 
@@ -183,6 +195,17 @@ const STAMP_MAX: usize = 1 << 20;
 /// Why a provider couldn't read, in its own words: shown on the Knowledge
 /// view and logged, so bounded like a hook line.
 const KNOWLEDGE_ERROR_MAX: usize = 1024;
+/// How long `initialize` and `tools/list` wait for a build's offer before
+/// answering a provisional one from the manifest: an agent's MCP client
+/// gives a server 30 s to connect (Claude Code), and both requests must
+/// fit inside that.
+const OFFER_WAIT: Duration = Duration::from_secs(8);
+/// How long a call waits for its build to compile before answering that the
+/// plugin is still starting: inside Codex's default 60 s MCP tool timeout.
+const COMPILE_WAIT: Duration = Duration::from_secs(40);
+/// A hook's line is optional context on the agent's own turn: a hook never
+/// holds the turn longer than a call's budget for a compile.
+const HOOK_COMPILE_WAIT: Duration = CALL_BUDGET;
 /// `emit` frames kept for the `/ws/events` clients, and one frame's size.
 const EVENTS_KEPT: usize = 256;
 pub(crate) const EVENT_MAX: usize = 16 * 1024;
@@ -223,8 +246,9 @@ struct Shared {
 }
 
 /// One compile's outcome, shared by every call that asked for that build
-/// while it ran.
-type Compiling = Arc<tokio::sync::OnceCell<Result<Pre, String>>>;
+/// while it ran. The compile is its own task: a waiter that goes away (an
+/// MCP client that gave up) neither cancels it nor loses its result.
+type Compiling = tokio::sync::watch::Receiver<Option<Result<Pre, String>>>;
 
 #[derive(Default)]
 struct Compiled {
@@ -321,44 +345,138 @@ fn build_shared() -> wasmtime::Result<Shared> {
 /// at all. A failure isn't kept here: the caller remembers it
 /// (`PluginRuntime::refused`), where a retry clears it.
 async fn component(m: &Manifest) -> Result<Pre, String> {
-    let shared = shared()?;
-    let key: BuildKey = (m.id.clone(), m.wasm.sha256.clone());
-    let cell = {
-        let mut compiled = crate::lock(&shared.compiled);
-        if let Some(pre) = compiled.hit(&m.id, &m.wasm.sha256) {
-            return Ok(pre);
-        }
-        compiled.inflight.entry(key.clone()).or_default().clone()
-    };
-    let result = cell.get_or_init(|| compile(shared, m)).await.clone();
-    // Recorded and released in one step: a caller that misses the cache
-    // after this finds the build there, never a second compile.
-    let mut compiled = crate::lock(&shared.compiled);
-    if let Ok(pre) = &result {
-        if compiled.hit(&m.id, &m.wasm.sha256).is_none() {
-            compiled.keep(&m.id, m.wasm.sha256.clone(), pre.clone());
+    // A compile task that ended without an answer (its runtime shut down
+    // under it) is started again, once.
+    for _ in 0..2 {
+        match begin_compile(m)? {
+            Begun::Ready(pre) => return Ok(pre),
+            Begun::Waiting(rx) => {
+                if let Some(result) = compiled(rx).await {
+                    return result;
+                }
+            }
         }
     }
-    if compiled
-        .inflight
-        .get(&key)
-        .is_some_and(|c| Arc::ptr_eq(c, &cell))
-    {
-        compiled.inflight.remove(&key);
-    }
-    result
+    Err(format!("{}: its compile ended without an answer", m.name))
 }
 
-/// Tests only: a compile of this plugin id first sleeps this long (a large
-/// component on a slow login node).
+/// `component`, waiting at most `wait`: None when the compile is still
+/// running then (it goes on; the next caller finds it done or joins it).
+async fn component_within(m: &Manifest, wait: Duration) -> Option<Result<Pre, String>> {
+    tokio::time::timeout(wait, component(m)).await.ok()
+}
+
+enum Begun {
+    Ready(Pre),
+    Waiting(Compiling),
+}
+
+/// `m`'s build if it is compiled, else the compile in flight for it,
+/// started now if there is none.
+fn begin_compile(m: &Manifest) -> Result<Begun, String> {
+    let shared = shared()?;
+    let key: BuildKey = (m.id.clone(), m.wasm.sha256.clone());
+    let mut compiled = crate::lock(&shared.compiled);
+    if let Some(pre) = compiled.hit(&m.id, &m.wasm.sha256) {
+        return Ok(Begun::Ready(pre));
+    }
+    if let Some(rx) = compiled.inflight.get(&key) {
+        // The task removes its entry before it answers, so an entry whose
+        // task is gone (`has_changed` errs once the sender dropped) was
+        // never answered: start it again rather than wait on it forever.
+        if rx.has_changed().is_ok() {
+            return Ok(Begun::Waiting(rx.clone()));
+        }
+        compiled.inflight.remove(&key);
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    compiled.inflight.insert(key.clone(), rx.clone());
+    drop(compiled);
+    let m = m.clone();
+    let mine = rx.clone();
+    tokio::spawn(async move {
+        let result = compile(shared, &m).await;
+        // Recorded and released in one step: a caller that misses the
+        // cache after this finds the build there, never a second compile.
+        {
+            let mut compiled = crate::lock(&shared.compiled);
+            if let Ok(pre) = &result {
+                if compiled.hit(&m.id, &m.wasm.sha256).is_none() {
+                    compiled.keep(&m.id, m.wasm.sha256.clone(), pre.clone());
+                }
+            }
+            if compiled
+                .inflight
+                .get(&key)
+                .is_some_and(|c| c.same_channel(&mine))
+            {
+                compiled.inflight.remove(&key);
+            }
+        }
+        // Nobody waiting is fine: the build is in the cache.
+        let _ = tx.send(Some(result));
+    });
+    Ok(Begun::Waiting(rx))
+}
+
+/// The compile's answer; None when its task ended without one.
+async fn compiled(mut rx: Compiling) -> Option<Result<Pre, String>> {
+    match rx.wait_for(Option::is_some).await {
+        Ok(done) => (*done).clone(),
+        Err(_) => None,
+    }
+}
+
+/// Tests only: drop `id`'s compiled builds, as a restarted daemon has none.
 #[cfg(test)]
-static COMPILE_DELAY: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+pub(crate) fn forget_compiled_for_tests(id: &str) {
+    if let Ok(shared) = shared() {
+        crate::lock(&shared.compiled)
+            .builds
+            .retain(|(i, _)| i != id);
+    }
+}
+
+/// Tests only: a compile of these plugin ids first sleeps this long (a
+/// large component on a slow login node). Per id: tests run in parallel.
+#[cfg(test)]
+static COMPILE_DELAY: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+/// Tests only: set (or, with None, clear) `id`'s compile delay.
+#[cfg(test)]
+pub(crate) fn set_compile_delay_for_tests(id: &str, delay: Option<Duration>) {
+    let mut delays = crate::lock(&COMPILE_DELAY);
+    delays.retain(|(i, _)| i != id);
+    if let Some(delay) = delay {
+        delays.push((id.to_string(), delay));
+    }
+}
+
+/// Tests only: compiles started, per plugin id.
+#[cfg(test)]
+static COMPILES: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn compiles_for_tests(id: &str) -> usize {
+    crate::lock(&COMPILES)
+        .iter()
+        .find(|(i, _)| i == id)
+        .map_or(0, |(_, n)| *n)
+}
 
 async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
     #[cfg(test)]
+    {
+        let mut compiles = crate::lock(&COMPILES);
+        match compiles.iter_mut().find(|(i, _)| *i == m.id) {
+            Some((_, n)) => *n += 1,
+            None => compiles.push((m.id.clone(), 1)),
+        }
+    }
+    #[cfg(test)]
     let delay = crate::lock(&COMPILE_DELAY)
-        .as_ref()
-        .filter(|(id, _)| *id == m.id)
+        .iter()
+        .find(|(id, _)| *id == m.id)
         .map(|(_, d)| *d);
     let bytes = m.wasm.bytes.clone();
     let engine = shared.engine.clone();
@@ -399,30 +517,38 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
 }
 
 /// Compile, in the background, the builds of plugins switched on in some
-/// workspace (or just `only`), so a window's first render or an agent's
-/// first tool call never waits on Cranelift: seconds for a large component
-/// on a slow login node. One at a time, after a short delay at boot; a build
-/// already compiled is a cache hit. Faulted and held plugins are skipped
-/// (they never run here). A plugin that runs programs also gets the login
+/// workspace (at boot, `only` None) or the one build `only` names (an
+/// install, an update, a switch-on, a trust: whether or not it is on
+/// anywhere yet), so a window's first render or an agent's first tool call
+/// never waits on Cranelift: seconds for a large component on a slow login
+/// node. Each build's offer is asked and kept on disk too when the disk has
+/// none (`PluginRuntime::prepare`), so the next daemon start answers
+/// agents at once. One build at a time, after a short delay at boot (which
+/// first sweeps the offers of builds no longer installed); a build already
+/// compiled is a cache hit. Faulted and held plugins are skipped (they
+/// never run here). A plugin that runs programs also gets the login
 /// environment of each workspace it is on captured, so its first job start
 /// (inside a 5 s guest call) doesn't wait on a slow login shell.
 pub(crate) fn warm(state: &Arc<AppState>, only: Option<String>, delay: Duration) {
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
+        if only.is_none() {
+            super::offers::sweep(&state).await;
+        }
         let workspaces = crate::lock(&state.workspaces).list();
         let on: std::collections::HashSet<&String> =
             workspaces.iter().flat_map(|w| &w.plugins_on).collect();
         let mut envs: std::collections::BTreeSet<&str> = Default::default();
         for m in super::catalog(&state).iter() {
-            if only.as_ref().is_some_and(|id| id != &m.id)
-                || !on.contains(&m.id)
-                || m.origin.fault.is_some()
-                || super::trust::hold(&state, m).is_some()
-            {
+            let wanted = match &only {
+                Some(id) => id == &m.id,
+                None => on.contains(&m.id),
+            };
+            if !wanted || m.origin.fault.is_some() || super::trust::hold(&state, m).is_some() {
                 continue;
             }
-            let _ = component(m).await;
+            state.plugin_runtime.prepare(&state, m).await;
             if !m.programs.is_empty() {
                 envs.extend(
                     workspaces
@@ -887,9 +1013,24 @@ pub(crate) struct PluginRuntime {
     /// link). Not asked again until a reset or `forget_plugin`.
     refused: Mutex<HashMap<BuildKey, String>>,
     events: Mutex<Events>,
+    /// (plugin id, build) → the task finding its offer now (`ask`): one per
+    /// build, which no waiter can cancel.
+    asking: Mutex<HashMap<BuildKey, Asking>>,
+    /// The offers kept on disk (`offers.rs`): one disk job at a time.
+    pub(super) offers_disk: crate::persist::DiskGate,
     /// Tests only: a shorter call budget, in ms (0 = the real ones).
     budget_override_ms: AtomicU64,
+    /// Tests only: shorter `OFFER_WAIT` and `COMPILE_WAIT`, in ms (0 = the
+    /// real ones).
+    offer_wait_override_ms: AtomicU64,
+    compile_wait_override_ms: AtomicU64,
 }
+
+/// What the task finding a build's offer answers: the outer error is a
+/// build that did not answer (it didn't compile, trapped, ran out of time,
+/// is no longer current), the inner result its check against the manifest.
+type Asked = Result<Result<Offer, String>, String>;
+type Asking = tokio::sync::watch::Receiver<Option<Asked>>;
 
 enum Call {
     Tools,
@@ -1385,6 +1526,43 @@ impl PluginRuntime {
             .store(budget.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Tests only: `OFFER_WAIT` and `COMPILE_WAIT` become these.
+    #[cfg(test)]
+    pub(crate) fn set_waits_for_tests(&self, offer: Duration, compile: Duration) {
+        self.offer_wait_override_ms
+            .store(offer.as_millis() as u64, Ordering::Relaxed);
+        self.compile_wait_override_ms
+            .store(compile.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn offer_wait(&self) -> Duration {
+        match self.offer_wait_override_ms.load(Ordering::Relaxed) {
+            0 => OFFER_WAIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    fn compile_wait(&self) -> Duration {
+        match self.compile_wait_override_ms.load(Ordering::Relaxed) {
+            0 => COMPILE_WAIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// How long `call` waits for its build to compile; None is as long as
+    /// it takes. `tools` and `instructions` are asked only by the task that
+    /// finds an offer, which no waiter cancels. Events other than a hook
+    /// are delivered off any caller's path, and one dropped for a slow
+    /// compile (a job's end, a file saved) would be lost for good.
+    fn compile_wait_for(&self, call: &Call) -> Option<Duration> {
+        match call {
+            Call::Tools | Call::Instructions => None,
+            Call::OnEvent(wit::Event::Hook(_)) => Some(HOOK_COMPILE_WAIT.min(self.compile_wait())),
+            Call::OnEvent(_) => None,
+            _ => Some(self.compile_wait()),
+        }
+    }
+
     /// Why `m` isn't answering in `ws`, if it isn't (for the card).
     pub(crate) fn fault(&self, m: &Manifest, ws: &str) -> Option<String> {
         if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
@@ -1417,6 +1595,10 @@ impl PluginRuntime {
         crate::lock(&self.faults).retain(|(p, _), _| p != plugin);
         crate::lock(&self.offers).retain(|(p, _), _| p != plugin);
         crate::lock(&self.refused).retain(|(p, _), _| p != plugin);
+        // A task still finding an old build's offer finishes on its own and
+        // keeps nothing (`keep_offer` checks the build is current); the next
+        // caller starts afresh.
+        crate::lock(&self.asking).retain(|(p, _), _| p != plugin);
     }
 
     /// Tests only: how many live instances `plugin` has.
@@ -1505,22 +1687,7 @@ impl PluginRuntime {
         session: Option<&str>,
         call: Call,
     ) -> Result<Reply, String> {
-        // The one gate every call passes (tools, views, events, a job's
-        // end): a copy that failed its checks, or a build that is blocked,
-        // untrusted or refused by policy, never runs, whoever asks.
-        if let Some(fault) = &m.origin.fault {
-            return Err(format!("{} can't run on this daemon: {fault}", m.name));
-        }
-        if super::trust::hold(state, m).is_some() {
-            return Err(format!(
-                "{} can't run here until it is trusted and allowed",
-                m.name
-            ));
-        }
-        // A caller holding `m` across an await (a long tool's resume, a
-        // route that looked it up before an update or a remove) never runs
-        // that build again: its `[access]` and code are no longer what runs.
-        super::still_current(state, m, None)?;
+        may_run(state, m)?;
         let key: Key = (m.id.clone(), ws.to_string());
         if let Some(fault) = self.faulted(&key) {
             return Err(format!(
@@ -1532,7 +1699,16 @@ impl PluginRuntime {
         if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
             return Err(refused.clone());
         }
-        let pre = match component(m).await {
+        let compiled = match self.compile_wait_for(&call) {
+            None => component(m).await,
+            // Past the wait the compile goes on; this call says so, and is
+            // no fault of the plugin's.
+            Some(wait) => match component_within(m, wait).await {
+                Some(compiled) => compiled,
+                None => return Err(still_starting(m)),
+            },
+        };
+        let pre = match compiled {
             Ok(pre) => pre,
             Err(refused) => {
                 crate::lock(&self.refused).insert(offer_key(m), refused.clone());
@@ -1640,20 +1816,185 @@ impl PluginRuntime {
         Err(why)
     }
 
-    /// What `m` offers agents (its tool definitions as MCP JSON and its
-    /// instruction paragraph), asked once per plugin. A component whose tool
-    /// names differ from its manifest's `provides.mcp_tools` is refused
-    /// everywhere: the card's Adds line and the call gate come from the
-    /// manifest, so the two must agree.
+    /// What `m` offers agents in `ws` (its tool definitions as MCP JSON and
+    /// its instruction paragraph). A component whose tool names differ from
+    /// its manifest's `provides.mcp_tools` is refused everywhere: the card's
+    /// Adds line and the call gate come from the manifest, so the two must
+    /// agree. Kept in memory once asked, and on disk (`offers.rs`) so a
+    /// restarted daemon answers before it has compiled the build. A build
+    /// that has not answered within `OFFER_WAIT` (a compile on a busy host)
+    /// gets a provisional offer from its manifest (`provisional`), never
+    /// kept: the next `initialize` or `tools/list` asks again.
     pub(crate) async fn offer(
         &self,
         state: &Arc<AppState>,
         m: &Manifest,
         ws: &str,
     ) -> Result<Offer, String> {
-        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
-            return known.clone();
+        let wait = self.offer_wait();
+        Ok(self
+            .settled_offer(state, m, Some(ws), Some(wait))
+            .await?
+            .unwrap_or_else(|| provisional(m)))
+    }
+
+    /// `m`'s offer for a reader that is no session (the install step's
+    /// guidance line, `GET /plugins/{pid}/guidance`): the one kept, else
+    /// asked of a detached instance and kept, however long its compile
+    /// takes. The same gate as every call: a build that is faulted, held or
+    /// no longer current never runs.
+    pub(crate) async fn guidance(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+    ) -> Result<Offer, String> {
+        self.settled_offer(state, m, None, None)
+            .await?
+            .ok_or_else(|| still_starting(m))
+    }
+
+    /// Warm-up (`warm`): `m`'s offer found and kept (asked and stored on
+    /// disk when the disk has none), then its compile waited for, so warm
+    /// compiles one build at a time.
+    async fn prepare(&self, state: &Arc<AppState>, m: &Manifest) {
+        if let Err(err) = self.settled_offer(state, m, None, None).await {
+            tracing::debug!(plugin = %m.id, %err, "plugin offer not prepared");
         }
+        let _ = component(m).await;
+    }
+
+    /// `m`'s offer once the gates pass: kept in memory, else found by the
+    /// build's one task (`ask`), waited for at most `wait` (None: as long as
+    /// it takes). `Ok(None)`: not found within `wait`; the task goes on.
+    async fn settled_offer(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        ws: Option<&str>,
+        wait: Option<Duration>,
+    ) -> Result<Option<Offer>, String> {
+        // Before any kept offer: a faulted, held or replaced build is never
+        // served, from memory or from disk.
+        may_run(state, m)?;
+        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
+            return known.clone().map(Some);
+        }
+        if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
+            return Err(refused.clone());
+        }
+        let mut rx = self.ask(state, m, ws);
+        let found = async move {
+            match rx.wait_for(Option::is_some).await {
+                Ok(done) => (*done).clone().expect("waited for an answer"),
+                Err(_) => Err(format!("{} did not answer", m.name)),
+            }
+        };
+        let asked = match wait {
+            None => found.await,
+            Some(wait) => match tokio::time::timeout(wait, found).await {
+                Ok(asked) => asked,
+                Err(_) => return Ok(None),
+            },
+        };
+        asked?.map(Some)
+    }
+
+    /// The task finding `m`'s offer: the one running, else started now. It
+    /// is its own task, so a waiter that goes away (an MCP client that gave
+    /// up) neither cancels it nor loses what it finds.
+    fn ask(&self, state: &Arc<AppState>, m: &Manifest, ws: Option<&str>) -> Asking {
+        let key = offer_key(m);
+        let mut asking = crate::lock(&self.asking);
+        if let Some(rx) = asking.get(&key) {
+            return rx.clone();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        asking.insert(key.clone(), rx.clone());
+        drop(asking);
+        let (state, m, ws) = (state.clone(), m.clone(), ws.map(str::to_string));
+        let mine = rx.clone();
+        tokio::spawn(async move {
+            // Released however the task ends: a later caller never waits on
+            // a task that is gone.
+            let _done = AskDone {
+                runtime: &state.plugin_runtime,
+                key,
+                mine,
+            };
+            state
+                .plugin_runtime
+                .find_offer(&state, &m, ws.as_deref(), &tx)
+                .await;
+        });
+        rx
+    }
+
+    /// The disk's offer when it has one for this build (served at once, then
+    /// checked against the component once it compiled: `heal`), else the
+    /// component's, asked once it compiled and then kept on disk.
+    async fn find_offer(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        ws: Option<&str>,
+        tx: &tokio::sync::watch::Sender<Option<Asked>>,
+    ) {
+        if let Some(raw) = super::offers::load(state, m).await {
+            let offer = checked(m, &raw);
+            let kept = self.keep_offer(state, m, &offer);
+            let _ = tx.send(Some(kept.map(|()| offer)));
+            self.heal(state, m, &raw).await;
+            return;
+        }
+        let raw = match ws {
+            Some(ws) => self.ask_in(state, m, ws).await,
+            None => self.ask_alone(m).await,
+        };
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(err) => {
+                let _ = tx.send(Some(Err(err)));
+                return;
+            }
+        };
+        let offer = checked(m, &raw);
+        if let Err(refused) = &offer {
+            tracing::error!(plugin = %m.id, %refused, "plugin refused");
+        }
+        match self.keep_offer(state, m, &offer) {
+            Ok(()) => {
+                let _ = tx.send(Some(Ok(offer)));
+                // The raw answer, checked again against the manifest when
+                // it is read: what passes the check may change with it.
+                super::offers::store(state, m, &raw).await;
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(err)));
+            }
+        }
+    }
+
+    /// Keep `offer` in memory, unless `m` stopped being the build that runs
+    /// (updated, removed, held) while it was asked.
+    fn keep_offer(
+        &self,
+        state: &AppState,
+        m: &Manifest,
+        offer: &Result<Offer, String>,
+    ) -> Result<(), String> {
+        super::still_current(state, m, None)?;
+        crate::lock(&self.offers).insert(offer_key(m), offer.clone());
+        Ok(())
+    }
+
+    /// `m`'s raw offer asked in `ws`'s instance, as a session's first call
+    /// would (a trap there counts against the plugin in `ws`).
+    async fn ask_in(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        ws: &str,
+    ) -> Result<RawOffer, String> {
         let Reply::Tools(defs) = self.run(state, m, ws, None, Call::Tools).await? else {
             unreachable!("tools answers Tools")
         };
@@ -1662,40 +2003,13 @@ impl PluginRuntime {
         else {
             unreachable!("instructions answers Instructions")
         };
-        let offer = check_offer(m, defs, instructions);
-        if let Err(refused) = &offer {
-            tracing::error!(plugin = %m.id, %refused, "plugin refused");
-        }
-        crate::lock(&self.offers).insert(offer_key(m), offer.clone());
-        offer
+        Ok(RawOffer::of(defs, instructions))
     }
 
-    /// `m`'s offer for a reader that is no session (the install step's
-    /// guidance line): the one a session was already handed, else asked of
-    /// a detached instance and kept. The same gate as every call: a build
-    /// that is faulted, held or no longer current never runs.
-    pub(crate) async fn guidance(
-        &self,
-        state: &Arc<AppState>,
-        m: &Manifest,
-    ) -> Result<Offer, String> {
-        if let Some(fault) = &m.origin.fault {
-            return Err(format!("{} can't run on this daemon: {fault}", m.name));
-        }
-        if super::trust::hold(state, m).is_some() {
-            return Err(format!(
-                "{} can't run here until it is trusted and allowed",
-                m.name
-            ));
-        }
-        super::still_current(state, m, None)?;
-        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
-            return known.clone();
-        }
-        if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
-            return Err(refused.clone());
-        }
-        // A build that can't compile is remembered, as `run` remembers it.
+    /// `m`'s raw offer asked of a detached instance (no workspace: warm-up,
+    /// the guidance route). A build that can't compile is remembered, as
+    /// `run` remembers it.
+    async fn ask_alone(&self, m: &Manifest) -> Result<RawOffer, String> {
         let pre = match component(m).await {
             Ok(pre) => pre,
             Err(refused) => {
@@ -1703,28 +2017,67 @@ impl PluginRuntime {
                 return Err(refused);
             }
         };
-        // From the daemon's own pool: the cap on live instances holds for
-        // this reader as for every call.
-        let permit = self
-            .instances
+        ask_raw_detached(m, pre, self.instance_permit().await).await
+    }
+
+    /// One of the daemon's instance permits, waited for: the cap on live
+    /// instances holds for a detached reader as for every call. The pool is
+    /// never closed.
+    async fn instance_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.instances
             .0
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| "all plugin instances are busy — retry shortly".to_string())?;
-        // The check against the manifest is kept, pass or fail, as `offer`
-        // keeps it. A build that did not answer is not: no workspace is
-        // involved to count a fault against, and the first session to ask
-        // records why.
-        let offer = ask_detached(m, pre, permit).await?;
-        if let Err(refused) = &offer {
-            tracing::error!(plugin = %m.id, %refused, "plugin refused");
+            .acquire_owned()
+            .await
+            .expect("the instance pool is never closed")
+    }
+
+    /// A build whose offer came from disk, once it compiled in this process:
+    /// asked again, and when its answer is not the one served, the file and
+    /// the kept offer are replaced (a stale or altered file never survives
+    /// the first compile). A build that does not compile loses the offer it
+    /// was served, and is refused as `run` would refuse it.
+    async fn heal(&self, state: &Arc<AppState>, m: &Manifest, served: &RawOffer) {
+        let pre = match component(m).await {
+            Ok(pre) => pre,
+            Err(refused) => {
+                crate::lock(&self.refused).insert(offer_key(m), refused);
+                crate::lock(&self.offers).remove(&offer_key(m));
+                return;
+            }
+        };
+        if super::still_current(state, m, None).is_err() {
+            return;
         }
-        crate::lock(&self.offers).insert(offer_key(m), offer.clone());
-        offer
+        let fresh = match ask_raw_detached(m, pre, self.instance_permit().await).await {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                tracing::debug!(plugin = %m.id, %err, "kept plugin offer not checked");
+                return;
+            }
+        };
+        if fresh == *served {
+            return;
+        }
+        tracing::warn!(
+            plugin = %m.id,
+            version = %m.version,
+            "the plugin's offer kept on disk is not what it answers now; replaced"
+        );
+        let offer = checked(m, &fresh);
+        if super::still_current(state, m, None).is_err() {
+            return;
+        }
+        if let Some(kept) = crate::lock(&self.offers).get_mut(&offer_key(m)) {
+            *kept = offer;
+        }
+        super::offers::store(state, m, &fresh).await;
     }
 
     /// A tool call, answered in the MCP result shape. The caller already
-    /// checked the plugin is active in `ws`.
+    /// checked the plugin is active in `ws`. A build still compiling is
+    /// waited for at most `COMPILE_WAIT` in all; past that the call answers
+    /// that the plugin is still starting (no fault: the compile goes on).
     pub(crate) async fn call_tool(
         &self,
         state: &Arc<AppState>,
@@ -1734,8 +2087,21 @@ impl PluginRuntime {
         name: &str,
         args: &Value,
     ) -> Value {
-        if let Err(refused) = self.offer(state, m, ws).await {
-            return tool_error(refused);
+        let wait = self.compile_wait();
+        let started = Instant::now();
+        match self.settled_offer(state, m, Some(ws), Some(wait)).await {
+            Err(refused) => return tool_error(refused),
+            Ok(None) => return tool_error(still_starting(m)),
+            Ok(Some(_)) => {}
+        }
+        // An offer from disk is there before the build compiled.
+        match component_within(m, wait.saturating_sub(started.elapsed())).await {
+            None => return tool_error(still_starting(m)),
+            Some(Err(refused)) => {
+                crate::lock(&self.refused).insert(offer_key(m), refused.clone());
+                return tool_error(refused);
+            }
+            Some(Ok(_)) => {}
         }
         let call = Call::Tool(name.to_string(), args.to_string());
         let mut answer = self.run(state, m, ws, Some(session), call).await;
@@ -2019,18 +2385,97 @@ pub(crate) async fn detached_offer(m: &Manifest) -> Result<Offer, String> {
     let permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .expect("a fresh semaphore has its permit");
-    ask_detached(m, pre, permit).await?
+    checked(m, &ask_raw_detached(m, pre, permit).await?)
 }
 
-/// `detached_offer` on a compiled build, holding `permit` while the
-/// instance lives. The outer error is a build that did not answer (a trap,
-/// its budget); the inner result is the offer's check against the manifest,
-/// which is the same for every caller and may be kept.
-async fn ask_detached(
+/// The gate every call and every kept offer passes (tools, views, events, a
+/// job's end): a copy that failed its checks, or a build that is blocked,
+/// untrusted or refused by policy, never runs, whoever asks. A caller
+/// holding `m` across an await (a long tool's resume, a route that looked
+/// it up before an update or a remove) never runs that build again: its
+/// `[access]` and code are no longer what runs.
+fn may_run(state: &AppState, m: &Manifest) -> Result<(), String> {
+    if let Some(fault) = &m.origin.fault {
+        return Err(format!("{} can't run on this daemon: {fault}", m.name));
+    }
+    if super::trust::hold(state, m).is_some() {
+        return Err(format!(
+            "{} can't run here until it is trusted and allowed",
+            m.name
+        ));
+    }
+    super::still_current(state, m, None)
+}
+
+/// What a call answers while its build is still compiling.
+pub(crate) fn still_starting(m: &Manifest) -> String {
+    format!(
+        "{} is still starting on this host (the first use after an install or a restart \
+         compiles it). Call again in a few seconds.",
+        m.name
+    )
+}
+
+/// The offer of a build that has not answered yet: its manifest's tools,
+/// each taking any object, no paragraph. Never kept: the session's next
+/// `initialize` or `tools/list` gets the real one.
+pub(crate) fn provisional(m: &Manifest) -> Offer {
+    let description = format!(
+        "{} is still starting on this host. Call this tool and it answers once it has; its \
+         full description is there from your next session on.",
+        m.name
+    );
+    Offer {
+        tools: m
+            .provides
+            .mcp_tools
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "description": clip(&description, TOOL_DESCRIPTION_MAX),
+                    "inputSchema": { "type": "object" },
+                })
+            })
+            .collect(),
+        instructions: None,
+    }
+}
+
+/// Releases a build's entry in `PluginRuntime::asking` when its task ends,
+/// however it ends; an entry a later task replaced is left alone.
+struct AskDone<'a> {
+    runtime: &'a PluginRuntime,
+    key: BuildKey,
+    mine: Asking,
+}
+
+impl Drop for AskDone<'_> {
+    fn drop(&mut self) {
+        let mut asking = crate::lock(&self.runtime.asking);
+        if asking
+            .get(&self.key)
+            .is_some_and(|rx| rx.same_channel(&self.mine))
+        {
+            asking.remove(&self.key);
+        }
+    }
+}
+
+/// A raw answer checked against `m`'s manifest, as every answer is,
+/// fresh or read back from disk.
+fn checked(m: &Manifest, raw: &RawOffer) -> Result<Offer, String> {
+    check_offer(m, raw.defs(), raw.instructions.clone())
+}
+
+/// `m`'s raw offer asked of an instance that belongs to no workspace, on a
+/// compiled build, holding `permit` while the instance lives. An error is a
+/// build that did not answer (a trap, its budget).
+async fn ask_raw_detached(
     m: &Manifest,
     pre: Pre,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Result<Offer, String>, String> {
+) -> Result<RawOffer, String> {
     let mut store = store_for(m, "")?;
     store.data_mut().deadline = Instant::now() + CALL_BUDGET;
     store.set_epoch_deadline(1);
@@ -2058,7 +2503,7 @@ async fn ask_detached(
     })
     .await;
     match asked {
-        Ok(Ok((defs, instructions))) => Ok(check_offer(m, defs, instructions)),
+        Ok(Ok((defs, instructions))) => Ok(RawOffer::of(defs, instructions)),
         Ok(Err(err)) => Err(format!("{} did not answer: {err:#}", m.name)),
         Err(_) => Err(format!("{} did not answer within its budget", m.name)),
     }
@@ -2332,7 +2777,7 @@ mod tests {
         component(&fast).await.unwrap();
         let mut slow = (*fast).clone();
         slow.id = "slow-compile-test".into();
-        *crate::lock(&COMPILE_DELAY) = Some((slow.id.clone(), Duration::from_secs(3)));
+        set_compile_delay_for_tests(&slow.id, Some(Duration::from_secs(3)));
         let compiling = tokio::spawn(async move { component(&slow).await.map(|_| ()) });
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = Instant::now();
@@ -2344,6 +2789,77 @@ mod tests {
         );
         assert!(!compiling.is_finished());
         compiling.await.unwrap().unwrap();
+    }
+
+    /// A compile whose only waiter gave up (an MCP client that stopped
+    /// waiting) still finishes, once, and the next caller gets that build
+    /// without a second compile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compile_whose_waiter_gave_up_still_finishes_once() {
+        let mut m = (*crate::plugins::test_catalog::fixture()).clone();
+        m.id = "dropped-waiter-test".into();
+        set_compile_delay_for_tests(&m.id, Some(Duration::from_millis(800)));
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), component(&m)).await;
+        assert!(gave_up.is_err(), "the compile can't be done yet");
+        let started = Instant::now();
+        loop {
+            let done = crate::lock(&shared().unwrap().compiled)
+                .hit(&m.id, &m.wasm.sha256)
+                .is_some();
+            if done {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the abandoned compile never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let asked = Instant::now();
+        component(&m).await.unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        assert_eq!(compiles_for_tests(&m.id), 1);
+        set_compile_delay_for_tests(&m.id, None);
+    }
+
+    /// Two waiters on one compile, the first dropped mid-way: one compile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiters_share_one_compile_whoever_goes_away() {
+        let mut m = (*crate::plugins::test_catalog::fixture()).clone();
+        m.id = "shared-compile-test".into();
+        set_compile_delay_for_tests(&m.id, Some(Duration::from_millis(600)));
+        let first = {
+            let m = m.clone();
+            tokio::spawn(async move { component(&m).await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.abort();
+        component(&m).await.unwrap();
+        component(&m).await.unwrap();
+        assert_eq!(compiles_for_tests(&m.id), 1);
+        set_compile_delay_for_tests(&m.id, None);
+    }
+
+    /// The provisional offer: every manifest tool, any object, no paragraph.
+    #[test]
+    fn a_provisional_offer_names_the_manifests_tools() {
+        let m = crate::plugins::test_catalog::fixture();
+        let offer = provisional(&m);
+        assert!(offer.instructions.is_none());
+        let names: Vec<&str> = offer
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, m.provides.mcp_tools);
+        for tool in &offer.tools {
+            assert_eq!(tool["inputSchema"], json!({"type": "object"}));
+            let said = tool["description"].as_str().unwrap();
+            assert!(
+                said.starts_with("Test fixture is still starting on this host."),
+                "{said}"
+            );
+        }
     }
 
     #[test]

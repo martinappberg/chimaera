@@ -200,6 +200,25 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     paragraph's size against this budget, the 160 characters Codex shows, and a warning for
     each thing that keeps an agent from reading it
     ([author's guide](../agent-guides/plugins.md#what-agents-read-of-your-guidance)).
+  - **Agents get a plugin's tools while it compiles** (`plugins/offers.rs`, `runtime.rs`). A
+    plugin's component compiles on this host the first time it is used after an install or a
+    daemon start: seconds on a laptop for a large plugin, longer on a busy shared host, 33 to
+    67 s on a debug daemon, while Claude Code gives an MCP server 30 s to connect. A session
+    that started meanwhile used to get no chimaera tools at all, silently. Now what each
+    installed build offers agents (its tools and its instruction paragraph) is kept beside the
+    daemon's data (`<data dir>/plugin-offers/<wasm sha256>.json`, at most 512 KiB, written
+    atomically), so after a restart a new session gets the plugin's tools at once while the
+    build compiles in the background. A session that starts before a newly installed build has
+    answered gets its tools after at most 8 seconds, each described as still starting, and the
+    full descriptions from its next session on. A tool called while its plugin is still
+    compiling waits for it (up to 40 seconds) and then answers; past that it says the plugin is
+    still starting and the agent calls again, which is never counted against the plugin. A
+    compile is its own task: a client that stops waiting neither cancels nor restarts it. The
+    kept answer is checked against the plugin's manifest every time it is read, replaced by
+    the plugin's own answer after the first compile if the two differ, swept when its build is
+    no longer installed, and never served for a build that is untrusted, blocked or replaced
+    by an update. Compiled components themselves are not kept on disk yet (wasmtime's
+    `deserialize` trusts its input; that needs its own review).
   - **Pre-allowed at spawn:** claude — `mcp__chimaera__<tool>` in the generated settings'
     `permissions.allow` (chat and TUI); codex chat — the driver's `mcp_auto_approve`; codex
     TUI — `-c mcp_servers.chimaera.url=…` + `bearer_token_env_var="CHIMAERA_MCP_KEY"` (the key

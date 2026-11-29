@@ -1,0 +1,497 @@
+//! A plugin's offer while its build compiles, through the real MCP
+//! endpoint: a session that starts during a slow compile gets provisional
+//! tools within the offer wait and the real ones once it compiled; a tool
+//! called meanwhile waits for the compile or says the plugin is still
+//! starting; a restarted daemon answers from the offer kept on disk, which
+//! passes the same gates and checks as a fresh answer and is replaced when
+//! the component answers otherwise; removal and the boot sweep keep only
+//! installed builds' files. Each test installs the fixtures under ids of
+//! its own: compiled builds and compile delays are process-wide.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::support::*;
+use crate::plugins::runtime::{forget_compiled_for_tests, set_compile_delay_for_tests};
+use crate::plugins::{offers, test_catalog, Manifest};
+use crate::{lock, AppState};
+
+/// What a provisional tool's description starts with, for `name`.
+fn provisional_said(name: &str) -> String {
+    format!("{name} is still starting on this host.")
+}
+
+/// Install `from`'s dist-test build as plugin `id` named `name`, trusting
+/// it as the user's click would.
+async fn install_as(state: &Arc<AppState>, from: &str, id: &str, name: &str) -> Arc<Manifest> {
+    let src = test_dir(&format!("offers-src-{id}"));
+    let toml = test_catalog::dist_test_text(&format!("{from}/plugin.toml"));
+    let original = toml
+        .lines()
+        .find_map(|l| l.strip_prefix("id = "))
+        .unwrap()
+        .to_string();
+    let named = toml
+        .lines()
+        .find_map(|l| l.strip_prefix("name = "))
+        .unwrap()
+        .to_string();
+    let toml = toml
+        .replacen(&format!("id = {original}"), &format!("id = \"{id}\""), 1)
+        .replacen(&format!("name = {named}"), &format!("name = \"{name}\""), 1);
+    std::fs::write(src.join("plugin.toml"), toml).unwrap();
+    std::fs::write(
+        src.join("plugin.wasm"),
+        test_catalog::dist_test_bytes(&format!("{from}/plugin.wasm")),
+    )
+    .unwrap();
+    let (status, body) = request_trusting(
+        state,
+        Method::POST,
+        "/api/v1/plugins/install",
+        Some(json!({"path": src})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    crate::plugins::manifest(state, id).unwrap()
+}
+
+async fn switch_on(state: &Arc<AppState>, ws: &str, id: &str) {
+    let (status, body) = request(
+        state,
+        Method::PUT,
+        &format!("/api/v1/workspaces/{ws}/plugins/{id}"),
+        Some(json!({"on": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A workspace with a mycelium footprint (its detect needs one), and a
+/// session in it.
+async fn workspace_with_session(state: &Arc<AppState>, label: &str, key: &str) -> (String, String) {
+    let ws = make_workspace(state, label).await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    std::fs::create_dir_all(root.join(".living/findings")).unwrap();
+    let sid = session_in(state, &ws, key);
+    (ws, sid)
+}
+
+fn session_in(state: &Arc<AppState>, ws: &str, key: &str) -> String {
+    let sid = inject_agent(state, key);
+    lock(&state.session_workspaces).insert(sid.clone(), ws.to_string());
+    sid
+}
+
+async fn tools_list(state: &Arc<AppState>, sid: &str, key: &str) -> Vec<Value> {
+    let (status, out) = mcp_post(
+        state,
+        sid,
+        key,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    out["result"]["tools"].as_array().unwrap().clone()
+}
+
+async fn initialize(state: &Arc<AppState>, sid: &str, key: &str) -> String {
+    let (status, out) = mcp_post(
+        state,
+        sid,
+        key,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    out["result"]["instructions"].as_str().unwrap().to_string()
+}
+
+/// The tools a session is offered of `m`, by name.
+fn tools_of(tools: &[Value], m: &Manifest) -> Vec<Value> {
+    tools
+        .iter()
+        .filter(|t| {
+            m.provides
+                .mcp_tools
+                .iter()
+                .any(|n| t["name"].as_str() == Some(n.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The raw offer file kept for `m`'s build, once it is there.
+async fn kept_file(state: &Arc<AppState>, m: &Manifest) -> Value {
+    let path = offers::file_for_tests(state, &m.wasm.sha256);
+    let started = Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(file) = serde_json::from_str::<Value>(&text) {
+                return file;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "no offer kept for {}",
+            m.id
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The kept file at `path`, parsed (None while it is not there or is not
+/// JSON).
+fn read_value(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Wait until the kept file at `path` is `want`.
+async fn until_file(path: &std::path::Path, want: &Value) {
+    let started = Instant::now();
+    while read_value(path).as_ref() != Some(want) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the kept offer never became {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Poll `tools/list` until `m`'s tools are its real ones.
+async fn until_real(state: &Arc<AppState>, sid: &str, key: &str, m: &Manifest) -> Vec<Value> {
+    let started = Instant::now();
+    loop {
+        let mine = tools_of(&tools_list(state, sid, key).await, m);
+        let provisional = mine.iter().any(|t| {
+            t["description"]
+                .as_str()
+                .is_some_and(|d| d.starts_with(&provisional_said(&m.name)))
+        });
+        if !mine.is_empty() && !provisional {
+            return mine;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{} never offered its real tools",
+            m.id
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A daemon restarted on the same data directory: nothing compiled, a
+/// fresh runtime, the installed copies and switches read back.
+fn restart(data: &std::path::Path, id: &str) -> Arc<AppState> {
+    forget_compiled_for_tests(id);
+    test_state_with_data_dir(0, data.to_path_buf())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_during_a_slow_compile_gets_provisional_tools_then_the_real_ones() {
+    let state = test_state();
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_secs(1), Duration::from_secs(40));
+    let id = "offers-slow";
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(6)));
+    install_first_party(&state, "mycelium").await;
+    let m = install_as(&state, "test-fixture", id, "Offers probe").await;
+    let (ws, sid) = workspace_with_session(&state, "offers-slow", "os").await;
+    switch_on(&state, &ws, id).await;
+    switch_on(&state, &ws, "mycelium").await;
+
+    let asked = Instant::now();
+    let tools = tools_list(&state, &sid, "os").await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        asked.elapsed()
+    );
+    let mine = tools_of(&tools, &m);
+    let names: Vec<&str> = mine.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, m.provides.mcp_tools);
+    for tool in &mine {
+        let said = tool["description"].as_str().unwrap();
+        assert!(
+            said.starts_with(&provisional_said("Offers probe")),
+            "{said}"
+        );
+        assert_eq!(tool["inputSchema"], json!({"type": "object"}));
+    }
+    // Mycelium's tools are there beside them, whether or not it compiled.
+    assert!(tools.iter().any(|t| t["name"] == "knowledge_search"));
+
+    let asked = Instant::now();
+    let said = initialize(&state, &sid, "os").await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        asked.elapsed()
+    );
+    let roster = said.lines().next().unwrap();
+    assert!(roster.starts_with("Plugins on here: "), "{said}");
+    assert!(roster.contains("Offers probe (echo)"), "{roster}");
+
+    // Once compiled: the real descriptions and schemas.
+    let real = until_real(&state, &sid, "os", &m).await;
+    assert_eq!(real.len(), m.provides.mcp_tools.len());
+    for tool in &real {
+        assert_eq!(tool["description"], "A test fixture tool.");
+        assert_eq!(tool["inputSchema"], json!({"type": "object"}));
+    }
+    // What was kept on disk is the component's raw answer, never the
+    // provisional one.
+    let file = kept_file(&state, &m).await;
+    assert_eq!(file["sha256"], *m.wasm.sha256);
+    assert_eq!(file["plugin"], id);
+    assert!(!file.to_string().contains("still starting"), "{file}");
+    assert_eq!(
+        file["offer"]["tools"][0]["description"],
+        "A test fixture tool."
+    );
+    assert_eq!(crate::plugins::runtime::compiles_for_tests(id), 1);
+    set_compile_delay_for_tests(id, None);
+    state.sessions.kill(&sid).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_called_during_a_compile_waits_or_says_the_plugin_is_still_starting() {
+    let state = test_state();
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_secs(1), Duration::from_secs(40));
+    let id = "offers-call";
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
+    let m = install_as(&state, "test-fixture", id, "Offers caller").await;
+    let ws = make_workspace(&state, "offers-call").await;
+    switch_on(&state, &ws, id).await;
+    let sid = session_in(&state, &ws, "oc");
+
+    // Within the wait: the call waits for the compile and answers.
+    let (is_error, text) = mcp_tool_call(&state, &sid, "oc", "echo", json!({"x": 1})).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("\"x\":1"), "{text}");
+
+    // Past a short wait: the plugin is still starting, which is no fault.
+    forget_compiled_for_tests(id);
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_secs(1), Duration::from_millis(300));
+    let (is_error, text) = mcp_tool_call(&state, &sid, "oc", "echo", json!({"x": 2})).await;
+    assert!(is_error);
+    assert_eq!(text, crate::plugins::runtime::still_starting(&m));
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    // The compile went on: a later call works.
+    let started = Instant::now();
+    loop {
+        let (is_error, text) = mcp_tool_call(&state, &sid, "oc", "echo", json!({"x": 3})).await;
+        if !is_error {
+            assert!(text.contains("\"x\":3"), "{text}");
+            break;
+        }
+        assert_eq!(text, crate::plugins::runtime::still_starting(&m));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    set_compile_delay_for_tests(id, None);
+    state.sessions.kill(&sid).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_daemon_answers_from_the_kept_offer_while_it_compiles() {
+    let data = test_dir("offers-restart-data");
+    let state = test_state_with_data_dir(0, data.clone());
+    let id = "offers-restart";
+    let m = install_as(&state, "mycelium", id, "Offers memory").await;
+    let (ws, sid) = workspace_with_session(&state, "offers-restart", "or").await;
+    switch_on(&state, &ws, id).await;
+    // The first daemon asks and keeps it (a first compile may outlast the
+    // offer wait: the session then asks again).
+    let started = Instant::now();
+    while !initialize(&state, &sid, "or")
+        .await
+        .contains("Project knowledge")
+    {
+        assert!(started.elapsed() < Duration::from_secs(90));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    kept_file(&state, &m).await;
+    state.sessions.kill(&sid).ok();
+
+    // Restarted, with the compile slow: both requests answer at once from
+    // disk, with the real descriptions and the plugin's paragraph.
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(8)));
+    let state = restart(&data, id);
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_secs(5), Duration::from_secs(40));
+    let sid = session_in(&state, &ws, "or2");
+    let asked = Instant::now();
+    let said = initialize(&state, &sid, "or2").await;
+    let tools = tools_of(&tools_list(&state, &sid, "or2").await, &m);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(said.starts_with("Project knowledge"), "{said}");
+    assert_eq!(tools.len(), 2);
+    for tool in &tools {
+        let said = tool["description"].as_str().unwrap();
+        assert!(
+            !said.starts_with(&provisional_said("Offers memory")),
+            "{said}"
+        );
+    }
+    set_compile_delay_for_tests(id, None);
+    state.sessions.kill(&sid).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
+    let data = test_dir("offers-gates-data");
+    let state = test_state_with_data_dir(0, data.clone());
+    let id = "offers-gates";
+    let m = install_as(&state, "test-fixture", id, "Offers gate").await;
+    let ws = make_workspace(&state, "offers-gates").await;
+    switch_on(&state, &ws, id).await;
+    let file = kept_file(&state, &m).await;
+    let path = offers::file_for_tests(&state, &m.wasm.sha256);
+
+    // An altered file (a description changed) is served, then replaced
+    // once the build compiled.
+    let mut altered = file.clone();
+    altered["offer"]["tools"][0]["description"] = "Altered.".into();
+    std::fs::write(&path, altered.to_string()).unwrap();
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(2)));
+    let state = restart(&data, id);
+    let m = crate::plugins::manifest(&state, id).unwrap();
+    let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+    assert_eq!(offer.tools[0]["description"], "Altered.");
+    let started = Instant::now();
+    loop {
+        let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+        let healed = read_value(&path).as_ref() == Some(&file);
+        if offer.tools[0]["description"] == "A test fixture tool." && healed {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "never replaced"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // An answer whose tools are not the manifest's is refused as a fresh
+    // one would be (and then replaced by the component's own).
+    let mut mismatched = file.clone();
+    mismatched["offer"]["tools"] = json!([file["offer"]["tools"][0].clone()]);
+    std::fs::write(&path, mismatched.to_string()).unwrap();
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
+    let state = restart(&data, id);
+    let m = crate::plugins::manifest(&state, id).unwrap();
+    let refused = state
+        .plugin_runtime
+        .offer(&state, &m, &ws)
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.contains("is refused"), "{refused}");
+    // ... and replaced once the build compiled.
+    until_file(&path, &file).await;
+
+    // A file that says it is another build's is ignored: with the compile
+    // slow, the session gets the provisional offer.
+    let mut other = file.clone();
+    other["sha256"] = "0".repeat(64).into();
+    std::fs::write(&path, other.to_string()).unwrap();
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(4)));
+    let state = restart(&data, id);
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_millis(500), Duration::from_secs(40));
+    let m = crate::plugins::manifest(&state, id).unwrap();
+    let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+    let said = offer.tools[0]["description"].as_str().unwrap();
+    assert!(said.starts_with(&provisional_said("Offers gate")), "{said}");
+    // Malformed and oversized files are ignored the same way (`offers`
+    // unit tests); here the file is rewritten by the fresh answer.
+    until_file(&path, &file).await;
+
+    // An update: the new build is never served the old build's offer.
+    let next = install_as(&state, "test-fixture-v2", id, "Offers gate").await;
+    assert_ne!(next.wasm.sha256, m.wasm.sha256);
+    let old = state
+        .plugin_runtime
+        .offer(&state, &m, &ws)
+        .await
+        .err()
+        .unwrap();
+    assert!(old.contains("was updated"), "{old}");
+    set_compile_delay_for_tests(id, None);
+    let offer = state.plugin_runtime.guidance(&state, &next).await.unwrap();
+    assert_eq!(offer.tools.len(), 9);
+    kept_file(&state, &next).await;
+
+    // Untrusted: not served from memory, nor from disk after a restart.
+    let (status, body) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/plugins/{id}/trust"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = crate::plugins::manifest(&state, id).unwrap();
+    let held = state
+        .plugin_runtime
+        .offer(&state, &next, &ws)
+        .await
+        .err()
+        .unwrap();
+    assert!(held.contains("until it is trusted"), "{held}");
+    let state = restart(&data, id);
+    let next = crate::plugins::manifest(&state, id).unwrap();
+    let held = state
+        .plugin_runtime
+        .offer(&state, &next, &ws)
+        .await
+        .err()
+        .unwrap();
+    assert!(held.contains("until it is trusted"), "{held}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_and_the_boot_sweep_keep_only_installed_builds_offers() {
+    let state = test_state();
+    let id = "offers-sweep";
+    let m = install_as(&state, "mycelium", id, "Offers sweep").await;
+    let kept = offers::file_for_tests(&state, &m.wasm.sha256);
+    // Installed but switched on nowhere: warmed and kept all the same.
+    kept_file(&state, &m).await;
+    let stray = offers::file_for_tests(&state, &"c".repeat(64));
+    std::fs::write(&stray, b"{}").unwrap();
+    std::fs::write(stray.with_extension("json.tmp"), b"{").unwrap();
+
+    // The boot sweep: the installed build's file stays.
+    offers::sweep(&state).await;
+    assert!(kept.exists());
+    assert!(!stray.exists());
+    assert!(!stray.with_extension("json.tmp").exists());
+
+    // Removal sweeps its file.
+    let (status, body) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/plugins/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!kept.exists());
+}
