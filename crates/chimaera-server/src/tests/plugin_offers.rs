@@ -567,7 +567,9 @@ async fn a_kept_offer_whose_build_cannot_answer_is_dropped() {
         }
         let err = state.plugin_runtime.offer(&state, &m).await.err().unwrap();
         assert!(err.contains(why), "{case}: {err}");
-        assert!(state.plugin_runtime.fault(&m, &ws).is_some(), "{case}");
+        // A compile failure refuses the build; one trap only counts.
+        let fault = state.plugin_runtime.fault(&m, &ws);
+        assert_eq!(fault.is_some(), case == "compile", "{case}: {fault:?}");
         // Fixed, and switched off and on (the user's retry): the real
         // answer again, kept again.
         set_ask_failure_for_tests(id, false);
@@ -578,4 +580,68 @@ async fn a_kept_offer_whose_build_cannot_answer_is_dropped() {
         assert_eq!(offer.tools.len(), m.provides.mcp_tools.len(), "{case}");
         until_file(&path, &file).await;
     }
+}
+
+/// A detached ask that runs out of its budget (a loaded host) refuses
+/// nothing and counts as no trap: the session gets the provisional offer
+/// and the next one the real offer. Real traps refuse the build only at
+/// `FAULT_LIMIT` within the window, and say why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_ask_recovers_and_only_repeated_traps_refuse() {
+    use crate::plugins::runtime::{set_ask_failure_for_tests, set_ask_timeout_for_tests};
+    let state = test_state();
+    state
+        .plugin_runtime
+        .set_waits_for_tests(Duration::from_secs(1), Duration::from_secs(40));
+    let id = "offers-late";
+    set_ask_timeout_for_tests(id, true);
+    let m = install_as(&state, "test-fixture", id, "Offers late").await;
+    let (ws, sid) = workspace_with_session(&state, "offers-late", "ol").await;
+    switch_on(&state, &ws, id).await;
+    let mine = tools_of(&tools_list(&state, &sid, "ol").await, &m);
+    assert_eq!(mine.len(), m.provides.mcp_tools.len());
+    let said = mine[0]["description"].as_str().unwrap();
+    assert!(said.starts_with(&provisional_said("Offers late")), "{said}");
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    assert_eq!(state.plugin_runtime.offer_traps_for_tests(&m), 0);
+    // The host is quick again: the next session's ask answers.
+    set_ask_timeout_for_tests(id, false);
+    let real = until_real(&state, &sid, "ol", &m).await;
+    assert_eq!(real[0]["description"], "A test fixture tool.");
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    state.sessions.kill(&sid).ok();
+
+    // A build whose `tools` traps: each ask counts once; the fifth within
+    // the window refuses it, and the card says why.
+    let id = "offers-trapping";
+    set_ask_failure_for_tests(id, true);
+    let m = install_as(&state, "test-fixture", id, "Offers trapping").await;
+    let ws = make_workspace(&state, "offers-trapping").await;
+    // The install's warm-up compiles it and asks first: one trap.
+    let started = Instant::now();
+    while state.plugin_runtime.offer_traps_for_tests(&m) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(60), "never asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    let mut asks = 1;
+    while state.plugin_runtime.fault(&m, &ws).is_none() {
+        let before = state.plugin_runtime.offer_traps_for_tests(&m);
+        let err = state.plugin_runtime.offer(&state, &m).await.err().unwrap();
+        assert!(err.contains("test trap"), "{err}");
+        asks += 1;
+        assert!(asks <= 5, "never refused");
+        if state.plugin_runtime.fault(&m, &ws).is_none() {
+            assert!(state.plugin_runtime.offer_traps_for_tests(&m) > before);
+        }
+    }
+    let fault = state.plugin_runtime.fault(&m, &ws).unwrap();
+    assert!(fault.starts_with("5 failures within a minute"), "{fault}");
+    assert!(fault.contains("test trap"), "{fault}");
+    // Refused now: asked no more until the user's retry.
+    let err = state.plugin_runtime.offer(&state, &m).await.err().unwrap();
+    assert!(err.starts_with("5 failures within a minute"), "{err}");
+    set_ask_failure_for_tests(id, false);
+    state.plugin_runtime.reset(id, &ws);
+    assert!(state.plugin_runtime.offer(&state, &m).await.is_ok());
 }

@@ -405,6 +405,8 @@ fn begin_compile(m: &Manifest) -> Result<Begun, String> {
         // A compile waiting its turn holds no lock: other builds' cache hits
         // and the waits bounded by `OFFER_WAIT` / `COMPILE_WAIT` go on.
         let slot = COMPILE_SLOTS.acquire().await;
+        #[cfg(test)]
+        let _in_slot = InSlot::enter(&m.id);
         let result = compile(shared, &m).await;
         drop(slot);
         // Recorded and released in one step: a caller that misses the
@@ -492,17 +494,46 @@ static COMPILE_FAIL: TestHook<()> = Mutex::new(Vec::new());
 /// as a trap would.
 #[cfg(test)]
 static ASK_FAIL: TestHook<()> = Mutex::new(Vec::new());
+/// Tests only: a detached ask of these ids runs out of its budget.
+#[cfg(test)]
+static ASK_SLOW: TestHook<()> = Mutex::new(Vec::new());
 /// Tests only: compiles started, per plugin id.
 #[cfg(test)]
 static COMPILES: TestHook<usize> = Mutex::new(Vec::new());
 /// Tests only: instances made, per (plugin id, build).
 #[cfg(test)]
 static INSTANCES: TestHook<usize> = Mutex::new(Vec::new());
-/// Tests only: compiles in their slot now, and the most there ever were.
+/// Tests only: builds with a `COMPILE_HOLD` in a compile slot now, and the
+/// most there were since `reset_slot_peak`. Counted by the task that holds
+/// the slot (left when it drops, a runtime shutting down included), and
+/// only for held builds, so other tests' compiles never count.
 #[cfg(test)]
-static COMPILING_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IN_SLOT: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
 #[cfg(test)]
-static COMPILING_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct InSlot(bool);
+
+#[cfg(test)]
+impl InSlot {
+    fn enter(id: &str) -> InSlot {
+        let held = test_value(&COMPILE_HOLD, id).is_some();
+        if held {
+            let mut slots = crate::lock(&IN_SLOT);
+            slots.0 += 1;
+            slots.1 = slots.1.max(slots.0);
+        }
+        InSlot(held)
+    }
+}
+
+#[cfg(test)]
+impl Drop for InSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::lock(&IN_SLOT).0 -= 1;
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn set_compile_delay_for_tests(id: &str, delay: Option<Duration>) {
@@ -517,6 +548,11 @@ pub(crate) fn set_compile_failure_for_tests(id: &str, fail: bool) {
 #[cfg(test)]
 pub(crate) fn set_ask_failure_for_tests(id: &str, fail: bool) {
     set_test_value(&ASK_FAIL, id, fail.then_some(()));
+}
+
+#[cfg(test)]
+pub(crate) fn set_ask_timeout_for_tests(id: &str, slow: bool) {
+    set_test_value(&ASK_SLOW, id, slow.then_some(()));
 }
 
 #[cfg(test)]
@@ -569,21 +605,9 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
     let started = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        let _running = {
-            use std::sync::atomic::Ordering::SeqCst;
-            let now = COMPILING_NOW.fetch_add(1, SeqCst) + 1;
-            COMPILING_PEAK.fetch_max(now, SeqCst);
-            if let Some(hold) = hold {
-                std::thread::sleep(hold);
-            }
-            struct Running;
-            impl Drop for Running {
-                fn drop(&mut self) {
-                    COMPILING_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-            Running
-        };
+        if let Some(hold) = hold {
+            std::thread::sleep(hold);
+        }
         let component = Component::new(&engine, &**bytes)?;
         let pre = linker.instantiate_pre(&component)?;
         // The gate already refused an `api` this host doesn't serve.
@@ -1111,6 +1135,10 @@ pub(crate) struct PluginRuntime {
     /// (plugin id, build) → the task finding its offer now (`ask`): one per
     /// build, which no waiter can cancel.
     asking: Mutex<HashMap<BuildKey, Asking>>,
+    /// (plugin id, build) → when its detached `tools` / `instructions` ask
+    /// trapped, within `FAULT_WINDOW` (at most `FAULT_LIMIT` each): the
+    /// `FAULT_LIMIT`th refuses the build. A timeout is never counted.
+    offer_traps: Mutex<HashMap<BuildKey, VecDeque<Instant>>>,
     /// The offers kept on disk (`offers.rs`): one disk job at a time.
     pub(super) offers_disk: crate::persist::DiskGate,
     /// Tests only: a shorter call budget, in ms (0 = the real ones).
@@ -1124,7 +1152,9 @@ pub(crate) struct PluginRuntime {
 /// What the task finding a build's offer answers: the outer error is a
 /// build that did not answer (it didn't compile, trapped, ran out of time,
 /// is no longer current), the inner result its check against the manifest.
-type Asked = Result<Result<Offer, String>, String>;
+/// `Ok(None)`: the build did not answer within its budget this time (a
+/// loaded host), which refuses nothing: the next caller asks again.
+type Asked = Result<Option<Result<Offer, String>>, String>;
 type Asking = tokio::sync::watch::Receiver<Option<Asked>>;
 
 enum Call {
@@ -1694,6 +1724,7 @@ impl PluginRuntime {
         crate::lock(&self.slots).remove(&key);
         crate::lock(&self.faults).remove(&key);
         crate::lock(&self.refused).retain(|(p, _), _| p != plugin);
+        crate::lock(&self.offer_traps).retain(|(p, _), _| p != plugin);
     }
 
     /// `plugin`'s `current` moved (installed, updated, rolled back,
@@ -1709,6 +1740,7 @@ impl PluginRuntime {
         // keeps nothing (`keep_offer` checks the build is current); the next
         // caller starts afresh.
         crate::lock(&self.asking).retain(|(p, _), _| p != plugin);
+        crate::lock(&self.offer_traps).retain(|(p, _), _| p != plugin);
     }
 
     /// Tests only: how many live instances `plugin` has.
@@ -2006,7 +2038,10 @@ impl PluginRuntime {
                 Err(_) => return Ok(None),
             },
         };
-        asked?.map(Some)
+        match asked? {
+            None => Ok(None),
+            Some(offer) => offer.map(Some),
+        }
     }
 
     /// The task finding `m`'s offer: the one running, else started now. It
@@ -2051,7 +2086,7 @@ impl PluginRuntime {
             match checked(m, &raw) {
                 Ok(offer) => {
                     let kept = self.keep_offer(state, m, &Ok(offer.clone()));
-                    let _ = tx.send(Some(kept.map(|()| Ok(offer))));
+                    let _ = tx.send(Some(kept.map(|()| Some(Ok(offer)))));
                     self.heal(state, m, &raw).await;
                     return;
                 }
@@ -2063,7 +2098,12 @@ impl PluginRuntime {
             }
         }
         let raw = match self.ask_alone(state, m).await {
-            Ok(raw) => raw,
+            Ok(Some(raw)) => raw,
+            // Not in time: not ready, as a compile still running is.
+            Ok(None) => {
+                let _ = tx.send(Some(Ok(None)));
+                return;
+            }
             Err(err) => {
                 let _ = tx.send(Some(Err(err)));
                 return;
@@ -2075,7 +2115,7 @@ impl PluginRuntime {
         }
         match self.keep_offer(state, m, &offer) {
             Ok(()) => {
-                let _ = tx.send(Some(Ok(offer)));
+                let _ = tx.send(Some(Ok(Some(offer))));
                 // The raw answer, checked again against the manifest when
                 // it is read: what passes the check may change with it.
                 super::offers::store(state, m, &raw).await;
@@ -2101,12 +2141,14 @@ impl PluginRuntime {
 
     /// `m`'s raw offer asked of a detached instance: no workspace's
     /// instance, so the offer never depends on which session asked first,
-    /// and no workspace's fault count. A build that can't compile, or that
-    /// can't answer `tools` / `instructions` (they take no context, so a
-    /// trap there is the build's in every workspace), is remembered in
-    /// `refused`, as `run` remembers a compile failure: the card says why,
-    /// and switching the plugin off and on asks again.
-    async fn ask_alone(&self, state: &AppState, m: &Manifest) -> Result<RawOffer, String> {
+    /// and no workspace's fault count. A build that can't compile is
+    /// remembered in `refused`, as `run` remembers it. One that did not
+    /// answer within its budget (a loaded host) is `Ok(None)` and refuses
+    /// nothing: the next caller asks again. A trap (or an instance that
+    /// could not be made) counts in the build's own window
+    /// (`offer_trapped`); `FAULT_LIMIT` within `FAULT_WINDOW` refuse it, the
+    /// card says why, and switching the plugin off and on asks again.
+    async fn ask_alone(&self, state: &AppState, m: &Manifest) -> Result<Option<RawOffer>, String> {
         let pre = match component(m).await {
             Ok(pre) => pre,
             Err(refused) => {
@@ -2114,12 +2156,59 @@ impl PluginRuntime {
                 return Err(refused);
             }
         };
-        let raw = self.ask_gated(state, m, pre).await?;
-        if let Err(err) = &raw {
-            tracing::warn!(plugin = %m.id, %err, "plugin did not say what it offers");
-            crate::lock(&self.refused).insert(offer_key(m), err.clone());
+        match self.ask_gated(state, m, pre).await? {
+            Ok(raw) => Ok(Some(raw)),
+            Err(failed) => self.ask_failed(m, failed),
         }
-        raw
+    }
+
+    /// What a failed detached ask means: a timeout nothing, a trap one more
+    /// in the build's window.
+    fn ask_failed(&self, m: &Manifest, failed: AskFailure) -> Result<Option<RawOffer>, String> {
+        match failed {
+            AskFailure::Late(why) => {
+                tracing::warn!(plugin = %m.id, %why, "plugin did not say what it offers in time; asked again on next use");
+                Ok(None)
+            }
+            AskFailure::Trap(why) => {
+                tracing::warn!(plugin = %m.id, %why, "plugin did not say what it offers");
+                self.offer_trapped(m, &why);
+                Err(why)
+            }
+        }
+    }
+
+    /// Count one trap of `m`'s `tools` / `instructions`; the `FAULT_LIMIT`th
+    /// within `FAULT_WINDOW` refuses the build.
+    fn offer_trapped(&self, m: &Manifest, why: &str) {
+        let key = offer_key(m);
+        let mut traps = crate::lock(&self.offer_traps);
+        let times = traps.entry(key.clone()).or_default();
+        let now = Instant::now();
+        times.push_back(now);
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > FAULT_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() >= FAULT_LIMIT {
+            traps.remove(&key);
+            drop(traps);
+            tracing::warn!(plugin = %m.id, "plugin refused: its offer trapped {FAULT_LIMIT} times within a minute");
+            crate::lock(&self.refused).insert(
+                key,
+                format!("{FAULT_LIMIT} failures within a minute; the last: {why}"),
+            );
+        }
+    }
+
+    /// Tests only: traps counted against `m`'s build's offer now.
+    #[cfg(test)]
+    pub(crate) fn offer_traps_for_tests(&self, m: &Manifest) -> usize {
+        crate::lock(&self.offer_traps)
+            .get(&offer_key(m))
+            .map_or(0, VecDeque::len)
     }
 
     /// `ask_raw_detached` behind the gate, checked again after the compile
@@ -2133,7 +2222,7 @@ impl PluginRuntime {
         state: &AppState,
         m: &Manifest,
         pre: Pre,
-    ) -> Result<Result<RawOffer, String>, String> {
+    ) -> Result<Result<RawOffer, AskFailure>, String> {
         may_run(state, m)?;
         let permit = self.instance_permit().await;
         may_run(state, m)?;
@@ -2172,12 +2261,15 @@ impl PluginRuntime {
             // No longer the build that runs: nothing to heal.
             Err(_) => return,
             Ok(Ok(fresh)) => fresh,
-            Ok(Err(err)) => {
+            // Dropped either way, once: the next caller asks the component
+            // (one find task per build, each waiter bounded by `OFFER_WAIT`)
+            // and gets its real outcome; a trap counts in the window.
+            Ok(Err(failed)) => {
                 tracing::warn!(
                     plugin = %m.id,
-                    %err,
                     "plugin served from its kept offer did not answer; offer dropped, asked again on next use"
                 );
+                let _ = self.ask_failed(m, failed);
                 self.drop_kept(state, m).await;
                 return;
             }
@@ -2527,7 +2619,10 @@ pub(crate) async fn detached_offer(m: &Manifest) -> Result<Offer, String> {
     let permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .expect("a fresh semaphore has its permit");
-    checked(m, &ask_raw_detached(m, pre, permit).await?)
+    let raw = ask_raw_detached(m, pre, permit)
+        .await
+        .map_err(AskFailure::into_words)?;
+    checked(m, &raw)
 }
 
 /// The gate every call and every kept offer passes (tools, views, events, a
@@ -2610,19 +2705,45 @@ fn checked(m: &Manifest, raw: &RawOffer) -> Result<Offer, String> {
     check_offer(m, raw.defs(), raw.instructions.clone())
 }
 
+/// Why a detached ask got no answer.
+#[derive(Debug)]
+enum AskFailure {
+    /// Its budget ran out: a loaded host as much as the plugin.
+    Late(String),
+    /// The guest trapped, or its instance could not be made.
+    Trap(String),
+}
+
+impl AskFailure {
+    fn into_words(self) -> String {
+        match self {
+            AskFailure::Late(why) | AskFailure::Trap(why) => why,
+        }
+    }
+}
+
 /// `m`'s raw offer asked of an instance that belongs to no workspace, on a
-/// compiled build, holding `permit` while the instance lives. An error is a
-/// build that did not answer (a trap, its budget).
+/// compiled build, holding `permit` while the instance lives.
 async fn ask_raw_detached(
     m: &Manifest,
     pre: Pre,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<RawOffer, String> {
+) -> Result<RawOffer, AskFailure> {
     #[cfg(test)]
     if test_value(&ASK_FAIL, &m.id).is_some() {
-        return Err(format!("{} did not answer: a test trap", m.name));
+        return Err(AskFailure::Trap(format!(
+            "{} did not answer: a test trap",
+            m.name
+        )));
     }
-    let mut store = store_for(m, "")?;
+    #[cfg(test)]
+    if test_value(&ASK_SLOW, &m.id).is_some() {
+        return Err(AskFailure::Late(format!(
+            "{} did not answer within its budget",
+            m.name
+        )));
+    }
+    let mut store = store_for(m, "").map_err(AskFailure::Trap)?;
     store.data_mut().deadline = Instant::now() + CALL_BUDGET;
     store.set_epoch_deadline(1);
     let cx = wit::Context {
@@ -2650,8 +2771,14 @@ async fn ask_raw_detached(
     .await;
     match asked {
         Ok(Ok((defs, instructions))) => Ok(RawOffer::of(defs, instructions)),
-        Ok(Err(err)) => Err(format!("{} did not answer: {err:#}", m.name)),
-        Err(_) => Err(format!("{} did not answer within its budget", m.name)),
+        Ok(Err(err)) => Err(AskFailure::Trap(format!(
+            "{} did not answer: {err:#}",
+            m.name
+        ))),
+        Err(_) => Err(AskFailure::Late(format!(
+            "{} did not answer within its budget",
+            m.name
+        ))),
     }
 }
 
@@ -3021,6 +3148,8 @@ mod tests {
                 m
             })
             .collect();
+        // Only these builds hold a slot (`COMPILE_HOLD`), so only they count.
+        *crate::lock(&IN_SLOT) = (0, 0);
         let started = Instant::now();
         let all = futures::future::join_all(builds.iter().map(component)).await;
         assert!(all.iter().all(Result::is_ok));
@@ -3031,7 +3160,9 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert!(COMPILING_PEAK.load(Ordering::SeqCst) <= COMPILES_AT_ONCE);
+        let (now, peak) = *crate::lock(&IN_SLOT);
+        assert_eq!(now, 0);
+        assert!((1..=COMPILES_AT_ONCE).contains(&peak), "{peak}");
         for m in &builds {
             set_test_value(&COMPILE_HOLD, &m.id, None);
             assert_eq!(compiles_for_tests(&m.id), 1);

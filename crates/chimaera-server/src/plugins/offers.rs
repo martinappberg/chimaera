@@ -154,19 +154,32 @@ pub(crate) async fn store(state: &Arc<AppState>, m: &Manifest, raw: &RawOffer) {
 
 /// Forget `m`'s build's file: its component could not confirm it.
 pub(crate) async fn remove(state: &Arc<AppState>, m: &Manifest) {
-    let Some(path) = file_for(&dir(state), &m.wasm.sha256) else {
-        return;
-    };
+    let (dir, sha) = (dir(state), m.wasm.sha256.to_string());
     let done = state
         .plugin_runtime
         .offers_disk
-        .run(move || match std::fs::remove_file(&path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
-        })
+        .run(move || remove_file(&dir, &sha))
         .await;
     if let Ok(Err(err)) = done {
         tracing::warn!(plugin = %m.id, %err, "kept plugin offer not removed");
+    }
+}
+
+/// Blocking: remove the file for `sha256` from `dir`, never through a link
+/// put where the folder was (the file it would delete is not this
+/// daemon's). A missing folder or file is nothing to do.
+fn remove_file(dir: &Path, sha256: &str) -> std::io::Result<()> {
+    let Some(path) = file_for(dir, sha256) else {
+        return Ok(());
+    };
+    match owned_dir(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    match std::fs::remove_file(&path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -417,7 +430,13 @@ mod tests {
         assert!(err.contains("not a folder"), "{err}");
         assert_eq!(read_file(&link, &m.wasm.sha256, &m.id), None);
         assert_eq!(sweep_dir(&link, &HashSet::new()), 0);
+        assert!(remove_file(&link, &m.wasm.sha256).is_err());
         assert!(file_for(&elsewhere, &m.wasm.sha256).unwrap().exists());
+        // The real folder's file goes; a missing one is nothing to do.
+        remove_file(&elsewhere, &m.wasm.sha256).unwrap();
+        assert!(!file_for(&elsewhere, &m.wasm.sha256).unwrap().exists());
+        remove_file(&elsewhere, &m.wasm.sha256).unwrap();
+        remove_file(&temp("absent"), &m.wasm.sha256).unwrap();
     }
 
     #[test]
