@@ -1257,7 +1257,7 @@ const SEEDS = 8;
 export const MASK_MAX_LEVELS = 120;
 /** A slide transition's dissolve cell, picture px a side (crisp enough
  *  scaled up to the slide; bounded whatever the slide's size). */
-const SLIDE_CELL_PX = 12;
+const SLIDE_CELL_PX = 16;
 /** A slide transition's field picture, px along its longer side: a diamond's
  *  and a plus's edge is a third of the slide wide, a box's 4% (`fieldShare`). */
 const FIELD_PX = { grow: 256, box: 480 } as const;

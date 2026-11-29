@@ -472,11 +472,11 @@ describe("pattern pictures are bounded and outlive no click", () => {
         sizes.length = 0;
         const cells = maskImages({ kind: "cells", horizontal: false, out: false }, w, h, 0, "slide", 60)!;
         expect(cells.size).toEqual([w, h]);
-        expect(sizes[0]).toEqual([54 * 12, 42 * 12]);
+        expect(sizes[0]).toEqual([54 * 16, 42 * 16]);
         sizes.length = 0;
         maskImages({ kind: "lines", horizontal: true, out: false }, w, h, 0, "slide", 120);
         maskImages({ kind: "lines", horizontal: false, out: false }, w, h, 0, "slide", 120);
-        expect([sizes[0], sizes.at(-1)]).toEqual([[1, 270], [480, 1]]);
+        expect([sizes[0], sizes.at(-1)]).toEqual([[1, 540], [960, 1]]);
         for (const shape of ["diamond", "plus", "box-in", "box-out"] as const) {
           sizes.length = 0;
           const set = maskImages({ kind: "field", horizontal: false, out: false, shape }, w, h, 0, "slide", 120)!;

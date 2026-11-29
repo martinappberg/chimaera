@@ -41,8 +41,9 @@
  *   `dir` points away from;
  * - dissolve and random bars: PowerPoint's own fixed patterns, cell by
  *   cell and line by line (`pptxTransitionPatterns.ts`), as pictures;
- * - comb: strips of both slides pushed, alternately from each side, each
- *   on x² (`COMB`), horizontal ones one after another from the bottom;
+ * - comb: the outgoing slide's strips slide off, alternately to each side,
+ *   each on x² (`COMB`), horizontal ones one after another from the
+ *   bottom, uncovering the incoming slide where it stands;
  * - news flash: the incoming slide grows from nothing about the centre,
  *   turning `NEWS_TURN` degrees back to upright and fading in.
  * Everything else plays as a fade (`fallbacks.json`, `transitionPlayed`).
@@ -50,8 +51,8 @@
  * Only the slides' own `translate`, `opacity`, `visibility`, `z-index`,
  * masks and (news flash) painted scale and turn animate, never an
  * ancestor's transform (the show's fit is CSS `zoom`: a scaled ancestor
- * made WebKit re-rasterize every label). Comb plays copies of the two
- * slides, one pair a strip, removed at the landing.
+ * made WebKit re-rasterize every label). Comb plays copies of the
+ * outgoing slide, one a strip, removed at the landing.
  */
 
 import { BOX_EDGE, clipRegion, GROW_EDGE, type Edge, type FieldShape, type Pattern } from "./pptxMotion";
@@ -563,34 +564,39 @@ function fieldPlan(shape: FieldShape, dur: number, n: number): TransitionTrack[]
 }
 
 /**
- * Comb: the slide cut in strips, each a push of both slides, the incoming
- * strip entering alternately from one side and the other (across: the top
- * strip from the left; down: the leftmost from the bottom), each on x²
- * (`COMB`). Every strip's track plays on a copy of its slide.
+ * Comb: the outgoing slide cut in strips that slide off, alternately one
+ * way and the other, each on x² (`COMB`), uncovering the incoming slide
+ * where it stands: it never moves (the films: its marks show at their own
+ * places while the strips still move). Across, the top strip's slide goes
+ * right (the incoming one shows from the left); down, the leftmost one's
+ * goes up. Each strip's track plays on a copy of the outgoing slide.
  */
 function combPlan(dir: string | null, w: number, h: number): TransitionTrack[] {
   const down = dir === "vert";
   const n = down ? COMB.down : COMB.across;
   const travel = down ? h : w;
-  const tracks: TransitionTrack[] = [{ target: "to", frames: [{ visibility: "hidden" }, { visibility: "hidden" }] }];
+  const tracks: TransitionTrack[] = [{ target: "to", frames: STILL }];
   for (let i = 0; i < n; i++) {
     const mid = (i + 0.5) / n;
     const begin = down ? COMB.start : COMB.start - (mid - 0.5) * COMB.stagger;
     const end = Math.min(1, begin + COMB.pace * Math.sqrt(travel / h));
-    // Where the incoming strip comes from: −1 the left (top), 1 the right (bottom).
-    const side = down ? (i % 2 === 0 ? 1 : -1) : i % 2 === 0 ? -1 : 1;
+    // Where the strip goes: right (down) for 1, left (up) for −1.
+    const side = down ? (i % 2 === 0 ? -1 : 1) : i % 2 === 0 ? 1 : -1;
     const [dx, dy] = down ? [0, side * h] : [side * w, 0];
-    // A hairline of overlap, so no seam shows between strips moving apart.
+    // A hairline more than its share, so no seam shows the incoming slide early.
     const strip: [number, number, number, number] = down
       ? [round2((i * w) / n - 0.5), 0, round2(w / n + 1), h]
       : [0, round2((i * h) / n - 0.5), w, round2(h / n + 1)];
-    const moves = (x0: number, y0: number, z: number): Keyframe[] => [
-      { offset: 0, translate: pxs(x0, y0), zIndex: z },
-      { offset: round4(begin), translate: pxs(x0, y0), zIndex: z, easing: EASE_IN_QUAD },
-      { offset: round4(end), translate: pxs(x0 - dx, y0 - dy), zIndex: z },
-      { offset: 1, translate: pxs(x0 - dx, y0 - dy), zIndex: z },
-    ];
-    tracks.push({ target: "from", strip, frames: moves(0, 0, 0) }, { target: "to", strip, frames: moves(dx, dy, 1) });
+    tracks.push({
+      target: "from",
+      strip,
+      frames: [
+        { offset: 0, translate: "0px 0px" },
+        { offset: round4(begin), translate: "0px 0px", easing: EASE_IN_QUAD },
+        { offset: round4(end), translate: pxs(dx, dy) },
+        { offset: 1, translate: pxs(dx, dy) },
+      ],
+    });
   }
   return tracks;
 }
@@ -678,8 +684,8 @@ function shaded(frames: Keyframe[]): Keyframe[] {
   return frames.map((f) => (typeof f.opacity === "number" ? { ...f, opacity: f.opacity * SHADE } : f));
 }
 
-/** Most elements a slide may hold for comb to copy it (one copy of each
- *  slide a strip); past it the comb plays as a fade. */
+/** Most elements a slide may hold for comb to copy it (one copy a strip);
+ *  past it the comb plays as a fade. */
 export const COMB_COPY_NODES = 4096;
 
 /** Draw (or find) the pictures a transition plays with, while the show is
@@ -770,7 +776,7 @@ export function playTransition(swap: SlideSwap, tr: Transition, opts: Transition
       sets.set(t, set);
     }
     const tooBig = (el: HTMLElement) => el.getElementsByTagName("*").length > COMB_COPY_NODES;
-    if (plan.some((t) => t.pattern !== undefined && !sets.has(t)) || (plan.some((t) => t.strip !== undefined) && (tooBig(swap.from) || tooBig(swap.to)))) {
+    if (plan.some((t) => t.pattern !== undefined && !sets.has(t)) || (plan.some((t) => t.strip !== undefined) && tooBig(swap.from))) {
       plan = transitionPlan({ ...tr, kind: "fade" }, swap.w, swap.h)!;
       sets.clear();
     }
@@ -783,7 +789,7 @@ export function playTransition(swap: SlideSwap, tr: Transition, opts: Transition
       let el: HTMLElement;
       let frames = track.frames;
       if (track.strip !== undefined) {
-        // A strip of the slot, clipped, holding a copy of each slide.
+        // A strip of the slot, clipped, holding a copy of its slide.
         const [x, y, sw, sh] = track.strip;
         const key = track.strip.join(" ");
         let wrap = strips.get(key);

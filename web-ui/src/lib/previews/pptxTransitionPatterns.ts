@@ -12,12 +12,12 @@
  *   cell, row by row from the top left: the start over 0–7/8.
  * - Random bars: every bar fades in on smoothstep over half the duration;
  *   about 70 bars across the slide, finer than the film resolves, so the
- *   pattern is carried as the film shows it: per sample (270 across the
- *   height for horizontal bars, 480 across the width for vertical ones,
+ *   pattern is carried as the film shows it: per sample (540 across the
+ *   height for horizontal bars, 960 across the width for vertical ones,
  *   evenly spaced, each at the middle of its share), where its fade
  *   starts and how long it takes, linear between samples. Bytes: every
  *   start (−0.1 to 0.6 of the duration), then every length (0.4 to 1.2).
- *   Against the films: 1.9 luma levels RMS (horizontal), 1.6 (vertical).
+ *   Against the films: 1.8 luma levels RMS (horizontal), 1.6 (vertical).
  */
 
 /** Dissolve's grid: columns and rows. */
@@ -55,27 +55,44 @@ const DISSOLVE =
   "Bde883pj";
 
 const BARS_HORIZONTAL =
-  "a0xOSl+Pd3FvbDxUVjxGPDtBU19pbWdgZGGUd1JTVkhNUVM8IjY6RFZeVV9ok4d0dXF3iIiZpaNdcnNUVh4gUVRjXURmk6udOVh+e3taRIiOd2FQVHaY" +
-  "XFZSULYtGzYxLztDWmp0jpKEfHx4dG9PZWtjcGxkZWNjYGBjXFtYUkVfvKubl52KjY4qZIyIiWFjvsGLeXtlTklRTUhXmmVFQkQqK0ZUV2uAcGZgXltV" +
-  "Yb56PjUwMxopaqe/qoB5e3+FiEIbNTlHWnFse4Kwt7SuIkOKiEM2NjEsGx+ENys9PkZPUEI9UaueQTp/e3FhXWRkWGOqjWdrcoF+MCU2QU1fc5aVSUNw" +
-  "aj0pOThLW1xYOj4dRE8qN0JDKFdIQlFGd3xue1QfGx48U2ZPZmAfGW2Kd3CIpC0pKh0bb29IJy8xIyo7QEAvKi5wZGaFmdfTmGBDPUhoQCkyhlwsICNE" +
-  "Vxo4STIjXEkoZGh+lyu/wT04VlYyIiI7Ri43PDwmHx8xLS4zJkNEGhoaGxkaIB8hHn59HSonJT5UVFCpZ0pdVYCKLiZeZkguKiEcGURlQlRJIiSklSEZ" +
-  "MS4eJB4cJFuChyZrhk5RJ5+pYy0hPUkqGxsbMomzll8qLR1oamIyIh0grogzIlk+HB5BpcFSpp1LRTwyO3uOfiEuhYRCRUxSHx0eSYRAXn9wUTc6jmgi" +
-  "P4pjPhwgbXBCQ212ICojGhtJ";
+  "fmVRS01OS0tRaIyMfnVxcHBxdGZLO0dUVlVBPUJHQjs3PDxDTVpeYWlpamtoZ2NgYWRhY3efnG5aUVFUVVZUSElNUFJTUko4JyIpNzk6P0ZRV1xfW1Zb" +
+  "YGVsg5qVg3Z0dXVzcnd4g4iIiZKbpKWkmWtebnN2a1NXWFZEFw8sT1JZVWFhXllIRVBugZqvqaKRTjY/Z4F+fnx7e3RSQE1xiYuQh3RqXVNPTldnfpuP" +
+  "bFlWVlVRTFZ/ul8mGh4vNzExMzE2PEBGUl1la3J1gY+Rko2BeH6DfHt4dnRya1hQW2Zoa2VlbHBua2hlZWVkY2NjYmFfYGBjYFtZWltYVlFLRlJnnLqy" +
+  "p5+al5ianZWHiY2NczYqQnKPi4iIiYhyXVRvtr7AvaKGeXqBdmhkV0tHSk5QT01LSU9ZgJJzZFFDQEJCQTApKC5AR05UVVhgcH9/dm5pZWFgYF5aXFhU" +
+  "VWustI1zUjw4NDIxMjQnGh0vUWyIr73BwqOJfnl6e3x9f4OFhol1Nx4gMTQ0PUVKU1xncnBscXx/h521uLe2tLSXOB8oUISLi4BYPzc2ODYzMC4sKBoW" +
+  "JFKAUzInLTk9Pj9FSE9QU05GQT89Q1qUqqSecTwxQnR+fXd0bmJgXF5iZGNjXVZXZ4G3uIJrZmlrb3J5g4xvQi0jKTI3Pz8/UlxganmOlpWVdkM3Sm9v" +
+  "b2ZPOCoqMzk6OUJNWFpaW1daLD5DOysgM0ZRSS8qMzk7Rk07Jy5KWFFHQ0NRUEpGYH6NeXRtbXdrRR8fHR0dHydCVFViZWFGSWpoXDocGxkueI2IfHNw" +
+  "cHmNoZ5zJiUsLSkgHBodRHR9a1VFNSEkMjgwKCElKio/Q0BAPjUsJiotOWdwZ2RhbX+Gj5qw3ubGoZRyWEJFRT9EUnBkVDolKzI9e4N1TC4qIx8jIypL" +
+  "VlAwHS87RUY2MiwoSl9YQiUxVGZoaG+ClZJnKIvGzbRmODg4OlpiUT8wKB8fIidBSkQ3LC05QTs1Oi0jGx8eIzAyMi4xLTExKic0R088IhoaGhoaGhsa" +
+  "GRwbHyEhISAgHx1Kg4d1Px8lLi0mHig2P0dWVVZTbKani1c+TltdV1duhJJ/NC8rKUVjbmJNSUMoKSohIB0bGhosSVlpVUdXTEtDKyIkMYKpqoQuIR0c" +
+  "KTM0KiAdIyQhHRsaGSpOXXOGkX05L1hwhXlOTlFLNyJbp7OifmJMJh4hJkJPSDslGRscGxscKTRRla+um5aESCArLiwkH0NtdGllXUYsJiAeHRs3mrCl" +
+  "ej8wJilLWVM3HhscIDJFaa7Gu4hWh6uwkVxLRkQ+OjMyL0VnfoePjnY5IiosV4iHfUxERkdJT1pNMh8fHR4eIlyFgWozMml/f3hvX04/NCtLe4+JTR4l" +
+  "J1OHhXFcRDgkHiEfP3J4akRDQkNZcoBuPyAjKygkHhsdHjZK";
 
 const BARS_VERTICAL =
-  "iWBRVlteX19fX2NraGNgXVtRQzMlFx4zOTU5OURJS09QUlVXWkxCU11kbWlkYWBfYWNlaWltcG1mYVliY2FgX1xLMycjICQyMisvR4KLjZCFe1lCO0RJ" +
-  "NjFAW3F5gYKDgn+BmLSVcWRha2RdVUlIT1lbW2Frcm5qaGRgW1pbYmdqdVhDOzc1KCorJytLcm9rbG9xi6Wpqa61uWA5MzxNQkBPbm9PPz5APz1BWIJc" +
-  "Ny03Qj08Nis0Oz1PcomHh394XTcnJyUlLTI1ODg4ODtCPjlIeY2JiIeKb0Q0My0hIRwgHhkUH1PCu7Scg2xFLykkJjI+SlZidXh9eX+Df3lpNSgrLzIw" +
-  "Mjk/Oy4qIBYicLu5uIdfXGJoZ2VyhI2QlYqGgn57ent4eoSevL3CtpiEdGBYY2hjan+gqKKcPSYsMzUuKi9CRUFATWBjZ2VfWUc/QURFQDovIiAiJCkn" +
-  "NEVWUlhYWFhXXE9UT1dZWGFgYGBiZF5aU1JQUlNBQEpQUWqigT0xNkI5MjVHWUEtLDM5ODc7SWJpcnFwdXRvYkRAQEFCRTxDQ0A9REhQW1tKPz05NSwm" +
-  "JCQ4aY+QkYuGeW1lhLe9vadrWFlbXV1fboaIiH5gTlNdXlZMQDUxNDI1OVB0U4GMclFGQkBAQDwzQFVncnyHlqe3xqpIKjMxVmFNMR0cGh0hIS47QElE" +
-  "Oj5ERklNRjwzLy8qKTdgdGgnHBshQV5yjJidn4dAQmBtWh4dJSgxO2F6dk46jq2fgWlgWFNPVWBlTC5Qdn1eHB0hRIGObUA3NzEpIR8dGRwkRmFRLCoq" +
-  "JDc+MyYicIeJjYllO01cV0hNNyEnMTEqJoeuq3MiYnxvTU1vgXhtcnx+ZTdgiY1gKCouWKOkg4FtV0IuGx8hO2V0cHNgLxoZGRkZJjU8TWJcLx4eHR4h" +
-  "O2ZyfZuYhImFmrLGxJIaHSE2QE54kavCuYVNQDM2KC4mKiQiOWF/n29UNiYhJiEhT5aos8C5aRocGkltYEAmKjMuISErMDtAREhJNR0xRUgzGSEmM1Jn" +
-  "eI6JPCZVYksqIigriZKFfYWhtJw+KCktLx4hHR8jKXakn5KJjZOgr66jmnx/cHJrUSAeHR0hH2Z/f0szNCouLi4sKzE1MyQaGhl+qp+DfWkuUY6HaC1W" +
-  "f4VyXniNhWVITVF0kHhWLjAxPlNlcpKWlpKMf3QsHBkdHCAmKiwzPDdIaZKmqKiSXDMuKkReb3yFZy4lITNpdmpiVVlaXlxPKiI8REA1RGd9bWdtcHhp" +
-  "WEYm";
+  "nYRtXVJSU1dYXF1eX19fX19fX19iZGdramhlY2FfXl1bW1VOSEE5MSojHRgbHyk2Ozk2NTU6OTg7RUdJSExPT09QUVJVVlhYWVhRSkRES1ZeX2Jma21r" +
+  "aWVkYWFgYF9fYGFiZGVlZmlpam1tbnBwbGhlZGBZWF1jY2JhYWJfX15cXVNIOzEoJyUjHyAhJSs0NTEuKywxPE9whYiLjI6Sj4qEf3dmVklAPDxARUpH" +
+  "PDUyMTdDUF9qcXV6foGCgoODg4GAf36Dj5yptaaPfW9oYmBkamtnZGBdW1NKSUdIS1BVWltbW1teYmdtc3JvbmxqaWdlZWNgXlpaW1pcXmNjZ2lscXFh" +
+  "VUtBPTo3Nzc0LCkoLC0rJycnLz1RZHJwbmxra21ub29zgI2ap6mpqamqrrG1t7GHWUU5NTQ2QUxMRUFBQUlTYnJ8a1pLQj08Pj9BQD89PD1CS11xg3FY" +
+  "QzUrLTE5QEJAPTs8QDIqLDA0Nzs6PkVTZXaKiYeHh4aCfXp2bFdBMysnJycoJSYmKS4xMTQ1Nzg4ODg4Ojk6PEBCPz05OkBLZX+PjouJiIiGh4mKgGpS" +
+  "QTg0NjIvKyQhIiEeHBwfIB0bGBYVGyI3brrBvrq3tKiXjYJ6Z1NCNS4rKCUjIycsNDtARkxSWF1kcXZ3eHt+fHp+f4GEgn98eHdiRTEpKCkrKy8yMzEv" +
+  "MDM2OT1BQzgxLSspIx8ZFhsmSoy5u7q5ubOcfmleXFxeY2doZ2dlZ211foaNjY+RkpOPioeFgoJ+fn57enl6e3p5e3uAiJOisby9v8HDwLKhloyCenFm" +
+  "XltZXGVpZ2VjZmx1g5OkrKikoZ6TWDgqJigsMDQ3NDEuLCstMDdDR0VDQT9BRlFbYGFjZmdnZGFeW1hORUI/QEFDREZFQ0A9OTUtJiEfICEiIyUnKScn" +
+  "LTg/R1NUUVJXWVdYWFhYWFdZW1xWTk9WVVBRWlpZVlleYWBgYGBgYGBiZGRgXlxZVVRRUU9QUVJTUk5AP0NISk1RUlNcb46opG5IOjIxMjc9Qz44MzIy" +
+  "Nz9JU1dKQDQsKS0wNDg6OTg3Nz07Q01eY2ZqcHJycXBwcnZ1c3NxcV1LQ0BAQEBAQUJDREM9Oz9ERUNAQD4/QURFSUxRVV1iWVBIQT09PTs6OjQvKycm" +
+  "JCQkJC06VHOLj5CQkZGOi4iFf3hxa2NpdIqju729vb26n3xnW1dXWVpbXF1dXV5hanB7iomGh4eFeGtdUU5RVFpdYV1YVlNJQEA7NTExMzMxMjQ2ODtG" +
+  "VWl4Plpzg5CIf21eTUhFQkFAQEBAQEA9OzczOUNOWGBobXN5fIKKkZihqrG5v8S3pHY+KCkuMzQwQVtlYllKPSsdHR0cGxscHh0hICMoMDI/QkBCSEZC" +
+  "PDo8PkJDRkZISk1NS0VAOjQzMi8vLiorKyksPVBkbXVyZkIiHBwdGhkmNUZWXGh1go6XmJudo52UgV86MkZUY2xsY1MxHR8fIiUlKCwyN0BTZHJ8e3Je" +
+  "SDNDcZOkraicjX1waWRfW1hVUlBPUFZcYWdiVkc6Lj5WaXh/e3FSKRodHR8gK092hZCLgGhROzc3Nzc1MCwnISEhHhwbGhocGxsoOUxZYVtOOCwuKiko" +
+  "JicyOT49NzIsIxoqVXOBhoaJjY2NhXVgSj1GT1ddXFVOSU5MQDUrISInLDEzMi4qKC9dj6OvrqeUXCMoSml1fHZrWkg+UWN0fYF+eHJrbHN5foF9dF9K" +
+  "NkplfIuUi3tZOSgnKzAuK2qXpamhloOEgHtqXlVFPzcuIhweICEjK0JaaW90cnBvc2hbRSscHBobGhkZGRkZHCcvNjk+SVBeYmBbQisdHB0dHR0fICEi" +
+  "LEBZaXFycYKSnqCVhYKGiYaJkZ2otL3Fw8CtdSQaHh4gICk5Pj8/U2l7iZSkrrvExLafelVLRD43MjU0KyktLismJyolJCQiKj9UZnKFm5uFaV1QRjIo" +
+  "JCIkJSUiISIhK2CHm6Wpr7S8wL21kUscGhsdGSA1U2duaF9ROyomKSoxMzErJSAdJCcsLzI2Oz9CREVISEhHPDMmHCQyOkdJRj4xIxscICIlKDdKVV1p" +
+  "cnyHkIuCaTMdLEJZX2BWSDgmHSImKSs0b42VjomFgX17iJejrbGmk2s2JiYnKSswMywjICIhHx0dICIkJi5XgJekpJ6XkImJio6RlJqiqbCxraehnZeK" +
+  "e39/d2tqc3BqYUwvHyEeHR0dHSAgHyFAbX1/gXxqPjIzNjIsLC4uLi4uLi4tKysvMDM2NzEsIxwZGhoZHTyHoKionpKAfXx1YkEqLmWIj46Ge2JFLEBb" +
+  "dIKHg3pvZGBueYaPjoFyYU1GSU1QUlR9i42BdGVROi4vMDAxNj9KVV1jYXeLk5aWlpaWkY6Jg4B9bkomGxscGhocHR4hICUoLConLC41PD45N0BJVG2F" +
+  "lqOmqKioqJ+Qc1I4MzEuLC06SFRfaHB4foeBd2BEKiYlIiElO1xsdnVxaWViXlVXWFpYVF9gWVVNOCgfKDM+RURCPjg1NUheanZ9e2hgaGxtanR8dm5m" +
+  "XFdPQzEi";
 
 function bytes(b64: string): Uint8Array {
   const bin = atob(b64);

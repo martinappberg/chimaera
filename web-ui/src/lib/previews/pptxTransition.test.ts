@@ -518,7 +518,7 @@ describe("dissolve and random bars: PowerPoint's own fixed patterns", () => {
   });
 
   it("random bars: each sample fades over half the duration or more, across the height (horizontal) or the width (vertical)", () => {
-    for (const [horizontal, n] of [[true, 270], [false, 480]] as const) {
+    for (const [horizontal, n] of [[true, 540], [false, 960]] as const) {
       const { start, length } = barSamples(horizontal);
       expect(start.length).toBe(n);
       expect(Math.min(...length)).toBeGreaterThan(0.45);
@@ -530,36 +530,38 @@ describe("dissolve and random bars: PowerPoint's own fixed patterns", () => {
 });
 
 describe("comb and news flash: moves (v5-t3, v6-t1 to v6-t3)", () => {
-  it("comb across: 7 strips pushed alternately from the left and the right, the bottom one first, each on x² (v5-t3: the bottom strip from 0.0232 for 0.6293 of 2 s, the middle from 0.167, the top from 0.3085)", () => {
+  it("comb across: 7 strips of the outgoing slide slide off alternately right and left, the bottom one first, each on x², uncovering the incoming slide where it stands (v5-t3: the bottom strip from 0.0232 for 0.6293 of 2 s, the middle from 0.167, the top from 0.3085)", () => {
     const plan = transitionPlan(tr("comb"), W, H)!;
-    const strips = plan.filter((t) => t.strip !== undefined && t.target === "to");
+    const strips = plan.filter((t) => t.strip !== undefined);
     expect(strips.length).toBe(7);
-    const share = (t: TransitionTrack, tau: number) => 1 - Math.abs(xy(sample(t, "translate", tau))[0]) / W;
+    expect(strips.every((t) => t.target === "from")).toBe(true);
+    // The incoming slide never moves.
+    expect(plan.filter((t) => t.target === "to").every((t) => t.frames.every((f) => f.translate === undefined))).toBe(true);
+    const share = (t: TransitionTrack, tau: number) => Math.abs(xy(sample(t, "translate", tau))[0]) / W;
     const begins = strips.map((t) => spaced(t.frames)[1]!.offset);
     expect(Math.abs(begins[6]! - 0.0232)).toBeLessThan(0.002);
     expect(Math.abs(begins[3]! - 0.167)).toBeLessThan(0.002);
     expect(Math.abs(begins[0]! - 0.3085)).toBeLessThan(0.003);
-    // The bottom strip half way in at 58.224 s (from 57.288 s): x².
+    // The bottom strip half way off at 58.224 s (from 57.288 s): x².
     expect(Math.abs(share(strips[6]!, (58.224 - 57.288) / 2) - 0.5)).toBeLessThan(0.01);
     expect(Math.abs(spaced(strips[6]!.frames)[2]!.offset - begins[6]! - 0.6293)).toBeLessThan(0.002);
-    // The top strip enters from the left; the next from the right.
-    expect(xy(sample(strips[0]!, "translate", 0))[0]).toBe(-W);
-    expect(xy(sample(strips[1]!, "translate", 0))[0]).toBe(W);
-    // Both slides move together in a strip.
-    const out0 = plan.find((t) => t.target === "from" && t.strip === strips[0]!.strip)!;
-    expect(xy(sample(out0, "translate", 0.6))[0] - xy(sample(strips[0]!, "translate", 0.6))[0]).toBeCloseTo(W, 6);
+    // The top strip's slide goes right (the incoming one shows from the left); the next one's left.
+    expect(xy(sample(strips[0]!, "translate", 1))[0]).toBe(W);
+    expect(xy(sample(strips[1]!, "translate", 1))[0]).toBe(-W);
+    expect(xy(sample(strips[0]!, "translate", 0))).toEqual([0, 0]);
   });
 
-  it("comb down: 10 strips, the leftmost from the bottom, all from 1/6 for 0.4714 of the duration (v6-t1: 0.167 and 0.4715); a 4:3 slide's across strips move faster, by √(w/h) (v6-t3: 0.5445)", () => {
-    const strips = transitionPlan(tr("comb", { dir: "vert" }), W, H)!.filter((t) => t.strip !== undefined && t.target === "to");
+  it("comb down: 10 strips, the leftmost's slide going up, all from 1/6 for 0.4714 of the duration (v6-t1: 0.167 and 0.4715); a 4:3 slide's across strips move faster, by √(w/h) (v6-t3: 0.5445)", () => {
+    const strips = transitionPlan(tr("comb", { dir: "vert" }), W, H)!.filter((t) => t.strip !== undefined);
     expect(strips.length).toBe(10);
     for (const t of strips) {
       const f = spaced(t.frames);
       expect(f[1]!.offset).toBeCloseTo(1 / 6, 3);
       expect(f[2]!.offset - f[1]!.offset).toBeCloseTo(0.4714, 3);
     }
-    expect(xy(sample(strips[0]!, "translate", 0))[1]).toBe(H);
-    const narrow = transitionPlan(tr("comb"), 960, 720)!.filter((t) => t.strip !== undefined && t.target === "to");
+    expect(xy(sample(strips[0]!, "translate", 1))[1]).toBe(-H);
+    expect(xy(sample(strips[1]!, "translate", 1))[1]).toBe(H);
+    const narrow = transitionPlan(tr("comb"), 960, 720)!.filter((t) => t.strip !== undefined);
     const f = spaced(narrow[3]!.frames);
     expect(Math.abs(f[2]!.offset - f[1]!.offset - 0.5445)).toBeLessThan(0.002);
   });

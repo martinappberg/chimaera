@@ -1041,10 +1041,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   reach wide, wheel with each spoke's sector swept clockwise, box in and out (closing over the
   first half, opening over the second), strips along the slide's diagonal, dissolve and random
   bars in PowerPoint's own fixed patterns (read off its films, cell by cell and line by line),
-  comb (strips of both slides pushed alternately from each side, accelerating) and news flash
+  comb (the old slide's strips sliding off alternately to each side, accelerating) and news flash
   (the incoming slide growing and spinning in as it fades in). Diamond, plus, box, dissolve and
   random bars play as pictures drawn while the show is idle (`maskImages`); comb plays on copies
-  of the two slides, one pair a strip (a slide past 4,096 elements fades instead). The duration
+  of the outgoing slide, one a strip (a slide past 4,096 elements fades instead). The duration
   is the file's (`p14:dur`, else `spd`: R15), as are `dir` and a wheel's `spokes`. `cut` and a
   slide without a transition change at once. Every other kind (blinds and checkerboard, which
   PowerPoint turns over in 3D, random, and PowerPoint 2010's and later ones such as reveal, vortex
