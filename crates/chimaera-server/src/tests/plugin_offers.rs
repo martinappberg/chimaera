@@ -196,20 +196,20 @@ async fn a_session_during_a_slow_compile_gets_provisional_tools_then_the_real_on
         .plugin_runtime
         .set_waits_for_tests(Duration::from_secs(1), Duration::from_secs(40));
     let id = "offers-slow";
-    set_compile_delay_for_tests(id, Some(Duration::from_secs(6)));
+    // Far longer than the offer wait plus its margin below: an answer in
+    // time can only be one that did not wait for the compile.
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(15)));
     install_first_party(&state, "mycelium").await;
     let m = install_as(&state, "test-fixture", id, "Offers probe").await;
     let (ws, sid) = workspace_with_session(&state, "offers-slow", "os").await;
     switch_on(&state, &ws, id).await;
     switch_on(&state, &ws, "mycelium").await;
 
+    // The offer wait (1 s) plus 8 s for a loaded machine.
+    let in_time = Duration::from_secs(1 + 8);
     let asked = Instant::now();
     let tools = tools_list(&state, &sid, "os").await;
-    assert!(
-        asked.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() < in_time, "{:?}", asked.elapsed());
     let mine = tools_of(&tools, &m);
     let names: Vec<&str> = mine.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, m.provides.mcp_tools);
@@ -226,11 +226,7 @@ async fn a_session_during_a_slow_compile_gets_provisional_tools_then_the_real_on
 
     let asked = Instant::now();
     let said = initialize(&state, &sid, "os").await;
-    assert!(
-        asked.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() < in_time, "{:?}", asked.elapsed());
     let roster = said.lines().next().unwrap();
     assert!(roster.starts_with("Plugins on here: "), "{said}");
     assert!(roster.contains("Offers probe (echo)"), "{roster}");
@@ -325,7 +321,8 @@ async fn a_restarted_daemon_answers_from_the_kept_offer_while_it_compiles() {
 
     // Restarted, with the compile slow: both requests answer at once from
     // disk, with the real descriptions and the plugin's paragraph.
-    set_compile_delay_for_tests(id, Some(Duration::from_secs(8)));
+    // Far longer than the margin below: answers in time came from disk.
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(30)));
     let state = restart(&data, id);
     state
         .plugin_runtime
@@ -334,11 +331,13 @@ async fn a_restarted_daemon_answers_from_the_kept_offer_while_it_compiles() {
     let asked = Instant::now();
     let said = initialize(&state, &sid, "or2").await;
     let tools = tools_of(&tools_list(&state, &sid, "or2").await, &m);
+    // No wait at all is needed; 10 s for a loaded machine.
     assert!(
-        asked.elapsed() < Duration::from_secs(3),
+        asked.elapsed() < Duration::from_secs(10),
         "{:?}",
         asked.elapsed()
     );
+    assert!(!crate::plugins::runtime::compiled_for_tests(&m));
     assert!(said.starts_with("Project knowledge"), "{said}");
     assert_eq!(tools.len(), 2);
     for tool in &tools {
@@ -371,11 +370,11 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     set_compile_delay_for_tests(id, Some(Duration::from_secs(2)));
     let state = restart(&data, id);
     let m = crate::plugins::manifest(&state, id).unwrap();
-    let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+    let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
     assert_eq!(offer.tools[0]["description"], "Altered.");
     let started = Instant::now();
     loop {
-        let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+        let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
         let healed = read_value(&path).as_ref() == Some(&file);
         if offer.tools[0]["description"] == "A test fixture tool." && healed {
             break;
@@ -387,23 +386,27 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // An answer whose tools are not the manifest's is refused as a fresh
-    // one would be (and then replaced by the component's own).
+    // An answer whose tools are not the manifest's can't refuse the build:
+    // it is ignored, the session gets the provisional offer while the build
+    // compiles, then the component's own, which rewrites the file.
     let mut mismatched = file.clone();
     mismatched["offer"]["tools"] = json!([file["offer"]["tools"][0].clone()]);
     std::fs::write(&path, mismatched.to_string()).unwrap();
     set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
     let state = restart(&data, id);
-    let m = crate::plugins::manifest(&state, id).unwrap();
-    let refused = state
+    state
         .plugin_runtime
-        .offer(&state, &m, &ws)
-        .await
-        .err()
-        .unwrap();
-    assert!(refused.contains("is refused"), "{refused}");
-    // ... and replaced once the build compiled.
+        .set_waits_for_tests(Duration::from_millis(500), Duration::from_secs(40));
+    let m = crate::plugins::manifest(&state, id).unwrap();
+    let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
+    let said = offer.tools[0]["description"].as_str().unwrap();
+    assert!(said.starts_with(&provisional_said("Offers gate")), "{said}");
+    assert_eq!(offer.tools.len(), m.provides.mcp_tools.len());
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
     until_file(&path, &file).await;
+    let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
+    assert_eq!(offer.tools[0]["description"], "A test fixture tool.");
+    assert_eq!(offer.tools.len(), m.provides.mcp_tools.len());
 
     // A file that says it is another build's is ignored: with the compile
     // slow, the session gets the provisional offer.
@@ -416,7 +419,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
         .plugin_runtime
         .set_waits_for_tests(Duration::from_millis(500), Duration::from_secs(40));
     let m = crate::plugins::manifest(&state, id).unwrap();
-    let offer = state.plugin_runtime.offer(&state, &m, &ws).await.unwrap();
+    let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
     let said = offer.tools[0]["description"].as_str().unwrap();
     assert!(said.starts_with(&provisional_said("Offers gate")), "{said}");
     // Malformed and oversized files are ignored the same way (`offers`
@@ -426,12 +429,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     // An update: the new build is never served the old build's offer.
     let next = install_as(&state, "test-fixture-v2", id, "Offers gate").await;
     assert_ne!(next.wasm.sha256, m.wasm.sha256);
-    let old = state
-        .plugin_runtime
-        .offer(&state, &m, &ws)
-        .await
-        .err()
-        .unwrap();
+    let old = state.plugin_runtime.offer(&state, &m).await.err().unwrap();
     assert!(old.contains("was updated"), "{old}");
     set_compile_delay_for_tests(id, None);
     let offer = state.plugin_runtime.guidance(&state, &next).await.unwrap();
@@ -450,7 +448,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     let next = crate::plugins::manifest(&state, id).unwrap();
     let held = state
         .plugin_runtime
-        .offer(&state, &next, &ws)
+        .offer(&state, &next)
         .await
         .err()
         .unwrap();
@@ -459,7 +457,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     let next = crate::plugins::manifest(&state, id).unwrap();
     let held = state
         .plugin_runtime
-        .offer(&state, &next, &ws)
+        .offer(&state, &next)
         .await
         .err()
         .unwrap();
@@ -494,4 +492,90 @@ async fn removal_and_the_boot_sweep_keep_only_installed_builds_offers() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!kept.exists());
+}
+
+/// A build whose trust is withdrawn while it compiles never runs: no
+/// instance of it is made, and nothing is kept for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_whose_trust_goes_during_its_compile_never_runs() {
+    let state = test_state();
+    let id = "offers-trust-gone";
+    set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
+    // The install warms it: the offer is asked behind the delayed compile.
+    let m = install_as(&state, "test-fixture", id, "Offers withdrawn").await;
+    let (status, body) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/plugins/{id}/trust"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let started = Instant::now();
+    while !crate::plugins::runtime::compiled_for_tests(&m) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "never compiled"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Time for whatever waited on the compile to act on it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(crate::plugins::runtime::instances_for_tests(&m), 0);
+    assert!(!state.plugin_runtime.kept_offer_for_tests(&m));
+    assert!(!offers::file_for_tests(&state, &m.wasm.sha256).exists());
+    set_compile_delay_for_tests(id, None);
+}
+
+/// A kept offer whose build then can't answer (its `tools` traps) or
+/// doesn't compile is dropped, file and all, after the first compile: the
+/// next caller asks the component and gets its real outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_offer_whose_build_cannot_answer_is_dropped() {
+    use crate::plugins::runtime::{set_ask_failure_for_tests, set_compile_failure_for_tests};
+    let data = test_dir("offers-mute-data");
+    let state = test_state_with_data_dir(0, data.clone());
+    let id = "offers-mute";
+    let m = install_as(&state, "test-fixture", id, "Offers mute").await;
+    let ws = make_workspace(&state, "offers-mute").await;
+    switch_on(&state, &ws, id).await;
+    let file = kept_file(&state, &m).await;
+    let path = offers::file_for_tests(&state, &m.wasm.sha256);
+
+    for (case, why) in [("trap", "did not answer"), ("compile", "can run")] {
+        match case {
+            "trap" => set_ask_failure_for_tests(id, true),
+            _ => set_compile_failure_for_tests(id, true),
+        }
+        set_compile_delay_for_tests(id, Some(Duration::from_secs(1)));
+        let state = restart(&data, id);
+        let m = crate::plugins::manifest(&state, id).unwrap();
+        // Served from disk at once (it passes the check) ...
+        let offer = state.plugin_runtime.offer(&state, &m).await.unwrap();
+        assert_eq!(
+            offer.tools[0]["description"], "A test fixture tool.",
+            "{case}"
+        );
+        // ... dropped once the build showed it can't answer.
+        let started = Instant::now();
+        while path.exists() || state.plugin_runtime.kept_offer_for_tests(&m) {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{case}: never dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let err = state.plugin_runtime.offer(&state, &m).await.err().unwrap();
+        assert!(err.contains(why), "{case}: {err}");
+        assert!(state.plugin_runtime.fault(&m, &ws).is_some(), "{case}");
+        // Fixed, and switched off and on (the user's retry): the real
+        // answer again, kept again.
+        set_ask_failure_for_tests(id, false);
+        set_compile_failure_for_tests(id, false);
+        set_compile_delay_for_tests(id, None);
+        state.plugin_runtime.reset(id, &ws);
+        let offer = state.plugin_runtime.guidance(&state, &m).await.unwrap();
+        assert_eq!(offer.tools.len(), m.provides.mcp_tools.len(), "{case}");
+        until_file(&path, &file).await;
+    }
 }

@@ -390,9 +390,9 @@ pub(crate) async fn mcp(
     // byte-identical answers.
     let (plugin_guidance, plugin_tools) =
         match crate::plugins::workspace_of_session(&state, &agent_id) {
-            Some(ws) if !plugins.is_empty() && matches!(method, "initialize" | "tools/list") => {
+            Some(_) if !plugins.is_empty() && matches!(method, "initialize" | "tools/list") => {
                 let asked = std::time::Instant::now();
-                let offered = crate::plugins::tools::offered(&state, &plugins, &ws).await;
+                let offered = crate::plugins::tools::offered(&state, &plugins).await;
                 // A build compiled on first use can outlast the agent's MCP
                 // client (Claude Code gives a server 30 s to connect): the
                 // session then has no chimaera tools at all and nothing

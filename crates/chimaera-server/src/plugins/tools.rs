@@ -47,17 +47,13 @@ pub(crate) fn owner(
 pub(crate) async fn offered(
     state: &Arc<AppState>,
     plugins: &[Arc<Manifest>],
-    ws: &str,
 ) -> (Vec<super::lead::Guidance>, Vec<Value>) {
     let mut guidance = Vec::new();
     let mut tools = Vec::new();
     // `join_all` answers in the order asked: catalog order.
-    let answers = futures::future::join_all(
-        plugins
-            .iter()
-            .map(|m| state.plugin_runtime.offer(state, m, ws)),
-    )
-    .await;
+    let answers =
+        futures::future::join_all(plugins.iter().map(|m| state.plugin_runtime.offer(state, m)))
+            .await;
     for (m, answer) in plugins.iter().zip(answers) {
         match answer {
             Ok(offer) => {

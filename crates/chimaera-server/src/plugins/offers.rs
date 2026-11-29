@@ -11,13 +11,19 @@
 //!   offer. At most `FILE_MAX`; written atomically (temp + rename).
 //! - **Read back like a fresh answer**: the file's SHA-256 field must be
 //!   the build's, the size cap holds, and the answer goes through
-//!   `runtime::check_offer` against the manifest that is current now, so a
-//!   tools/manifest mismatch is refused and the host's limits still clip.
-//!   A file that fails any of that is ignored (the build is asked again).
+//!   `runtime::check_offer` against the manifest that is current now (the
+//!   host's limits still clip). A file that fails any of that (a tools /
+//!   manifest mismatch included) is ignored, logged, and the component is
+//!   asked: only the component's own answer can refuse a build.
 //! - **The runtime decides when** (`PluginRuntime::find_offer`): served at
 //!   once, then compared with the component's own answer after its first
-//!   compile in this process and replaced when it differs (`heal`). The
-//!   gates (fault, hold, `still_current`) are passed before any of it.
+//!   compile in this process and replaced when it differs (`heal`); when
+//!   the component does not compile or can't answer, the file and the kept
+//!   offer are dropped and the next caller asks the component. The gates
+//!   (fault, hold, `still_current`) are passed before any of it.
+//! - **A private folder**: created 0700, an existing one tightened to
+//!   0700; one that is a link or not the daemon's user's is neither read
+//!   nor written.
 //! - **Bounded**: the sweep keeps only the files of builds in the catalog
 //!   (at boot, and after every install, update, rollback or removal), so
 //!   there are never more files than installed builds; a write checks the
@@ -146,6 +152,24 @@ pub(crate) async fn store(state: &Arc<AppState>, m: &Manifest, raw: &RawOffer) {
     }
 }
 
+/// Forget `m`'s build's file: its component could not confirm it.
+pub(crate) async fn remove(state: &Arc<AppState>, m: &Manifest) {
+    let Some(path) = file_for(&dir(state), &m.wasm.sha256) else {
+        return;
+    };
+    let done = state
+        .plugin_runtime
+        .offers_disk
+        .run(move || match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        })
+        .await;
+    if let Ok(Err(err)) = done {
+        tracing::warn!(plugin = %m.id, %err, "kept plugin offer not removed");
+    }
+}
+
 /// Drop the files of builds that are not in the catalog now.
 pub(crate) async fn sweep(state: &Arc<AppState>) {
     let keep: HashSet<String> = super::catalog(state)
@@ -169,6 +193,14 @@ pub(crate) async fn sweep(state: &Arc<AppState>) {
 /// the cap, and says it is that build's.
 fn read_file(dir: &Path, sha256: &str, id: &str) -> Option<RawOffer> {
     let path = file_for(dir, sha256)?;
+    match owned_dir(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(plugin = %id, dir = %dir.display(), %err, "kept plugin offers not read");
+            return None;
+        }
+    }
     let bytes = match crate::persist::read_bounded(&path, FILE_MAX) {
         Bounded::Ok(bytes) => bytes,
         Bounded::Missing => return None,
@@ -218,18 +250,51 @@ fn write_file(dir: &Path, m: &Manifest, raw: &RawOffer) -> Result<(), String> {
     crate::persist::atomic_write_json(&path, bytes).map_err(|e| format!("{e:#}"))
 }
 
-/// The directory, created readable by the daemon's user only.
+/// The directory, created readable by the daemon's user only; an existing
+/// one is tightened to that.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    builder.create(dir)?;
+    owned_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::fs::symlink_metadata(dir)?.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// `dir` is a real folder (not a link) owned by the daemon's user: what is
+/// read from it reaches agents, and what is written there must not land in
+/// someone else's folder.
+fn owned_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(
+            "is not a folder (a link or a file is there)",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(std::io::Error::other("is not owned by the daemon's user"));
+        }
+    }
+    Ok(())
 }
 
 /// Blocking: remove every entry of `dir` but the files of the builds in
 /// `keep` (a leftover temp file included); how many went.
 fn sweep_dir(dir: &Path, keep: &HashSet<String>) -> usize {
+    if owned_dir(dir).is_err() {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -328,6 +393,31 @@ mod tests {
         big.tools[0].description = "d".repeat(FILE_MAX);
         assert!(write_file(&dir, &m, &big).is_err());
         assert!(!file_for(&dir, &m.wasm.sha256).unwrap().exists());
+    }
+
+    /// An existing folder others can read is tightened; a link in its
+    /// place is neither written through nor read.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_is_private_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = crate::plugins::test_catalog::fixture();
+        let dir = temp("open");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_file(&dir, &m, &raw()).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let elsewhere = temp("elsewhere");
+        write_file(&elsewhere, &m, &raw()).unwrap();
+        let link = temp("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let err = write_file(&link, &m, &raw()).unwrap_err();
+        assert!(err.contains("not a folder"), "{err}");
+        assert_eq!(read_file(&link, &m.wasm.sha256, &m.id), None);
+        assert_eq!(sweep_dir(&link, &HashSet::new()), 0);
+        assert!(file_for(&elsewhere, &m.wasm.sha256).unwrap().exists());
     }
 
     #[test]

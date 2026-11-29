@@ -213,11 +213,16 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     full descriptions from its next session on. A tool called while its plugin is still
     compiling waits for it (up to 40 seconds) and then answers; past that it says the plugin is
     still starting and the agent calls again, which is never counted against the plugin. A
-    compile is its own task: a client that stops waiting neither cancels nor restarts it. The
-    kept answer is checked against the plugin's manifest every time it is read, replaced by
-    the plugin's own answer after the first compile if the two differ, swept when its build is
-    no longer installed, and never served for a build that is untrusted, blocked or replaced
-    by an update. Compiled components themselves are not kept on disk yet (wasmtime's
+    compile is its own task: a client that stops waiting neither cancels nor restarts it, and
+    at most two builds compile at once. If an agent's turn starts while a plugin is still
+    compiling for the first time on this host, that plugin's note for the start of a session
+    or turn waits at most 5 seconds and is otherwise skipped for that turn. The
+    kept answer is checked against the plugin's manifest every time it is read (one that does
+    not pass is ignored and the plugin is asked), replaced by the plugin's own answer after
+    the first compile if the two differ, dropped if the plugin then cannot answer, swept when
+    its build is no longer installed, and never served for a build that is untrusted, blocked
+    or replaced by an update; the gate is checked again after every compile, before any of the
+    plugin's code runs. Compiled components themselves are not kept on disk yet (wasmtime's
     `deserialize` trusts its input; that needs its own review).
   - **Pre-allowed at spawn:** claude — `mcp__chimaera__<tool>` in the generated settings'
     `permissions.allow` (chat and TUI); codex chat — the driver's `mcp_auto_approve`; codex
