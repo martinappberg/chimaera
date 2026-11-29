@@ -147,7 +147,8 @@
   .frame {
     position: relative;
     width: 100%;
-    max-width: 720px;
+    /* An image embed's cap: 420px tall (`ImageBody`), so this wide at 16:9. */
+    max-width: 746.67px;
     margin: 0 auto;
     aspect-ratio: 16 / 9;
     overflow: hidden;

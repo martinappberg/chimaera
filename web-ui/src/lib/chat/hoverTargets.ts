@@ -19,6 +19,10 @@ export interface ChatHoverTarget {
   fragment: string | null;
   /** A line above the preview ("changed after this turn"). */
   note?: string;
+  /** Previewed only while the element is narrower than this (px): a
+   *  picture the transcript already draws larger than a preview would
+   *  gains nothing from one (a deck's slide standing alone). */
+  below?: number;
 }
 
 export class HoverTargets {
@@ -39,6 +43,7 @@ export class HoverTargets {
   targetOf(el: Element): HostTarget | null {
     const t = this.#map.get(el);
     if (t === undefined) return this.refs.hoverTarget(el);
+    if (t.below !== undefined && el.getBoundingClientRect().width >= t.below) return null;
     return {
       target: {
         kind: "file",

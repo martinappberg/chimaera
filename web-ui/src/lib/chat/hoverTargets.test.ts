@@ -21,6 +21,24 @@ describe("refFragment", () => {
   });
 });
 
+describe("a target previewed only while it is small", () => {
+  const el = (width: number) => ({ getBoundingClientRect: () => ({ width }) }) as unknown as Element;
+  it("previews a narrow tile and not one drawn as large as the preview", () => {
+    const reg = new HoverTargets();
+    const tile = el(195);
+    const half = el(298.5);
+    const lone = el(625);
+    for (const e of [tile, half, lone]) reg.set(e, { path: "/w/deck.pptx", fragment: "slide=2&click=1", below: 260 });
+    expect(reg.targetOf(tile)?.target).toMatchObject({ kind: "file", fragment: "slide=2&click=1" });
+    expect(reg.targetOf(half)).toBeNull();
+    expect(reg.targetOf(lone)).toBeNull();
+    // Without the rule a target previews at any width (a chip, a path link).
+    const chip = el(900);
+    reg.set(chip, { path: "/w/deck.pptx", fragment: null });
+    expect(reg.targetOf(chip)).not.toBeNull();
+  });
+});
+
 describe("HoverTargets", () => {
   it("answers only for elements it was given, escaping the path", () => {
     const reg = new HoverTargets();
