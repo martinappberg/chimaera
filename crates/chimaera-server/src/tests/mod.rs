@@ -29,6 +29,7 @@ mod plugin_guidance;
 mod plugin_holds;
 mod plugin_host;
 mod plugin_jobs;
+mod plugin_offers;
 mod plugin_package;
 mod plugin_packs;
 mod plugin_platform;

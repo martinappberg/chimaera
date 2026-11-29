@@ -867,6 +867,9 @@ pub(crate) async fn trust_route(
         .await;
     }
     state.plugin_runtime.forget_plugin(&m.id);
+    // Trusted now: compiled, and its offer asked and kept, before a session
+    // or a window first needs it (`warm` skips a build still held).
+    super::runtime::warm(&state, Some(m.id.clone()), std::time::Duration::ZERO);
     state.changes.notify_waiters();
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }

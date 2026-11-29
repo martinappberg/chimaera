@@ -472,10 +472,13 @@ async fn after_change(state: &Arc<AppState>, id: &str) {
         tracing::error!(%err, "plugin catalog reload failed");
     }
     state.plugin_runtime.forget_plugin(id);
+    // The offer kept for a build that is no longer installed goes with it.
+    super::offers::sweep(state).await;
     super::jobs::cancel_undeclared(state, id);
     crate::lock(&state.knowledge).forget_provider(id, None);
     crate::lock(&state.plugin_detect).clear();
-    // The new build compiled before a window asks for it.
+    // The new build compiled, and its offer asked and kept, before a window
+    // or a session asks for it — switched on anywhere yet or not.
     super::runtime::warm(state, Some(id.to_string()), std::time::Duration::ZERO);
     state.changes.notify_waiters();
 }

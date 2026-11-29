@@ -35,6 +35,13 @@ async fn two_active_plugins_are_named_first_and_the_paragraph_leads_whole() {
             .unwrap();
     }
     crate::plugins::refresh_detect(&state, &ws).await;
+    // The layout of what is offered, not its timing: both builds have
+    // answered (a session asking during a compile past the offer wait gets
+    // provisional tools and no paragraph: `plugin_offers.rs`).
+    for id in ["mycelium", "test-fixture"] {
+        let m = crate::plugins::manifest(&state, id).unwrap();
+        state.plugin_runtime.guidance(&state, &m).await.unwrap();
+    }
 
     let said = initialize(&state, &sid, "gk").await;
     // One host-written line names both, each with the tool to start with

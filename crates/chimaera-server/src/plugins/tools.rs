@@ -41,16 +41,21 @@ pub(crate) fn owner(
 /// What the active `plugins` add to what an agent in `ws` is handed: their
 /// guidance (name, guide tool, instruction paragraph: `lead::compose` lays
 /// it out) and their tool definitions, in catalog order. A plugin that
-/// can't answer (refused, faulted, trapping) adds nothing.
+/// can't answer (refused, faulted, trapping) adds nothing. All are asked
+/// at once: each waits at most `OFFER_WAIT` on its own, so one plugin still
+/// compiling (it answers a provisional offer) never delays another's.
 pub(crate) async fn offered(
     state: &Arc<AppState>,
     plugins: &[Arc<Manifest>],
-    ws: &str,
 ) -> (Vec<super::lead::Guidance>, Vec<Value>) {
     let mut guidance = Vec::new();
     let mut tools = Vec::new();
-    for m in plugins {
-        match state.plugin_runtime.offer(state, m, ws).await {
+    // `join_all` answers in the order asked: catalog order.
+    let answers =
+        futures::future::join_all(plugins.iter().map(|m| state.plugin_runtime.offer(state, m)))
+            .await;
+    for (m, answer) in plugins.iter().zip(answers) {
+        match answer {
             Ok(offer) => {
                 // The call gate selects the first active owner. Offer only
                 // that owner's definition too, including when it is faulted.

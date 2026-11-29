@@ -62,6 +62,7 @@ pub(crate) mod hostfns;
 pub(crate) mod installed;
 pub(crate) mod jobs;
 pub mod lead;
+pub(crate) mod offers;
 pub(crate) mod output;
 pub(crate) mod package;
 pub(crate) mod packs;
