@@ -1227,6 +1227,7 @@ async fn the_gates_refuse_an_install_and_turn_off_an_installed_copy_that_stops_p
     assert_eq!(card["on"], false, "{card}");
     assert_eq!(card["active"], false);
     assert_eq!(card["fault"], "needs chimaera ≥ 0.5.0 (this is 0.4.1)");
+    assert_eq!(card["fault_kind"], "catalog", "{card}");
     assert!(!tool_names(&state, &sid, "kg1")
         .await
         .contains(&"echo".to_string()));

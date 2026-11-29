@@ -261,6 +261,12 @@ impl Launch {
         Launch { env, prelude }
     }
 
+    /// Its commands run under the login shell (no environment could be
+    /// captured): a batch that runs out of time is hung up on, not killed.
+    pub(crate) fn via_login_shell(&self) -> bool {
+        self.env.is_none()
+    }
+
     /// `argv` (the program first) as a probe command: stdin closed, stdout
     /// and stderr piped, killed on drop.
     pub(crate) fn command(&self, argv: Vec<String>, cwd: Option<&Path>) -> tokio::process::Command {

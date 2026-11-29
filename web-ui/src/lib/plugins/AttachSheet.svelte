@@ -15,7 +15,7 @@
    */
   import { onMount } from "svelte";
   import { pageVisible } from "../shared/visibility";
-  import { followProbe, stillComing } from "./probeFollow";
+  import { ACT_WAIT_MS, followProbe, readyToAct, settleWithin, stillComing, STILL_CHECKING } from "./probeFollow";
   import { ApiError } from "../net/api";
   import { focusOnMount } from "../shared/focusOnMount";
   import { modalFocus } from "../shared/modalFocus";
@@ -131,9 +131,12 @@
     }
   }
   onMount(() => void check());
+  /** Aborted when the sheet closes: a primary action still waiting stops. */
+  const sheetOpen = new AbortController();
   // Closed: its chain asks no more and writes nothing.
   $effect(() => () => {
     checkSeq++;
+    sheetOpen.abort();
   });
 
   /** What the primary action acts on: the hooks it would trust (by hash),
@@ -142,12 +145,19 @@
     return JSON.stringify([hooks.map((h) => `${h.key}:${h.hash}`), setupAgents, setupBlocked, notInstalled, identityUncertain]);
   }
 
-  /** Before the primary action: the answer it acts on is current. A cached
-   *  answer the daemon is still revalidating is waited for (asked again if
-   *  its chain stopped), so a click never acts on an hours-old report. */
-  async function upToDate(): Promise<void> {
-    if (following === null && agents !== null && stillComing(agents.agents)) await check();
-    if (following !== null) await following;
+  /** Before the primary action: whether the answer it acts on is current.
+   *  A cached answer the daemon is still revalidating is waited for (asked
+   *  again if its chain stopped), for at most `ACT_WAIT_MS`, so a click
+   *  never acts on an hours-old report nor sits busy for minutes. False
+   *  when the wait ended (capped, failed, ran out, sheet closed) with an
+   *  agent still pending or refreshing: the caller acts on nothing. */
+  async function upToDate(): Promise<boolean> {
+    const wait = (async () => {
+      if (following === null && agents !== null && stillComing(agents.agents)) await check();
+      if (following !== null) await following;
+    })();
+    await settleWithin(wait, ACT_WAIT_MS, sheetOpen.signal);
+    return !sheetOpen.signal.aborted && readyToAct(agents?.agents ?? null);
   }
 
   // An install started or finished (here or in another window): re-check,
@@ -312,7 +322,13 @@
     skipped = [];
     try {
       const shown = actingOn();
-      await upToDate();
+      if (!(await upToDate())) {
+        // Still answering: the button comes back for another click (or
+        // Check again) instead of acting on a report that may be stale.
+        if (!sheetOpen.signal.aborted) error = STILL_CHECKING;
+        busy = null;
+        return;
+      }
       if (actingOn() !== shown) {
         // The agents' answer changed under the sheet: the user looks at the
         // new one before anything is written.

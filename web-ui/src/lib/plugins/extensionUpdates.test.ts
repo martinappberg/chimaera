@@ -125,6 +125,22 @@ describe("the agent-side plugin's update", () => {
     expect(extensionUpdates([failing], r)).toBe(1);
   });
 
+  it("reads the daemon's fault kind, whatever the switch says", () => {
+    const r = report([{ agent: "claude", plugins: [copy("0.2.0")] }]);
+    // Switched off after it failed: a runtime fault, installs still run.
+    const offFailed = plugin({ recommends: [decks], fault: "isn't answering", fault_kind: "runtime", on: false });
+    expect(agentSideActionable(offFailed)).toBe(true);
+    expect(extensionUpdates([offFailed], r)).toBe(1);
+    // A catalog fault refuses, on or off.
+    for (const on of [true, false]) {
+      const catalog = plugin({ recommends: [decks], fault: "needs chimaera ≥ 9", fault_kind: "catalog", on });
+      expect(agentSideActionable(catalog)).toBe(false);
+      expect(extensionUpdates([catalog], r)).toBe(0);
+    }
+    // A hold still wins over a runtime fault.
+    expect(agentSideActionable(plugin({ fault: "x", fault_kind: "runtime", hold: { kind: "untrusted" } }))).toBe(false);
+  });
+
   it("counts nothing without a report, or for a plugin not installed", () => {
     expect(extensionUpdates([p], null)).toBe(0);
     const r = report([{ agent: "claude", plugins: [copy("0.2.0")] }]);

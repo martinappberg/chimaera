@@ -97,6 +97,41 @@ export async function followProbe<T>(f: Follow<T>): Promise<FollowEnd> {
   }
 }
 
+/** How long a primary action waits for the agents' newer answer before it
+ *  gives the button back (a slow host can keep a chain asking for minutes). */
+export const ACT_WAIT_MS = 60_000;
+
+/** Wait for `work` at most `ms` (or until `signal` aborts): true when it
+ *  ended in time, rejected or not. The timer is always cleared; `work` runs
+ *  on by itself. */
+export async function settleWithin(work: Promise<unknown>, ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    onAbort = () => resolve(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work.then(() => true, () => true), late]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Whether a primary action may act on the report it shows once its wait
+ *  is over: never while an agent is still marked pending or refreshing
+ *  (the wait was capped, failed or ran out — that report may be stale). No
+ *  report, or an older daemon that never marks: act as before. */
+export function readyToAct(agents: readonly Marked[] | null): boolean {
+  return agents === null || !stillComing(agents);
+}
+
+/** What the primary action says when it gave the button back unacted. */
+export const STILL_CHECKING = "Still checking your agents — try again in a moment.";
+
 /** What a view shows once its chain ended, or null when the chain was
  *  dropped (nothing to change). Hidden: still loading — the chain resumes
  *  on return, so the refresh icon keeps turning (paused while hidden).

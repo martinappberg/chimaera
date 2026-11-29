@@ -2135,6 +2135,10 @@ pub(crate) fn manifest_json(state: &AppState, m: &Manifest) -> Value {
     }
     if let Some(fault) = &o.fault {
         v["fault"] = json!(fault);
+        // Additive: which fault this is, so a client never infers it. A
+        // catalog fault (`origin.fault`) is what the agent-plugin install
+        // route refuses on; a runtime one (`workspace_plugins`) is not.
+        v["fault_kind"] = json!("catalog");
     }
     v
 }
@@ -2308,6 +2312,7 @@ pub(crate) async fn workspace_plugins(
             if m.origin.fault.is_none() {
                 if let Some(fault) = state.plugin_runtime.fault(m, &id) {
                     v["fault"] = json!(fault);
+                    v["fault_kind"] = json!("runtime");
                 }
             }
             v["requires"] = agent_plugins_json(&m.requires.agent_plugins);

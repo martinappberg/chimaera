@@ -205,6 +205,10 @@ export interface WorkspacePlugin {
   update: PluginUpdate | null;
   /** Why it can't run on this daemon, or isn't answering here. */
   fault: string | null;
+  /** Which `fault` it is: `catalog` (the copy can't run on this daemon;
+   *  the daemon refuses its agent-side installs) or `runtime` (it failed in
+   *  this workspace; installs still run). Absent from an older daemon. */
+  fault_kind?: "catalog" | "runtime" | null;
   /** `privileged`: it runs or downloads programs. */
   tier: "sandboxed" | "privileged";
   /** Its capability digest (what a trust answer confirms). */
@@ -470,6 +474,7 @@ export function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
         ? { version: update.version, url: str(update.url) ?? "", checked_ms: Number(update.checked_ms ?? 0) }
         : null,
     fault: str(raw.fault),
+    fault_kind: raw.fault_kind === "catalog" || raw.fault_kind === "runtime" ? raw.fault_kind : null,
     tier: raw.tier === "privileged" ? "privileged" : "sandboxed",
     caps: typeof raw.caps === "string" ? raw.caps : "",
     can: canLines(raw.can),

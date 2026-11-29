@@ -1220,3 +1220,68 @@ async fn a_refresh_supersedes_a_queued_probe_without_running_it() {
     .await;
     assert!(free.is_ok(), "a gate slot was never given back");
 }
+
+/// A sign-in's own checks read their probe's answer directly, never the
+/// cache: a re-check or an install elsewhere (a generation bump) while one
+/// waits at the gate must not stop it. Both the opening check and the
+/// verify after the callback get the agent's real connections, and each
+/// runs `mcp list` once.
+#[tokio::test]
+async fn a_refresh_never_stops_a_sign_ins_own_check() {
+    let state = test_state();
+    let ws = make_workspace(&state, "connection-login-refresh").await;
+    let root = root_of(&state, &ws);
+    let script = AUTH_CLI.replacen(
+        "elif [ \"$1 $2\" = 'mcp list' ]; then\n",
+        "elif [ \"$1 $2\" = 'mcp list' ]; then\n    echo run >> \"$PWD/list-runs\"\n",
+        1,
+    );
+    assert_ne!(script, AUTH_CLI);
+    let bin = fake_cli(&root, "codex", &script);
+    preset_agent(&state, AgentKind::Codex, Ok(bin), Some("test"));
+    let list_runs = || {
+        std::fs::read_to_string(root.join("list-runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let bump = |state: &Arc<AppState>| {
+        state.probes.refresh();
+        state.probes.invalidate();
+    };
+    let url = format!("/api/v1/workspaces/{ws}/connections/login");
+
+    // The opening check queues behind a held gate; the cache moves on.
+    let held = state.probes.hold_gate_for_tests().await;
+    let (status, job) = request(
+        &state,
+        Method::POST,
+        &url,
+        Some(serde_json::json!({"agent":"codex","name":"docs $(touch escaped)"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let attempt = format!("{url}/{}", job["id"].as_str().unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    bump(&state);
+    drop(held);
+    auth_state(&state, &attempt, "awaiting_callback").await;
+    assert_eq!(list_runs(), 1, "the opening check ran mcp list once");
+
+    // The verify after the callback, the same way.
+    let held = state.probes.hold_gate_for_tests().await;
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("{attempt}/callback"),
+        Some(serde_json::json!({"url":"http://localhost:4321/cb?code=c&state=s"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    auth_state(&state, &attempt, "verifying").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    bump(&state);
+    drop(held);
+    auth_state(&state, &attempt, "succeeded").await;
+    assert_eq!(list_runs(), 2, "the verify ran mcp list once");
+}

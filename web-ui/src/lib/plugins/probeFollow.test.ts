@@ -11,7 +11,7 @@ vi.mock("../net/api", () => ({
 }));
 
 import { fetchConnections, type ConnectionsReport } from "./connections";
-import { followOutcome, followProbe, haveParam, settlePending, markedAgents, probeMarks, probeQuery, stillComing, FOLLOW_MAX_ASKS } from "./probeFollow";
+import { followOutcome, followProbe, haveParam, settlePending, markedAgents, probeMarks, probeQuery, readyToAct, settleWithin, stillComing, FOLLOW_MAX_ASKS } from "./probeFollow";
 
 beforeEach(() => {
   mocks.api.mockReset();
@@ -164,5 +164,37 @@ describe("after a chain", () => {
       ["grok", undefined, undefined, []],
     ]);
     expect(out[2]).toBe(agents[2]);
+  });
+});
+
+describe("before a primary action", () => {
+  it("acts only once nothing is still coming; an older daemon's unmarked report acts at once", () => {
+    expect(readyToAct(null)).toBe(true);
+    expect(readyToAct([{ agent: "claude" }, { agent: "codex" }])).toBe(true);
+    expect(readyToAct([{ agent: "claude", seq: 2 }])).toBe(true);
+    expect(readyToAct([{ agent: "claude", seq: 2, refreshing: true }])).toBe(false);
+    expect(readyToAct([{ agent: "claude", seq: 2 }, { agent: "codex", pending: true }])).toBe(false);
+  });
+
+  it("waits at most its bound, and a failed wait still counts as ended", async () => {
+    vi.useFakeTimers();
+    try {
+      const never = new Promise<void>(() => {});
+      const late = settleWithin(never, 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await late).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await settleWithin(Promise.resolve(), 60_000)).toBe(true);
+      expect(await settleWithin(Promise.reject(new Error("x")), 60_000)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      const abort = new AbortController();
+      const closed = settleWithin(never, 60_000, abort.signal);
+      abort.abort();
+      expect(await closed).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await settleWithin(never, 60_000, abort.signal)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

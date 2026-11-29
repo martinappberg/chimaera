@@ -14,7 +14,7 @@
  * that predates background installs answers the terminal it opened instead,
  * which goes to `onOpenSession` as before.
  */
-import { derived, writable, type Readable } from "svelte/store";
+import { derived, get, writable, type Readable } from "svelte/store";
 import { isMissingRoute, type AgentId, type AgentInstallJob } from "./store";
 import { acknowledgeInstall, agentInstallJobs, cancelInstall, installPlugin } from "./pluginActions";
 
@@ -44,7 +44,25 @@ type Local = { state: "busy" } | { state: "failed"; message: string };
 const localStore = writable<ReadonlyMap<string, Local>>(new Map());
 /** Jobs this window asked to stop: their Stop is spent until they end. */
 const stoppingStore = writable<ReadonlySet<string>>(new Set());
-export const stoppingInstalls: Readable<ReadonlySet<string>> = stoppingStore;
+
+/** The stop requests still meaningful: a job the report shows running. A
+ *  job that finished, was cancelled or is gone from the report drops out. */
+export function pruneStopping(
+  stopping: ReadonlySet<string>,
+  jobs: ReadonlyMap<string, readonly AgentInstallJob[]>,
+): Set<string> {
+  const running = new Set<string>();
+  for (const list of jobs.values()) for (const j of list) if (j.phase === "running") running.add(j.id);
+  return new Set([...stopping].filter((id) => running.has(id)));
+}
+
+/** Read pruned, so an ended job's id never lingers in what the rows see;
+ *  the set itself is pruned on every Stop, so it never outgrows the jobs
+ *  running at that moment. */
+export const stoppingInstalls: Readable<ReadonlySet<string>> = derived(
+  [stoppingStore, agentInstallJobs],
+  ([stopping, jobs]) => pruneStopping(stopping, jobs),
+);
 
 /** Jobs dismissed here: hidden at once, before the acknowledgement lands. */
 const dismissedStore = writable<ReadonlySet<string>>(new Set());
@@ -156,7 +174,7 @@ export async function runAgentInstall(
 export async function stopAgentInstall(state: AgentInstallState): Promise<void> {
   if (state.state !== "busy" || state.job === null) return;
   const { agent, id } = state.job;
-  stoppingStore.update((s) => new Set(s).add(id));
+  stoppingStore.update((s) => pruneStopping(s, get(agentInstallJobs)).add(id));
   try {
     await cancelInstall(agent, id);
   } catch {

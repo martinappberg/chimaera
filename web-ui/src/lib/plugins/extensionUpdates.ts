@@ -17,11 +17,16 @@ import type { AgentPlugins, WorkspacePlugin } from "./store";
 
 /** Whether the daemon acts on this plugin's agent-side installs here: it
  *  refuses (409) any hold — untrusted too — and a catalog fault, which the
- *  wire marks as a fault on a plugin that is off (a fault while on is the
- *  plugin failing in this workspace, which doesn't stop an install). The
- *  card's agent-side actions and the rail's count both read this. */
+ *  daemon names (`fault_kind`); a runtime fault (the plugin failing in this
+ *  workspace, on or since switched off) doesn't stop an install. An older
+ *  daemon without `fault_kind`: a fault on a plugin that is off reads as a
+ *  catalog fault (a runtime fault usually clears when it is switched off).
+ *  The card's agent-side actions and the rail's count both read this. */
 export function agentSideActionable(p: WorkspacePlugin): boolean {
-  return p.installed && p.hold === null && !(p.fault !== null && !p.on);
+  if (!p.installed || p.hold !== null) return false;
+  if (p.fault === null) return true;
+  if (p.fault_kind) return p.fault_kind === "runtime";
+  return p.on;
 }
 
 /** The plugin's own update is one the user can take here. */

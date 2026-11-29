@@ -77,26 +77,41 @@ impl ProbeQuery {
 pub(super) struct Lander {
     state: Arc<AppState>,
     key: String,
-    generation: u64,
+    /// The cache generation the probe's answer belongs to; `None` for a
+    /// probe whose caller takes the answer itself ([`Lander::unkept`]).
+    generation: Option<u64>,
 }
 
 impl Lander {
+    fn kept(state: &Arc<AppState>, key: String, generation: u64) -> Self {
+        Lander {
+            state: Arc::clone(state),
+            key,
+            generation: Some(generation),
+        }
+    }
+
     /// A hand for a probe run outside the cache (a sign-in's own check):
-    /// superseded only by a change after this moment; it lands nothing.
+    /// its caller reads the returned answer directly, so a re-check, an
+    /// install or another sign-in's `invalidate` elsewhere must never stop
+    /// it — it is never superseded, and it lands nothing. It still queues
+    /// at, takes and releases the gate like any probe.
     pub(super) fn unkept(state: &Arc<AppState>) -> Self {
         Lander {
             state: Arc::clone(state),
             key: String::new(),
-            generation: state.probes.generation.load(Ordering::Relaxed),
+            generation: None,
         }
     }
 
     /// The truth moved on since this probe began (a re-check, an install):
     /// nothing it finds can land. A probe looks right after it gets the
     /// gate and before each further CLI, and stops — releasing the gate and
-    /// its flight — instead of running CLIs nobody will see.
+    /// its flight — instead of running CLIs nobody will see. Never true for
+    /// an unkept probe.
     pub(super) fn superseded(&self) -> bool {
-        self.state.probes.generation.load(Ordering::Relaxed) != self.generation
+        self.generation
+            .is_some_and(|g| self.state.probes.generation.load(Ordering::Relaxed) != g)
     }
 
     /// What a superseded probe returns: it never lands (its generation is
@@ -106,11 +121,12 @@ impl Lander {
         json!({"superseded": true})
     }
 
-    /// An answer ahead of the probe's own end (provisional).
+    /// An answer ahead of the probe's own end (provisional); an unkept
+    /// probe has no key to land under.
     pub(super) fn put(&self, value: Value) {
-        self.state
-            .probes
-            .land(&self.key, value, self.generation, true);
+        if let Some(generation) = self.generation {
+            self.state.probes.land(&self.key, value, generation, true);
+        }
     }
 }
 
@@ -228,11 +244,7 @@ fn slot(state: &Arc<AppState>, ws: &str, root: &Path, part: Part) -> Slot {
                 key: key.clone(),
                 id,
             };
-            let land = Lander {
-                state: Arc::clone(state),
-                key: key.clone(),
-                generation,
-            };
+            let land = Lander::kept(state, key.clone(), generation);
             let probe = part.probe(
                 Arc::clone(state),
                 ws.to_string(),
@@ -248,7 +260,7 @@ fn slot(state: &Arc<AppState>, ws: &str, root: &Path, part: Part) -> Slot {
                 let landed = {
                     let probes = &land.state.probes;
                     let mut flights = crate::lock(&probes.flights);
-                    let landed = probes.put(&land.key, value, land.generation);
+                    let landed = probes.put(&land.key, value, generation);
                     if flights.get(&land.key).is_some_and(|f| f.id == id) {
                         flights.remove(&land.key);
                     }

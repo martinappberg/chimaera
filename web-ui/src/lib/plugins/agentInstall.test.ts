@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentInstallKey, deriveInstallStates, installAnswer, installState } from "./agentInstall";
+import { agentInstallKey, deriveInstallStates, installAnswer, installState, pruneStopping } from "./agentInstall";
 import { type AgentInstallJob } from "./store";
 import { normalizeInstallJob } from "./pluginActions";
 
@@ -106,5 +106,16 @@ describe("a report asked before the job started", () => {
     // The report knows the agent's job: it is the truth.
     const done = job("done", { id: "new" });
     expect(mergeReportedJobs([mine], [done], seeded, 2_000)).toEqual([done]);
+  });
+});
+
+describe("stop requests", () => {
+  it("keep only jobs the report shows running: finished, cancelled or gone ones drop out", () => {
+    const stopping = new Set(["run", "done", "stopped", "gone"]);
+    const jobs = new Map([
+      ["ws", [job("running", { id: "run" }), job("done", { id: "done" }), job("cancelled", { id: "stopped" })]],
+    ]);
+    expect([...pruneStopping(stopping, jobs)]).toEqual(["run"]);
+    expect(pruneStopping(stopping, noJobs).size).toBe(0);
   });
 });

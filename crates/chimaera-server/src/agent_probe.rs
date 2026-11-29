@@ -283,7 +283,7 @@ impl ProbeState {
 
     /// The user's re-check: every answer stays servable but is asked again,
     /// and a probe that began before it can't land.
-    fn refresh(&self) {
+    pub(crate) fn refresh(&self) {
         {
             let _cache = crate::lock(&self.cache);
             self.generation.fetch_add(1, Ordering::Relaxed);
@@ -487,13 +487,21 @@ impl Drop for GroupKill {
 /// arrived before it (or before the cap) — partial by design: the caller
 /// trusts only sections whose end marker made it in. Once reading stops
 /// (the shell would block on a full pipe past the cap), or if the probe is
-/// abandoned, the batch's process group is killed.
-async fn run_until(mut cmd: tokio::process::Command, limit: Duration) -> String {
+/// abandoned, the batch's process group is ended: killed at once when the
+/// batch was exec'd directly, but hung up on first when it runs under a
+/// login shell (`login_shell`: the probe environment couldn't be captured),
+/// since an rc tool killed mid-work leaves its lock for every later shell
+/// start to wait out (`launcher::end_shell_group`).
+async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shell: bool) -> String {
     // Each call's failure is in its end marker's status; nothing reads stderr.
     cmd.stderr(Stdio::null());
     // Its own group: the login shell execs into the batch shell, whose
     // children are the calls (see `GroupKill`).
     cmd.process_group(0);
+    if login_shell {
+        // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
+        crate::launcher::default_signals(&mut cmd);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -501,8 +509,14 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration) -> String 
             return String::new();
         }
     };
-    // Declared after `child`, so on an abandoned probe it drops first.
-    let group = GroupKill(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+    // Declared after `child`, so on an abandoned probe they drop first; only
+    // one of them holds the group.
+    let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
+    let (kill, shell) = if login_shell {
+        (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
+    } else {
+        (GroupKill(pid), crate::launcher::ShellProbeGroup(None))
+    };
     let Some(mut stdout) = child.stdout.take() else {
         return String::new();
     };
@@ -511,17 +525,27 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration) -> String 
     let mut chunk = vec![0u8; 64 * 1024];
     // `read` is cancel-safe: the deadline never loses bytes already read.
     let mut ended = read_until(&mut stdout, &mut out, &mut chunk, deadline).await;
-    drop(group);
-    let _ = child.start_kill();
+    let child = if login_shell {
+        // Reaped by its own task after the grace; no caller waits on it.
+        crate::launcher::end_shell_group(shell, child);
+        None
+    } else {
+        drop(kill);
+        let _ = child.start_kill();
+        Some(child)
+    };
     if !ended {
         // What the batch wrote before it was stopped is still in the pipe:
         // keep it (a section that ended just before the deadline counts).
-        // Every writer is gone, so EOF follows the last byte; bounded all
-        // the same, by a short grace and the cap.
+        // Once every writer is gone EOF follows the last byte; bounded all
+        // the same (a hung-up shell may still be cleaning up), by a short
+        // grace and the cap.
         let grace = tokio::time::Instant::now() + DRAIN_GRACE;
         ended = read_until(&mut stdout, &mut out, &mut chunk, grace).await;
     }
-    let _ = child.wait().await;
+    if let Some(mut child) = child {
+        let _ = child.wait().await;
+    }
     tracing::debug!(
         complete = ended,
         bytes = out.len(),
@@ -812,7 +836,12 @@ async fn claude_details(
             bin.to_string_lossy().into_owned(),
         ];
         argv.extend(chunk.iter().map(|id| id.to_string()));
-        let out = run_until(launch.command(argv, Some(root)), DETAILS_TIMEOUT).await;
+        let out = run_until(
+            launch.command(argv, Some(root)),
+            DETAILS_TIMEOUT,
+            launch.via_login_shell(),
+        )
+        .await;
         split_details(&out, &nonce, chunk.len())
     });
     futures::future::join_all(asks)
@@ -2415,7 +2444,12 @@ mod tests {
         .map(str::to_string)
         .to_vec();
         let started = Instant::now();
-        let out = run_until(base_command(&argv, None, None), Duration::from_secs(3)).await;
+        let out = run_until(
+            base_command(&argv, None, None),
+            Duration::from_secs(3),
+            false,
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the deadline held"
@@ -2437,6 +2471,42 @@ mod tests {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(slow), None).is_err()
         });
         assert!(gone, "the call in flight at the deadline was killed too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch under a login shell that runs out of time is hung up on (its
+    /// HUP trap runs), never killed first; what it wrote still comes back.
+    #[tokio::test]
+    async fn a_login_shell_batch_past_its_deadline_is_hung_up_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "chimaera-probe-hup-{}-{}",
+            std::process::id(),
+            chimaera_core::generate_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sig = dir.join("signal");
+        let script = format!(
+            "trap 'echo hup > \"{}\"; exit 0' HUP; echo partial; sleep 30 & wait",
+            sig.display()
+        );
+        let argv: Vec<String> = ["/bin/bash", "-c", &script].map(str::to_string).to_vec();
+        let started = Instant::now();
+        let out = run_until(
+            base_command(&argv, None, None),
+            Duration::from_millis(500),
+            true,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the deadline held"
+        );
+        assert_eq!(out.trim(), "partial");
+        let hung_up = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(&sig).is_ok_and(|s| s.trim() == "hup")
+        });
+        assert!(hung_up, "the shell got SIGHUP before any SIGKILL");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
