@@ -55,9 +55,10 @@ For an agent implementing a plugin, work in this order:
 5. Report commands, observed outcomes and any unverified platform or agent.
    Follow the [author checklist](#author-checklist) before releasing.
 
-The current SDK targets **API 0.5** (0.2, plus a plugin's own web pages in
+The current SDK targets **API 0.6** (0.2, plus a plugin's own web pages in
 0.3, plus calls to them and reveal in 0.4, plus package reads and writes and
-holds in 0.5); the host also serves the frozen 0.1, 0.2, 0.3 and 0.4 worlds.
+holds in 0.5, plus data packs and `tool-read` in 0.6); the host also serves
+the frozen 0.1, 0.2, 0.3, 0.4 and 0.5 worlds.
 For source questions, the authority is the
 [WIT](../../crates/chimaera-plugin-api/wit/chimaera.wit),
 [Rust SDK](../../crates/chimaera-plugin-api/src/lib.rs),
@@ -287,6 +288,7 @@ summary = "Mycelium's own agent plugin gives claude and codex the skills that re
 [recommends.agent_plugins.claude]   # an agent-side plugin that helps, per agent; never needed
 id = "mycelium@mycelium"
 marketplace = "arjunrajlaboratory/mycelium"
+version = "0.7.2"               # optional: the agent-side plugin's version this release was written for; the card offers the agent's own update when the installed copy is older
 # [requires] summary and [requires.agent_plugins.<agent>] have the same shape, for a genuine hard requirement
 
 [setup]                         # the plugin's OWN documented setup prompt
@@ -326,6 +328,7 @@ What each part does, and what exists today:
 | `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal PowerPoint extension: `pptx`, `ppsx` or `potx`) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
 | `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer (Claude/Codex marketplace pipeline, Antigravity/Grok native source) in a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
 | `recommends.agent_plugins` | the same shape and the same install route, attach-sheet step and hook trust, for an agent-side plugin that makes this one more useful to the agents the user runs but is never needed: the card's **Agent-side plugin** box, one row per agent installed here ("claude · installed 0.7.2", "codex · not installed [Install]") | `agent_probe.rs`, `plugins::install_requirement` |
+| `requires.agent_plugins.<agent>.version`, `recommends.agent_plugins.<agent>.version` | optional: the agent-side plugin's version this release was written for, a plain version (`1.2.0`; refused at parse otherwise). When the agent reports an older installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's row reads "installed 0.1.0 · 0.2.1 available" with **Update**, which runs the agent's own update in a visible terminal on that click (claude: `plugin marketplace update` then `plugin update`; codex: `plugin marketplace upgrade` then `plugin add`). Changing it is a behaviour change, so a lock bump that moves it waits for a maintainer; it asks the user for no new trust. A daemon older than this field refuses a manifest that carries it, like any unknown key | `plugins::validate`, `agent_probe.rs`, `plugins::install_requirement` |
 | `requires.summary`, `recommends.summary` | optional: one plain sentence saying what the agent-side plugin is for; the box and the attach sheet's step 1 say it above the agents' rows (`requires_summary` / `recommends_summary` on the wire; a plain fallback when absent) | `manifest_json` |
 | `requires.chimaera` | a gate: this daemon's version must match | `plugins::gate` |
 | `setup.prompt` | a new chat session of the user's chosen agent, sent this prompt | `plugins::setup_workspace` |
@@ -335,7 +338,7 @@ What each part does, and what exists today:
 | `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events, and 0.5 `hold-ended` ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
 | `provides.views` | legacy string list; does not declare a platform screen. Use top-level `[[views]]` for screens | `manifest_json`; `platform::validate` for `[[views]]` |
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
-| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged | `platform.rs`, `jobs.rs`, `toolchain.rs` |
+| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
 | `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the maintainer badge additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
@@ -527,6 +530,40 @@ query route and paginated `ui/1` lists/tables.
 as `knowledge`) and `mastermind`. The host ignores the `cx` a plugin passes
 back and serves the workspace and session of the call in flight, so a plugin
 cannot speak for another.
+
+## What agents read of your guidance
+
+The paragraph `instructions()` returns is the only thing that tells an agent your tools exist before it reaches for something generic, so write it for what agents really read. Measured on 2026-11-28: Claude Code (2.1.331) keeps the first 4096 characters of an MCP server's instructions and drops the rest; Codex (0.164.0) shows the instructions only as the start of each chimaera tool's description and usually prints the first 160 characters. In sixteen Claude chat runs where the PowerPoint plugin's paragraph did not reach the agent, it mostly loaded a generic skill or unpacked the deck by hand, and one run passed its task; with a paragraph that led, all sixteen passed (the plugin's `tests/evals/RESULTS.md`).
+
+The host therefore puts active plugins' paragraphs first, inside a budget that is theirs alone (`plugins/lead.rs`):
+
+- **2048 bytes for all active plugins' paragraphs together**, a blank line after each included. Chimaera's own text (a chat's plan paragraph, then the rest) follows and takes none of it.
+- **An even split, and a short paragraph gives up what it does not use.** One plugin alone may use 2046 bytes. Two are each sure of 1022, three of 680, four of 510; a 300-byte paragraph beside a long one leaves the long one 1744. Order is catalog order (by plugin id).
+- **A paragraph over its share is cut at a sentence end, never dropped.** The cut says so in place and names your guide tool: ` [Cut to fit: call deck_guide for all of PowerPoint's guidance.]`. The rest follows chimaera's own text as `PowerPoint, continued: …`, where an agent that reads the whole instructions still finds it and Claude does not. A guide tool is a tool named `guide` or ending in `_guide` (or `-guide`); without one the mark can only point to that tail. A plugin's name appears in these host-written lines without brackets or commas.
+- **With two or more plugins on, one line names them all first**: `Plugins on here: PowerPoint (deck_guide), LaTeX (latex_guide). Use their tools for their kinds of file; call a guide tool first.` It is what Codex shows of the lead, and it costs your budget nothing (at most 256 bytes on top).
+
+What to do with that:
+
+- Open with one sentence, inside the first 160 characters, that says which files or tasks are yours and names the tool to call first. That sentence is all Codex is likely to show, and it is what survives the smallest share.
+- Keep the paragraph under about 1000 bytes so it leads whole beside one other plugin, and order it most important first: a cut removes the end.
+- Offer a guide tool (`<name>_guide`) that returns everything else. Detail belongs there, not in the paragraph.
+- For Codex, the paragraph is a weak lever whatever its length. What Codex has in context from the start is its skill list, so a plugin that must steer Codex also ships an agent-side skill (`[recommends.agent_plugins.codex]`).
+
+`chimaera plugin caps plugin.toml` measures it. With the built component beside the manifest (`plugin.wasm`, or `--wasm <path>`) it runs the component's `tools` and `instructions` exports in the sandbox with nothing granted, no daemon needed, and prints the size against the budget, the opening Codex shows, and a warning for each thing that will keep an agent from reading it:
+
+```text
+pptx 0.2.2 · privileged
+caps 4fef10d5…
+  - …
+guidance: 1626 of 2046 bytes (whole while it is the only plugin with guidance on; 1022 beside one other, 680 beside two)
+  opens: PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, b
+  warning: at 1626 bytes it leads whole only while no other plugin with guidance is on in the workspace; beside one it may be cut to 1022 bytes (beside two, 680)
+  warning: its first 160 characters name none of its tools: that opening is all Codex usually shows of it
+```
+
+`--json` carries the same under `guidance` (`bytes`, `alone`, `beside_one`, `beside_two`, `whole_with`, `guide_tool`, `opening`, `warnings`). `chimaera plugin add` and `chimaera plugin update` print the same lines for the build they installed (`GET /api/v1/plugins/{id}/guidance`; a build that is not trusted yet is not run, and says so). The first-party plugins on 2026-11-28: PowerPoint 0.2.4 949 bytes (0.2.2, the example above, was 1626), GenomeSpy 0.2.1 848, Manimble 0.1.2 629, Mycelium 0.2.1 365, Typst 0.1.0 195, LaTeX 0.1.1 178, Chromium none.
+
+An agent-side skill you ship has one rule of its own: its frontmatter must be YAML a strict loader accepts. A description with an unquoted `word: word` in it (`description: … (or a curated one: Academic, …)`) is listed by Claude Code but refused by PyYAML ("mapping values are not allowed here"), and a loader that refuses the frontmatter never offers the skill. Quote any value that holds a colon followed by a space, ` #`, or a leading `*`, `&`, `!`, `%`, `@` or `` ` ``. `node scripts/frontmatter-lint.mjs skills/*/SKILL.md` (from a chimaera checkout, any folder's files) checks it; this repository's own skills and agents are held to it by `scripts/check-agent-assets.mjs`.
 
 ## The host functions and their limits
 
@@ -914,7 +951,7 @@ else a quiet "needs a newer chimaera" with its children. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,
 to}` (the user's click copies an output file into the workspace; asks before
-replacing), `ask-agent {file?, line?, text}`, `install-tool {tool}` (the user's
+replacing), `ask-agent {file?, line?, text}`, `install-tool {tool, pack?}` (the user's
 click installs one of your `[[tools]]`, as the card's Install does: a progress
 bar with its stage and megabytes sits at the top of your screen meanwhile, the
 view draws again at once — `tool_state` then says `installing` — and when it is
@@ -1305,7 +1342,8 @@ events = ["hold-ended"]                 # only if it calls watch-hold
   to macro-free Office packages, is hash-checked, capped and logged, and runs
   nothing. It is still a change to the user's documents, so it has its own
   line on the card (`Changes *.pptx files in this workspace, never over a
-  newer version on disk`; several patterns are joined into one line), it is
+  newer version on disk; it can't add macros, embedded objects, run-program
+  actions or links other than web and mail links`; several patterns are joined into one line), it is
   part of the digest, and a release that adds or changes a pattern asks the
   user again (a first-party update that adds one loses its verified standing
   until the lock records it). Reordering patterns is not a change: they are
@@ -1609,10 +1647,12 @@ files the core viewer draws, and updates when you publish (no polling).
 State this plainly to the person when it matters; the host does not refuse
 these.
 
-- **Macro-free is not "nothing active".** A plugin can still write OLE
-  embeddings, external relationships (`TargetMode="External"`: a remote
-  template, a tracking image), "run program" actions and DDE fields into a
-  document. Office asks before it uses each; nothing here refuses them.
+- **What a write may add, and what it may not (0.6 hosts).** A write may change any text, picture, layout or slide, add web links (http and https), mail links (`mailto:`) and links between slides, repeat what the file already does (a duplicated slide keeps its links, actions and embedded objects), and give a chart its own macro-free data workbook. It cannot add macros, other embedded (OLE) objects or controls, links to files, other presentations or other programs, a web or mail address used as a picture, media or data source (a web or mail link is allowed only where a click or hover refers to it), run-program or macro actions, or DDE fields; what the file already had may stay, and Office still asks before using it. The host reads the parts a write changes as parsed and decoded XML (UTF-8 and UTF-16, entity-decoded attribute values, local names whatever the prefix, both branches of `mc:AlternateContent`) and refuses a write that holds something the starting package holds nowhere: `deck.pptx: the write adds active content Office could run or open: …`. A new part it cannot read as XML 1.0 in those encodings is refused too. What to plan for:
+  - **A repeat is not an addition.** The same relationship (type, target and target mode), the same action with the same target, or an embedded object with the same bytes (under any part name) as one the starting package already has is written; a new target, a changed action or one changed byte is refused. So `duplicate`-style edits work on slides that carry a person's links and objects.
+  - **A chart's data workbook** is the one embedded package a write may add: the relationship must come from a part the package's content types call a chart, the chart's `c:externalData` must refer to it, and the workbook is judged by its own content, not its name: a zip whose content types name the plain spreadsheet main part, with no macro project (a `vbaProject` part or a macro-enabled or binary type: an `.xlsm` renamed `.xlsx` is refused), no macro or dialog sheets, no external links, no DDE or OLE links, no embedded objects or controls, no data connections or query tables, no formulas that reach out (`WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, a `HYPERLINK` to anything but a web address), no macro assigned to a drawing, no web publishing, at most 16 MiB stored, 1,024 entries and 64 MiB inflated, and at most 64 workbooks a write. The refusal says which: "the workbook embedded for chart ppt/charts/chart1.xml holds a macro project".
+  - **A mail link** is added exactly where a web link is: an external `hyperlink` relationship that a click or hover refers to. A mail link is `mailto:` (any case), one or more plain `name@host.domain` addresses (letters, digits and `. _ + -`, comma-separated, at most 32 a list), then at most a `subject`, `cc`, `bcc` and `body`, each once, percent-encoded, at most 1,024 bytes in all, with nothing before or after it but the spaces XML allows around an attribute value. Refused: `attach` and every other field (mail programs have attached the file such a field names), a line break or control character in any field however it is encoded (so a body is one line), a quote mark (`'`, `"`, `` ` ``), `&`, `<`, `>`, `\`, `|`, `$` or an invisible formatting character (bidi, zero-width) in a subject or body once decoded (a mail handler that passed a body to a program was tricked with them: CVE-2020-27748; a typographic apostrophe ’ is fine), a fragment, a space or non-ASCII character that is not percent-encoded, a quoted or non-ASCII address, and a link with no address. One that is refused reads `a link to mailto:… (hyperlink relationship in …; a mail link may hold plain addresses and one subject, cc, bcc and body of one line, nothing else)`.
+  - A template in your output folder has no baseline, so anything active in it counts as added, while the same template in the workspace as `source` is the baseline for a write made from it ("can't add" means beyond what the file a write starts from already had). A part with more than 4,096 distinct links, actions or embedded objects is too many to check and is refused. Name each part once: two names Office reads as one (percent-encoded or differing in case), a content-types part naming one part twice, or two relationships sharing an Id are refused, in the file you start from and in the one you make.
+- **Still not caught.** Kinds the host does not model (Office add-ins, types Office adds later), changes inside active content the file already had (a kept object's verb, the inside of an embedded package that is not replaced), non-XML parts (a picture or font crafted for a parser), and where an allowed web link points. This refuses the known ways to add active content; it does not prove a deck is inert.
 - **A plugin that may only write learns a little about files it cannot
   read:** a covered file's sha256 from `changed`, and part names from
   refusals.
@@ -1702,6 +1742,39 @@ The manifest for it is the one at the top of this section with
 `mcp_tools = ["retext"]` under `[provides]`. For a complete tool per call
 (`pkg_read`, `pkg_write`, `pkg_held`, `pkg_status`, `pkg_log`), read
 [`plugins/test-package/src/lib.rs`](../../plugins/test-package/src/lib.rs).
+
+### Data packs: files your plugin only reads (API 0.6)
+
+Some data is too large for a component (16 MiB) and too static to compute: icon sets, templates, reference tables. A data pack is an archive the host downloads once, on the person's click, checks against the sha256 in your manifest, and keeps in your plugin's own folder. Your component reads it through one bounded import. Nothing in a pack is ever run.
+
+```toml
+api = "0.6"
+
+[[tools]]
+id = "icons"
+name = "Icon packs"
+kind = "data"               # a data tool: no programs, no artifacts, no setup, no version of its own
+home = "https://github.com/you/your-packs"
+
+[[tools.packs]]             # one or more; each its own click, its own line on the card
+id = "lucide"
+name = "Lucide"
+version = "1.83.0"
+platform = "any"            # the only platform a pack has
+url = "https://github.com/you/your-packs/releases/download/lucide-1.83.0/lucide.zip"   # https, a fixed release
+sha256 = "…"                # required; checked while it streams
+size = 786022               # bytes of the archive, ≤ 512 MiB; say the real size, the card shows it
+unpack = "zip"              # tar | tar.gz | tar.xz | zip
+```
+
+- **Limits.** At most 16 packs per plugin (across its data tools; a data tool counts as one of the 8 tools). Unpacked, a pack is at most 512 MiB, 65,536 entries and 16 MiB per file. The unpacker refuses every link (symbolic and hard) and anything but plain files and folders, strips execute bits, and leaves nothing behind when it refuses.
+- **Reading.** `platform::tool_read(cx, "icons", "lucide", "svg/home.svg", offset, cap)` answers at most 8 MiB a call (`tool_read_all(cx, tool, pack, path, max)` loops for you); `platform::pack_installed(cx, tool, pack)` says whether the installed copy is the one this release names. Paths are plain and relative inside that one pack: `..`, absolute paths, empty components and names starting with a dot are refused, and no link is followed at any component. 600 reads a minute per plugin and workspace, two at a time daemon-wide. Put an index file in the pack (the host offers no listing).
+- **`tool_state(cx, "icons")`** for a data tool: `{tool, declared, kind: "data", name, home, packs: [{pack, name, version, installing, progress, installed: {version, bytes, installed_ms} | null, current, download: {host, size}}]}`. `current` is false when the installed copy is not the one this release names (its sha256 differs): reads are refused until the person installs it again.
+- **Installing.** Only the person installs: the card's **Tools** section has a row per pack (Install, Update, Remove), and your screen can offer it with the built-in action `install-tool {tool, pack}`. A plugin cannot fetch a pack itself and never chooses the URL at run time.
+- **Trust.** Each pack is one capability: `Downloads the Lucide data pack 1.83.0 (about 1 MB from github.com) when you ask, into its own folder; it is only read, never run`. Its sha256 is part of it, so every pack update is a plugin release that asks the user again, by design: fetched content never changes without someone being asked. A data download makes a plugin privileged, like any download (the maintainers may relax this later; `capabilities.rs` lists what would have to hold).
+- **What a pack is not.** It is never a program (no `bin`, no setup, never on a job's PATH), never served to a page (no ticket or route reaches its folder; pass bytes to your own page yourself if it needs them), and never shared between plugins.
+
+`plugins/test-privileged` is the worked example (a data tool beside a program tool, `pack_read` and `pack_state`); `crates/chimaera-server/src/tests/plugin_jobs.rs` reads its pack through the component, and `tests/plugin_packs.rs` holds every refusal.
 
 ### Testing a 0.2 plugin
 

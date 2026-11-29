@@ -910,7 +910,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   Space / Home / End page the deck, a thumbnail strip jumps, **present** goes full screen (a show
   skips hidden slides, as PowerPoint's does, and counts only the slides it shows; browsing walks
   every slide — `slideShow.ts`),
-  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it), the
+  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it),
+  `#slide=id:257` the slide with that id of the deck's own (`p:sldId`: the same slide after
+  others move; a deck with no such slide stays where it is) and `&click=K` lands it after that
+  many clicks (0: as it opens; held to the slide's clicks; shown at once, never played), the
   slide's **@** and the area tool point an agent at the slide or part of it ([Pointing at part of
   a file](#pointing-at-part-of-a-file)), and **speaker notes** (read straight from the
   package; the renderer doesn't model them) show under the stage — under the deck's zip entry cap,
@@ -925,6 +928,30 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   renderer finishes text layout asynchronously and a detached slide measures as empty and loses
   its text — and the strip mounts only the thumbnails near its visible span, two per tick. Charts
   draw with ECharts (most of the viewer's ~1.1 MB / 345 KB-gzip chunk, loaded only by a deck).
+  **A placeholder looks as its layout says.** PowerPoint draws a slide's placeholder with every
+  shape property the slide leaves unsaid taken from the layout's placeholder of the same `idx`,
+  and from the master's of its kind after that; a theme builds its panels this way (a title
+  layout whose title placeholder is filled dark with white text, a "takeaways" column on a
+  tinted box). The renderer passes down a placeholder's position, size and text properties but
+  not its fill, outline, geometry, effects or style, so such a slide lost its panel and its
+  white title sat on white. Before a slide is laid out the viewer writes those properties into
+  the render model's copy of the slide (`pptxInherit.ts` `inheritLooks`, pure, over the
+  offset-carrying scan; called by `pptxDeck.ts` `materializeSlide`, the one way a slide's shapes
+  are laid out), so the renderer parses them as the shape's own: each in its place in `p:spPr`,
+  what the slide states (`a:noFill` included) kept, a picture fill given a relationship of the
+  slide's own to the same target, namespaces declared on what is copied. It is bounded and
+  fails safe: an element past 128 KiB, or one a browser's XML parser would refuse, is not
+  copied; a slide whose placeholders would take more than 1 MiB together, or whose result does
+  not parse, is drawn as written. Only the picture changes: the file, the edit history's parts
+  (a save writes the edit and nothing inherited), the timing extract and Morph's shapes keep
+  the slide as written. A bullet or a list number also takes the weight and slant of its
+  paragraph's first run, as PowerPoint draws it (`pptxBullets.ts`, on the drawn slide). And a
+  slide moved in edit mode keeps its own layout: the renderer finds a slide's layout by its
+  place in the deck, so after a reorder each place is given the layout of the slide now
+  standing there (`reindexLayouts`; before, two swapped slides were drawn on each other's
+  background and layout shapes). Held to the PowerPoint extension's eight curated themes,
+  every layout of each drawn in Chrome and WKWebView and compared with LibreOffice's rendering
+  of the same slide.
   **Builds step click by click.** The show opens each slide as PowerPoint's
   does, before its first click; each click (→, Space, Enter, PageDown) lands on the state
   PowerPoint's show reaches after it (shapes and paragraphs appear and disappear, motion paths
@@ -963,10 +990,12 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   wedge, checkerboard and strips laid out as PowerPoint's own film shows them, each moving edge
   a soft band 15% of its sweep as in that film (gradient masks; checkerboard's cells and strips'
   squares as pictures); dissolve and random bars through a random pattern of fine cells or bars,
-  the same each time for a shape, filling at the film's pace; with the file's delays, durations, repeats, auto-reverse and ease in/out. An
+  the same each time for a shape, filling at the film's pace (pattern pictures change 60 times
+  a second, drawn while the show is idle and loaded before a click may show them: one shown
+  before it is loaded paints a blank frame, a strobe, so a click that comes first fades); with the file's delays, durations, repeats, auto-reverse and ease in/out. An
   arrival by a click plays the slide's on-entry step first, and "after previous" chains run on
   their own times. A filter the viewer does not draw (the contract lists them in
-  `fixtures/pptx-timing/fallbacks.json`: only `slide`) fades; an entrance or exit
+  `fixtures/pptx-timing/fallbacks.json`, under `filters`: only `slide`) fades; an entrance or exit
   whose values can't be read fades over its duration; an emphasis that can't be read plays
   nothing; the dots' tooltip names each such effect. **Emphasis holds** until the slide is left,
   as in PowerPoint: a build state carries each target's size, turn, opacity and colours
@@ -1028,7 +1057,50 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   its content held in place to the device pixel, so nothing pops in when it lands; a shape wiped
   while it moves, grows or turns in the same click lands where its state says. The next click
   is planned while the show is idle, so a click only starts its animations.
-  Slide transitions aren't played yet, and missing fonts fall back to the system's;
+  **A slide's transition plays** when a click in the show moves on to it: first the transition from
+  the slide left (which keeps the state it was left in until the transition lands), then the new
+  slide's on-entry step (`pptxStage.svelte.ts` `playArrival`). Each kind is drawn as PowerPoint's own
+  exported film shows it (`pptxTransition.ts`; the measurements are in the contract's README):
+  fade (the incoming slide's share on smoothstep), fade through black, cut through black (the
+  old slide for half the time, black for the other half), push in four directions (both slides
+  together, easing in and out evenly), wipe in four directions and split (horizontal or vertical,
+  in or out) with PowerPoint's wide soft edge, cover and uncover in eight directions (only the
+  covering or uncovering slide moves, on the path the film shows, drawn slightly darker while it
+  moves), circle, diamond, plus and wedge growing from the centre with an edge a third of their
+  reach wide, wheel with each spoke's sector swept clockwise, box in and out (closing over the
+  first half, opening over the second), strips along the slide's diagonal, dissolve and random
+  bars in PowerPoint's own fixed patterns (read off its films, cell by cell and line by line),
+  comb (the old slide's strips sliding off alternately to each side, accelerating) and news flash
+  (the incoming slide growing and spinning in as it fades in). Diamond, plus, box, dissolve and
+  random bars play as pictures drawn and loaded while the show is idle (`maskImages`; a click
+  that comes before they are loaded, within about a third of a second, fades); comb plays on copies
+  of the outgoing slide, one a strip (a slide past 4,096 elements fades instead). The duration
+  is the file's (`p14:dur`, else `spd`: R15), as are `dir` and a wheel's `spokes`. `cut` and a
+  slide without a transition change at once. Every other kind (blinds and checkerboard, which
+  PowerPoint turns over in 3D, random, and PowerPoint 2010's and later ones such as reveal, vortex
+  or curtains) plays as a fade over its duration; the contract
+  lists each with its reason (`fallbacks.json`, `transitions`) and the ⓘ in the bar and the dots'
+  tooltip say so on such a slide. **Morph** plays by object (`pptxMorph.ts`): which shapes pair is
+  the contract's R34 (`pptxMorphPairs.ts`, read from the two slide parts as PowerPoint's film pairs
+  them: a `!!` name pairs two shapes whatever they are; otherwise only shapes of the same kind and
+  content pair, the same look first, the nearest among equals; plain names and ids decide
+  nothing). A paired shape moves, resizes, turns the short way and recolours from where the slide
+  left has it (its build state included) to its own place, on PowerPoint's clock (a short ease in,
+  a long ease out), laid out at every size so its text is never stretched; a shape without a
+  partner fades out over the first third or in over the last third, and the background
+  cross-fades. A `!!` pair of two different drawings cross-fades along its path (PowerPoint morphs
+  the outline through in-between shapes); Morph by word and by character play by object, and the
+  bar says so. Past its caps (256 shapes, 1,024 animations, 128 copied drawings), without a pair
+  to move, or on slides past R34's caps, a Morph fades. The same rules hold as for a click: a
+  transition lands on exactly the incoming slide's first state and its last frame is that picture;
+  a click or key while one plays lands it first; back, Home, End, a jump, browsing, edit mode and
+  the presenter's own view never play one (a show window following the presenter does); forward
+  clicks under 400 ms apart and `prefers-reduced-motion` cut; a slide's advance time starts when
+  its transition and last click have landed; leaving the show, a re-read deck, a hidden pane or
+  page and closing the view land it; nothing is left inline and no animation keeps running (every
+  value rides on Web Animations that are cancelled at the landing, and anything added to the
+  stage is removed). Checked in Chrome and in WKWebView.
+  Missing fonts fall back to the system's;
   the ⓘ in the bar says so, and counts shapes that couldn't be drawn. Refused past 100 MB. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.
   A click in the show advances one build, as the clicker would, except on a link in the slide (a
@@ -1061,6 +1133,43 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   view, the timer, the sync and the invite are the shared show controller
   (`show/showController.svelte.ts`, messages and the leading rule in `show/showSync.ts`); the
   layout is `show/PresenterView.svelte` and the dots `show/ClickDots.svelte`.
+- **A deck's animation timeline.** The bar's timeline switch (offered when any slide of the deck
+  has an animation or a transition; off until asked for, and kept while the view lives, as the
+  notes and thumbnails switches are) opens a rail beside the stage, under it in a narrow pane
+  (`PptxTimeline.svelte`). It lists what PowerPoint's Animation Pane would for the slide on the
+  stage, read-only: a deck's timeline is edited in PowerPoint, and nothing here writes `p:timing`.
+  On top, one quiet line for the slide's transition: its name with its direction (`push up`,
+  `split vertical in`, `morph by word`), a mark and a time when the show moves on by itself, and
+  its duration. Then each click, numbered as the dots count them (a `start` row stands for the
+  slide before its first click; what runs there by itself is listed in its place), one row an
+  effect: the effect by the contract's name (`fly-in` `from left`, `wipe-out` `to top`,
+  `other entrance` for a preset outside the vocabulary), its target (the shape's name, `¶2` or
+  `¶2–4` and the paragraph's first words for a paragraph build, `background` for a text box's
+  fill; a shape the deck doesn't name goes by `#id`), a clock where it starts after the previous
+  effect (none where it starts with it), its own delay (`+0.5s`, in a column of its own on a
+  slide that has any) and its duration (`∞` for one that lasts until the slide ends). An effect
+  or transition the viewer plays as a fade carries `≈`, and every row's tooltip says all of it in
+  words. In a narrow rail a row's parts give way in turn: the shape's name first, then the
+  paragraph's words, the effect's name never. Sequences that a click on a shape starts are listed
+  last, each under "on a click of <shape>", outside the click order. Pointing at a row (or moving
+  to it with the keys) outlines its target on the stage, where the build on screen has put it and
+  turned as it is: an overlay of the view's own, never a style on the slide's shapes; a paragraph
+  is outlined on its own lines, and a member of a group by itself where the renderer drew one
+  element a member, else by its group. A click on a row shows the slide after that row's click (a
+  jump, so nothing plays), and the rail marks the click on the stage and keeps it in view as the
+  dots step. In edit mode the stage shows the slide as drawn, so a row selects its shape instead
+  (the rows of the selected shape are lit; nothing is selected while a shape's text is being
+  typed) and no state changes. One Tab stop among the rows; ↑ ↓ Home End move along them, Enter
+  or Space acts, Escape goes back to the slide as drawn. The rail is not part of the show, the
+  presenter's view or a show window. Its rows are worked out only while it is open
+  (`pptxTimelineRows.ts`, held to every corpus slide's golden by `pptxTimelineRows.test.ts`), 300
+  effects of a slide at a time with the rest listed on request, and a deck's strings (shape
+  names, paragraph words) are cut short and only ever rendered as text.
+  **Thumbnails are marked**: a small picture for a transition (another for Morph) and one for
+  builds with the number of clicks (`PptxSlideMarks.svelte`), laid over the thumbnail's corner so
+  the strip's layout never changes; the thumbnail's tooltip says what they are (`fade 2s · 3
+  clicks (5 effects)`). Each slide's marks are read from its timing a few slides at a time after
+  the deck opens (`DeckMarks`, without building any slide's states).
 - **Editing a deck.** The bar's **edit** turns the stage into an editor (`PptxEditLayer.svelte`):
   click a shape to select it (the grey around the slide deselects), drag it (snapping to the
   slide's edges and centre and to other shapes, with guides and a position readout in points;
@@ -1223,7 +1332,15 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   an HTML report (the folder-scoped raw URL, fixed height, expand — see **HTML cards in the app**
   below);
   video/audio (`#t=start,end`, the browser seeks natively); a notebook cell (`#cell=N`, else the
-  first cell that drew a figure); a Marp slide (`#slide=N`); a markdown excerpt (`#heading`, else
+  first cell that drew a figure); a Marp slide (`#slide=N`); a PowerPoint slide (`#slide=N` or
+  `#slide=id:257`, at a click with `&click=K`; the first slide when none is named), drawn live
+  by the `.pptx` viewer's renderer into a 16:9 box that is reserved before anything loads and is
+  as large as a picture embedded the same way (as wide as the column, 420 px tall at most)
+  (`shared/embed/DeckBody.svelte` holds the box and one button that opens the deck there;
+  `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
+  loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
+  and sanitizing, one read per deck, the click's landed state, nothing played, released when it
+  scrolls away); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);
   failed loads say why, with **try again** — never a blank box.

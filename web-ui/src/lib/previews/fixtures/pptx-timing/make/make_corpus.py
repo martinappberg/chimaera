@@ -39,7 +39,7 @@ OUT = os.path.normpath(os.path.join(HERE, "..", "decks"))
 #   shapes: [(name, kind, {box?, text?, rot?, fill?, line?})]   kind: rect oval text
 #           table chart picture group line; fill: gradient | picture; line: width in pt
 #   fx:     [(shape, effect, trigger, {dir?, exit?, dur?, level?, amount?, size?, autorev?, color?, to?, path?})]
-#           amount: a spin's degrees; size: a grow's percent; autorev: plays back
+#           amount: a spin's degrees, a wheel's spokes; size: a grow's percent; autorev: plays back
 #           color: (r, g, b) a colour effect changes to; path: a motion path's string
 #           to: DrawingML a colour effect's p:to is rewritten to after PowerPoint's save
 #           (its scripting sets only RGB), then saved again by PowerPoint, which keeps it
@@ -483,6 +483,100 @@ DECKS = {
             ],
         },
     ],
+    # Exits to each side and of every filter, and the effect options
+    # PowerPoint's scripting can set (its "direction", and "amount" for a
+    # wheel's spokes), as entrances and exits, so a writer can record each
+    # as PowerPoint saves it. Blinds' vertical option is not settable by
+    # the scripting (it accepts "set direction ... to vertical" and still
+    # saves horizontal): no slide here has it. The corpus deck
+    # blinds-vertical.pptx has it and is NOT made by this script: python-pptx
+    # laid out its two named rectangles (BlindsVertical, BlindsOutVertical)
+    # and a person set Blinds > Effect Options > Vertical by hand in
+    # PowerPoint for Mac's Animation Pane, as an entrance and as an exit.
+    "exits-options": [
+        {
+            "shapes": row(["FlyOutTop", "FlyOutRight", "FlyOutBottom", "WipeOutRight", "WipeOutBottom", "WipeOutLeft"]),
+            "fx": [
+                ("FlyOutTop", "fly", "click", {"exit": True, "dir": "up"}),
+                ("FlyOutRight", "fly", "click", {"exit": True, "dir": "right"}),
+                ("FlyOutBottom", "fly", "click", {"exit": True, "dir": "down"}),
+                ("WipeOutRight", "wipe", "click", {"exit": True, "dir": "right"}),
+                ("WipeOutBottom", "wipe", "click", {"exit": True, "dir": "down"}),
+                ("WipeOutLeft", "wipe", "click", {"exit": True, "dir": "left"}),
+            ],
+        },
+        {
+            "shapes": row(["FloatOut", "SplitOut", "WheelOut", "CircleOut", "BoxOut", "BlindsOut"]),
+            "fx": [
+                ("FloatOut", "ascend", "click", {"exit": True}),
+                ("SplitOut", "split", "click", {"exit": True}),
+                ("WheelOut", "wheel", "click", {"exit": True}),
+                ("CircleOut", "circle", "click", {"exit": True}),
+                ("BoxOut", "box", "click", {"exit": True}),
+                ("BlindsOut", "blinds", "click", {"exit": True}),
+            ],
+        },
+        {
+            "shapes": row(["SplitOutHorizontalIn", "SplitOutHorizontalOut", "SplitOutVerticalOut",
+                           "CircleOutOut", "BoxOutOut", "ZoomOutSlideCenter"]),
+            "fx": [
+                ("SplitOutHorizontalIn", "split", "click", {"exit": True, "dir": "horizontal in"}),
+                ("SplitOutHorizontalOut", "split", "click", {"exit": True, "dir": "horizontal out"}),
+                ("SplitOutVerticalOut", "split", "click", {"exit": True, "dir": "vertical out"}),
+                ("CircleOutOut", "circle", "click", {"exit": True, "dir": "out"}),
+                ("BoxOutOut", "box", "click", {"exit": True, "dir": "out"}),
+                ("ZoomOutSlideCenter", "zoom", "click", {"exit": True, "dir": "out center"}),
+            ],
+        },
+        {
+            "shapes": row(["SplitHorizontalIn", "SplitHorizontalOut", "SplitVerticalOut", "BoxOut", "ZoomSlideCenter"]),
+            "fx": [
+                ("SplitHorizontalIn", "split", "click", {"dir": "horizontal in"}),
+                ("SplitHorizontalOut", "split", "click", {"dir": "horizontal out"}),
+                ("SplitVerticalOut", "split", "click", {"dir": "vertical out"}),
+                ("BoxOut", "box", "click", {"dir": "out"}),
+                ("ZoomSlideCenter", "zoom", "click", {"dir": "in center"}),
+            ],
+        },
+        {
+            "shapes": row(["Wheel2", "Wheel3", "Wheel4", "Wheel8", "WheelOut2", "WheelOut3", "WheelOut4", "WheelOut8"]),
+            "fx": [
+                ("Wheel2", "wheel", "click", {"amount": 2}),
+                ("Wheel3", "wheel", "click", {"amount": 3}),
+                ("Wheel4", "wheel", "click", {"amount": 4}),
+                ("Wheel8", "wheel", "click", {"amount": 8}),
+                ("WheelOut2", "wheel", "click", {"exit": True, "amount": 2}),
+                ("WheelOut3", "wheel", "click", {"exit": True, "amount": 3}),
+                ("WheelOut4", "wheel", "click", {"exit": True, "amount": 4}),
+                ("WheelOut8", "wheel", "click", {"exit": True, "amount": 8}),
+            ],
+        },
+    ],
+    # The motion path presets beyond `paths`: lines left and up, the other
+    # diagonal, arcs, turns and a loop, as PowerPoint's scripting names them.
+    "paths-more": [
+        {
+            "shapes": row(["Left", "Up", "DiagonalUpRight", "ArcDown", "ArcLeft", "ArcRight"]),
+            "fx": [
+                ("Left", "left path", "click", {}),
+                ("Up", "up path", "click", {}),
+                ("DiagonalUpRight", "diagonal up right path", "click", {}),
+                ("ArcDown", "arc down path", "click", {}),
+                ("ArcLeft", "arc left path", "click", {}),
+                ("ArcRight", "arc right path", "click", {}),
+            ],
+        },
+        {
+            "shapes": row(["TurnRight", "TurnUp", "TurnDown", "TurnUpRight", "LoopDeLoop"]),
+            "fx": [
+                ("TurnRight", "turn right path", "click", {}),
+                ("TurnUp", "turn up path", "click", {}),
+                ("TurnDown", "turn down path", "click", {}),
+                ("TurnUpRight", "turn up right path", "click", {}),
+                ("LoopDeLoop", "loop de loop path", "click", {}),
+            ],
+        },
+    ],
     # No animation, and saved by PowerPoint: what happens to the ids python-pptx
     # wrote (see agent-written-raw.pptx, the same deck before PowerPoint).
     "agent-written": [
@@ -491,6 +585,108 @@ DECKS = {
         {"shapes": row(["Same", "Same", "Other"])},
     ],
 }
+
+# Morph pairs (README R34): each experiment is a slide pair, the first
+# shown by a cut, the second by Morph, both advancing after a second so the
+# deck's film plays them all. Flat shapes (solid fill, no outline, no
+# shadow, words only where given) on the lanes PowerPoint's study films
+# used: each pair repeats an experiment of the film study decks v5-m2 to
+# v5-m6 (named in the comments), so its film can be compared with theirs.
+RED, GREEN, BLUE = (200, 40, 40), (40, 150, 60), (40, 80, 200)
+
+
+def at(x, k, w=1.0, h=0.6):
+    """A box on lane k (0 at the top, 1 in apart) at x inches."""
+    return (x, 0.35 + k * 1.0, w, h)
+
+
+def flat(name, kind, box, fill=RED, **o):
+    return (name, kind, dict(o, box=box, fill=fill, flat=True))
+
+
+def morph_pair(a, b, hidden_between=False):
+    out = [{"shapes": a, "transition": {"effect": "cut", "advance": 1.0}}]
+    if hidden_between:
+        out.append({"shapes": [flat("Hidden", "rect", (5, 3, 3, 1.5), (200, 140, 20))], "hidden": True})
+    out.append({"shapes": b, "transition": {"effect": "morph by object", "dur": 2.0, "advance": 1.0}})
+    return out
+
+
+L, NEAR, R = 0.5, 3.0, 11.8
+
+DECKS["morph-pairs"] = (
+    # Names: the same name on another type does not pair (v5-m2 E1 Delta); `!!` pairs across
+    # types (E1 !!Echo); a `!!` shape pairs with nothing else, beside a plain shape of its look
+    # that pairs (v5-m6 2).
+    morph_pair([flat("Delta", "rect", at(L, 0), GREEN), flat("!!Echo", "rect", at(L, 1), BLUE),
+                flat("!!Solo", "rect", at(L, 2)), flat("Plain", "rect", at(L, 4))],
+               [flat("Delta", "oval", at(R, 0), GREEN), flat("!!Echo", "oval", at(R, 1), BLUE),
+                flat("Plain2", "rect", at(R, 2)), flat("!!Other", "rect", at(R, 4))])
+    # Words: the same words under other names pair (v5-m2 E4 T); other words do not, under one
+    # name either (E4 U, v5-m4 Z9 Tx); `!!` pairs across words (v5-m5 D); a text box pairs with
+    # a filled rectangle of its words (v5-m4 Z16); no words never pairs with words (v5-m5 N).
+    + morph_pair([flat("T1", "text", at(L, 0, 2.2, 0.7), text="Foxtrot"), flat("Tx", "text", at(L, 2, 2.2, 0.7), text="Golf"),
+                  flat("!!T", "text", at(L, 3, 3, 0.7), text="Alpha"), flat("m1", "text", at(L, 4, 2.2, 0.7), text="Mike"),
+                  flat("n1", "rect", at(L, 5))],
+                 [flat("T2", "text", at(10.5, 0, 2.2, 0.7), text="Foxtrot"), flat("Tx", "text", at(10.5, 2, 2.2, 0.7), text="Hotel"),
+                  flat("!!T", "text", at(8.0, 3, 4, 0.7), text="Alpha beta"), flat("m2", "rect", at(10.5, 4, 2.2, 0.7), text="Mike"),
+                  flat("n2", "rect", at(R, 5), text="X")])
+    # Objects: a picture of another image does not pair, nearer or not (v5-m5 F), the same image
+    # under another name does (v5-m6 10); a group of other members does not (v5-m6 3), one of
+    # the same members far away does (v5-m3 pair 2); tables pair whatever their cells say
+    # (v5-m6 3), lines pair (v5-m5 G).
+    + morph_pair([flat("p1", "picture", (0.5, 0.3, 1.2, 1.2)), flat("p2", "picture2", (0.5, 1.8, 1.2, 1.2)),
+                  flat("g1", "group", (0.5, 3.3, 1.6, 0.8)), flat("tb1", "table", (0.5, 4.5, 3, 1.2)),
+                  flat("l1", "line", (0.5, 6.2, 1.5, 0.6))],
+                 [flat("p3", "picture", (10.5, 1.8, 1.2, 1.2)), flat("g2", "group2", (3.0, 3.3, 1.6, 0.8)),
+                  flat("g4", "group", (10.5, 3.3, 1.6, 0.8)), flat("tb2", "table2", (9.5, 4.5, 3, 1.2)),
+                  flat("l2", "line", (10.5, 6.2, 1.5, 0.6))])
+    # Look before nearness: the exact fill far beats a slightly other red near (v5-m5 C), the
+    # same text colour far beats another near (v5-m6 7), the same outline far beats another near
+    # (v5-m5 O); a turn (v5-m6 8) and a size (v5-m4 Z13) are not look, so the nearer wins.
+    + morph_pair([flat("a", "rect", at(L, 0)), flat("q1", "text", at(L, 1, 2.5, 0.7), text="Quebec", color=RED),
+                  flat("O1", "rect", at(L, 2), text="O", line=(0, 0, 0)), flat("T1", "rect", at(L, 3), text="T"),
+                  flat("o1", "oval", at(L, 4))],
+                 [flat("c", "rect", at(NEAR, 0), (190, 40, 40)), flat("d", "rect", at(R, 0)),
+                  flat("q2", "text", at(NEAR, 1, 2.5, 0.7), text="Quebec", color=BLUE),
+                  flat("q3", "text", at(10.3, 1, 2.5, 0.7), text="Quebec", color=RED),
+                  flat("O2", "rect", at(NEAR, 2), text="O", line=(0, 160, 0)), flat("O3", "rect", at(R, 2), text="O", line=(0, 0, 0)),
+                  flat("T2", "rect", at(NEAR, 3), text="T", rot=45), flat("T3", "rect", at(R, 3), text="T"),
+                  flat("o2", "oval", (NEAR, 4.35, 3.0, 1.8)), flat("o3", "oval", at(R, 4))])
+    # The best overall assignment: a=1, b=5 go to c=4, d=8 in parallel, not greedily (v5-m4 Z4);
+    # the least total squared distance, not the least total distance: A to D and B to C (6 and
+    # 6.5 in) beat A to C and B to D (1 and 10 in) (v5-m6 1).
+    + morph_pair([flat("a", "rect", at(1.0, 2)), flat("b", "rect", at(5.0, 2)),
+                  flat("A", "oval", (4.0, 0.5, 1.0, 0.6)), flat("B", "oval", (1.725, 6.11, 1.0, 0.6))],
+                 [flat("c", "rect", at(4.0, 2)), flat("d", "rect", at(8.0, 2)),
+                  flat("C", "oval", (5.0, 0.5, 1.0, 0.6)), flat("D", "oval", (10.0, 0.5, 1.0, 0.6))])
+    # Ties go to the shape drawn first: one source, two targets as far, the lower drawn first
+    # (v5-m4 Y2); two sources, one target as far, the lower drawn first (v5-m5 I2).
+    + morph_pair([flat("a", "rect", at(L, 2)), flat("ob", "oval", at(L, 6)), flat("oa", "oval", at(L, 4))],
+                 [flat("d", "rect", at(R, 3)), flat("c", "rect", at(R, 1)), flat("oc", "oval", at(R, 5))])
+    # A hidden slide between is skipped: Morph compares with the slide shown before (v5-m2's
+    # last pair). Nearness is of centres: Y, whose centre is nearer, beats X, whose corner is
+    # (v5-m5 L). A shape id decides nothing: a nearer shape beats one of the same id far away
+    # (v5-m4 Z8).
+    + morph_pair([flat("a", "round", (1.0, 3.0, 1.0, 0.6)), flat("oa", "oval", at(L, 0), id=50)],
+                 [flat("X", "round", (1.5, 3.0, 8.0, 3.0)), flat("Y", "round", (3.5, 1.0, 1.0, 0.6)),
+                  flat("oc", "oval", at(NEAR, 0)), flat("od", "oval", at(R, 6), id=50)],
+                 hidden_between=True)
+)
+
+# The transition kinds R14 names beyond the `transitions` deck, as PowerPoint's
+# scripting writes them: a diagonal cover and uncover, the four splits (`orient`,
+# `dir`), cut through black, random bars, box in and out (`p:zoom`), and reveal,
+# a `p14:` transition that must read as `other`.
+DECKS["transition-kinds"] = [{"shapes": row(["One"])}] + [
+    {"shapes": row([name]), "transition": {"effect": effect, "dur": 1.0}}
+    for name, effect in [("CoverRightDown", "cover right down"), ("UncoverLeftUp", "uncover left up"),
+                         ("SplitHorizontalIn", "split horizontal in"), ("SplitHorizontalOut", "split horizontal out"),
+                         ("SplitVerticalIn", "split vertical in"), ("SplitVerticalOut", "split vertical out"),
+                         ("CutBlack", "cut black"), ("RandomBarsVertical", "random bars vertical"),
+                         ("BoxIn", "box in"), ("BoxOut", "box out"),
+                         ("RevealRight", "reveal smooth right"), ("RevealBlackLeft", "reveal black left")]
+]
 
 # --- step 1: the base deck ---------------------------------------------------
 
@@ -525,7 +721,74 @@ def picture_fill(slide, sh):
         geom.addnext(blip)
 
 
+def second_picture_file():
+    from PIL import Image
+
+    path = os.path.join(tempfile.gettempdir(), "pptx-corpus-picture2.png")
+    Image.new("RGB", (64, 64), (150, 30, 120)).save(path)
+    return path
+
+
+def add_flat_shape(slide, name, kind, o):
+    """A Morph pairs shape: as the film study decks drew theirs."""
+    from pptx.dml.color import RGBColor
+
+    x, y, w, h = (Inches(v) for v in o["box"])
+    shapes = slide.shapes
+    if kind in ("rect", "oval", "round"):
+        sh = shapes.add_shape({"rect": MSO_SHAPE.RECTANGLE, "oval": MSO_SHAPE.OVAL, "round": MSO_SHAPE.ROUNDED_RECTANGLE}[kind], x, y, w, h)
+        sh.fill.solid()
+        sh.fill.fore_color.rgb = RGBColor(*o["fill"])
+        sh.line.fill.background()
+        sh.shadow.inherit = False
+        if "line" in o:
+            sh.line.fill.solid()
+            sh.line.color.rgb = RGBColor(*o["line"])
+            sh.line.width = Pt(6)
+        if "text" in o:
+            sh.text_frame.text = o["text"]
+            run = sh.text_frame.paragraphs[0].runs[0]
+            run.font.size = Pt(18)
+            run.font.color.rgb = RGBColor(255, 255, 255)
+    elif kind == "text":
+        sh = shapes.add_textbox(x, y, w, h)
+        sh.text_frame.word_wrap = True
+        sh.text_frame.text = o["text"]
+        run = sh.text_frame.paragraphs[0].runs[0]
+        run.font.size = Pt(28)
+        run.font.color.rgb = RGBColor(*o.get("color", (0, 0, 0)))
+    elif kind in ("picture", "picture2"):
+        sh = shapes.add_picture(picture_file() if kind == "picture" else second_picture_file(), x, y, w, h)
+    elif kind in ("table", "table2"):
+        sh = shapes.add_table(2, 2, x, y, w, h)
+        sh.table.cell(0, 0).text = "one" if kind == "table" else "two"
+    elif kind in ("group", "group2"):
+        sh = shapes.add_group_shape()
+        a = sh.shapes.add_shape(MSO_SHAPE.RECTANGLE if kind == "group" else MSO_SHAPE.OVAL, x, y, w // 2, h)
+        b = sh.shapes.add_shape(MSO_SHAPE.OVAL, x + w // 2, y, w // 2, h)
+        for c, col in ((a, (60, 60, 160)), (b, (160, 60, 60))):
+            c.fill.solid()
+            c.fill.fore_color.rgb = RGBColor(*col)
+            c.line.fill.background()
+            c.shadow.inherit = False
+        a.name, b.name = name + " left", name + " right"
+    elif kind == "line":
+        sh = shapes.add_connector(MSO_CONNECTOR.STRAIGHT, x, y, x + w, y + h)
+        sh.line.width = Pt(6)
+        sh.line.color.rgb = RGBColor(*o["fill"])
+    else:
+        raise ValueError(kind)
+    sh.name = name
+    if "rot" in o:
+        sh.rotation = o["rot"]
+    if "id" in o:
+        sh._element.xpath(".//p:cNvPr")[0].set("id", str(o["id"]))
+    return sh
+
+
 def add_shape(slide, name, kind, opts, box):
+    if opts.get("flat"):
+        return add_flat_shape(slide, name, kind, opts)
     x, y, w, h = (Inches(v) for v in opts.get("box", box))
     shapes = slide.shapes
     if kind in ("rect", "oval"):
@@ -596,6 +859,8 @@ def base_deck(slides, path):
         shapes = spec.get("shapes", [])
         for i, (name, kind, opts) in enumerate(shapes):
             add_shape(slide, name, kind, opts, grid(i, len(shapes)))
+        if spec.get("hidden"):
+            slide._element.set("show", "0")
     prs.save(path)
 
 

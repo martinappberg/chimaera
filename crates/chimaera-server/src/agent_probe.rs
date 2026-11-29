@@ -122,6 +122,26 @@ impl ProbeState {
     pub(crate) fn changed_epoch(&self) -> u64 {
         self.changed_epoch.load(Ordering::Relaxed)
     }
+
+    /// The scope the cached claude answer reports for plugin `id`, when it
+    /// is one `claude plugin update -s` takes and the only one it reports.
+    /// Never asks claude: no fresh answer, or copies at several scopes,
+    /// leave the choice to claude's own scope detection.
+    pub(crate) fn claude_scope(&self, id: &str) -> Option<String> {
+        let probe = self.get("claude")?;
+        let scopes: std::collections::BTreeSet<&str> = probe
+            .get("plugins")?
+            .as_array()?
+            .iter()
+            .filter(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            .filter_map(|p| p.get("scope").and_then(Value::as_str))
+            .collect();
+        let mut only = scopes.into_iter();
+        match (only.next(), only.next()) {
+            (Some(scope @ ("user" | "project" | "local")), None) => Some(scope.to_string()),
+            _ => None,
+        }
+    }
 }
 
 /// One probe's Environment prelude file. It lives exactly as long as the
@@ -674,12 +694,20 @@ async fn codex_raw(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> Va
             .request("skills/list", json!({"cwds": [cwd], "forceReload": false}))
             .await;
         let hooks = rpc.request("hooks/list", json!({"cwds": [cwd]})).await;
+        // Installed versions, for the card's update offer. An older codex
+        // without the method (or any failure) only means no versions: it is
+        // not an error the card shows.
+        let installed = rpc
+            .request("plugin/installed", json!({"cwds": [cwd]}))
+            .await
+            .map(|r| codex_installed_versions(&r))
+            .unwrap_or_default();
         rpc.close().await;
-        Ok::<_, String>((skills, hooks))
+        Ok::<_, String>((skills, hooks, installed))
     }
     .await;
     let value = match result {
-        Ok((skills, hooks)) => {
+        Ok((skills, hooks, installed)) => {
             let first = |v: &Result<Value, String>| {
                 v.as_ref()
                     .ok()
@@ -697,12 +725,46 @@ async fn codex_raw(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> Va
                 errors.push(e.clone());
             }
             json!({"available": true, "version": version,
-                "skills": first(&skills), "hooks": first(&hooks), "errors": errors})
+                "skills": first(&skills), "hooks": first(&hooks),
+                "installed": installed, "errors": errors})
         }
         Err(err) => json!({"available": true, "version": version, "error": err}),
     };
     state.probes.put(&key, value.clone(), generation);
     value
+}
+
+/// Installed plugins kept from one `plugin/installed` answer (its response
+/// carries each plugin's whole interface; only the version is kept).
+const CODEX_INSTALLED_MAX: usize = 256;
+
+/// `plugin/installed` → `{pluginId: localVersion}` for the installed copies
+/// (codex 0.164: `marketplaces[].plugins[].{id, installed, localVersion}`;
+/// `localVersion` is the copy on disk, which `marketplace upgrade` moves).
+fn codex_installed_versions(result: &Value) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let plugins = result
+        .get("marketplaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("plugins").and_then(Value::as_array))
+        .flatten();
+    for p in plugins {
+        if out.len() >= CODEX_INSTALLED_MAX {
+            break;
+        }
+        let id = p.get("id").and_then(Value::as_str);
+        let version = p.get("localVersion").and_then(Value::as_str);
+        if let (Some(id), Some(version), Some(true)) =
+            (id, version, p.get("installed").and_then(Value::as_bool))
+        {
+            if id.len() <= 200 && version.len() <= 64 {
+                out.insert(id.to_string(), json!(version));
+            }
+        }
+    }
+    out
 }
 
 /// snake_case hook event (from a codex hook key) → the hooks.json section
@@ -836,7 +898,10 @@ async fn codex_state(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> 
     let plugins: Vec<Value> = plugins
         .into_iter()
         .map(|(id, (skills, hooks))| {
-            json!({"id": id, "enabled": true, "skills_n": skills, "hooks_n": hooks})
+            // Null when codex didn't say (older codex): no update is offered.
+            let version = raw.get("installed").and_then(|v| v.get(&id)).cloned();
+            json!({"id": id, "enabled": true, "skills_n": skills, "hooks_n": hooks,
+                "version": version})
         })
         .collect();
     json!({
@@ -1363,6 +1428,45 @@ pub(crate) async fn skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// codex 0.164's `plugin/installed`, trimmed to what is read: only an
+    /// installed copy's `localVersion` counts.
+    #[test]
+    fn codex_installed_versions_keeps_installed_copies_only() {
+        let answer = json!({"marketplaces": [
+            {"name": "m", "plugins": [
+                {"id": "demo@m", "localVersion": "0.2.0", "version": null, "installed": true},
+                {"id": "other@m", "localVersion": "1.0.0", "installed": false},
+                {"id": "bare@m", "localVersion": null, "installed": true},
+            ]},
+            {"name": "n"},
+        ], "marketplaceLoadErrors": []});
+        let got = codex_installed_versions(&answer);
+        assert_eq!(Value::Object(got), json!({"demo@m": "0.2.0"}));
+        assert!(codex_installed_versions(&json!(null)).is_empty());
+    }
+
+    /// The update route's `-s` comes only from one fresh, unambiguous answer.
+    #[test]
+    fn claude_scope_is_the_only_reported_scope() {
+        let probes = ProbeState::default();
+        assert_eq!(probes.claude_scope("a@m"), None);
+        let gen = probes.generation.load(Ordering::Relaxed);
+        probes.put(
+            "claude",
+            json!({"plugins": [
+                {"id": "a@m", "scope": "project"},
+                {"id": "b@m", "scope": "user"},
+                {"id": "b@m", "scope": "project"},
+                {"id": "c@m", "scope": "managed"},
+            ]}),
+            gen,
+        );
+        assert_eq!(probes.claude_scope("a@m").as_deref(), Some("project"));
+        assert_eq!(probes.claude_scope("b@m"), None);
+        assert_eq!(probes.claude_scope("c@m"), None);
+        assert_eq!(probes.claude_scope("z@m"), None);
+    }
 
     /// A probe reads: agy's updater (spawned by `agy -p /usage`) must not
     /// rewrite whichever agy it ran, managed or the user's own.

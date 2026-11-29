@@ -40,31 +40,54 @@ pub(crate) fn owner(
 }
 
 /// What the active `plugins` add to what an agent in `ws` is handed: their
-/// instruction paragraphs and their tool definitions, in catalog order. A
-/// plugin that can't answer (refused, faulted, trapping) adds nothing.
+/// guidance (name, guide tool, instruction paragraph: `lead::compose` lays
+/// it out) and their tool definitions, in catalog order. A plugin that
+/// can't answer (refused, faulted, trapping) adds nothing. All are asked
+/// at once: each waits at most `OFFER_WAIT` on its own, so one plugin still
+/// compiling (it answers a provisional offer) never delays another's.
 pub(crate) async fn offered(
     state: &Arc<AppState>,
     plugins: &[Arc<Manifest>],
-    ws: &str,
-) -> (Vec<String>, Vec<Value>) {
-    let mut paragraphs = Vec::new();
+) -> (Vec<super::lead::Guidance>, Vec<Value>) {
+    let mut guidance = Vec::new();
     let mut tools = Vec::new();
-    for m in plugins {
-        match state.plugin_runtime.offer(state, m, ws).await {
+    // `join_all` answers in the order asked: catalog order.
+    let answers =
+        futures::future::join_all(plugins.iter().map(|m| state.plugin_runtime.offer(state, m)))
+            .await;
+    for (m, answer) in plugins.iter().zip(answers) {
+        match answer {
             Ok(offer) => {
-                paragraphs.extend(offer.instructions);
                 // The call gate selects the first active owner. Offer only
                 // that owner's definition too, including when it is faulted.
-                tools.extend(offer.tools.into_iter().filter(|tool| {
-                    tool["name"].as_str().is_some_and(|name| {
-                        owner(state, plugins, name).is_some_and(|owner| owner.id == m.id)
+                let mine: Vec<Value> = offer
+                    .tools
+                    .into_iter()
+                    .filter(|tool| {
+                        tool["name"].as_str().is_some_and(|name| {
+                            owner(state, plugins, name).is_some_and(|owner| owner.id == m.id)
+                        })
                     })
-                }));
+                    .collect();
+                // The names an agent can really call here, in the order the
+                // plugin lists them: the guide tool is picked from these.
+                let names: Vec<String> = mine
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                    .collect();
+                if offer.instructions.is_some() || !names.is_empty() {
+                    guidance.push(super::lead::Guidance::new(
+                        &m.name,
+                        &names,
+                        offer.instructions.as_deref(),
+                    ));
+                }
+                tools.extend(mine);
             }
             Err(err) => tracing::warn!(plugin = %m.id, %err, "plugin offers nothing"),
         }
     }
-    (paragraphs, tools)
+    (guidance, tools)
 }
 
 /// Dispatch a plugin tool (the caller already checked `m` is active in the

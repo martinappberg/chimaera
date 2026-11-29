@@ -134,18 +134,22 @@
         // again at once (it may say it is installing) and when it is done.
         const tool = str(payload.tool);
         if (tool === "") return;
-        const known = (await fetchTools(plugin).catch(() => [])).find((t) => t.tool === tool);
-        const name = known?.name ?? tool;
+        // `pack` (0.6) names one data pack of a data tool; a program tool
+        // has none, and its row carries `pack: null`.
+        const pack = str(payload.pack) === "" ? null : str(payload.pack);
+        const mine = (t: { tool: string; pack: string | null }) => t.tool === tool && t.pack === pack;
+        const known = (await fetchTools(plugin).catch(() => [])).find(mine);
+        const name = known?.name ?? pack ?? tool;
         const title = `Installing ${name}`;
         task = { title, text: "Starting", fraction: null };
-        const running = installTool(plugin, tool);
+        const running = installTool(plugin, tool, pack);
         void load();
         taskPoll = setInterval(() => {
           // Only while the page can be seen; the install's answer ends it.
           if (document.visibilityState !== "visible") return;
           void fetchTools(plugin)
             .then((all) => {
-              const t = all.find((x) => x.tool === tool);
+              const t = all.find(mine);
               if (t?.installing && task !== null) task = { title, ...progressWords(t.progress) };
             })
             .catch(() => {});

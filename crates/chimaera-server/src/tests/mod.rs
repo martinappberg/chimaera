@@ -27,10 +27,16 @@ mod mcp;
 mod notebook;
 mod notices;
 mod package;
+mod plugin_guidance;
 mod plugin_holds;
 mod plugin_host;
 mod plugin_jobs;
+mod plugin_offers;
 mod plugin_package;
+// Its installs go through the fake release host, Unix-only here like the
+// other tool installs' tests.
+#[cfg(unix)]
+mod plugin_packs;
 mod plugin_platform;
 #[cfg(unix)]
 mod plugin_retired;

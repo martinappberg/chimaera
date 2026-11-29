@@ -1,0 +1,274 @@
+<script lang="ts">
+  /**
+   * One slide of a .pptx drawn into a card's box (`shared/embed/DeckBody`,
+   * which reserves it): in a chat's prose, a hover preview, the Finder's
+   * side preview. The viewer's own pipeline — `leaseDeck` (the viewer's
+   * loader, one read per deck however many slides show), `drawSlide`
+   * (laid out, drawn, sanitized) and, for a reference that names a click,
+   * `applyState` on the tagged slide — fitted into the box with a transform.
+   *
+   * It is a still: the state lands at once and nothing plays. It draws only
+   * while its box is near a viewport and its pane is on screen, and lets
+   * the slide and its lease go when the box scrolls well away or the pane
+   * has been parked a while, so a long transcript holds only the slides
+   * around the reader. The deck is hostile input: nothing of it reaches the
+   * page except through `drawSlide`, and the drawn slide is `inert`.
+   */
+  import { untrack } from "svelte";
+  import type { DeckSlideProps } from "../shared/embed/deckSlide";
+  import { slideIndex } from "./pptxDeck";
+  import { drawSlide, type DrawnSlide } from "./pptxDraw";
+  import { DeckEmbedError, leaseDeck, queueDraw, type HeldDeck } from "./pptxEmbedDecks";
+  import { applyState } from "./pptxPlay";
+  import { slidePalette } from "./pptxStage.svelte";
+  import { paneVisibility } from "./viewLifecycle.svelte";
+
+  let { path, version, size, at, active, onPlace }: DeckSlideProps = $props();
+
+  /** A parked pane keeps its slides this long (a quick switch back redraws
+   *  nothing), then lets them go; the reveal draws them again. */
+  const PARKED_RELEASE_MS = 30_000;
+  /** Drawn from this far outside the scroller's viewport… */
+  const NEAR = "480px 0px";
+  /** …and let go this far out: wide apart, so reading back and forth
+   *  around an edge never redraws. */
+  const FAR = "2400px 0px";
+
+  let host = $state<HTMLElement | null>(null);
+  let stage = $state<HTMLElement | null>(null);
+  let box = $state({ w: 0, h: 0 });
+  /** The slide's own size, in the renderer's px. */
+  let slide = $state({ w: 960, h: 540 });
+  let note = $state<string | null>(null);
+  /** Within reach of the viewport (two-way, with the hysteresis above). */
+  let close = $state(false);
+
+  function scrollParent(el: HTMLElement): Element | null {
+    for (let p = el.parentElement; p !== null; p = p.parentElement) {
+      const oy = getComputedStyle(p).overflowY;
+      if (oy === "auto" || oy === "scroll") return p;
+    }
+    return null;
+  }
+
+  $effect(() => {
+    const el = host;
+    if (el === null) return;
+    const ro = new ResizeObserver(() => (box = { w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    box = { w: el.clientWidth, h: el.clientHeight };
+    if (typeof IntersectionObserver === "undefined") {
+      close = true;
+      return () => ro.disconnect();
+    }
+    const root = scrollParent(el);
+    const nearing = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) close = true;
+      },
+      { root, rootMargin: NEAR },
+    );
+    const leaving = new IntersectionObserver(
+      (entries) => {
+        const last = entries[entries.length - 1];
+        if (last !== undefined && !last.isIntersecting) close = false;
+      },
+      { root, rootMargin: FAR },
+    );
+    nearing.observe(el);
+    leaving.observe(el);
+    return () => {
+      ro.disconnect();
+      nearing.disconnect();
+      leaving.disconnect();
+    };
+  });
+
+  // The pane's layer (a chat tab parked behind another): no `visible` prop
+  // reaches a card, so the layer's own flag is watched.
+  const onScreen = paneVisibility(
+    () => undefined,
+    () => host,
+  );
+  let parked = $state(false);
+  $effect(() => {
+    if (onScreen.pane) {
+      parked = false;
+      return;
+    }
+    const t = setTimeout(() => (parked = true), PARKED_RELEASE_MS);
+    return () => clearTimeout(t);
+  });
+
+  const wanted = $derived(active && close && !parked);
+
+  function show(held: HeldDeck, into: HTMLElement): DrawnSlide | null {
+    const d = held.deck;
+    const pres = d.presentation;
+    const n = pres.slides.length;
+    const i = slideIndex(d, at);
+    if (i === null) {
+      note = at.slideId !== undefined ? `no slide with id ${at.slideId} in this deck` : n === 1 ? "this deck has 1 slide" : `this deck has ${n} slides`;
+      onPlace?.(null);
+      return null;
+    }
+    const tag = at.click !== undefined;
+    const got = drawSlide(pres, i, { mediaUrlCache: held.mediaUrls, tag });
+    if (got === null) {
+      note = "this slide couldn't be drawn";
+      onPlace?.({ slide: i + 1, of: n, click: null });
+      return null;
+    }
+    slide = { w: pres.width, h: pres.height };
+    // Attached at once: the renderer finishes text layout asynchronously,
+    // and a detached slide measures as empty.
+    into.replaceChildren(got.handle.element);
+    let click: number | null = null;
+    try {
+      if (at.click !== undefined && got.tagged !== null) {
+        // The landed state of that click, held to the slide's own clicks; a
+        // slide with no builds is shown as drawn.
+        const states = held.timings.of(pres.slides[i], () => null)?.states ?? [];
+        const k = Math.min(at.click, states.length - 1);
+        const state = states[k];
+        if (state !== undefined) {
+          applyState(got.tagged, state, pres.width, pres.height, slidePalette(pres, i, held.palettes));
+          click = k;
+        }
+      }
+    } catch {
+      // A slide whose click state can't be put on is not shown at another
+      // state as if it were that one: it goes, whole, and the tile says so.
+      got.handle.dispose();
+      got.handle.element.remove();
+      note = "this slide couldn't be drawn";
+      onPlace?.({ slide: i + 1, of: n, click: null });
+      return null;
+    }
+    onPlace?.({ slide: i + 1, of: n, click });
+    return got;
+  }
+
+  $effect(() => {
+    const into = stage;
+    const p = path;
+    const v = version;
+    // The slide and the click it stands at: another one is another drawing.
+    void at.slide;
+    void at.slideId;
+    void at.click;
+    if (!wanted || into === null) return;
+    let gone = false;
+    let got: DrawnSlide | null = null;
+    const lease = leaseDeck(p, v, untrack(() => size));
+    let cancelDraw: (() => void) | null = null;
+    lease.ready.then(
+      (held) => {
+        if (gone) return;
+        // In its turn: a row of slides arriving together is drawn across
+        // frames, not in one long task.
+        cancelDraw = queueDraw(() => {
+          cancelDraw = null;
+          if (gone) return;
+          note = null;
+          try {
+            got = show(held, into);
+          } catch {
+            got = null;
+            note = "this slide couldn't be drawn";
+          }
+        });
+      },
+      (e: unknown) => {
+        if (gone) return;
+        note = e instanceof DeckEmbedError ? e.message : "the deck could not be read";
+      },
+    );
+    return () => {
+      gone = true;
+      cancelDraw?.();
+      if (got !== null) {
+        got.handle.dispose();
+        got.handle.element.remove();
+      }
+      lease.release();
+    };
+  });
+
+  const fit = $derived(box.w > 0 && box.h > 0 ? Math.min(box.w / slide.w, box.h / slide.h) : 0);
+  const left = $derived((box.w - slide.w * fit) / 2);
+  const top = $derived((box.h - slide.h * fit) / 2);
+</script>
+
+<div class="deck-slide" bind:this={host}>
+  <div
+    class="fit"
+    bind:this={stage}
+    inert
+    aria-hidden="true"
+    style:width="{slide.w}px"
+    style:height="{slide.h}px"
+    style:transform="translate({left}px, {top}px) scale({fit})"
+  ></div>
+  {#if note !== null}<span class="note">{note}</span>{/if}
+</div>
+
+<style>
+  .deck-slide {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+  /* Slides are authored on white in their own light scheme, and text the
+     deck leaves unstyled is black: never the theme's or the prose's
+     inherited colour, font or spacing (as the viewer's stage, `PptxView`). */
+  .fit {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+    color-scheme: light;
+    color: #000;
+    font: initial;
+    line-height: normal;
+    letter-spacing: normal;
+    word-spacing: normal;
+    text-align: left;
+    text-indent: 0;
+    text-transform: none;
+    white-space: normal;
+    overflow-wrap: normal;
+    word-break: normal;
+    hyphens: manual;
+    font-variant: normal;
+  }
+  /* The viewer turns optical sizing off for WebKit so a slide's lines are
+     the same at every fit (`PptxView`'s note); a still must wrap as the
+     viewer's slide does. */
+  @supports (font: -apple-system-body) {
+    .fit {
+      font-optical-sizing: none;
+    }
+  }
+  /* A link on a slide looks as the deck made it, not as a link in the
+     prose around the card. */
+  .deck-slide .fit :global(a) {
+    color: revert;
+    text-decoration: revert;
+    transition: none;
+  }
+  .note {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    color: var(--muted);
+    font-size: var(--text-xs);
+    text-align: center;
+  }
+</style>

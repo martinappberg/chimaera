@@ -54,15 +54,46 @@ export interface SettingDecl {
   max: number | null;
 }
 
-/** A side program the plugin can download (`[[tools]]`, §8). */
+/** What a tool kind is: side programs it runs (`programs`, one build per
+ *  platform) or data packs it only reads (`data`, API 0.6: one archive for
+ *  every computer, each pack installed on its own). An older daemon sends no
+ *  kind: programs. */
+export type ToolKind = "programs" | "data";
+
+/** One data pack a data tool offers (`[[tools.packs]]`). */
+export interface PackDecl {
+  id: string;
+  name: string;
+  version: string;
+  download: { host: string; size: number | null } | null;
+}
+
+/** A side program the plugin can download (`[[tools]]`, §8), or a set of
+ *  data packs (`kind: "data"`: `version` is empty, `programs` and
+ *  `download` empty, the packs carry their own). */
 export interface ToolDecl {
   id: string;
   name: string;
+  kind: ToolKind;
   version: string;
   programs: string[];
   home: string | null;
   /** What Install downloads on this host; null: no build for it. */
   download: { host: string; size: number | null } | null;
+  packs: PackDecl[];
+}
+
+/** The wire's tool kind: absent is a program tool (an older daemon); a
+ *  kind this client doesn't know is null and its row is dropped. */
+function toolKind(v: unknown): ToolKind | null {
+  if (v === undefined || v === null || v === "programs") return "programs";
+  return v === "data" ? "data" : null;
+}
+
+function downloadOf(v: unknown): { host: string; size: number | null } | null {
+  const d = v as Record<string, unknown> | null | undefined;
+  const host = text(d?.host);
+  return host !== null ? { host, size: num(d?.size) } : null;
 }
 
 export interface PlatformTables {
@@ -149,17 +180,33 @@ export function normalizePlatform(raw: unknown): PlatformTables {
     const o = t as Record<string, unknown>;
     const id = text(o?.id);
     const name = text(o?.name);
+    const kind = toolKind(o?.kind);
+    if (id === null || name === null || kind === null) continue;
+    if (kind === "data") {
+      const packs: PackDecl[] = [];
+      for (const p of list(o.packs)) {
+        const po = p as Record<string, unknown>;
+        const pid = text(po?.id);
+        const pname = text(po?.name);
+        const pversion = text(po?.version);
+        if (pid === null || pname === null || pversion === null || packs.some((x) => x.id === pid)) continue;
+        packs.push({ id: pid, name: pname, version: pversion, download: downloadOf(po.download) });
+      }
+      if (packs.length === 0) continue;
+      tools.push({ id, name, kind, version: "", programs: [], home: text(o.home), download: null, packs });
+      continue;
+    }
     const version = text(o?.version);
-    if (id === null || name === null || version === null) continue;
-    const d = o.download as Record<string, unknown> | null | undefined;
-    const host = text(d?.host);
+    if (version === null) continue;
     tools.push({
       id,
       name,
+      kind,
       version,
       programs: strings(o.programs),
       home: text(o.home),
-      download: host !== null ? { host, size: num(d?.size) } : null,
+      download: downloadOf(o.download),
+      packs: [],
     });
   }
   return { views, files, actions, settings, programs: strings(r.programs), tools };
@@ -576,10 +623,18 @@ export async function clearOutput(pid: string): Promise<OutputUse> {
 }
 
 /** A tool on this host (`GET /plugins/{pid}/tools`): the card's Tools
- *  section. `current`: the installed version is the declared one. */
+ *  section, one row per program tool and one per data pack. `current`: the
+ *  installed copy is the declared one (for a pack, the same bytes: a pack
+ *  republished under its version reads as not current). */
 export interface ToolState {
   tool: string;
+  kind: ToolKind;
+  /** A data pack's id (its row's own); null for a program tool. */
+  pack: string | null;
+  /** The row's name: the program tool's, or the pack's. */
   name: string;
+  /** The tool's name (a pack's set, "Icon packs"); a program tool's own. */
+  toolName: string;
   version: string;
   programs: string[];
   installing: boolean;
@@ -596,7 +651,11 @@ function toolState(raw: unknown): ToolState | null {
   const tool = text(o.tool);
   const name = text(o.name);
   const version = text(o.version);
-  if (tool === null || name === null || version === null) return null;
+  const kind = toolKind(o.kind);
+  if (tool === null || name === null || version === null || kind === null) return null;
+  // A pack row without its pack can't be installed or removed by name.
+  const pack = kind === "data" ? text(o.pack) : null;
+  if (kind === "data" && pack === null) return null;
   const i = o.installed as Record<string, unknown> | null | undefined;
   const iv = text(i?.version);
   const d = o.download as Record<string, unknown> | null | undefined;
@@ -605,9 +664,12 @@ function toolState(raw: unknown): ToolState | null {
   const stage = text(pr?.stage);
   return {
     tool,
+    kind,
+    pack,
     name,
+    toolName: kind === "data" ? (text(o.tool_name) ?? tool) : name,
     version,
-    programs: strings(o.programs),
+    programs: kind === "data" ? [] : strings(o.programs),
     installing: o.installing === true,
     progress: stage !== null ? { stage, done: num(pr?.done) ?? 0, total: num(pr?.total) ?? 0 } : null,
     installed: iv !== null ? { version: iv, bytes: num(i?.bytes) ?? 0, installed_ms: num(i?.installed_ms) ?? 0 } : null,
@@ -618,21 +680,45 @@ function toolState(raw: unknown): ToolState | null {
 
 const toolsBase = (pid: string): string => `/plugins/${encodeURIComponent(pid)}/tools`;
 
+/** A row's identity: its tool, and its pack for a data pack. */
+export function toolKey(t: Pick<ToolState, "tool" | "pack">): string {
+  return t.pack === null ? t.tool : `${t.tool}\u0000${t.pack}`;
+}
+
+/** The route's rows, decoded: malformed rows dropped, and a row whose tool
+ *  and pack repeat an earlier one dropped too (the card keys rows by them). */
+export function toolStates(raw: unknown): ToolState[] {
+  const seen = new Set<string>();
+  const out: ToolState[] = [];
+  for (const r of list(raw)) {
+    const t = toolState(r);
+    if (t === null || seen.has(toolKey(t))) continue;
+    seen.add(toolKey(t));
+    out.push(t);
+  }
+  return out;
+}
+
 export async function fetchTools(pid: string): Promise<ToolState[]> {
   const b = await body<{ tools?: unknown[] }>(await api(toolsBase(pid)));
-  return list(b.tools)
-    .map(toolState)
-    .filter((t): t is ToolState => t !== null);
+  return toolStates(b.tools);
 }
 
-/** Install or update: download, check, unpack, set up. Answers once it is
- *  in place (a large download takes a while); the error is the daemon's. */
-export async function installTool(pid: string, tool: string): Promise<void> {
-  await body<unknown>(await api(`${toolsBase(pid)}/${encodeURIComponent(tool)}/install`, { method: "POST" }));
+/** A tool's route, or one of its data packs'. */
+function toolPath(pid: string, tool: string, pack: string | null): string {
+  const t = `${toolsBase(pid)}/${encodeURIComponent(tool)}`;
+  return pack === null ? t : `${t}/packs/${encodeURIComponent(pack)}`;
 }
 
-export async function removeTool(pid: string, tool: string): Promise<void> {
-  await body<unknown>(await api(`${toolsBase(pid)}/${encodeURIComponent(tool)}`, { method: "DELETE" }));
+/** Install or update: download, check, unpack, set up (a data pack: download,
+ *  check, unpack; nothing in it runs). Answers once it is in place (a large
+ *  download takes a while); the error is the daemon's. */
+export async function installTool(pid: string, tool: string, pack: string | null = null): Promise<void> {
+  await body<unknown>(await api(`${toolPath(pid, tool, pack)}/install`, { method: "POST" }));
+}
+
+export async function removeTool(pid: string, tool: string, pack: string | null = null): Promise<void> {
+  await body<unknown>(await api(toolPath(pid, tool, pack), { method: "DELETE" }));
 }
 
 /** An install's progress in words: "Downloading · 84 of 152 MB",
@@ -647,11 +733,65 @@ export function progressWords(p: ToolState["progress"]): { text: string; fractio
 }
 
 /** A tool's one line before install: "TeX Live 2026.09 · 152 MB from
- *  github.com", or that this host has no build of it. */
+ *  github.com", or that this host has no build of it. A data tool's packs,
+ *  each its own ("Icon packs: Lucide 1.83.0 · 768 KB from example.org;
+ *  Tabler 3.31 · 2.1 MB from example.org"), are for every computer. */
 export function downloadWords(t: ToolDecl): string {
+  const one = (name: string, version: string, d: ToolDecl["download"]): string => {
+    if (d === null) return `${name} ${version}`;
+    const size = d.size !== null ? ` · ${sizeWords(d.size)}` : "";
+    return `${name} ${version}${size} from ${d.host}`;
+  };
+  if (t.kind === "data") return `${t.name}: ${t.packs.map((p) => one(p.name, p.version, p.download)).join("; ")}`;
   if (t.download === null) return `${t.name} ${t.version} · no build for this computer`;
-  const size = t.download.size !== null ? ` · ${sizeWords(t.download.size)}` : "";
-  return `${t.name} ${t.version}${size} from ${t.download.host}`;
+  return one(t.name, t.version, t.download);
+}
+
+/** "about 12 MB": a download's size rounded up to whole megabytes (10^6
+ *  bytes, as the daemon counts them in a data pack's Can line), at least 1. */
+export function aboutMegabytes(bytes: number): string {
+  return `about ${Math.max(1, Math.ceil(bytes / 1_000_000))}\u00a0MB`;
+}
+
+/** The Install / Update button's tooltip: what a click does. */
+export function installTitle(t: ToolState, plugin: string): string {
+  const from = t.download === null ? "" : ` from ${t.download.host}`;
+  if (t.kind === "data") {
+    const size = t.download?.size != null ? ` (${aboutMegabytes(t.download.size)})` : "";
+    return `Downloads ${t.name} ${t.version}${from}${size}, checks it and keeps it in ${plugin}'s own folder. It is only read, never run.`;
+  }
+  return `Downloads ${t.name} ${t.version}, checks it, and keeps it in ${plugin}'s own folder; nothing else on this computer changes`;
+}
+
+/** A group of the card's Tools rows: a program tool alone, or a data tool's
+ *  packs, under the tool's name (`title`) when it has more than one. */
+export interface ToolGroup {
+  key: string;
+  title: string | null;
+  rows: ToolState[];
+}
+
+/** The rows grouped in the daemon's order: a data tool's packs gather at its
+ *  first pack's place. */
+export function groupTools(rows: ToolState[]): ToolGroup[] {
+  const groups: ToolGroup[] = [];
+  const data = new Map<string, ToolGroup>();
+  for (const t of rows) {
+    if (t.kind !== "data") {
+      groups.push({ key: `p:${toolKey(t)}`, title: null, rows: [t] });
+      continue;
+    }
+    const g = data.get(t.tool);
+    if (g !== undefined) {
+      g.rows.push(t);
+      continue;
+    }
+    const fresh: ToolGroup = { key: `d:${t.tool}`, title: null, rows: [t] };
+    data.set(t.tool, fresh);
+    groups.push(fresh);
+  }
+  for (const g of data.values()) if (g.rows.length > 1) g.title = g.rows[0].toolName;
+  return groups;
 }
 
 export interface SettingValue extends SettingDecl {

@@ -2483,13 +2483,16 @@
    *  running tools → working (between steps). */
   const agentBusy = $derived(store.running || store.compacting);
   /** The usage popover's Compact: the same path as typing `/compact` (Codex's
-   *  native command, else Claude's own slash command), offered while idle;
+   *  native command, else the agent's own slash command — Claude's, or one an
+   *  ACP agent lists, such as `agy acp`'s), offered while idle;
    *  `DISABLE_COMPACT` switches /compact off along with auto-compact. */
   const canCompact = $derived(
     !readOnly &&
       !agentBusy &&
       store.contextPct !== null &&
-      (agentKind === "claude" || supports("compact")) &&
+      (agentKind === "claude" ||
+        supports("compact") ||
+        store.slashCommands.some((c) => c.name === "compact")) &&
       store.autoCompactDisabledBy !== "DISABLE_COMPACT",
   );
   function compactNow(): void {

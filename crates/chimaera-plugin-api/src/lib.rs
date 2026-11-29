@@ -1,5 +1,5 @@
 //! The Rust side of the `chimaera:plugin` WIT world (`wit/chimaera.wit`,
-//! package `chimaera:plugin@0.5.0`): what a Chimaera plugin implements
+//! package `chimaera:plugin@0.6.0`): what a Chimaera plugin implements
 //! ([`Plugin`]), what it may ask the host ([`host`], and the platform's
 //! [`platform`]). Design: `docs/design/plugin-system-plan.md` (the host) and
 //! `docs/design/plugin-platform-plan.md` (screens, surfaces, files, settings,
@@ -7,9 +7,11 @@
 //! pages; 0.4's calls to them and reveal). 0.5 adds package reads and writes
 //! ([`platform::package_read`], [`platform::package_write`], built with
 //! [`PackageEdit`]) and holds ([`platform::held`], [`platform::watch_hold`],
-//! the `hold-ended` event). An older plugin moves to 0.5 by bumping this
-//! dependency and its manifest's `api`: every new export has a default, and
-//! 0.5 adds imports and one event only.
+//! the `hold-ended` event). 0.6 adds reads of the plugin's installed data
+//! packs ([`platform::tool_read`], [`platform::tool_read_all`],
+//! [`platform::pack_installed`]). An older plugin moves to 0.6 by bumping
+//! this dependency and its manifest's `api`: every new export has a default,
+//! and 0.6 adds one import only.
 //!
 //! A plugin is a `cdylib` crate built for `wasm32-wasip2`:
 //!
@@ -544,8 +546,82 @@ pub mod platform {
     }
 
     /// A declared side program: `{"installed", "version", "found_on_path", ...}`.
+    /// For a data tool (0.6, `kind = "data"`): `{"kind": "data", "packs":
+    /// [{"pack", "version", "installed", "current", ...}]}`.
     pub fn tool_state(cx: &Context, tool: &str) -> Value {
         serde_json::from_str(&raw::tool_state(cx, tool)).unwrap_or(Value::Null)
+    }
+
+    /// The most the host answers to one [`tool_read`].
+    const TOOL_READ_MAX: u32 = 8 << 20;
+
+    /// Bytes of `path` inside the installed data pack `pack` of this
+    /// plugin's data tool `tool` (0.6; `[[tools]] kind = "data"`), from
+    /// `offset`, at most `cap` (≤ 8 MiB a call). `path` is relative to the
+    /// pack's folder; `..`, absolute paths, dot-names and links are refused,
+    /// and so is a pack that is not installed at the manifest's version.
+    /// The host allows 600 reads a minute per plugin and workspace.
+    pub fn tool_read(
+        cx: &Context,
+        tool: &str,
+        pack: &str,
+        path: &str,
+        offset: u64,
+        cap: u32,
+    ) -> Result<Vec<u8>, String> {
+        raw::tool_read(cx, tool, pack, path, offset, cap)
+    }
+
+    /// The whole of `path` in a data pack (0.6), read 8 MiB at a time until
+    /// a short read. A file longer than `max` bytes is an error, and no more
+    /// than `max` + 1 bytes are ever held, so `max` bounds the memory used.
+    pub fn tool_read_all(
+        cx: &Context,
+        tool: &str,
+        pack: &str,
+        path: &str,
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let want = (max - out.len())
+                .saturating_add(1)
+                .min(TOOL_READ_MAX as usize) as u32;
+            let got = raw::tool_read(cx, tool, pack, path, out.len() as u64, want)?;
+            let short = got.len() < want as usize;
+            out.extend_from_slice(&got);
+            if out.len() > max {
+                return Err(format!("{path} is larger than {max} bytes"));
+            }
+            if short {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Whether the data pack `pack` of `tool` is installed at the version
+    /// the manifest declares (0.6), so [`tool_read`] can read it; from
+    /// [`tool_state`]. A pack installed at an older version reads as not
+    /// installed until the person updates it.
+    pub fn pack_installed(cx: &Context, tool: &str, pack: &str) -> bool {
+        pack_current(&tool_state(cx, tool), pack)
+    }
+
+    /// [`pack_installed`]'s reading of a `tool_state` answer: pure, so a
+    /// native test can check it.
+    pub(crate) fn pack_current(state: &Value, pack: &str) -> bool {
+        state
+            .get("packs")
+            .and_then(Value::as_array)
+            .and_then(|packs| {
+                packs
+                    .iter()
+                    .find(|p| p.get("pack").and_then(Value::as_str) == Some(pack))
+            })
+            .is_some_and(|p| {
+                p.get("installed").is_some_and(|i| i.is_object())
+                    && p.get("current").and_then(Value::as_bool) == Some(true)
+            })
     }
 
     /// A call to one of the plugin's own pages (0.4): the `web` node `id`
@@ -699,5 +775,26 @@ pub mod ui {
 
     pub fn callout(text: &str, tone: &str) -> Value {
         json!({"type": "callout", "text": text, "tone": tone})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform::pack_current;
+    use serde_json::json;
+
+    #[test]
+    fn a_pack_is_installed_only_at_the_declared_version() {
+        let state = json!({"tool": "icons", "kind": "data", "packs": [
+            {"pack": "a", "installed": {"version": "1"}, "current": true},
+            {"pack": "b", "installed": {"version": "0"}, "current": false},
+            {"pack": "c", "installed": null, "current": false},
+        ]});
+        assert!(pack_current(&state, "a"));
+        assert!(!pack_current(&state, "b"));
+        assert!(!pack_current(&state, "c"));
+        assert!(!pack_current(&state, "d"));
+        assert!(!pack_current(&json!(null), "a"));
+        assert!(!pack_current(&json!({"installed": true}), "a"));
     }
 }

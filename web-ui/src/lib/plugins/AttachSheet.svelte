@@ -169,7 +169,7 @@
   }
 
   function rowClass(r: RequirementRow): string {
-    if (r.status === "installed") return "good-text";
+    if (r.status === "installed" && r.action !== "update") return "good-text";
     if (r.tone === "warn") return "warn-text";
     return "muted-text";
   }
@@ -233,14 +233,15 @@
     }
   }
 
-  async function install(agent: AgentId, agentPluginId: string): Promise<void> {
+  async function install(agent: AgentId, agentPluginId: string, update = false): Promise<void> {
     busy = `install:${agent}`;
     error = null;
     try {
-      const res = await installPlugin(wsId, pluginId, agent, agentPluginId);
+      const res = await installPlugin(wsId, pluginId, agent, agentPluginId, update);
       onOpenSession(res.session_id);
     } catch (e) {
-      error = isMissingRoute(e) ? `this daemon can't run installs yet — run ${agent}'s own plugin manager instead` : message(e);
+      const what = update ? "updates" : "installs";
+      error = isMissingRoute(e) ? `this daemon can't run ${what} yet — run ${agent}'s own plugin manager instead` : message(e);
       busy = null;
     }
   }
@@ -388,13 +389,22 @@
                         >
                           {busy === `install:${r.agent}` ? "starting…" : `Install for ${r.agent}`}
                         </button>
+                      {:else if r.action === "update"}
+                        <button
+                          class="opt"
+                          disabled={busy !== null}
+                          onclick={() => void install(r.agent as AgentId, r.id, true)}
+                          title="runs {r.agent}'s own plugin update in a visible terminal"
+                        >
+                          {busy === `install:${r.agent}` ? "starting…" : `Update for ${r.agent}`}
+                        </button>
                       {/if}
                     </div>
                   {/each}
                 </div>
               {/if}
-              {#if rows.some((r) => r.offerInstall)}
-                <div class="smuted">An install opens a terminal running the agent's own commands; come back here when it finishes.</div>
+              {#if rows.some((r) => r.offerInstall || r.action === "update")}
+                <div class="smuted">An install or update opens a terminal running the agent's own commands; come back here when it finishes.</div>
               {/if}
             {/if}
             {#if loadError !== null}<div class="err">{loadError}</div>{/if}

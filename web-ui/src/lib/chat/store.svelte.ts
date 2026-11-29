@@ -11,7 +11,7 @@ import type { PendingElicitation } from "./elicitation";
 
 import { isRealModel } from "./modelPicker";
 import { isImagePath } from "../previews/files";
-import { artifactMentions, isArtifactPath, proseCovered, proseEmbedTargets } from "./artifacts";
+import { artifactMentions, isArtifactPath, keptByMachinery, proseCovered, proseEmbedTargets } from "./artifacts";
 import { agentMessageFromEvent, isAgentOrigin, parseAgentText, type AgentMessage } from "./agentMessages";
 import type { AgentEvent, ChatSessionInfo, SeqEvent } from "./chatWs";
 import { parseCapabilities, type ChatCapabilities } from "./capabilities";
@@ -2475,6 +2475,9 @@ export class ChatStore {
    *    name (newest first) — a plot a script saved, a report a shell command
    *    rendered. The gallery confirms each against the daemon and the
    *    turn's time window before showing it (artifacts.ts).
+   *  Neither lists a file that lives where machinery keeps its own (a
+   *  plugin's output folder, the agent CLI's tool results:
+   *  `keptByMachinery`), whatever touched it.
    *  The prose is the reader's first view of the turn: a file it embeds
    *  (`![](figs/plot.png)`) or names (a path link, which previews on a rest
    *  like the gallery's chip would) is not listed again — a name claims the
@@ -2509,6 +2512,9 @@ export class ChatStore {
       if (b.status !== "completed") continue;
       for (const loc of b.locations) {
         if (seen.has(loc)) continue;
+        // A picture a plugin rendered for the agent to look at, or the
+        // CLI's own copy of a tool's result, is not the turn's work.
+        if (keptByMachinery(loc)) continue;
         if ((b.tool === "edit" && isArtifactPath(loc)) || isImagePath(loc)) {
           seen.add(loc);
           out.push(loc);
@@ -2535,7 +2541,7 @@ export class ChatStore {
       return kept;
     };
     const artifacts = remainder(out).slice(0, ARTIFACTS_MAX);
-    const mentioned = remainder(artifactMentions(shell).filter((m) => !seen.has(m)));
+    const mentioned = remainder(artifactMentions(shell).filter((m) => !seen.has(m) && !keptByMachinery(m)));
     return { artifacts, mentioned, covered: [...covered] };
   }
 

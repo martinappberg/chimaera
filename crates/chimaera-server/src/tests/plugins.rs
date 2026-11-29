@@ -137,6 +137,138 @@ async fn agent_plugin_install_keeps_success_and_failure_until_acknowledged() {
 
 // The install script is bash; agent-plugin installs are not offered on Windows.
 #[cfg(unix)]
+/// `update: true` runs the agent's own update in the same visible terminal:
+/// the marketplace refreshed first (claude `update`, codex `upgrade`), then
+/// claude's `plugin update` / codex's `plugin add` again; the completion
+/// marker and the closing words as an install's.
+#[tokio::test]
+async fn agent_plugin_update_runs_the_agents_own_update() {
+    use crate::agents::AgentKind;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    for (kind, calls) in [
+        (
+            AgentKind::Claude,
+            "plugin marketplace update mycelium\nplugin update mycelium@mycelium\n",
+        ),
+        (
+            AgentKind::Codex,
+            "plugin marketplace upgrade mycelium\nplugin add mycelium@mycelium\n",
+        ),
+    ] {
+        let state = test_state();
+        install_first_party(&state, "mycelium").await;
+        let ws = make_workspace(&state, "plugin-update-result").await;
+        let root = root_of(&state, &ws);
+        let bin = root.join("agent");
+        std::fs::write(
+            &bin,
+            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> calls\nprintf 'agent update output\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        preset_agent(&state, kind, Ok(bin), Some("test"));
+        let (status, result) = request(
+            &state,
+            Method::POST,
+            &format!("/api/v1/workspaces/{ws}/plugins/mycelium/install"),
+            Some(serde_json::json!({
+                "agent": kind.as_str(),
+                "agent_plugin_id": "mycelium@mycelium",
+                "update": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let sid = result["session_id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let info = state.sessions.get(sid).expect("update vanished");
+                if info.title.as_deref() == Some("Plugin update finished") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("update never finished");
+        assert_eq!(std::fs::read_to_string(root.join("calls")).unwrap(), calls);
+        let sessions = state.sessions.clone();
+        let attach_id = sid.to_string();
+        let attachment = tokio::task::spawn_blocking(move || sessions.attach(&attach_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let screen = String::from_utf8_lossy(&attachment.snapshot);
+        assert!(
+            screen.contains("Updated. Start a new agent session to load the new version."),
+            "{screen}"
+        );
+        attachment
+            .input
+            .send(bytes::Bytes::from_static(b"\r"))
+            .await
+            .unwrap();
+    }
+}
+
+/// Positional only, like the install: the update's refresh failing is said
+/// and the update still runs, with the scope claude reported.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
+#[test]
+fn agent_plugin_update_script_continues_past_a_failed_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = test_dir("plugin-update-script");
+    let bin = root.join("agent");
+    std::fs::write(
+        &bin,
+        "#!/bin/bash\nprintf '%s\\n' \"$*\" >> calls\nif [ \"$2\" = marketplace ]; then exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let completion = root.join("completion");
+    let output = std::process::Command::new("/bin/bash")
+        .args([
+            "-c",
+            include_str!("../plugins/install-agent.sh"),
+            "chimaera-plugin-install",
+            "Decks $(touch injected)",
+            "claude",
+            bin.to_str().unwrap(),
+            "martinappberg/chimaera-plugin-pptx",
+            "decks@chimaera-plugin-pptx",
+            "update",
+            completion.to_str().unwrap(),
+            "",
+            "update",
+            "update",
+            "chimaera-plugin-pptx",
+            "project",
+        ])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let screen = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{screen}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        "plugin marketplace update chimaera-plugin-pptx\nplugin update decks@chimaera-plugin-pptx -s project\n"
+    );
+    assert!(screen.contains("Marketplace refresh failed"), "{screen}");
+    assert!(
+        screen.contains("Updated. Start a new agent session"),
+        "{screen}"
+    );
+    assert_eq!(std::fs::read(&completion).unwrap(), b"1");
+    assert!(!root.join("injected").exists());
+}
+
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[test]
 fn agent_plugin_install_treats_names_as_data() {
     let root = test_dir("plugin-install-quoting");
@@ -561,6 +693,7 @@ async fn the_card_carries_the_authors_description_and_agent_plugin_summary() {
             "id": "fixture-helper@fixture",
             "marketplace": "acme/fixture-helper",
             "source": null,
+            "version": null,
             "installable": true,
         }])
     );

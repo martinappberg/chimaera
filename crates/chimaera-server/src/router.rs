@@ -100,6 +100,12 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             post(plugins::installed::rollback_route),
         )
         .route("/plugins/{pid}/check", post(plugins::releases::check_route))
+        // What an agent is handed of the installed build's guidance
+        // (`plugins::lead`): the CLI's install and update lines.
+        .route(
+            "/plugins/{pid}/guidance",
+            get(plugins::lead::guidance_route),
+        )
         // Trust (`plugins::trust`): trust what an installed build can do, or
         // run a soft-blocked one anyway; withdraw every answer; skip an
         // update that asks for more. The activity log (`plugins::activity`).
@@ -198,6 +204,15 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route(
             "/plugins/{pid}/tools/{tool}",
             delete(plugins::toolchain::remove_route),
+        )
+        // A data tool's packs (0.6): each installed and removed by name.
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}/install",
+            post(plugins::toolchain::install_pack_route),
+        )
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}",
+            delete(plugins::toolchain::remove_pack_route),
         )
         .route(
             "/workspaces/{id}/jobs/{job}",

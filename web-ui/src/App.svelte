@@ -197,6 +197,7 @@
   import type { LinkContext } from "./lib/shared/fileRef";
   import { openPath, setPathOpener, type OpenPathOptions, type PathKind } from "./lib/shared/openPath";
   import { setFileHandleHost } from "./lib/shared/fileHandleHost";
+  import { setDeckSlideLoader } from "./lib/shared/embed/deckSlide";
   import {
     agentRefPanes,
     agentReference,
@@ -1365,6 +1366,9 @@
       },
     });
     setViewOpener(openPluginViewSurface);
+    // A PowerPoint slide in an embed card (a chat's prose, a hover preview)
+    // is drawn by the viewer's own renderer, loaded when one is first shown.
+    setDeckSlideLoader(() => import("./lib/previews/PptxSlideEmbed.svelte").then((m) => m.default));
     setWindowCopier((paneId) => {
       const p = findPane(layout.root, paneId);
       if (p === null || p.tabs[p.active] === undefined) return Promise.resolve(false);
@@ -1540,6 +1544,7 @@
       setUploadPathInserter(null);
       setPathOpener(null);
       setFileHandleHost(null);
+      setDeckSlideLoader(null);
       setViewOpener(null);
       setWindowCopier(null);
       setSameFileOpener(null);

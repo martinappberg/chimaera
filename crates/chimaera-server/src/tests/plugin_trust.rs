@@ -260,6 +260,17 @@ async fn withdrawn_trust_turns_a_plugin_off_until_trusted_again() {
     assert!(active_ids(&state, &ws).await.is_empty(), "off at once");
     let names = tool_names(&state, &sid, "kt3").await;
     assert!(!names.contains(&"echo".to_string()), "{names:?}");
+    // Measuring its guidance would run its code: the same gate refuses.
+    let (status, body) = request(
+        &state,
+        Method::GET,
+        "/api/v1/plugins/tr-untrust/guidance",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("until it is trusted"), "{why}");
 
     // Switching it on asks the question again.
     switch(&state, &ws, "tr-untrust", false).await;
@@ -738,13 +749,11 @@ async fn a_first_party_update_that_starts_writing_asks() {
     assert_eq!(t["tier"], "sandboxed", "{body}");
     assert_eq!(t["from_version"], l.version.as_str());
     assert_ne!(t["caps"], l.caps.as_str());
-    assert_eq!(
-        texts(&t["grown"]),
-        ["Changes *.pptx files in this workspace, never over a newer version on disk"]
-    );
-    assert!(texts(&t["can"]).contains(
-        &"Changes *.pptx files in this workspace, never over a newer version on disk".to_string()
-    ));
+    let line = "Changes *.pptx files in this workspace, never over a newer version on disk; it \
+                can't add macros, embedded objects, run-program actions or links other than web and mail \
+                links";
+    assert_eq!(texts(&t["grown"]), [line]);
+    assert!(texts(&t["can"]).contains(&line.to_string()));
     assert_eq!(
         link(&state, "mycelium", "current").as_deref(),
         Some(l.version.as_str())

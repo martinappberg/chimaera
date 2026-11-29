@@ -863,3 +863,104 @@ async fn a_plugin_tool_supplies_the_agent_browser_where_it_is_on() {
     let why = words(offer(&state, Some(&ws)).await);
     assert!(why.contains("isn't downloaded"), "{why}");
 }
+
+/// The fixture's data pack, as committed beside its tool archive.
+#[cfg(unix)]
+const PACK: &[u8] = include_bytes!("../../../../plugins/test-privileged/shapes-1.0.0.tar.gz");
+
+/// A data pack end to end, from inside the sandbox (API 0.6): the fixture
+/// component sees nothing of a pack until the person's click installs it,
+/// then reads it through `tool-read` in bounded pieces, and only as plain
+/// relative paths inside that one pack; the pack is never a program.
+#[cfg(unix)] // the fixture's tool downloads are served as the POSIX ones are
+#[tokio::test]
+async fn a_component_reads_its_data_pack_only_once_installed() {
+    let _one = TOOL_DOWNLOADS.lock().await;
+    let fake = FakeReleases::start().await;
+    fake.put("/packs/shapes-1.0.0.tar.gz", PACK.to_vec());
+    crate::plugins::toolchain::set_downloads_for_tests("https://example.invalid", fake.base());
+    let (state, ws) = jobs_workspace("jobs-pack").await;
+    let sid = inject_agent(&state, "pk");
+    crate::lock(&state.session_workspaces).insert(sid.clone(), ws.clone());
+    let read = |args: Value| {
+        let (state, sid) = (state.clone(), sid.clone());
+        async move { mcp_tool_call(&state, &sid, "pk", "pack_read", args).await }
+    };
+    let at = |path: &str| json!({"tool": "icons", "pack": "shapes", "path": path});
+
+    // Declared, not installed: the state says so and a read is refused.
+    let (is_err, text) =
+        mcp_tool_call(&state, &sid, "pk", "pack_state", json!({"tool": "icons"})).await;
+    assert!(!is_err, "{text}");
+    let said: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(said["kind"], "data");
+    assert_eq!(said["packs"][0]["pack"], "shapes");
+    assert!(said["packs"][0]["installed"].is_null(), "{said}");
+    let (is_err, why) = read(at("index.json")).await;
+    assert!(is_err && why.contains("not installed"), "{why}");
+    assert_eq!(fake.hits(), 0, "nothing is fetched before the click");
+
+    // The person's click.
+    let (status, done) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/plugins/{PID}/tools/icons/packs/shapes/install"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (_, text) = mcp_tool_call(&state, &sid, "pk", "pack_state", json!({"tool": "icons"})).await;
+    let said: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(said["packs"][0]["installed"]["version"], "1.0.0");
+    assert_eq!(said["packs"][0]["current"], true);
+
+    // Whole files, and a piece of one by offset and cap.
+    let (is_err, index) = read(at("index.json")).await;
+    assert!(!is_err, "{index}");
+    assert!(index.contains("svg/a.svg"), "{index}");
+    let (is_err, svg) = read(at("svg/a.svg")).await;
+    assert!(!is_err && svg.contains("<svg"), "{svg}");
+    let mut piece = at("svg/a.svg");
+    piece["offset"] = json!(1);
+    piece["cap"] = json!(3);
+    let (is_err, three) = read(piece).await;
+    assert!(!is_err, "{three}");
+    assert_eq!(three, &svg[1..4]);
+
+    // Nothing but plain paths inside this pack, of this plugin's own tool.
+    for path in [
+        "../shapes/index.json",
+        "/etc/passwd",
+        "svg/../../current/index.json",
+        ".chimaera-tool.json",
+        "svg/./a.svg",
+        "",
+    ] {
+        let (is_err, why) = read(at(path)).await;
+        assert!(is_err, "{path:?} was read: {why}");
+    }
+    for (tool, pack) in [
+        ("icons", "other"),
+        ("fixture-tool", "shapes"),
+        ("nope", "shapes"),
+    ] {
+        let (is_err, why) = read(json!({"tool": tool, "pack": pack, "path": "index.json"})).await;
+        assert!(is_err, "{tool}/{pack} was read: {why}");
+    }
+    // A pack never becomes a program: the job resolver finds none in it.
+    let err = act(&state, &ws, "tool", Value::Null).await.unwrap_err();
+    assert!(err.contains("not installed"), "{err}");
+
+    // Removed on the person's click: read no more.
+    let (status, gone) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/plugins/{PID}/tools/icons/packs/shapes"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let (is_err, why) = read(at("index.json")).await;
+    assert!(is_err && why.contains("not installed"), "{why}");
+    state.sessions.kill(&sid).ok();
+}

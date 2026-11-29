@@ -2,6 +2,17 @@
   import DOMPurify from "dompurify";
   import { marked } from "marked";
   import { chatMarkedExtensions } from "./markedExtensions";
+  import { embedsAsSlide } from "./artifacts";
+  import {
+    HELD_REVEAL_MS,
+    describeBlock,
+    mayBeImageOpening,
+    SLIDE_HOVER_BELOW_PX,
+    slideSizes,
+    type BlockView,
+    type InlineView,
+    type SlideSize,
+  } from "./slideRuns";
 
   marked.use(...chatMarkedExtensions);
 
@@ -18,6 +29,14 @@
         node.setAttribute("rel", "noopener noreferrer");
       }
     }
+    // The slide layout's classes are this component's to give (`md-slide-row`
+    // and `md-slide-br` below, the sizes after render): one written into the
+    // reply's own HTML would lay a paragraph out as slides, or hide its
+    // pictures. A parent is sanitized before its children, so what the
+    // image branch below adds to it is kept.
+    if (deferLocalImages && node instanceof Element && node.classList.length > 0) {
+      for (const c of [...node.classList]) if (c.startsWith("md-slide")) node.classList.remove(c);
+    }
     // A LOCAL image in agent prose (`![](figs/plot.png)`) is an embed, not a
     // URL: left as a src the browser would fetch it against the app's own
     // origin (a broken image, a stray request). Its target moves to a data
@@ -30,9 +49,69 @@
         node.removeAttribute("src");
         node.removeAttribute("srcset");
         node.setAttribute("data-md-embed", src);
+        if (embedsAsSlide(src)) {
+          markSlideBreak(node);
+          markSlideRow(node.parentElement);
+        }
       }
     }
   });
+
+  /** Most children looked at to call a paragraph a row of slides (a slide
+   *  on a line of its own is three: the image, the break, the newline). */
+  const SLIDE_ROW_MAX = 256;
+
+  /** The node before `node`, past whitespace-only text. */
+  function previousSolid(node: Node): Node | null {
+    let n = node.previousSibling;
+    while (n !== null && n.nodeType === Node.TEXT_NODE && (n.nodeValue ?? "").trim() === "") n = n.previousSibling;
+    return n;
+  }
+
+  /**
+   * Slides on consecutive lines sit side by side in any paragraph: the line
+   * break between two of them is marked here and never drawn, so a strip
+   * does not turn into a column when a sentence follows it. `img` is a
+   * slide's image being sanitized; what stands before it already was.
+   */
+  function markSlideBreak(img: Element): void {
+    const br = previousSolid(img);
+    if (!(br instanceof Element) || br.tagName !== "BR") return;
+    const before = previousSolid(br);
+    if (!(before instanceof Element) || before.tagName !== "IMG") return;
+    if (embedsAsSlide(before.getAttribute("data-md-embed") ?? "")) br.classList.add("md-slide-br");
+  }
+
+  /**
+   * A paragraph that holds only a deck's slides (`![…](deck.pptx#slide=N)`,
+   * one a line or several) is a row of tiles: marked here, in the sanitize
+   * pass every render goes through, so the streamed text and the settled
+   * text lay it out alike, and the rows of neighbouring paragraphs join
+   * into one strip (the class makes the paragraph `display: contents`).
+   * Only a class, on a paragraph that is all slide images (and, while it
+   * streams, the opening of the next one); an agent that
+   * forges the class gets the same harmless layout.
+   */
+  function markSlideRow(p: Element | null): void {
+    if (p === null || p.tagName !== "P" || p.classList.contains("md-slide-row")) return;
+    if (p.childNodes.length > SLIDE_ROW_MAX) return;
+    for (const child of p.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = (child.nodeValue ?? "").trim();
+        // The next slide of a strip, still being written: the paragraph
+        // stays a row while it streams in, so the tiles before it hold
+        // their places.
+        if (text !== "" && !(child === p.lastChild && mayBeImageOpening(text))) return;
+        continue;
+      }
+      if (!(child instanceof Element)) return;
+      if (child.tagName === "BR") continue;
+      if (child.tagName !== "IMG") return;
+      // A sibling not sanitized yet still carries its `src`.
+      if (!embedsAsSlide(child.getAttribute("data-md-embed") ?? child.getAttribute("src") ?? "")) return;
+    }
+    p.classList.add("md-slide-row");
+  }
   /** True only inside this component's own `DOMPurify.sanitize` calls. */
   let deferLocalImages = false;
 </script>
@@ -62,7 +141,7 @@
   import { contextMenu } from "../shared/contextMenu.svelte";
   import { safeDecodeUri } from "../previews/files";
   import { getContext, mount, unmount, untrack } from "svelte";
-  import { parseSizeHint, splitTarget } from "../shared/embed/embed";
+  import { isMissing, parseSizeHint, splitTarget } from "../shared/embed/embed";
   import { mountEmbed } from "../shared/embed/mount.svelte";
   import type { EmbedResolver } from "./embeds";
   import { chipLabels, embedsAsChip } from "./artifacts";
@@ -128,6 +207,11 @@
     linkReferences(root, refMatcher, hoverTargets.refs);
   }
 
+  /** Slides of decks one message draws live (`![…](deck.pptx#slide=N)`).
+   *  Each is a live rendering while it is near the viewport; a message that
+   *  embeds more keeps a tile for every one and draws the first this many. */
+  const SLIDES_DRAWN_MAX = 24;
+
   /** Embed slots this component built, each with the (hidden) placeholder
    *  it stands beside and its card. The placeholder belongs to the rendered
    *  HTML, so its leaving the DOM (a re-render, a rewritten stream, the
@@ -152,6 +236,10 @@
    *  placeholders, so a card never churns with the stream. */
   function upgradeEmbeds(root: HTMLElement): void {
     sweepEmbeds();
+    // Slides this message already draws (a streamed reply upgrades one
+    // closed segment at a time).
+    let slides = 0;
+    for (const slot of mountedEmbeds.keys()) if (slot.classList.contains("md-embed-slide")) slides += 1;
     const imgs = Array.from(root.querySelectorAll<HTMLImageElement>("img[data-md-embed]:not(.md-embed-src)"));
     if (imgs.length === 0) return;
     // Chips sharing a name show their folders (`a/README.md`, `b/README.md`).
@@ -166,8 +254,10 @@
       const { path, fragment } = splitTarget(target);
       const shown = safeDecodeUri(path);
       const chip = embedsAsChip(target);
+      const slide = !chip && embedsAsSlide(target);
+      if (slide) slides += 1;
       const slot = document.createElement(chip ? "span" : "div");
-      slot.className = chip ? "md-embed md-embed-chip" : "md-embed";
+      slot.className = chip ? "md-embed md-embed-chip" : slide ? "md-embed md-embed-slide" : "md-embed";
       // The placeholder stays (hidden) rather than being replaced: it may be
       // a top-level node of the settled `{@html}`, whose teardown walks the
       // nodes it inserted.
@@ -175,8 +265,10 @@
       img.classList.add("md-embed-src");
       const resolver = embeds;
       if (resolver === undefined && !isAbsolute(shown)) {
-        // Nowhere to resolve a relative path: say what was meant, quietly.
-        slot.classList.add("md-embed-text");
+        // Nowhere to resolve a relative path: say what was meant, quietly
+        // (a line of text, not a tile).
+        if (slide) slides -= 1;
+        slot.className = "md-embed md-embed-text";
         slot.textContent = alt !== "" ? `${alt} (${shown})` : shown;
         mountedEmbeds.set(slot, { img, card: null });
         continue;
@@ -205,6 +297,8 @@
         fragment,
         alt,
         width,
+        // Every slide keeps its tile; past the budget it is not drawn.
+        ...(slide && slides > SLIDES_DRAWN_MAX ? { idle: true } : {}),
         ...(resolver !== undefined
           ? { info: resolver.peek(target), resolve: () => resolver.resolve(target), chat: resolver.chat }
           : {}),
@@ -213,7 +307,149 @@
           : {}),
       });
       mountedEmbeds.set(slot, { img, card });
+      // A strip's tile is a thumbnail: resting the pointer on it previews
+      // the same slide larger (the chat's hover preview), as a chip's file
+      // does. A slide drawn as large as the preview, or larger, gets none
+      // (`below`: decided by the tile's width when the pointer rests).
+      if (slide && hoverTargets !== undefined && resolver !== undefined) {
+        const targets = hoverTargets;
+        void resolver.resolve(target).then((r) => {
+          if (r !== null && !isMissing(r) && r.kind === "file" && slot.isConnected) {
+            targets.set(slot, { path: r.path, fragment, below: SLIDE_HOVER_BELOW_PX });
+          }
+        });
+      }
     }
+  }
+
+  // --- how large a run of slides is drawn (slideRuns.ts) -----------------------
+  // The sanitizer marks a paragraph of nothing but slides `md-slide-row`;
+  // rows that follow one another are one run, sized as a whole: one slide
+  // alone as a picture is, two as halves, three or more as the strip. The
+  // size is a class on each row's paragraph (the CSS reads it for the
+  // placeholder and the card alike), set here and nowhere else.
+
+  /** Closed top-level slide rows at the end of a streaming reply: their run
+   *  may still grow, so it is held at the strip's size until it ends. */
+  let openRun: Element[] = [];
+
+  const isSlideRow = (el: Element): boolean => el.tagName === "P" && el.classList.contains("md-slide-row");
+
+  /** A block's direct content, as the sizing reads it. A mounted card's
+   *  slot stands beside its (hidden) image and is not counted twice; a word
+   *  the reveal has wrapped is still its text. */
+  function blockView(el: Element): BlockView {
+    const nodes: InlineView[] = [];
+    for (const n of el.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) nodes.push({ kind: "text", text: n.nodeValue ?? "" });
+      else if (!(n instanceof Element)) continue;
+      else if (n.tagName === "BR") nodes.push({ kind: "break" });
+      else if (n.tagName === "IMG") {
+        nodes.push({ kind: embedsAsSlide(n.getAttribute("data-md-embed") ?? "") ? "slide" : "other" });
+      } else if (n.classList.contains("md-embed")) continue;
+      else if (n.tagName === "SPAN" && n.classList.contains("rw")) nodes.push({ kind: "text", text: n.textContent ?? "" });
+      else nodes.push({ kind: "other" });
+    }
+    return { row: isSlideRow(el), nodes };
+  }
+
+  /** The run now held (its first slide's block when that has closed, else
+   *  its first slide's target: the tail's elements are new every chunk),
+   *  when it was first seen held (`performance.now()`), and the timer that
+   *  shows it small should the reply stall. */
+  let heldKey: string | null = null;
+  /** Counts the runs that have ended, so two runs that open with the same
+   *  slide are still two. */
+  let runSerial = 0;
+  let heldSince = 0;
+  let heldTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHeld(): void {
+    heldKey = null;
+    if (heldTimer !== null) clearTimeout(heldTimer);
+    heldTimer = null;
+  }
+
+  function sizeBlock(p: Element, size: SlideSize, unseen: boolean, last: boolean): void {
+    p.classList.toggle("md-slides-lone", size === "lone");
+    p.classList.toggle("md-slides-pair", size === "pair");
+    // The row a pair ends in: its last slide gives up the gap after it, so
+    // the two fill the row to its edge, as one slide alone does.
+    p.classList.toggle("md-slides-end", size === "pair" && last);
+    p.classList.toggle("md-slides-held", size === "held" && unseen);
+  }
+
+  /**
+   * Size the blocks of one flow that hold slides. `open`: the flow is the
+   * streaming reply's, its last block (`writing`) the one being written.
+   * Returns the first held block, if a run is held.
+   */
+  function sizeFlow(blocks: Element[], open: boolean, writing: Element | null = null): Element | null {
+    const sizes = slideSizes(
+      blocks.map((b) => describeBlock(blockView(b), b === writing)),
+      open,
+    );
+    const first = sizes.indexOf("held");
+    const held = first < 0 ? null : blocks[first];
+    // A held run's box is reserved but unseen for a moment: what follows
+    // nearly always arrives within it, and the slide then appears at its
+    // own size instead of small first. Each run has its own moment.
+    let unseen = false;
+    if (held !== null) {
+      // By its first slide, not its element: the tail's are new every chunk,
+      // and a run keeps its moment when its first row closes.
+      const key = `${runSerial}:${held.querySelector("img[data-md-embed]")?.getAttribute("data-md-embed") ?? ""}`;
+      if (key !== heldKey) {
+        clearHeld();
+        heldKey = key;
+        heldSince = performance.now();
+        // Should nothing more arrive, the held slides are shown small.
+        heldTimer = setTimeout(() => {
+          heldTimer = null;
+          sizeTail();
+        }, HELD_REVEAL_MS);
+      }
+      unseen = performance.now() - heldSince < HELD_REVEAL_MS;
+    }
+    for (const [i, size] of sizes.entries()) {
+      if (size !== null) sizeBlock(blocks[i], size, unseen, i + 1 === sizes.length || sizes[i + 1] === null);
+    }
+    return held;
+  }
+
+  /** Every flow under `root` that holds slide rows, each complete: a
+   *  settled reply, and the quotes and list items of a closed segment
+   *  (`skip`: a flow sized by its own rule, the streaming top level). */
+  function sizeComplete(root: HTMLElement, skip: Element | null = null): void {
+    const flows = new Set<Element>();
+    for (const p of root.querySelectorAll("p.md-slide-row")) {
+      if (p.parentElement !== null && p.parentElement !== skip) flows.add(p.parentElement);
+    }
+    for (const flow of flows) sizeFlow([...flow.children], false);
+  }
+
+  /** A segment closed while streaming: its top-level rows join the run that
+   *  may still grow; any other block ends that run, which takes its size. */
+  function sizeClosedSegment(root: HTMLElement): void {
+    for (const block of root.children) {
+      if (isSlideRow(block)) openRun.push(block);
+      else if (openRun.length > 0) {
+        sizeFlow(openRun, false);
+        openRun = [];
+        runSerial += 1;
+      }
+    }
+    sizeComplete(root, root);
+  }
+
+  /** After the open tail re-rendered: the run before it and the tail's
+   *  blocks as one flow that is still being written. Only the tail and the
+   *  rows whose run is open are looked at, never the whole reply. */
+  function sizeTail(): void {
+    if (tailEl === null) return;
+    const tail = [...tailEl.children];
+    const any = openRun.length > 0 || tail.some((b) => b.querySelector(":scope > img[data-md-embed]") !== null);
+    if (!any || sizeFlow([...openRun, ...tail], true, tail[tail.length - 1] ?? null) === null) clearHeld();
   }
 
   /** What a stamped path affordance opens. Kept off the DOM: sanitized agent
@@ -819,6 +1055,8 @@
     if (liveEl === null) return;
     liveEl.replaceChildren();
     sweepEmbeds();
+    openRun = [];
+    clearHeld();
     prefixQueue = [];
     tailQueue = [];
     ledger.reset();
@@ -839,6 +1077,8 @@
     segState = null;
     tailEl = null;
     lastTailSource = null;
+    openRun = [];
+    clearHeld();
     prefixQueue = [];
     tailQueue = [];
     ledger.reset();
@@ -882,6 +1122,7 @@
       // Fully revealed: no spans at all — born clean for selection-copy.
     }
     liveEl.insertBefore(root, tailEl);
+    sizeClosedSegment(root);
     // After the word wrap (a card's own text must never become reveal
     // spans) and once attached (a card finds its scroller for lazy loads).
     upgradeEmbeds(root);
@@ -968,6 +1209,7 @@
       for (const source of adv.newlyClosed) appendClosedSegment(source);
     }
     renderTail(adv.open);
+    sizeTail();
     scheduleIdleStamp();
     if (!reducedMotion && ledger.pending > 0 && revealTimer === null) {
       revealTimer = setTimeout(step, REVEAL_TICK_MS);
@@ -1040,6 +1282,7 @@
     stampPaths(el);
     linkRefs(el);
     markTableRegions(el);
+    sizeComplete(el);
     upgradeEmbeds(el);
   });
 
@@ -1108,13 +1351,14 @@
     return () => stops.forEach((stop) => stop());
   });
 
-  // Stop the ticker, the copied-feedback timer, unwrap timers, and any
-  // pending idle stamp when the component unmounts (a keyed block can be
+  // Stop the ticker, the copied-feedback timer, unwrap timers, the held
+  // slides' timer, and any pending idle stamp when the component unmounts (a keyed block can be
   // torn down mid-stream).
   $effect(() => () => {
     clearReveal();
     clearCopied();
     clearUnwrapTimers();
+    clearHeld();
     cancelIdleStamp?.();
     sweepEmbeds(true);
   });
@@ -1445,6 +1689,106 @@
     margin: 0.15em 0.25em 0.15em 0;
     border-radius: 999px;
     vertical-align: middle;
+  }
+  /* A deck's slide (`deck.pptx#slide=N`) is a 16:9 slide with a caption
+     line under it (`EmbedCard`'s `.slide` head, 26px), and its placeholder
+     is that same box from the first streamed chunk. Its width is its
+     run's (`slideRuns.ts`): here the strip's, a third of the reply's width
+     (three clicks of a build sit side by side; the space a line leaves
+     between tiles is allowed for), which is also what a slide inside a
+     sentence gets and what a run is held at while it may still grow.
+     Tiles share a line and wrap. */
+  .md :global(.md-embed.md-embed-slide),
+  .md :global(img[data-md-embed*=".pptx#" i][data-md-embed*="slide=" i]:not(.md-embed-src)) {
+    display: inline-block;
+    box-sizing: border-box;
+    /* The placeholder and the card must be the same box to the pixel, so
+       both size against the reply's own font (`inherit` here; the card sets
+       its own inside): three 8px gaps, and three times the space a line or
+       paragraph break leaves between tiles, which is the reply's font's
+       (0.4em covers it at any chat font size). */
+    font-size: inherit;
+    width: clamp(180px, calc((100% - 24px - 1.2em) / 3), 320px);
+    max-width: 100%;
+    margin: 6px 8px 6px 0;
+    vertical-align: top;
+  }
+  .md :global(img[data-md-embed*=".pptx#" i][data-md-embed*="slide=" i]:not(.md-embed-src)) {
+    height: auto;
+    aspect-ratio: 16 / 9;
+    margin-bottom: 32px;
+    border: none;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--fg) 5%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--edge) 80%, transparent);
+    /* The caption is drawn under the slide once it is a card. */
+    color: transparent;
+    overflow: hidden;
+  }
+  /* One or two slides whose run may still grow (a reply streaming in): the
+     box is reserved at the strip's size and not yet shown, so the slide is
+     first seen at its own size (`slideRuns.ts`). */
+  .md :global(p.md-slides-held > .md-embed.md-embed-slide),
+  .md :global(p.md-slides-held > img[data-md-embed]:not(.md-embed-src)) {
+    visibility: hidden;
+  }
+  /* Two slides share the row, half each: one 8px gap between them and
+     the space a paragraph break may leave there (0.4em of the reply's
+     font), the second giving up the gap after it so the pair reaches the
+     row's edge as one slide alone does; never larger than half of what
+     one alone may be. */
+  .md :global(p.md-slides-pair > .md-embed.md-embed-slide),
+  .md :global(p.md-slides-pair > img[data-md-embed]:not(.md-embed-src)) {
+    width: min(calc((100% - 8px - 0.4em) / 2), 369px);
+  }
+  .md :global(p.md-slides-pair.md-slides-end > .md-embed.md-embed-slide:last-of-type),
+  .md :global(p.md-slides-pair.md-slides-end > img[data-md-embed]:last-of-type:not(.md-embed-src)) {
+    margin-right: 0;
+  }
+  /* One slide alone is presented as a picture is: the width an image embed
+     of that shape takes (`ImageBody`: at most 420px tall, so 746.67px wide
+     at 16:9, and never wider than the reply), on a line of its own, with a
+     figure's spacing above and below. */
+  .md :global(p.md-slides-lone > .md-embed.md-embed-slide),
+  .md :global(p.md-slides-lone > img[data-md-embed]:not(.md-embed-src)) {
+    display: block;
+    width: min(100%, 746.67px);
+    margin: 12px 0;
+  }
+  /* The card's caption line is part of its box, so the placeholder
+     carries those 26px inside its own (padding under the 16:9 slide) and
+     not as margin: a block's bottom margin collapses with the next block's
+     top margin, and before a heading the two boxes would differ. */
+  .md :global(p.md-slides-lone > img[data-md-embed]:not(.md-embed-src)) {
+    box-sizing: content-box;
+    padding-bottom: 26px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background-clip: content-box;
+    box-shadow: none;
+  }
+  .md :global(p.md-slides-lone > .md-embed-slide .deck-body .frame) {
+    border-radius: 10px;
+  }
+  /* The tile's slot carries the spacing; the card inside fills it. */
+  .md :global(.md-embed-slide > .embed-card) {
+    margin: 0;
+  }
+  /* A paragraph of nothing but slides (the sanitizer marks it) gives its
+     tiles to the reply's own flow, so the slides of neighbouring paragraphs
+     and of lines in one paragraph run on as one strip. */
+  .md :global(p.md-slide-row) {
+    display: contents;
+  }
+  .md :global(p.md-slide-row > br) {
+    display: none;
+  }
+  /* Slides on consecutive lines sit side by side in any paragraph: the
+     line break between two of them (marked by the sanitizer) is never
+     drawn, so a strip does not turn into a column when a sentence
+     follows it. */
+  .md :global(br.md-slide-br) {
+    display: none;
   }
   .md :global(img.md-embed-src) {
     display: none;

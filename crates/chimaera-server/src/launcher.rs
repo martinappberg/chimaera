@@ -1247,13 +1247,13 @@ pub(crate) async fn list_agents(
         let state = state.clone();
         async move {
             let detection = detect_for_catalog(&state, kind, query.refresh).await;
-            let chat_ready = match &detection.path {
+            let chat_bin = match &detection.path {
                 Ok(bin) if kind.chat_capable() => {
                     chat_executable(&state, kind, bin, detection.version.as_deref())
                         .await
-                        .is_ok()
+                        .ok()
                 }
-                _ => false,
+                _ => None,
             };
             // Whether the CLI says it is signed in here: the cached verdict
             // at once (a missing one probes in the background and refetches
@@ -1263,7 +1263,7 @@ pub(crate) async fn list_agents(
                 Ok(bin) => crate::agent_auth::status(&state, kind, bin, query.check).await,
                 Err(_) => None,
             };
-            (kind, detection, chat_ready, signed_in)
+            (kind, detection, chat_bin, signed_in)
         }
     }));
     let detections = if query.check {
@@ -1276,7 +1276,8 @@ pub(crate) async fn list_agents(
 
     let rows = detections
         .into_iter()
-        .map(|(kind, detection, chat_ready, signed_in)| {
+        .map(|(kind, detection, chat_bin, signed_in)| {
+            let chat_ready = chat_bin.is_some();
             let mut row = serde_json::Map::new();
             row.insert("id".into(), json!(kind.as_str()));
             row.insert("name".into(), json!(kind.product_name()));
@@ -1355,7 +1356,16 @@ pub(crate) async fn list_agents(
                 "chat_setup_required".into(),
                 json!(kind.chat_capable() && detection.path.is_ok() && !chat_ready),
             );
-            row.insert("view_switchable".into(), json!(kind.native_chat_controls()));
+            // Antigravity's answer depends on which server chat runs; the
+            // others' is the agent's own, chat set up or not.
+            let view_switchable = match &chat_bin {
+                Some(chat) => kind.shares_conversations(chat),
+                None => {
+                    kind != AgentKind::Antigravity
+                        && kind.shares_conversations(Path::new(kind.path_bin()))
+                }
+            };
+            row.insert("view_switchable".into(), json!(view_switchable));
             // Whether this agent can spawn as a structured chat session
             // (claude stream-json / codex app-server drivers).
             row.insert(
@@ -1433,10 +1443,13 @@ pub(crate) fn safe_model_arg(s: &str) -> bool {
 
 /// Argv for an agent session. Claude gets the hook-injecting `--settings`
 /// (which also carries the scheme theme) plus `--model`/`--resume` when
-/// given; codex gets `-c tui.theme=<name>` when a theme should be injected
-/// (verified against codex 0.142.5 — see `runtimes`); gemini/agy spawn
-/// their TUIs plain. This flag-shaped builder accepts `resume` only for
-/// Claude; Codex's `resume` subcommand uses [`build_agent_resume_command`].
+/// given; agy gets its own session `--settings` (the statusLine that reports
+/// its conversation id, `agents::write_agy_settings`) and resumes with
+/// `--conversation <id>` (present from 1.2.16; `-r`/`--resume` are 1.5
+/// aliases); codex gets `-c tui.theme=<name>` when a theme should be
+/// injected (verified against codex 0.142.5 — see `runtimes`); gemini and
+/// the other TUIs spawn plain. Codex's `resume` subcommand uses
+/// [`build_agent_resume_command`].
 pub(crate) fn build_agent_command(
     kind: AgentKind,
     bin: &Path,
@@ -1446,12 +1459,12 @@ pub(crate) fn build_agent_command(
     codex_theme: Option<&str>,
 ) -> Vec<String> {
     debug_assert!(
-        resume.is_none() || kind == AgentKind::Claude,
-        "this builder accepts resume only for claude"
+        resume.is_none() || matches!(kind, AgentKind::Claude | AgentKind::Antigravity),
+        "this builder resumes only claude and agy"
     );
     debug_assert!(
-        settings.is_none() || kind == AgentKind::Claude,
-        "hook settings are claude-only"
+        settings.is_none() || matches!(kind, AgentKind::Claude | AgentKind::Antigravity),
+        "session settings are claude's and agy's"
     );
     debug_assert!(
         codex_theme.is_none() || kind == AgentKind::Codex,
@@ -1471,7 +1484,14 @@ pub(crate) fn build_agent_command(
         cmd.push(model.to_string());
     }
     if let Some(resume) = resume {
-        cmd.push("--resume".to_string());
+        cmd.push(
+            if kind == AgentKind::Antigravity {
+                "--conversation"
+            } else {
+                "--resume"
+            }
+            .to_string(),
+        );
         cmd.push(resume.to_string());
     }
     cmd
@@ -2228,24 +2248,8 @@ pub(crate) async fn chat_executable(
     if kind != AgentKind::Antigravity {
         return Ok(terminal.to_path_buf());
     }
-    let explicit = crate::lock(&state.settings)
-        .map_cached()
-        .get("agents.agy.chatPath")
-        .and_then(|v| v.as_str())
-        .filter(|p| !p.trim().is_empty())
-        .map(str::to_owned);
-    if let Some(path) = explicit.map(PathBuf::from) {
-        anyhow::ensure!(
-            is_executable(&path),
-            "Antigravity chat executable is not runnable"
-        );
-        return canonical(path).await;
-    }
-    if version.is_some_and(|v| {
-        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
-    }) && is_executable(terminal)
-    {
-        return Ok(tokio::fs::canonicalize(terminal).await?);
+    if let Some(path) = agy_chat_choice(state, terminal, version).await? {
+        return Ok(path);
     }
     if let Some(path) = managed_fallback(
         "agy-acp",
@@ -2267,6 +2271,56 @@ pub(crate) async fn chat_executable(
 /// prefix, which some programs read back from their own argv[0].
 async fn canonical(path: PathBuf) -> anyhow::Result<PathBuf> {
     Ok(tokio::task::spawn_blocking(move || chimaera_core::paths::canonicalize(&path)).await??)
+}
+
+/// The Antigravity chat executable chosen without a fallback search: an
+/// explicit `agents.agy.chatPath`, else the terminal agy from
+/// `AGY_CLI_CHAT_MIN`. `None` leaves [`chat_executable`] to the standalone
+/// server's fallbacks (which may start a login shell).
+async fn agy_chat_choice(
+    state: &AppState,
+    terminal: &Path,
+    version: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let explicit = crate::lock(&state.settings)
+        .map_cached()
+        .get("agents.agy.chatPath")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .map(str::to_owned);
+    if let Some(path) = explicit.map(PathBuf::from) {
+        anyhow::ensure!(
+            is_executable(&path),
+            "Antigravity chat executable is not runnable"
+        );
+        return Ok(Some(canonical(path).await?));
+    }
+    if version.is_some_and(|v| {
+        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
+    }) && is_executable(terminal)
+    {
+        return Ok(Some(canonical(terminal.to_path_buf()).await?));
+    }
+    Ok(None)
+}
+
+/// Whether a chat of `kind` started now would share the terminal's
+/// conversation store (`AgentKind::shares_conversations`), judged without
+/// the fallback search: every fallback is the standalone Antigravity
+/// server, which never does. What a terminal session's row offers.
+pub(crate) async fn chat_shares_conversations(
+    state: &AppState,
+    kind: AgentKind,
+    terminal: &Path,
+    version: Option<&str>,
+) -> bool {
+    if kind != AgentKind::Antigravity {
+        return kind.shares_conversations(terminal);
+    }
+    matches!(
+        agy_chat_choice(state, terminal, version).await,
+        Ok(Some(chat)) if kind.shares_conversations(&chat)
+    )
 }
 
 pub(crate) fn build_acp_chat_command(kind: AgentKind, bin: &Path) -> Vec<String> {
@@ -2667,6 +2721,44 @@ mod tests {
                 "5e0d64b2-abcd-abcd-abcd-000000000000",
                 "--mcp-config",
                 "/run/m.json",
+            ]
+        );
+    }
+
+    /// agy resumes a terminal with `--conversation <id>` (in agy since
+    /// 1.2.16) and takes its session settings like claude, by `--settings`;
+    /// the switch-to-terminal path reuses the same builder.
+    #[cfg(not(windows))]
+    #[test]
+    fn agy_terminal_resumes_by_conversation_id() {
+        let fresh = build_agent_command(
+            AgentKind::Antigravity,
+            Path::new("/m/bin/agy"),
+            Some(Path::new("/run/s.json")),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(fresh, ["/m/bin/agy", "--settings", "/run/s.json"]);
+        let resumed = build_agent_resume_command(
+            AgentKind::Antigravity,
+            Path::new("/m/bin/agy"),
+            Some(Path::new("/run/s.json")),
+            None,
+            Some("1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            resumed,
+            [
+                "/m/bin/agy",
+                "--settings",
+                "/run/s.json",
+                "--conversation",
+                "1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10",
             ]
         );
     }

@@ -1,11 +1,33 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({ api: vi.fn() }));
+vi.mock("../net/api", () => ({
+  api: mocks.api,
+  ApiError: class extends Error {
+    constructor(
+      public status: number,
+      message: string,
+    ) {
+      super(message);
+    }
+  },
+}));
+
 import type { WorkspacePlugin } from "./store";
 import {
   actionsFor,
+  aboutMegabytes,
   claimsFor,
   downloadWords,
+  fetchTools,
   fileActionTarget,
+  groupTools,
+  installTitle,
+  installTool,
   progressWords,
+  removeTool,
+  toolKey,
+  toolStates,
   EMPTY_PLATFORM,
   matchesPattern,
   normalizePlatform,
@@ -279,5 +301,140 @@ describe("a file action's open", () => {
     expect(c?.kind.match).toEqual([]);
     expect(viewClaim(all, "latex", "board")).toBeNull();
     expect(viewClaim(all, "off", "doc")).toBeNull();
+  });
+});
+
+describe("data packs (API 0.6)", () => {
+  const card = normalizePlatform({
+    tools: [
+      { id: "tinytex", name: "TeX Live", version: "2026.09", programs: ["latexmk"], download: { host: "github.com", size: 1 } },
+      {
+        id: "icons",
+        name: "Icon packs",
+        kind: "data",
+        version: "",
+        programs: [],
+        download: null,
+        future: true,
+        packs: [
+          { id: "lucide", name: "Lucide", version: "1.83.0", download: { host: "example.org", size: 786022 } },
+          { id: "tabler", name: "Tabler", version: "3.31.0", download: { host: "example.org", size: 2_200_000 }, extra: 1 },
+          { id: "broken", name: "No version" },
+          { id: "lucide", name: "Again", version: "1" },
+        ],
+      },
+      { id: "empty", name: "No packs", kind: "data", version: "", packs: [{ name: "x" }] },
+      { id: "later", name: "A kind from a newer daemon", kind: "fonts", version: "1.0" },
+    ],
+  });
+
+  it("keeps a data tool's well-formed packs and drops what it can't read", () => {
+    expect(card.tools.map((t) => [t.id, t.kind])).toEqual([
+      ["tinytex", "programs"],
+      ["icons", "data"],
+    ]);
+    const icons = card.tools[1];
+    expect(icons.packs.map((p) => p.id)).toEqual(["lucide", "tabler"]);
+    expect(icons.download).toBeNull();
+    expect(icons.version).toBe("");
+    expect(card.tools[0].packs).toEqual([]);
+  });
+
+  it("a data tool's line names each pack, never a missing build", () => {
+    const line = downloadWords(card.tools[1]);
+    expect(line).toBe("Icon packs: Lucide 1.83.0 · 768\u00a0KB from example.org; Tabler 3.31.0 · 2.1\u00a0MB from example.org");
+    expect(line).not.toMatch(/no build/);
+  });
+
+  const lucide = {
+    tool: "icons",
+    pack: "lucide",
+    kind: "data",
+    name: "Lucide",
+    tool_name: "Icon packs",
+    version: "1.83.0",
+    programs: [],
+    installing: false,
+    progress: null,
+    installed: null,
+    current: false,
+    download: { host: "example.org", size: 786022 },
+  };
+
+  it("reads one row per pack; an older daemon's rows read as program tools", () => {
+    const rows = toolStates([
+      { tool: "tinytex", name: "TeX Live", version: "2026.09", programs: ["latexmk"], installed: null, download: null },
+      { ...lucide, unknown_field: [1, 2] },
+      { ...lucide, pack: "tabler", name: "Tabler", installed: { version: "3.30.0", bytes: 10, installed_ms: 1 } },
+      { ...lucide, pack: null },
+      { ...lucide, pack: "" },
+      { ...lucide, kind: "fonts" },
+      { ...lucide, name: "Lucide again" },
+    ]);
+    expect(rows.map((r) => [r.tool, r.pack, r.kind, r.name, r.toolName])).toEqual([
+      ["tinytex", null, "programs", "TeX Live", "TeX Live"],
+      ["icons", "lucide", "data", "Lucide", "Icon packs"],
+      ["icons", "tabler", "data", "Tabler", "Icon packs"],
+    ]);
+    expect(rows[2].installed?.version).toBe("3.30.0");
+    expect(toolKey(rows[1])).not.toBe(toolKey(rows[2]));
+    expect(toolKey(rows[0])).toBe("tinytex");
+    // A program row keeps its programs; a pack row has none.
+    expect(rows[0].programs).toEqual(["latexmk"]);
+    expect(toolStates([{ ...lucide, programs: ["x"] }])[0].programs).toEqual([]);
+    // No tool name: the tool's id stands in.
+    expect(toolStates([{ ...lucide, tool_name: undefined }])[0].toolName).toBe("icons");
+  });
+
+  it("groups a data tool's packs under its name only when it has more than one", () => {
+    const one = groupTools(toolStates([{ tool: "a", name: "A", version: "1" }, lucide]));
+    expect(one.map((g) => [g.title, g.rows.length])).toEqual([
+      [null, 1],
+      [null, 1],
+    ]);
+    const many = groupTools(
+      toolStates([lucide, { tool: "a", name: "A", version: "1" }, { ...lucide, pack: "tabler", name: "Tabler" }]),
+    );
+    expect(many.map((g) => [g.title, g.rows.map((r) => r.pack ?? r.tool)])).toEqual([
+      ["Icon packs", ["lucide", "tabler"]],
+      [null, ["a"]],
+    ]);
+    expect(new Set(many.map((g) => g.key)).size).toBe(many.length);
+  });
+
+  it("the install tooltip says what happens, in plain words", () => {
+    const [pack] = toolStates([lucide]);
+    const title = installTitle(pack, "PowerPoint");
+    expect(title).toBe(
+      "Downloads Lucide 1.83.0 from example.org (about 1\u00a0MB), checks it and keeps it in PowerPoint's own folder. It is only read, never run.",
+    );
+    expect(title).not.toMatch(/sha|manifest|artifact/i);
+    expect(aboutMegabytes(1)).toBe("about 1\u00a0MB");
+    expect(aboutMegabytes(5 * 1024 * 1024 + 1)).toBe("about 6\u00a0MB");
+    const [program] = toolStates([{ tool: "tinytex", name: "TeX Live", version: "2026.09", download: { host: "github.com" } }]);
+    expect(installTitle(program, "LaTeX")).toMatch(/^Downloads TeX Live 2026\.09, checks it/);
+  });
+
+  it("installs and removes a pack by name through its own routes", async () => {
+    const calls: [string, string][] = [];
+    mocks.api.mockReset();
+    mocks.api.mockImplementation(async (path: string, init?: RequestInit) => {
+      calls.push([init?.method ?? "GET", path]);
+      return path.endsWith("/tools") && (init?.method ?? "GET") === "GET" ? Response.json({ tools: [lucide] }) : Response.json({});
+    });
+    await installTool("pptx", "icons", "lucide");
+    await removeTool("pptx", "icons", "lucide");
+    await installTool("latex", "tinytex");
+    await removeTool("latex", "tinytex");
+    await installTool("a b", "t/x", "p q");
+    expect((await fetchTools("pptx")).map((t) => t.pack)).toEqual(["lucide"]);
+    expect(calls).toEqual([
+      ["POST", "/plugins/pptx/tools/icons/packs/lucide/install"],
+      ["DELETE", "/plugins/pptx/tools/icons/packs/lucide"],
+      ["POST", "/plugins/latex/tools/tinytex/install"],
+      ["DELETE", "/plugins/latex/tools/tinytex"],
+      ["POST", "/plugins/a%20b/tools/t%2Fx/packs/p%20q/install"],
+      ["GET", "/plugins/pptx/tools"],
+    ]);
   });
 });

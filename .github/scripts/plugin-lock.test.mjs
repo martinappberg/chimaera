@@ -15,10 +15,12 @@ import {
   capabilityChange,
   caps,
   capsFailure,
+  checkDownloads,
   code,
   commandMessage,
   docsMayChangeLine,
   docsUnaffectedLine,
+  downloadWords,
   ghEnv,
   LOCK_PATH,
   lockDocs,
@@ -210,7 +212,7 @@ test("the daemon's answer is validated strictly; anything else fails closed", ()
   const unreadable = factsOf({ pinned: null });
   assert.deepEqual(bumpFacts(JSON.stringify(unreadable)), unreadable);
   const withDownload = factsOf({
-    release: { downloads: [{ tool: "tinytex", platform: "linux-x86_64", url: "https://example.org/t.tar.gz", sha256: "c".repeat(64), size: 1000 }] },
+    release: { downloads: [{ tool: "tinytex", pack: null, platform: "linux-x86_64", url: "https://example.org/t.tar.gz", sha256: "c".repeat(64), size: 1000 }] },
   });
   assert.deepEqual(bumpFacts(JSON.stringify(withDownload)), withDownload);
   const bad = [
@@ -223,7 +225,8 @@ test("the daemon's answer is validated strictly; anything else fails closed", ()
     ["an extra key on a side", JSON.stringify({ ...ok, release: { ...ok.release, words: [] } }), /release has keys/],
     ["a line without privileged", JSON.stringify({ ...ok, added: [{ text: "x" }] }), /added\[0\] has keys/],
     ["a download without size", JSON.stringify({ ...ok, release: { ...ok.release, downloads: [{ tool: "t", platform: "p", url: "u", sha256: "s" }] } }), /downloads\[0\] has keys/],
-    ["a download size of 0", JSON.stringify({ ...ok, release: { ...ok.release, downloads: [{ tool: "t", platform: "p", url: "u", sha256: "s", size: 0 }] } }), /size is not a positive integer/],
+    ["a download without pack", JSON.stringify({ ...ok, release: { ...ok.release, downloads: [{ tool: "t", platform: "p", url: "u", sha256: "s", size: 1 }] } }), /downloads\[0\] has keys/],
+    ["a download size of 0", JSON.stringify({ ...ok, release: { ...ok.release, downloads: [{ tool: "t", pack: null, platform: "p", url: "u", sha256: "s", size: 0 }] } }), /size is not a positive integer/],
     ["an unreadable pin that compares as same", JSON.stringify({ ...unreadable, same_behaviour: true }), /compares as nothing/],
     ["a pin and an error", JSON.stringify({ ...ok, pinned_error: "x" }), /pinned_error with a pinned manifest/],
     ["a list as the answer", "[]", /not an object/],
@@ -377,7 +380,7 @@ test("a bump that adds a tool waits, carries the new caps, and says what it adds
 // `[access] writes` (plugin API 0.5) is a sandboxed capability: the tier
 // stays, so only the digest and the manifest comparison stand between a
 // release that starts changing the user's documents and an unreviewed merge.
-const WRITES = LINE("Changes *.pptx files in this workspace, never over a newer version on disk");
+const WRITES = LINE("Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links");
 
 test("a bump that adds a write permission never merges by itself, and names the Can line", () => {
   const facts = factsOf({ release: { caps: CAPS_B, can: [...side().can, WRITES] }, same: false, added: [WRITES] });
@@ -387,7 +390,7 @@ test("a bump that adds a write permission never merges by itself, and names the 
   assert.equal(bump.why, "its manifest changes more than its words; its capability digest is not the approved one: it may ask for more");
   const { body, automerge } = pullRequest([bump]);
   assert.equal(automerge, false);
-  assert.match(body, /- Tier: sandboxed \(unchanged\)\n- `caps`: `a{12}` → `b{12}`\n- Adds:\n  - ` Changes \*\.pptx files in this workspace, never over a newer version on disk `\n/);
+  assert.match(body, /- Tier: sandboxed \(unchanged\)\n- `caps`: `a{12}` → `b{12}`\n- Adds:\n  - ` Changes \*\.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links `\n/);
   assert.doesNotMatch(body, /\*\*privileged\*\* ` Changes/);
   assert.match(body, /no auto-merge/);
   // Each condition alone holds it: a digest that grew, even were the
@@ -828,7 +831,7 @@ test("with the real CLI: the reproductions wait, words-only merges", { skip: CHI
   const attack = await caps(CHIMAERA_BIN, Buffer.from(cases[3][2]), Buffer.from(pinnedTool));
   assert.equal(attack.release.caps, attack.pinned.caps);
   assert.equal(attack.release.tier, "privileged");
-  assert.deepEqual(attack.release.downloads, [{ tool: "tinytex", platform: "linux-x86_64", url: "https://example.org/t.tar.gz", sha256: "a".repeat(64), size: 1000 }]);
+  assert.deepEqual(attack.release.downloads, [{ tool: "tinytex", pack: null, platform: "linux-x86_64", url: "https://example.org/t.tar.gz", sha256: "a".repeat(64), size: 1000 }]);
   // Words only: may merge (privileged needs its provenance).
   const words = pinnedTool.replace('version = "0.1.0"', 'version = "0.1.1"').replace('summary = "Notes."', 'summary = "Other words."');
   const ok = await caps(CHIMAERA_BIN, Buffer.from(words), Buffer.from(pinnedTool));
@@ -853,11 +856,11 @@ test("with the real CLI: a release that starts writing documents waits and says 
   assert.equal(facts.same_behaviour, false);
   assert.equal(facts.release.tier, "sandboxed");
   assert.notEqual(facts.release.caps, facts.pinned.caps);
-  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.potx files in this workspace, never over a newer version on disk")]);
+  assert.deepEqual(facts.added, [LINE("Changes decks/**/*.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links")]);
   assert.deepEqual(facts.dropped, []);
   const bump = bumpOf(facts);
   assert.equal(bump.automerge, false);
-  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.potx files in this workspace, never over a newer version on disk `\n/);
+  assert.match(pullRequest([bump]).body, /- Adds:\n  - ` Changes decks\/\*\*\/\*\.potx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links `\n/);
   // From no writes at all: the same.
   const from = await caps(CHIMAERA_BIN, Buffer.from(pinned), Buffer.from(writer("").replace('writes = []\n', "")));
   assert.equal(from.same_behaviour, false);
@@ -873,6 +876,124 @@ test("with the real CLI: a release that starts writing documents waits and says 
   await assert.rejects(caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx"').replace('api = "0.5"', 'api = "0.4"')), Buffer.from(pinned)), /doesn't read as a manifest/);
   // Word and Excel kinds can't be written yet (their holds aren't detected): refused too.
   await assert.rejects(caps(CHIMAERA_BIN, Buffer.from(writer('"*.pptx", "*.docx"', "0.1.1")), Buffer.from(pinned)), /doesn't read as a manifest/);
+});
+
+// --- Data packs (plugin API 0.6): one archive for every platform, fetched
+// once and checked like a program's download.
+
+const PACK_SHA = "c".repeat(64);
+const pack = (over = {}) => ({ tool: "icons", pack: "lucide", platform: "any", url: "https://example.org/packs/lucide-1.83.0.zip", sha256: PACK_SHA, size: 786022, ...over });
+const program = (over = {}) => ({ tool: "tinytex", pack: null, platform: "linux-x86_64", url: "https://example.org/t.tar.gz", sha256: "d".repeat(64), size: 1000, ...over });
+
+test("a data pack's row is accepted; a row between a program and a pack is a malformed answer", () => {
+  const withPack = factsOf({ release: { downloads: [program(), pack(), pack({ pack: "tabler", url: "https://example.org/packs/tabler.zip" })] } });
+  assert.deepEqual(bumpFacts(JSON.stringify(withPack)), withPack);
+  const answer = (row) => JSON.stringify(factsOf({ release: { downloads: [row] } }));
+  const bad = [
+    ["every platform, no pack", program({ platform: "any" }), /downloads\[0\] is for every platform but names no pack/],
+    ["a pack for one platform", pack({ platform: "linux-x86_64" }), /is pack "lucide" for "linux-x86_64", not every platform/],
+    ["a pack for an empty platform", pack({ platform: "" }), /not every platform/],
+    ["an empty pack id", pack({ pack: "" }), /pack is empty/],
+    ["a pack id that isn't a string", pack({ pack: 1 }), /pack is not a string/],
+    ["a pack row without its pack key", (({ pack: _, ...rest }) => rest)(pack()), /downloads\[0\] has keys/],
+    ["a pack with an extra key", pack({ unpack: "zip" }), /downloads\[0\] has keys/],
+  ];
+  for (const [what, row, why] of bad) assert.throws(() => bumpFacts(answer(row)), why, what);
+  // The same pack twice would be fetched twice under one name.
+  assert.throws(() => bumpFacts(JSON.stringify(factsOf({ release: { downloads: [pack(), pack()] } }))), /release\.downloads\[1\] repeats pack "lucide" of tool "icons"/);
+  // The pinned side is held to the same rules.
+  assert.throws(() => bumpFacts(JSON.stringify(factsOf({ pinned: { downloads: [pack({ platform: "macos-aarch64" })] } }))), /pinned\.downloads\[0\] is pack/);
+});
+
+test("download rows in words name the pack and every platform", () => {
+  assert.equal(downloadWords(program()), "tool tinytex for linux-x86_64");
+  assert.equal(downloadWords(pack()), "tool icons pack lucide for every platform");
+});
+
+/** A download stand-in: url → bytes; records every fetch and its cap. */
+function fakeFetch(files) {
+  const calls = [];
+  const fetchSha = async (url, max) => {
+    calls.push({ url, max });
+    const bytes = files[url];
+    if (bytes === undefined) throw new Error(`${url}: HTTP 404`);
+    if (bytes.length > max) throw new Error(`${url}: over ${max} bytes`);
+    return { sha256: sha(bytes), bytes: bytes.length };
+  };
+  return { fetchSha, calls };
+}
+
+test("a release with a data pack: each download fetched once and its sha256 and size checked", async () => {
+  const zip = Buffer.from("PK lucide icons");
+  const tar = Buffer.from("tinytex");
+  const rows = [
+    program({ url: "https://example.org/t.tar.gz", sha256: sha(tar), size: tar.length }),
+    pack({ sha256: sha(zip).toUpperCase(), size: zip.length }),
+  ];
+  const facts = bumpFacts(JSON.stringify(factsOf({ release: { downloads: rows } })));
+  const net = fakeFetch({ [rows[0].url]: tar, [rows[1].url]: zip });
+  const logs = [];
+  assert.equal(await checkDownloads(facts.release.downloads, { fetchSha: net.fetchSha, log: (l) => logs.push(l), prefix: "notes v0.1.1: " }), 2);
+  assert.deepEqual(net.calls, [{ url: rows[0].url, max: tar.length }, { url: rows[1].url, max: zip.length }], "one fetch per row, the pack's not per platform");
+  assert.deepEqual(logs, [`notes v0.1.1: tool tinytex for linux-x86_64 checked (${tar.length} bytes)`, `notes v0.1.1: tool icons pack lucide for every platform checked (${zip.length} bytes)`]);
+  // What fails the bump, each named in words.
+  const fails = [
+    ["another file under the pack's url", pack({ sha256: "0".repeat(64), size: zip.length }), /: tool icons pack lucide for every platform: https:\/\/example\.org\/packs\/lucide-1\.83\.0\.zip is not the file its sha256 names$/],
+    ["a pack smaller than it says", pack({ sha256: sha(zip), size: zip.length + 1 }), new RegExp(`: tool icons pack lucide for every platform: .* is ${zip.length} bytes, the manifest says ${zip.length + 1}$`)],
+    ["a pack larger than it says", pack({ sha256: sha(zip), size: zip.length - 1 }), /over \d+ bytes/],
+    ["a program larger than it says", program({ url: "https://example.org/t.tar.gz", sha256: sha(tar), size: tar.length - 1 }), /over \d+ bytes/],
+    ["a pack over the daemon's pack cap", pack({ sha256: sha(zip), size: 512 * 1024 * 1024 + 1 }), /: tool icons pack lucide for every platform says 536870913 bytes, over the daemon's 536870912$/],
+    ["a pack over http", pack({ url: "http://example.org/packs/lucide-1.83.0.zip" }), /: tool icons pack lucide for every platform has no https url$/],
+    ["a pack without a sha256", pack({ sha256: "x" }), /: tool icons pack lucide for every platform has no sha256$/],
+    ["a pack that isn't there", pack({ url: "https://example.org/gone.zip" }), /HTTP 404/],
+  ];
+  for (const [what, row, why] of fails) {
+    await assert.rejects(checkDownloads([row], { fetchSha: net.fetchSha, log: () => {} }), why, what);
+  }
+  // A program's size stays the cap it always was: a smaller file passes.
+  const roomy = program({ url: "https://example.org/t.tar.gz", sha256: sha(tar), size: tar.length + 5 });
+  assert.equal(await checkDownloads([roomy], { fetchSha: net.fetchSha, log: () => {} }), 1);
+});
+
+test("a bump that only changes a pack's sha256 is not words-only, and waits for a person", () => {
+  // The daemon's verdict: the pack's sha256 is in its capability atom and in
+  // the manifest comparison, so both move. The script follows the answer.
+  const pinned = { tier: "privileged", caps: CAPS_A, can: [LINE("Downloads the Lucide data pack 1.83.0 (about 1 MB from example.org) when you ask, into its own folder; it is only read, never run", true)], downloads: [pack()] };
+  const facts = factsOf({ pinned, release: { ...pinned, caps: CAPS_B, downloads: [pack({ sha256: "e".repeat(64) })] }, same: false });
+  const bump = bumpOf(facts, { provenance: VERIFIED });
+  assert.equal(bump.automerge, false);
+  assert.equal(bump.why, "its manifest changes more than its words; its capability digest is not the approved one: it may ask for more");
+  const { body, automerge } = pullRequest([bump]);
+  assert.equal(automerge, false);
+  assert.match(body, /- The Can lines read the same; an atom's detail changed \(a download's sha256, say\)\./);
+  assert.match(body, /no auto-merge/);
+  // Even were the digest to stay, the daemon's "not the same" alone holds it.
+  assert.deepEqual(review(entryOf(facts), { ...facts, release: { ...facts.release, caps: CAPS_A } }, VERIFIED), {
+    automerge: false,
+    why: "its manifest changes more than its words",
+  });
+});
+
+test("with the real CLI: a data pack reads as one row for every platform, privileged, and a changed sha256 waits", { skip: CHIMAERA_BIN === "" && "CHIMAERA_BIN is not set" }, async () => {
+  const data = (sha256, version = "0.1.0") =>
+    `id = "notes"\nname = "Notes"\nversion = "${version}"\nsummary = "Notes."\napi = "0.6"\n` +
+    `[access]\nfiles = "read"\n` +
+    `[[tools]]\nid = "icons"\nname = "Icon packs"\nkind = "data"\nhome = "https://example.org/packs"\n` +
+    `[[tools.packs]]\nid = "lucide"\nname = "Lucide"\nversion = "1.83.0"\nplatform = "any"\nurl = "https://example.org/packs/lucide-1.83.0.zip"\nsha256 = "${sha256}"\nsize = 786022\nunpack = "zip"\n` +
+    `[release]\ngithub = "o/notes"\n`;
+  const pinned = data("a".repeat(64));
+  const words = await caps(CHIMAERA_BIN, Buffer.from(data("a".repeat(64), "0.1.1").replace('summary = "Notes."', 'summary = "Other words."')), Buffer.from(pinned));
+  assert.equal(words.release.tier, "privileged");
+  assert.deepEqual(words.release.downloads, [{ tool: "icons", pack: "lucide", platform: "any", url: "https://example.org/packs/lucide-1.83.0.zip", sha256: "a".repeat(64), size: 786022 }]);
+  assert.ok(words.release.can.some((l) => l.privileged && l.text === "Downloads the Lucide data pack 1.83.0 (about 1 MB from example.org) when you ask, into its own folder; it is only read, never run"));
+  assert.equal(words.same_behaviour, true);
+  assert.deepEqual(review(entryOf(words), words, VERIFIED), { automerge: true, why: null });
+  const resha = await caps(CHIMAERA_BIN, Buffer.from(data("b".repeat(64), "0.1.1")), Buffer.from(pinned));
+  assert.equal(resha.same_behaviour, false);
+  assert.notEqual(resha.release.caps, resha.pinned.caps);
+  const got = review(entryOf(resha), resha, VERIFIED);
+  assert.equal(got.automerge, false);
+  assert.match(got.why, /its manifest changes more than its words/);
 });
 
 test("md and code: release text as plain markdown and as a literal span", () => {

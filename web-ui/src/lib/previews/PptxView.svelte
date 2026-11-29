@@ -39,25 +39,36 @@
    * own show and follows this one (and this one it) by slide part and build.
    * A click in the show advances, except on a link the slide made
    * navigable or while text is being selected.
+   *
+   * The timeline rail (`PptxTimeline.svelte`, the bar's timeline switch,
+   * offered when the deck has any animation or transition; browsing and
+   * editing only): the slide's transition and each click's effects,
+   * read-only. A row outlines its target on the stage and, clicked, shows
+   * the slide after its click (in edit mode it selects the shape). Each
+   * thumbnail is marked for a transition and for builds (`PptxSlideMarks`).
    */
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
-  import { materializeSlideNodes, renderSlide } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { loadDeck, loadNotes, type Deck } from "./pptxDeck";
+  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
   import { syncName } from "./show/showSync";
   import PresenterView from "./show/PresenterView.svelte";
   import ClickDots from "./show/ClickDots.svelte";
   import { copyTabToWindow } from "../plugins/platform";
-  import { pruneTagged, tagSlide, type TaggedSlide } from "./pptxTag";
+  import type { TaggedSlide } from "./pptxTag";
+  import { drawSlide } from "./pptxDraw";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
-  import { slidePalette, SlideTimings, StageMotion, type Timed } from "./pptxStage.svelte";
+  import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
-  import { sanitizeRendered } from "./officeSafety";
+  import PptxTimeline from "./PptxTimeline.svelte";
+  import PptxSlideMarks from "./PptxSlideMarks.svelte";
+  import { DeckMarks, marksTitle, shapeIndex, type RailShape } from "./pptxTimelineRows";
+  import { markBox, targetElements, type MarkBox } from "./pptxTimelineMark";
+  import type { Target } from "./pptxTiming";
   import { revealRequest, takeReveal } from "../shared/reveal";
   import { activateUrl } from "../shared/urlOpen";
   import { getActiveWorkspaceId, isRemoteHost } from "../net/api";
@@ -108,11 +119,22 @@
   let showNotes = $state(true);
   let hasNotes = $state(false);
   let nodeErrors = $state(0);
-  let pendingSlide: number | null = null;
+  /** Where a reference lands: a slide by place (0-based) or by the deck's
+   *  own id, the click it stands at, the box it outlines. */
+  interface Landing {
+    slide?: number;
+    slideId?: number;
+    click?: number;
+    region?: Region & { percent?: boolean };
+  }
+  /** A landing that arrived before the deck was read (or, with only a
+   *  place, the slide a re-read keeps). */
+  let pendingLanding: Landing | null = null;
   /** Bumped when a new deck lands, so the mount effects start over. */
   let deckGen = $state(0);
   /** The view's root: what a show window copies (its pane's tab). */
   let viewEl = $state<HTMLDivElement | null>(null);
+  let viewW = $state(0);
 
   /** Two windows on this file keep step on this channel. */
   const wsId = getActiveWorkspaceId() ?? "";
@@ -188,7 +210,7 @@
         if (!how.heard) stopPlaying();
         return;
       }
-      motion.moved(to, how, show.mode === "present", reducedMotion(), performance.now());
+      motion.moved(from, to, how, show.mode === "present", reducedMotion(), performance.now());
       if (to.slide === from.slide) return;
       clearPick();
       if (show.mode === "browse") asDrawn = true;
@@ -281,6 +303,8 @@
   });
 
   function applyVersion({ d, bytes }: { d: Deck; bytes: ArrayBuffer }, still: () => boolean): void {
+      // A click or transition playing on the slides about to go lands first.
+      stopPlaying();
       disposeAll();
       revokeMedia();
       clearMasks();
@@ -298,10 +322,9 @@
       hasNotes = false;
       // A re-read mid-show stays on the same slide part (both windows do),
       // the build held to the slide's clicks.
-      const want = pendingSlide;
-      pendingSlide = null;
-      if (want !== null) go(want);
-      else show.relocate();
+      const want = pendingLanding;
+      pendingLanding = null;
+      if (want === null || !land(want)) show.relocate();
       void loadNotes(bytes, d).then(
         (any) => {
           if (still()) hasNotes = any;
@@ -320,7 +343,12 @@
         });
   }
 
-  $effect(() => () => disposeAll());
+  // What is playing lands before its slides go (a landing on disposed
+  // slides is safe, but this order needs no such luck).
+  $effect(() => () => {
+    stopPlaying();
+    disposeAll();
+  });
 
   const count = $derived(deck?.presentation.slides.length ?? 0);
   const w = $derived(deck?.presentation.width ?? 960);
@@ -328,47 +356,28 @@
 
   // --- rendering ------------------------------------------------------------------
 
-  /** Draw slide `i`. `tag`: a stage slide, whose shapes builds act on. */
+  /** Draw slide `i` (`pptxDraw.ts`: the one pipeline, sanitized). `tag`: a
+   *  stage slide, whose shapes builds act on. */
   function render(i: number, tag = false): SlideHandle | null {
     const d = deck;
     if (d === null) return null;
-    const slide = d.presentation.slides[i];
-    if (slide === undefined) return null;
-    let handle: SlideHandle;
-    try {
-      handle = renderSlide(d.presentation, slide, {
-        mediaUrlCache: mediaUrls,
-        pdfjs: false,
-        onNodeError: () => (nodeErrors += 1),
-        onNavigate: (t) => {
-          navigatedAt = performance.now();
-          if (t.slideIndex !== undefined) go(t.slideIndex);
-          else if (t.url !== undefined) activateUrl(t.url);
-        },
-      });
-    } catch {
+    if (d.presentation.slides[i] === undefined) return null;
+    const got = drawSlide(d.presentation, i, {
+      mediaUrlCache: mediaUrls,
+      tag,
+      onNodeError: () => (nodeErrors += 1),
+      onNavigate: (t) => {
+        navigatedAt = performance.now();
+        if (t.slideIndex !== undefined) go(t.slideIndex);
+        else if (t.url !== undefined) activateUrl(t.url);
+      },
+    });
+    if (got === null) {
       nodeErrors += 1;
       return null;
     }
-    // A slide that fails after it was drawn (tagging, sanitizing) is let go
-    // whole: an unsanitized slide must never reach the page.
-    try {
-      // Tagged before sanitizing, which keeps `data-*` but may drop elements.
-      const tagged = tag ? tagSlide(handle.element, slide.nodes) : null;
-      // Defense in depth: the package was stripped of remote targets, and
-      // this makes sure nothing in the laid-out slide still points out.
-      sanitizeRendered([handle.element]);
-      if (tagged !== null) {
-        pruneTagged(handle.element, tagged);
-        stageTags.set(handle.element, tagged);
-      }
-      return handle;
-    } catch {
-      handle.dispose();
-      handle.element.remove();
-      nodeErrors += 1;
-      return null;
-    }
+    if (got.tagged !== null) stageTags.set(got.handle.element, got.tagged);
+    return got.handle;
   }
 
   /** Stage handles by slide index, most recently used last. */
@@ -434,22 +443,46 @@
     return () => clearTimeout(warm);
   });
 
-  // `#slide=N`: on mount and whenever a reveal for this deck arrives.
+  // `#slide=N`, `#slide=id:257`, `&click=K`: on mount and whenever a
+  // reveal for this deck arrives.
   $effect(() => {
     void $revealRequest;
     const req = takeReveal(path);
+    if (req === null) return;
     // A plain line (a check's problem on "slide N", `deck.pptx:3`) is a slide.
-    const slideNo = req?.slide ?? req?.line;
-    if (req === null || slideNo === undefined || !(slideNo >= 1)) return;
-    const i = slideNo - 1;
+    const slideNo = req.slide ?? req.line;
+    if (req.slideId === undefined && !(slideNo >= 1)) return;
+    const to: Landing = req.slideId !== undefined ? { slideId: req.slideId } : { slide: slideNo - 1 };
+    if (req.click !== undefined) to.click = req.click;
+    if (req.region !== undefined) to.region = req.region;
     untrack(() => {
-      revealed = req.region === undefined ? null : { slide: i, region: req.region };
-      // The followed box replaces a pick, even on the slide already shown.
-      if (revealed !== null) clearPick();
-      if (deck === null) pendingSlide = i;
-      else go(i);
+      if (deck === null) pendingLanding = to;
+      else land(to);
     });
   });
+
+  /** Land where a reference points: its slide (by id, wherever it stands
+   *  now), at the click it names (without one, as drawn), its box outlined.
+   *  False when the deck has no such slide: the view stays where it is. */
+  function land(to: Landing): boolean {
+    const d = deck;
+    if (d === null) return false;
+    const i = to.slideId !== undefined ? slideIndex(d, { slideId: to.slideId }) : Math.min(Math.max(0, to.slide ?? 0), count - 1);
+    if (i === null) return false;
+    revealed = to.region === undefined ? null : { slide: i, region: to.region };
+    // The followed box replaces a pick, even on the slide already shown.
+    if (revealed !== null) clearPick();
+    // A click is a state of the slide, shown at once and never played
+    // (the controller holds it to the slide's own clicks); an edit acts on
+    // the slide as drawn.
+    if (to.click !== undefined && !editMode) {
+      show.go({ slide: i, build: to.click });
+      // After the move: arriving on another slide while browsing shows it
+      // as drawn (`arrive`), and this reference asks for a click.
+      asDrawn = false;
+    } else go(i);
+    return true;
+  }
 
   /** Land on slide `i`: in the show at its first state (a jump, as
    *  PowerPoint's), browsing as drawn. */
@@ -508,6 +541,7 @@
 
   function resetTimelines(d: Deck): void {
     timings.reset(d.presentation.slides);
+    deckMarks.reset();
   }
 
   /** Slide `i`'s timing, parsed on first ask. */
@@ -551,6 +585,8 @@
   });
   /** The build on screen, held to the timeline (a re-read deck may have fewer). */
   const buildAt = $derived(build === null ? null : Math.min(build, Math.max(0, (timed?.states.length ?? 1) - 1)));
+  /** How the current slide's transition plays other than PowerPoint's (the bar's note). */
+  const trNote = $derived(transitionNote(timed?.timeline.transition ?? null));
   /** Clicks on the current slide. */
   const clicks = $derived(Math.max(0, (timed?.states.length ?? 1) - 1));
 
@@ -577,13 +613,20 @@
       const want = motion.pass(i, b, showing);
       const tagNow = stageHandles.get(i);
       if (!motion.owns(i, b, showing, editing, gen, tagNow === undefined ? undefined : stageTags.get(tagNow.element))) stopPlaying();
+      // A click onto another slide plays this slide's transition from the
+      // slide it left, which keeps its state until the transition lands.
+      const here = tagNow === undefined ? undefined : stageTags.get(tagNow.element);
+      const plays = t !== null && b === 0 && want?.slide === i && want.build === 0 && want.from.slide !== i && onScreen.shown && here !== undefined && t.states[0] !== undefined && transitionPlays(t.timeline.transition);
+      const left = plays ? stageHandles.get(want.from.slide) : undefined;
+      const leftTagged = left === undefined ? undefined : stageTags.get(left.element);
+      const leaving = motion.playing?.leaving ?? leftTagged;
       let approx = false;
       for (const [j, handle] of stageHandles) {
         const tagged = stageTags.get(handle.element);
         if (tagged === undefined) continue;
         const state = j === i && b !== null && !editing ? t?.states[b] : undefined;
         if (state === undefined) {
-          clearState(tagged);
+          if (tagged !== leaving) clearState(tagged);
           continue;
         }
         if (motion.playing !== null && motion.playing.tagged === tagged) {
@@ -592,9 +635,14 @@
         }
         if (t !== null && b !== null && want?.slide === i && want.build === b && onScreen.shown) {
           const ready = motion.prepared(i, b, gen);
-          const p = playStep(tagged, t.timeline, b, { w, h, states: t.states, palette: paletteOf(i), reduced: reducedMotion(), prepared: ready });
+          const opts = { w, h, states: t.states, palette: paletteOf(i), reduced: reducedMotion(), prepared: ready };
+          const slides = deck?.presentation.slides ?? [];
+          const p =
+            left !== undefined && leftTagged !== undefined
+              ? playArrival({ el: left.element, tagged: leftTagged }, { el: handle.element, tagged }, t, t.timeline.transition?.kind === "morph" ? timings.morph(slides[want.from.slide], slides[i]) : null, opts)
+              : playStep(tagged, t.timeline, b, opts);
           approx = p.approximate;
-          motion.started({ p, slide: i, build: b, tagged, gen }, () => {
+          motion.started({ p, slide: i, build: b, tagged, gen, leaving: left === undefined ? undefined : leftTagged }, () => {
             if (!disposed) {
               motion.animating = false;
               playApprox = p.approximate;
@@ -639,6 +687,7 @@
     const parts = [
       playApprox ? "some builds on this slide are approximate: a shape or paragraph couldn't be matched to what was drawn" : "",
       t === null ? "" : motionNote(t),
+      t === null ? "" : (transitionNote(t.timeline.transition) ?? ""),
     ];
     return parts.filter((p) => p !== "").join(" · ");
   }
@@ -665,6 +714,101 @@
     return () => clearTimeout(timer);
   });
 
+  // --- the timeline rail and the thumbnails' marks -----------------------------------
+  // Read-only, both: what the deck's timing says (`pptxTimelineRows.ts`).
+
+  /** The rail's switch: kept while the view lives, as the notes' and the
+   *  thumbnails' are. */
+  let showTimeline = $state(false);
+  /** Each slide's marks, read a few slides at a time after a deck lands. */
+  const deckMarks = new DeckMarks();
+  let marksGen = $state(0);
+  const MARKS_BUDGET_MS = 6;
+  $effect(() => {
+    void deckGen;
+    void slideGen;
+    if (deck === null || !onScreen.shown) return;
+    let t = setTimeout(function pump() {
+      if (disposed) return;
+      const slides = deck?.presentation.slides ?? [];
+      const more = deckMarks.read(slides, show.at.slide, (i) => timings.peek(slides[i]), MARKS_BUDGET_MS);
+      marksGen += 1;
+      if (more) t = setTimeout(pump, 30);
+    }, 90);
+    return () => clearTimeout(t);
+  });
+  /** Some slide has an animation or a transition: the rail is offered. */
+  const deckAnimated = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deckMarks.animated;
+  });
+  const thumbMarks = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deck?.presentation.slides.map((sl) => deckMarks.of(sl.slidePath)) ?? [];
+  });
+  /** The rail is on screen: never in the show, the presenter's view or a show window. */
+  const railOpen = $derived(showTimeline && deckAnimated && deck !== null && show.mode === "browse" && !show.isShowWindow);
+  /** A pane too narrow for the rail beside the stage has it underneath. */
+  const railStacked = $derived(viewW > 0 && viewW < 620);
+
+  const NO_SHAPES: ReadonlyMap<string, RailShape> = new Map();
+  /** The current slide's shapes by id, for the rail's names (only while it is open). */
+  const railShapes = $derived.by(() => {
+    void slideGen;
+    void deckGen;
+    const d = deck;
+    const sl = railOpen ? d?.presentation.slides[current] : undefined;
+    if (d === null || sl === undefined) return NO_SHAPES;
+    try {
+      materializeSlide(d.presentation, sl);
+    } catch {
+      // Named as far as it parsed.
+    }
+    return shapeIndex(sl.nodes);
+  });
+
+  /** The target a rail row points at, and its outline on the stage: an
+   *  overlay of the view's own, measured after the build is on the slide. */
+  let railHover = $state.raw<Target | null>(null);
+  let railMark = $state.raw<(MarkBox & { tight: boolean }) | null>(null);
+  /** A target is measured once more a moment after it is first pointed at:
+   *  the renderer finishes a slide's text layout late (fonts, autofit). */
+  let railAgain = $state(0);
+  let railMeasured: Target | null = null;
+  $effect(() => {
+    const t = railOpen ? railHover : null;
+    void railAgain;
+    // Whatever moves the target moves its outline: a build, a redraw, the fit.
+    void buildAt;
+    void timed;
+    void scale;
+    void slideGen;
+    void deckGen;
+    void editMode;
+    void holding;
+    void edits.version;
+    const box = boxEl;
+    const i = current;
+    const got =
+      t === null || box === null
+        ? null
+        : untrack(() => {
+            const handle = stageHandles.get(i);
+            return handle === undefined ? null : markBox(targetElements(stageTags.get(handle.element), railShapes.get(t.spid), t), box);
+          });
+    // A paragraph sits between its neighbours: its outline hugs it.
+    railMark = got === null || t === null ? null : { ...got, tight: t.para !== null && !t.bg };
+    if (t === null || t === railMeasured) return;
+    railMeasured = t;
+    const again = setTimeout(() => {
+      if (!disposed) railAgain += 1;
+    }, 300);
+    return () => clearTimeout(again);
+  });
 
   // --- editing ---------------------------------------------------------------------
 
@@ -789,6 +933,8 @@
     const slides = perm.map((k) => d.presentation.slides[k]!);
     slides.forEach((sl, k) => (sl.index = k));
     d.presentation.slides.splice(0, slides.length, ...slides);
+    // The renderer finds a slide's layout by its place in the deck.
+    reindexLayouts(d.presentation);
     const notesSkipped = new Set<number>();
     for (const k of d.notesSkipped) notesSkipped.add(perm.indexOf(k));
     disposeAll();
@@ -817,9 +963,10 @@
       nodesMaterialized: false,
     };
     d.presentation.slides[i] = fresh;
-    timings.replace(old.slidePath, xml);
+    timings.replace(fresh, xml);
+    deckMarks.put(fresh.slidePath, timings.peek(fresh));
     try {
-      materializeSlideNodes(d.presentation, fresh);
+      materializeSlide(d.presentation, fresh);
     } catch {
       nodeErrors += 1;
     }
@@ -871,7 +1018,7 @@
     if (d === null || slide === undefined) return;
     untrack(() => (selectedShape = null));
     try {
-      materializeSlideNodes(d.presentation, slide);
+      materializeSlide(d.presentation, slide);
     } catch {
       // Drawn as far as it goes; the layer shows what parsed.
     }
@@ -905,7 +1052,7 @@
   async function checkLock(): Promise<void> {
     try {
       const listing = await fsList(dirname(path), true);
-      lockedBy = listing.entries.some((e) => e.name === `~$${basename(path)}`);
+      lockedBy = listing.entries.some((e) => isOwnerFile(e.name, basename(path)));
     } catch {
       lockedBy = false;
     }
@@ -1664,7 +1811,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="pptx-view" bind:this={viewEl} onkeydown={onViewKey}>
+<div class="pptx-view" bind:this={viewEl} bind:clientWidth={viewW} onkeydown={onViewKey}>
   <div class="slides-bar">
     {#if deck !== null}
       <button class="bbtn icon" onclick={() => go(current - 1)} disabled={current === 0} title="previous slide (←)" aria-label="previous slide">
@@ -1677,7 +1824,7 @@
       {#if hiddenSlide}<span class="tag" title="this slide is hidden in the slide show">hidden</span>{/if}
       <span
         class="limits"
-        title="drawn in the browser: a click plays its effects (rare ones as a fade), slides change without their transitions, and fonts the deck doesn't embed fall back to this system's{deck.blocked > 0
+        title="drawn in the browser: a click plays its effects and a slide its transition (rare ones as a fade), and fonts the deck doesn't embed fall back to this system's{trNote === null ? '' : `; ${trNote}`}{deck.blocked > 0
           ? `; ${deck.blocked} linked outside ${deck.blocked === 1 ? 'resource was' : 'resources were'} not loaded`
           : ''}{nodeErrors > 0 ? `; ${nodeErrors} ${nodeErrors === 1 ? 'shape' : 'shapes'} couldn't be drawn` : ''}"
         aria-label="rendering limits"
@@ -1740,6 +1887,20 @@
           <button class="bbtn" class:on={showNotes} onclick={() => (showNotes = !showNotes)} title="show or hide the speaker notes">notes</button>
         {/if}
         <button class="bbtn" class:on={showThumbs} onclick={() => (showThumbs = !showThumbs)} title="show or hide the thumbnail strip">thumbnails</button>
+        {#if deckAnimated && !show.isShowWindow}
+          <button
+            class="bbtn icon rail-btn"
+            class:on={showTimeline}
+            onclick={() => (showTimeline = !showTimeline)}
+            aria-label="animation timeline"
+            aria-pressed={showTimeline}
+            title="show or hide the animation timeline: each click's effects and the slide's transition"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+              ><path d="M2.6 2.5v11" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /><path d="M5.4 4.4h4.2M7.6 8h5.8M5.4 11.6h3.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg
+            >
+          </button>
+        {/if}
         <button
           class="bbtn icon area-btn"
           class:on={areaMode}
@@ -1939,6 +2100,19 @@
               style:height="{pick.h * ptScale}px"
             ></div>
           {/if}
+          {#if railMark !== null}
+            {@const pad = railMark.tight ? 1 : 3}
+            <div
+              class="rail-mark"
+              class:tight={railMark.tight}
+              aria-hidden="true"
+              style:left="{railMark.cx - railMark.w / 2 - pad}px"
+              style:top="{railMark.cy - railMark.h / 2 - pad}px"
+              style:width="{railMark.w + 2 * pad}px"
+              style:height="{railMark.h + 2 * pad}px"
+              style:transform={railMark.deg === 0 ? null : `rotate(${railMark.deg}deg)`}
+            ></div>
+          {/if}
           <span class="slide-ref" hidden={editMode}>
             <ReferenceButton pick={slidePick} label="slide {current + 1}" text="slide {current + 1}" />
           </span>
@@ -1971,6 +2145,9 @@
   <div class="strip" class:flush={show.mode === "presenter"} bind:this={stripEl} onscroll={() => stripEl !== null && (stripLeft = stripEl.scrollLeft)}>
     <div class="strip-inner" style:width="{count * (thumbW + THUMB_GAP) - THUMB_GAP}px" style:height="{THUMB_H}px">
       {#each { length: count } as _, i (i)}
+        {@const marks = thumbMarks[i] ?? null}
+        {@const marked = marks === null ? "" : marksTitle(marks)}
+        {@const markedAloud = marks === null ? "" : marksTitle(marks, ", ")}
         <button
           class="thumb"
           class:on={i === current}
@@ -1994,10 +2171,12 @@
             go(i);
             stageEl?.focus();
           }}
-          aria-label="slide {i + 1}"
+          aria-label="slide {i + 1}{markedAloud === '' ? '' : `, ${markedAloud}`}"
+          title={marked === "" ? undefined : marked}
           aria-current={i === current ? "true" : undefined}
         >
           <span class="thumb-slide" style:width="{w}px" style:height="{h}px" style:transform="scale({thumbScale})"></span>
+          {#if marks !== null}<PptxSlideMarks {marks} />{/if}
           <span class="num">{i + 1}</span>
         </button>
       {/each}
@@ -2042,7 +2221,28 @@
       wallClock={show.wallClock}
     />
   {:else}
-    {@render stageView()}
+    <!-- The stage, and the timeline rail beside it (under it in a narrow pane). -->
+    <div class="main" class:stacked={railStacked}>
+      {@render stageView()}
+      {#if railOpen}
+        <PptxTimeline
+          timeline={timed?.timeline ?? null}
+          shapes={railShapes}
+          at={buildAt}
+          editing={editMode}
+          selected={selectedShape}
+          slideNo={current + 1}
+          stacked={railStacked}
+          onpick={(k) => setBuild(k)}
+          onclear={() => setBuild(null)}
+          onselect={(id) => {
+            // Typing in a shape or mid-drag, the slide is the edit layer's.
+            if (!texting && !holding) selectedShape = id;
+          }}
+          onpoint={(t) => (railHover = t)}
+        />
+      {/if}
+    </div>
 
     {#if deck !== null && showNotes && (note !== "" || noteSkipped) && !presenting}
       {#if noteSkipped}
@@ -2246,9 +2446,21 @@
     cursor: default;
   }
 
+  .main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  .main.stacked {
+    flex-direction: column;
+  }
+
   .stage {
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     align-items: center;
@@ -2421,6 +2633,34 @@
 
   .bbtn.on.area-btn {
     color: var(--accent);
+  }
+
+  /* The timeline's switch is a picture: on, it is filled as well as lit. */
+  .bbtn.on.rail-btn,
+  .bbtn.on.rail-btn:hover {
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
+  }
+
+  /* What a timeline row points at: an outline over the slide, never a
+     style on the slide's own shapes. */
+  .rail-mark {
+    position: absolute;
+    z-index: 3;
+    box-sizing: border-box;
+    pointer-events: none;
+    border: 1.5px solid var(--accent);
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, #fff 70%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+
+  /* A paragraph's: no halo over the lines above and below it. */
+  .rail-mark.tight {
+    border-width: 1px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    box-shadow: none;
   }
 
   .present-count {

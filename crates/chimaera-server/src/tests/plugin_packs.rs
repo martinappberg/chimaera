@@ -1,0 +1,640 @@
+//! Data packs (API 0.6) through the routes, with a local release host and
+//! archives built here: a pack installs into its own slot, lists one row
+//! per pack, reads through `packs::read` and nowhere else; a wrong sha256,
+//! a link (symbolic or hard), a device, a FIFO, too many entries or a file
+//! over the cap installs nothing and leaves nothing; execute bits are
+//! stripped; an update that changes a pack is not read until it is
+//! installed again; a held plugin installs no pack; two packs of one tool
+//! install and remove independently; the program-tool routes refuse a data
+//! tool.
+
+use std::io::Write as _;
+use std::sync::OnceLock;
+
+use serde_json::{json, Value};
+
+use super::plugin_updates::FakeReleases;
+use super::support::*;
+use crate::plugins::Manifest;
+use crate::AppState;
+
+const PID: &str = "test-packs";
+/// A prefix of its own: the download override is process-wide, one local
+/// server per prefix, so these never fetch from `plugin_jobs`'s server.
+const HOST: &str = "https://packs.invalid";
+
+/// The tests here that point the prefix at their own server run one at a
+/// time.
+static PACK_DOWNLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A tar entry: name, type, body, link target, mode.
+type TarEntry<'a> = (&'a str, tar::EntryType, Vec<u8>, &'a str, u32);
+
+fn tar_gz(entries: &[TarEntry]) -> Vec<u8> {
+    let mut out = tar::Builder::new(Vec::new());
+    for (name, kind, body, link, mode) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_path(name).unwrap();
+        if !link.is_empty() {
+            h.set_link_name(link).unwrap();
+        }
+        h.set_entry_type(*kind);
+        h.set_mode(*mode);
+        h.set_mtime(0);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_size(body.len() as u64);
+        h.set_cksum();
+        out.append(&h, body.as_slice()).unwrap();
+    }
+    let tar = out.into_inner().unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    gz.finish().unwrap()
+}
+
+/// A zip of `(name, body, link)`: a non-empty `link` makes a symbolic link
+/// to it.
+fn zip_of(entries: &[(String, Vec<u8>, &str)]) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .unix_permissions(0o644);
+    for (name, body, link) in entries {
+        if link.is_empty() {
+            out.start_file(name.as_str(), options).unwrap();
+            out.write_all(body).unwrap();
+        } else {
+            out.add_symlink(name.as_str(), *link, options).unwrap();
+        }
+    }
+    out.finish().unwrap().into_inner()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    crate::fs::sha256_hex(bytes)
+}
+
+/// One pack: its id, version, the bytes served, the sha256 declared, how
+/// it unpacks.
+struct Pack {
+    id: &'static str,
+    version: &'static str,
+    bytes: Vec<u8>,
+    declared: String,
+    unpack: &'static str,
+}
+
+impl Pack {
+    fn new(id: &'static str, version: &'static str, bytes: Vec<u8>, unpack: &'static str) -> Self {
+        Pack {
+            id,
+            version,
+            declared: sha256(&bytes),
+            bytes,
+            unpack,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!("/{}-{}.{}", self.id, self.version, self.unpack)
+    }
+
+    fn toml(&self) -> String {
+        format!(
+            "[[tools.packs]]\nid = \"{id}\"\nname = \"Pack {id}\"\nversion = \"{version}\"\n\
+             platform = \"any\"\nurl = \"{HOST}{path}\"\nsha256 = \"{sha}\"\nsize = {size}\n\
+             unpack = \"{unpack}\"\n",
+            id = self.id,
+            version = self.version,
+            path = self.path(),
+            sha = self.declared,
+            size = self.bytes.len(),
+            unpack = self.unpack,
+        )
+    }
+}
+
+struct Archives {
+    packs: Vec<Pack>,
+    /// `upd`'s next release (not in the manifest; the update test swaps it
+    /// in).
+    upd_next: Pack,
+    manifest: String,
+}
+
+/// Built once per test process, so every test registers the same manifest
+/// (the test catalog keeps the first registration of an id).
+fn archives() -> &'static Archives {
+    static ARCHIVES: OnceLock<Archives> = OnceLock::new();
+    ARCHIVES.get_or_init(|| {
+        use tar::EntryType::{Char, Directory, Fifo, Link, Regular, Symlink};
+        let good = tar_gz(&[
+            ("svg/", Directory, vec![], "", 0o755),
+            ("svg/a.svg", Regular, b"<svg/>".to_vec(), "", 0o644),
+            (
+                "run.sh",
+                Regular,
+                b"#!/bin/sh\necho hi\n".to_vec(),
+                "",
+                0o755,
+            ),
+            ("index.json", Regular, b"0123456789".to_vec(), "", 0o644),
+        ]);
+        let zipped = zip_of(&[
+            ("readme.txt".into(), b"hello".to_vec(), ""),
+            ("sub/b.txt".into(), b"bee".to_vec(), ""),
+        ]);
+        let many: Vec<(String, Vec<u8>, &str)> = (0..=crate::plugins::toolchain::PACK_ENTRIES_MAX)
+            .map(|i| (format!("f{i}"), Vec::new(), ""))
+            .collect();
+        let big = vec![0u8; crate::plugins::toolchain::PACK_FILE_MAX as usize + 1];
+        let mut wrong = Pack::new("wrongsum", "1.0.0", good.clone(), "tar.gz");
+        wrong.declared = sha256(b"another file");
+        let packs = vec![
+            Pack::new("good", "1.0.0", good, "tar.gz"),
+            Pack::new("zipped", "2.0.0", zipped, "zip"),
+            wrong,
+            Pack::new(
+                "link",
+                "1.0.0",
+                tar_gz(&[
+                    ("a", Regular, b"a".to_vec(), "", 0o644),
+                    ("b", Symlink, vec![], "a", 0o777),
+                ]),
+                "tar.gz",
+            ),
+            Pack::new(
+                "ziplink",
+                "1.0.0",
+                zip_of(&[("a".into(), b"a".to_vec(), ""), ("b".into(), vec![], "a")]),
+                "zip",
+            ),
+            Pack::new(
+                "hardlink",
+                "1.0.0",
+                tar_gz(&[
+                    ("a", Regular, b"a".to_vec(), "", 0o644),
+                    ("b", Link, vec![], "a", 0o644),
+                ]),
+                "tar.gz",
+            ),
+            Pack::new(
+                "device",
+                "1.0.0",
+                tar_gz(&[("dev", Char, vec![], "", 0o644)]),
+                "tar.gz",
+            ),
+            Pack::new(
+                "fifo",
+                "1.0.0",
+                tar_gz(&[("p", Fifo, vec![], "", 0o644)]),
+                "tar.gz",
+            ),
+            Pack::new("many", "1.0.0", zip_of(&many), "zip"),
+            Pack::new(
+                "big",
+                "1.0.0",
+                tar_gz(&[("big.bin", Regular, big, "", 0o644)]),
+                "tar.gz",
+            ),
+            Pack::new(
+                "upd",
+                "1.0.0",
+                tar_gz(&[("v.txt", Regular, b"one".to_vec(), "", 0o644)]),
+                "tar.gz",
+            ),
+        ];
+        let upd_next = Pack::new(
+            "upd",
+            "2.0.0",
+            tar_gz(&[("v.txt", Regular, b"two".to_vec(), "", 0o644)]),
+            "tar.gz",
+        );
+        let mut manifest = format!(
+            "id = \"{PID}\"\nname = \"Test packs\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.6\"\n\n[[tools]]\nid = \"icons\"\nname = \"Icon packs\"\nkind = \"data\"\n\
+             home = \"{HOST}/home\"\n"
+        );
+        for p in &packs {
+            manifest.push_str(&p.toml());
+        }
+        Archives {
+            packs,
+            upd_next,
+            manifest,
+        }
+    })
+}
+
+fn pack(id: &str) -> &'static Pack {
+    archives().packs.iter().find(|p| p.id == id).unwrap()
+}
+
+fn register() -> Arc<Manifest> {
+    crate::plugins::test_catalog::add(
+        &archives().manifest,
+        crate::plugins::test_catalog::fixture_wasm(),
+    )
+}
+
+/// A fresh state and workspace, the plugin registered, the release host
+/// serving every pack (and `upd`'s next release).
+async fn setup(label: &str) -> (Arc<AppState>, String, Arc<Manifest>, FakeReleases) {
+    let m = register();
+    let fake = FakeReleases::start().await;
+    for p in archives().packs.iter().chain([&archives().upd_next]) {
+        fake.put(&p.path(), p.bytes.clone());
+    }
+    crate::plugins::toolchain::set_downloads_for_tests(HOST, fake.base());
+    let state = test_state();
+    let ws = make_workspace(&state, label).await;
+    (state, ws, m, fake)
+}
+
+async fn install(state: &Arc<AppState>, id: &str) -> (StatusCode, Value) {
+    request(
+        state,
+        Method::POST,
+        &format!("/api/v1/plugins/{PID}/tools/icons/packs/{id}/install"),
+        None,
+    )
+    .await
+}
+
+async fn remove(state: &Arc<AppState>, id: &str) -> (StatusCode, Value) {
+    request(
+        state,
+        Method::DELETE,
+        &format!("/api/v1/plugins/{PID}/tools/icons/packs/{id}"),
+        None,
+    )
+    .await
+}
+
+async fn row(state: &Arc<AppState>, id: &str) -> Value {
+    let (status, listed) = request(
+        state,
+        Method::GET,
+        &format!("/api/v1/plugins/{PID}/tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pack"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no row for {id}: {listed}"))
+}
+
+fn slot(state: &AppState, id: &str) -> PathBuf {
+    crate::plugins::toolchain::tools_root(state)
+        .join(PID)
+        .join(format!("icons+{id}"))
+}
+
+/// What is in a slot's folder (empty when it isn't there).
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+async fn read(
+    state: &Arc<AppState>,
+    m: &Manifest,
+    ws: &str,
+    id: &str,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    crate::plugins::packs::read(state, m, ws, "icons", id, path, 0, 1 << 20).await
+}
+
+async fn activity(state: &Arc<AppState>, kind: &str) -> Value {
+    let started = std::time::Instant::now();
+    loop {
+        let log = crate::plugins::activity::recent(&state.plugin_catalog.root, PID, 50);
+        if let Some(e) = log.into_iter().find(|e| e["kind"] == kind) {
+            return e;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "no {kind} activity"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pack_installs_lists_reads_and_removes() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-good").await;
+    assert_eq!(m.caps.tier().as_str(), "privileged");
+    let before = row(&state, "good").await;
+    assert_eq!(
+        before,
+        json!({
+            "tool": "icons", "pack": "good", "kind": "data", "name": "Pack good",
+            "tool_name": "Icon packs", "version": "1.0.0", "programs": [],
+            "installing": false, "progress": null, "installed": null, "current": false,
+            "download": {"host": "packs.invalid", "size": pack("good").bytes.len()},
+        })
+    );
+    assert!(read(&state, &m, &ws, "good", "svg/a.svg")
+        .await
+        .unwrap_err()
+        .contains("not installed"));
+
+    let (status, done) = install(&state, "good").await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["pack"], "good");
+    assert_eq!(done["version"], "1.0.0");
+    let after = row(&state, "good").await;
+    assert_eq!(after["installed"]["version"], "1.0.0");
+    assert_eq!(after["current"], true);
+    // `tool-state`'s shape.
+    let state_json = crate::plugins::toolchain::tool_json(&state, &m, &m.tools[0]).await;
+    assert_eq!(state_json["kind"], "data");
+    assert_eq!(state_json["home"], format!("{HOST}/home"));
+    let good = state_json["packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pack"] == "good")
+        .unwrap();
+    assert_eq!(good["current"], true);
+    assert_eq!(good["installed"]["version"], "1.0.0");
+    assert!(state_json.get("programs").is_none());
+
+    // Read through the host, and only there.
+    assert_eq!(
+        read(&state, &m, &ws, "good", "svg/a.svg").await.unwrap(),
+        b"<svg/>"
+    );
+    assert_eq!(
+        crate::plugins::packs::read(&state, &m, &ws, "icons", "good", "index.json", 4, 3)
+            .await
+            .unwrap(),
+        b"456"
+    );
+    for bad in [
+        "../good",
+        "/etc/passwd",
+        ".chimaera-tool.json",
+        "svg/../run.sh",
+    ] {
+        assert!(read(&state, &m, &ws, "good", bad).await.is_err(), "{bad}");
+    }
+    assert!(read(&state, &m, &ws, "nope", "svg/a.svg")
+        .await
+        .unwrap_err()
+        .contains("declares no pack"));
+
+    // On disk: its own slot, `current`, a record that says "any" and no
+    // bin, and no execute bit anywhere.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = slot(&state, "good");
+    assert_eq!(
+        std::fs::read_link(dir.join("current")).unwrap(),
+        PathBuf::from("1.0.0")
+    );
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("1.0.0/.chimaera-tool.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["platform"], "any");
+    assert_eq!(record["bin"], Value::Null);
+    assert_eq!(record["sha256"], pack("good").declared.as_str());
+    let mode = |p: &str| {
+        std::fs::metadata(dir.join("1.0.0").join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("run.sh") & 0o111, 0, "an executable is stripped");
+    assert_eq!(mode("index.json") & 0o111, 0);
+    assert_eq!(mode("svg") & 0o700, 0o700);
+    assert!(!crate::plugins::toolchain::tools_root(&state)
+        .join(PID)
+        .join("icons")
+        .exists());
+
+    // The activity log names the pack.
+    let entry = activity(&state, "tool-install").await;
+    assert_eq!(entry["pack"], "good");
+    assert_eq!(entry["tool"], "icons");
+    assert_eq!(entry["url"], format!("{HOST}/good-1.0.0.tar.gz"));
+
+    // The program-tool routes refuse a data tool, in words.
+    for method in [Method::POST, Method::DELETE] {
+        let url = if method == Method::POST {
+            format!("/api/v1/plugins/{PID}/tools/icons/install")
+        } else {
+            format!("/api/v1/plugins/{PID}/tools/icons")
+        };
+        let (status, body) = request(&state, method, &url, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "Icon packs is a set of data packs: install or remove one by name"
+        );
+    }
+
+    // Remove: gone, and no longer read.
+    let (status, body) = remove(&state, "good").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    assert!(!dir.exists());
+    assert!(read(&state, &m, &ws, "good", "svg/a.svg")
+        .await
+        .unwrap_err()
+        .contains("not installed"));
+    assert_eq!(activity(&state, "tool-remove").await["pack"], "good");
+}
+
+#[tokio::test]
+async fn a_wrong_sha256_installs_and_leaves_nothing() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, _ws, _m, _fake) = setup("packs-wrongsum").await;
+    let (status, body) = install(&state, "wrongsum").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("checksum"),
+        "{body}"
+    );
+    assert_eq!(entries(&slot(&state, "wrongsum")), Vec::<String>::new());
+    let entry = activity(&state, "tool-install-failed").await;
+    assert_eq!(entry["pack"], "wrongsum");
+}
+
+#[tokio::test]
+async fn a_hostile_pack_installs_and_leaves_nothing() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, _ws, _m, _fake) = setup("packs-hostile").await;
+    for (id, why) in [
+        ("link", "a link"),
+        ("ziplink", "a link"),
+        ("hardlink", "a hard link"),
+        ("device", "Char"),
+        ("fifo", "Fifo"),
+        ("many", "more than 65536 entries"),
+        ("big", "a file over 16 MiB"),
+    ] {
+        let (status, body) = install(&state, id).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+        let err = body["error"].as_str().unwrap();
+        assert!(err.contains("could not be unpacked"), "{id}: {err}");
+        assert!(err.contains(why), "{id}: {err}");
+        assert_eq!(
+            entries(&slot(&state, id)),
+            Vec::<String>::new(),
+            "{id} left something"
+        );
+        assert_eq!(row(&state, id).await["installed"], Value::Null, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn an_update_that_changes_a_pack_is_not_read_until_installed_again() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-update").await;
+    let (status, body) = install(&state, "upd").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read(&state, &m, &ws, "upd", "v.txt").await.unwrap(), b"one");
+
+    // The same build with the pack's next release declared (what an update
+    // that changes only the pack looks like to the host).
+    let next = &archives().upd_next;
+    let mut updated = (*m).clone();
+    let decl = updated.tools[0]
+        .packs
+        .iter_mut()
+        .find(|p| p.id == "upd")
+        .unwrap();
+    decl.version = next.version.into();
+    decl.url = format!("{HOST}{}", next.path());
+    decl.sha256 = next.declared.clone();
+    decl.size = next.bytes.len() as u64;
+    let updated = Arc::new(updated);
+    let tool = &updated.tools[0];
+    let upd = |v: &Value| {
+        v["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pack"] == "upd")
+            .cloned()
+            .unwrap()
+    };
+    let stale = upd(&crate::plugins::toolchain::tool_json(&state, &updated, tool).await);
+    assert_eq!(stale["current"], false);
+    assert_eq!(stale["installed"]["version"], "1.0.0");
+    let err = read(&state, &updated, &ws, "upd", "v.txt")
+        .await
+        .unwrap_err();
+    assert!(err.contains("now declares"), "{err}");
+
+    // Installed again: the new copy is current and read.
+    let p = tool.pack("upd").unwrap();
+    crate::plugins::toolchain::install_pack(&state, &updated, tool, p)
+        .await
+        .unwrap();
+    let fresh = upd(&crate::plugins::toolchain::tool_json(&state, &updated, tool).await);
+    assert_eq!(fresh["current"], true);
+    assert_eq!(fresh["installed"]["version"], "2.0.0");
+    assert_eq!(
+        read(&state, &updated, &ws, "upd", "v.txt").await.unwrap(),
+        b"two"
+    );
+    // And the build that declared the old pack no longer reads the new one.
+    assert!(read(&state, &m, &ws, "upd", "v.txt")
+        .await
+        .unwrap_err()
+        .contains("now declares"));
+}
+
+#[tokio::test]
+async fn two_packs_of_one_tool_install_and_remove_independently() {
+    let _one = PACK_DOWNLOADS.lock().await;
+    let (state, ws, m, _fake) = setup("packs-two").await;
+    for id in ["good", "zipped"] {
+        let (status, body) = install(&state, id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
+    assert_eq!(
+        read(&state, &m, &ws, "zipped", "sub/b.txt").await.unwrap(),
+        b"bee"
+    );
+    assert_ne!(slot(&state, "good"), slot(&state, "zipped"));
+    let (status, _) = remove(&state, "zipped").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(read(&state, &m, &ws, "zipped", "readme.txt").await.is_err());
+    assert_eq!(
+        read(&state, &m, &ws, "good", "svg/a.svg").await.unwrap(),
+        b"<svg/>"
+    );
+    assert_eq!(row(&state, "good").await["current"], true);
+    assert_eq!(row(&state, "zipped").await["installed"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_held_plugin_installs_no_pack() {
+    use crate::plugins::revoke::{Entry, Level};
+    register();
+    // A policy that allows no privileged plugin: a data pack makes this one
+    // privileged.
+    let state = test_state();
+    let file = test_dir("packs-policy").join("policy.json");
+    std::fs::write(&file, r#"{"plugins": {"allowPrivileged": "none"}}"#).unwrap();
+    state.plugin_guard.set_policy_path_for_tests(file);
+    let (status, body) = install(&state, "good").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("trusted and allowed"),
+        "{body}"
+    );
+    assert!(!slot(&state, "good").exists());
+
+    // A blocked build.
+    let state = test_state();
+    crate::plugins::write(&state.plugin_guard.revoked).set_fetched_for_tests(vec![Entry {
+        id: PID.into(),
+        versions: vec!["0.1.0".into()],
+        sha256: vec![],
+        level: Level::Hard,
+        reason: "it misbehaves".into(),
+    }]);
+    let (status, body) = install(&state, "good").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(!slot(&state, "good").exists());
+}
+
+#[tokio::test]
+async fn pack_routes_refuse_what_is_not_a_declared_pack() {
+    register();
+    let state = test_state();
+    let (status, _) = install(&state, "missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/plugins/{PID}/tools/nope/packs/good/install"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = remove(&state, "Bad+id").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

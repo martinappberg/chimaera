@@ -33,6 +33,9 @@ export interface EmbedProps {
   width?: number | null;
   /** A glance's fixed, shorter body (the hover preview). */
   compact?: boolean;
+  /** Past the host's budget of live drawings (a deck's slide): the card
+   *  keeps its box and opens its file, but draws nothing. */
+  idle?: boolean;
   resolve?: () => Promise<TargetResult | null>;
   /** Open in a pane (default: the workbench opener, `openPath`). */
   onOpen?: (path: string, kind: "file" | "dir", reveal?: Reveal) => void;

@@ -10,6 +10,9 @@ import {
   setText,
   setXfrm,
   slideOrder,
+  decodeEntities,
+  relTargets,
+  slideIdList,
 } from "./pptxXml";
 
 const NS =
@@ -221,9 +224,55 @@ describe("slide order", () => {
     expect(out).toContain('<p:sldIdLst>\n  <p:sldId id="258" r:id="rId4"/>\n  <p:sldId id="256" r:id="rId2"/>');
   });
 
+  it("reads each slide's own id beside its relationship", () => {
+    expect(slideIdList(PRES)).toEqual([
+      { rel: "rId2", id: 256 },
+      { rel: "rId3", id: 257 },
+      { rel: "rId4", id: 258 },
+    ]);
+    // An entry without a number or a relationship is left out, not guessed.
+    const odd = PRES.replace('id="257"', 'id="x"').replace(' r:id="rId4"', "");
+    expect(slideIdList(odd)).toEqual([{ rel: "rId2", id: 256 }]);
+    expect(slideIdList("<p:presentation")).toEqual([]);
+    expect(slideIdList("<!DOCTYPE x><p/>")).toEqual([]);
+  });
+
+  it("reads a relationships part's internal targets", () => {
+    const rels = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="t" Target="slides/slide1.xml"/><Relationship Id="rId9" Type="t" Target="https://example.com/x" TargetMode="External"/><Relationship Id="rId3" Type="t" Target="/ppt/slides/slide&amp;2.xml"/></Relationships>`;
+    expect([...relTargets(rels)]).toEqual([
+      ["rId2", "slides/slide1.xml"],
+      ["rId3", "/ppt/slides/slide&2.xml"],
+    ]);
+    expect(relTargets("<Relationships").size).toBe(0);
+  });
+
   it("refuses anything but a permutation", () => {
     expect(() => reorderSlides(PRES, ["rId2", "rId3"])).toThrow(PptxXmlError);
     expect(() => reorderSlides(PRES, ["rId2", "rId2", "rId3"])).toThrow(PptxXmlError);
     expect(() => reorderSlides(PRES, ["rId2", "rId3", "rId9"])).toThrow(PptxXmlError);
+  });
+});
+
+describe("references", () => {
+  it("decodes XML's five named references and numeric ones, and keeps any other name as written", () => {
+    expect(decodeEntities("a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &#65;&#x42;")).toBe("a & b <c> \"d\" 'e' AB");
+    // A name is the file's: one that an object inherits must find nothing.
+    expect(decodeEntities("&constructor; &__proto__; &toString; &nbsp;")).toBe("&constructor; &__proto__; &toString; &nbsp;");
+  });
+
+  it("reads a numeric reference strictly, whatever its length", () => {
+    expect(decodeEntities("&#x1F600;&#128512;")).toBe("\u{1F600}\u{1F600}");
+    expect(decodeEntities(`&#${"0".repeat(500)}65;`)).toBe("A");
+    // Not references: no digits, a stray character, past the last code point, no `;`.
+    for (const raw of ["&#;", "&#x;", "&#65a;", "&#x41g;", "&# 65;", "&#-65;", "&#1114112;", `&#${"9".repeat(400)};`, "&#65", "&amp", "&"]) expect(decodeEntities(raw)).toBe(raw);
+  });
+
+  it("takes time in proportion to the text, however many bare ampersands it holds", () => {
+    // Each `&` was once searched to the end of the text for its `;`: 800,000 of them took 10 s.
+    const raw = "&a".repeat(800_000);
+    const t0 = performance.now();
+    expect(decodeEntities(raw)).toBe(raw);
+    expect(decodeEntities(raw + ";").length).toBe(raw.length + 1);
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });

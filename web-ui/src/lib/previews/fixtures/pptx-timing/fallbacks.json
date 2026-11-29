@@ -1,6 +1,12 @@
 {
-  "about": "Transition filters (p:animEffect filter) the viewer does not draw as PowerPoint does: an entrance or exit using one plays as a fade over its duration, then lands on its state. Every other filter in ECMA-376's grammar is drawn. Kept true by pptxMotion.test.ts. README: Played as a fade.",
+  "about": "What the viewer does not draw as PowerPoint does. `filters`: transition filters (p:animEffect filter); an entrance or exit using one plays as a fade over its duration, then lands on its state; every other filter in ECMA-376's grammar is drawn (kept true by pptxMotion.test.ts). `transitions`: slide transitions by kind (R14; `other` covers every element R14 does not name, the p14 and p159 families among them but Morph); a slide arriving with one plays a fade over its duration, then shows the slide; fade, fade and cut through black, push, wipe, cover, uncover (pull), split, circle, diamond, plus, box (zoom), strips, wedge, wheel, dissolve, random bars (randomBar), comb and news flash are drawn as PowerPoint's films show them, none and cut cut (kept true by pptxTransition.test.ts). README: Played as a fade.",
   "filters": [
     { "filter": "slide", "effects": ["other"], "reason": "the slide filter's moving copy of the shape is not drawn; PowerPoint's scripting offers no effect that writes it, so no film shows it" }
+  ],
+  "transitions": [
+    { "kind": "blinds", "reason": "PowerPoint turns six slats over in 3D, each showing the incoming slide on its back; the viewer has no 3D drawing of a slide" },
+    { "kind": "checker", "reason": "PowerPoint's checkerboard flips cells over in 3D with black between them; the viewer has no 3D drawing of a slide" },
+    { "kind": "random", "reason": "PowerPoint picks another transition at random each time it plays; no film can pin which" },
+    { "kind": "other", "reason": "PowerPoint 2010 and later transitions (p14, p159: reveal, vortex, ripple, conveyor, curtains and the rest) are drawn in 3D or with effects the viewer has no drawing for" }
   ]
 }

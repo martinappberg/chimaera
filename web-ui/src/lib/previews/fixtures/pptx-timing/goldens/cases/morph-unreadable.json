@@ -1,0 +1,29 @@
+{
+  "part": "morph-unreadable.xml",
+  "id": 0,
+  "transition": {
+    "kind": "morph",
+    "dir": null,
+    "dur": 1000,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": "byObject"
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0,
+  "morphPairs": {
+    "from": "before/morph-unreadable.xml",
+    "pairs": [],
+    "leave": [],
+    "arrive": [],
+    "approximate": "unreadable"
+  }
+}

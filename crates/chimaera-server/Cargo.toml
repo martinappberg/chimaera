@@ -112,7 +112,7 @@ tokio-tungstenite = "0.30"
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
-nix = { workspace = true, features = ["term", "signal"] }
+nix = { workspace = true, features = ["term", "signal", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

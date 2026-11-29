@@ -446,8 +446,8 @@ fn retire_inner(
         || was_mastermind
         || (record.kind == AgentKind::Claude && title == record.kind.as_str());
     if let Some(workspace_id) = workspace_id.filter(|_| !skip) {
-        // Non-Claude chat agents own their durable store and resume by id;
-        // there is no Claude-style transcript path to validate. ChatInfo is
+        // Non-Claude agents own their durable store and resume by id; there
+        // is no Claude-style transcript path to validate. ChatInfo is
         // therefore the authority, with resumed_from as the fallback for a
         // resumed process that died before initialization completed.
         //
@@ -459,10 +459,12 @@ fn retire_inner(
         let workspace_root = crate::lock(&state.workspaces)
             .get(&workspace_id)
             .map(|w| w.root);
-        let resume = if record.kind == AgentKind::Codex
-            || (ui == SessionUi::Chat && record.kind != AgentKind::Claude)
-        {
-            resume_hint.or_else(|| record.resumed_from.clone())
+        // An agy terminal names its conversation itself (statusLine,
+        // `AgentRecord::native_id`), ahead of the one it was resumed from.
+        let resume = if record.kind != AgentKind::Claude {
+            resume_hint
+                .or_else(|| record.native_id.clone())
+                .or_else(|| record.resumed_from.clone())
         } else {
             // The shared lookup: the hook-reported transcript, the session's
             // own folder (a worktree it started in), then the root.

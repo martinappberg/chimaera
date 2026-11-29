@@ -74,10 +74,14 @@ control the available header/composer actions. ACP model choices come from the a
 provider; unsupported actions are not guessed from the agent's brand. An Antigravity model
 remembered from its older combined ids (`gemini-3.8-flash-high`) comes back as that model and
 thinking level. A finished shell command shows its output on every runtime, including the ones
-that report it only in the command's raw result (Antigravity, Cursor). Forking works across all
+that report it only in the command's raw result (Antigravity, Cursor). An ACP agent that names
+the conversation (`session_info_update`: Antigravity, Grok, Cursor) feeds the same title chain as
+Claude's and Codex's own titles, and a prompt response that reports its tokens (Antigravity) counts
+in [session history](session-history.md). Forking works across all
 four using native history where available or a conversation copy. Same-session chat/terminal
-switching and rewind remain Claude/Codex-only until the new providers' native boundaries are
-verified. See [integration design](../agent-guides/agent-integrations.md) for the plugin boundary.
+switching works for Claude, Codex and Antigravity on `agy acp`
+([view switch](#view-switch-rewind-and-branch)); rewind remains Claude/Codex-only until the new
+providers' native boundaries are verified. See [integration design](../agent-guides/agent-integrations.md) for the plugin boundary.
 
 ## Composing & sending
 
@@ -376,7 +380,8 @@ verified. See [integration design](../agent-guides/agent-integrations.md) for th
   reading, with no number. Once a reading reaches 80% it says which and how full ("weekly 86%",
   "context 84%") in the warn colour; a limit the agent reports as spent reads "weekly limit reached"
   in the error colour. A click opens the detail: the context window (tokens used of the window, and
-  **Compact** while the agent is idle — the same path as typing `/compact` — and, in a Claude chat,
+  **Compact** while the agent is idle — the same path as typing `/compact`, offered for Claude,
+  Codex and any agent whose own command list has `compact` (Antigravity on `agy acp`) — and, in a Claude chat,
   an **Auto-compact** switch for this chat: Claude's session flag, showing what the CLI reports.
   The pick is remembered for the conversation and goes into the generated settings file whenever it
   starts again (reopen, view switch to the terminal and back, rewind, restart), so it never shows the
@@ -770,7 +775,7 @@ unused week reads 0%); an
   only on the live app-server connection (`thread/read`, through the driver). Antigravity, Grok
   and Cursor report no subagents on their ACP wires, so they show neither. PROTOCOL.md Pass 42.
 - **The task list is the plan card, whichever tool spells it.** Every plan source — Claude's `TodoWrite` or its incremental `TaskCreate`/`TaskUpdate`/`TaskList` family, chimaera's `update_plan`, Codex's built-in `update_plan`, an ACP agent's plan — arrives as the one `plan` level-set, and none leaves bookkeeping rows in the transcript. The Task family carries more than a checklist, so its rows can show **who owns a step** (`@name`) and **what blocks it** (a dashed checkbox and "after #1": a blocked task is still `todo`), plus a muted detail line when the task's description says more than its subject. Blockers are filtered to ones still open, so finishing a dependency visibly unblocks its dependents. The in-progress summary prefers the agent's own present-continuous `activeForm` ("Running tests"). Plans without these fields render without them.
-- **Chats are asked to keep a plan card, each in its own runtime's words.** The chimaera MCP server's `initialize` instructions ask a chat for the card on any request that edits files or runs more than one command, and the wording depends on the runtime and surface (`mcp.rs` `task_list_instructions(kind, chat)`, `plan_tool_for`). A **Claude chat** is offered chimaera's `update_plan` tool (a whole-list level-set of `{content, status}` steps that the daemon journals as the normalized `plan` event) and asked to use it: Claude Code offers no TaskCreate/TaskUpdate under `-p` (probed on 2.1.300). A **Codex chat** uses its built-in `update_plan`, explicitly enabled by the driver through `config: {"tools.update_plan.enabled": true}` on thread start, resume and fork. The native tool defaults to disabled; an app-server launch flag alone did not expose it in the live probe. No second MCP task tool is offered (PROTOCOL.md Pass 48). `update_plan` also takes `{advance: true}` — finish the step in progress, start the next — against a bounded per-session copy of the plan, and every reply names the step now in progress and how many remain, so keeping the card current costs one small call per step. The plan paragraph leads chimaera's instructions (after any plugin paragraphs, inside their lead budget) so it always falls within the first ~4 KB Claude Code keeps. An **Antigravity chat** is offered the same `update_plan` and the same paragraph (it has no plan tool of its own; its calls draw no row). The other **ACP chats** are told what their runtime really has (live-probed, PROTOCOL.md Pass 45) and are not offered chimaera's tool: a **Cursor chat** is pointed at its built-in TodoWrite, whose list reaches the client as `cursor/update_todos` and draws the card (`acp.rs` folds `merge: true` by id, answers the documented `accepted` outcome, and hides the agent's own `Update TODOs` rows); a **Grok chat** at its `todo_write`, which arrives as the ACP `plan` update (its `todo_write` rows are hidden too). A **terminal session** of any kind gets neither: its own task list renders in the terminal. `update_plan` stays in `mcp::ALWAYS_ALLOWED_TOOLS` (Claude `permissions.allow`; Codex and the ACP chats `mcp_auto_approve`), harmless where the tool isn't listed, and the Claude driver hides its `mcp__chimaera__update_plan` call row (`claude.rs` `CHIMAERA_PLAN_TOOL`). A plan written as a file or prose draws nothing.
+- **Chats are asked to keep a plan card, each in its own runtime's words.** The chimaera MCP server's `initialize` instructions ask a chat for the card on any request that edits files or runs more than one command, and the wording depends on the runtime and surface (`mcp.rs` `task_list_instructions(kind, chat)`, `plan_tool_for`). A **Claude chat** is offered chimaera's `update_plan` tool (a whole-list level-set of `{content, status}` steps that the daemon journals as the normalized `plan` event) and asked to use it: Claude Code offers no TaskCreate/TaskUpdate under `-p` (probed on 2.1.300). A **Codex chat** uses its built-in `update_plan`, explicitly enabled by the driver through `config: {"tools.update_plan.enabled": true}` on thread start, resume and fork. The native tool defaults to disabled; an app-server launch flag alone did not expose it in the live probe. No second MCP task tool is offered (PROTOCOL.md Pass 48). `update_plan` also takes `{advance: true}` — finish the step in progress, start the next — against a bounded per-session copy of the plan, and every reply names the step now in progress and how many remain, so keeping the card current costs one small call per step. The plan paragraph leads chimaera's instructions (directly after active plugins' guidance, which has a budget of its own: [plugins](plugins.md)) so it always falls within the first 4096 characters Claude Code keeps. An **Antigravity chat** is offered the same `update_plan` and the same paragraph (it has no plan tool of its own; its calls draw no row). The other **ACP chats** are told what their runtime really has (live-probed, PROTOCOL.md Pass 45) and are not offered chimaera's tool: a **Cursor chat** is pointed at its built-in TodoWrite, whose list reaches the client as `cursor/update_todos` and draws the card (`acp.rs` folds `merge: true` by id, answers the documented `accepted` outcome, and hides the agent's own `Update TODOs` rows); a **Grok chat** at its `todo_write`, which arrives as the ACP `plan` update (its `todo_write` rows are hidden too). A **terminal session** of any kind gets neither: its own task list renders in the terminal. `update_plan` stays in `mcp::ALWAYS_ALLOWED_TOOLS` (Claude `permissions.allow`; Codex and the ACP chats `mcp_auto_approve`), harmless where the tool isn't listed, and the Claude driver hides its `mcp__chimaera__update_plan` call row (`claude.rs` `CHIMAERA_PLAN_TOOL`). A plan written as a file or prose draws nothing.
 - **Pre-allowed chimaera tools are silent on every chat runtime.** `mcp::ALWAYS_ALLOWED_TOOLS` (`notify`, the document tools, `open_browser`, `update_plan`, the agent browser's read tools plus `browser_navigate`/`browser_show`/`browser_close`) and an active plugin's tools raise no permission card: Claude through the generated `permissions.allow`, Codex through `SpawnSpec.mcp_auto_approve` (its app-server elicits every MCP call), and since Pass 45 the ACP chats (Antigravity, Grok, Cursor) through the same `mcp_auto_approve`, which `chat.rs` sets for them and the ACP driver answers at the `session/request_permission` with the offered allow-once option. Each agent names an MCP call in its own live-captured shape, and the driver pre-approves only an exact match — one server, a listed tool, the title agreeing with the structured fields — so a shell command, another server, an unlisted tool such as `list_terminals`, or a reworded frame still asks. The agent keeps no standing grant (never allow-always), so what runs silently is exactly the daemon's list. **Verified live (2026-10-15, Pass 45)** in this worktree's isolated daemon, one turn each asking for `notify`, `open_browser` and `list_terminals`: a Cursor chat and a Grok chat each journaled three tool rows and exactly one `permission_request` — `list_terminals` — with `notify` and `open_browser` run unasked; the same Cursor turn then drew three `plan` level-sets from its TodoWrite (`alpha`/`beta`: todo → done/todo → done/done) and a kept chat showed the card with 1/3 done, the second step in flight and no `Update TODOs` rows; Grok's `todo_write` drew its `plan` (`alpha` done, `beta` todo). An Antigravity chat (its managed package copied into the isolated daemon's own root) did the same: three rows, one ask for `list_terminals`. `just chat-smoke-acp` passed for all three (the Cursor case now asks through a shell command: Cursor applies its own file edits without a permission request, and only a command outside its allowlist asks).
 - **Pinned work.** Tasks, subagents and background work distinguish what the agent plans to do,
   who is working, and what continues in the background. Only non-empty cards render. Three or more
@@ -930,8 +935,45 @@ unused week reads 0%); an
   one — `![the plan](analysis/PLAN.md)`, a `.docx`/`.pptx` — draws as a **chip** where it stands
   (`embedsAsChip`; several in a row share one line), the same chip the turn-end block uses: click
   opens it, a rest previews it. Results keep their cards, and so does a deck's slide
-  (`deck.md#slide=3`). Agents mostly write an ordinary link for a document now (the host frame);
-  the chip is for the ones that still embed it, and for transcripts from before.
+  (`deck.md#slide=3`, `deck.pptx#slide=3`). Agents mostly write an ordinary link for a document
+  now (the host frame); the chip is for the ones that still embed it, and for transcripts from
+  before.
+- **A PowerPoint slide draws where the reply names it.** `![Click 1](talks/deck.pptx#slide=6)`
+  is a tile: that slide drawn live by the `.pptx` viewer's own renderer, the caption under it,
+  and beside the caption which slide and click it shows. The slide is named by its place
+  (`#slide=6`) or by the id the deck gives it (`#slide=id:257`, the `p:sldId` a tool that reads
+  the deck holds, still the same slide after others move), and `&click=K` shows it after that
+  many clicks: `click=0` is the slide as it opens, a click past the slide's last is its last, and
+  with no `click` the slide is shown as drawn, with everything on it. It is a still: the state
+  lands at once and nothing plays. A click on the slide opens the deck at that slide and click.
+  **How large it is drawn depends on how many stand together** (`chat/slideRuns.ts`): slides on
+  consecutive lines, or in paragraphs of nothing else that follow one another, are one run (the
+  sanitize pass marks such a paragraph, so the streamed and the settled reply lay out alike).
+  **One slide alone** is presented as a picture is: the width an image embed of that shape takes
+  (never taller than 420 px, so 747 px wide at most, and never wider than the reply), with a
+  figure's spacing. **Two** share the row, half each. **Three or more** are a strip three across
+  that wraps. A slide inside a sentence is a strip-sized tile on its line. A rest on a tile
+  previews the same slide larger only where the preview shows more than the tile does (narrower
+  than 260 px: a strip's tile, not a pair's or a lone slide's). Each slide's box is 16:9 (a deck
+  of another shape is fitted inside) with one caption line; the placeholder, the box before its
+  file resolves, a missing deck ("Not found", with a check again), a slide the deck doesn't have
+  ("this deck has 4 slides") and the drawn slide are the same box at each size. While a reply
+  streams, its last run may still grow (the next line may be another slide), so it is held at
+  the strip's size, the smallest, and takes its own size once, when what follows is not a slide
+  or the reply ends: a box never shrinks, a lone slide or a pair changes size once and only ever
+  grows, and nothing above it moves. What ends a run has to be something the next characters
+  cannot take back (the block being written is re-read with every chunk, and a list marker or a
+  table under a slide turns its paragraph back into a row), so only a finished block ends one,
+  or text that cannot become a slide. A held run is also kept unseen for up to half a second
+  (its box reserved), so a slide is first seen at its own size; only when the reply stalls
+  there is it shown small and seen to grow.
+  A slide is drawn only while its tile is near the viewport and
+  let go when it scrolls well away or its tab has been parked half a minute; a deck is read once
+  however many of its slides show (`previews/pptxEmbedDecks.ts`, at most 48 MB, kept 20 s after
+  its last slide goes); slides arriving together are drawn a few per frame; and a message draws
+  its first 24 slides (the rest keep their tile, which opens the deck). The deck is untrusted
+  input here as in the viewer: it goes through the viewer's loader and sanitizing, the drawn
+  slide takes no focus or pointer, and the caption is only ever text.
 - **Hover previews.** Rest the pointer (400 ms) on a file the transcript names — a path link the
   daemon resolved (`notes.md`, `src/a.rs:12`, `[plan](PLAN.md#Results)`), a document chip in the
   prose, a chip on the turn-end line — and the document view's own hover preview opens over the
@@ -939,10 +981,19 @@ unused week reads 0%); an
   file the compact body its card would show, at the link's fragment or line. Mod+K on a focused
   link or chip shows it from the keyboard; Escape, a scroll, a press elsewhere or leaving closes
   it. Directories, names with several matches, and links the chat could not resolve preview
-  nothing. A chip whose file changed after its turn says so at the top of the preview.
+  nothing. A chip whose file changed after its turn says so at the top of the preview. A `.pptx`
+  previews as a slide, not an icon: the slide and click its reference names
+  (`talks/deck.pptx#slide=3&click=2` written in the prose, a slide tile), else the deck's first
+  slide with how many it has.
 - **Written this turn.** After a turn's closing prose, the files the turn wrote — created or
   changed, by its edit tools or by **shell commands** (a plot saved by a script, a rendered
-  report); never source code (its diff is in the tool card). The block **adds, never repeats**:
+  report); never source code (its diff is in the tool card), and never a file that lives where
+  machinery keeps its own copies, whatever touched it during the turn: a plugin's output folder
+  (the daemon's `<cache>/plugins/<plugin>/<workspace>/`, where a plugin renders the pictures an
+  agent looks at) and the agent CLI's tool results (claude's
+  `<config>/projects/<project>/<session>/tool-results/`, its own copy of an image a tool
+  returned). Decided by the folder, never by the file's name (`artifacts.ts` `keptByMachinery`):
+  the same picture saved into the workspace is the turn's work. The block **adds, never repeats**:
   the prose is the reader's first view of the turn, so a file it embeds inline
   (`![](figs/plot.png)`) or names (a path link, which previews on a rest just as a chip would)
   is not listed again (a name claims the shallowest match, so `notes.md` covers the one at the
@@ -1035,8 +1086,22 @@ unused week reads 0%); an
 ## View switch, rewind, and branch
 
 - **View switch.** `POST /api/v1/sessions/{id}/view {ui:"chat"|"term", force?}` flips a session
-  between chat and TUI for Claude/Codex on the same id (same AgentRecord, resume target).
-  ACP providers do not support this transition. Kill-then-respawn is **not
+  between chat and TUI on the same id (same AgentRecord, resume target) when the two keep one
+  conversation store (`AgentKind::shares_conversations`): Claude and Codex always, and Antigravity
+  when its chat runs the CLI's own `agy acp` (from agy 1.5.15, or an `agents.agy.chatPath` naming an
+  agy binary), whose sessions live in the CLI's store. A chat on the deprecated standalone `.par`
+  server keeps its own store and never switches (400); Grok and Cursor neither. The row's
+  `view_switchable` carries the verdict per session (`AgentRecord::view_switchable`, judged at each
+  spawn), and the route judges a terminal again by the chat it would start now. An Antigravity
+  terminal switches to chat only once its conversation id is known — resumed from one, switched from
+  a chat, or reported by its statusLine after the first prompt
+  ([agents.md](agents.md#attention-hooks-claude-tui)); before that the toggle is hidden and the route
+  answers 409. Chat→terminal runs `agy --conversation <id>` with the managed agy's updater off;
+  terminal→chat opens the id with `session/resume`. agy's `session/resume` replays no history, so turns
+  taken in the terminal are in the agent's memory but not in the chat transcript, which shows the
+  chat's own earlier turns and the “continued in …” markers. Every switch to the terminal records the
+  id it resumed (`AgentRecord::resumed_from`), so a switch back, and a restart, reopen that
+  conversation even when the terminal reports none (a Codex TUI). Kill-then-respawn is **not
   atomic** — every respawn precondition is resolved before the kill; concurrent toggles serialize on
   `chat_switching` (double-click → 409). On term→chat, native or earlier Chimaera history is imported
   before the transition marker, so the chat reopens with its transcript rather than only “continued
@@ -1189,6 +1254,15 @@ _Captured 2026-09-28 from the maintainer's own words in the session that built t
 - **Why (maintainer, verbatim):** on an agent reply that embedded two plan documents in full: "This shows the full .md files in the preview. I am thinking that is too much and clutters ? maybe a hover is actually what we need ? similar to how the rest of the .md files are handled in the app." And: "That preview would also let you hover the other 'Written this turn' files and see them a tiny bit before going all in on them. But figures etc. is stil nice if the agent can include in a good way when talking about results ? as well as tables. So maybe this is more a system prompt issue."
 - **Decision:** the earlier "no hover-peek on chips" call is retracted — "I retract my earlier call because the fact that we do 'preview' and it shows all of them at the same time now is even worse UI / UX". The chips' "preview" fold is gone; a rest on a chip previews that one file.
 - **What it changed:** documents in prose are chips (results keep their cards), every resolved file the transcript names previews on a rest the way a document's links do, and the host frame tells agents to embed results and link documents.
+- _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked._
+
+### PowerPoint slides drawn in the reply — why they exist
+_Captured 2026-11-28. The maintainer's sentence is verbatim; it and the two observations reached the session that built this through the session coordinating the work, not from the maintainer directly. The settled/open questions are still pending._
+
+- **Why (maintainer, verbatim, from his own test of two chats with the PowerPoint extension):** "One can not see the slides in view."
+- **What he saw, as relayed:** an agent wrote a `.pptx` slide as an image (`![Click 1](<deck>.pptx#slide=6)`) and the chat drew a file chip whose hover card showed an icon, the size and the date, no slide; another reply described three clicks in a table while the pictures the plugin's `render_slides` tool had given the agent appeared only under "Written this turn", as files with hash names, each twice (the plugin's cache picture and the agent CLI's copy of it).
+- **What it changed:** a slide a reply embeds is drawn where it stands, at the click the reference names, several as a strip; a `.pptx` chip or path previews its slide on a rest; and "Written this turn" no longer lists a plugin's rendered pictures or the agent CLI's copies of a tool's result, told by the folder they live in.
+- **A slide alone is as large as a picture (2026-11-28, maintainer, verbatim, after trying the first version; relayed the same way):** "Looks good, but if it is just one slide (not many at a time) it is pretty small inline right ? Like imagine how images are presented inline". One slide alone now takes the size an image embed takes; two share the row; three or more stay a strip.
 - _Settled vs. free-to-change, and what must not be "fixed": pending — not yet asked._
 
 ### Conversation branching — why it exists

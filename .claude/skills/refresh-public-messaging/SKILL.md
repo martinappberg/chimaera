@@ -92,7 +92,8 @@ session; record them in the PR body so the next run knows what was deliberate.
 - **Don't overclaim.** Verify current capabilities in code: git provides review, history and
   worktree management, with no commit/push UI. Claude Code, Codex, Antigravity, Grok Build and Cursor CLI
   have structured chat adapters; Gemini is retained for saved history, not new launches.
-  Only Claude/Codex support verified terminal/chat switching and the Mastermind role.
+  Claude, Codex and Antigravity (when its chat runs `agy acp`) support verified terminal/chat
+  switching; only Claude/Codex the Mastermind role.
   Closing a view or losing its connection leaves daemon-owned work running while its
   host and daemon stay alive. Restart restoration resumes supported conversations under
   the saved identity; it starts new processes, and interrupted work follows the restart

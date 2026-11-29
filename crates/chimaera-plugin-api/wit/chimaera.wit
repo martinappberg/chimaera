@@ -1,4 +1,4 @@
-package chimaera:plugin@0.5.0;
+package chimaera:plugin@0.6.0;
 
 // The platform world (docs/design/plugin-platform-plan.md). Everything 0.1 had keeps
 // its meaning; 0.2 adds the `platform` imports (output folders, data surfaces,
@@ -11,8 +11,9 @@ package chimaera:plugin@0.5.0;
 // beside the calling session). 0.5 adds `package-read` and `package-write`
 // (a zip package such as an Office file, read and changed part by part, never
 // over a newer version on disk), `held` and `watch-hold` (whether a person
-// has a file open elsewhere), and the `hold-ended` event. The host serves
-// 0.1 to 0.4 beside it (`wit-0.1/` … `wit-0.4/`).
+// has a file open elsewhere), and the `hold-ended` event. 0.6 adds
+// `tool-read` (bytes of a file inside an installed data pack the manifest
+// declares). The host serves 0.1 to 0.5 beside it (`wit-0.1/` … `wit-0.5/`).
 
 interface types {
     /// A JSON document as text (serde on both sides).
@@ -189,6 +190,14 @@ interface platform {
     output-list: func(cx: context, path: string, cap: u32) -> result<list<entry>, string>;
     output-write: func(cx: context, path: string, bytes: list<u8>) -> result<_, string>;
     output-remove: func(cx: context, path: string) -> result<_, string>;
+
+    /// 0.6: bytes of `path` inside the installed data pack `pack` of this
+    /// plugin's data tool `tool` (`[[tools]] kind = "data"`, `[[tools.packs]]`),
+    /// from `offset`, at most `cap` (≤ 8 MiB). `path` is relative to the
+    /// pack's folder: `..`, absolute paths, empty or dot-named components and
+    /// links are refused. At most 600 reads a minute per plugin and
+    /// workspace. Nothing in a pack is ever run.
+    tool-read: func(cx: context, tool: string, pack: string, path: string, offset: u64, cap: u32) -> result<list<u8>, string>;
 
     /// Publish a data surface (`diagnostics/1`, `output/1`, `sourcemap/1`,
     /// `knowledge/1`, `references/1`) under `key`: the host checks its shape and cap, keeps

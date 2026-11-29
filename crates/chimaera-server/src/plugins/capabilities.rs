@@ -16,7 +16,8 @@
 //!   `writes` names the document packages it may change (`may_write`): one
 //!   `write` atom per pattern, sandboxed.
 //! - **The tier** follows the atoms, never the author's word: a plugin that
-//!   runs or downloads a program is privileged.
+//!   runs or downloads a program, or downloads a data pack (0.6, one `data`
+//!   atom per pack; see `PRIVILEGED_KINDS` for why), is privileged.
 
 use std::collections::BTreeSet;
 
@@ -265,7 +266,29 @@ impl Tier {
 }
 
 /// The atom kinds that make a plugin privileged.
-const PRIVILEGED_KINDS: &[&str] = &["program", "program-also", "network", "download"];
+///
+/// `data` (a data pack, 0.6) is here although nothing in a pack runs. It
+/// could be sandboxed instead only if every one of these held, and kept
+/// holding:
+/// 1. Nothing in a pack is executed, put on a PATH, or given a `bin` or a
+///    setup step (`platform::validate` refuses them on a data tool;
+///    `jobs::resolve` and `browser` find tools by their programs, and a data
+///    tool has none).
+/// 2. The plugin reaches pack bytes only through `tool-read`
+///    (`packs::read`: bounded, rate-limited, descriptor-confined, no link
+///    followed), and no route or ticket serves a pack's folder.
+/// 3. The URL, size and sha256 are fixed in the manifest, and the fetch
+///    happens only on the person's click, never at the plugin's request.
+/// 4. The unpacker refuses every link and anything but plain files and
+///    folders, strips execute bits, and caps bytes, entries and file size
+///    (`toolchain::unpack_data`).
+/// 5. The sha256 is in the atom, so a changed pack asks for trust again.
+///
+/// Even with all five, what would remain is the person's bandwidth and disk
+/// on their click, and the pack's bytes parsed by the plugin inside its
+/// sandbox. Until that case is made and reviewed, a download of any kind
+/// keeps a plugin privileged.
+const PRIVILEGED_KINDS: &[&str] = &["program", "program-also", "network", "download", "data"];
 
 /// A plugin's capabilities: a set of atoms.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -352,6 +375,26 @@ impl Caps {
                     &a.platform,
                     host,
                     &a.sha256,
+                ]));
+            }
+            // A data tool's packs (0.6), one atom each: the tool and pack ids
+            // say which, the size is in it because the Can line names it
+            // (lines are built from atoms only), the sha256 changes with
+            // every pack update, which then asks again, and `unpack` is in it
+            // because one file valid as two kinds of archive can unpack to
+            // different contents under the same sha256.
+            for p in &tool.packs {
+                let host = super::platform::https_host(&p.url).unwrap_or("");
+                atoms.insert(atom(&[
+                    "data",
+                    &tool.id,
+                    &p.id,
+                    &p.name,
+                    &p.version,
+                    host,
+                    &p.sha256,
+                    &p.size.to_string(),
+                    &p.unpack,
                 ]));
             }
         }
@@ -467,7 +510,9 @@ impl Caps {
                 format!("{} and {last}", rest.join(", "))
             };
             plain(format!(
-                "Changes {named} files in this workspace, never over a newer version on disk"
+                "Changes {named} files in this workspace, never over a newer version on disk; \
+                 it can't add macros, embedded objects, run-program actions or links other \
+                 than web and mail links"
             ));
         }
         match (
@@ -597,6 +642,18 @@ impl Caps {
                 });
             }
         }
+        for p in of_kind("data") {
+            if let [_, _tool, _pack, name, version, host, _sha, size, _unpack] = p.as_slice() {
+                let mb = size.parse::<u64>().unwrap_or(0).div_ceil(1_000_000).max(1);
+                lines.push(Line {
+                    text: format!(
+                        "Downloads the {name} data pack {version} (about {mb} MB from {host}) \
+                         when you ask, into its own folder; it is only read, never run"
+                    ),
+                    privileged: true,
+                });
+            }
+        }
         let mut plain = |text: String| {
             lines.push(Line {
                 text,
@@ -643,6 +700,7 @@ impl Caps {
             "program-also",
             "network",
             "download",
+            "data",
             "web",
             "web-library",
             "web-host",
@@ -721,15 +779,27 @@ pub fn describe_bump(release: &str, pinned: &str) -> Result<Value, String> {
             .tools
             .iter()
             .flat_map(|t| {
-                t.artifacts.iter().map(move |a| {
+                let artifacts = t.artifacts.iter().map(move |a| {
                     json!({
                         "tool": t.id,
+                        "pack": null,
                         "platform": a.platform,
                         "url": a.url,
                         "sha256": a.sha256,
                         "size": a.size,
                     })
-                })
+                });
+                let packs = t.packs.iter().map(move |p| {
+                    json!({
+                        "tool": t.id,
+                        "pack": p.id,
+                        "platform": p.platform,
+                        "url": p.url,
+                        "sha256": p.sha256,
+                        "size": p.size,
+                    })
+                });
+                artifacts.chain(packs)
             })
             .collect();
         json!({
@@ -1029,7 +1099,8 @@ mod tests {
             m.caps.lines(),
             [Line {
                 text: "Changes *.pptx and decks/**/*.potx files in this workspace, never over \
-                       a newer version on disk"
+                       a newer version on disk; it can't add macros, embedded objects, \
+                       run-program actions or links other than web and mail links"
                     .into(),
                 privileged: false,
             }]
@@ -1037,13 +1108,16 @@ mod tests {
         let one = with_writes("0.5", "\"*.pptx\"").unwrap();
         assert_eq!(
             one.caps.lines()[0].text,
-            "Changes *.pptx files in this workspace, never over a newer version on disk"
+            "Changes *.pptx files in this workspace, never over a newer version on disk; it \
+             can't add macros, embedded objects, run-program actions or links other than web and mail \
+             links"
         );
         let three = with_writes("0.5", "\"c.ppsx\", \"a.pptx\", \"b.potx\"").unwrap();
         assert_eq!(
             three.caps.lines()[0].text,
             "Changes a.pptx, b.potx and c.ppsx files in this workspace, never over a newer \
-             version on disk"
+             version on disk; it can't add macros, embedded objects, run-program actions or \
+             links other than web and mail links"
         );
         // Order-free, and every pattern counts: adding or widening one asks.
         let swapped = with_writes("0.5", "\"*.pptx\", \"decks/**/*.potx\"").unwrap();
@@ -1062,7 +1136,11 @@ mod tests {
             .collect();
         assert_eq!(
             grown,
-            ["Changes decks/**/*.potx files in this workspace, never over a newer version on disk"]
+            [
+                "Changes decks/**/*.potx files in this workspace, never over a newer version on \
+              disk; it can't add macros, embedded objects, run-program actions or links other \
+              than web and mail links"
+            ]
         );
         // `chimaera plugin caps` has words for it.
         let v = describe_manifest(
@@ -1074,8 +1152,193 @@ mod tests {
         assert_eq!(v["atoms"], json!(["[\"write\",\"*.pptx\"]"]));
         assert_eq!(
             v["can"],
-            json!([{"text": "Changes *.pptx files in this workspace, never over a newer version on disk", "privileged": false}])
+            json!([{"text": "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links", "privileged": false}])
         );
+    }
+
+    const SHA_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// A 0.6 plugin whose only download is a data tool with `packs` (each
+    /// `(id, version, url, sha256, size, unpack)`), the tool's `kind` as
+    /// given.
+    fn data_text(kind: &str, packs: &[(&str, &str, &str, &str, u64, &str)]) -> String {
+        let mut text = format!(
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.6\"\n[[tools]]\nid = \"icons\"\nname = \"Icon packs\"\nkind = \"{kind}\"\n"
+        );
+        for (id, version, url, sha, size, unpack) in packs {
+            text.push_str(&format!(
+                "[[tools.packs]]\nid = \"{id}\"\nname = \"Pack {id}\"\nversion = \"{version}\"\n\
+                 platform = \"any\"\nurl = \"{url}\"\nsha256 = \"{sha}\"\nsize = {size}\n\
+                 unpack = \"{unpack}\"\n"
+            ));
+        }
+        text
+    }
+
+    const URL: &str = "https://example.org/packs/lucide-1.83.0.zip";
+
+    fn one_pack() -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        u64,
+        &'static str,
+    ) {
+        ("lucide", "1.83.0", URL, SHA_A, 786022, "zip")
+    }
+
+    #[test]
+    fn a_data_pack_is_a_privileged_atom_with_its_own_line() {
+        let m = super::super::parse_manifest(&data_text("data", &[one_pack()])).unwrap();
+        assert_eq!(m.caps.tier(), Tier::Privileged, "a download of any kind");
+        let atoms: Vec<&str> = m.caps.atoms().collect();
+        assert_eq!(
+            atoms,
+            [atom(&[
+                "data",
+                "icons",
+                "lucide",
+                "Pack lucide",
+                "1.83.0",
+                "example.org",
+                SHA_A,
+                "786022",
+                "zip"
+            ])
+            .as_str()]
+        );
+        assert_eq!(
+            m.caps.lines(),
+            [Line {
+                text: "Downloads the Pack lucide data pack 1.83.0 (about 1 MB from example.org) \
+                       when you ask, into its own folder; it is only read, never run"
+                    .into(),
+                privileged: true,
+            }]
+        );
+        // Rounded up to whole MB, at least 1.
+        let small = super::super::parse_manifest(&data_text(
+            "data",
+            &[
+                ("tiny", "1", URL, SHA_A, 1, "zip"),
+                ("big", "1", URL, SHA_B, 67_140_812, "tar"),
+            ],
+        ))
+        .unwrap();
+        let text: Vec<String> = small.caps.lines().into_iter().map(|l| l.text).collect();
+        assert!(
+            text.iter().any(|t| t.contains("(about 1 MB from")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("(about 68 MB from")),
+            "{text:?}"
+        );
+        assert_eq!(text.len(), 2, "one line per pack");
+    }
+
+    #[test]
+    fn a_packs_sha256_version_size_unpack_or_host_changes_its_atom() {
+        let base = super::super::parse_manifest(&data_text("data", &[one_pack()])).unwrap();
+        let (id, version, url, sha, size, unpack) = one_pack();
+        for (label, pack) in [
+            ("sha256", (id, version, url, SHA_B, size, unpack)),
+            ("version", (id, "1.84.0", url, sha, size, unpack)),
+            ("size", (id, version, url, sha, size + 1, unpack)),
+            ("unpack", (id, version, url, sha, size, "tar")),
+            (
+                "host",
+                (
+                    id,
+                    version,
+                    "https://other.example/lucide-1.83.0.zip",
+                    sha,
+                    size,
+                    unpack,
+                ),
+            ),
+        ] {
+            let next = super::super::parse_manifest(&data_text("data", &[pack])).unwrap();
+            assert_ne!(base.caps.digest(), next.caps.digest(), "{label}");
+            assert!(!base.caps.covers(&next.caps), "{label}: asks again");
+        }
+    }
+
+    #[test]
+    fn a_bump_names_each_pack_download() {
+        let text = data_text("data", &[one_pack()]);
+        let v = describe_bump(&text, &text).unwrap();
+        assert_eq!(
+            v["release"]["downloads"],
+            json!([{"tool": "icons", "pack": "lucide", "platform": "any", "url": URL,
+                    "sha256": SHA_A, "size": 786022}])
+        );
+        assert_eq!(v["release"]["tier"], "privileged");
+        assert_eq!(v["same_behaviour"], true);
+        // A program artifact's row says it is no pack.
+        let program = "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+             api = \"0.6\"\n[[programs]]\nname = \"jq\"\n[[tools]]\nid = \"jq\"\nname = \"jq\"\n\
+             version = \"1.7\"\nprograms = [\"jq\"]\n[[tools.artifacts]]\nplatform = \"linux-x86_64\"\n\
+             url = \"https://example.org/jq\"\n\
+             sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\
+             size = 10\nunpack = \"none\"\n";
+        let v = describe_bump(program, program).unwrap();
+        assert_eq!(v["release"]["downloads"][0]["pack"], Value::Null);
+        assert_eq!(v["release"]["downloads"][0]["tool"], "jq");
+    }
+
+    #[test]
+    fn every_pack_field_and_a_tools_kind_are_behaviour() {
+        let parse = |t: &str| super::super::parse_manifest(t).unwrap();
+        let (id, version, url, sha, size, unpack) = one_pack();
+        let second = ("feather", "4.29.0", URL, SHA_B, 1000, "tar.gz");
+        let base = parse(&data_text("data", &[one_pack(), second]));
+        assert!(super::super::same_behaviour(&base, &base.clone()));
+        for (label, packs) in [
+            (
+                "url",
+                vec![
+                    (
+                        id,
+                        version,
+                        "https://example.org/packs/other.zip",
+                        sha,
+                        size,
+                        unpack,
+                    ),
+                    second,
+                ],
+            ),
+            (
+                "sha256",
+                vec![(id, version, url, SHA_B, size, unpack), second],
+            ),
+            (
+                "size",
+                vec![(id, version, url, sha, size + 1, unpack), second],
+            ),
+            ("unpack", vec![(id, version, url, sha, size, "tar"), second]),
+            (
+                "version",
+                vec![(id, "1.84.0", url, sha, size, unpack), second],
+            ),
+            (
+                "id",
+                vec![("lucide2", version, url, sha, size, unpack), second],
+            ),
+            ("order", vec![second, one_pack()]),
+        ] {
+            let next = parse(&data_text("data", &packs));
+            assert!(!super::super::same_behaviour(&base, &next), "{label}");
+        }
+        // A tool's kind (a program tool with packs doesn't parse, so the
+        // kind is changed on the parsed manifest).
+        let mut as_programs = base.clone();
+        as_programs.tools[0].kind = super::super::platform::ToolKind::Programs;
+        assert!(!super::super::same_behaviour(&base, &as_programs), "kind");
     }
 
     #[test]
