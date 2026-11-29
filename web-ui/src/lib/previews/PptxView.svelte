@@ -39,6 +39,13 @@
    * own show and follows this one (and this one it) by slide part and build.
    * A click in the show advances, except on a link the slide made
    * navigable or while text is being selected.
+   *
+   * The timeline rail (`PptxTimeline.svelte`, the bar's timeline switch,
+   * offered when the deck has any animation or transition; browsing and
+   * editing only): the slide's transition and each click's effects,
+   * read-only. A row outlines its target on the stage and, clicked, shows
+   * the slide after its click (in edit mode it selects the shape). Each
+   * thumbnail is marked for a transition and for builds (`PptxSlideMarks`).
    */
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
@@ -57,6 +64,11 @@
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
   import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
+  import PptxTimeline from "./PptxTimeline.svelte";
+  import PptxSlideMarks from "./PptxSlideMarks.svelte";
+  import { DeckMarks, marksTitle, shapeIndex, type RailShape } from "./pptxTimelineRows";
+  import { markBox, targetElements, type MarkBox } from "./pptxTimelineMark";
+  import type { Target } from "./pptxTiming";
   import { sanitizeRendered } from "./officeSafety";
   import { revealRequest, takeReveal } from "../shared/reveal";
   import { activateUrl } from "../shared/urlOpen";
@@ -113,6 +125,7 @@
   let deckGen = $state(0);
   /** The view's root: what a show window copies (its pane's tab). */
   let viewEl = $state<HTMLDivElement | null>(null);
+  let viewW = $state(0);
 
   /** Two windows on this file keep step on this channel. */
   const wsId = getActiveWorkspaceId() ?? "";
@@ -515,6 +528,7 @@
 
   function resetTimelines(d: Deck): void {
     timings.reset(d.presentation.slides);
+    deckMarks.reset();
   }
 
   /** Slide `i`'s timing, parsed on first ask. */
@@ -687,6 +701,101 @@
     return () => clearTimeout(timer);
   });
 
+  // --- the timeline rail and the thumbnails' marks -----------------------------------
+  // Read-only, both: what the deck's timing says (`pptxTimelineRows.ts`).
+
+  /** The rail's switch: kept while the view lives, as the notes' and the
+   *  thumbnails' are. */
+  let showTimeline = $state(false);
+  /** Each slide's marks, read a few slides at a time after a deck lands. */
+  const deckMarks = new DeckMarks();
+  let marksGen = $state(0);
+  const MARKS_BUDGET_MS = 6;
+  $effect(() => {
+    void deckGen;
+    void slideGen;
+    if (deck === null || !onScreen.shown) return;
+    let t = setTimeout(function pump() {
+      if (disposed) return;
+      const slides = deck?.presentation.slides ?? [];
+      const more = deckMarks.read(slides, show.at.slide, (i) => timings.peek(slides[i]), MARKS_BUDGET_MS);
+      marksGen += 1;
+      if (more) t = setTimeout(pump, 30);
+    }, 90);
+    return () => clearTimeout(t);
+  });
+  /** Some slide has an animation or a transition: the rail is offered. */
+  const deckAnimated = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deckMarks.animated;
+  });
+  const thumbMarks = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deck?.presentation.slides.map((sl) => deckMarks.of(sl.slidePath)) ?? [];
+  });
+  /** The rail is on screen: never in the show, the presenter's view or a show window. */
+  const railOpen = $derived(showTimeline && deckAnimated && deck !== null && show.mode === "browse" && !show.isShowWindow);
+  /** A pane too narrow for the rail beside the stage has it underneath. */
+  const railStacked = $derived(viewW > 0 && viewW < 620);
+
+  const NO_SHAPES: ReadonlyMap<string, RailShape> = new Map();
+  /** The current slide's shapes by id, for the rail's names (only while it is open). */
+  const railShapes = $derived.by(() => {
+    void slideGen;
+    void deckGen;
+    const d = deck;
+    const sl = railOpen ? d?.presentation.slides[current] : undefined;
+    if (d === null || sl === undefined) return NO_SHAPES;
+    try {
+      materializeSlideNodes(d.presentation, sl);
+    } catch {
+      // Named as far as it parsed.
+    }
+    return shapeIndex(sl.nodes);
+  });
+
+  /** The target a rail row points at, and its outline on the stage: an
+   *  overlay of the view's own, measured after the build is on the slide. */
+  let railHover = $state.raw<Target | null>(null);
+  let railMark = $state.raw<(MarkBox & { tight: boolean }) | null>(null);
+  /** A target is measured once more a moment after it is first pointed at:
+   *  the renderer finishes a slide's text layout late (fonts, autofit). */
+  let railAgain = $state(0);
+  let railMeasured: Target | null = null;
+  $effect(() => {
+    const t = railOpen ? railHover : null;
+    void railAgain;
+    // Whatever moves the target moves its outline: a build, a redraw, the fit.
+    void buildAt;
+    void timed;
+    void scale;
+    void slideGen;
+    void deckGen;
+    void editMode;
+    void holding;
+    void edits.version;
+    const box = boxEl;
+    const i = current;
+    const got =
+      t === null || box === null
+        ? null
+        : untrack(() => {
+            const handle = stageHandles.get(i);
+            return handle === undefined ? null : markBox(targetElements(stageTags.get(handle.element), railShapes.get(t.spid), t), box);
+          });
+    // A paragraph sits between its neighbours: its outline hugs it.
+    railMark = got === null || t === null ? null : { ...got, tight: t.para !== null && !t.bg };
+    if (t === null || t === railMeasured) return;
+    railMeasured = t;
+    const again = setTimeout(() => {
+      if (!disposed) railAgain += 1;
+    }, 300);
+    return () => clearTimeout(again);
+  });
 
   // --- editing ---------------------------------------------------------------------
 
@@ -840,6 +949,7 @@
     };
     d.presentation.slides[i] = fresh;
     timings.replace(fresh, xml);
+    deckMarks.put(fresh.slidePath, timings.peek(fresh));
     try {
       materializeSlideNodes(d.presentation, fresh);
     } catch {
@@ -1686,7 +1796,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="pptx-view" bind:this={viewEl} onkeydown={onViewKey}>
+<div class="pptx-view" bind:this={viewEl} bind:clientWidth={viewW} onkeydown={onViewKey}>
   <div class="slides-bar">
     {#if deck !== null}
       <button class="bbtn icon" onclick={() => go(current - 1)} disabled={current === 0} title="previous slide (←)" aria-label="previous slide">
@@ -1762,6 +1872,20 @@
           <button class="bbtn" class:on={showNotes} onclick={() => (showNotes = !showNotes)} title="show or hide the speaker notes">notes</button>
         {/if}
         <button class="bbtn" class:on={showThumbs} onclick={() => (showThumbs = !showThumbs)} title="show or hide the thumbnail strip">thumbnails</button>
+        {#if deckAnimated && !show.isShowWindow}
+          <button
+            class="bbtn icon rail-btn"
+            class:on={showTimeline}
+            onclick={() => (showTimeline = !showTimeline)}
+            aria-label="animation timeline"
+            aria-pressed={showTimeline}
+            title="show or hide the animation timeline: each click's effects and the slide's transition"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+              ><path d="M2.6 2.5v11" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /><path d="M5.4 4.4h4.2M7.6 8h5.8M5.4 11.6h3.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg
+            >
+          </button>
+        {/if}
         <button
           class="bbtn icon area-btn"
           class:on={areaMode}
@@ -1961,6 +2085,19 @@
               style:height="{pick.h * ptScale}px"
             ></div>
           {/if}
+          {#if railMark !== null}
+            {@const pad = railMark.tight ? 1 : 3}
+            <div
+              class="rail-mark"
+              class:tight={railMark.tight}
+              aria-hidden="true"
+              style:left="{railMark.cx - railMark.w / 2 - pad}px"
+              style:top="{railMark.cy - railMark.h / 2 - pad}px"
+              style:width="{railMark.w + 2 * pad}px"
+              style:height="{railMark.h + 2 * pad}px"
+              style:transform={railMark.deg === 0 ? null : `rotate(${railMark.deg}deg)`}
+            ></div>
+          {/if}
           <span class="slide-ref" hidden={editMode}>
             <ReferenceButton pick={slidePick} label="slide {current + 1}" text="slide {current + 1}" />
           </span>
@@ -1993,6 +2130,9 @@
   <div class="strip" class:flush={show.mode === "presenter"} bind:this={stripEl} onscroll={() => stripEl !== null && (stripLeft = stripEl.scrollLeft)}>
     <div class="strip-inner" style:width="{count * (thumbW + THUMB_GAP) - THUMB_GAP}px" style:height="{THUMB_H}px">
       {#each { length: count } as _, i (i)}
+        {@const marks = thumbMarks[i] ?? null}
+        {@const marked = marks === null ? "" : marksTitle(marks)}
+        {@const markedAloud = marks === null ? "" : marksTitle(marks, ", ")}
         <button
           class="thumb"
           class:on={i === current}
@@ -2016,10 +2156,12 @@
             go(i);
             stageEl?.focus();
           }}
-          aria-label="slide {i + 1}"
+          aria-label="slide {i + 1}{markedAloud === '' ? '' : `, ${markedAloud}`}"
+          title={marked === "" ? undefined : marked}
           aria-current={i === current ? "true" : undefined}
         >
           <span class="thumb-slide" style:width="{w}px" style:height="{h}px" style:transform="scale({thumbScale})"></span>
+          {#if marks !== null}<PptxSlideMarks {marks} />{/if}
           <span class="num">{i + 1}</span>
         </button>
       {/each}
@@ -2064,7 +2206,28 @@
       wallClock={show.wallClock}
     />
   {:else}
-    {@render stageView()}
+    <!-- The stage, and the timeline rail beside it (under it in a narrow pane). -->
+    <div class="main" class:stacked={railStacked}>
+      {@render stageView()}
+      {#if railOpen}
+        <PptxTimeline
+          timeline={timed?.timeline ?? null}
+          shapes={railShapes}
+          at={buildAt}
+          editing={editMode}
+          selected={selectedShape}
+          slideNo={current + 1}
+          stacked={railStacked}
+          onpick={(k) => setBuild(k)}
+          onclear={() => setBuild(null)}
+          onselect={(id) => {
+            // Typing in a shape or mid-drag, the slide is the edit layer's.
+            if (!texting && !holding) selectedShape = id;
+          }}
+          onpoint={(t) => (railHover = t)}
+        />
+      {/if}
+    </div>
 
     {#if deck !== null && showNotes && (note !== "" || noteSkipped) && !presenting}
       {#if noteSkipped}
@@ -2268,9 +2431,21 @@
     cursor: default;
   }
 
+  .main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  .main.stacked {
+    flex-direction: column;
+  }
+
   .stage {
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     align-items: center;
@@ -2443,6 +2618,34 @@
 
   .bbtn.on.area-btn {
     color: var(--accent);
+  }
+
+  /* The timeline's switch is a picture: on, it is filled as well as lit. */
+  .bbtn.on.rail-btn,
+  .bbtn.on.rail-btn:hover {
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
+  }
+
+  /* What a timeline row points at: an outline over the slide, never a
+     style on the slide's own shapes. */
+  .rail-mark {
+    position: absolute;
+    z-index: 3;
+    box-sizing: border-box;
+    pointer-events: none;
+    border: 1.5px solid var(--accent);
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, #fff 70%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+
+  /* A paragraph's: no halo over the lines above and below it. */
+  .rail-mark.tight {
+    border-width: 1px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    box-shadow: none;
   }
 
   .present-count {

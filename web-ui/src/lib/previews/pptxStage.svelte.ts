@@ -390,6 +390,18 @@ export class SlideTimings {
     return got;
   }
 
+  /** The slide's timeline for a look that keeps nothing (a thumbnail's
+   *  marks): the parsed one where there is one, else read from the extract,
+   *  which stays as it is; no states are built. Null when nothing was kept. */
+  peek(sl: TimedSlide | undefined): SlideTimeline | null {
+    if (sl === undefined) return null;
+    const hit = this.#parsed.get(sl.slidePath);
+    if (hit !== undefined) return hit.timeline;
+    const ex = this.#extracts.get(sl.slidePath);
+    if (ex === undefined) return null;
+    return ex.timeline ?? (ex.source === null ? null : parseTimeline(ex.source));
+  }
+
   /** Build counts per slide for `deckStep` (one where not parsed yet). */
   counts(slides: readonly TimedSlide[]): number[] {
     return slides.map((sl) => this.#parsed.get(sl.slidePath)?.states.length ?? 1);

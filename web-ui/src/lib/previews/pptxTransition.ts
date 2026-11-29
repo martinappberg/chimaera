@@ -80,6 +80,53 @@ const FADE_NAMES: Partial<Record<TransitionKind, string>> = {
   zoom: "box",
 };
 
+/** The ribbon's name where it isn't the kind's own (the contract's prose:
+ *  "fade through black", "uncover (`p:pull`)", "checkerboard (`p:checker`)").
+ *  Its own list, not `FADE_NAMES`': a kind keeps its name when it is drawn. */
+const KIND_NAMES: Partial<Record<TransitionKind, string>> = {
+  "fade-black": "fade through black",
+  "cut-black": "cut through black",
+  pull: "uncover",
+  checker: "checkerboard",
+  newsflash: "news flash",
+  randomBar: "random bars",
+  zoom: "box",
+};
+
+/** Where a transition travels, by its `dir` or `orient` as written (R14):
+ *  the direction of travel, as the player moves it (`VECTORS`). */
+const DIR_WORDS: ReadonlyMap<string, string> = new Map([
+  ["l", "left"],
+  ["r", "right"],
+  ["u", "up"],
+  ["d", "down"],
+  ["lu", "left-up"],
+  ["ru", "right-up"],
+  ["ld", "left-down"],
+  ["rd", "right-down"],
+  ["in", "in"],
+  ["out", "out"],
+  ["horz", "horizontal"],
+  ["vert", "vertical"],
+]);
+
+/**
+ * A transition in the words the viewer uses for it everywhere (the bar's
+ * note, the timeline rail, a thumbnail's tooltip): the ribbon's name for
+ * its kind, then its orientation and direction as written, `morph` with
+ * its option. A kind R14 doesn't name is `other`: the file's own element
+ * name is never shown (it is the file's to choose).
+ */
+export function transitionName(tr: Transition): string {
+  if (tr.kind === "morph") return tr.morph === "byWord" ? "morph by word" : tr.morph === "byChar" ? "morph by character" : "morph by object";
+  const words = [KIND_NAMES[tr.kind] ?? tr.kind];
+  for (const v of [tr.orient, tr.dir]) {
+    const w = v === null ? undefined : DIR_WORDS.get(v);
+    if (w !== undefined) words.push(w);
+  }
+  return words.join(" ");
+}
+
 /** How the viewer plays a transition: as PowerPoint draws it (`motion`),
  *  at once (`cut`), or as a fade, with why. */
 export function transitionPlayed(tr: Transition): { as: "motion" | "cut" | "fade"; note: string | null } {
