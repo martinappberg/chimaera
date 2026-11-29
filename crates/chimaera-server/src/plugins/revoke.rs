@@ -394,7 +394,7 @@ pub(crate) async fn apply(state: &Arc<AppState>) {
             .await;
         }
     }
-    state.changes.notify_waiters();
+    super::releases::announce(state);
 }
 
 /// A block on the wire: `{level, reason}`.

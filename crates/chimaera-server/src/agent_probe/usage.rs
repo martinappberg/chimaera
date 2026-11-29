@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::{
-    base_command, bin_of, read_rpc_line, wrapped, CodexRpc, GroupKill, ProbePrelude, GATE,
+    base_command, bin_of, gate, read_rpc_line, wrapped, CodexRpc, GroupKill, ProbePrelude,
 };
 use crate::agents::AgentKind;
 use crate::AppState;
@@ -87,7 +87,7 @@ async fn read(state: &Arc<AppState>, kind: AgentKind, agent: &str, refresh: bool
         Ok(found) => found,
         Err(error) => return failed(error),
     };
-    let _permit = GATE.acquire().await;
+    let _permit = gate(state).await;
     // Whoever held the gate may have just answered the same question.
     if !refresh {
         if let Some(hit) = state.probes.get(&key) {

@@ -310,7 +310,7 @@ github = "owner/repo"
 (Real manifests: the `plugin.toml` at the root of each first-party
 repository; each names its own repository in `[release]`, which is where
 chimaera installs them from. The host records that source; a manifest alone cannot
-grant a copy the maintainer badge.
+grant a copy the maintainers' verified mark.
 `[requires] chimaera` above is an illustration; none carries it.
 Mycelium v0.1.1 moves its agent plugin from `requires` to `recommends`: the
 Knowledge reader works with no agent plugin at all; v0.1.2 adds its
@@ -326,9 +326,9 @@ What each part does, and what exists today:
 | `version`, `api` | which build runs, and the WIT it needs; `api` is a gate | `plugins::gate`, `resolve` |
 | `detect.any` | footprint → "active here" (no path component may be a symlink); each path relative, plain components only (no `..`, `.` or absolute path: refused at parse) | `plugins::validate`, `plugins::detect_blocking` |
 | `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal PowerPoint extension: `pptx`, `ppsx` or `potx`) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
-| `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer (Claude/Codex marketplace pipeline, Antigravity/Grok native source) in a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
+| `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer: for Claude and Codex (the marketplace pipeline) a background job on the daemon whose output shows only if it fails, with a Stop while it runs; for Antigravity and Grok (their native source) a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
 | `recommends.agent_plugins` | the same shape and the same install route, attach-sheet step and hook trust, for an agent-side plugin that makes this one more useful to the agents the user runs but is never needed: the card's **Agent-side plugin** box, one row per agent installed here ("claude · installed 0.7.2", "codex · not installed [Install]") | `agent_probe.rs`, `plugins::install_requirement` |
-| `requires.agent_plugins.<agent>.version`, `recommends.agent_plugins.<agent>.version` | optional: the agent-side plugin's version this release was written for, a plain version (`1.2.0`; refused at parse otherwise). When the agent reports an older installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's row reads "installed 0.1.0 · 0.2.1 available" with **Update**, which runs the agent's own update in a visible terminal on that click (claude: `plugin marketplace update` then `plugin update`; codex: `plugin marketplace upgrade` then `plugin add`). Changing it is a behaviour change, so a lock bump that moves it waits for a maintainer; it asks the user for no new trust. A daemon older than this field refuses a manifest that carries it, like any unknown key | `plugins::validate`, `agent_probe.rs`, `plugins::install_requirement` |
+| `requires.agent_plugins.<agent>.version`, `recommends.agent_plugins.<agent>.version` | optional: the agent-side plugin's version this release was written for, a plain version (`1.2.0`; refused at parse otherwise). When the agent reports an older installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's row reads "installed 0.1.0 · 0.2.1 available" with **Update**, which runs the agent's own update on that click as a background job, its output shown only if it fails (claude: `plugin marketplace update` then `plugin update`; codex: `plugin marketplace upgrade` then `plugin add`). Changing it is a behaviour change, so a lock bump that moves it waits for a maintainer; it asks the user for no new trust. A daemon older than this field refuses a manifest that carries it, like any unknown key | `plugins::validate`, `agent_probe.rs`, `plugins::install_requirement` |
 | `requires.summary`, `recommends.summary` | optional: one plain sentence saying what the agent-side plugin is for; the box and the attach sheet's step 1 say it above the agents' rows (`requires_summary` / `recommends_summary` on the wire; a plain fallback when absent) | `manifest_json` |
 | `requires.chimaera` | a gate: this daemon's version must match | `plugins::gate` |
 | `setup.prompt` | a new chat session of the user's chosen agent, sent this prompt | `plugins::setup_workspace` |
@@ -340,7 +340,7 @@ What each part does, and what exists today:
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
 | `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
-| `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the maintainer badge additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
+| `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the verified mark additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
 What a manifest says is read before anything is installed, too: a card
 opened before Install, and a repository previewed from the Extensions tab's
@@ -692,8 +692,8 @@ The integration runs in the daemon's tests:
 
 What the card shows is the daemon's, never the plugin's own claim:
 
-- **The check badge** ("Verified by the Chimaera maintainers"; `first_party`
-  on the wire): the plugin's id is in `plugins/plugins.lock` — the curated
+- **"verified by Chimaera"** (the opened card's meta line; `first_party`
+  on the wire — a plugin without it wears a "not verified" tag instead): the plugin's id is in `plugins/plugins.lock` — the curated
   list the maintainers keep, whose versions follow each repository's releases
   automatically (CI-gated) — and the installed copy's `[release] github`
   matches the lock's `repo` (case-insensitive). The bytes must also match the
@@ -701,15 +701,15 @@ What the card shows is the daemon's, never the plugin's own claim:
   `source-github`. Its standing must also remain `verified`: a sandboxed
   update needs the lock's approved capability digest; a privileged build
   needs the pinned version and verified bytes. Local installs do not copy
-  that marker, so a rebuilt copy cannot assert the badge.
+  that marker, so a rebuilt copy cannot assert it.
 - **"local build"**: the copy was installed from a directory (`--path`;
   `local_path` on the wire).
 - **Can**: what it can do, in the daemon's words (`can` on the wire), for
   every plugin, verified or not — and, when it can't run on this host, why
   (`hold`: waiting for the user's trust, blocked by Chimaera, or the host's
-  policy). A sandboxed first-party update keeps the badge only while its
+  policy). A sandboxed first-party update stays verified only while its
   capability digest is the one the lock recorded (`caps`); one that asks for
-  more is the user's to trust, and loses the badge. Privileged builds require
+  more is the user's to trust, and reads "not verified". Privileged builds require
   the lock's pin even when their capability digest stays the same.
 - **Nothing about checksums.** The safety mechanism is the daemon's: it
   checks every download against the release's `SHA256SUMS` (and a
@@ -743,7 +743,7 @@ A first-party bump:
 2. Daemons that have it installed offer it: the checker asks every
    installed plugin whose manifest names `[release]`, and **Update** (or
    `chimaera plugin update <id>`) installs it. A first-party copy updated past
-   the pin keeps its check badge only when sandboxed and its capabilities
+   the pin stays verified only when sandboxed and its capabilities
    still match the lock; privileged updates require review/trust until pinned.
 3. The chimaera repository follows on its own: within the hour, the
    `plugin-lock` workflow checks the new release (`SHA256SUMS` against the
@@ -788,7 +788,7 @@ host:
   only then makes it current under `~/.chimaera/plugins/<id>/<version>/`,
   with the release's `SHA256SUMS` beside the two files (re-checked each time
   the catalog loads it). It then runs under the same host and limits as a
-  first-party plugin, off until switched on. It never gets the check badge.
+  first-party plugin, off until switched on. It always reads "not verified".
 
 ## Versions and updates, from the author's side
 

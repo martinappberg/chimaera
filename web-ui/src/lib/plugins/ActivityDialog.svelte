@@ -11,7 +11,8 @@
   import { modalFocus } from "../shared/modalFocus";
   import { packageWriteWords } from "./activityPackage";
   import { activityTime, activityWords } from "./installCopy";
-  import { fetchPluginActivity, isMissingRoute, type ActivityEntry } from "./store";
+  import { isMissingRoute } from "./store";
+  import { fetchPluginActivity, type ActivityEntry } from "./pluginActions";
 
   interface Props {
     pluginId: string;

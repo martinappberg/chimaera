@@ -6,7 +6,11 @@
    * asks for more, what it would also do (the running version keeps running
    * until the user decides); then everything it can do, in the daemon's
    * words. A plugin that runs programs says so plainly and is confirmed by
-   * typing its name. Confirming sends the capability digest shown — if the
+   * typing its name — unless it is curated (`ask.curated`: the id is in
+   * Chimaera's curated list and the release comes from its repository): then
+   * the lead says it is from that list and how it differs from the version the
+   * maintainers checked, the "It can" list names the programs, and a click
+   * confirms. Confirming sends the capability digest shown — if the
    * plugin changed meanwhile, the daemon asks again.
    *
    * ConfirmDialog's scrim, focus and keys: focus starts on Cancel, Escape
@@ -32,7 +36,8 @@
 
   const words = $derived(trustWords(ask, mode));
   const grown = $derived(ask.grown !== null && ask.grown.length > 0 ? ask.grown : null);
-  const privileged = $derived(ask.tier === "privileged");
+  // A curated release's Can list already names its programs: no warning box.
+  const warnPrograms = $derived(ask.tier === "privileged" && !ask.curated);
   let typed = $state("");
   const confirmed = $derived(ask.confirm === null || typed.trim() === ask.confirm);
 </script>
@@ -62,7 +67,7 @@
   >
     <div class="title" id="trust-title">{words.title}</div>
     <p class="lead">{words.lead}</p>
-    {#if privileged}
+    {#if warnPrograms}
       <p class="warn" role="note">
         It runs programs on this host. A program can do anything its arguments allow, so trust it only if you trust
         its author.

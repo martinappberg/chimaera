@@ -4,7 +4,7 @@
  * a file a person had open, the plugin's note, and the file's old and new
  * hash shortened. Pure, beside `installCopy.ts::activityWords`.
  */
-import type { ActivityEntry } from "./store";
+import type { ActivityEntry } from "./pluginActions";
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);

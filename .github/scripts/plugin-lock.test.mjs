@@ -7,8 +7,13 @@ import { fileURLToPath } from "node:url";
 
 import { evaluate, impactReport, loadRegistry, parseDocsUnaffected } from "../../scripts/change-impact.mjs";
 
+import { historyFrom } from "../../scripts/plugin-history.mjs";
 import {
+  appendHistory,
   assertOnMain,
+  BUMP_PATHS,
+  HISTORY_PATH,
+  parseHistory,
   attestationArgs,
   attestationIdentity,
   bumpFacts,
@@ -1015,7 +1020,7 @@ const REASON = docsUnaffectedLine(IDS).split(" — ").slice(1).join(" — ");
 
 /** What the change-impact check says of a bump PR: the lock is its only change. */
 function impactOf(body) {
-  const report = impactReport({ registry: REGISTRY, changed: [LOCK_PATH] });
+  const report = impactReport({ registry: REGISTRY, changed: BUMP_PATHS });
   const excuses = parseDocsUnaffected(body);
   return { excuses, verdict: evaluate(report, excuses) };
 }
@@ -1103,4 +1108,40 @@ test("a registry that can't be read, or maps nothing to the lock, warns and the 
   assert.equal(logs.length, 2, "the real registry warns nothing");
   // With no docs the body is the old one: no docs line at all.
   assert.doesNotMatch(pullRequest([UNCHANGED()], broken).body, /docs unaffected|may be stale/i);
+});
+
+test("the repository's own history parses: each past pin once, from an id the lock lists", () => {
+  const lock = parseLock(readFileSync(new URL("../../plugins/plugins.lock", import.meta.url), "utf8"));
+  const pins = parseHistory(readFileSync(new URL(`../../${HISTORY_PATH}`, import.meta.url), "utf8"));
+  assert.ok(pins.length >= 1);
+  for (const p of pins) assert.ok(lock.some((l) => l.id === p.id), `${p.id} is not in the lock`);
+});
+
+test("a bump appends the pin it replaces to the history, once, and the grammar is strict", () => {
+  const pin = (id, version) => ({ id, version, sha256_wasm: "a".repeat(64), sha256_toml: "b".repeat(64) });
+  const header = "# past pins\n";
+  const once = appendHistory(header, [pin("latex", "0.1.3")]);
+  assert.ok(once.startsWith(header));
+  assert.deepEqual(parseHistory(once), [pin("latex", "0.1.3")]);
+  const again = appendHistory(once, [pin("latex", "0.1.3"), pin("mycelium", "0.1.2")]);
+  assert.deepEqual(
+    parseHistory(again).map((p) => `${p.id}@${p.version}`),
+    ["latex@0.1.3", "mycelium@0.1.2"],
+  );
+  assert.ok(again.startsWith(once), "appended, nothing before it rewritten");
+  assert.throws(() => parseHistory(`${once}${once.slice(header.length)}`), /twice/);
+  assert.throws(() => parseHistory('[[pinned]]\nid = "x"\nversion = "1.0.0"\n'), /has no sha256_wasm/);
+  assert.throws(() => parseHistory('[[pinned]]\nid = "x"\ntier = "sandboxed"\n'), /unknown key/);
+  assert.throws(() => appendHistory(header, [{ ...pin("x", "1.0.0"), version: '1"' }]), /can't store/);
+});
+
+test("the history rebuilt from old locks: past pins of ids the lock lists, never its current pins", () => {
+  const old = (version, wasm) => `[[plugin]]\nid = "latex"\nversion = "${version}"\nrepo = "martinappberg/chimaera-plugin-latex"\nsha256_wasm = "${wasm.repeat(64)}"\nsha256_toml = "${"c".repeat(64)}"\n`;
+  const retired = `[[plugin]]\nid = "gone"\nversion = "0.1.0"\nrepo = "o/gone"\nsha256_wasm = "${"d".repeat(64)}"\nsha256_toml = "${"d".repeat(64)}"\n`;
+  const text = historyFrom([old("0.1.1", "e"), old("0.1.2", "f"), LOCK, retired, old("0.1.1", "e")], LOCK);
+  assert.deepEqual(
+    parseHistory(text).map((p) => `${p.id}@${p.version}`),
+    ["latex@0.1.1", "latex@0.1.2"],
+  );
+  assert.throws(() => historyFrom([old("0.1.1", "e"), old("0.1.1", "9")], LOCK), /two different sets of hashes/);
 });

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { agentName, agentExtensionAction } from "./store";
+  import { agentName } from "./store";
+  import { agentExtensionAction } from "./pluginActions";
   let { agent, wsId, onOpenSession, section = "plugins", canInstall = false }: {
     agent: string; wsId: string; onOpenSession: (id: string) => void;
     section?: "plugins" | "connections"; canInstall?: boolean;
