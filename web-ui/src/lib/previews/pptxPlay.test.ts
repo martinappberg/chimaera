@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, MASK_MAX_LEVELS, maskCacheStats, maskImages, maskLevels, paintedKeyframes, prepareMaskImages, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
+import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, fadedPattern, MASK_MAX_LEVELS, maskCacheStats, maskImages, maskLevels, paintedKeyframes, prepareMaskImages, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
 import type { Pattern } from "./pptxMotion";
 import type { TaggedSlide } from "./pptxTag";
 import { buildStates, parseTimeline, type BuildState, type GoldenSlide } from "./pptxTiming";
@@ -508,13 +508,68 @@ describe("pattern pictures are bounded and outlive no click", () => {
     expect((globalThis as { document?: unknown }).document).toBe(saved);
   });
 
+  it("loads every picture before a run may use it, and lets go of them when cleared (a picture's first paint as a mask was blank: a strobe)", async () => {
+    const g = globalThis as unknown as { document?: unknown; Image?: unknown; requestAnimationFrame?: unknown };
+    const saved = { Image: g.Image, raf: g.requestAnimationFrame };
+    const helpers: { style: { cssText: string }; removed: boolean }[] = [];
+    let decodes = 0;
+    g.Image = class {
+      src = "";
+      decode() {
+        decodes++;
+        return Promise.resolve();
+      }
+    };
+    g.requestAnimationFrame = (f: () => void) => void Promise.resolve().then(f);
+    try {
+      await withCanvas(async () => {
+        const doc = g.document as { body?: unknown; createElement: (t: string) => unknown };
+        const make = doc.createElement;
+        doc.createElement = (t: string) => {
+          if (t !== "div") return make(t);
+          const h = { style: { cssText: "" }, dataset: {}, removed: false, setAttribute() {}, remove() { h.removed = true; } };
+          helpers.push(h);
+          return h;
+        };
+        doc.body = { appendChild() {} };
+        const set = maskImages({ kind: "dissolve", horizontal: false, out: false }, 100, 100, 0, "9", 12)!;
+        // Not playable until every picture is decoded, then a frame later.
+        expect(set.ready).toBeFalsy();
+        expect(helpers.length).toBe(1);
+        for (const u of set.urls) expect(helpers[0]!.style.cssText).toContain(u);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(decodes).toBe(13);
+        expect(set.ready).toBe(true);
+        clearMasks();
+        expect(helpers[0]!.removed).toBe(true);
+        expect(set.ready).toBe(false);
+      });
+    } finally {
+      g.Image = saved.Image;
+      g.requestAnimationFrame = saved.raf;
+    }
+  });
+
+  it("a pattern whose pictures aren't loaded plays as a fade: never a mask that isn't there", () => {
+    const kf = [
+      { offset: 0, opacity: 1, mask: 0 },
+      { offset: 0.5, mask: 0.5 },
+      { offset: 1, mask: 1 },
+    ];
+    const faded = fadedPattern(kf, false);
+    expect(faded.every((f) => !("mask" in f) && !("maskImage" in f))).toBe(true);
+    expect(faded.map((f) => f.opacity)).toEqual([0, 0.5, 1]);
+    expect(fadedPattern(kf, true).map((f) => f.opacity)).toEqual([1, 0.5, 0]);
+  });
+
   it("a slide transition's pictures are bounded whatever the slide's size", () => {
     withCanvas((sizes) => {
       for (const [w, h] of [[1280, 720], [96_000, 54_000], [3, 2]] as const) {
         sizes.length = 0;
         const cells = maskImages({ kind: "cells", horizontal: false, out: false }, w, h, 0, "slide", 60)!;
         expect(cells.size).toEqual([w, h]);
-        expect(sizes[0]).toEqual([54 * 16, 42 * 16]);
+        expect(sizes[0]).toEqual([54, 42]);
+        expect(cells.crisp).toBe(true);
         sizes.length = 0;
         maskImages({ kind: "lines", horizontal: true, out: false }, w, h, 0, "slide", 120);
         maskImages({ kind: "lines", horizontal: false, out: false }, w, h, 0, "slide", 120);

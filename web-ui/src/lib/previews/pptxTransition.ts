@@ -56,7 +56,7 @@
  */
 
 import { BOX_EDGE, clipRegion, GROW_EDGE, type Edge, type FieldShape, type Pattern } from "./pptxMotion";
-import { MASK_MAX_LEVELS, maskImages, paintedKeyframes, paintedProps, prepareMaskImages, releaseMasks, retainMasks, type MaskSet, type Playing } from "./pptxPlay";
+import { crispMask, MASK_MAX_LEVELS, maskImages, paintedKeyframes, paintedProps, prepareMaskImages, releaseMasks, retainMasks, type MaskSet, type Playing } from "./pptxPlay";
 import type { Transition, TransitionKind } from "./pptxTiming";
 
 /** The two slides of a change, as the stage holds them: both attached to
@@ -817,13 +817,15 @@ export function playTransition(swap: SlideSwap, tr: Transition, opts: Transition
       land();
       return playing;
     }
-    // Pictures (none without a canvas) and copies (none of a slide past the
-    // cap) it can't have: the transition fades, as everything not drawn does.
+    // Pictures it can't have (none without a canvas, or not loaded yet: a
+    // picture's first use as a mask paints a frame without it, a strobe)
+    // and copies (none of a slide past the cap): the transition fades, as
+    // everything not drawn does.
     const sets = new Map<TransitionTrack, MaskSet>();
     for (const t of plan) {
       if (t.pattern === undefined) continue;
       const set = maskImages(t.pattern, swap.w, swap.h, 0, "slide", t.levels ?? 12);
-      if (set === null) break;
+      if (set === null || set.ready !== true) break;
       sets.set(t, set);
     }
     const tooBig = (el: HTMLElement) => el.getElementsByTagName("*").length > COMB_COPY_NODES;
@@ -864,7 +866,10 @@ export function playTransition(swap: SlideSwap, tr: Transition, opts: Transition
         }
       }
       const set = sets.get(track);
-      if (set !== undefined) frames = pictured(frames, set);
+      if (set !== undefined) {
+        frames = pictured(frames, set);
+        if (set.crisp === true) restore.push(crispMask(el));
+      }
       if (track.target === "shade") frames = shaded(frames);
       if (track.painted === true && paintedProps()) {
         // Painted at every size, not a picture of the first one stretched.

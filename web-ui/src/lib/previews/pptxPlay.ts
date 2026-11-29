@@ -1235,15 +1235,15 @@ export function maskLevels(ms: number): number {
 const DISSOLVE_CELL = 4 / 3;
 const BAR = 1;
 const STRIP = 40 / 3;
-/** A dissolve repeats a tile this many cells square, each cell 2 picture
- *  px (crisp at a 1.5× fit: the film's 2 px): grain at any size of shape,
+/** A dissolve repeats a tile this many cells square, one picture px a
+ *  cell, drawn crisp (`MaskSet.crisp`): grain at any size of shape,
  *  bounded memory. */
 const DISSOLVE_TILE = 192;
 /** Picture px per slide px for checkerboard cells and strips' squares
  *  (soft-edged: a picture scaled up stays true); past `MASK_MAX` px a side
  *  fewer, for bounded memory and a few ms a picture. */
 const MASK_SCALE = 1;
-const MASK_MAX = 768;
+const MASK_MAX = 384;
 /** Most bars a random-bars picture draws, most strips squares a side, most
  *  picture px a checkerboard cell is drawn with: past them bars, squares
  *  and cells are drawn wider, so a picture's size is bounded whatever the
@@ -1257,12 +1257,10 @@ const CHECKER_PX = 64;
 const SEEDS = 8;
 /** Most pictures one set holds (a slide transition's: 60 a second, up to 2 s). */
 export const MASK_MAX_LEVELS = 120;
-/** A slide transition's dissolve cell, picture px a side (crisp enough
- *  scaled up to the slide; bounded whatever the slide's size). */
-const SLIDE_CELL_PX = 16;
 /** A slide transition's field picture, px along its longer side: a diamond's
- *  and a plus's edge is a third of the slide wide, a box's 4% (`fieldShare`). */
-const FIELD_PX = { grow: 256, box: 480 } as const;
+ *  and a plus's edge is a third of the slide wide, a box's 4% (`fieldShare`),
+ *  wide enough drawn smooth from this few. */
+const FIELD_PX = { grow: 128, box: 240 } as const;
 
 /** Distinct picture sets one click may use; past it the click lands. */
 export const MASK_SETS_PER_CLICK = 24;
@@ -1280,6 +1278,9 @@ export function releaseMasks(sets: readonly MaskSet[]): void {
   trimMasks(MASK_CACHE_MAX);
 }
 const revoke = (s: MaskSet) => {
+  s.helper?.remove();
+  s.helper = undefined;
+  s.ready = false;
   for (const u of s.urls) {
     const m = /^url\("(blob:.*)"\)$/.exec(u);
     if (m !== null) URL.revokeObjectURL(m[1]!);
@@ -1349,6 +1350,66 @@ export interface MaskSet {
   size: [number, number];
   offset: [number, number];
   repeat: boolean;
+  /** Hard cells, one picture px each: scaled without smoothing (`crispMask`). */
+  crisp?: boolean;
+  /** Every picture loaded and decoded (`preload`): only then may a run
+   *  show them. A picture's first use as a mask before it is loaded paints
+   *  a frame without the mask (both engines: the element vanishes, or in
+   *  WebKit never shows at all), and a picture a step strobed. */
+  ready?: boolean;
+  helper?: HTMLElement;
+}
+
+/**
+ * Load and decode every picture of `set` before any run may use it: a
+ * 2 px element that lists them all as mask layers makes the engine load
+ * them as CSS images and keeps them referenced (in Chrome a picture's first
+ * paint as a mask came out blank, half the frames of a dissolve; in WebKit
+ * nothing showed until the end), and `decode()` on each says when they
+ * are in. `ready` turns true a frame after.
+ */
+function preload(set: MaskSet & { holds: number }): void {
+  if (typeof document === "undefined" || document.body === null || typeof Image === "undefined") return;
+  const el = document.createElement("div");
+  el.setAttribute("aria-hidden", "true");
+  el.dataset.pptxMasks = "";
+  el.style.cssText = `position:fixed;left:0;top:0;width:2px;height:2px;pointer-events:none;mask-size:1px 1px;mask-repeat:no-repeat;mask-image:${set.urls.join(",")}`;
+  document.body.appendChild(el);
+  set.helper = el;
+  void Promise.all(
+    set.urls.map((u) => {
+      const img = new Image();
+      img.src = u.slice(5, -2);
+      return img.decode();
+    }),
+  ).then(
+    () => requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (set.helper !== undefined) set.ready = true;
+    })),
+    () => {},
+  );
+}
+
+const CRISP_RULE = "data-pptx-crisp";
+/** Draw `el`'s mask without smoothing (a crisp set's cells), its own
+ *  children's pictures as before; the returned function puts it back. */
+export function crispMask(el: HTMLElement | SVGElement): () => void {
+  const doc = el.ownerDocument;
+  if (doc.head !== null && doc.head.querySelector(`style[${CRISP_RULE}]`) === null) {
+    const st = doc.createElement("style");
+    st.setAttribute(CRISP_RULE, "");
+    // `image-rendering` inherits: the masked element's own mask is scaled
+    // crisp, everything inside it keeps the engine's smoothing.
+    st.textContent = `[${CRISP_RULE}] > * { image-rendering: auto; }`;
+    doc.head.appendChild(st);
+  }
+  const was = el.style.imageRendering;
+  el.setAttribute(CRISP_RULE, "");
+  el.style.imageRendering = "pixelated";
+  return () => {
+    el.removeAttribute(CRISP_RULE);
+    el.style.imageRendering = was;
+  };
 }
 
 /**
@@ -1386,6 +1447,7 @@ export function maskImages(pattern: Pattern, W: number, H: number, margin: numbe
     urls.push(`url("${blobUrl(canvas.toDataURL("image/png"))}")`);
   }
   const done = { ...plan.set, urls, holds: 0 };
+  preload(done);
   maskCache.set(plan.key, done);
   trimMasks(MASK_CACHE_MAX);
   return done;
@@ -1420,15 +1482,25 @@ export async function prepareMaskImages(pattern: Pattern, W: number, H: number, 
   };
   try {
     const draw = drawer(plan, ctx);
+    // `toBlob` takes the canvas as it is when called and encodes off the
+    // main thread: every picture is asked for at once (yielding now and
+    // then), not one after another (a set took over a second that way).
+    const blobs: Promise<Blob | null>[] = [];
     for (let l = 0; l <= plan.levels; l++) {
       draw(l);
-      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/png"));
+      blobs.push(new Promise<Blob | null>((r) => canvas.toBlob(r, "image/png")));
+      if (l % 16 === 15) await new Promise((r) => setTimeout(r, 0));
+      if (gen !== maskGeneration) return;
+    }
+    for (const blob of await Promise.all(blobs)) {
       if (blob === null || gen !== maskGeneration) return drop();
       urls.push(`url("${URL.createObjectURL(blob)}")`);
     }
     // Drawn by a click meanwhile, or let go: these are not needed.
     if (gen !== maskGeneration || maskCache.has(plan.key)) return drop();
-    maskCache.set(plan.key, { ...plan.set, urls, holds: 0 });
+    const set = { ...plan.set, urls, holds: 0 };
+    preload(set);
+    maskCache.set(plan.key, set);
     trimMasks(MASK_CACHE_MAX);
   } catch {
     drop();
@@ -1486,12 +1558,11 @@ function picturePlan(pattern: Pattern, W: number, H: number, margin: number, see
   };
   if (kind === "cells") {
     const [nx, ny] = DISSOLVE_GRID;
-    const m = SLIDE_CELL_PX;
-    [cw, ch] = [nx * m, ny * m];
-    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => Math.floor(i / cw / m) * nx + Math.floor((i % cw) / m));
+    [cw, ch] = [nx, ny];
+    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => i);
     const start = dissolveStarts();
     alphaOf = (c, p) => smooth((p - start[c]!) / DISSOLVE_FADE);
-    set = { size: [W, H], offset: [0, 0], repeat: false };
+    set = { size: [W, H], offset: [0, 0], repeat: false, crisp: true };
   } else if (kind === "lines") {
     const { start, length } = barSamples(pattern.horizontal);
     const n = start.length;
@@ -1508,19 +1579,19 @@ function picturePlan(pattern: Pattern, W: number, H: number, margin: number, see
     alphaOf = (c, p) => Math.round(255 * fieldShare(shape, ((c % cw) + 0.5) / cw, (Math.floor(c / cw) + 0.5) / ch, 1, 1, p));
     set = { size: [W, H], offset: [0, 0], repeat: false };
   } else if (kind === "dissolve") {
-    cw = ch = 2 * DISSOLVE_TILE;
-    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => Math.floor(i / cw / 2) * DISSOLVE_TILE + Math.floor((i % cw) / 2));
+    cw = ch = DISSOLVE_TILE;
+    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => i);
     const rank = random(DISSOLVE_TILE * DISSOLVE_TILE);
     alphaOf = (c, p) => (rank[c]! < (out ? 1 - patternShare(kind, p) : patternShare(kind, p)) ? 255 : 0);
-    set = { size: [DISSOLVE_TILE * DISSOLVE_CELL, DISSOLVE_TILE * DISSOLVE_CELL], offset: [0, 0], repeat: true };
+    set = { size: [DISSOLVE_TILE * DISSOLVE_CELL, DISSOLVE_TILE * DISSOLVE_CELL], offset: [0, 0], repeat: true, crisp: true };
   } else if (kind === "bars") {
-    // Two picture px per bar, one px across: drawn stretched over the box.
+    // One picture px per bar, one across: drawn stretched over the box, crisp.
     const n = Math.max(1, Math.min(MAX_BARS, Math.ceil((pattern.horizontal ? H : W) / BAR)));
-    [cw, ch] = pattern.horizontal ? [1, 2 * n] : [2 * n, 1];
-    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => Math.floor(i / 2));
+    [cw, ch] = pattern.horizontal ? [1, n] : [n, 1];
+    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => i);
     const rank = random(n);
     alphaOf = (c, p) => (rank[c]! < (out ? 1 - patternShare(kind, p) : patternShare(kind, p)) ? 255 : 0);
-    set = { size: pattern.horizontal ? [W, n * BAR] : [n * BAR, H], offset: [0, 0], repeat: false };
+    set = { size: pattern.horizontal ? [W, n * BAR] : [n * BAR, H], offset: [0, 0], repeat: false, crisp: true };
   } else if (kind === "checker") {
     // One tile: a cell wide, two rows high (across), the second row half a
     // cell on; each cell fills from its leading edge. Cells are laid out
@@ -1580,6 +1651,16 @@ function withMasks(kf: readonly PlayKeyframe[], tr: { box: [number, number, numb
   return kf.map(({ mask, ...f }, i) => {
     if (mask === undefined || i === kf.length - 1) return { ...f, maskImage: "none" };
     return { ...f, maskImage: set.urls[Math.min(set.urls.length - 1, Math.max(0, Math.round(mask * (set.urls.length - 1))))]!, ...frame };
+  }) as Keyframe[];
+}
+
+/** A pattern track as a fade over its progress: the shape's share shown
+ *  as its opacity (going out, what is left). */
+export function fadedPattern(kf: readonly PlayKeyframe[], out: boolean): Keyframe[] {
+  return kf.map(({ mask, ...f }) => {
+    if (mask === undefined) return f;
+    const share = out ? 1 - mask : mask;
+    return { ...f, opacity: r3((typeof f.opacity === "number" ? f.opacity : 1) * share) };
   }) as Keyframe[];
 }
 
@@ -1921,11 +2002,16 @@ export function playStep(tagged: TaggedSlide, timeline: SlideTimeline, k: number
       if (tr.pattern !== undefined && tr.box !== undefined) {
         const levels = tr.levels ?? maskLevels(plan.duration);
         const set = maskImages(tr.pattern, tr.box[2], tr.box[3], tr.margin ?? 0, tr.id, levels);
-        if (set !== null) {
+        if (set !== null && set.ready === true) {
           retainMasks([set]);
           held.push(set);
+          kf = withMasks(planned, { box: tr.box }, set);
+          if (set.crisp === true) inflated.push({ restore: crispMask(el) });
+        } else {
+          // Pictures not loaded yet (a click before the idle drawing was
+          // done): a plain fade, never a mask that isn't there.
+          kf = fadedPattern(planned, tr.pattern.out);
         }
-        kf = withMasks(planned, { box: tr.box }, set);
       }
       let frames = kf as Keyframe[];
       if (masked(kf)) {

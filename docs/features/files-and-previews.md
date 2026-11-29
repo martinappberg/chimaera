@@ -964,7 +964,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   a soft band 15% of its sweep as in that film (gradient masks; checkerboard's cells and strips'
   squares as pictures); dissolve and random bars through a random pattern of fine cells or bars,
   the same each time for a shape, filling at the film's pace (pattern pictures change 60 times
-  a second, drawn one at a time while the show is idle); with the file's delays, durations, repeats, auto-reverse and ease in/out. An
+  a second, drawn while the show is idle and loaded before a click may show them: one shown
+  before it is loaded paints a blank frame, a strobe, so a click that comes first fades); with the file's delays, durations, repeats, auto-reverse and ease in/out. An
   arrival by a click plays the slide's on-entry step first, and "after previous" chains run on
   their own times. A filter the viewer does not draw (the contract lists them in
   `fixtures/pptx-timing/fallbacks.json`, under `filters`: only `slide`) fades; an entrance or exit
@@ -1044,7 +1045,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   bars in PowerPoint's own fixed patterns (read off its films, cell by cell and line by line),
   comb (the old slide's strips sliding off alternately to each side, accelerating) and news flash
   (the incoming slide growing and spinning in as it fades in). Diamond, plus, box, dissolve and
-  random bars play as pictures drawn while the show is idle (`maskImages`); comb plays on copies
+  random bars play as pictures drawn and loaded while the show is idle (`maskImages`; a click
+  that comes before they are loaded, within about a third of a second, fades); comb plays on copies
   of the outgoing slide, one a strip (a slide past 4,096 elements fades instead). The duration
   is the file's (`p14:dur`, else `spd`: R15), as are `dir` and a wheel's `spokes`. `cut` and a
   slide without a transition change at once. Every other kind (blinds and checkerboard, which
