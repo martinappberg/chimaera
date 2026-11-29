@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChatSocket, type ChatSessionInfo, type SeqEvent } from "../chat/chatWs";
 import { ChatStore } from "../chat/store.svelte";
+import { parseOpenItems } from "../chat/openItems";
 import { parseAgentBrowserOpen } from "../browser/agentOpen";
 import { SessionSocket } from "../terminal/ws";
 import {
@@ -135,7 +136,7 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     // The reducer's cases, read from its source as a sanity net: a case the
     // daemon never emits is dead code or a typo. Anything the reducer
     // ignores on purpose is an explicit `case` there, so it is in this list.
-    expect(types.size).toBeGreaterThanOrEqual(57);
+    expect(types.size).toBeGreaterThanOrEqual(58);
   });
 
   for (const c of cases) {
@@ -181,6 +182,25 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     expect(store.mcpServers?.map((s) => s.name)).toEqual(["github", "db"]);
     expect(store.backgroundTasks.map((t) => t.id)).toEqual(["bg-1", "bg-2"]);
     expect(store.jobs.map((j) => j.id)).toEqual(["f2143f41"]);
+    expect(store.openItems.map((i) => i.id)).toEqual(["batch-correction", "min-genes"]);
+  });
+
+  it("reads the open items level-set: the list, its stamps, one transcript line per item", () => {
+    const frame = cases.find((c) => c.frame.ev.type === "open_items")?.frame;
+    expect(frame, "chat-events.json has an open_items case").toBeDefined();
+    const store = new ChatStore();
+    store.apply({ seq: 0, ts: 0, ev: { type: "init", native_session_id: "s" } } as SeqEvent);
+    store.apply(frame as unknown as SeqEvent, true);
+    const [batch, genes] = store.openItems;
+    expect(batch).toEqual(expect.objectContaining({ id: "batch-correction", question: "Which batch correction?", pick: "Harmony" }));
+    expect(batch.otherwise).not.toBeNull();
+    expect(batch.updatedMs).toBeGreaterThan(batch.raisedMs);
+    expect(genes.otherwise).toBeNull();
+    const lines = store.blocks.flatMap((b) => (b.kind === "open_marker" ? [[b.label, b.itemId, b.seq]] : []));
+    expect(lines).toEqual([
+      ["Left open", "batch-correction", frame!.seq],
+      ["Left open", "min-genes", frame!.seq],
+    ]);
   });
 
   it("reads where the agent compacts off the context meter frame", () => {
@@ -619,6 +639,33 @@ describe("session-rows: every row shape through the workspace helpers", () => {
       });
     }
   }
+  it("a chat row carries its task progress and open items (the dashboard's Running and Open)", () => {
+    // Asserted on the raw row: the fields are additive, absent when empty.
+    const raw = rows.map((r) => r.frame as unknown as Record<string, unknown>);
+    const withOpen = raw.filter((r) => Array.isArray(r.open_items));
+    const withPlan = raw.filter((r) => r.plan !== undefined && r.plan !== null);
+    expect(withOpen.length, "a session-rows case carries open_items").toBeGreaterThan(0);
+    expect(withPlan.length, "a session-rows case carries plan").toBeGreaterThan(0);
+    for (const r of withOpen) {
+      expect(r.ui).toBe("chat");
+      const items = r.open_items as unknown[];
+      expect(items.length).toBeGreaterThan(0);
+      // Every item the daemon sends survives the client's parse.
+      expect(parseOpenItems(items)).toHaveLength(items.length);
+      for (const item of items) {
+        expect(item).toEqual(
+          expect.objectContaining({ id: expect.any(String), question: expect.any(String), why: expect.any(String), pick: expect.any(String), because: expect.any(String), raised_ms: expect.any(Number), updated_ms: expect.any(Number) }),
+        );
+      }
+    }
+    for (const r of withPlan) {
+      expect(r.ui).toBe("chat");
+      const plan = r.plan as Record<string, unknown>;
+      expect(plan).toEqual(expect.objectContaining({ done: expect.any(Number), total: expect.any(Number) }));
+      expect(plan.done as number).toBeLessThanOrEqual(plan.total as number);
+      if (plan.current !== undefined) expect(typeof plan.current).toBe("string");
+    }
+  });
   it("every row carries the keys the rail reads, chat rows the chat-only ones", () => {
     const required = ["id", "name", "cwd", "cols", "rows", "created_at", "alive", "exit_status", "title", "workspace_id", "kind", "agent_kind", "agent_state", "agent_title", "display_name", "cwd_current", "files_touched", "output_active", "stalled", "subagents", "now_line", "usage", "mastermind", "ui", "chat_capable", "view_switchable", "git", "managed_worktree"];
     for (const row of rows) {

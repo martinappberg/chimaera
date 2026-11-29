@@ -88,6 +88,10 @@
   import type { PendingElicitation } from "./elicitation";
   import PlanApprovalCard from "./PlanApprovalCard.svelte";
   import PlanCard from "./PlanCard.svelte";
+  import OpenCard from "./OpenCard.svelte";
+  import OpenGlyph from "./OpenGlyph.svelte";
+  import { openMarkerText, openMarkerUids, TRIMMED_REASON, type OpenItem } from "./openItems";
+  import { openItemReveal } from "./openReveal.svelte";
   import { planShows } from "./planCard";
   import { openSettingsAt } from "../settings/jump";
   import { ACCOUNT_USAGE_IN_CHAT, getAgentUsage, type AgentUsage } from "../settings/agentUsage";
@@ -116,7 +120,7 @@
   import { liveClock } from "../shared/liveClock.svelte";
   import { sameFile } from "../workspace/sameFile.svelte";
   import ReferenceChip from "../shared/ReferenceChip.svelte";
-  import { activeSelection, clearSelection, setSelection } from "../shared/reference";
+  import { activeSelection, clearSelection, composeChatQuote, setSelection } from "../shared/reference";
   import { quotableRange, quoteChipPosition } from "./quoteSelection";
   import { get } from "svelte/store";
   import { skillBlocksForText, type ComposerCommand } from "./composer";
@@ -2642,9 +2646,11 @@
   let pinnedWakeup = $state.raw<ScheduledWakeup | null>(null);
   let pinnedJobs = $state.raw<ScheduledJob[]>([]);
   let pinnedGoal = $state.raw<GoalInfo | null>(null);
+  let pinnedOpen = $state.raw<OpenItem[]>([]);
   $effect(() => {
     if (!visible) {
       untrack(() => {
+        pinnedOpen = $state.snapshot(store.openItems);
         pinnedWakeup = $state.snapshot(store.wakeup);
         pinnedJobs = $state.snapshot(store.jobs);
         pinnedGoal = $state.snapshot(store.goal);
@@ -2670,6 +2676,7 @@
     pinnedWakeup = store.wakeup;
     pinnedJobs = store.jobs;
     pinnedGoal = store.goal;
+    pinnedOpen = store.openItems;
   });
   /** What resumes this agent on its own — nothing does in a dead process. */
   const aheadGoal = $derived(store.exited === null && goalLive(pinnedGoal) ? pinnedGoal : null);
@@ -2686,6 +2693,27 @@
     }
     return { count: (aheadWakeup !== null ? 1 : 0) + aheadJobs.length, at, from };
   });
+  /** The agent's open items: none in a dead chat. */
+  const openShown = $derived(store.exited === null ? pinnedOpen : []);
+  /** Each item's first and latest transcript line, re-read only when such
+   *  lines are added or trimmed (not on every chunk). */
+  const openMarkers = $derived.by(() => {
+    void store.openMarkerVersion;
+    void store.trimmedCount;
+    return untrack(() => openMarkerUids(store.blocks));
+  });
+  const openReveal = openItemReveal({
+    sessionId: () => (readOnly ? null : session.id),
+    shown: () => visible && transcriptEl !== null,
+    hydrating: () => store.hydrating,
+    markers: () => openMarkers,
+    trimmed: () => store.trimmedCount > 0,
+    reveal: revealFindMessage,
+    notice: (text) => store.notice(text, "info"),
+  });
+  function replyToOpen(item: OpenItem) {
+    insertIntoComposer(session.id, composeChatQuote(item.question), "block", quoteOwner);
+  }
   /** Live while visible: it has to flip in the same render as `agentBusy`
    *  (both change at `turn_started`), or a retiring card unfolds for a frame
    *  and its outro freezes it that way. The snapshot while hidden. */
@@ -2697,6 +2725,7 @@
   const pinnedWork = $derived(workParts({
     goal: aheadGoal !== null,
     plan: showPlan,
+    open: openShown.length > 0,
     agents: pinnedAgents.length > 0,
     background: pinnedBackgroundTasks.length > 0,
     schedule: aheadScheduled.count > 0,
@@ -3569,6 +3598,17 @@
             >{#if item.block.detail !== null}<span class="goal-detail">{" · "}{item.block.detail}</span>{/if}</span
           >
         </button>
+      {:else if item.block.kind === "open_marker"}
+        <button
+          type="button"
+          class="wake activity open-line"
+          data-block-index={item.index}
+          data-block-uid={item.block.uid}
+          onclick={(e) => e.currentTarget.toggleAttribute("data-open")}
+        >
+          <OpenGlyph size={11} />
+          <span class="wake-text">{openMarkerText(item.block)}</span>
+        </button>
       {:else if item.block.kind === "notice"}
         {@const hook = item.block.tone === "info" ? hookNotice(item.block.text) : null}
         {#if hook}
@@ -3937,6 +3977,18 @@
     />
   {/snippet}
 
+  {#snippet openCard(embedded: boolean)}
+    <OpenCard
+      items={openShown}
+      {visible}
+      {embedded}
+      {readOnly}
+      onReply={replyToOpen}
+      onJump={(item, which) => openReveal.jump({ openItem: item.id, which })}
+      jumpDisabledReason={(item, which) => (openMarkers.get(item.id)?.[which] === undefined ? TRIMMED_REASON : null)}
+    />
+  {/snippet}
+
   {#if workFolded && pinnedWork.length >= 2}
     <!-- Three or more kinds of work at once fold into one line. -->
     <WorkStrip
@@ -3946,6 +3998,7 @@
       agents={pinnedAgents}
       tasks={pinnedBackgroundTasks}
       goal={aheadGoal}
+      open={openShown}
       scheduled={aheadScheduled}
       {visible}
     >
@@ -3954,6 +4007,7 @@
       {#snippet goalRows()}{@render aheadCard("goal", true)}{/snippet}
       {#snippet scheduleRows()}{@render aheadCard("schedule", true)}{/snippet}
       {#snippet planRows()}{@render planCard(true)}{/snippet}
+      {#snippet openRows()}{@render openCard(true)}{/snippet}
     </WorkStrip>
   {:else}
     {#if pinnedAgents.length > 0}
@@ -3964,6 +4018,10 @@
     {/if}
     {#if aheadGoal !== null || aheadScheduled.count > 0}
       {@render aheadCard("all", false)}
+    {/if}
+    <!-- Directly above Tasks, so the task list stays nearest the composer. -->
+    {#if openShown.length > 0}
+      {@render openCard(false)}
     {/if}
     {#if showPlan}
       {@render planCard(false)}
@@ -4198,6 +4256,7 @@
   /* The pinned cards (subagents, background, plan) keep their borders on
      the column's text edges and stack 6px apart. */
   .chat > :global(.plan-card),
+  .chat > :global(.open-card),
   .chat > :global(.ahead.pinned-card),
   .chat > :global(.strip),
   .chat > :global(.tray),
@@ -4207,7 +4266,7 @@
     margin: 6px auto;
     box-sizing: border-box;
   }
-  .chat > :global(:is(.tray, .plan-card, .wake-card, .ahead, .strip) + :is(.tray, .plan-card, .wake-card, .ahead, .strip)) {
+  .chat > :global(:is(.tray, .plan-card, .open-card, .wake-card, .ahead, .strip) + :is(.tray, .plan-card, .open-card, .wake-card, .ahead, .strip)) {
     margin-top: 0;
   }
   .startup-detail {

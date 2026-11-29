@@ -10,6 +10,8 @@
   import { goalStatusWord, ringFraction, untilLabel, type GoalInfo } from "./ahead";
   import type { BackgroundTask, ChatBlock, PlanEntry } from "./store.svelte";
   import { planProgress, planSummary } from "./planCard";
+  import OpenGlyph from "./OpenGlyph.svelte";
+  import { openSummary, type OpenItem } from "./openItems";
   import type { WorkPart } from "./workStrip";
 
   /**
@@ -27,6 +29,8 @@
     agents: Extract<ChatBlock, { kind: "tool" }>[];
     tasks: BackgroundTask[];
     goal: GoalInfo | null;
+    /** The agent's open items. */
+    open: OpenItem[];
     /** Scheduled things: how many, and the soonest one's countdown. */
     scheduled: { count: number; at: number | null; from: number };
     visible?: boolean;
@@ -35,6 +39,7 @@
     goalRows: Snippet;
     scheduleRows: Snippet;
     planRows: Snippet;
+    openRows: Snippet;
   }
   let {
     parts,
@@ -43,6 +48,7 @@
     agents,
     tasks,
     goal,
+    open: openItems,
     scheduled,
     visible = true,
     agentRows,
@@ -50,6 +56,7 @@
     goalRows,
     scheduleRows,
     planRows,
+    openRows,
   }: Props = $props();
 
   const progress = $derived(planProgress(plan));
@@ -72,7 +79,7 @@
   );
 
   const names: Record<WorkPart, string> = {
-    goal: "Goal", plan: "Tasks", agents: "Agents", background: "Running", schedule: "Scheduled",
+    goal: "Goal", plan: "Tasks", open: "Open", agents: "Agents", background: "Running", schedule: "Scheduled",
   };
   /** Native focus may reveal only an edge of an overflowing button. Keep
    *  its whole label visible by moving this row's scroll, never the page. */
@@ -95,6 +102,8 @@
         return agentsLabel(agents);
       case "plan":
         return `Tasks: ${progress.done}/${progress.total} done · ${planSummary(plan, planRunning)}`;
+      case "open":
+        return `Open: ${openItems.length} · ${openSummary(openItems)}`;
       case "background":
         return backgroundLabel(tasks);
       case "schedule":
@@ -112,6 +121,8 @@
     <span class="spark" class:still={!visible}>{#if monitors}◉{:else}<ActivityGlyph />{/if}</span>
   {:else if part === "plan"}
     <TaskListGlyph />
+  {:else if part === "open"}
+    <OpenGlyph />
   {:else}
     <CountdownRing
       fraction={ringFraction(scheduled.at, scheduled.from, now)}
@@ -143,7 +154,9 @@
             <span class="text plan-summary">{planSummary(plan, planRunning)}</span>
           {/if}
         {:else}
-          <span class="n">{part === "agents"
+          <span class="n">{part === "open"
+              ? openItems.length
+              : part === "agents"
               ? agents.length
               : part === "background"
                 ? tasks.length
@@ -160,6 +173,8 @@
         {@render goalRows()}
       {:else if shown === "plan"}
         {@render planRows()}
+      {:else if shown === "open"}
+        {@render openRows()}
       {:else if shown === "agents"}
         {@render agentRows()}
       {:else if shown === "background"}

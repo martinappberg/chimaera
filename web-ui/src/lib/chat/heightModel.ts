@@ -135,6 +135,7 @@ export function blockWeight(
       return textLines(block.text, charsPerLine) + 0.5;
     case "wake":
     case "goal":
+    case "open_marker":
     case "finished":
       return 1;
   }

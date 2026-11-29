@@ -16,6 +16,7 @@ import { agentMessageFromEvent, isAgentOrigin, parseAgentText, type AgentMessage
 import type { AgentEvent, ChatSessionInfo, SeqEvent } from "./chatWs";
 import { parseCapabilities, type ChatCapabilities } from "./capabilities";
 import { agentProductName } from "../shared/agentNames";
+import { openItemChanges, parseOpenItems, type OpenItem, type OpenMarkerLabel } from "./openItems";
 
 /** Names a reply may use that still cover their files (a reply listing
  *  thirty outputs covers thirty); resolve candidates from shell text stay
@@ -136,6 +137,7 @@ const TRANSCRIPT_EVENTS = new Set([
   "turn_cause",
   // "goal" is deliberately absent: a Codex goal reports its token count
   // every few seconds; only the lines it adds touch the transcript.
+  // "open_items" likewise: a restated list adds no line.
   "truncated",
   "mode_switch",
   "forked",
@@ -447,6 +449,18 @@ export type ChatBlock = BlockIdentity &
       tone: "plain" | "done" | "warn";
     }
   | {
+      /** An open item raised or reworded (`open_items`): one quiet line,
+       *  "Left open · <question>" / "Updated · <question>". The tool call
+       *  itself draws no row, so this is the item's transcript trace and
+       *  what the Open card's links scroll to. */
+      kind: "open_marker";
+      /** The journal entry's seq: the `open_items` event that raised it. */
+      seq: number;
+      itemId: string;
+      label: OpenMarkerLabel;
+      question: string;
+    }
+  | {
       /** Work that ran beside the conversation just ended — a subagent
        *  (with its report), a background command, or a monitor watch.
        *  Folded where the end landed, so the transcript says when the
@@ -677,6 +691,13 @@ export class ChatStore {
    *  pinned (folded) while this holds; the next turn that starts without
    *  touching it means the agent moved on, and the card lets it go. */
   planTouched = $state(false);
+  /** The agent's open items (`open_items`, a level-set): notes on what it
+   *  decided for the user and left open. Ends with the chat. */
+  openItems = $state<OpenItem[]>([]);
+  /** Bumped when open-item transcript lines are added or the transcript is
+   *  rebuilt: what a lookup of those lines (`openMarkerUids`) re-reads on,
+   *  with `trimmedCount`, instead of on every chunk. */
+  openMarkerVersion = $state(0);
   initialized = $state(false);
   startupDetail = $state<string | null>(null);
   model = $state<string | null>(null);
@@ -1022,6 +1043,7 @@ export class ChatStore {
   onExited(status: number | null): void {
     this.hydrating = false;
     this.exited = { status };
+    this.openItems = [];
     this.touchTranscript();
   }
 
@@ -1094,6 +1116,8 @@ export class ChatStore {
     // whatever is genuinely current.
     this.plan = [];
     this.planTouched = false;
+    this.openItems = [];
+    this.openMarkerVersion += 1;
     this.backgroundTasks = [];
     this.wakeup = null;
     this.jobs = [];
@@ -1703,6 +1727,25 @@ export class ChatStore {
         this.plan = next;
         break;
       }
+      case "open_items": {
+        // LEVEL-SET, like plan: the whole list each time. Each item that is
+        // new, or whose words changed, leaves one quiet transcript line; a
+        // list restated as it was adds nothing. Pure over the previous list,
+        // so replay rebuilds the same lines.
+        const next = parseOpenItems(ev.items);
+        const changes = openItemChanges(this.openItems, next);
+        for (const { item, label } of changes) {
+          this.blocks.push(
+            this.stamp({ kind: "open_marker", seq: entry.seq, itemId: item.id, label, question: item.question }),
+          );
+        }
+        if (changes.length > 0) {
+          this.openMarkerVersion += 1;
+          this.touchTranscript();
+        }
+        this.openItems = next;
+        break;
+      }
       case "permission_request": {
         const requestId = (ev.request_id as string) ?? "";
         if (requestId === "") break;
@@ -2048,6 +2091,8 @@ export class ChatStore {
         this.pendingSends = [];
         this.editing.clear();
         this.backgroundTasks = [];
+        // The source agent's open items are its own notes, not the branch's.
+        this.openItems = [];
         // A portable target received the old conversation as one hidden
         // primer. Its copied source UUIDs/turn ids do NOT exist in the fresh
         // native session, so they must remain display-only. The server applies
@@ -2131,6 +2176,8 @@ export class ChatStore {
         // Nothing resumes a dead process on its own.
         this.wakeup = null;
         this.jobs = [];
+        // Open items end with their chat: a dead chat shows no Open card.
+        this.openItems = [];
         // The reply route for any pending ask died with the process. The
         // driver drains resolutions before Exited, so this is usually a
         // no-op — it covers old journals recorded before that fix.
