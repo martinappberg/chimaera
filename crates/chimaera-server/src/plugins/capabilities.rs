@@ -512,7 +512,7 @@ impl Caps {
             plain(format!(
                 "Changes {named} files in this workspace, never over a newer version on disk; \
                  it can't add macros, embedded objects, run-program actions or links other \
-                 than web links"
+                 than web and mail links"
             ));
         }
         match (
@@ -1100,7 +1100,7 @@ mod tests {
             [Line {
                 text: "Changes *.pptx and decks/**/*.potx files in this workspace, never over \
                        a newer version on disk; it can't add macros, embedded objects, \
-                       run-program actions or links other than web links"
+                       run-program actions or links other than web and mail links"
                     .into(),
                 privileged: false,
             }]
@@ -1109,7 +1109,7 @@ mod tests {
         assert_eq!(
             one.caps.lines()[0].text,
             "Changes *.pptx files in this workspace, never over a newer version on disk; it \
-             can't add macros, embedded objects, run-program actions or links other than web \
+             can't add macros, embedded objects, run-program actions or links other than web and mail \
              links"
         );
         let three = with_writes("0.5", "\"c.ppsx\", \"a.pptx\", \"b.potx\"").unwrap();
@@ -1117,7 +1117,7 @@ mod tests {
             three.caps.lines()[0].text,
             "Changes a.pptx, b.potx and c.ppsx files in this workspace, never over a newer \
              version on disk; it can't add macros, embedded objects, run-program actions or \
-             links other than web links"
+             links other than web and mail links"
         );
         // Order-free, and every pattern counts: adding or widening one asks.
         let swapped = with_writes("0.5", "\"*.pptx\", \"decks/**/*.potx\"").unwrap();
@@ -1139,7 +1139,7 @@ mod tests {
             [
                 "Changes decks/**/*.potx files in this workspace, never over a newer version on \
               disk; it can't add macros, embedded objects, run-program actions or links other \
-              than web links"
+              than web and mail links"
             ]
         );
         // `chimaera plugin caps` has words for it.
@@ -1152,7 +1152,7 @@ mod tests {
         assert_eq!(v["atoms"], json!(["[\"write\",\"*.pptx\"]"]));
         assert_eq!(
             v["can"],
-            json!([{"text": "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web links", "privileged": false}])
+            json!([{"text": "Changes *.pptx files in this workspace, never over a newer version on disk; it can't add macros, embedded objects, run-program actions or links other than web and mail links", "privileged": false}])
         );
     }
 
