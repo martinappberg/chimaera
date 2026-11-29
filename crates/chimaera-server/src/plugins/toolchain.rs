@@ -25,7 +25,8 @@
 //!   swap, with no platform gate, no setup and no `bin`. Its unpacker is
 //!   stricter (`unpack_data`): every link refused, plain files and folders
 //!   only, execute bits stripped, and `PACK_UNPACKED_MAX`,
-//!   `PACK_ENTRIES_MAX` and `PACK_FILE_MAX` enforced while it unpacks.
+//!   `PACK_ENTRIES_MAX`, `PACK_FILE_MAX` and `PACK_DEPTH_MAX` enforced
+//!   while it unpacks.
 //!   Nothing in a pack runs: no job resolves it (`jobs` and `browser` look
 //!   for tools by their programs, and a data tool has none), no route or
 //!   ticket serves its folder, and the plugin reads it only through
@@ -33,8 +34,10 @@
 //!   that makes a new version current removes every other (a pack is up to
 //!   512 MiB, and nothing reads the old copy), in an order that leaves the
 //!   old one current and readable when anything fails (`place_pack`), and
-//!   never under a read (`packs`' gate). What an earlier daemon or a stop
-//!   in between left is taken at the next install and at daemon start.
+//!   never under a read (`packs`' gate). Remove renames the whole slot out
+//!   of the way in one step and removes it after (`remove_pack`). What an
+//!   earlier daemon or a stop in between left is taken at the next install
+//!   and at daemon start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -61,6 +64,10 @@ pub(crate) const ENTRIES_MAX: usize = 200_000;
 pub(crate) const PACK_UNPACKED_MAX: u64 = 512 << 20;
 pub(crate) const PACK_ENTRIES_MAX: usize = 65_536;
 pub(crate) const PACK_FILE_MAX: u64 = 16 << 20;
+/// Names in a path inside a data pack, its folders and the file: what
+/// `packs` can always remove again (its removal goes `TREE_DEPTH_MAX`
+/// deep, a descriptor a level).
+pub(crate) const PACK_DEPTH_MAX: usize = 32;
 const VERSIONS_KEPT: usize = 2;
 const DOWNLOAD_TIMEOUT_S: u64 = 3600;
 /// The small record beside an unpacked tool.
@@ -76,9 +83,10 @@ pub(crate) struct Installs {
     progress: Mutex<HashMap<(String, String), Progress>>,
 }
 
-/// An install's stage (`downloading`, `unpacking`, `setting up`; a pack
-/// being removed holds its slot too, as `removing`) and, while downloading,
-/// the bytes so far of the declared size.
+/// An install's stage (`downloading`, `unpacking`, `setting up`; for a
+/// pack also `replacing`, while it waits for reads to end, and `removing`,
+/// while a removal does) and, while downloading, the bytes so far of the
+/// declared size.
 #[derive(Clone, Copy)]
 struct Progress {
     stage: &'static str,
@@ -321,8 +329,26 @@ fn installed_json(r: &Record) -> Value {
 /// file this manifest declares (its sha256), the only copy `packs::read`
 /// serves.
 async fn pack_json(state: &AppState, m: &Manifest, tool: &ToolDecl, pack: &PackDecl) -> Value {
-    let (busy, progress, installed) =
-        slot_state(state, &m.id, &pack_slot(&tool.id, &pack.id)).await;
+    let slot = pack_slot(&tool.id, &pack.id);
+    // With the reads, so a reinstall's two renames are never seen between
+    // (it would read as not installed for an instant). Not waited for long:
+    // a state a moment old beats a card that hangs.
+    let gate = state
+        .plugin_platform
+        .packs
+        .shared(&m.id, &slot, std::time::Duration::from_millis(250))
+        .await;
+    let (busy, progress, mut installed) = slot_state(state, &m.id, &slot).await;
+    // Read without the gate (a change was already waiting for it) and
+    // `current` names a folder that is not there: the instant between a
+    // reinstall's two renames, over in microseconds. Read once more.
+    if gate.is_none() && installed.is_none() {
+        let link = tool_dir(state, &m.id, &slot).join("current");
+        if tokio::fs::symlink_metadata(&link).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            installed = slot_state(state, &m.id, &slot).await.2;
+        }
+    }
     json!({
         "pack": pack.id,
         "name": pack.name,
@@ -466,8 +492,8 @@ struct Budget {
     max_entries: usize,
     /// Every link made, checked once the whole tree is there.
     links: Vec<PathBuf>,
-    /// A data pack: no link of any kind, no execute bit, and no file over
-    /// `max_file`.
+    /// A data pack: no link of any kind, no execute bit, no file over
+    /// `max_file`, and no path over `PACK_DEPTH_MAX` components.
     data: bool,
     max_file: u64,
 }
@@ -489,6 +515,17 @@ impl Budget {
         self.entries += 1;
         if self.entries > self.max_entries {
             return Err(format!("more than {} entries", self.max_entries));
+        }
+        Ok(())
+    }
+
+    /// An entry's path, checked before anything of it is written.
+    fn path(&self, rel: &Path) -> Result<(), String> {
+        if self.data && rel.components().count() > PACK_DEPTH_MAX {
+            return Err(format!(
+                "{}: a path of more than {PACK_DEPTH_MAX} names (folders and the file)",
+                rel.display()
+            ));
         }
         Ok(())
     }
@@ -623,6 +660,7 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
         let mut entry = entry.map_err(|e| format!("a broken entry: {e}"))?;
         budget.entry()?;
         let rel = entry_path(&entry.path_bytes())?;
+        budget.path(&rel)?;
         let kind = entry.header().entry_type();
         match kind {
             tar::EntryType::Directory => {
@@ -669,6 +707,7 @@ fn unpack_zip(file: File, root: &File, budget: &mut Budget) -> Result<(), String
         budget.entry()?;
         let name = entry.name_raw().to_vec();
         let rel = entry_path(&name)?;
+        budget.path(&rel)?;
         let mode = entry.unix_mode().unwrap_or(0o644);
         // zip keeps 16 bits of Unix mode; rustix's `RawMode` is u16 on
         // macOS and u32 on Linux.
@@ -1178,6 +1217,11 @@ async fn install_inner(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
+    // A pack's old versions and removed packs' files go before room is
+    // measured: on a small quota they are what the new one needs.
+    if target.is_data() {
+        sweep_stale_pack(state, &m.id, &target.slot).await;
+    }
     // Room for the download and what it unpacks to (an archive is some
     // times its size), with a margin left: a small home quota fills before
     // the install ends, and a full home breaks everything else too.
@@ -1210,9 +1254,6 @@ async fn install_inner(
     {
         let dir = dir.clone();
         let _ = tokio::task::spawn_blocking(move || sweep_leftovers(&dir)).await;
-    }
-    if target.is_data() {
-        sweep_stale_pack(state, &m.id, &target.slot).await;
     }
     let nonce = &chimaera_core::generate_token()[..10];
     let archive = dir.join(format!(".download-{nonce}"));
@@ -1410,8 +1451,8 @@ async fn place_pack(
         installed_ms: crate::timeline::now_ms(),
     };
     let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-    // The unpacker refuses a dot-name, so nothing is there; replaced, never
-    // written through, all the same.
+    // An archive entry of the record's name is replaced, never written
+    // through.
     let record_path = staged.dir.join(RECORD);
     let _ = tokio::fs::remove_file(&record_path).await;
     let mut file = tokio::fs::OpenOptions::new()
@@ -1431,6 +1472,11 @@ async fn place_pack(
     }
     drop(file);
     super::still_current(state, m, None)?;
+    // Unpacked and checked; what is left waits for the reads inside.
+    state
+        .plugin_platform
+        .installs
+        .set(&(m.id.clone(), target.slot.clone()), "replacing", 0, 0);
     let alone = state
         .plugin_platform
         .packs
@@ -1475,16 +1521,24 @@ async fn place_pack(
     Ok(())
 }
 
-/// Other versions of a pack than its current one, left by an update before
-/// a slot kept one version or by a daemon stopped between "made current"
-/// and "old removed": removed, unless a read is inside right now (the
-/// install that follows takes them). The caller holds the install slot.
+/// Before a pack installs, what earlier work left: a removed pack's files
+/// (any of this plugin's), an unfinished install's files in this slot, and
+/// versions of this pack other than its current one (an update before a
+/// slot kept one version, or a daemon stopped between "made current" and
+/// "old removed"). The pack is held alone only while those versions are
+/// renamed aside, never while anything is removed; they wait when a read
+/// is inside right then (the install that follows takes them). The caller
+/// holds the install slot.
 async fn sweep_stale_pack(state: &Arc<AppState>, plugin: &str, slot: &str) {
-    let Some(alone) = state.plugin_platform.packs.alone_now(plugin, slot) else {
-        return;
-    };
+    let dir = tool_dir(state, plugin, slot);
     let (root, plugin, slot) = (tools_root(state), plugin.to_string(), slot.to_string());
+    let state = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
+        super::packs::sweep_gone(&root, &plugin);
+        sweep_leftovers(&dir);
+        let Some(alone) = state.plugin_platform.packs.alone_now(&plugin, &slot) else {
+            return;
+        };
         let aside = super::packs::set_aside_stale(&root, &plugin, &slot);
         drop(alone);
         super::packs::remove_aside(&root, &plugin, &slot, &aside);
@@ -1541,9 +1595,9 @@ fn sweep_leftovers(dir: &Path) {
     }
 }
 
-/// At boot: every tool folder's leftovers, and every data pack's versions
-/// but its current one, each swept holding its tool's install slot (one
-/// that is installing is left alone) (blocking).
+/// At boot: every tool folder's leftovers, every data pack's versions but
+/// its current one, and removed packs' files, each slot swept holding its
+/// install slot (one that is installing is left alone) (blocking).
 pub(crate) fn sweep_all_leftovers(state: &AppState) {
     let Ok(plugins) = std::fs::read_dir(tools_root(state)) else {
         return;
@@ -1552,6 +1606,11 @@ pub(crate) fn sweep_all_leftovers(state: &AppState) {
     for p in plugins.flatten() {
         if !p.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
+        }
+        // A removed pack's files a stop left (`packs::uninstall`'s name).
+        let plugin = p.file_name().to_string_lossy().into_owned();
+        if super::valid_id(&plugin) {
+            super::packs::sweep_gone(&tools_root(state), &plugin);
         }
         let Ok(tools) = std::fs::read_dir(p.path()) else {
             continue;
@@ -1741,12 +1800,15 @@ async fn remove_slot(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<boo
     }
 }
 
-/// Remove a data pack: every version of it, whatever is current. It holds
-/// the pack's install slot for as long as it runs (an install can't start
-/// into a folder that is going; the row shows `removing`), and detached, so
-/// a window that goes away doesn't strand a half-removed slot. With the
-/// pack to itself it only takes `current` away, so every later read is told
-/// the pack is not installed; the folders go after, off the reactor.
+/// Remove a data pack: every version of it, whatever is current. With the
+/// pack to itself (every read inside has ended) and its install slot held,
+/// the whole slot is renamed out of the way in one step, so from then on
+/// every read is told the pack is not installed and an install starts into
+/// a fresh folder; its files are removed after, off the reactor, with
+/// nothing held. Detached, so a window that goes away doesn't strand it; a
+/// stop or a failure while the files go leaves a name the next start and
+/// the next pack install take (`packs::sweep_gone`). While it waits for
+/// reads the row shows `removing`.
 #[allow(clippy::result_large_err)]
 async fn remove_pack(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<bool, Response> {
     let conflict = |why: &str| (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response();
@@ -1757,20 +1819,15 @@ async fn remove_pack(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<boo
     state.plugin_platform.installs.set(&key, "removing", 0, 0);
     let work = {
         let state = state.clone();
-        let key = key.clone();
         tokio::spawn(async move {
-            let packs = &state.plugin_platform.packs;
-            let removed = match packs.alone(&key.0, &key.1).await {
+            let root = tools_root(&state);
+            let gone = match state.plugin_platform.packs.alone(&key.0, &key.1).await {
                 None => Err(None),
                 Some(alone) => {
-                    let (root, plugin, slot) = (tools_root(&state), key.0.clone(), key.1.clone());
+                    let (root, plugin, slot) = (root.clone(), key.0.clone(), key.1.clone());
                     tokio::task::spawn_blocking(move || {
-                        let present = super::packs::uninstall(&root, &plugin, &slot)?;
-                        drop(alone);
-                        if present {
-                            super::packs::remove_slot(&root, &plugin, &slot)?;
-                        }
-                        Ok::<bool, String>(present)
+                        let _alone = alone;
+                        super::packs::uninstall(&root, &plugin, &slot)
                     })
                     .await
                     .map_err(|e| e.to_string())
@@ -1780,7 +1837,22 @@ async fn remove_pack(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<boo
             };
             crate::lock(&state.plugin_platform.installs.busy).remove(&key);
             crate::lock(&state.plugin_platform.installs.progress).remove(&key);
-            removed
+            let Some(gone) = gone? else {
+                return Ok(false);
+            };
+            let plugin = key.0.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                super::packs::remove_gone(&root, &plugin, &gone)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            if let Err(err) = removed {
+                // Not installed any more either way; the next start, or
+                // this plugin's next pack install, takes what is left.
+                tracing::warn!(plugin = %key.0, slot = %key.1, %err, "removed data pack's files not all removed");
+            }
+            Ok::<bool, Option<String>>(true)
         })
     };
     match work.await {
@@ -2309,6 +2381,48 @@ mod tests {
             let err = unpack_data_bytes(&bytes, kind, label).unwrap_err();
             assert!(err.contains(why), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn a_data_pack_path_is_at_most_32_names() {
+        let path = |names: usize| format!("{}f", "d/".repeat(names - 1));
+        let (fits, deep) = (path(PACK_DEPTH_MAX), path(PACK_DEPTH_MAX + 1));
+        let folder = format!("{}/", "d/".repeat(PACK_DEPTH_MAX).trim_end_matches('/'));
+        let deep_folder = format!("{folder}d/");
+        // A file and a folder at the limit unpack; one name more is refused,
+        // in a tar and in a zip, and leaves nothing.
+        let tar = tar_of(&[
+            (fits.as_str(), tar::EntryType::Regular, b"x", ""),
+            (folder.as_str(), tar::EntryType::Directory, b"", ""),
+        ]);
+        let out = unpack_data_bytes(&tar, "tar", "depth-tar").unwrap();
+        assert_eq!(std::fs::read(out.join(&fits)).unwrap(), b"x");
+        let zip = zip_of(&[(fits.as_str(), b"x", 0o644)]);
+        let out = unpack_data_bytes(&zip, "zip", "depth-zip").unwrap();
+        assert_eq!(std::fs::read(out.join(&fits)).unwrap(), b"x");
+        for (label, kind, bytes) in [
+            (
+                "deep-tar",
+                "tar",
+                tar_of(&[(deep.as_str(), tar::EntryType::Regular, b"x", "")]),
+            ),
+            (
+                "deep-tar-folder",
+                "tar",
+                tar_of(&[(deep_folder.as_str(), tar::EntryType::Directory, b"", "")]),
+            ),
+            ("deep-zip", "zip", zip_of(&[(deep.as_str(), b"x", 0o644)])),
+        ] {
+            let err = unpack_data_bytes(&bytes, kind, label).unwrap_err();
+            assert!(
+                err.contains("a path of more than 32 names"),
+                "{label}: {err}"
+            );
+        }
+        // A program tool's archive is not limited.
+        let tar = tar_of(&[(deep.as_str(), tar::EntryType::Regular, b"x", "")]);
+        let (out, _) = unpack_bytes(&tar, "deep-program").unwrap();
+        assert!(out.join(&deep).exists());
     }
 
     #[test]

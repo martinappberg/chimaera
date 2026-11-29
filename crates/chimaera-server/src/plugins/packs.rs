@@ -44,15 +44,25 @@
 //!   leftover's name), so no read ever sees a slot half changed or a folder
 //!   half removed. The removal itself runs after the gate is let go: what
 //!   it removes can no longer be reached from `current`, and every read
-//!   that was inside has ended. A read that waits past `READER_WAIT` for
-//!   the gate fails in words ("is being updated or removed"); one that
-//!   comes after reads the new version, or is told the pack is not
-//!   installed.
-//! - **Removal never leaves the slot.** Every step is relative to the
-//!   slot's descriptor (`root → plugin → slot`, the last two opened
-//!   `O_NOFOLLOW`): a version is a folder, never a link, with a version's
-//!   name and a pack's record; a tree is removed entry by entry beneath its
-//!   own descriptor, a link in it unlinked and never followed.
+//!   that was inside has ended. A read takes the gate last, with its
+//!   reader's turn and its file-work permit in hand, so it holds the gate
+//!   only while it reads; one that waits past `READER_WAIT` for the gate
+//!   fails in words ("is being updated or removed"); one that comes after
+//!   reads the new version, or is told the pack is not installed.
+//! - **Remove is one rename, then a removal anyone can finish.** With the
+//!   pack to itself, Remove renames the whole slot to `.gone-<nonce>` in
+//!   the plugin's folder: from that instant the pack is not installed, and
+//!   a stop or a failure while its files are removed leaves a name the
+//!   next daemon start and the next pack install of that plugin take
+//!   (`sweep_gone`), never version folders nothing points at.
+//! - **Removal never leaves the plugin's own folder.** Every step is by
+//!   descriptor (`root → plugin → slot`, the last two opened `O_NOFOLLOW`):
+//!   an old version is a folder in the slot, never a link, with a version's
+//!   name and a pack's record; a removed slot is a `.gone-` name in the
+//!   plugin's folder. A tree is removed entry by entry beneath its own
+//!   descriptor, a link in it unlinked and never followed, never across a
+//!   mount, at most `TREE_DEPTH_MAX` folders deep (an unpacked pack is at
+//!   most `toolchain::PACK_DEPTH_MAX`).
 //! - **Never run.** Nothing here executes, hands a path to a job, or mints
 //!   a ticket or route that serves the folder.
 
@@ -81,14 +91,20 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// How long an install or a removal waits to have a pack to itself: the
 /// reads inside are a few (`READERS`) and each at most `READ_MAX` bytes.
 const ALONE_WAIT: Duration = Duration::from_secs(30);
-/// Entries of a slot one pass looks at (a slot holds a version, `current`
-/// and an install's few leftovers).
-const SLOT_SCAN_MAX: usize = 256;
+/// Entries of a slot, or of a plugin's tools folder, one pass looks at (a
+/// slot holds a version, `current` and an install's few leftovers; past
+/// this a sweep says so in the log and takes the rest next time).
+const SCAN_MAX: usize = 4096;
 /// Names read from a folder before they are removed and it is read again.
-const REMOVE_BATCH: usize = 1024;
-/// Folders deep a removal goes, one descriptor a level. A pack's paths are
-/// far shallower; deeper is not something an install made.
+const REMOVE_BATCH: usize = 256;
+/// Folders deep a removal goes, one descriptor a level: twice what the
+/// unpacker lets a pack be (`toolchain::PACK_DEPTH_MAX`), so everything an
+/// install made can be removed.
 const TREE_DEPTH_MAX: usize = 64;
+/// What Remove names a pack's slot, in the plugin's folder, while its
+/// files go: never a tool's id or a slot's name (both start with a letter
+/// or digit).
+const GONE: &str = ".gone-";
 /// What an install names a version it set aside (`toolchain`'s leftover
 /// names, so a stop before it is removed leaves what the next sweep takes).
 const ASIDE: &str = ".old-";
@@ -108,6 +124,9 @@ pub(crate) struct PackReads {
     /// One gate per (plugin, slot) in use: reads share it, whoever moves or
     /// removes a version holds it alone. An entry nobody holds is dropped.
     gates: Mutex<HashMap<(String, String), Gate>>,
+    /// `READER_WAIT` and `ALONE_WAIT`, in milliseconds (tests shorten them).
+    reader_wait_ms: std::sync::atomic::AtomicU64,
+    alone_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Default for PackReads {
@@ -116,6 +135,8 @@ impl Default for PackReads {
             readers: Arc::new(tokio::sync::Semaphore::new(READERS)),
             windows: Mutex::default(),
             gates: Mutex::default(),
+            reader_wait_ms: (READER_WAIT.as_millis() as u64).into(),
+            alone_wait_ms: (ALONE_WAIT.as_millis() as u64).into(),
         }
     }
 }
@@ -166,9 +187,25 @@ impl PackReads {
             .clone()
     }
 
+    fn reader_wait(&self) -> Duration {
+        Duration::from_millis(
+            self.reader_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Tests only: how long a read waits, and how long a change does.
+    #[cfg(test)]
+    pub(crate) fn set_waits_for_tests(&self, reader: Duration, alone: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reader_wait_ms
+            .store(reader.as_millis() as u64, Relaxed);
+        self.alone_wait_ms.store(alone.as_millis() as u64, Relaxed);
+    }
+
     /// A read's hold on its pack, with the other reads: None when whoever
     /// is changing the pack has not let go within `wait`.
-    async fn shared(
+    pub(crate) async fn shared(
         &self,
         plugin: &str,
         slot: &str,
@@ -180,16 +217,19 @@ impl PackReads {
 
     /// The pack to oneself, once every read inside has ended (a read that
     /// comes meanwhile waits behind): None when they have not within
-    /// `ALONE_WAIT`. Held only across renames, never across a removal.
+    /// `ALONE_WAIT`. Held only across renames, never across a removal:
+    /// every read of the pack waits for as long as it is held.
     pub(crate) async fn alone(
         &self,
         plugin: &str,
         slot: &str,
     ) -> Option<OwnedRwLockWriteGuard<()>> {
         let gate = self.gate(plugin, slot);
-        tokio::time::timeout(ALONE_WAIT, gate.write_owned())
-            .await
-            .ok()
+        let wait = Duration::from_millis(
+            self.alone_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        tokio::time::timeout(wait, gate.write_owned()).await.ok()
     }
 
     /// Tests only: a read's hold on a pack, as a read in flight has it.
@@ -280,11 +320,20 @@ pub(crate) async fn read(
         name: declared.name.clone(),
     };
     let cap = clamp(cap);
-    // The gate before a reader's turn, so a pack that is being changed
-    // never holds up the reads of another; both inside one `READER_WAIT`.
+    // The gate last, with the reader's turn and the file-work permit in
+    // hand: a read then holds its pack only while it reads, so a change
+    // never waits on a read that is itself waiting for a permit. The
+    // reader's turn and the gate share one wait.
+    let wait = packs.reader_wait();
     let started = Instant::now();
+    let reader = packs.reader(wait).await?;
+    let left = wait.saturating_sub(started.elapsed());
+    let permit = crate::fs::FILESYSTEM_WORK
+        .acquire()
+        .await
+        .map_err(|_| "the filesystem limiter is closed".to_string())?;
     let gate = packs
-        .shared(&m.id, &target.slot, READER_WAIT)
+        .shared(&m.id, &target.slot, left)
         .await
         .ok_or_else(|| {
             format!(
@@ -292,14 +341,12 @@ pub(crate) async fn read(
                 target.name
             )
         })?;
-    let reader = packs
-        .reader(READER_WAIT.saturating_sub(started.elapsed()))
-        .await?;
-    super::hostfns::blocking(move || {
-        let (_reader, _gate) = (reader, gate);
+    tokio::task::spawn_blocking(move || {
+        let (_reader, _permit, _gate) = (reader, permit, gate);
         read_blocking(&target, &rel, offset, cap)
     })
     .await
+    .map_err(|e| format!("filesystem work failed: {e}"))?
 }
 
 /// Where one pack is, and what its install record must say.
@@ -492,9 +539,15 @@ fn current_version(slot: &impl AsFd) -> Option<String> {
 /// Only what `is_pack_version` says is one; anything else in the slot is
 /// left as it is. The caller holds the pack alone. Answers the new names.
 fn set_aside_others(slot: &impl AsFd, keep: &str, nonce: &str) -> Vec<String> {
-    let Ok(found) = names(slot, SLOT_SCAN_MAX) else {
+    let Ok(found) = names(slot, SCAN_MAX) else {
         return Vec::new();
     };
+    if found.len() >= SCAN_MAX {
+        tracing::warn!(
+            entries = SCAN_MAX,
+            "a data pack's folder holds more than an install makes; only the first entries were looked at"
+        );
+    }
     let mut aside = Vec::new();
     for name in found {
         let Ok(name) = name.to_str() else { continue };
@@ -596,72 +649,161 @@ pub(crate) fn remove_aside(root: &Path, plugin: &str, slot: &str, aside: &[Strin
         if !name.starts_with(ASIDE) || name.contains('/') {
             continue;
         }
-        if let Err(err) = remove_tree(&dir, name.as_str(), 0) {
+        if let Err(err) = remove_beneath(&dir, name.as_str()) {
             tracing::warn!(plugin, slot, name, %err, "old data pack version not removed");
         }
     }
 }
 
-/// A pack stops being installed: its `current` link goes, so every later
-/// read is told so. Whether there is a slot to remove (a slot that is a
-/// link is not one). The caller holds the pack alone and its install slot.
-pub(crate) fn uninstall(root: &Path, plugin: &str, slot: &str) -> Result<bool, String> {
-    match open_slot(root, plugin, slot) {
-        Ok(dir) => match rustix::fs::unlinkat(&dir, "current", AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => Ok(true),
-            Err(err) => Err(std::io::Error::from(err).to_string()),
-        },
-        // Not there, or a link where the slot would be: nothing of ours.
-        Err(Errno::NOENT) | Err(Errno::LOOP) | Err(Errno::NOTDIR) => Ok(false),
-        Err(err) => Err(std::io::Error::from(err).to_string()),
-    }
-}
-
-/// Remove a pack's whole slot, every version in it, after `uninstall` and
-/// with the pack let go (blocking, slow for a large pack).
-pub(crate) fn remove_slot(root: &Path, plugin: &str, slot: &str) -> Result<(), String> {
-    let io = |e: Errno| std::io::Error::from(e).to_string();
+/// A plugin's tools folder by descriptor, never through a link.
+fn open_plugin(root: &Path, plugin: &str) -> rustix::io::Result<OwnedFd> {
     let root = rustix::fs::open(
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(io)?;
-    let plugin = rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty()).map_err(io)?;
-    remove_tree(&plugin, slot, 0).map_err(io)
+    )?;
+    rustix::fs::openat(&root, plugin, dir_flags(), Mode::empty())
+}
+
+/// A pack stops being installed, every version of it at once: its whole
+/// slot is renamed to a `.gone-` name in the plugin's folder, which no read
+/// and no install looks at. The name to hand `remove_gone`, or None when
+/// there is no slot (a link where it would be is not one, and is left). The
+/// caller holds the pack alone and its install slot.
+pub(crate) fn uninstall(root: &Path, plugin: &str, slot: &str) -> Result<Option<String>, String> {
+    let io = |e: Errno| std::io::Error::from(e).to_string();
+    let dir = match open_plugin(root, plugin) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(io(err)),
+    };
+    match rustix::fs::statat(&dir, slot, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {}
+        Ok(_) | Err(Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(io(err)),
+    }
+    let gone = format!("{GONE}{}", &chimaera_core::generate_token()[..12]);
+    match rustix::fs::renameat(&dir, slot, &dir, &gone) {
+        Ok(()) => Ok(Some(gone)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err) => Err(io(err)),
+    }
+}
+
+/// Remove a slot `uninstall` renamed (blocking, slow for a large pack; no
+/// gate and no install slot needed: nothing leads to the name). A name
+/// that is not one `uninstall` makes is not touched.
+pub(crate) fn remove_gone(root: &Path, plugin: &str, gone: &str) -> Result<(), String> {
+    let io = |e: Errno| std::io::Error::from(e).to_string();
+    if !gone.starts_with(GONE) || gone.contains('/') {
+        return Err(format!("{gone:?} is not a removed pack's folder"));
+    }
+    let dir = open_plugin(root, plugin).map_err(io)?;
+    remove_beneath(&dir, gone).map_err(io)
+}
+
+/// Removed packs whose files a stop or a failure left in a plugin's
+/// folder (`.gone-…`): removed now. At daemon start and at the plugin's
+/// next pack install (blocking).
+pub(crate) fn sweep_gone(root: &Path, plugin: &str) {
+    let Ok(dir) = open_plugin(root, plugin) else {
+        return;
+    };
+    let Ok(found) = names(&dir, SCAN_MAX) else {
+        return;
+    };
+    if found.len() >= SCAN_MAX {
+        tracing::warn!(
+            plugin,
+            entries = SCAN_MAX,
+            "a plugin's tools folder holds more than installs make; only the first entries were looked at"
+        );
+    }
+    for name in found {
+        let Ok(name) = name.to_str() else { continue };
+        if !name.starts_with(GONE) {
+            continue;
+        }
+        if let Err(err) = remove_beneath(&dir, name) {
+            tracing::warn!(plugin, name, %err, "removed data pack's files not removed");
+        }
+    }
+}
+
+/// Remove `name` in `dir` and all beneath it (`remove_tree`), never
+/// leaving `dir`'s filesystem.
+fn remove_beneath(dir: &impl AsFd, name: &str) -> rustix::io::Result<()> {
+    let top = rustix::fs::fstat(dir)?;
+    remove_tree(dir, name, &top, 0).map(|_| ())
 }
 
 /// Remove `name` in `dir` and all beneath it, never through a link: a
 /// folder is opened `O_NOFOLLOW` and emptied by its own descriptor, anything
-/// else (a link included) is unlinked itself. Names are read in batches
-/// before they are removed, so removing never disturbs the listing.
+/// else (a link included) is unlinked itself. A folder on another device (a
+/// mount) is refused, not entered. Names are read in batches before they
+/// are removed, so removing never disturbs the listing; a batch of which
+/// nothing could be found is an error, not another pass. Whether `name`
+/// was there.
 fn remove_tree<P: rustix::path::Arg + Copy>(
     dir: &impl AsFd,
     name: P,
+    top: &rustix::fs::Stat,
     depth: usize,
-) -> rustix::io::Result<()> {
+) -> rustix::io::Result<bool> {
     let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOENT) => return Ok(false),
         Err(err) => return Err(err),
     };
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return rustix::fs::unlinkat(dir, name, AtFlags::empty());
+        return match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    if stat.st_dev != top.st_dev {
+        return Err(Errno::XDEV);
     }
     if depth >= TREE_DEPTH_MAX {
         return Err(Errno::NAMETOOLONG);
     }
-    let sub = rustix::fs::openat(dir, name, dir_flags(), Mode::empty())?;
+    // Gone meanwhile (a sweep and a removal may meet on one name): done.
+    let gone = |r: rustix::io::Result<()>| match r {
+        Ok(()) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(err),
+    };
+    let sub = match rustix::fs::openat(dir, name, dir_flags(), Mode::empty()) {
+        Ok(sub) => sub,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut last: Option<Vec<std::ffi::CString>> = None;
     loop {
-        let batch = names(&sub, REMOVE_BATCH)?;
+        let batch = match names(&sub, REMOVE_BATCH) {
+            Ok(batch) => batch,
+            // The folder itself went while it was open (Linux says so of a
+            // removed folder's listing): the other remover has it.
+            Err(Errno::NOENT) => return Ok(false),
+            Err(err) => return Err(err),
+        };
         if batch.is_empty() {
             break;
         }
+        let mut removed = false;
         for entry in &batch {
-            remove_tree(&sub, entry.as_c_str(), depth + 1)?;
+            removed |= remove_tree(&sub, entry.as_c_str(), top, depth + 1)?;
         }
+        // The same names listed again with none of them there to remove:
+        // not a folder this can empty. (Another remover taking them first
+        // changes the listing, and is not this.)
+        if !removed && last.as_ref() == Some(&batch) {
+            return Err(Errno::IO);
+        }
+        last = Some(batch);
     }
-    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)
+    gone(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR))
 }
 
 #[cfg(test)]
@@ -1097,29 +1239,101 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_pack_loses_every_version() {
+    fn a_removed_pack_loses_every_version_in_one_step() {
         let (t, slot) = installed("uninstall");
         plant(&slot, "0.9.0", Some("any"));
         plant(&slot, "notes", None);
-        assert!(uninstall(&t.root, &t.plugin, &t.slot).unwrap());
-        // From here every read is told so, before a folder has gone.
+        // As deep as an install can make a pack.
+        let mut deep = slot.join("1.0.0");
+        for _ in 0..(super::super::toolchain::PACK_DEPTH_MAX - 1) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), b"x").unwrap();
+        let plugin = t.root.join("demo");
+        plant(&plugin.join("icons+other"), "1.0.0", Some("any"));
+
+        let gone = uninstall(&t.root, &t.plugin, &t.slot).unwrap().unwrap();
+        assert!(gone.starts_with(GONE), "{gone}");
+        // One rename: every read is told so at once, with every file still
+        // on disk under a name nothing leads to.
+        assert!(!slot.exists());
         assert!(read_path(&t, "svg/a.svg", 0, 100)
             .unwrap_err()
             .contains("is not installed"));
-        remove_slot(&t.root, &t.plugin, &t.slot).unwrap();
-        assert!(!slot.exists());
-        assert_eq!(listing(&t.root.join("demo")), Vec::<String>::new());
+        assert_eq!(listing(&plugin), [gone.as_str(), "icons+other"]);
+        assert_eq!(
+            listing(&plugin.join(&gone)),
+            ["0.9.0", "1.0.0", "current", "notes"]
+        );
+        // Only a name `uninstall` makes is removed.
+        for bad in ["icons+other", "../demo", ".gone-x/../icons+other", ""] {
+            assert!(remove_gone(&t.root, &t.plugin, bad).is_err(), "{bad}");
+        }
+        remove_gone(&t.root, &t.plugin, &gone).unwrap();
+        assert_eq!(listing(&plugin), ["icons+other"]);
         // Nothing there: nothing removed, and no error.
-        assert!(!uninstall(&t.root, &t.plugin, &t.slot).unwrap());
-        assert!(!uninstall(&t.root, "nobody", &t.slot).unwrap());
+        assert_eq!(uninstall(&t.root, &t.plugin, &t.slot).unwrap(), None);
+        assert_eq!(uninstall(&t.root, "nobody", &t.slot).unwrap(), None);
+        remove_gone(&t.root, &t.plugin, ".gone-nothing").unwrap();
         // A link where the slot would be is not a slot: left, and its
         // target untouched.
         let outside = temp("uninstall-outside");
         plant(&outside, "1.0.0", Some("any"));
         std::os::unix::fs::symlink("1.0.0", outside.join("current")).unwrap();
-        std::os::unix::fs::symlink(&outside, t.root.join("demo/icons+lucide")).unwrap();
-        assert!(!uninstall(&t.root, &t.plugin, &t.slot).unwrap());
+        std::os::unix::fs::symlink(&outside, plugin.join("icons+lucide")).unwrap();
+        assert_eq!(uninstall(&t.root, &t.plugin, &t.slot).unwrap(), None);
+        assert!(plugin.join("icons+lucide").is_symlink());
         assert_eq!(listing(&outside), ["1.0.0", "current"]);
+    }
+
+    #[test]
+    fn a_removal_cut_short_is_finished_by_the_next_sweep() {
+        let (t, slot) = installed("gone");
+        let plugin = t.root.join("demo");
+        let outside = temp("gone-outside");
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        // What a daemon stopped mid-removal leaves, twice; a link under
+        // that name; and what is not a removed pack's.
+        plant(&plugin.join(".gone-abc"), "1.0.0", Some("any"));
+        plant(&plugin.join(".gone-def"), "2.0.0", Some("any"));
+        std::os::unix::fs::symlink(&outside, plugin.join(".gone-link")).unwrap();
+        plant(&plugin.join(".kept"), "1.0.0", Some("any"));
+        plant(&plugin.join("jq"), "1.7", Some("linux-x86_64"));
+        sweep_gone(&t.root, &t.plugin);
+        assert_eq!(listing(&plugin), [".kept", "icons+lucide", "jq"]);
+        assert!(outside.join("keep").exists(), "a link is unlinked");
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
+        assert_eq!(read_path(&t, "svg/a.svg", 0, 100).unwrap(), b"<svg/>");
+        // No such plugin folder: nothing to do.
+        sweep_gone(&t.root, "nobody");
+    }
+
+    #[test]
+    fn a_removal_and_a_sweep_may_meet_on_one_name() {
+        let (t, slot) = installed("meet");
+        let plugin = t.root.join("demo");
+        for round in 0..4 {
+            let gone = format!(".gone-meet{round}");
+            for d in 0..24 {
+                let dir = plugin.join(&gone).join(format!("d{d}/e"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for f in 0..24 {
+                    std::fs::write(dir.join(format!("f{f}")), b"x").unwrap();
+                }
+            }
+            // Both at once on the same folder: neither may leave it for
+            // good, and whatever one could not finish the next sweep takes.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _ = remove_gone(&t.root, &t.plugin, &gone);
+                });
+                s.spawn(|| sweep_gone(&t.root, &t.plugin));
+            });
+            sweep_gone(&t.root, &t.plugin);
+            assert_eq!(listing(&plugin), ["icons+lucide"], "round {round}");
+        }
+        assert_eq!(listing(&slot), ["1.0.0", "current"]);
     }
 
     #[tokio::test]
