@@ -109,7 +109,7 @@
 //! - Refusing new active content is not a proof that a deck is inert
 //!   (`active.rs` lists what it does not catch). What the file could
 //!   already do may stay, move and be repeated anywhere (Office asks before
-//!   it uses each); an allowed web link can point anywhere; kinds the scan does not
+//!   it uses each); an allowed web or mail link can point anywhere; kinds the scan does not
 //!   know (Office add-ins, fields other than DDE, types Office adds later)
 //!   and parts that are not XML (pictures, media, fonts) are not judged.
 //! - A plugin that may only write learns things about files it can't read:

@@ -1,5 +1,5 @@
 //! Active content a `package-write` may not add (API 0.6): embedded (OLE)
-//! objects and controls, external relationships other than web links,
+//! objects and controls, external relationships other than web and mail links,
 //! run-program, macro and file actions, and DDE fields. What the starting
 //! package can already do may stay, move or be repeated; something new is
 //! refused. `package.rs` calls [`refuse_added`] after the edit's parts are
@@ -24,8 +24,8 @@
 //! |---|---|---|
 //! | Embedded object or control | A relationship of an internal target in a `.rels` part whose `Type` ends in `oleObject`, `package`, `control` or `activeXControlBinary`: its type and the sha256 of the bytes it targets (its own copy under a new name is the same; changed bytes are not). A payload replaced under a relationship the write did not touch is judged the same way. A dangling one (no such part) does nothing and is not counted | A chart's own data workbook (below) |
 //! | Placing element | An element named `oleObj`, `control` or `OLEObject`: its name. Each `r:id` it carries must name, in its part's `.rels` in the new package, a relationship of an embedding type (judged by its own key); otherwise it counts as "placed on a relationship that is not one", which no baseline holds | — |
-//! | External relationship | `TargetMode` other than `Internal` (trimmed, any case), or a `Target` with a URI scheme or starting with `//` or `\`: its type, its target and its target mode | A `hyperlink` relationship to `http://` or `https://` |
-//! | Web address used as a source | A reference to an external http(s) `hyperlink` relationship from any element but `hlinkClick`, `hlinkHover` or `hlinkMouseOver` (any attribute of its source part whose value is its `Id`): the address | References from those three; an `Id` nothing refers to |
+//! | External relationship | `TargetMode` other than `Internal` (trimmed, any case), or a `Target` with a URI scheme or starting with `//` or `\`: its type, its target and its target mode | A `hyperlink` relationship to `http://` or `https://`, or to a mail link (below) |
+//! | Web or mail address used as a source | A reference to an external http(s) or mail `hyperlink` relationship from any element but `hlinkClick`, `hlinkHover` or `hlinkMouseOver` (any attribute of its source part whose value is its `Id`): the address | References from those three; an `Id` nothing refers to |
 //! | Action | An attribute named `action` on any element: its value (trimmed, lower case) with the target and target mode of the relationship its element's `r:id` names in its part's `.rels` (the empty target when it names none), so the same program action to another file is not a repeat. An animation `cmd` of type `verb` (opens an embedded object): its `cmd` | Empty, or `ppaction://` with the verb `hlinksldjump`, `hlinkshowjump`, `customshow`, `noaction` or `media` |
 //! | DDE field | A `fldSimple` `instr`, the `instrText` runs of a field (from its `fldChar` begin to its separate or end) whose first word is `DDE` or `DDEAUTO`, or a formula (`f`) holding `|`: the instruction | None |
 //!
@@ -68,8 +68,26 @@
 //! every element but the three link elements, so decoys there change
 //! nothing; a picture's `r:link` or `r:embed` is judged only that way.
 //!
-//! `mailto:`, `file:`, `javascript:`, UNC and drive paths are external
-//! relationships like any other non-web scheme. `ppaction://hlinkfile` and
+//! `file:`, `javascript:`, UNC and drive paths are external relationships
+//! like any other non-web scheme.
+//!
+//! **A mail link** (the maintainer's decision of 2026-11-29: "allow mailto
+//! as well") is allowed exactly where a web link is: a `hyperlink`
+//! relationship that only a click or hover refers to, never a picture,
+//! media or data source and never another relationship type. What counts
+//! as one is narrow on purpose (`mail_link`): the scheme `mailto:` in any
+//! case; one or more plain `name@host.domain` addresses (letters, digits
+//! and `. _ + -`; at most 32 a list); then at most a `subject`, `cc`, `bcc`
+//! and `body`, each once; printable ASCII as written, anything else
+//! percent-encoded UTF-8; at most 1,024 bytes. Refused, and so still an
+//! external relationship like `file:`: `attach` and every other field (mail
+//! programs have attached the file such a field names), a line break or
+//! control character in any field however it is encoded (it can start a
+//! header of its own, so a body is one line), a fragment, a quoted or
+//! non-ASCII address, a link with no address. A mail link the starting
+//! package already has is a repeat whatever it holds, like any link.
+//!
+//! `ppaction://hlinkfile` and
 //! `ppaction://hlinkpres` (open a file, another presentation) are actions
 //! like `program` and `macro`: a relative "internal" target can name a file
 //! beside the deck.
@@ -1413,11 +1431,12 @@ fn judge<'a, R: Read + Seek>(
     }
     Err(format!(
         "the write adds active content Office could run or open: {}. A write may change any \
-         text, picture, layout or slide, add web links (http and https) and links between \
-         slides, repeat what the file already does, and give a chart its own macro-free data \
-         workbook; it may not add macros, embedded (OLE) objects or controls, links to files, \
-         other presentations or other programs, web addresses used as a picture, media or \
-         data source, run-program or macro actions, or DDE fields; nothing was written",
+         text, picture, layout or slide, add web links (http and https), mail links (mailto) \
+         and links between slides, repeat what the file already does, and give a chart its \
+         own macro-free data workbook; it may not add macros, embedded (OLE) objects or \
+         controls, links to files, other presentations or other programs, web or mail \
+         addresses used as a picture, media or data source, run-program or macro actions, or \
+         DDE fields; nothing was written",
         items.join("; ")
     ))
 }
@@ -1618,7 +1637,7 @@ fn judge_workbook(bytes: &[u8], limits: Limits, budget: &mut Budget) -> Result<(
             .into());
         }
         if !s.web_links.is_empty() {
-            return Err("links to a web address".into());
+            return Err("links to a web or mail address".into());
         }
     }
     Ok(())
@@ -1646,12 +1665,20 @@ fn describe(key: &Key, occ: &Occ) -> String {
              {at})"
         ),
         Key::External { ty, target, .. } => format!(
-            "a link to {} ({} relationship in {at})",
+            "a link to {} ({} relationship in {at}{})",
             shown(&target.clip),
-            shown(last_segment(&ty.clip))
+            shown(last_segment(&ty.clip)),
+            // The clip is enough to tell a mail link, not to judge it again.
+            if is_mail(&target.clip) {
+                "; a mail link may hold plain addresses and one subject, cc, bcc and body of \
+                 one line, nothing else"
+            } else {
+                ""
+            }
         ),
         Key::WebSource(target) => format!(
-            "a web address used as a picture, media or data source ({} in {at})",
+            "a {} address used as a picture, media or data source ({} in {at})",
+            if is_mail(&target.clip) { "mail" } else { "web" },
             shown(&target.clip)
         ),
         Key::Action { value, target, .. } => {
@@ -2470,7 +2497,7 @@ fn relationship(
         }
     }
     if external {
-        if ty == HYPERLINK && is_web(target) {
+        if ty == HYPERLINK && (is_web(target) || mail_link(target).is_ok()) {
             if let Some(id) = id {
                 if out.room(out.web_links.len()) {
                     out.web_links.insert(id, Val::of(target));
@@ -2533,6 +2560,132 @@ fn looks_external(target: &str) -> bool {
 fn is_web(target: &str) -> bool {
     let target = target.trim().to_ascii_lowercase();
     target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// Whether `target` names the `mailto:` scheme at all (valid or not).
+fn is_mail(target: &str) -> bool {
+    target
+        .trim()
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+}
+
+/// The longest mail link a write may add, and the most addresses in one of
+/// its lists.
+const MAIL_LINK_MAX: usize = 1024;
+const MAIL_ADDRESSES_MAX: usize = 32;
+
+/// Whether `target` (trimmed, as `is_web` reads it) is a mail link a write
+/// may add: `mailto:` in any case, one or more plain addresses, and at most
+/// a `subject`, `cc`, `bcc` and `body`, each once. Everything else is
+/// refused with the reason, and such a target stays an external
+/// relationship like any other: `attach` and every other field (some mail
+/// programs have attached the named file), a fragment, a line break or any
+/// control character however it is written (a break in a field can start a
+/// header of its own), text that is not printable ASCII once XML-decoded
+/// (anything else is percent-encoded UTF-8), and a link over
+/// `MAIL_LINK_MAX` bytes.
+fn mail_link(target: &str) -> Result<(), &'static str> {
+    let target = target.trim();
+    if target.len() > MAIL_LINK_MAX {
+        return Err("it is longer than 1,024 bytes");
+    }
+    if !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("it holds a space, a control character or a character that is not ASCII");
+    }
+    let rest = match target.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &target[7..],
+        _ => return Err("it is not a mailto: link"),
+    };
+    if rest.contains('#') {
+        return Err("it holds a fragment");
+    }
+    let (to, query) = match rest.split_once('?') {
+        Some((to, query)) => (to, Some(query)),
+        None => (rest, None),
+    };
+    mail_addresses(to)?;
+    let mut seen: Vec<String> = Vec::new();
+    for field in query.into_iter().flat_map(|q| q.split('&')) {
+        let (name, value) = field.split_once('=').ok_or("a field of it has no value")?;
+        let name = name.to_ascii_lowercase();
+        if seen.contains(&name) {
+            return Err("it names a field twice");
+        }
+        match name.as_str() {
+            "subject" | "body" => {
+                mail_text(value)?;
+            }
+            "cc" | "bcc" => mail_addresses(value)?,
+            _ => return Err("it names a field other than subject, cc, bcc and body"),
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+/// A percent-encoded field of a mail link, decoded: every `%` starts two
+/// hex digits, the bytes are UTF-8, and no character is a control one (a
+/// line break included) or a line or paragraph separator.
+fn mail_text(value: &str) -> Result<String, &'static str> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+            match (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+                (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
+                _ => return Err("a % in it is not followed by two hex digits"),
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(out).map_err(|_| "it does not decode to UTF-8")?;
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("it holds a line break or a control character");
+    }
+    Ok(text)
+}
+
+/// One to `MAIL_ADDRESSES_MAX` addresses separated by commas, each
+/// `name@host.domain` in letters, digits and `. _ + -` (a host of two or
+/// more dot-separated labels of letters, digits and inner hyphens).
+/// Narrower than mail allows on purpose: quoted names, comments, routes
+/// and non-ASCII addresses are refused.
+fn mail_addresses(list: &str) -> Result<(), &'static str> {
+    const BAD: &str = "an address in it is not a plain name@host.domain";
+    let list = mail_text(list)?;
+    let mut n = 0;
+    for address in list.split(',') {
+        n += 1;
+        if n > MAIL_ADDRESSES_MAX {
+            return Err("it names more than 32 addresses in one list");
+        }
+        let (name, host) = address.split_once('@').ok_or(BAD)?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-');
+        if name.is_empty() || name.len() > 64 || !name.chars().all(plain) {
+            return Err(BAD);
+        }
+        let labels: Vec<&str> = host.split('.').collect();
+        let label = |l: &&str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        if host.len() > 253 || labels.len() < 2 || !labels.iter().all(label) {
+            return Err(BAD);
+        }
+    }
+    Ok(())
 }
 
 fn percent_decoded(text: &str) -> String {
@@ -2614,6 +2767,7 @@ mod tests {
     const SLIDE_RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
     const SLIDE: &str = "ppt/slides/slide1.xml";
     const SLIDE2: &str = "ppt/slides/slide2.xml";
+    const SLIDE2_RELS: &str = "ppt/slides/_rels/slide2.xml.rels";
     const OLE_REL: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject";
     const LINK_REL: &str =
@@ -2799,7 +2953,7 @@ mod tests {
             "\\\\server\\share\\run.exe",
             "file:///etc/passwd",
             "javascript:alert(1)",
-            "mailto:someone@example.org",
+            "ftp://files.example/a.zip",
             "evil.exe",
         ] {
             let r1 = rels(&rel(
@@ -3553,6 +3707,245 @@ mod tests {
         assert!(!named_xml("ppt/x.bin"));
     }
 
+    fn mail_rel(id: &str, target: &str) -> String {
+        rel(
+            id,
+            LINK_REL,
+            &target.replace('&', "&amp;"),
+            Some("External"),
+        )
+    }
+
+    /// A mail link is added exactly where a web link is: a hyperlink
+    /// relationship a click or a hover refers to, or nothing does.
+    #[test]
+    fn a_mail_link_may_be_added_where_a_web_link_may() {
+        let old = plain();
+        for target in [
+            "mailto:someone@example.org",
+            "MAILTO:Some.One+tag@mail.example.org",
+            " mailto:a@example.org,b_c@example.co.uk ",
+            "mailto:a@example.org?subject=Slides%20from%20the%20talk",
+            "mailto:a@example.org?subject=Hi&cc=b@example.org&bcc=c@example.org&body=See%20slide%202%20%E2%9C%93",
+            "mailto:a%40example.org?BODY=one%2C%20two",
+        ] {
+            mail_link(target).unwrap_or_else(|why| panic!("{target}: {why}"));
+            let r1 = rels(&mail_rel("rId2", target));
+            // Referred to by a click, by a hover, and by nothing at all.
+            for body in [
+                shape("<a:hlinkClick r:id=\"rId2\"/>"),
+                shape("<a:hlinkHover r:id=\"rId2\"/>"),
+                String::new(),
+            ] {
+                let s1 = slide(&body);
+                check(
+                    &old,
+                    &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+                    &[],
+                )
+                .unwrap_or_else(|why| panic!("{target}: {why}"));
+            }
+        }
+        // From a template with no baseline too, as a web link is.
+        let template = deck(
+            &shape("<a:hlinkClick r:id=\"rId2\"/>"),
+            &mail_rel("rId2", "mailto:a@example.org"),
+            &[],
+        );
+        with(&template, Baseline::Empty, &[], &[], &[], LIMITS).unwrap();
+    }
+
+    /// Never as a picture, media or data source, and never through another
+    /// relationship type.
+    #[test]
+    fn a_mail_link_used_as_anything_but_a_link_is_refused() {
+        let old = plain();
+        let r1 = rels(&mail_rel("rId2", "mailto:a@example.org"));
+        for body in [
+            "<p:pic><p:blipFill><a:blip r:link=\"rId2\"/></p:blipFill></p:pic>",
+            "<p:pic><p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill></p:pic>",
+            "<p:pic><p:nvPicPr><p:nvPr><a:videoFile r:link=\"rId2\"/></p:nvPr></p:nvPicPr></p:pic>",
+            "<p:graphicFrame><c:externalData xmlns:c=\"urn:c\" r:id=\"rId2\"/></p:graphicFrame>",
+        ] {
+            let s1 = slide(body);
+            refused(
+                check(
+                    &old,
+                    &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+                    &[],
+                ),
+                "a mail address used as a picture, media or data source (mailto:a@example.org",
+            );
+        }
+        // Added in one write, used as a source in a later one.
+        let linked = deck("", &mail_rel("rId2", "mailto:a@example.org"), &[]);
+        let s1 = slide("<p:pic><p:blipFill><a:blip r:link=\"rId2\"/></p:blipFill></p:pic>");
+        refused(
+            check(&linked, &[(SLIDE, s1.as_bytes())], &[]),
+            "a mail address used as a picture, media or data source",
+        );
+        // Another relationship type with a mail target is an external
+        // relationship like any other.
+        for ty in [
+            IMAGE_REL,
+            OLE_REL,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio",
+        ] {
+            let r1 = rels(&rel("rId2", ty, "mailto:a@example.org", Some("External")));
+            refused(
+                check(&old, &[(SLIDE_RELS, r1.as_bytes())], &[]),
+                "a link to mailto:a@example.org",
+            );
+        }
+        // A program action through a mail link is still an action.
+        let s1 = slide(&shape(
+            "<a:hlinkClick r:id=\"rId2\" action=\"ppaction://program\"/>",
+        ));
+        refused(
+            check(
+                &old,
+                &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+                &[],
+            ),
+            "the action ppaction://program",
+        );
+    }
+
+    /// What is not a mail link a write may add stays an external
+    /// relationship, refused with what a mail link may hold.
+    #[test]
+    fn a_mail_link_with_anything_else_in_it_is_refused() {
+        let old = plain();
+        let long = format!("mailto:a@example.org?body={}", "x".repeat(MAIL_LINK_MAX));
+        let many = format!(
+            "mailto:{}",
+            vec!["a@example.org"; MAIL_ADDRESSES_MAX + 1].join(",")
+        );
+        for (target, why) in [
+            (
+                "mailto:a@example.org?attach=C:%5Csecret.txt",
+                "other than subject",
+            ),
+            (
+                "mailto:a@example.org?subject=x&ATTACH=/etc/passwd",
+                "other than subject",
+            ),
+            (
+                "mailto:a@example.org?attachment=/etc/passwd",
+                "other than subject",
+            ),
+            (
+                "mailto:a@example.org?to=b@example.org",
+                "other than subject",
+            ),
+            ("mailto:a@example.org?X-Header=1", "other than subject"),
+            ("mailto:a@example.org?subject=a&subject=b", "twice"),
+            ("mailto:a@example.org?subject", "no value"),
+            ("mailto:a@example.org?", "no value"),
+            (
+                "mailto:a@example.org?subject=x%0D%0ABcc:%20evil@example.org",
+                "line break",
+            ),
+            ("mailto:a@example.org?body=line%0Aline", "line break"),
+            ("mailto:a@example.org?body=x%00y", "line break"),
+            ("mailto:a@example.org?body=%E2%80%A8", "line break"),
+            ("mailto:a@example.org%0A", "line break"),
+            ("mailto:a@example.org?body=50%", "two hex digits"),
+            ("mailto:a@example.org?body=%ZZ", "two hex digits"),
+            ("mailto:a@example.org?body=%FF", "UTF-8"),
+            ("mailto:a@example.org#frag", "fragment"),
+            ("mailto:a@example.org?body=two words", "a space"),
+            ("mailto:a@example.org?body=caf\u{e9}", "not ASCII"),
+            ("mailto:a@example.org\u{202e}", "not ASCII"),
+            ("mailto:", "plain name@host.domain"),
+            ("mailto:?subject=x", "plain name@host.domain"),
+            ("mailto:someone", "plain name@host.domain"),
+            ("mailto:a@localhost", "plain name@host.domain"),
+            ("mailto:a@-bad-.example.org", "plain name@host.domain"),
+            ("mailto:a@b@example.org", "plain name@host.domain"),
+            (
+                "mailto:%22quoted%20name%22@example.org",
+                "plain name@host.domain",
+            ),
+            ("mailto:a@example.org,", "plain name@host.domain"),
+            (
+                "mailto:a@example.org?cc=not-an-address",
+                "plain name@host.domain",
+            ),
+            (
+                "mailto:a@example.org?bcc=b@example.org%2C%3Cc@example.org%3E",
+                "plain name@host.domain",
+            ),
+            ("mailto://a@example.org", "plain name@host.domain"),
+            ("mailto:a@example.org/../../x", "plain name@host.domain"),
+            (long.as_str(), "longer than"),
+            (many.as_str(), "more than 32"),
+            ("mail to:a@example.org", "a space"),
+            ("xmailto:a@example.org", "not a mailto"),
+        ] {
+            let said = mail_link(target).expect_err(target);
+            assert!(said.contains(why), "{target}: {said}");
+            // Through a write: an external relationship, refused, and the
+            // refusal says what a mail link may hold when it is one.
+            if target.is_ascii() && !target.contains(' ') {
+                let r1 = rels(&mail_rel("rId2", target));
+                let s1 = slide(&shape("<a:hlinkClick r:id=\"rId2\"/>"));
+                let err = check(
+                    &old,
+                    &[(SLIDE, s1.as_bytes()), (SLIDE_RELS, r1.as_bytes())],
+                    &[],
+                )
+                .expect_err(target);
+                assert!(err.contains("a link to "), "{target}: {err}");
+                if is_mail(target) {
+                    assert!(
+                        err.contains("a mail link may hold plain addresses"),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The repeat rule is what it was: a mail link the starting file
+    /// already has may be repeated whatever it holds, and a new one is
+    /// judged on its own.
+    #[test]
+    fn a_repeated_mail_link_is_not_an_addition() {
+        let attach = "mailto:a@example.org?attach=/etc/passwd";
+        let old = deck(
+            &shape("<a:hlinkClick r:id=\"rId2\"/>"),
+            &mail_rel("rId2", attach),
+            &[],
+        );
+        let s2 = slide(&shape("<a:hlinkClick r:id=\"rId7\"/>"));
+        let repeat = rels(&mail_rel("rId7", attach));
+        check(
+            &old,
+            &[(SLIDE2, s2.as_bytes())],
+            &[(SLIDE2_RELS, repeat.as_bytes())],
+        )
+        .unwrap();
+        // Another file named in it is a new link, and refused.
+        let other = rels(&mail_rel("rId7", "mailto:a@example.org?attach=/etc/shadow"));
+        refused(
+            check(
+                &old,
+                &[(SLIDE2, s2.as_bytes())],
+                &[(SLIDE2_RELS, other.as_bytes())],
+            ),
+            "a link to mailto:a@example.org?attach=/etc/shadow",
+        );
+        // A plain new address beside it is added like any mail link.
+        let plain_new = rels(&mail_rel("rId7", "mailto:b@example.org"));
+        check(
+            &old,
+            &[(SLIDE2, s2.as_bytes())],
+            &[(SLIDE2_RELS, plain_new.as_bytes())],
+        )
+        .unwrap();
+    }
+
     fn web_rel(id: &str) -> String {
         rel(
             id,
@@ -3665,7 +4058,12 @@ mod tests {
                 "file:///C:/data/run.exe",
                 Some("External")
             ),
-            rel("rId3", LINK_REL, "mailto:a@example.org", Some("External")),
+            rel(
+                "rId3",
+                LINK_REL,
+                "ftp://files.example/a.zip",
+                Some("External")
+            ),
             rel(
                 "rId4",
                 IMAGE_REL,
@@ -3727,9 +4125,9 @@ mod tests {
                 "a link to file:///C:/data/other.exe",
             ),
             (
-                "mailto:a@example.org",
-                "mailto:b@example.org",
-                "a link to mailto:b@example.org",
+                "ftp://files.example/a.zip",
+                "ftp://files.example/b.zip",
+                "a link to ftp://files.example/b.zip",
             ),
             (
                 "https://img.example/p.png",
