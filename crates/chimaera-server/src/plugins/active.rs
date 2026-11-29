@@ -45,13 +45,28 @@
 //! write whose new package (the parts it keeps plus the ones it writes)
 //! would have two, are refused first, naming both; only then is anything
 //! looked up by part key, and what is scanned is chosen by each part's place
-//! in the edit or the package, never through a map keyed by part key. A
-//! `[Content_Types].xml` with two `Override` entries for one part key or two
-//! `Default` entries for one extension (ignoring case) is refused too, in
-//! the deck and in a chart's workbook; so is a `.rels` part with two
-//! relationships sharing an `Id` (ignoring case) or one relationship
-//! carrying an `Id`, `Type`, `Target` or `TargetMode` twice under other
-//! prefixes: which one Office reads can't be told.
+//! in the edit or the package, never through a map keyed by part key. Part
+//! keys fold ASCII case only, so names are also compared under Unicode
+//! lower case of their NFC form, and a name a write adds or replaces must
+//! be plain ASCII once percent-decoded (a starting package may keep the
+//! non-ASCII names it has). A `[Content_Types].xml` with two `Override`
+//! entries for one part key, or two `Default` entries for one extension
+//! (ignoring case), that name different types is refused too, in the deck
+//! and in a chart's workbook (the same entry twice is one entry); it may
+//! hold `CONTENT_TYPES_MAX` entries, and its bytes count against the scan
+//! budget. So is a `.rels` part with two relationships sharing an `Id`
+//! (ignoring case) or one relationship carrying an `Id`, `Type`, `Target` or
+//! `TargetMode` twice under other prefixes: which one Office reads can't be
+//! told.
+//!
+//! **Which relationship an element names.** Office reads an element's
+//! `r:id` in the relationships namespace only, and prefixes are not trusted
+//! here: an element carrying an `action`, a placing element, or a chart's
+//! `externalData`, with more than one attribute named `id` (under any
+//! prefixes), makes its part unscannable, and the one there is the one
+//! resolved. A web-source reference is judged on every attribute's value of
+//! every element but the three link elements, so decoys there change
+//! nothing; a picture's `r:link` or `r:embed` is judged only that way.
 //!
 //! `mailto:`, `file:`, `javascript:`, UNC and drive paths are external
 //! relationships like any other non-web scheme. `ppaction://hlinkfile` and
@@ -63,9 +78,10 @@
 //! counted when all of these hold: its relationship's type ends in `package`;
 //! the part its `.rels` belongs to is a chart by the new package's
 //! `[Content_Types].xml` (`CHART_TYPES`), not by its name; the chart's
-//! `externalData` refers to that relationship's `Id` outside any
-//! `mc:Fallback` branch (one only there is a branch a newer Office never
-//! reads); and the target is a
+//! `externalData` refers to that relationship's `Id` outside every
+//! `mc:AlternateContent` (PowerPoint writes it as a direct child of the
+//! chart space; which branch Office takes can't be told); and the target is
+//! a
 //! macro-free workbook by its own content ([`judge_workbook`]): a zip
 //! whose content types name the plain spreadsheet main part and nothing in
 //! `WORKBOOK_TYPES` (macro-enabled, binary, add-in, macro and dialog sheets,
@@ -77,7 +93,7 @@
 //! relationship of a type in `WORKBOOK_RELS`, no external target, no web
 //! link, no embedded object or control, no action, no DDE formula (`|`),
 //! and no formula (in `f`, `definedName`, `formula`, `formula1`,
-//! `formula2`) calling `WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, or
+//! `formula2`) calling `WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, `PY`, or
 //! `HYPERLINK` with anything but a literal http(s) address. A formula
 //! language can't be judged completely: those are the functions known to
 //! reach out. Its file name decides nothing. Each distinct workbook is
@@ -215,12 +231,13 @@ pub(super) const WORKBOOK_XML_MAX: usize = 16 << 20;
 /// Distinct chart workbooks one write may bring (each is read and judged
 /// once).
 pub(super) const CHART_WORKBOOKS_MAX: usize = 64;
+/// Entries one `[Content_Types].xml` may hold: a deck of a few thousand
+/// slides and notes has one per part. Its bytes count against the scan
+/// budget like any part.
+pub(super) const CONTENT_TYPES_MAX: usize = 65_536;
 /// A relationship target kept to find its part: a longer one is never a
 /// repeat.
 const TARGET_KEY_MAX: usize = 1024;
-/// `Id`s kept per relationship (more under other prefixes are ignored for
-/// the chart check, which then only refuses more).
-const IDS_KEPT: usize = 4;
 /// Bytes looked at to tell whether a part is XML.
 const SNIFF: usize = 4096;
 /// Added items named in a refusal.
@@ -247,6 +264,7 @@ struct Limits {
     workbook_inflated: u64,
     workbook_xml: usize,
     workbooks: usize,
+    types: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -263,6 +281,7 @@ const LIMITS: Limits = Limits {
     workbook_inflated: WORKBOOK_INFLATED_MAX,
     workbook_xml: WORKBOOK_XML_MAX,
     workbooks: CHART_WORKBOOKS_MAX,
+    types: CONTENT_TYPES_MAX,
 };
 
 /// Relationship types (lower case, by suffix) that embed an object or a
@@ -461,7 +480,7 @@ type Pending = (Val, Vec<Digest>);
 
 /// One part's keys; its relationships (by `Id`), embedding relationships,
 /// external web hyperlinks and `externalData` references (outside
-/// `mc:Fallback`); its actions and placing elements with the `Id`s their
+/// any `mc:AlternateContent`); its actions and placing elements with the `Id`s their
 /// elements name (resolved against its `.rels` later); which watched `Id`s
 /// it references from elements other than links; and the workbook-only
 /// findings. Each holds at most `cap` entries (`full` past it).
@@ -996,16 +1015,36 @@ fn judge<'a, R: Read + Seek>(
     // package and in the package the write makes, so every lookup by key
     // below names exactly one part.
     let keys: Vec<String> = names.iter().map(|n| part_key(n)).collect();
-    let mut old: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, key) in keys.iter().enumerate() {
-        if let Some(&j) = old.get(key) {
+    let wide: Vec<String> = keys.iter().map(|k| wide_key(k)).collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, key) in wide.iter().enumerate() {
+        if let Some(&j) = seen.get(key.as_str()) {
             return Err(alias(
                 "the package the write starts from",
                 &names[j],
                 &names[i],
             ));
         }
+        seen.insert(key, i);
+    }
+    drop(seen);
+    // Unique under the wider comparison, so unique as part keys.
+    let mut old: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, key) in keys.iter().enumerate() {
         old.insert(key.clone(), i);
+    }
+    // A name a write gives a part is plain ASCII once percent-decoded:
+    // which Unicode spellings Office reads as one name can't be told.
+    if let Some((name, _)) = replaced
+        .iter()
+        .chain(added.iter())
+        .find(|(n, _)| !percent_decoded(n).is_ascii())
+    {
+        return Err(format!(
+            "{}: part names a write adds or replaces are plain ASCII once percent-decoded; \
+             nothing was written",
+            shown(name)
+        ));
     }
     // `zip_splice` replaces and removes by exact name.
     let exact: BTreeSet<usize> = replaced
@@ -1017,7 +1056,7 @@ fn judge<'a, R: Read + Seek>(
     let kept: Vec<usize> = (0..names.len()).filter(|i| !exact.contains(i)).collect();
     let mut made: BTreeMap<&str, &str> = kept
         .iter()
-        .map(|&i| (keys[i].as_str(), names[i].as_str()))
+        .map(|&i| (wide[i].as_str(), names[i].as_str()))
         .collect();
     let edit_keys: Vec<String> = replaced
         .iter()
@@ -1385,7 +1424,7 @@ fn judge<'a, R: Read + Seek>(
 
 /// Whether an embedded package the write writes is a chart's own data
 /// workbook: from a chart part (by the new package's content types) whose
-/// `externalData` (outside `mc:Fallback`) refers to it, reaching a
+/// `externalData` (outside any `mc:AlternateContent`) refers to it, reaching a
 /// macro-free workbook with nothing active in it. Each chart and each
 /// workbook is read once per write (`charts`), at most `workbooks`
 /// workbooks, all charged to the write's `budget`. The error says why not.
@@ -1987,15 +2026,19 @@ impl Visit for Types {
         } else {
             (&mut self.overrides, "two Override entries for the part")
         };
-        if map.insert(name.clone(), ct).is_some() && self.twice.is_none() {
-            self.twice = Some(format!("{what} {}", shown(&name)));
+        // The same entry twice is one entry; two that differ can't both be
+        // what Office uses.
+        if let Some(before) = map.insert(name.clone(), ct.clone()) {
+            if before != ct && self.twice.is_none() {
+                self.twice = Some(format!("{what} {}", shown(&name)));
+            }
         }
     }
 }
 
 fn content_types(bytes: &[u8], limits: Limits) -> Result<Types, String> {
     let mut types = Types {
-        cap: limits.keys,
+        cap: limits.types,
         ..Types::default()
     };
     walk(bytes, limits, &mut types)?;
@@ -2007,7 +2050,7 @@ fn content_types(bytes: &[u8], limits: Limits) -> Result<Types, String> {
     if types.full {
         return Err(format!(
             "more than {} content types, too many to check",
-            limits.keys
+            limits.types
         ));
     }
     Ok(types)
@@ -2095,7 +2138,7 @@ fn is_instr(local: &str) -> bool {
 const FORMULA_ELEMENTS: &[&str] = &["f", "definedname", "formula", "formula1", "formula2"];
 /// What a formula that reaches out of its workbook holds.
 const FORMULA_OUT: &str = "has a formula that reaches outside the workbook (WEBSERVICE, RTD, \
-                           FILTERXML, IMAGE, or HYPERLINK to other than a web address)";
+                           FILTERXML, IMAGE, PY, or HYPERLINK to other than a web address)";
 
 /// The keys of one part as a walk finds them.
 struct Scanner<'w> {
@@ -2106,7 +2149,7 @@ struct Scanner<'w> {
     fields: Fields,
     in_instr: usize,
     in_formula: usize,
-    in_fallback: usize,
+    in_alternate: usize,
     formula: String,
 }
 
@@ -2120,9 +2163,10 @@ impl Visit for Scanner<'_> {
                 }
             }
         }
-        // A chart's data reference only in an `mc:Fallback` branch is one a
-        // newer Office never reads.
-        if local == "externaldata" && self.in_fallback == 0 {
+        // A chart's data reference counts only outside every
+        // `mc:AlternateContent`: PowerPoint writes it as a direct child of
+        // the chart space, and which branch Office takes can't be told.
+        if local == "externaldata" && self.in_alternate == 0 {
             for (_, id) in attrs.iter().filter(|(k, _)| k == "id") {
                 if self.out.room(self.out.data_refs.len()) {
                     self.out
@@ -2146,8 +2190,8 @@ impl Visit for Scanner<'_> {
             if FORMULA_ELEMENTS.contains(&local) {
                 self.in_formula += 1;
             }
-            if local == "fallback" {
-                self.in_fallback += 1;
+            if local == "alternatecontent" {
+                self.in_alternate += 1;
             }
         }
     }
@@ -2159,8 +2203,8 @@ impl Visit for Scanner<'_> {
                 self.fields.instr_ended(&mut self.out);
             }
         }
-        if local == "fallback" {
-            self.in_fallback = self.in_fallback.saturating_sub(1);
+        if local == "alternatecontent" {
+            self.in_alternate = self.in_alternate.saturating_sub(1);
         }
         if FORMULA_ELEMENTS.contains(&local) && self.in_formula > 0 {
             self.in_formula -= 1;
@@ -2195,7 +2239,7 @@ impl Visit for Scanner<'_> {
 
 /// Whether a spreadsheet formula calls a function that fetches, runs or
 /// opens something outside its workbook: `WEBSERVICE`, `RTD`, `FILTERXML`,
-/// `IMAGE` (under any `_xlfn.` prefix), or `HYPERLINK` whose first argument
+/// `IMAGE`, `PY` (under any `_xlfn.` or `_xlws.` prefix), or `HYPERLINK` whose first argument
 /// is not a literal http(s) address. Names inside string literals count too,
 /// which only refuses more. A formula language can't be judged completely:
 /// this names the functions known to reach out.
@@ -2212,7 +2256,7 @@ fn reaches_out(formula: &str) -> bool {
                 if let Some(s) = start.take() {
                     let name = upper[s..i].rsplit('.').next().unwrap_or("");
                     match name {
-                        "WEBSERVICE" | "RTD" | "FILTERXML" | "IMAGE" => return true,
+                        "WEBSERVICE" | "RTD" | "FILTERXML" | "IMAGE" | "PY" => return true,
                         "HYPERLINK" if !web_literal(&upper[i + 1..]) => return true,
                         _ => {}
                     }
@@ -2251,7 +2295,7 @@ fn scan(
         fields: Fields::default(),
         in_instr: 0,
         in_formula: 0,
-        in_fallback: 0,
+        in_alternate: 0,
         formula: String::new(),
     };
     walk(bytes, limits, &mut scanner)?;
@@ -2285,11 +2329,23 @@ fn element(
             .map(|(_, v)| v.trim())
             .collect()
     };
-    // The relationship `Id`s an element names (`r:id` under any prefix).
+    // The relationship an element names: Office reads the `id` in the
+    // relationships namespace only, and prefixes are not trusted here, so
+    // where a rule depends on which relationship an element uses (an
+    // action, a placing element, a chart's data reference) an element with
+    // more than one attribute named `id` is refused, and the one there is
+    // the one resolved.
+    let placing = OLE_ELEMENTS.contains(&local);
+    if (placing || local == "externaldata" || !values("action").is_empty())
+        && values("id").len() > 1
+    {
+        out.bad
+            .get_or_insert_with(|| "an element names more than one relationship".into());
+        return;
+    }
     let ids = || -> Vec<Digest> {
         values("id")
             .iter()
-            .take(IDS_KEPT)
             .map(|id| digest(id.to_ascii_lowercase().as_bytes()))
             .collect()
     };
@@ -2512,6 +2568,17 @@ fn normalized(path: &str) -> String {
         }
     }
     segments.join("/").to_ascii_lowercase()
+}
+
+/// A part key compared more widely, for telling whether two names could be
+/// one part: Unicode lower case of its NFC form (a plain ASCII key is
+/// itself).
+fn wide_key(key: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if key.is_ascii() {
+        return key.to_string();
+    }
+    key.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
 
 /// A part name as relationship targets are compared to it.
@@ -4303,7 +4370,7 @@ mod tests {
         // Inside a chart's workbook too.
         let wb = workbook_with(
             SHEET_MAIN,
-            "<Default Extension=\"XML\" ContentType=\"application/xml\"/>",
+            "<Default Extension=\"XML\" ContentType=\"text/xml\"/>",
             "",
             &[],
         );
@@ -4405,7 +4472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chart_s_data_reference_only_in_a_fallback_does_not_count() {
+    fn a_chart_s_data_reference_inside_alternate_content_does_not_count() {
         let old = plain();
         let mc = |choice: &str, fallback: &str| {
             format!(
@@ -4417,11 +4484,22 @@ mod tests {
             )
         };
         let data = "<c:externalData r:id=\"rId1\"/>";
+        // In a Fallback, or in a Choice Office may skip (`Requires="bogus"`).
         refused(
             with_chart(&old, &mc("", data), &workbook(), LIMITS),
             "does not use as its data",
         );
-        with_chart(&old, &mc(data, ""), &workbook(), LIMITS).unwrap();
+        refused(
+            with_chart(
+                &old,
+                &mc(data, "").replace("c14", "bogus"),
+                &workbook(),
+                LIMITS,
+            ),
+            "does not use as its data",
+        );
+        // As PowerPoint writes it: a direct child of the chart space.
+        with_chart(&old, &chart("rId1"), &workbook(), LIMITS).unwrap();
     }
 
     #[test]
@@ -4528,5 +4606,181 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("more than 2 chart workbooks"), "{err}");
+    }
+
+    /// Decoy attributes named `id` under other prefixes: the element is
+    /// refused, whichever one this would resolve.
+    #[test]
+    fn an_element_naming_more_than_one_relationship_is_refused() {
+        let says = "an element names more than one relationship";
+        let decoys = |id: &str| {
+            format!(
+                "xmlns:a1=\"urn:1\" xmlns:a2=\"urn:2\" xmlns:a3=\"urn:3\" xmlns:a4=\"urn:4\" \
+                 a1:id=\"{id}\" a2:id=\"{id}\" a3:id=\"{id}\" a4:id=\"{id}\""
+            )
+        };
+        // A program action the deck has, then the same action whose `r:id`
+        // names another file behind four decoys naming the old one.
+        let (body, r) = acting("ppaction://program", "../../run.exe");
+        let old = deck(&body, &r, &[]);
+        let s3 = slide(&shape(&format!(
+            "<a:hlinkClick {} r:id=\"rIdEvil\" action=\"ppaction://program\"/>",
+            decoys("rId7")
+        )));
+        let r3 = rels(&format!(
+            "{}{}",
+            rel("rId7", LINK_REL, "../../run.exe", None),
+            rel("rIdEvil", LINK_REL, "../../evil.exe", None),
+        ));
+        let err = check(
+            &old,
+            &[],
+            &[(SLIDE3, s3.as_bytes()), (SLIDE3_RELS, r3.as_bytes())],
+        )
+        .unwrap_err();
+        assert!(err.contains(says), "{err}");
+        // The ordinary form passes.
+        let plain_s3 = slide(&shape(
+            "<a:hlinkClick r:id=\"rId7\" action=\"ppaction://program\"/>",
+        ));
+        check(
+            &old,
+            &[],
+            &[(SLIDE3, plain_s3.as_bytes()), (SLIDE3_RELS, r3.as_bytes())],
+        )
+        .unwrap();
+        // An oleObj whose decoys name the deck's embedding and whose `r:id`
+        // names a picture.
+        let ole_deck = active_deck();
+        let s3 = slide(&format!(
+            "<p:graphicFrame><p:oleObj {} r:id=\"rId4\" progId=\"Package\"/></p:graphicFrame>",
+            decoys("rId9")
+        ));
+        let r3 = rels(&format!(
+            "{}{}",
+            rel("rId9", OLE_REL, "../embeddings/oleObject1.bin", None),
+            rel("rId4", IMAGE_REL, "../media/image9.png", None),
+        ));
+        let err = check(
+            &ole_deck,
+            &[],
+            &[
+                (SLIDE3, s3.as_bytes()),
+                (SLIDE3_RELS, r3.as_bytes()),
+                ("ppt/media/image9.png", b"\xD0\xCF\x11\xE0payload"),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains(says), "{err}");
+        // The ordinary form, on the deck's own embedding, passes.
+        let plain_s3 =
+            slide("<p:graphicFrame><p:oleObj r:id=\"rId9\" progId=\"Package\"/></p:graphicFrame>");
+        check(
+            &ole_deck,
+            &[],
+            &[(SLIDE3, plain_s3.as_bytes()), (SLIDE3_RELS, r3.as_bytes())],
+        )
+        .unwrap();
+        // A chart's data reference with a decoy.
+        let two = chart("rId1").replace(
+            "<c:externalData r:id=\"rId1\">",
+            "<c:externalData xmlns:x=\"urn:x\" x:id=\"rId1\" r:id=\"rId2\">",
+        );
+        let err = with_chart(&plain(), &two, &workbook(), LIMITS).unwrap_err();
+        assert!(err.contains(says), "{err}");
+    }
+
+    #[test]
+    fn a_deck_with_thousands_of_parts_may_be_edited() {
+        let overrides: String = (0..5000)
+            .map(|i| {
+                format!(
+                    "<Override PartName=\"/ppt/slides/slide{i}.xml\" \
+                     ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+                )
+            })
+            .collect();
+        let t = format!(
+            "<Types><Default Extension=\"xml\" ContentType=\"application/xml\"/>{overrides}</Types>"
+        );
+        let old = zip_of(&[
+            ("[Content_Types].xml", t.as_bytes()),
+            (SLIDE, slide("").as_bytes()),
+        ]);
+        let s1 = slide(&shape(
+            "<a:hlinkClick r:id=\"\" action=\"ppaction://hlinksldjump\"/>",
+        ));
+        check(&old, &[(SLIDE, s1.as_bytes())], &[]).unwrap();
+        let err = with(
+            &old,
+            Baseline::Package,
+            &[(SLIDE, s1.as_bytes())],
+            &[],
+            &[],
+            Limits {
+                types: 1000,
+                ..LIMITS
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("more than 1000 content types"), "{err}");
+    }
+
+    #[test]
+    fn the_same_content_type_twice_is_one_entry() {
+        let old = plain();
+        let same = "<Types><Default Extension=\"png\" ContentType=\"image/png\"/>\
+                    <Default Extension=\"PNG\" ContentType=\"image/png\"/></Types>";
+        check(&old, &[("[Content_Types].xml", same.as_bytes())], &[]).unwrap();
+        let differ = same.replacen("image/png\"/></Types>", "image/jpeg\"/></Types>", 1);
+        let err = check(&old, &[("[Content_Types].xml", differ.as_bytes())], &[]).unwrap_err();
+        assert!(
+            err.contains("two Default entries for the extension png"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn part_names_a_write_gives_are_plain_ascii() {
+        let old = plain();
+        let err = check(&old, &[], &[("ppt/media/%C3%A4.png", b"png")]).unwrap_err();
+        assert!(err.contains("plain ASCII once percent-decoded"), "{err}");
+        // A starting package whose names differ only in Unicode case or
+        // normal form.
+        for (a, b) in [
+            ("ppt/x/%C3%84.xml", "ppt/x/%C3%A4.xml"),
+            ("ppt/x/%C3%A4.xml", "ppt/x/a%CC%88.xml"),
+        ] {
+            let pkg = zip_of(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                (a, b"<x/>"),
+                (b, b"<x/>"),
+            ]);
+            let err = check(&pkg, &[], &[("ppt/y.xml", b"<y/>")]).unwrap_err();
+            assert!(err.contains("has two parts Office reads as one"), "{err}");
+        }
+        // A non-ASCII name the deck already has may stay.
+        let s1 = slide("");
+        let pkg = zip_of(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("ppt/x/%C3%A4.xml", b"<x/>"),
+            (SLIDE, s1.as_bytes()),
+        ]);
+        check(&pkg, &[(SLIDE, s1.as_bytes())], &[]).unwrap();
+    }
+
+    #[test]
+    fn a_workbook_formula_calling_python_is_refused() {
+        let old = plain();
+        for formula in ["_xlfn._xlws.PY(0,1)", "_xlfn.PY(0,1)", "PY(0,1)"] {
+            let wb = workbook_with(SHEET_MAIN, "", &format!("<f>{formula}</f>"), &[]);
+            let err = with_chart(&old, &chart("rId1"), &wb, LIMITS).unwrap_err();
+            assert!(
+                err.contains("reaches outside the workbook"),
+                "{formula}: {err}"
+            );
+        }
+        let wb = workbook_with(SHEET_MAIN, "", "<f>COPY(A1)</f>", &[]);
+        with_chart(&old, &chart("rId1"), &wb, LIMITS).unwrap();
     }
 }

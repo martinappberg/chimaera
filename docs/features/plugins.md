@@ -891,15 +891,22 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     already had may stay, and Office still asks before using it. The rule is "what the deck can
     do", not "how many times": a write is refused only when a part it writes holds something
     the starting package holds nowhere (a relationship with the same type, target and target
-    mode, an action with the same decoded value, or an embedded object with the same payload
-    bytes by sha256, is a repeat). Judged on parsed and decoded XML only (UTF-8 and UTF-16;
+    mode, an action with the same decoded value and the same relationship target, or an
+    embedded object with the same payload bytes by sha256, is a repeat). Two part names Office
+    reads as one (a percent-encoded or case-differing alias), a content-types part naming one
+    part twice, and a `.rels` part with two relationships sharing an Id are refused outright,
+    in the starting package and in the one the write makes, so nothing written is judged
+    through a stand-in; an element that places an embedded object must name an embedding
+    relationship. Judged on parsed and decoded XML only (UTF-8 and UTF-16;
     attribute values entity-decoded; elements and attributes by local name whatever the prefix;
     both branches of `mc:AlternateContent`; relationship targets percent-decoded and resolved).
     A chart's data workbook is the one embedded package a write may add: the relationship comes
     from a part the content types call a chart, the chart's `c:externalData` refers to it, and
     the workbook's own content (never its name) is a plain spreadsheet with no macro project,
-    macro sheets, external links, DDE or OLE links, embedded objects, connections or query
-    tables. A new part that cannot be read is refused; what the baseline scan cannot read,
+    macro sheets, external links, DDE or OLE links, embedded objects, connections, query
+    tables, formulas that reach out (`WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, a `HYPERLINK`
+    to anything but a web address), macros assigned to drawings, or web publishing; each
+    workbook is judged once and at most 64 a write. A new part that cannot be read is refused; what the baseline scan cannot read,
     scan or hash is left out of the baseline, so the check only gets stricter. A template in
     the plugin's output folder has no baseline; a `source` in the workspace is the baseline for
     a write made from it. Bounded: 16 MiB and 262,144 elements a part, 64 MiB of the write's
