@@ -1731,6 +1731,10 @@ impl PluginRuntime {
         crate::lock(&self.faults).remove(&key);
         crate::lock(&self.refused).retain(|(p, _), _| p != plugin);
         crate::lock(&self.offer_traps).retain(|(p, _), _| p != plugin);
+        // The retry asks afresh: a task still finishing the ask that failed
+        // keeps its own waiters, but a caller after the retry must not join
+        // it and get that failure back (seen on a loaded CI runner).
+        crate::lock(&self.asking).retain(|(p, _), _| p != plugin);
     }
 
     /// `plugin`'s `current` moved (installed, updated, rolled back,
