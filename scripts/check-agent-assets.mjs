@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { frontmatterProblems } from './frontmatter-lint.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const problems = [];
@@ -37,6 +38,21 @@ for (const name of canonicalSkills) {
 for (const name of bridgedSkills) {
   if (!canonicalSkills.includes(name)) {
     problems.push(`orphaned Codex skill bridge: .agents/skills/${name}/SKILL.md`);
+  }
+}
+
+// Every skill and agent file's frontmatter must be YAML a strict loader
+// accepts: Claude Code tolerates an unquoted "word: word" in a description,
+// other loaders refuse the whole file (scripts/frontmatter-lint.mjs).
+const withFrontmatter = [
+  ...canonicalSkills.map((name) => `.claude/skills/${name}/SKILL.md`),
+  ...bridgedSkills.map((name) => `.agents/skills/${name}/SKILL.md`),
+  ...fileStems(join(root, '.claude', 'agents'), '.md').map((name) => `.claude/agents/${name}.md`),
+];
+for (const path of withFrontmatter) {
+  if (!existsSync(join(root, path))) continue;
+  for (const problem of frontmatterProblems(readFileSync(join(root, path), 'utf8'))) {
+    problems.push(`${path}: frontmatter ${problem}`);
   }
 }
 
@@ -105,7 +121,7 @@ for (const key of Object.keys(claudeOnlyHooks)) {
 }
 
 if (problems.length) {
-  console.error(`✗ ${problems.length} agent asset parity problem(s):`);
+  console.error(`✗ ${problems.length} agent asset problem(s):`);
   for (const problem of problems) console.error(`  ${problem}`);
   process.exit(1);
 }

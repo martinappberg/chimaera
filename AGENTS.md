@@ -80,7 +80,7 @@ just check                         # plugin test assets + fmt/clippy/test in dae
 bash scripts/build-plugins.sh      # tests only: the fixture + the locked releases → plugins/dist-test; not needed to build or run the daemon; `just plugins`
 node scripts/check-doc-links.mjs   # every relative markdown link + #anchor resolves
 node scripts/check-site.mjs        # public-site links, search/sharing metadata, and sitemap
-node scripts/check-agent-assets.mjs # Claude/Codex skill + agent bridges stay in sync
+node scripts/check-agent-assets.mjs # Claude/Codex skill + agent bridges stay in sync; every skill's and agent's frontmatter is strict YAML (scripts/frontmatter-lint.mjs)
 node scripts/check-workflow-security.mjs # immutable Actions pins + explicit permissions
 node scripts/check-feature-registry.mjs # docs/features/registry.json: every page has an entry, every owning path/map/rule exists; --write regenerates the README routing table
 node scripts/change-impact.mjs     # feature pages + area maps this diff (origin/main...HEAD) touches; CI posts it on the PR and fails unless they changed too or the body says "Docs unaffected: <ids> — <reason>"

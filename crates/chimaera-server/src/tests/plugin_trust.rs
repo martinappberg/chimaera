@@ -260,6 +260,17 @@ async fn withdrawn_trust_turns_a_plugin_off_until_trusted_again() {
     assert!(active_ids(&state, &ws).await.is_empty(), "off at once");
     let names = tool_names(&state, &sid, "kt3").await;
     assert!(!names.contains(&"echo".to_string()), "{names:?}");
+    // Measuring its guidance would run its code: the same gate refuses.
+    let (status, body) = request(
+        &state,
+        Method::GET,
+        "/api/v1/plugins/tr-untrust/guidance",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("until it is trusted"), "{why}");
 
     // Switching it on asks the question again.
     switch(&state, &ws, "tr-untrust", false).await;

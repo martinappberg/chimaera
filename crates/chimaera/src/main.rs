@@ -173,10 +173,15 @@ enum PluginCmd {
     /// Withdraw your trust: the plugin goes off everywhere until trusted again.
     Untrust { id: String },
     /// What a plugin.toml can do: its tier, capability digest and the
-    /// card's Can list (no daemon needed; plugin authors and the lock's
-    /// maintainers use it).
+    /// card's Can list, and (with the built component) how much of its
+    /// instruction paragraph agents are handed (no daemon needed; plugin
+    /// authors and the lock's maintainers use it).
     Caps {
         manifest: std::path::PathBuf,
+        /// The built component whose guidance to measure (default: a
+        /// plugin.wasm beside the manifest, when there is one).
+        #[arg(long, value_name = "PLUGIN_WASM", conflicts_with = "against")]
+        wasm: Option<std::path::PathBuf>,
         /// Print the JSON the lock and the card read.
         #[arg(long)]
         json: bool,
@@ -496,9 +501,10 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             PluginCmd::Untrust { id } => plugin::untrust(&id).await,
             PluginCmd::Caps {
                 manifest,
+                wasm,
                 json,
                 against,
-            } => plugin::caps(&manifest, json, against.as_deref()),
+            } => plugin::caps(&manifest, wasm.as_deref(), json, against.as_deref()).await,
             PluginCmd::Activity { id } => plugin::activity(&id).await,
         },
     }
@@ -617,6 +623,14 @@ mod tests {
             &["chimaera", "plugin", "trust", "latex", "--yes"],
             &["chimaera", "plugin", "untrust", "latex"],
             &["chimaera", "plugin", "caps", "plugin.toml", "--json"],
+            &[
+                "chimaera",
+                "plugin",
+                "caps",
+                "plugin.toml",
+                "--wasm",
+                "plugin.wasm",
+            ],
             &[
                 "chimaera",
                 "plugin",

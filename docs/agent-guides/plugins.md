@@ -287,6 +287,7 @@ summary = "Mycelium's own agent plugin gives claude and codex the skills that re
 [recommends.agent_plugins.claude]   # an agent-side plugin that helps, per agent; never needed
 id = "mycelium@mycelium"
 marketplace = "arjunrajlaboratory/mycelium"
+version = "0.7.2"               # optional: the agent-side plugin's version this release was written for; the card offers the agent's own update when the installed copy is older
 # [requires] summary and [requires.agent_plugins.<agent>] have the same shape, for a genuine hard requirement
 
 [setup]                         # the plugin's OWN documented setup prompt
@@ -326,6 +327,7 @@ What each part does, and what exists today:
 | `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal PowerPoint extension: `pptx`, `ppsx` or `potx`) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
 | `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer (Claude/Codex marketplace pipeline, Antigravity/Grok native source) in a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
 | `recommends.agent_plugins` | the same shape and the same install route, attach-sheet step and hook trust, for an agent-side plugin that makes this one more useful to the agents the user runs but is never needed: the card's **Agent-side plugin** box, one row per agent installed here ("claude · installed 0.7.2", "codex · not installed [Install]") | `agent_probe.rs`, `plugins::install_requirement` |
+| `requires.agent_plugins.<agent>.version`, `recommends.agent_plugins.<agent>.version` | optional: the agent-side plugin's version this release was written for, a plain version (`1.2.0`; refused at parse otherwise). When the agent reports an older installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's row reads "installed 0.1.0 · 0.2.1 available" with **Update**, which runs the agent's own update in a visible terminal on that click (claude: `plugin marketplace update` then `plugin update`; codex: `plugin marketplace upgrade` then `plugin add`). Changing it is a behaviour change, so a lock bump that moves it waits for a maintainer; it asks the user for no new trust. A daemon older than this field refuses a manifest that carries it, like any unknown key | `plugins::validate`, `agent_probe.rs`, `plugins::install_requirement` |
 | `requires.summary`, `recommends.summary` | optional: one plain sentence saying what the agent-side plugin is for; the box and the attach sheet's step 1 say it above the agents' rows (`requires_summary` / `recommends_summary` on the wire; a plain fallback when absent) | `manifest_json` |
 | `requires.chimaera` | a gate: this daemon's version must match | `plugins::gate` |
 | `setup.prompt` | a new chat session of the user's chosen agent, sent this prompt | `plugins::setup_workspace` |
@@ -527,6 +529,40 @@ query route and paginated `ui/1` lists/tables.
 as `knowledge`) and `mastermind`. The host ignores the `cx` a plugin passes
 back and serves the workspace and session of the call in flight, so a plugin
 cannot speak for another.
+
+## What agents read of your guidance
+
+The paragraph `instructions()` returns is the only thing that tells an agent your tools exist before it reaches for something generic, so write it for what agents really read. Measured on 2026-11-28: Claude Code (2.1.331) keeps the first 4096 characters of an MCP server's instructions and drops the rest; Codex (0.164.0) shows the instructions only as the start of each chimaera tool's description and usually prints the first 160 characters. In sixteen Claude chat runs where the PowerPoint plugin's paragraph did not reach the agent, it mostly loaded a generic skill or unpacked the deck by hand, and one run passed its task; with a paragraph that led, all sixteen passed (the plugin's `tests/evals/RESULTS.md`).
+
+The host therefore puts active plugins' paragraphs first, inside a budget that is theirs alone (`plugins/lead.rs`):
+
+- **2048 bytes for all active plugins' paragraphs together**, a blank line after each included. Chimaera's own text (a chat's plan paragraph, then the rest) follows and takes none of it.
+- **An even split, and a short paragraph gives up what it does not use.** One plugin alone may use 2046 bytes. Two are each sure of 1022, three of 680, four of 510; a 300-byte paragraph beside a long one leaves the long one 1744. Order is catalog order (by plugin id).
+- **A paragraph over its share is cut at a sentence end, never dropped.** The cut says so in place and names your guide tool: ` [Cut to fit: call deck_guide for all of PowerPoint's guidance.]`. The rest follows chimaera's own text as `PowerPoint, continued: …`, where an agent that reads the whole instructions still finds it and Claude does not. A guide tool is a tool named `guide` or ending in `_guide` (or `-guide`); without one the mark can only point to that tail. A plugin's name appears in these host-written lines without brackets or commas.
+- **With two or more plugins on, one line names them all first**: `Plugins on here: PowerPoint (deck_guide), LaTeX (latex_guide). Use their tools for their kinds of file; call a guide tool first.` It is what Codex shows of the lead, and it costs your budget nothing (at most 256 bytes on top).
+
+What to do with that:
+
+- Open with one sentence, inside the first 160 characters, that says which files or tasks are yours and names the tool to call first. That sentence is all Codex is likely to show, and it is what survives the smallest share.
+- Keep the paragraph under about 1000 bytes so it leads whole beside one other plugin, and order it most important first: a cut removes the end.
+- Offer a guide tool (`<name>_guide`) that returns everything else. Detail belongs there, not in the paragraph.
+- For Codex, the paragraph is a weak lever whatever its length. What Codex has in context from the start is its skill list, so a plugin that must steer Codex also ships an agent-side skill (`[recommends.agent_plugins.codex]`).
+
+`chimaera plugin caps plugin.toml` measures it. With the built component beside the manifest (`plugin.wasm`, or `--wasm <path>`) it runs the component's `tools` and `instructions` exports in the sandbox with nothing granted, no daemon needed, and prints the size against the budget, the opening Codex shows, and a warning for each thing that will keep an agent from reading it:
+
+```text
+pptx 0.2.2 · privileged
+caps 4fef10d5…
+  - …
+guidance: 1626 of 2046 bytes (whole while it is the only plugin with guidance on; 1022 beside one other, 680 beside two)
+  opens: PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, b
+  warning: at 1626 bytes it leads whole only while no other plugin with guidance is on in the workspace; beside one it may be cut to 1022 bytes (beside two, 680)
+  warning: its first 160 characters name none of its tools: that opening is all Codex usually shows of it
+```
+
+`--json` carries the same under `guidance` (`bytes`, `alone`, `beside_one`, `beside_two`, `whole_with`, `guide_tool`, `opening`, `warnings`). `chimaera plugin add` and `chimaera plugin update` print the same lines for the build they installed (`GET /api/v1/plugins/{id}/guidance`; a build that is not trusted yet is not run, and says so). The first-party plugins on 2026-11-28: PowerPoint 0.2.2 1626 bytes, GenomeSpy 0.2.1 848, Manimble 0.1.2 629, Mycelium 0.2.1 365, Typst 0.1.0 195, LaTeX 0.1.1 178, Chromium none.
+
+An agent-side skill you ship has one rule of its own: its frontmatter must be YAML a strict loader accepts. A description with an unquoted `word: word` in it (`description: … (or a curated one: Academic, …)`) is listed by Claude Code but refused by PyYAML ("mapping values are not allowed here"), and a loader that refuses the frontmatter never offers the skill. Quote any value that holds a colon followed by a space, ` #`, or a leading `*`, `&`, `!`, `%`, `@` or `` ` ``. `node scripts/frontmatter-lint.mjs skills/*/SKILL.md` (from a chimaera checkout, any folder's files) checks it; this repository's own skills and agents are held to it by `scripts/check-agent-assets.mjs`.
 
 ## The host functions and their limits
 
