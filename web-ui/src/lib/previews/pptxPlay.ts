@@ -34,9 +34,10 @@
  */
 
 import { heldColor, parseCss, pictureFilter, toCss, type Palette } from "./pptxColor";
-import { CHECKER_ROWS, clipMargin, effectMotion, patternShare, revealAt, type Geom, type MaskFrame, type Pattern, type Segment } from "./pptxMotion";
+import { CHECKER_ROWS, clipMargin, effectMotion, fieldShare, patternShare, revealAt, type Geom, type MaskFrame, type Pattern, type Segment } from "./pptxMotion";
 import { behaviourProgress, buildStates, effectTime, splitShapes, targetKey, type BuildState, type Effect, type HeldColor, type HeldColors, type SlideTimeline } from "./pptxTiming";
 import type { TaggedShape, TaggedSlide } from "./pptxTag";
+import { barSamples, DISSOLVE_FADE, DISSOLVE_GRID, dissolveStarts } from "./pptxTransitionPatterns";
 
 export type { Palette } from "./pptxColor";
 
@@ -1252,6 +1253,15 @@ const CHECKER_PX = 64;
  *  element: neighbours still differ, and a click that dissolves hundreds of
  *  shapes draws a handful of picture sets, not hundreds. */
 const SEEDS = 8;
+/** Most pictures one set holds (a slide transition's: 60 a second, up to 2 s). */
+export const MASK_MAX_LEVELS = 120;
+/** A slide transition's dissolve cell, picture px a side (crisp enough
+ *  scaled up to the slide; bounded whatever the slide's size). */
+const SLIDE_CELL_PX = 12;
+/** A slide transition's field picture, px along its longer side: a diamond's
+ *  and a plus's edge is a third of the slide wide, a box's 4% (`fieldShare`). */
+const FIELD_PX = { grow: 256, box: 480 } as const;
+
 /** Distinct picture sets one click may use; past it the click lands. */
 export const MASK_SETS_PER_CLICK = 24;
 /** Sets kept between clicks. A set a playing click holds is never evicted
@@ -1297,7 +1307,7 @@ export function maskCacheStats(): { size: number; held: number } {
 /** The cache key of a pattern's pictures (`maskImages`). */
 function maskKey(pattern: Pattern, W: number, H: number, margin: number, seedKey: string, levels: number): string {
   const { kind, out } = pattern;
-  return `${kind}|${pattern.horizontal}|${pattern.corner ?? ""}|${out}|${W}x${H}|${margin}|${levels}|${kind === "dissolve" || kind === "bars" ? seedOf(seedKey) % SEEDS : ""}`;
+  return `${kind}|${pattern.horizontal}|${pattern.corner ?? ""}|${pattern.shape ?? ""}|${out}|${W}x${H}|${margin}|${levels}|${kind === "dissolve" || kind === "bars" ? seedOf(seedKey) % SEEDS : ""}`;
 }
 function seedOf(key: string): number {
   let seed = 2166136261;
@@ -1344,11 +1354,15 @@ export interface MaskSet {
  * of them. Dissolve and random bars: each cell (bar) opaque once the
  * share shown (`patternShare`) passes its random rank, seeded by
  * `seedKey`. Checkerboard (one tile of two rows, repeated) and strips:
- * each cell's soft edge (`revealAt`). Null where there is no canvas.
+ * each cell's soft edge (`revealAt`). A slide transition's: `cells`
+ * (PowerPoint's dissolve, its own cells and order), `lines` (its random
+ * bars, stretched over the slide: linear between samples) and `field`
+ * (`fieldShare`, drawn small and stretched: its edges are wide). Null
+ * where there is no canvas.
  */
 export function maskImages(pattern: Pattern, W: number, H: number, margin: number, seedKey: string, levels: number): MaskSet | null {
   if (![W, H, margin].every(Number.isFinite) || W <= 0 || H <= 0 || margin < 0) return null;
-  levels = Math.min(50, Math.max(1, Math.round(levels) || 1));
+  levels = Math.min(MASK_MAX_LEVELS, Math.max(1, Math.round(levels) || 1));
   const [w, h] = [Math.max(1, W - 2 * margin), Math.max(1, H - 2 * margin)];
   const { kind, out } = pattern;
   const cacheKey = maskKey(pattern, W, H, margin, seedKey, levels);
@@ -1371,7 +1385,34 @@ export function maskImages(pattern: Pattern, W: number, H: number, margin: numbe
     const rand = rng(seed);
     return Float32Array.from({ length: n }, () => rand());
   };
-  if (kind === "dissolve") {
+  const smooth = (x: number) => {
+    const c = Math.min(1, Math.max(0, x));
+    return Math.round(255 * c * c * (3 - 2 * c));
+  };
+  if (kind === "cells") {
+    const [nx, ny] = DISSOLVE_GRID;
+    const m = SLIDE_CELL_PX;
+    [cw, ch] = [nx * m, ny * m];
+    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => Math.floor(i / cw / m) * nx + Math.floor((i % cw) / m));
+    const start = dissolveStarts();
+    alphaOf = (c, p) => smooth((p - start[c]!) / DISSOLVE_FADE);
+    set = { size: [W, H], offset: [0, 0], repeat: false };
+  } else if (kind === "lines") {
+    const { start, length } = barSamples(pattern.horizontal);
+    const n = start.length;
+    [cw, ch] = pattern.horizontal ? [1, n] : [n, 1];
+    cellOf = Uint32Array.from({ length: n }, (_, i) => i);
+    alphaOf = (c, p) => smooth((p - start[c]!) / length[c]!);
+    set = { size: [W, H], offset: [0, 0], repeat: false };
+  } else if (kind === "field") {
+    const shape = pattern.shape ?? "diamond";
+    const px = shape === "box-in" || shape === "box-out" ? FIELD_PX.box : FIELD_PX.grow;
+    const k = Math.min(1, px / Math.max(W, H));
+    [cw, ch] = [Math.max(2, Math.round(W * k)), Math.max(2, Math.round(H * k))];
+    cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => i);
+    alphaOf = (c, p) => Math.round(255 * fieldShare(shape, ((c % cw) + 0.5) / cw, (Math.floor(c / cw) + 0.5) / ch, 1, 1, p));
+    set = { size: [W, H], offset: [0, 0], repeat: false };
+  } else if (kind === "dissolve") {
     cw = ch = 2 * DISSOLVE_TILE;
     cellOf = Uint32Array.from({ length: cw * ch }, (_, i) => Math.floor(i / cw / 2) * DISSOLVE_TILE + Math.floor((i % cw) / 2));
     const rank = random(DISSOLVE_TILE * DISSOLVE_TILE);

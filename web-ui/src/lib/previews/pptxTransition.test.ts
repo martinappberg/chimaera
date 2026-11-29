@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Transition, TransitionKind } from "./pptxTiming";
-import { pathShare, playTransition, transitionPlan, transitionPlayed, TRANSITION_MAX_MS, type TransitionTrack } from "./pptxTransition";
+import { BOX_EDGE, fieldShare, GROW_EDGE } from "./pptxMotion";
+import { pathShare, playTransition, TRANSITION_MAX_FRAMES, transitionPlan, transitionPlayed, TRANSITION_MAX_MS, type TransitionTrack } from "./pptxTransition";
+import { barSamples, DISSOLVE_FADE, dissolveStarts } from "./pptxTransitionPatterns";
 
 /**
  * The transition plans against what PowerPoint's own films showed
- * (`v5-t1`, `v5-t2`, `v5-t5`, read frame by frame): each plan's keyframes
+ * (`v5-t1` to `v5-t5`, `v6-t1` to `v6-t3`, read frame by frame; a film's
+ * start is fitted, its px are 1920 to the slide's width): each plan's keyframes
  * are sampled here as an engine would (offsets, per-frame easing, two
  * frames at one offset) and compared with the film's measured numbers.
  */
@@ -139,8 +142,10 @@ describe("the contract's played-as-a-fade list (fixtures/pptx-timing/fallbacks.j
   it("cuts none and cut; draws the rest; a fade's note is plain and names PowerPoint's kind", () => {
     expect(transitionPlayed(tr("none"))).toEqual({ as: "cut", note: null });
     expect(transitionPlayed(tr("cut"))).toEqual({ as: "cut", note: null });
-    for (const k of ["fade", "fade-black", "cut-black", "push", "wipe", "cover", "pull", "split"] as const) expect(transitionPlayed(tr(k))).toEqual({ as: "motion", note: null });
-    expect(transitionPlayed(tr("zoom")).note).toBe("this slide's box transition plays as a fade");
+    for (const k of ["fade", "fade-black", "cut-black", "push", "wipe", "cover", "pull", "split", "circle", "diamond", "plus", "zoom", "strips", "wedge", "wheel", "dissolve", "randomBar", "comb", "newsflash"] as const) {
+      expect(transitionPlayed(tr(k))).toEqual({ as: "motion", note: null });
+    }
+    expect(transitionPlayed(tr("blinds")).note).toBe("this slide's blinds transition plays as a fade");
     expect(transitionPlayed(tr("checker")).note).toBe("this slide's checkerboard transition plays as a fade");
     // A file's own element name never reaches the note.
     expect(transitionPlayed(tr("other", { element: "<b>vortex</b>" })).note).toBe("this slide's transition plays as a fade");
@@ -289,26 +294,285 @@ describe("transitionPlan, against PowerPoint's films", () => {
           if (last.opacity !== undefined) expect(last.opacity).toBe(1);
           if (last.translate !== undefined) expect(xy(last.translate as string)).toEqual([0, 0]);
           if (last.maskImage !== undefined) expect(last.maskImage).toBe("none");
+          if (last.scale !== undefined) expect(last.scale).toBe("1 1");
+          if (last.rotate !== undefined) expect(last.rotate).toBe("0deg");
+          if (t.pattern !== undefined) expect(last.mask).toBeUndefined();
         }
+        // A comb strip's outgoing copy has gone a whole slide on.
+        if (t.target === "from" && t.strip !== undefined) expect(Math.abs(xy(last.translate as string)[0]) + Math.abs(xy(last.translate as string)[1])).toBeGreaterThan(H - 1);
         if (t.target === "black" || t.target === "shade") expect(last.opacity, `${k} ${t.target}`).toBe(0);
       }
     }
   });
 
   it("anything else in the file is the element's default, never reaches CSS, and every plan is bounded", () => {
-    const hostile = ['"); background: url(x)', "<b>", "lu;", "999", ""];
+    const hostile = ['"); background: url(x)', "<b>", "lu;", "x999", ""];
     for (const k of KINDS) for (const dir of hostile) for (const orient of hostile) {
       const plan = transitionPlan(tr(k, { dir, orient }), W, H);
       if (plan === null) continue;
       const text = JSON.stringify(plan);
       for (const h of hostile) if (h.length > 2) expect(text.includes(h)).toBe(false);
-      for (const t of plan) expect(t.frames.length).toBeLessThanOrEqual(102);
+      for (const t of plan) expect(t.frames.length).toBeLessThanOrEqual(TRANSITION_MAX_FRAMES + 1);
+      expect(plan.length).toBeLessThanOrEqual(21);
     }
     expect(JSON.stringify(transitionPlan(tr("push", { dir: "nope" }), W, H))).toBe(JSON.stringify(transitionPlan(tr("push"), W, H)));
     expect(JSON.stringify(transitionPlan(tr("cover", { dir: "nope" }), W, H))).toBe(JSON.stringify(transitionPlan(tr("cover", { dir: "l" }), W, H)));
     expect(JSON.stringify(transitionPlan(tr("split", { orient: "nope", dir: "nope" }), W, H))).toBe(JSON.stringify(transitionPlan(tr("split"), W, H)));
     for (const [w, h] of [[0, 720], [1280, Number.NaN], [-1, 5], [Number.POSITIVE_INFINITY, 720]]) expect(transitionPlan(tr("push"), w!, h!)).toBeNull();
     expect(transitionPlan(tr("cut"), W, H)).toBeNull();
+  });
+});
+
+// --- the kinds PowerPoint draws as shapes, patterns and moves --------------------
+
+/** How much a single-gradient mask frame shows at (x, y) on the slide
+ *  (`maskPosition` is the mask's corner past the slide's). */
+function gradientAt(f: Keyframe, x: number, y: number): number {
+  if (f.maskImage === "none") return 1;
+  const [W, H] = nums(String(f.maskSize));
+  const [ox, oy] = nums(String(f.maskPosition));
+  [x, y] = [x - ox!, y - oy!];
+  const g = String(f.maskImage);
+  const stops = [...g.matchAll(/rgba\(0,0,0,([0-9.]+)\) (-?[0-9.]+)(px|deg)/g)].map((m) => [Number(m[2]), Number(m[1])] as const);
+  let pos: number;
+  const lin = /^linear-gradient\((-?[0-9.]+)deg/.exec(g);
+  const rad = /^radial-gradient\(([0-9.]+)px ([0-9.]+)px at ([0-9.]+)px ([0-9.]+)px/.exec(g);
+  const con = /^conic-gradient\(from 0deg at ([0-9.]+)px ([0-9.]+)px/.exec(g);
+  if (lin !== null) {
+    const a = (Number(lin[1]) * Math.PI) / 180;
+    const len = Math.abs(W! * Math.sin(a)) + Math.abs(H! * Math.cos(a));
+    pos = len / 2 + (x - W! / 2) * Math.sin(a) - (y - H! / 2) * Math.cos(a);
+  } else if (rad !== null) {
+    const [rx, ry, cx, cy] = rad.slice(1).map(Number) as [number, number, number, number];
+    pos = Math.hypot((x - cx) / rx, (y - cy) / ry) * rx;
+  } else {
+    const [cx, cy] = con!.slice(1).map(Number) as [number, number];
+    pos = (Math.atan2(x - cx, cy - y) * 180) / Math.PI;
+    if (pos < 0) pos += 360;
+  }
+  if (pos <= stops[0]![0]) return stops[0]![1];
+  for (let i = 1; i < stops.length; i++) {
+    const [p0, a0] = stops[i - 1]!;
+    const [p1, a1] = stops[i]!;
+    if (pos <= p1) return p1 > p0 ? a0 + ((a1 - a0) * (pos - p0)) / (p1 - p0) : a1;
+  }
+  return stops[stops.length - 1]![1];
+}
+/** The incoming slide's mask frame nearest `tau` (frames are drawn whole, stepped). */
+function frameAt(t: TransitionTrack, tau: number): Keyframe & { offset: number } {
+  const fs = spaced(t.frames);
+  let best = fs[0]!;
+  for (const f of fs) if (Math.abs(f.offset - tau) < Math.abs(best.offset - tau)) best = f;
+  return best;
+}
+/** A film's edge at the frame nearest `tau`: moved on at the film's own measured speed (per duration). */
+const atFrame = (t: TransitionTrack, tau: number, value: number, speed: number): [Keyframe, number] => {
+  const f = frameAt(t, tau);
+  return [f, value + (f.offset - tau) * speed];
+};
+/** A point `r` film px (1920 to the slide's width) from the centre, at `deg` clockwise from 12 o'clock. */
+const polar = (r: number, deg: number): [number, number] => {
+  const k = W / 1920;
+  const a = (deg * Math.PI) / 180;
+  return [W / 2 + r * k * Math.sin(a), H / 2 - r * k * Math.cos(a)];
+};
+/** A point at a squared-up angle (the slide stretched to a square) and a share of the way to the edge. */
+const squared = (deg: number, f = 0.5): [number, number] => {
+  const a = (deg * Math.PI) / 180;
+  return [W / 2 + (f * W * Math.sin(a)) / 2, H / 2 - (f * H * Math.cos(a)) / 2];
+};
+
+describe("shapes that grow from the centre (v5-t3, v6-t1 to v6-t3)", () => {
+  it("circle: round, its edge a third of the half diagonal, through the corners at the end (v5-t3 from 19.438 s: 0.9/0.5/0.1 at 238.7/349.7/459.8 px at 20.163 s)", () => {
+    const to = track(transitionPlan(tr("circle"), W, H), "to");
+    const tau = (20.163 - 19.438) / 2;
+    for (const [r, film] of [[238.7, 0.9], [349.7, 0.5], [459.8, 0.1]] as const) {
+      // The film's edge moves 733 px a second.
+      const [f, at] = atFrame(to, tau, r, 1466);
+      // The same at every angle: a circle, not the slide's ellipse.
+      for (const deg of [0, 45, 90, 160]) expect(Math.abs(gradientAt(f, ...polar(at, deg)) - film), `${r} ${deg}`).toBeLessThan(0.03);
+    }
+    expect(gradientAt(frameAt(to, 0), W / 2, H / 2)).toBeLessThan(0.01);
+    expect(gradientAt(frameAt(to, 0.99), 1, 1)).toBeGreaterThan(0.95);
+    // Drawn at 60 frames a second.
+    expect(to.frames.length).toBe(121);
+  });
+
+  it("diamond and plus: pictures of the exact share, a third of the way wide (v5-t3: diamond 0.9/0.5/0.1 at 502.8/693.9/887.3 px across at 0.3955; plus 0.9/0.5/0.1 at 250.2/346.3/443.2 px at 0.395)", () => {
+    for (const [kind, film] of [["diamond", [[502.8, 0.9], [693.9, 0.5], [887.3, 0.1]]], ["plus", [[250.2, 0.9], [346.3, 0.5], [443.2, 0.1]]]] as const) {
+      const plan = transitionPlan(tr(kind), W, H)!;
+      const to = track(plan, "to");
+      expect(to.pattern).toEqual({ kind: "field", horizontal: false, out: false, shape: kind });
+      const tau = 0.395;
+      expect(Math.abs((frameAt(to, tau).mask as number) - tau)).toBeLessThan(0.01);
+      // Along the middle (diamond), and down the plus's upright arm.
+      for (const [x, want] of film) expect(Math.abs(fieldShare(kind, 0.5 + x / 1920, kind === "diamond" ? 0.5 : 0.05, 1, 1, tau) - want), `${kind} ${x}`).toBeLessThan(0.03);
+    }
+    // A diamond reaches the corners; a plus's arms run the whole slide.
+    expect(fieldShare("diamond", 0.75, 0.75, 1, 1, 0.5)).toBeCloseTo(0.5, 6);
+    expect(fieldShare("plus", 0.5, 0.001, 1, 1, 0.3)).toBe(1);
+    expect(GROW_EDGE).toEqual({ feather: 1 / 3, smooth: true });
+  });
+
+  it("box: an edge 7.4% of the half width, closing over the first half (in) or opening over the second (out) (v5-t3, v6-t1, v6-t2: the middle 0.968 s from the centre to the edge in a 2 s box, 1.935 s in 4 s)", () => {
+    const f = BOX_EDGE.feather;
+    const out = track(transitionPlan(tr("zoom"), W, H), "to");
+    const inn = track(transitionPlan(tr("zoom", { dir: "in" }), W, H), "to");
+    expect(out.pattern?.shape).toBe("box-out");
+    expect(inn.pattern?.shape).toBe("box-in");
+    // Where the edge's middle (half shown) stands across the slide, a share of the half width.
+    const middle = (shape: "box-in" | "box-out", q: number) => {
+      let [lo, hi] = [0, 1.2];
+      for (let i = 0; i < 40; i++) {
+        const m = (lo + hi) / 2;
+        const s = fieldShare(shape, 0.5 + m / 2, 0.5, 1, 1, q);
+        if ((s > 0.5) === (shape === "box-out")) lo = m;
+        else hi = m;
+      }
+      return lo;
+    };
+    // Out: nothing until the middle sets off at half time; v6-t1: on the centre at 0.4985, at the edge at 0.9835.
+    const qOut = (tau: number) => (tau - 1 / (2 + f)) / ((1 + f) / (2 + f));
+    expect(frameAt(out, 0.4).mask).toBe(0);
+    for (const [tau, level] of [[0.4985, 0], [0.9835, 1]] as const) {
+      expect(Math.abs((frameAt(out, tau).mask as number) - qOut(frameAt(out, tau).offset))).toBeLessThan(1e-4);
+      expect(Math.abs(middle("box-out", qOut(tau)) - level), `out ${tau}`).toBeLessThan(0.006);
+    }
+    // In: the mirror image, the outgoing slide inside the box: at the edge at 0.0145, on the centre at 0.4985.
+    const qIn = (tau: number) => tau / ((1 + f) / (2 + f));
+    for (const [tau, level] of [[0.0145, 1], [0.4985, 0]] as const) expect(Math.abs(middle("box-in", qIn(tau)) - level), `in ${tau}`).toBeLessThan(0.01);
+    expect(frameAt(inn, 0.6).mask).toBe(1);
+    expect(fieldShare("box-in", 0.5, 0.5, 1, 1, 1)).toBe(1);
+  });
+
+  it("wedge: both ways from 12 o'clock by the squared-up angle, the edge 60° wide (v5-t3 from 48.080 s: 0.9/0.5/0.1 at 51.2°/69.4°/87.4° at 48.907 s)", () => {
+    const to = track(transitionPlan(tr("wedge"), W, H), "to");
+    const tau = (48.907 - 48.08) / 2;
+    for (const [deg, film] of [[51.2, 0.9], [69.4, 0.5], [87.4, 0.1]] as const) {
+      // The film's edges move 120° a second.
+      const [f, at] = atFrame(to, tau, deg, 240);
+      expect(Math.abs(gradientAt(f, ...squared(at)) - film), `${deg}`).toBeLessThan(0.04);
+      expect(Math.abs(gradientAt(f, ...squared(360 - at)) - film), `${-deg}`).toBeLessThan(0.04);
+    }
+  });
+
+  it("wheel: each sector swept clockwise from its spoke, the edge a ninth of it (v5-t3 1 spoke: 0.9/0.5/0.1 at 67.4°/79.3°/91.4° at 0.2485; v6-t3 4 spokes: 0.5 at 39.6° of each at 0.4455)", () => {
+    const one = track(transitionPlan(tr("wheel", { spokes: 1 }), W, H), "to");
+    for (const [deg, film] of [[67.4, 0.9], [79.3, 0.5], [91.4, 0.1]] as const) {
+      // One spoke sweeps 200° a second, four 50°.
+      const [f, at] = atFrame(one, 0.2485, deg, 400);
+      expect(Math.abs(gradientAt(f, ...squared(at)) - film), `${deg}`).toBeLessThan(0.04);
+    }
+    // Hard on the spoke: just before 12 o'clock is still the outgoing slide.
+    expect(gradientAt(frameAt(one, 0.2485), ...squared(359))).toBe(0);
+    // No `spokes` is the element's default, 4.
+    for (const four of [transitionPlan(tr("wheel"), W, H), transitionPlan(tr("wheel", { spokes: 4 }), W, H)]) {
+      const t = track(four, "to");
+      const [f, at] = atFrame(t, 0.4455, 39.6, 100);
+      for (const sector of [0, 90, 180, 270]) expect(Math.abs(gradientAt(f, ...squared(sector + at)) - 0.5), `${sector}`).toBeLessThan(0.04);
+    }
+    expect(JSON.stringify(transitionPlan(tr("wheel", { spokes: 99 }), W, H))).toBe(JSON.stringify(transitionPlan(tr("wheel", { spokes: 8 }), W, H)));
+  });
+});
+
+describe("strips: the wipe's edge along the slide's diagonal (v5-t3, v6-t1: four corners)", () => {
+  it("starts at the corner `dir` points away from; v5-t3 strips ld from 54.218 s: 0.75/0.5/0.25/0.1 at -772.8/-454.7/-136/107.1 px along the diagonal at 54.978 s", () => {
+    const tau = (54.978 - 54.218) / 2;
+    // The diagonal squared up: from the top right (ld) the edge stays parallel to the other diagonal.
+    const n = (() => {
+      const [ax, ay] = [-1 / 1920, 1 / 1080];
+      const k = Math.hypot(ax, ay);
+      return [ax / k, ay / k] as const;
+    })();
+    const to = track(transitionPlan(tr("strips", { dir: "ld" }), W, H), "to");
+    for (const [u0, film] of [[-772.8, 0.75], [-454.7, 0.5], [-136, 0.25], [107.1, 0.1]] as const) {
+      // The film's edge moves 1886 px a second.
+      const [f, u] = atFrame(to, tau, u0, 3772);
+      // Along the diagonal, and off it along the edge: the same.
+      for (const off of [0, 200]) {
+        const k = W / 1920;
+        const [x, y] = [W / 2 + (u * n[0] - off * n[1]) * k, H / 2 + (u * n[1] + off * n[0]) * k];
+        expect(Math.abs(gradientAt(f, x, y) - film), `${u0} ${off}`).toBeLessThan(0.03);
+      }
+    }
+    // Each corner: shown there first, last at the opposite one.
+    for (const [dir, [cx, cy]] of [[null, [W, H]], ["lu", [W, H]], ["ru", [0, H]], ["ld", [W, 0]], ["rd", [0, 0]]] as const) {
+      const t = track(transitionPlan(tr("strips", { dir }), W, H), "to");
+      expect(gradientAt(frameAt(t, 0.5), cx * 0.98 + (W - cx) * 0.02, cy * 0.98 + (H - cy) * 0.02), `${dir}`).toBeGreaterThan(0.98);
+      expect(gradientAt(frameAt(t, 0.5), W - cx * 0.98 - (W - cx) * 0.02, H - cy * 0.98 - (H - cy) * 0.02), `${dir}`).toBeLessThan(0.02);
+    }
+  });
+});
+
+describe("dissolve and random bars: PowerPoint's own fixed patterns", () => {
+  it("dissolve: 54 × 42 cells, each fading over an eighth, its start among the first seven eighths, spread evenly (four films agree within 0.0015)", () => {
+    const s = dissolveStarts();
+    expect(s.length).toBe(54 * 42);
+    const sorted = [...s].sort((a, b) => a - b);
+    expect(sorted[0]!).toBeGreaterThanOrEqual(0);
+    expect(sorted.at(-1)!).toBeLessThanOrEqual(1 - DISSOLVE_FADE + 1e-6);
+    for (const q of [0.25, 0.5, 0.75]) expect(Math.abs(sorted[Math.floor(q * s.length)]! - q * (1 - DISSOLVE_FADE))).toBeLessThan(0.05);
+    const to = track(transitionPlan(tr("dissolve"), W, H), "to");
+    expect(to.pattern).toEqual({ kind: "cells", horizontal: false, out: false });
+    expect(to.levels).toBe(60);
+  });
+
+  it("random bars: each sample fades over half the duration or more, across the height (horizontal) or the width (vertical)", () => {
+    for (const [horizontal, n] of [[true, 270], [false, 480]] as const) {
+      const { start, length } = barSamples(horizontal);
+      expect(start.length).toBe(n);
+      expect(Math.min(...length)).toBeGreaterThan(0.45);
+      expect(Math.max(...start.map((u, i) => u + length[i]!))).toBeLessThan(1.1);
+    }
+    expect(track(transitionPlan(tr("randomBar"), W, H), "to").pattern).toEqual({ kind: "lines", horizontal: true, out: false });
+    expect(track(transitionPlan(tr("randomBar", { dir: "vert" }), W, H), "to").pattern).toEqual({ kind: "lines", horizontal: false, out: false });
+  });
+});
+
+describe("comb and news flash: moves (v5-t3, v6-t1 to v6-t3)", () => {
+  it("comb across: 7 strips pushed alternately from the left and the right, the bottom one first, each on x² (v5-t3: the bottom strip from 0.0232 for 0.6293 of 2 s, the middle from 0.167, the top from 0.3085)", () => {
+    const plan = transitionPlan(tr("comb"), W, H)!;
+    const strips = plan.filter((t) => t.strip !== undefined && t.target === "to");
+    expect(strips.length).toBe(7);
+    const share = (t: TransitionTrack, tau: number) => 1 - Math.abs(xy(sample(t, "translate", tau))[0]) / W;
+    const begins = strips.map((t) => spaced(t.frames)[1]!.offset);
+    expect(Math.abs(begins[6]! - 0.0232)).toBeLessThan(0.002);
+    expect(Math.abs(begins[3]! - 0.167)).toBeLessThan(0.002);
+    expect(Math.abs(begins[0]! - 0.3085)).toBeLessThan(0.003);
+    // The bottom strip half way in at 58.224 s (from 57.288 s): x².
+    expect(Math.abs(share(strips[6]!, (58.224 - 57.288) / 2) - 0.5)).toBeLessThan(0.01);
+    expect(Math.abs(spaced(strips[6]!.frames)[2]!.offset - begins[6]! - 0.6293)).toBeLessThan(0.002);
+    // The top strip enters from the left; the next from the right.
+    expect(xy(sample(strips[0]!, "translate", 0))[0]).toBe(-W);
+    expect(xy(sample(strips[1]!, "translate", 0))[0]).toBe(W);
+    // Both slides move together in a strip.
+    const out0 = plan.find((t) => t.target === "from" && t.strip === strips[0]!.strip)!;
+    expect(xy(sample(out0, "translate", 0.6))[0] - xy(sample(strips[0]!, "translate", 0.6))[0]).toBeCloseTo(W, 6);
+  });
+
+  it("comb down: 10 strips, the leftmost from the bottom, all from 1/6 for 0.4714 of the duration (v6-t1: 0.167 and 0.4715); a 4:3 slide's across strips move faster, by √(w/h) (v6-t3: 0.5445)", () => {
+    const strips = transitionPlan(tr("comb", { dir: "vert" }), W, H)!.filter((t) => t.strip !== undefined && t.target === "to");
+    expect(strips.length).toBe(10);
+    for (const t of strips) {
+      const f = spaced(t.frames);
+      expect(f[1]!.offset).toBeCloseTo(1 / 6, 3);
+      expect(f[2]!.offset - f[1]!.offset).toBeCloseTo(0.4714, 3);
+    }
+    expect(xy(sample(strips[0]!, "translate", 0))[1]).toBe(H);
+    const narrow = transitionPlan(tr("comb"), 960, 720)!.filter((t) => t.strip !== undefined && t.target === "to");
+    const f = spaced(narrow[3]!.frames);
+    expect(Math.abs(f[2]!.offset - f[1]!.offset - 0.5445)).toBeLessThan(0.002);
+  });
+
+  it("news flash: the incoming slide from nothing at an even pace, turned 402.5° back to upright, fading in as 1 − (1 − t)³ (v5-t3: 0.876 opaque at 0.508)", () => {
+    const plan = transitionPlan(tr("newsflash"), W, H)!;
+    const fade = plan.find((t) => t.target === "to" && t.painted !== true)!;
+    const turn = plan.find((t) => t.painted === true)!;
+    expect(sample(turn, "scale", 0.5)).toBe("0.5 0.5");
+    expect(nums(String(sample(turn, "rotate", 0.25)))[0]).toBeCloseTo(402.5 * 0.75, 6);
+    for (const tau of [0.2, 0.508, 0.8]) expect(sample(fade, "opacity", tau) as number).toBeCloseTo(1 - (1 - tau) ** 3, 3);
+    expect(Math.abs((sample(fade, "opacity", 0.508) as number) - 0.876)).toBeLessThan(0.01);
+    expect(track(plan, "from").frames.every((f) => f.translate === undefined)).toBe(true);
   });
 });
 

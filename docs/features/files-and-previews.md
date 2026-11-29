@@ -1037,10 +1037,18 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   together, easing in and out evenly), wipe in four directions and split (horizontal or vertical,
   in or out) with PowerPoint's wide soft edge, cover and uncover in eight directions (only the
   covering or uncovering slide moves, on the path the film shows, drawn slightly darker while it
-  moves). The duration is the file's (`p14:dur`, else `spd`: R15). `cut` and a slide without a
-  transition change at once. Every other kind (blinds, checkerboard, circle, diamond, plus, box,
-  dissolve, random bars, strips, wedge, wheel, comb, news flash, random, and PowerPoint 2010's and
-  later ones such as reveal, vortex or curtains) plays as a fade over its duration; the contract
+  moves), circle, diamond, plus and wedge growing from the centre with an edge a third of their
+  reach wide, wheel with each spoke's sector swept clockwise, box in and out (closing over the
+  first half, opening over the second), strips along the slide's diagonal, dissolve and random
+  bars in PowerPoint's own fixed patterns (read off its films, cell by cell and line by line),
+  comb (strips of both slides pushed alternately from each side, accelerating) and news flash
+  (the incoming slide growing and spinning in as it fades in). Diamond, plus, box, dissolve and
+  random bars play as pictures drawn while the show is idle (`maskImages`); comb plays on copies
+  of the two slides, one pair a strip (a slide past 4,096 elements fades instead). The duration
+  is the file's (`p14:dur`, else `spd`: R15), as are `dir` and a wheel's `spokes`. `cut` and a
+  slide without a transition change at once. Every other kind (blinds and checkerboard, which
+  PowerPoint turns over in 3D, random, and PowerPoint 2010's and later ones such as reveal, vortex
+  or curtains) plays as a fade over its duration; the contract
   lists each with its reason (`fallbacks.json`, `transitions`) and the ⓘ in the bar and the dots'
   tooltip say so on such a slide. **Morph** plays by object (`pptxMorph.ts`): which shapes pair is
   the contract's R34 (`pptxMorphPairs.ts`, read from the two slide parts as PowerPoint's film pairs

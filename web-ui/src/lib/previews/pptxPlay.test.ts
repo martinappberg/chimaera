@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, maskCacheStats, maskImages, paintedKeyframes, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
+import { applyState, boxGeom, clearMasks, clearState, colorEasing, colorWindows, MASK_MAX_LEVELS, maskCacheStats, maskImages, paintedKeyframes, paraOffset, planState, playStep, releaseMasks, retainMasks, transformScale, type ShapeInfo } from "./pptxPlay";
 import type { Pattern } from "./pptxMotion";
 import type { TaggedSlide } from "./pptxTag";
 import { buildStates, parseTimeline, type BuildState, type GoldenSlide } from "./pptxTiming";
@@ -462,7 +462,28 @@ describe("pattern pictures are bounded and outlive no click", () => {
   it("refuses a box that is not finite, and caps the levels", () => {
     withCanvas(() => {
       expect(maskImages(kinds[0]!, Number.POSITIVE_INFINITY, 10, 0, "4", 12)).toBeNull();
-      expect(maskImages(kinds[0]!, 100, 100, 0, "4", 1e9)!.urls.length).toBe(51);
+      expect(maskImages(kinds[0]!, 100, 100, 0, "4", 1e9)!.urls.length).toBe(MASK_MAX_LEVELS + 1);
+    });
+  });
+
+  it("a slide transition's pictures are bounded whatever the slide's size", () => {
+    withCanvas((sizes) => {
+      for (const [w, h] of [[1280, 720], [96_000, 54_000], [3, 2]] as const) {
+        sizes.length = 0;
+        const cells = maskImages({ kind: "cells", horizontal: false, out: false }, w, h, 0, "slide", 60)!;
+        expect(cells.size).toEqual([w, h]);
+        expect(sizes[0]).toEqual([54 * 12, 42 * 12]);
+        sizes.length = 0;
+        maskImages({ kind: "lines", horizontal: true, out: false }, w, h, 0, "slide", 120);
+        maskImages({ kind: "lines", horizontal: false, out: false }, w, h, 0, "slide", 120);
+        expect([sizes[0], sizes.at(-1)]).toEqual([[1, 270], [480, 1]]);
+        for (const shape of ["diamond", "plus", "box-in", "box-out"] as const) {
+          sizes.length = 0;
+          const set = maskImages({ kind: "field", horizontal: false, out: false, shape }, w, h, 0, "slide", 120)!;
+          expect(set.urls.length).toBe(121);
+          expect(Math.max(...sizes[0]!)).toBeLessThanOrEqual(480);
+        }
+      }
     });
   });
 

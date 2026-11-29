@@ -261,6 +261,9 @@ export interface Transition {
   morph: string | null;
   /** The transition element's local name (`checker` for an `other`). */
   element: string | null;
+  /** The element's `spokes` (a wheel's), an integer, when written: the
+   *  player's only, never in a golden, like `element`. */
+  spokes?: number;
 }
 
 /** A `p:bldLst` entry: labels only, never timing. */
@@ -911,6 +914,7 @@ function readTransition(xml: string, el: XmlEl): Transition {
     else if (NAMED_TRANSITIONS.has(effect.local)) kind = effect.local as TransitionKind;
   }
   const advClick = attr(xml, el, "advClick");
+  const spokes = effect === undefined ? null : natOf(attr(xml, effect, "spokes"));
   return {
     kind,
     dir: effect === undefined ? null : attr(xml, effect, "dir"),
@@ -920,6 +924,8 @@ function readTransition(xml: string, el: XmlEl): Transition {
     advanceOnClick: !(advClick === "0" || advClick === "false"),
     morph,
     element: effect?.local ?? null,
+    // Only when written: every other transition reads as before.
+    ...(spokes === null ? {} : { spokes }),
   };
 }
 
