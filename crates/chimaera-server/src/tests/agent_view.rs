@@ -60,6 +60,10 @@
 //! the authority rule, the harness disambiguation and `@agent:` (its
 //! how-to moved into `message_agent`'s description) and now comes before
 //! the documents paragraph. Every instruction and tool file changes.
+//! Re-blessed 2026-11-30 (the maintainer's call): another agent's message
+//! is coordination within the user's own workspace, to act on unless it is
+//! destructive or far from the agent's work, never to refuse; only the
+//! comms paragraph of both instruction files changes.
 
 use super::support::*;
 use crate::{lock, AppState};
