@@ -12,6 +12,7 @@ import type { Deck } from "./pptxDeck";
 import { playMorph } from "./pptxMorph";
 import { morphPairs, morphShapes, type MorphPairs, type MorphShape } from "./pptxMorphPairs";
 import type { TaggedSlide } from "./pptxTag";
+import type { DeckMarks, SlideMarks } from "./pptxTimelineRows";
 import { buildStates, extractTiming, parseTimeline, type BuildState, type SlideTimeline, type TimingExtract, type Transition } from "./pptxTiming";
 import { playTransition, prepareTransition, transitionPlayed } from "./pptxTransition";
 
@@ -409,5 +410,82 @@ export class SlideTimings {
   /** Build counts per slide for `deckStep` (one where not parsed yet). */
   counts(slides: readonly TimedSlide[]): number[] {
     return slides.map((sl) => this.#parsed.get(sl.slidePath)?.states.length ?? 1);
+  }
+}
+
+/** What `ThumbMarks` reads through: `DeckMarks` (`pptxTimelineRows.ts`),
+ *  handed in so this module gains no import of the rail's. */
+type MarksSource = Pick<DeckMarks, "reset" | "put" | "of" | "read" | "animated">;
+
+/** One thumbnail's marks as its own reactive cell. */
+class MarkCell {
+  m = $state.raw<SlideMarks | null>(null);
+}
+
+/**
+ * The thumbnails' marks, read a few slides at a time after a deck lands,
+ * each slide's in a cell of its own: a read pass writes only the slides it
+ * read, so a thumbnail re-renders when its own marks arrive, never on every
+ * pass over every slide (a pass ran every 30 ms after each version, and
+ * one shared counter re-ran every thumbnail's title, name and marks).
+ */
+export class ThumbMarks {
+  readonly #marks: MarksSource;
+  #cells = $state.raw(new Map<string, MarkCell>());
+  /** Some slide read so far has an animation or a transition. */
+  animated = $state(false);
+
+  constructor(marks: MarksSource) {
+    this.#marks = marks;
+  }
+
+  /** A new deck version: every slide unread. */
+  reset(slides: readonly { slidePath: string }[]): void {
+    this.#marks.reset();
+    this.#cells = new Map(slides.map((sl) => [sl.slidePath, new MarkCell()]));
+    this.animated = false;
+  }
+
+  /** A slide's marks; null until read. Reads only that slide's cell. */
+  of(path: string | undefined): SlideMarks | null {
+    return path === undefined ? null : (this.#cells.get(path)?.m ?? null);
+  }
+
+  /** One slide redrawn from edited XML: its marks at once. */
+  put(path: string, timeline: SlideTimeline | null): void {
+    this.#marks.put(path, timeline);
+    this.#write(path);
+  }
+
+  /** A read pass (`DeckMarks.read`); true when slides are left. */
+  read(slides: readonly { slidePath: string }[], from: number, timeline: (i: number) => SlideTimeline | null, budgetMs: number, now?: () => number): boolean {
+    const got: string[] = [];
+    const more = this.#marks.read(
+      slides,
+      from,
+      (i) => {
+        const sl = slides[i];
+        if (sl !== undefined) got.push(sl.slidePath);
+        return timeline(i);
+      },
+      budgetMs,
+      now,
+    );
+    for (const p of got) this.#write(p);
+    this.animated = this.#marks.animated;
+    return more;
+  }
+
+  #write(path: string): void {
+    const m = this.#marks.of(path);
+    const cell = this.#cells.get(path);
+    if (cell !== undefined) {
+      cell.m = m;
+      return;
+    }
+    // A part this version did not list: a new map, so readers see the cell.
+    const made = new MarkCell();
+    made.m = m;
+    this.#cells = new Map(this.#cells).set(path, made);
   }
 }

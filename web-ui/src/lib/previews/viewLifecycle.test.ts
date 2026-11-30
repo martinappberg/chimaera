@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The module wires runes to the file store; its cores need neither.
 vi.mock("./fileStore.svelte", () => ({ retain: vi.fn(), release: vi.fn() }));
@@ -45,7 +45,7 @@ describe("ViewSignal", () => {
 });
 
 describe("DiskVersionLoop", () => {
-  function harness(whileHidden: "defer" | "run") {
+  function harness(whileHidden: "defer" | "run" | "lazy", settle: { settleMs?: number; settleMaxMs?: number } = {}) {
     const loads: { signal: AbortSignal; d: ReturnType<typeof deferred<string>> }[] = [];
     const applied: string[] = [];
     const failed: unknown[] = [];
@@ -60,9 +60,117 @@ describe("DiskVersionLoop", () => {
       fail: (e) => failed.push(e),
       discard: (v) => discarded.push(v),
       whileHidden,
+      ...settle,
     });
     return { loop, loads, applied, failed, discarded };
   }
+
+  describe("settle and lazy", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+    /** Settle the promise jobs a resolved load queued (fake timers hold
+     *  only timers). */
+    const jobs = async (): Promise<void> => {
+      for (let k = 0; k < 4; k++) await Promise.resolve();
+    };
+
+    it("opens at once, then folds a burst of versions into one read of the last", async () => {
+      const h = harness("lazy", { settleMs: 600 });
+      h.loop.token("m0");
+      expect(h.loads).toHaveLength(1);
+      h.loads[0].d.resolve("v0");
+      await jobs();
+      for (let k = 1; k <= 10; k++) {
+        h.loop.token(`m${k}`);
+        vi.advanceTimersByTime(200);
+      }
+      expect(h.loads).toHaveLength(1);
+      vi.advanceTimersByTime(399);
+      expect(h.loads).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(h.loads).toHaveLength(2);
+      h.loads[1].d.resolve("v10");
+      await jobs();
+      expect(h.applied).toEqual(["v0", "v10"]);
+    });
+
+    it("still reads during a burst that never goes quiet", () => {
+      const h = harness("defer", { settleMs: 600, settleMaxMs: 3000 });
+      h.loop.token("m0");
+      for (let k = 1; k <= 30; k++) {
+        h.loop.token(`m${k}`);
+        vi.advanceTimersByTime(300);
+      }
+      // 9 s of writes 300 ms apart: a read about every 3 s, not one per write.
+      expect(h.loads.length).toBeGreaterThanOrEqual(3);
+      expect(h.loads.length).toBeLessThanOrEqual(5);
+    });
+
+    it("reads nothing while parked and reads the last version on reveal", async () => {
+      const h = harness("lazy", { settleMs: 600 });
+      h.loop.token("m0");
+      h.loads[0].d.resolve("v0");
+      await jobs();
+      h.loop.setVisible(false);
+      for (let k = 1; k <= 10; k++) h.loop.token(`m${k}`);
+      vi.advanceTimersByTime(10_000);
+      expect(h.loads).toHaveLength(1);
+      h.loop.setVisible(true);
+      expect(h.loads).toHaveLength(2);
+      h.loads[1].d.resolve("v10");
+      await jobs();
+      expect(h.applied).toEqual(["v0", "v10"]);
+      // Nothing stale left: another reveal reads nothing.
+      h.loop.setVisible(false);
+      h.loop.setVisible(true);
+      expect(h.loads).toHaveLength(2);
+    });
+
+    it("stops a read the view parked under once a newer version is seen", async () => {
+      const h = harness("lazy");
+      h.loop.token("m0");
+      h.loads[0].d.resolve("v0");
+      await jobs();
+      h.loop.token("m1");
+      expect(h.loads).toHaveLength(2);
+      h.loop.setVisible(false);
+      h.loop.token("m2");
+      expect(h.loads[1].signal.aborted).toBe(true);
+      h.loads[1].d.resolve("v1");
+      await jobs();
+      expect(h.discarded).toEqual(["v1"]);
+      h.loop.setVisible(true);
+      expect(h.loads).toHaveLength(3);
+      h.loads[2].d.resolve("v2");
+      await jobs();
+      expect(h.applied).toEqual(["v0", "v2"]);
+    });
+
+    it("holds a read that lands while parked for the reveal, as defer does", async () => {
+      const h = harness("lazy");
+      h.loop.token("m0");
+      h.loads[0].d.resolve("v0");
+      await jobs();
+      h.loop.token("m1");
+      h.loop.setVisible(false);
+      h.loads[1].d.resolve("v1");
+      await jobs();
+      expect(h.applied).toEqual(["v0"]);
+      h.loop.setVisible(true);
+      expect(h.applied).toEqual(["v0", "v1"]);
+      expect(h.loads).toHaveLength(2);
+    });
+
+    it("drops a pending settle on dispose", () => {
+      const h = harness("lazy", { settleMs: 600 });
+      h.loop.token("m0");
+      h.loop.token("m1");
+      h.loop.dispose();
+      vi.advanceTimersByTime(5000);
+      h.loop.setVisible(true);
+      expect(h.loads).toHaveLength(1);
+    });
+  });
 
   it("loads on open and skips the token's first arrival", async () => {
     const h = harness("run");

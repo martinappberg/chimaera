@@ -11,8 +11,10 @@
    * while its box is near a viewport and its pane is on screen, and lets
    * the slide and its lease go when the box scrolls well away or the pane
    * has been parked a while, so a long transcript holds only the slides
-   * around the reader. The deck is hostile input: nothing of it reaches the
-   * page except through `drawSlide`, and the drawn slide is `inert`.
+   * around the reader (a parked pane keeps its slides for minutes: a chat
+   * switched back to redraws nothing). The deck is hostile input: nothing
+   * of it reaches the page except through `drawSlide`, and the drawn slide
+   * is `inert`.
    */
   import { untrack } from "svelte";
   import type { DeckSlideProps } from "../shared/embed/deckSlide";
@@ -25,9 +27,13 @@
 
   let { path, version, size, at, active, onPlace }: DeckSlideProps = $props();
 
-  /** A parked pane keeps its slides this long (a quick switch back redraws
-   *  nothing), then lets them go; the reveal draws them again. */
-  const PARKED_RELEASE_MS = 30_000;
+  /** A parked pane keeps its slides this long, then lets them go; the
+   *  reveal draws them again. Parking costs only memory (the slides near
+   *  the reader, the deck's lease), while a reveal after the release
+   *  re-reads, re-parses and redraws every slide in reach: long enough to
+   *  cover moving between a chat and its deck or terminal while an agent
+   *  works, short enough that a chat left parked doesn't hold a deck. */
+  const PARKED_RELEASE_MS = 5 * 60_000;
   /** Drawn from this far outside the scroller's viewport… */
   const NEAR = "480px 0px";
   /** …and let go this far out: wide apart, so reading back and forth
@@ -218,6 +224,11 @@
     position: absolute;
     inset: 0;
     overflow: hidden;
+    /* A layout boundary around the drawn slide, as `.strip` is around the
+       viewer's thumbnails: the renderer's text-fit reads (`DeckBody`'s
+       `.frame` note) need not lay out the transcript. Absolutely placed and
+       clipped already, so neither value can move or cut anything. */
+    contain: layout paint;
   }
   /* Slides are authored on white in their own light scheme, and text the
      deck leaves unstyled is black: never the theme's or the prose's

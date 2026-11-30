@@ -12,7 +12,10 @@
  *   reply about the same deck, costs nothing), then dropped with its media
  *   URLs revoked; at most `IDLE_MAX` such decks wait at once;
  * - a read still running when its last lease is handed back is stopped at
- *   once (a 40 MB deck scrolled past is not fetched to the end).
+ *   once (a 40 MB deck scrolled past is not fetched to the end);
+ * - a version a newer one of the same file replaced is dropped as soon as
+ *   nobody shows it, not kept idle (an agent rewriting a deck would
+ *   otherwise hold a parsed copy per write).
  *
  * A deck is hostile input here as in the viewer, and goes through the same
  * loader (`loadDeck`: zip limits, external relationships stripped) under a
@@ -56,6 +59,9 @@ export interface DeckLease {
 
 interface Entry {
   key: string;
+  path: string;
+  /** When it was asked for first: the later of two versions is the newer. */
+  born: number;
   uses: number;
   ready: Promise<HeldDeck>;
   abort: AbortController;
@@ -79,8 +85,9 @@ async function readDeck(path: string, signal: AbortSignal, urls: OwnedUrls): Pro
   }
   let deck: Deck;
   try {
-    deck = await loadDeck(bytes);
+    deck = await loadDeck(bytes, signal);
   } catch (e) {
+    if (signal.aborted) throw e;
     const msg = e instanceof Error ? e.message : "";
     throw new DeckEmbedError(/limit exceeded/i.test(msg) ? "past the viewer's safety limits" : "not a readable PowerPoint deck");
   }
@@ -97,6 +104,7 @@ export class DeckPool {
   readonly #idleMs: number;
   readonly #idleMax: number;
   #tick = 0;
+  #born = 0;
 
   constructor(load: DeckLoader = readDeck, idleMs = IDLE_MS, idleMax = IDLE_MAX) {
     this.#load = load;
@@ -124,12 +132,14 @@ export class DeckPool {
         size !== null && size > EMBED_DECK_MAX_BYTES
           ? Promise.reject<HeldDeck>(new DeckEmbedError("too large to draw here"))
           : this.#load(path, abort.signal, urls);
-      const made: Entry = { key, uses: 0, ready, abort, urls, idle: null, idleSince: 0, loaded: false };
+      const made: Entry = { key, path, born: (this.#born += 1), uses: 0, ready, abort, urls, idle: null, idleSince: 0, loaded: false };
       // A deck that failed is not kept: the next ask tries again (the file
       // may have been half-written). Whoever leased it has the rejection.
       ready.then(
         () => {
           made.loaded = true;
+          // Older versions nobody shows any more go now, not after `IDLE_MS`.
+          for (const old of [...this.#entries.values()]) if (old.path === path && old.born < made.born && old.uses === 0) this.#drop(old);
         },
         () => {
           if (this.#entries.get(key) === made) this.#drop(made);
@@ -154,7 +164,7 @@ export class DeckPool {
         if (entry.uses > 0 || this.#entries.get(key) !== entry) return;
         // Still reading, and nobody is waiting: stop, rather than fetch a
         // deck to the end for a tile that scrolled past.
-        if (!entry.loaded) {
+        if (!entry.loaded || this.#superseded(entry)) {
           this.#drop(entry);
           return;
         }
@@ -168,6 +178,13 @@ export class DeckPool {
   /** Drop every deck nobody leases (a test's, and a low-memory hook's, reset). */
   clearIdle(): void {
     for (const e of [...this.#entries.values()]) if (e.uses === 0) this.#drop(e);
+  }
+
+  /** A newer version of the same file has been asked for: nothing will
+   *  ask for this one again (a card follows its file's latest version). */
+  #superseded(e: Entry): boolean {
+    for (const o of this.#entries.values()) if (o.path === e.path && o.born > e.born) return true;
+    return false;
   }
 
   #trimIdle(): void {

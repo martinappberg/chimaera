@@ -118,8 +118,11 @@ function notesPath(slidePath: string, rels: Map<string, { type: string; target: 
   return null;
 }
 
-export async function loadDeck(bytes: ArrayBuffer): Promise<Deck> {
+/** `signal`: a read superseded while it unzipped (a newer version, the view
+ *  gone) stops before the model is built in one synchronous task. */
+export async function loadDeck(bytes: ArrayBuffer, signal?: AbortSignal): Promise<Deck> {
   const files = await parseZipLazyMedia(bytes, RECOMMENDED_ZIP_LIMITS);
+  signal?.throwIfAborted();
   const blocked = stripFiles(files);
   const presentation = buildPresentation(files, { lazySlides: true });
   INHERIT.set(presentation, { layouts: files.slideLayouts, masters: files.slideMasters, looks: new Map(), done: new WeakSet(), rels: 0 });

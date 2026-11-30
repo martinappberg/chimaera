@@ -88,6 +88,49 @@ describe("DeckPool", () => {
     expect(revoked.map((r) => r.mock.calls.length)).toEqual([1, 1, 1, 0]);
   });
 
+  it("drops a version a newer one replaced as soon as nobody shows it", async () => {
+    const { calls, load } = fakeLoader();
+    const pool = new DeckPool(load, 60_000, 2);
+    const v1 = pool.lease("/w/deck.pptx", "v1");
+    const other = pool.lease("/w/other.pptx", "v1");
+    calls[0].done(held("one"));
+    calls[1].done(held("other"));
+    await Promise.all([v1.ready, other.ready]);
+    const revoked = vi.spyOn(calls[0].urls, "revokeAll");
+    // An agent rewrote the deck: the card leases v2 before it lets v1 go.
+    const v2 = pool.lease("/w/deck.pptx", "v2");
+    v1.release();
+    expect(revoked).toHaveBeenCalledTimes(1);
+    expect(pool.size).toBe(2);
+    // Another file's idle deck is not touched by this one's versions.
+    other.release();
+    expect(pool.size).toBe(2);
+    // Rewritten again before v2 finished reading: v2 stops and goes.
+    const v3 = pool.lease("/w/deck.pptx", "v3");
+    v2.release();
+    expect(calls[2].signal.aborted).toBe(true);
+    expect(pool.size).toBe(2); // v3 and the other file's idle deck
+    calls[3].done(held("three"));
+    await v3.ready;
+    expect(pool.size).toBe(2);
+  });
+
+  it("lets an idle older version go once a newer one has loaded", async () => {
+    const { calls, load } = fakeLoader();
+    const pool = new DeckPool(load, 60_000, 2);
+    const v1 = pool.lease("/w/deck.pptx", "v1");
+    calls[0].done(held("one"));
+    await v1.ready;
+    v1.release();
+    expect(pool.size).toBe(1); // nothing newer yet: kept idle for a scroll back
+    const v2 = pool.lease("/w/deck.pptx", "v2");
+    expect(pool.size).toBe(2);
+    calls[1].done(held("two"));
+    await v2.ready;
+    expect(pool.size).toBe(1);
+    expect(calls[0].signal.aborted).toBe(true);
+  });
+
   it("stops a read at once when its last lease is handed back", () => {
     const { calls, load } = fakeLoader();
     const pool = new DeckPool(load, 1000, 2);
