@@ -297,15 +297,19 @@ work that is still running, including work continuing in the background. \
 Do not leave a finished step in_progress or mark unfinished work completed \
 just to clear the list.";
 
-/// The open-items sentence, for a chat offered the tool. It follows the
-/// documents paragraph, behind chimaera's opening text and the plan
-/// paragraph, so it cannot push either out of Claude Code's 4096-character
-/// window; the tool's own description carries the rules.
+/// The open-items sentence, for a chat offered the tool. It sits with the
+/// plan paragraph, right after the plugins' lead: Codex shows an agent little
+/// but the opening of a server's instructions, and placed after chimaera's
+/// own text it went unread (a Codex chat listed its choices as a table in
+/// its reply and called the tool only when asked). It names when to use the
+/// tool, not a duty to decide anything; the tool's own description carries
+/// the rules.
 const OPEN_ITEMS_INSTRUCTIONS: &str = "\n\n\
-Open items: a choice you would otherwise ask the user about goes in \
-open_items with your recommendation, and you carry on with what does not \
-depend on it; send the list without an item once it is answered or no longer \
-applies. The app shows them after your reply.";
+Open items: when your reply leaves the user choices to make, put each in the \
+open_items TOOL from the chimaera MCP server, with your recommendation and \
+why, instead of listing them in your text, and carry on with what does not \
+depend on them; send the list without one once it is answered or no longer \
+applies.";
 
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
@@ -538,15 +542,22 @@ fn initialize_result(
     let plan = task_list_instructions(kind, chat);
     let plan = plan.trim_start();
     let mut instructions = composed.lead;
-    if !plan.is_empty() {
-        instructions.push_str(plan);
+    // A chat's open-items sentence travels with its plan paragraph, in the
+    // slot every runtime reads.
+    let mut top = plan.to_string();
+    if open_items {
+        top.push_str(if top.is_empty() {
+            OPEN_ITEMS_INSTRUCTIONS.trim_start()
+        } else {
+            OPEN_ITEMS_INSTRUCTIONS
+        });
+    }
+    if !top.is_empty() {
+        instructions.push_str(&top);
         instructions.push_str("\n\n");
     }
     instructions.push_str(INSTRUCTIONS);
     instructions.push_str(DOCUMENTS_INSTRUCTIONS);
-    if open_items {
-        instructions.push_str(OPEN_ITEMS_INSTRUCTIONS);
-    }
     if comms_on {
         instructions.push_str(&crate::comms::instructions(
             agent_id,
@@ -3265,6 +3276,11 @@ mod tests {
                     .unwrap_or_else(|| panic!("{kind:?} chat={chat}: {text}"));
                 if chat {
                     let after = after.strip_prefix(plan).expect("the plan follows the lead");
+                    // Then the open-items sentence (the chat is offered the
+                    // tool here), then chimaera's own text.
+                    let after = after
+                        .strip_prefix(OPEN_ITEMS_INSTRUCTIONS)
+                        .expect("the open-items sentence follows the plan");
                     assert!(after.starts_with(&format!("\n\n{INSTRUCTIONS}")));
                     // The whole paragraph and the whole plan are inside
                     // what Claude Code keeps.
@@ -3327,32 +3343,51 @@ mod tests {
         }
     }
 
-    /// With no plugin on, the open-items sentence ends inside the 4096
-    /// characters Claude Code keeps, with agent communication and the
-    /// Mastermind on too (both follow it). With plugin guidance leading, the
-    /// tool's own description carries the rules.
+    /// The open-items sentence sits right after a chat's plan paragraph, in
+    /// the opening every runtime reads (Codex shows little else), and ends
+    /// inside the 4096 characters Claude Code keeps however much plugin
+    /// guidance leads; a chat with the tool off has none.
     #[test]
-    fn the_open_items_sentence_fits_claude_codes_window() {
-        for kind in KINDS {
-            let result = initialize_result(
-                &json!({}),
-                "a",
-                Some(kind),
-                true,
-                true,
-                true,
-                true,
-                true,
-                &[],
-            );
-            let text = result["instructions"].as_str().unwrap();
-            let at = text
-                .find(OPEN_ITEMS_INSTRUCTIONS.trim_start())
-                .expect("the open-items sentence");
-            let end =
-                text[..at].chars().count() + OPEN_ITEMS_INSTRUCTIONS.trim_start().chars().count();
-            assert!(end < crate::plugins::lead::CLAUDE_WINDOW, "{kind:?}: {end}");
+    fn the_open_items_sentence_follows_the_plan_paragraph() {
+        use crate::plugins::lead::CLAUDE_WINDOW;
+        let sentence = OPEN_ITEMS_INSTRUCTIONS.trim_start();
+        let many: Vec<_> = (0..8)
+            .map(|i| guidance(&format!("Plugin {i}"), &format!("p{i}_guide"), &prose(3000)))
+            .collect();
+        for plugins in [&many[..0], &many[..1], &many[..]] {
+            for kind in KINDS {
+                let result = initialize_result(
+                    &json!({}),
+                    "a",
+                    Some(kind),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    plugins,
+                );
+                let text = result["instructions"].as_str().unwrap();
+                let plan = task_list_instructions(Some(kind), true);
+                let plan = plan.trim_start();
+                let at = text.find(sentence).expect("the open-items sentence");
+                assert!(text[..at].trim_end().ends_with(plan), "{kind:?}");
+                let end = text[..at].chars().count() + sentence.chars().count();
+                assert!(end < CLAUDE_WINDOW, "{kind:?}: {end}");
+            }
         }
+        let off = initialize_result(
+            &json!({}),
+            "a",
+            Some(KINDS[0]),
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
+        assert!(!off["instructions"].as_str().unwrap().contains(sentence));
     }
 
     /// With no plugin on nothing changes: a chat opens with its runtime's

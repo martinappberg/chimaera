@@ -282,7 +282,9 @@ export function otherwiseSentence(text: string | null): string | null {
   const t = (text ?? "").trim();
   if (t === "") return null;
   if (/^otherwise\b/i.test(t)) return asSentence(`O${t.slice(1)}`);
-  const lowered = /^[A-Z][a-z]/.test(t) ? t[0].toLowerCase() + t.slice(1) : t;
+  // "Keep…" and the article "A …" are lowered; "I …", "GPU…" and "scVI"
+  // keep theirs.
+  const lowered = /^([A-Z][a-z]|A\s)/.test(t) ? t[0].toLowerCase() + t.slice(1) : t;
   return asSentence(`Otherwise ${lowered}`);
 }
 

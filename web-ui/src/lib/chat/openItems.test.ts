@@ -219,6 +219,8 @@ describe("prose", () => {
   it("words the alternative once, as a sentence", () => {
     expect(otherwiseSentence("scVI mixes better, but needs a GPU")).toBe("Otherwise scVI mixes better, but needs a GPU.");
     expect(otherwiseSentence("Keep and flag them.")).toBe("Otherwise keep and flag them.");
+    expect(otherwiseSentence("A full cabin offers more shelter")).toBe("Otherwise a full cabin offers more shelter.");
+    expect(otherwiseSentence("I would keep them")).toBe("Otherwise I would keep them.");
     expect(otherwiseSentence("Otherwise keep them")).toBe("Otherwise keep them.");
     expect(otherwiseSentence("otherwise: keep them!")).toBe("Otherwise: keep them!");
     expect(otherwiseSentence("GPU job of two hours")).toBe("Otherwise GPU job of two hours.");
