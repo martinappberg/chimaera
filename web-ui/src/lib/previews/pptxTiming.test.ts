@@ -173,6 +173,46 @@ describe("the PowerPoint timing corpus", () => {
     for (const name of CASES) same(caseXml(name), name);
   });
 
+  it("cuts the same extract as one read from the whole tree, on every slide", async () => {
+    // The extract as it was cut before the root's children were skimmed:
+    // from `scan`'s whole tree.
+    const NS_P = new Set(["http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main"]);
+    const NS_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    const fromTree = (xml: string) => {
+      let root: XmlEl;
+      try {
+        root = scan(xml);
+      } catch {
+        return "unreadable";
+      }
+      const show = attr(xml, root, "show");
+      const kept = root.children.filter((c) => (NS_P.has(c.ns) && (c.local === "transition" || c.local === "timing")) || (c.local === "AlternateContent" && c.ns === NS_MC));
+      return {
+        hidden: show === "0" || show === "false",
+        source: root.selfClosing ? null : xml.slice(root.start, root.openEnd) + kept.map((c) => xml.slice(c.start, c.end)).join("") + xml.slice(root.closeStart, root.end),
+      };
+    };
+    const same = (xml: string, label: string) => {
+      const ex = extractTiming(xml);
+      const want = fromTree(xml);
+      if (want === "unreadable") expect(ex.timeline?.approximate, label).toBe("unreadable");
+      else expect({ hidden: ex.hidden, source: ex.source }, label).toEqual(want);
+    };
+    let n = 0;
+    for (const name of DECKS) {
+      const zip = await JSZip.loadAsync(fs.readFileSync(new URL(`decks/${name}.pptx`, CORPUS)));
+      for (const s of await deckSlides(zip)) {
+        same(s.xml, `${name} ${s.part}`);
+        n++;
+      }
+    }
+    for (const name of CASES) {
+      same(caseXml(name), name);
+      n++;
+    }
+    expect(n).toBeGreaterThan(100);
+  });
+
   it("reads a slide's show flag in its extract, and a part past the cap at once", () => {
     const ns = 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
     expect(extractTiming(`<p:sld ${ns} show="0"><p:cSld/></p:sld>`).hidden).toBe(true);

@@ -18,8 +18,8 @@
    */
   import { untrack } from "svelte";
   import type { DeckSlideProps } from "../shared/embed/deckSlide";
-  import { slideIndex } from "./pptxDeck";
-  import { drawSlide, type DrawnSlide } from "./pptxDraw";
+  import { deckHeldBytes, slideIndex, type Deck } from "./pptxDeck";
+  import { drawSlide, holdFonts, type DrawnSlide } from "./pptxDraw";
   import { DeckEmbedError, leaseDeck, queueDraw, type HeldDeck } from "./pptxEmbedDecks";
   import { applyState } from "./pptxPlay";
   import { slidePalette } from "./pptxStage.svelte";
@@ -35,9 +35,11 @@
    *  works, short enough that a chat left parked doesn't hold a deck. */
   const PARKED_RELEASE_MS = 5 * 60_000;
   /** A leased deck is not counted against the pool's idle cap, so each
-   *  parked chat showing another deck holds one parsed: past this size (or
-   *  of unknown size) a parked pane lets go after `PARKED_BIG_RELEASE_MS`,
-   *  so the decks held for minutes are small ones. */
+   *  parked chat showing another deck holds one parsed: one holding more
+   *  than this (its XML and the pictures read so far, `deckHeldBytes`; a
+   *  deck is read by range, so its file's size says nothing), or still
+   *  being read, is let go after `PARKED_BIG_RELEASE_MS`, so the decks held
+   *  for minutes are small ones. */
   const PARKED_BIG_BYTES = 16 * 1024 * 1024;
   const PARKED_BIG_RELEASE_MS = 30_000;
   /** Drawn from this far outside the scroller's viewport… */
@@ -103,13 +105,20 @@
     () => host,
   );
   let parked = $state(false);
+  /** The deck this card's lease holds once read (plain: the parked timer
+   *  reads it when it fires). */
+  let heldDeck: Deck | null = null;
   $effect(() => {
     if (onScreen.pane) {
       parked = false;
       return;
     }
-    const big = size === null || size > PARKED_BIG_BYTES;
-    const t = setTimeout(() => (parked = true), big ? PARKED_BIG_RELEASE_MS : PARKED_RELEASE_MS);
+    // Weighed when the short wait ends, by what the lease holds by then.
+    let t = setTimeout(() => {
+      const d = heldDeck;
+      if (d === null || deckHeldBytes(d) > PARKED_BIG_BYTES) parked = true;
+      else t = setTimeout(() => (parked = true), PARKED_RELEASE_MS - PARKED_BIG_RELEASE_MS);
+    }, PARKED_BIG_RELEASE_MS);
     return () => clearTimeout(t);
   });
 
@@ -175,9 +184,14 @@
     let got: DrawnSlide | null = null;
     const lease = leaseDeck(p, v, untrack(() => size));
     let cancelDraw: (() => void) | null = null;
+    /** The deck's embedded fonts, held with the lease (`holdFonts`): a slide
+     *  of it scrolled away while another stays leaves the font set alone. */
+    let releaseFonts: (() => void) | null = null;
     lease.ready.then(
       (held) => {
         if (gone) return;
+        heldDeck = held.deck;
+        releaseFonts = holdFonts(held.deck.presentation);
         // In its turn: a row of slides arriving together is drawn across
         // frames, not in one long task.
         cancelDraw = queueDraw(() => {
@@ -204,6 +218,8 @@
         got.handle.dispose();
         got.handle.element.remove();
       }
+      releaseFonts?.();
+      heldDeck = null;
       lease.release();
     };
   });

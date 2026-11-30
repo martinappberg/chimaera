@@ -87,30 +87,34 @@
    *  its scrollbar (when one takes room) widens the mirror's end padding. */
   function copyLayout(t: HTMLTextAreaElement, m: HTMLElement): void {
     const cs = getComputedStyle(t);
-    for (const p of [
-      "fontFamily",
-      "fontSize",
-      "fontWeight",
-      "fontStyle",
-      "letterSpacing",
-      "wordSpacing",
-      "lineHeight",
-      "tabSize",
-      "textIndent",
-      "paddingTop",
-      "paddingBottom",
-      "paddingLeft",
-      "borderTopWidth",
-      "borderRightWidth",
-      "borderBottomWidth",
-      "borderLeftWidth",
-    ] as const) {
-      m.style[p] = cs[p];
-    }
+    // Only what differs is written: the mirror is a positioned layer, and in
+    // WebKit a style change on one re-walks the page's compositing layers.
+    const set = (p: (typeof COPIED)[number] | "paddingRight", value: string) => {
+      if (m.style[p] !== value) m.style[p] = value;
+    };
+    for (const p of COPIED) set(p, cs[p]);
     const borders = parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
     const scrollbar = Math.max(0, t.offsetWidth - t.clientWidth - borders);
-    m.style.paddingRight = `${parseFloat(cs.paddingRight) + scrollbar}px`;
+    set("paddingRight", `${parseFloat(cs.paddingRight) + scrollbar}px`);
   }
+  const COPIED = [
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+    "fontStyle",
+    "letterSpacing",
+    "wordSpacing",
+    "lineHeight",
+    "tabSize",
+    "textIndent",
+    "paddingTop",
+    "paddingBottom",
+    "paddingLeft",
+    "borderTopWidth",
+    "borderRightWidth",
+    "borderBottomWidth",
+    "borderLeftWidth",
+  ] as const;
 
   $effect(() => {
     const t = field;
@@ -127,13 +131,14 @@
     };
   });
 
-  // Every re-render re-copies the layout (a font or padding change that
+  // Every re-render re-checks the layout (a font or padding change that
   // leaves the field's box alone reaches no ResizeObserver) and re-aligns
-  // the scroll (a paste scrolls the field before its scroll event lands).
+  // the scroll (a paste scrolls the field before its scroll event lands);
+  // typing changes neither, so it writes nothing.
   $effect(() => {
     if (runs.length === 0 || field === null || mirror === null) return;
     copyLayout(field, mirror);
-    mirror.scrollTop = field.scrollTop;
+    if (mirror.scrollTop !== field.scrollTop) mirror.scrollTop = field.scrollTop;
   });
 
   interface Hover {

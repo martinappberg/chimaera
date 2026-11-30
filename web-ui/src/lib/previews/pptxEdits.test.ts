@@ -71,6 +71,37 @@ describe("DeckEditsCore", () => {
     expect(readXfrm(core.text(S1), "2")?.x).toBe(0);
   });
 
+  it("a clean history superseded by a version not yet read forgets its undo and redo", async () => {
+    const core = new DeckEditsCore(reader({ [S1]: slide(box("2", 0, "a")) }), "h0");
+    await core.ensure(S1);
+    core.push(move("2", 0, 5));
+    core.markSaved(core.pendingSave(), "h1");
+    core.push(move("2", 5, 6));
+    core.undo();
+    expect(core.dirty).toBe(false);
+    expect([core.canUndo, core.canRedo]).toEqual([true, true]);
+    expect(core.forgetSteps()).toBe(true);
+    // ⌘Z now does nothing: no saved step comes back as an edit.
+    expect([core.canUndo, core.canRedo]).toEqual([false, false]);
+    expect(core.undo()).toBeNull();
+    expect(core.unsavedOps()).toEqual([]);
+    expect(core.dirty).toBe(false);
+    // An agent's version: the rebase finds nothing to replay.
+    const { conflicts } = await core.rebase(reader({ [S1]: slide(box("2", 40, "theirs")) }), "h2");
+    expect(conflicts).toEqual([]);
+    expect(core.dirty).toBe(false);
+    expect(readXfrm(core.text(S1), "2")?.x).toBe(40);
+  });
+
+  it("a history with unsaved or held edits keeps them for the rebase", async () => {
+    const core = new DeckEditsCore(reader({ [S1]: slide(box("2", 0, "a")) }), "h0");
+    await core.ensure(S1);
+    core.push(move("2", 0, 5));
+    expect(core.forgetSteps()).toBe(false);
+    expect(core.canUndo).toBe(true);
+    expect(core.unsavedOps()).toHaveLength(1);
+  });
+
   it("our own save coming back from disk changes nothing", async () => {
     const core = new DeckEditsCore(reader({ [S1]: slide(box("2", 0, "a")) }), "h0");
     await core.ensure(S1);

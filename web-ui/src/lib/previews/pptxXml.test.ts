@@ -7,12 +7,15 @@ import {
   readXfrm,
   reorderSlides,
   scan,
+  scanTop,
+  isSpace,
   setText,
   setXfrm,
   slideOrder,
   decodeEntities,
   relTargets,
   slideIdList,
+  type XmlEl,
 } from "./pptxXml";
 
 const NS =
@@ -63,6 +66,100 @@ describe("scan", () => {
     expect(readXfrm(xml, "3")).toEqual({ x: 1, y: 2, cx: 3, cy: 4 });
     const moved = setXfrm(xml, "3", { x: 10, y: 2, cx: 3, cy: 4 });
     expect(diffSpan(xml, moved)).toMatchObject({ a: "", b: "0" });
+  });
+});
+
+/** An element as `scanTop` gives it: everything but the tree below. */
+function topShape(el: XmlEl): unknown {
+  const { children, parent, scope, ...own } = el;
+  void parent;
+  return { ...own, scope: [...scope], children: children.map((c) => topShape({ ...c, children: [] })) };
+}
+
+/** What `scan` gives for `xml`, cut to the root's children; or the error's class. */
+function viaScan(xml: string): unknown {
+  try {
+    return topShape(scan(xml));
+  } catch (e) {
+    return e instanceof PptxXmlError ? "refused" : e;
+  }
+}
+function viaTop(xml: string): unknown {
+  try {
+    const root = scanTop(xml);
+    for (const c of root.children) expect(c.children).toEqual([]);
+    return topShape(root);
+  } catch (e) {
+    return e instanceof PptxXmlError ? "refused" : e;
+  }
+}
+
+describe("scanTop", () => {
+  it("is scan's whitespace, code unit for code unit", () => {
+    for (let c = 0; c <= 0xffff; c++) {
+      if (isSpace(c) !== /\s/.test(String.fromCharCode(c))) throw new Error(`U+${c.toString(16)}`);
+    }
+  });
+
+  it("gives scan's root and its children, and nothing below them", () => {
+    expect(viaTop(SLIDE)).toEqual(viaScan(SLIDE));
+    const root = scanTop(SLIDE);
+    expect(root.children.map((c) => c.local)).toEqual(["cSld", "clrMapOvr"]);
+    expect(root.children[0]!.end).toBe(scan(SLIDE).children[0]!.end);
+  });
+
+  it("refuses whatever scan refuses, however deep", () => {
+    const bad = [
+      '<!DOCTYPE x [<!ENTITY e "x">]><a/>',
+      "<a><b></a></b>",
+      "<a><b><c></b></c></a>",
+      "<a><b><c>",
+      "<a><b><c x=1/></b></a>",
+      "<a><b><c x/></b></a>",
+      '<a><b><c x="1></b></a>',
+      "<a><b><c / ></b></a>",
+      "<a><b><c><!-- </c></b></a>",
+      "<a><b><c><![CDATA[ </c></b></a>",
+      "<a><b><c><? </c></b></a>",
+      "<a><b><></b></a>",
+      "<a><b></ b></a>",
+      "<a><b><c></c ></b></a>",
+      "<a><b><c>\u00a0</c\u3000></b></a>",
+      "<a><b><c></cc></b></a>",
+      "<a><b><cc></c></b></a>",
+      "<a/><b/>",
+      "<a><b><c x='>'/></b></a>",
+      '<a><b><c x=">" y = "2" /></b></a>',
+      "",
+      "<",
+      "<a><b><c",
+    ];
+    for (const xml of bad) expect(viaTop(xml), xml).toEqual(viaScan(xml));
+  });
+
+  it("agrees with scan on every corruption of a slide", () => {
+    // A small deterministic generator: every run sees the same parts.
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    const bits = ["<", ">", "/", '"', "'", "=", " ", "\u00a0", "<!--", "-->", "<![CDATA[", "]]>", "<?", "?>", "</a:p>", "<a:p>", "x", ""];
+    let refused = 0;
+    for (let k = 0; k < 3000; k++) {
+      let xml = SLIDE;
+      for (let m = 1 + rand(3); m > 0; m--) {
+        const at = rand(xml.length);
+        const cut = rand(4);
+        xml = xml.slice(0, at) + bits[rand(bits.length)]! + xml.slice(at + cut);
+      }
+      const want = viaScan(xml);
+      if (want === "refused") refused++;
+      expect(viaTop(xml), xml).toEqual(want);
+    }
+    // Both outcomes were exercised.
+    expect(refused).toBeGreaterThan(300);
+    expect(refused).toBeLessThan(2900);
   });
 });
 

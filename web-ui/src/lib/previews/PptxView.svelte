@@ -50,9 +50,11 @@
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
-  import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
-  import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
+  import { FileChangedError, RawReadError, TooLargeError } from "./rawBytes";
+  import { carryMedia, inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, mediaUnchanged, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { MediaUrls } from "./pptxMediaUrls";
+  import { ZipLimitError } from "./rangeZip";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
   import { syncName } from "./show/showSync";
@@ -60,7 +62,7 @@
   import ClickDots from "./show/ClickDots.svelte";
   import { copyTabToWindow } from "../plugins/platform";
   import type { TaggedSlide } from "./pptxTag";
-  import { drawSlide } from "./pptxDraw";
+  import { drawSlide, holdFonts } from "./pptxDraw";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
   import { playArrival, slidePalette, SlideTimings, StageMotion, ThumbMarks, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
@@ -80,7 +82,7 @@
   import { areaReference, itemAt, PX_TO_PT, slideItems, slideReference, snapBox, type SlideItem } from "./pptxRefs";
   import PptxEditLayer from "./PptxEditLayer.svelte";
   import { deckEdits } from "./pptxEditStore.svelte";
-  import { sha256Hex } from "./pptxPackage";
+  import { PACKAGE_EDIT_MAX, sha256Hex } from "./pptxPackage";
   import { slideOrder } from "./pptxXml";
   import {
     canOpenInOffice,
@@ -99,7 +101,6 @@
 
   let { path, visible = undefined }: Props = $props();
 
-  const MAX_PPTX_BYTES = 100 * 1024 * 1024;
   const THUMB_H = 62;
   const THUMB_GAP = 8;
   /** Rendered stage slides kept for instant paging back and forth. */
@@ -241,39 +242,66 @@
   /** The show or the presenter's view: builds step, hidden slides skip. */
   const inShow = $derived(show.mode !== "browse");
 
-  /** Blob URLs for the deck's media, shared by every slide render; revoked
-   *  when the next deck lands and when the view goes. */
-  const media = ownedObjectUrls();
-  let mediaUrls = media.cache();
+  /** Blob URLs for the deck's media, shared by every slide render under a
+   *  byte budget (`pptxMediaUrls.ts`); all revoked when the next deck lands
+   *  and when the view goes. */
+  let mediaUrls = new MediaUrls(() => 0);
+  $effect(() => () => mediaUrls.revokeAll());
 
-  function revokeMedia(): void {
-    media.revokeAll();
-    mediaUrls = media.cache();
+  /** The media of `d`, the version replacing `was`: the pictures it left
+   *  unchanged keep their bytes and URLs (`carryMedia`, `mediaUnchanged`:
+   *  same name, CRC-32, sizes and method), every other URL is revoked.
+   *  After `disposeAll`, so no draw of `was` still holds a URL. */
+  function nextMedia(was: Deck | null, d: Deck): void {
+    const sizeOf = (key: string) => mediaBytes(d, key);
+    if (was === null) {
+      mediaUrls.revokeAll();
+      mediaUrls = new MediaUrls(sizeOf);
+      return;
+    }
+    carryMedia(was, d);
+    mediaUrls = mediaUrls.next((key) => mediaUnchanged(was, d, key), sizeOf);
   }
 
-  async function readDeck(signal: AbortSignal): Promise<{ d: Deck; bytes: ArrayBuffer }> {
-    const bytes = await fetchRawBytes(path, MAX_PPTX_BYTES, signal);
+  /** A version read: the deck and what ends its reads (`life`: aborted when
+   *  the deck is replaced, dropped unseen, or the view goes). */
+  interface Version {
+    d: Deck;
+    life: AbortController;
+  }
+
+  /** The words a failed read shows. */
+  function readFailure(e: unknown): Error {
+    if (e instanceof ZipLimitError) return new TooLargeError(0, 0, `this deck is too large for this viewer: ${e.message}`);
+    if (e instanceof RawReadError) return e;
+    const msg = e instanceof Error ? e.message : "";
+    if (/limit exceeded/i.test(msg)) return new TooLargeError(0, 0, `this deck is past the viewer's safety limits (${msg.replace(/^.*limit exceeded:\s*/i, "")})`);
+    return new Error("this file couldn't be read as a PowerPoint deck (legacy .ppt files aren't supported)");
+  }
+
+  async function readDeck(signal: AbortSignal): Promise<Version> {
+    const life = new AbortController();
     let d: Deck;
     try {
-      d = await loadDeck(bytes, signal);
+      d = await readDeckAt(path, signal, life.signal);
     } catch (e) {
+      life.abort();
       if (signal.aborted) throw e;
-      const msg = e instanceof Error ? e.message : "";
-      throw new Error(
-        /limit exceeded/i.test(msg)
-          ? `this deck is past the viewer's safety limits (${msg.replace(/^.*limit exceeded:\s*/i, "")})`
-          : "this file couldn't be read as a PowerPoint deck (legacy .ppt files aren't supported)",
-      );
+      throw readFailure(e);
     }
-    if (d.presentation.slides.length === 0) throw new Error("this deck has no slides");
-    return { d, bytes };
+    if (d.presentation.slides.length === 0) {
+      life.abort();
+      throw new Error("this deck has no slides");
+    }
+    return { d, life };
   }
 
-  // Open, and re-read on disk versions. A whole-deck read is up to 100 MB
-  // fetched, unzipped and modelled, and an agent editing through the
-  // PowerPoint plugin writes the deck many times a turn: versions settle
-  // (`DISK_SETTLE_MS`) into one read of the last, and a parked tab reads
-  // nothing until it is shown again ("lazy").
+  // Open, and re-read on disk versions. A read is the package's directory
+  // and its XML (media are fetched by range as slides show them,
+  // `pptxDeck.ts`), and an agent editing through the PowerPoint plugin
+  // writes the deck many times a turn: versions settle (`DISK_SETTLE_MS`)
+  // into one read of the last, and a parked tab reads nothing until it is
+  // shown again ("lazy").
   const onScreen = paneVisibility(
     () => visible,
     () => slot,
@@ -281,7 +309,7 @@
   onDiskVersion(() => file.current, () => onScreen.pane, {
     // This window's own save: the stage already shows exactly what it wrote
     // (the edited slides were redrawn from it), so there's nothing to read —
-    // re-reading would refetch the whole deck and redraw every slide.
+    // re-reading would refetch the deck and redraw every slide.
     load: async (signal) => {
       const m = untrack(() => file.current?.mtime ?? null);
       if (untrack(() => deck !== null && edits.ready) && file.current?.isOwnWrite(m) === true) return null;
@@ -292,11 +320,13 @@
       // Mid-typing or mid-drag the drawn slide is being edited: take the new
       // version when that ends (the history rebases onto it then).
       if (holding) {
+        heldVersion?.got.life.abort();
         heldVersion = { got, still };
         return;
       }
       applyVersion(got, still);
     },
+    discard: (got) => got?.life.abort(),
     fail: (e) => {
       tooLarge = e instanceof TooLargeError;
       error = e instanceof Error ? e.message : "the deck could not be opened";
@@ -307,22 +337,35 @@
   });
 
   /** A disk version that landed while the slide was held. */
-  let heldVersion: { got: { d: Deck; bytes: ArrayBuffer }; still: () => boolean } | null = null;
+  let heldVersion: { got: Version; still: () => boolean } | null = null;
   $effect(() => {
     if (holding) return;
     const h = heldVersion;
     heldVersion = null;
-    if (h !== null && h.still()) untrack(() => applyVersion(h.got, h.still));
+    if (h === null) return;
+    if (h.still()) untrack(() => applyVersion(h.got, h.still));
+    else h.got.life.abort();
   });
 
-  function applyVersion({ d, bytes }: { d: Deck; bytes: ArrayBuffer }, still: () => boolean): void {
+  /** What ends the shown version's reads (its media, notes, an edit's read). */
+  let deckLife: AbortController | null = null;
+  $effect(() => () => {
+    deckLife?.abort();
+    heldVersion?.got.life.abort();
+  });
+
+  function applyVersion({ d, life }: Version, still: () => boolean): void {
       // A click or transition playing on the slides about to go lands first.
       stopPlaying();
+      // The old version's font hold ends before its draws go, so letting
+      // them go draws no keeper only for the presentation effect to drop it.
+      releaseFonts?.();
       disposeAll();
-      revokeMedia();
+      nextMedia(deck, d);
       clearMasks();
       clearPick();
-      lastBytes = bytes;
+      deckLife?.abort();
+      deckLife = life;
       drawn.clear();
       resetTimelines(d);
       palettes.clear();
@@ -338,7 +381,7 @@
       const want = pendingLanding;
       pendingLanding = null;
       if (want === null || !land(want)) show.relocate();
-      void loadNotes(bytes, d).then(
+      void loadNotes(d, life.signal).then(
         (any) => {
           if (still()) hasNotes = any;
         },
@@ -349,10 +392,19 @@
       // rebased, and the touched slides are drawn edited. Unsaved edits a
       // crash or reload left in the journal come back at once, not at the
       // next press of edit (the unsaved dot and the note show they're there).
-      if (edits.ready || editMode) void attachEdits(bytes, still);
+      // Only then is the whole file read: opening a deck reads none of it.
+      // A clean history out of edit mode has nothing to rebase or draw, so
+      // its read waits for the next press of edit (`historyStale`): an agent
+      // rewriting a large deck would otherwise cost a whole download per
+      // version.
+      if (editMode || edits.dirty || edits.conflicts.length > 0) void attachEdits(d, still);
+      else if (edits.ready) {
+        historyStale = true;
+        edits.superseded();
+      }
       else
         void edits.hasJournal().then((has) => {
-          if (has && still() && !disposed) void attachEdits(bytes, still);
+          if (has && still() && !disposed) void attachEdits(d, still);
         });
   }
 
@@ -367,30 +419,58 @@
   const w = $derived(deck?.presentation.width ?? 960);
   const h = $derived(deck?.presentation.height ?? 540);
 
+  // The version's embedded fonts stay registered while it is shown, however
+  // many of its draws come and go (`holdFonts`). By the presentation, not
+  // the deck: a reorder makes a new deck of the same presentation.
+  const presentation = $derived(deck?.presentation ?? null);
+  /** The shown version's font hold (`applyVersion` ends it early). */
+  let releaseFonts: (() => void) | null = null;
+  $effect(() => {
+    const p = presentation;
+    if (p === null) return;
+    const release = holdFonts(p);
+    releaseFonts = release;
+    return () => {
+      release();
+      if (releaseFonts === release) releaseFonts = null;
+    };
+  });
+
   // --- rendering ------------------------------------------------------------------
 
   /** Draw slide `i` (`pptxDraw.ts`: the one pipeline, sanitized). `tag`: a
-   *  stage slide, whose shapes builds act on. */
+   *  stage slide, whose shapes builds act on; any other draw (a thumbnail)
+   *  reads its pictures behind the stage's (`inBackground`). */
   function render(i: number, tag = false): SlideHandle | null {
     const d = deck;
     if (d === null) return null;
     if (d.presentation.slides[i] === undefined) return null;
-    const got = drawSlide(d.presentation, i, {
-      mediaUrlCache: mediaUrls,
-      tag,
-      onNodeError: () => (nodeErrors += 1),
-      onNavigate: (t) => {
-        navigatedAt = performance.now();
-        if (t.slideIndex !== undefined) go(t.slideIndex);
-        else if (t.url !== undefined) activateUrl(t.url);
-      },
-    });
+    const urls = mediaUrls.user();
+    const draw = () =>
+      drawSlide(d.presentation, i, {
+        mediaUrlCache: urls.cache,
+        tag,
+        onNodeError: () => (nodeErrors += 1),
+        onNavigate: (t) => {
+          navigatedAt = performance.now();
+          if (t.slideIndex !== undefined) go(t.slideIndex);
+          else if (t.url !== undefined) activateUrl(t.url);
+        },
+      });
+    const got = tag ? draw() : inBackground(d, draw);
     if (got === null) {
+      urls.release();
       nodeErrors += 1;
       return null;
     }
     if (got.tagged !== null) stageTags.set(got.handle.element, got.tagged);
-    return got.handle;
+    // Its pictures' URLs stay while the draw does; let go, they may be revoked.
+    const own = got.handle.dispose;
+    const dispose = (): void => {
+      own();
+      urls.release();
+    };
+    return { ...got.handle, dispose, [Symbol.dispose]: dispose };
   }
 
   /** Stage handles by slide index, most recently used last. */
@@ -839,8 +919,16 @@
   /** Bumped when a slide was redrawn from edited XML (the layer re-reads it). */
   let slideGen = $state(0);
   let editLayer = $state<{ key(e: KeyboardEvent): boolean | "typing" } | null>(null);
-  /** The version on screen, for a history's first attach. */
-  let lastBytes: ArrayBuffer | null = null;
+  /** The whole-file read an attach is waiting on (one at a time). */
+  let attachRead: AbortController | null = null;
+  /** The history was attached from a version before the one shown: it
+   *  is attached again before anything edits (`toggleEdit`). */
+  let historyStale = $state(false);
+  /** The history holds the version shown: what edits may act on. */
+  const historyReady = $derived(edits.ready && !historyStale);
+  /** Why the attach edit mode waits on failed (`retryAttach`): the bar
+   *  never stays on "getting ready…". */
+  let attachFailed = $state<string | null>(null);
   /** The XML each part's slide was last drawn from, where that isn't disk. */
   const drawn = new Map<string, string>();
   /** `presentation.xml`'s relationship ids → slide parts (slide order). */
@@ -858,14 +946,69 @@
     if (!inShow) untrack(clearMasks);
   });
 
-  async function attachEdits(bytes: ArrayBuffer, still: () => boolean): Promise<void> {
+  /**
+   * Hand the version on screen to the edit history: the whole file, read
+   * now and pinned to the version `d` was read from (its package's ETag and
+   * size), so the hash a save carries is the hash of the bytes the edits
+   * were made against. A version rewritten since it was read is skipped:
+   * the reload that follows attaches the new one.
+   */
+  async function attachEdits(d: Deck, still: () => boolean): Promise<void> {
+    attachRead?.abort();
+    attachFailed = null;
+    const ctl = (attachRead = new AbortController());
+    const life = deckLife?.signal;
+    const stop = () => ctl.abort();
+    life?.addEventListener("abort", stop, { once: true });
+    let bytes: ArrayBuffer;
+    try {
+      if (d.zip.size > PACKAGE_EDIT_MAX) {
+        attachRefused("this deck is too large to edit here");
+        return;
+      }
+      const got = await d.zip.whole(ctl.signal);
+      bytes = got.byteOffset === 0 && got.byteLength === got.buffer.byteLength ? (got.buffer as ArrayBuffer) : got.slice().buffer;
+    } catch (e) {
+      if (ctl.signal.aborted || !still() || disposed) return;
+      if (e instanceof FileChangedError) {
+        // The reload that follows attaches the new version; should it not
+        // come (a half-written file that doesn't open), edit mode says so.
+        if (!historyReady) attachFailed = "the deck changed on disk while it was read";
+      } else {
+        attachRefused(e instanceof Error ? e.message : "the deck could not be read to edit it");
+      }
+      return;
+    } finally {
+      life?.removeEventListener("abort", stop);
+      if (attachRead === ctl) attachRead = null;
+    }
+    if (!still() || disposed) return;
     const hash = await sha256Hex(bytes);
     if (!still() || disposed) return;
     await edits.attach(bytes, hash);
     if (!still() || disposed) return;
+    historyStale = false;
     await loadOrderParts();
     if (!still() || disposed) return;
     syncEdited();
+  }
+
+  /** The whole file couldn't be read to attach: a history waiting on it
+   *  (stale) shows why with a retry, any other takes the edit store's
+   *  refusal (read-only before a history exists, an error after). */
+  function attachRefused(reason: string): void {
+    if (historyStale) attachFailed = reason;
+    else edits.unreadable(reason);
+  }
+
+  /** Read the file as it is now and attach it again. */
+  async function retryAttach(): Promise<void> {
+    attachFailed = null;
+    // A newer version on disk is read by the version loop, whose apply
+    // attaches it while edit mode is on.
+    void file.current?.revalidate();
+    const d = deck;
+    if (d !== null) await attachEdits(d, () => deck?.zip === d.zip);
   }
 
   /** The slide list and its relationships, read once per version. */
@@ -1011,7 +1154,7 @@
   $effect(() => {
     // Also once the history attaches: entering edit mode starts the attach,
     // and the slide's part can only load after it.
-    if (!editMode || !edits.ready) return;
+    if (!editMode || !historyReady) return;
     const i = current;
     void deckGen;
     const d = untrack(() => deck);
@@ -1046,8 +1189,10 @@
     editMode = true;
     stageEl?.focus({ preventScroll: true });
     void checkLock();
-    const bytes = lastBytes;
-    if (bytes !== null) await attachEdits(bytes, () => lastBytes === bytes);
+    // The history follows every version once it exists; only the first
+    // press of edit (or one after a refusal) reads the whole file.
+    const d = deck;
+    if (d !== null && (!historyReady || edits.blocked !== null)) await attachEdits(d, () => deck?.zip === d.zip);
   }
 
   async function checkLock(): Promise<void> {
@@ -1136,7 +1281,7 @@
   });
 
   function onThumbDown(e: PointerEvent, i: number): void {
-    if (!editMode || e.button !== 0 || !edits.ready || relTargets === null) return;
+    if (!editMode || e.button !== 0 || !historyReady || relTargets === null) return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     thumbDrag = {
       from: i,
@@ -1724,14 +1869,14 @@
     const t = e.target as HTMLElement | null;
     if (t !== null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     const k = e.key.toLowerCase();
-    if (k === "s") {
-      e.preventDefault();
-      void saveEdits();
-    } else if (k === "z" || k === "y") {
-      e.preventDefault();
-      if (k === "y" || e.shiftKey) redoEdit();
-      else undoEdit();
-    }
+    if (k !== "s" && k !== "z" && k !== "y") return;
+    e.preventDefault();
+    // A history not yet on the version shown neither saves nor steps: it
+    // would act on the version before.
+    if (!historyReady) return;
+    if (k === "s") void saveEdits();
+    else if (k === "y" || e.shiftKey) redoEdit();
+    else undoEdit();
   }
 
   async function togglePresent(): Promise<void> {
@@ -1852,8 +1997,13 @@
       <span class="edit-tools" role="group" aria-label="editing">
         {#if edits.blocked !== null}
           <span class="bar-err" title={edits.blocked}>can't edit: {edits.blocked}</span>
-        {:else if !edits.ready}
-          <span class="status">getting ready…</span>
+        {:else if !historyReady}
+          {#if attachFailed !== null}
+            <span class="bar-err" title={attachFailed}>can't edit yet: {attachFailed}</span>
+            <button class="bbtn" onclick={() => void retryAttach()} title="read the deck again to edit it">retry</button>
+          {:else}
+            <span class="status">getting ready…</span>
+          {/if}
         {:else}
           {#if edits.error !== null}<span class="bar-err" title={edits.error}>{edits.error}</span>{/if}
           {#if layerNotice !== null}<span class="status" role="status">{layerNotice}</span>{/if}
@@ -2061,7 +2211,7 @@
           bind:this={slot}
         ></div>
         {#if show.mode === "browse"}
-          {#if editMode && edits.ready && edits.blocked === null && editSlide !== undefined}
+          {#if editMode && historyReady && edits.blocked === null && editSlide !== undefined}
             <PptxEditLayer
               bind:this={editLayer}
               {edits}
