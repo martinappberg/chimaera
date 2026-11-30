@@ -553,9 +553,9 @@ which the free plans still have. Once available, the host's account-specific cat
   context at start and resume and again after a compaction or a `/clear`, active plugins'
   SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
   (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. SessionStart sets
-  no attention state: it fires for idle sessions. Nor does the typeless `SubagentStop` a
-  compaction fires (Claude runs it as a subagent of its own), so an idle terminal stays idle
-  through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
+  no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
+  one (Claude runs it as a subagent of its own), and a background subagent's can come after the
+  session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
   158 ms at a first start (beside Claude's own startup work), 20 ms at `/compact`, about 10 ms
   warm, and showed no error in the terminal. The session's files live in a private runtime folder
   (`agents::ensure_agents_dir`) and are removed when the session ends (`recents::retire`); a view

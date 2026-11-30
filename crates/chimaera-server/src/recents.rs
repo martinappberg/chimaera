@@ -425,9 +425,11 @@ fn retire_inner(
     // config, scripts, the key's header): runtime tmp a scrub would get,
     // but one daemon can run hundreds of sessions between scrubs. No
     // successor needs them: a view switch, rewind or parking never comes
-    // through here, and a Recents reopen is a new session id.
+    // through here, a Recents reopen is a new session id, and the one reuse
+    // of an id, a restart's resurrection, follows a stop that retires
+    // nothing (and writes its files again).
     crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
-    crate::agents::remove_session_files_later(state.runtime_dir(), session_id);
+    crate::agents::remove_session_files_later(state.runtime_dir_later(), session_id);
 
     // A dead Mastermind must not stay bound (the dock would show a ghost),
     // and it never lands in Recents: it is the observer, not a roster

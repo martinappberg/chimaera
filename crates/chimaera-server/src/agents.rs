@@ -191,16 +191,21 @@ pub(crate) fn remove_session_files(runtime: &std::path::Path, session_id: &str) 
     }
 }
 
-/// [`remove_session_files`] off the reactor when one is running (eight
-/// unlinks; a stalled NFS-backed runtime folder must not hold a worker),
-/// inline otherwise.
-pub(crate) fn remove_session_files_later(runtime: PathBuf, session_id: &str) {
+/// [`remove_session_files`] off the reactor when one is running (the runtime
+/// folder's resolution and eight unlinks; a stalled NFS-backed runtime
+/// folder must not hold a worker), inline otherwise. `runtime` is
+/// `AppState::runtime_dir_later`.
+pub(crate) fn remove_session_files_later(
+    runtime: impl FnOnce() -> PathBuf + Send + 'static,
+    session_id: &str,
+) {
     let id = session_id.to_string();
+    let remove = move || remove_session_files(&runtime(), &id);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            handle.spawn_blocking(move || remove_session_files(&runtime, &id));
+            handle.spawn_blocking(remove);
         }
-        Err(_) => remove_session_files(&runtime, &id),
+        Err(_) => remove(),
     }
 }
 

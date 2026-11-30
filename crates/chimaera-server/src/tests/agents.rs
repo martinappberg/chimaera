@@ -2330,7 +2330,8 @@ async fn agent_events_state_transitions() {
         (serde_json::json!({"hook_event_name": "Stop"}), "finished"),
         // A `/compact` on the idle session (captured, claude 2.1.332): its
         // compaction fork's typeless SubagentStop, then the `compact`
-        // SessionStart, and no Stop. The session stays finished.
+        // SessionStart, and no Stop. The session stays finished, as it does
+        // for a background subagent's stop after the Stop.
         (
             serde_json::json!({
                 "hook_event_name": "SubagentStop",
@@ -2343,6 +2344,14 @@ async fn agent_events_state_transitions() {
         ),
         (
             serde_json::json!({"hook_event_name": "SessionStart", "source": "compact"}),
+            "finished",
+        ),
+        (
+            serde_json::json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": "a7a00b4632c568637",
+                "agent_type": "general-purpose",
+            }),
             "finished",
         ),
         (
