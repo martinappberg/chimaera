@@ -15,6 +15,55 @@ export function recentGroups(entries: readonly TimelineEntry[], badStatus?: BadS
   return groupTimeline(entries, badStatus).slice(0, max);
 }
 
+/** One Recent line: groups whose headline reads the same, folded. */
+export interface RecentRow {
+  /** Unique render key (the newest group's key). */
+  key: string;
+  /** The newest group of the fold (its age, its session). */
+  group: TimelineGroup;
+  headline: string;
+  /** Groups folded into this row (1 = a plain row). */
+  count: number;
+  /** The highest seq in the fold: newer than the last look → the "new" dot. */
+  seq: number;
+  bad: boolean;
+}
+
+/**
+ * The newest `max` Recent lines, after folding groups of the same kind,
+ * outcome and headline into one — a daemon restart gives every resumed chat
+ * the same pick-up prompt, and four identical lines would push the real
+ * news out. Bad news never folds into good (the outcome is part of the
+ * key). Newest first, by each fold's newest group.
+ */
+export function recentRows(
+  entries: readonly TimelineEntry[],
+  nameOf: (sid: string) => string | undefined,
+  badStatus?: BadStatus,
+  max = RECENT_MAX,
+): RecentRow[] {
+  const rows = new Map<string, RecentRow>();
+  for (const g of groupTimeline(entries, badStatus)) {
+    const headline = groupHeadline(g, nameOf);
+    const key = `${g.kind}\u0000${g.bad ? 1 : 0}\u0000${headline}`;
+    const row = rows.get(key);
+    if (row === undefined) {
+      if (rows.size >= max) continue;
+      rows.set(key, { key: g.key, group: g, headline, count: 1, seq: g.seq, bad: g.bad });
+    } else {
+      row.count += 1;
+      row.seq = Math.max(row.seq, g.seq);
+    }
+  }
+  return [...rows.values()];
+}
+
+/** "· 3 chats" after a folded headline; "" for a plain row. */
+export function foldCountLabel(row: RecentRow): string {
+  if (row.count <= 1) return "";
+  return row.group.kind === "episode" ? `${row.count} chats` : `${row.count} times`;
+}
+
 /** One line for a group. `nameOf` gives a session's current name. */
 export function groupHeadline(g: TimelineGroup, nameOf: (sid: string) => string | undefined): string {
   const e = g.first;

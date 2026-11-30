@@ -690,7 +690,7 @@ pub(crate) fn snapshot_for_tests(state: &AppState) -> (Vec<LedgerEntry>, HashMap
 }
 
 fn snapshot_with_pending(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
-    forget_unbound_dormant(state);
+    forget_unbound_dormant(state, None);
     let (pending, dormant) = {
         let ledger = crate::lock(&state.ledger);
         (ledger.pending.clone(), ledger.dormant.clone())
@@ -1100,7 +1100,7 @@ fn park_live(state: &Arc<AppState>) {
 /// setting that went off meanwhile parks it again. Caller holds
 /// [`SWITCHING`].
 async fn wake_dormant(state: &Arc<AppState>) {
-    forget_unbound_dormant(state);
+    forget_unbound_dormant(state, None);
     let dormant = crate::lock(&state.ledger).dormant.clone();
     for entry in dormant {
         if stopping(state) || !crate::workspaces::mastermind_enabled(state) {
@@ -1151,20 +1151,25 @@ fn bound_as_mastermind(workspace: &crate::workspaces::Workspace, sid: &str) -> b
 /// Drop every dormant entry whose workspace no longer binds it (re-bound,
 /// unbound or removed): at the next boot it would otherwise respawn as an
 /// ordinary visible chat. Called on every ledger write, by the binding
-/// routes and by workspace removal.
-pub(crate) fn forget_unbound_dormant(state: &AppState) {
+/// routes and by workspace removal. A workspace with a binding change in
+/// flight (`mastermind_switching`: a PUT spawning its successor, which may
+/// still roll back) keeps its entry, unless it is `settled`, the workspace
+/// whose change the caller itself has just completed.
+pub(crate) fn forget_unbound_dormant(state: &AppState, settled: Option<&str>) {
     let dormant = crate::lock(&state.ledger).dormant.clone();
     if dormant.is_empty() {
         return;
     }
+    let in_flight = crate::lock(&state.mastermind_switching).clone();
     let keep: std::collections::HashSet<String> = {
         let workspaces = crate::lock(&state.workspaces);
         dormant
             .iter()
             .filter(|e| {
-                workspaces
-                    .get(&e.workspace_id)
-                    .is_some_and(|w| bound_as_mastermind(&w, &e.id))
+                (in_flight.contains(&e.workspace_id) && settled != Some(e.workspace_id.as_str()))
+                    || workspaces
+                        .get(&e.workspace_id)
+                        .is_some_and(|w| bound_as_mastermind(&w, &e.id))
             })
             .map(|e| e.id.clone())
             .collect()

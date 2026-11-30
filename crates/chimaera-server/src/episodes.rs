@@ -1214,12 +1214,12 @@ fn in_machine_folder(rel: &Path) -> bool {
 /// its `.venv/x.png` is not, while `<root>/.claude/…` from a chat at the
 /// root stays out. Named workspace-relative under the root, absolute
 /// otherwise — as the episode's `files` are (`relative_to`).
-fn place_output(path: &Path, root: &Path, cwd: &Path) -> Option<String> {
+fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> {
     if kept_by_machinery(&path.to_string_lossy()) {
         return None;
     }
-    let base = [root, cwd]
-        .into_iter()
+    let base = std::iter::once(root)
+        .chain(cwd)
         .filter(|base| path.starts_with(base))
         .max_by_key(|base| base.components().count())?;
     let rel = path.strip_prefix(base).ok()?;
@@ -1230,6 +1230,28 @@ fn place_output(path: &Path, root: &Path, cwd: &Path) -> Option<String> {
         Ok(under_root) => under_root.to_string_lossy().into_owned(),
         Err(_) => path.to_string_lossy().into_owned(),
     })
+}
+
+/// The session's folder as a second base for [`place_output`]: when it is
+/// the workspace root or under it, or a folder that is neither a
+/// filesystem root nor the home directory or one of its ancestors (a
+/// managed worktree elsewhere). A chat started at `/` or `~` would
+/// otherwise make the whole machine, or the whole home, an output base.
+fn cwd_base<'a>(root: &Path, cwd: &'a Path, home: Option<&Path>) -> Option<&'a Path> {
+    if cwd.starts_with(root) {
+        return Some(cwd);
+    }
+    if cwd.parent().is_none() || home.is_some_and(|home| home.starts_with(cwd)) {
+        return None;
+    }
+    Some(cwd)
+}
+
+/// The user's home directory, as the environment names it.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Where a candidate points, lexically: absolute as written, else under
@@ -1288,7 +1310,9 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
         let Some(abs) = candidate_path(written, &job.cwd) else {
             continue;
         };
-        let Some(rel) = place_output(&abs, &job.root, &job.cwd) else {
+        let home = home_dir();
+        let cwd = cwd_base(&job.root, &job.cwd, home.as_deref());
+        let Some(rel) = place_output(&abs, &job.root, cwd) else {
             continue;
         };
         if !out.contains(&rel) {
@@ -1308,6 +1332,8 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
 fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
     let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
     let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
+    let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out = Vec::new();
     for (written, edit) in &job.candidates {
@@ -1326,7 +1352,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
         let Ok(real) = std::fs::canonicalize(&abs) else {
             continue;
         };
-        let Some(rel) = place_output(&real, &real_root, &real_cwd) else {
+        let Some(rel) = place_output(&real, &real_root, cwd_base) else {
             continue;
         };
         if !edit {
@@ -1760,6 +1786,45 @@ mod tests {
         .await
         .is_empty());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The session's folder adds a base only when it is under the root or
+    /// a folder short of home and the filesystem root: a chat at `/` or at
+    /// the home directory (or an ancestor of it) lists nothing outside the
+    /// workspace.
+    #[test]
+    fn a_broad_session_folder_adds_no_base() {
+        let root = Path::new("/home/u/proj");
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(
+            cwd_base(root, Path::new("/home/u/proj/wt"), home),
+            Some(Path::new("/home/u/proj/wt"))
+        );
+        assert_eq!(
+            cwd_base(root, Path::new("/scratch/wt/proj-feat"), home),
+            Some(Path::new("/scratch/wt/proj-feat"))
+        );
+        for broad in ["/", "/home/u", "/home"] {
+            assert_eq!(cwd_base(root, Path::new(broad), home), None, "{broad}");
+        }
+        // Placed with it: nothing outside the root comes in.
+        let out = Path::new("/home/u/Downloads/plot.png");
+        assert_eq!(
+            place_output(out, root, cwd_base(root, Path::new("/home/u"), home)),
+            None
+        );
+        assert_eq!(
+            place_output(out, root, cwd_base(root, Path::new("/"), home)),
+            None
+        );
+        assert_eq!(
+            place_output(
+                Path::new("/home/u/proj/figs/a.png"),
+                root,
+                cwd_base(root, Path::new("/"), home)
+            ),
+            Some("figs/a.png".to_string())
+        );
     }
 
     /// `outputs` rides an episode's evidence only when there are some.

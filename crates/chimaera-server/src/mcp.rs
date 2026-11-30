@@ -1275,13 +1275,17 @@ pub(crate) fn forget_open_items(agent_id: &str) {
 
 /// Unicode format characters that change how a line reads without showing:
 /// the bidi embeddings, overrides and isolates, the Arabic letter mark, and
-/// the zero-width and invisible-operator characters (plus the BOM).
+/// the zero-width space and the direction marks, the word joiner and
+/// invisible operators (plus the BOM). The zero-width (non-)joiners
+/// U+200C/U+200D are kept: Persian, Indic scripts and emoji need them.
 fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{202A}'..='\u{202E}'
         | '\u{2066}'..='\u{2069}'
         | '\u{061C}'
-        | '\u{200B}'..='\u{200F}'
+        | '\u{200B}'
+        | '\u{200E}'
+        | '\u{200F}'
         | '\u{2060}'..='\u{2064}'
         | '\u{FEFF}')
 }
@@ -3255,6 +3259,12 @@ mod tests {
         }
         let ok = item("because", "it\u{200B} is\u{2066} fine\u{2069}").unwrap();
         assert_eq!(ok.because, "it is fine");
+        // The joiners some scripts and emoji need pass through unchanged.
+        let persian = "می\u{200C}خواهم";
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(item("pick", persian).unwrap().pick, persian);
+        assert_eq!(item("question", family).unwrap().question, family);
+        assert_eq!(item("why", family).unwrap().why, family);
         // 120 characters of a two-byte letter fit the question's cap.
         assert!(item("question", &"é".repeat(120)).is_ok());
         assert!(item("question", &"é".repeat(121)).is_err());

@@ -223,9 +223,13 @@ is not moved to the background: its result may be what the next step needs.
   `workspace_agents` / `message_agent` descriptions do not name a Mastermind; `to: "mastermind"`
   is refused with `this workspace has no Mastermind: message an agent by its id, or
   "everyone"`; a bound Mastermind is not listed and is never delivered to or woken; the
-  Mastermind tier's tools are unknown tools. The binding, the routes and the wire fields stay, so
-  switching it on restores the Mastermind (the dormant session respawns,
-  [dashboard.md](dashboard.md#the-mastermind-panel)).
+  Mastermind tier's tools are unknown tools. A bound Mastermind is not running while the setting is
+  off: it is not respawned at boot, switching the setting off stops a live one, and appointing
+  one is refused (409, "turn it on in Settings first"). The binding,
+  the routes and the wire fields stay, so switching it on restores the Mastermind: the dormant
+  session respawns, and a switch landing during boot or a spawn still ends as the setting says
+  ([dashboard.md](dashboard.md#the-mastermind-panel)). The Mastermind needs this feature on as
+  well; its setting says so.
 
 ## The switch
 

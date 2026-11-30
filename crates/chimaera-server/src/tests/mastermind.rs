@@ -1367,3 +1367,84 @@ async fn a_dormant_mastermind_goes_with_its_binding() {
     assert!(!entries.iter().any(|e| e.id == sid), "{entries:?}");
     assert!(ledger::dormant_ids(&state).is_empty());
 }
+
+/// With the Mastermind off, appointing one is refused before anything is
+/// touched (it would run hidden with nothing to park it); unbinding stays
+/// open.
+#[tokio::test]
+async fn appointing_a_mastermind_is_refused_while_it_is_off() {
+    let sid = "s-mm-refused";
+    let (state, ws, boot) = bound_mastermind_boot("mm-refused", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let (status, body) = put_mastermind(
+        &state,
+        &ws,
+        serde_json::json!({"agent": "claude", "mode": "ask"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("switched off (mastermind.enabled)"),
+        "{body}"
+    );
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        sid
+    );
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    assert_eq!(state.chat.list().len(), 0, "nothing spawned");
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/workspaces/{ws}/mastermind"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(ledger::dormant_ids(&state).is_empty());
+}
+
+/// While a re-PUT is in flight (the binding names a successor whose spawn
+/// may still fail), ledger writes keep the previous binding's dormant
+/// record, so the rollback finds it; only the route that completes the
+/// change drops it.
+#[tokio::test]
+async fn a_rebind_in_flight_keeps_the_old_dormant_record() {
+    let sid = "s-mm-inflight";
+    let (state, ws, boot) = bound_mastermind_boot("mm-inflight", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let rebind = |to: &str| {
+        lock(&state.workspaces)
+            .set_mastermind(
+                &ws,
+                Some(crate::workspaces::MastermindCfg {
+                    session_id: to.to_string(),
+                    mode: crate::workspaces::MastermindMode::Ask,
+                    agent: "claude".to_string(),
+                }),
+            )
+            .unwrap();
+    };
+    // The PUT's guard is held and the binding names the successor.
+    lock(&state.mastermind_switching).insert(ws.clone());
+    rebind("s-successor");
+    let (entries, _) = ledger::snapshot_for_tests(&state);
+    assert!(entries.iter().any(|e| e.id == sid), "{entries:?}");
+    // The spawn failed: the binding rolls back, the record is still there.
+    rebind(sid);
+    lock(&state.mastermind_switching).remove(&ws);
+    let (entries, _) = ledger::snapshot_for_tests(&state);
+    assert!(entries.iter().any(|e| e.id == sid), "{entries:?}");
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    // A change the caller completes (its guard still held) drops it.
+    lock(&state.mastermind_switching).insert(ws.clone());
+    rebind("s-successor");
+    ledger::forget_unbound_dormant(&state, Some(&ws));
+    lock(&state.mastermind_switching).remove(&ws);
+    assert!(ledger::dormant_ids(&state).is_empty());
+}

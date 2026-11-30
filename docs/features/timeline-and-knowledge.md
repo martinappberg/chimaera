@@ -84,20 +84,28 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     *good* snapshots can say a job ended). It refreshes squeue itself only while a live job is
     attributed to some workspace and no fresher snapshot is cached — a laptop does no work. A
     job is stamped when the daemon notices, and only jobs seen live earlier can be noticed.
-  - **Outputs** (`evidence.outputs`, `episodes.rs` `confirm_outputs`; detail in the
-    [server reference](../../crates/chimaera-server/REFERENCE.md#episodesrs)): at most 12
-    workspace-relative paths (`timeline::OUTPUTS_MAX`), in the order the turn produced them, of
-    files a person looks at or opens — figures, HTML reports, PDFs, tables, notebooks, documents —
-    by the chat gallery's rules (`web-ui/src/lib/chat/artifacts.ts`). Candidates are the turn's
-    edit-tool files with such an extension and the paths its command lines, command output and
-    final prose mention (at most 48). A candidate counts only when it is a file whose real path is
-    under the workspace's real root (a symlink out of the workspace is left out), outside hidden
-    folders, `node_modules`, the plugin output cache and an agent CLI's `tool-results`, and — for a
-    mention — modified inside the turn (± 3 s, the "Written this turn" rule). The check is one
-    stat batch per workspace at a time on the blocking pool, within 5 s; without a batch (catching
-    up, no start stamp, past the budget, or the previous batch still out) only the edit files
-    count, checked by path alone. A claude TUI (hooks) turn records its edit files only. The field
-    is additive and absent when empty.
+  - **Outputs** (`evidence.outputs`, `episodes.rs` `confirm_outputs` and `place_output`; detail
+    in the [server reference](../../crates/chimaera-server/REFERENCE.md#episodesrs)): at most 12
+    paths (`timeline::OUTPUTS_MAX`), in the order the turn produced them, of files a person looks
+    at or opens — figures, HTML reports, PDFs, tables, notebooks, documents — by the chat
+    gallery's rules (`web-ui/src/lib/chat/artifacts.ts`). Candidates are the turn's edit-tool
+    files with such an extension and the paths its command lines, command output and final prose
+    mention (at most 48). A candidate counts only when it is a file whose real path is under the
+    workspace's real root **or** under the real folder the chat works in (a worktree, under the
+    root's `.claude/worktrees/` or a managed one outside the root). That folder is a second base
+    only when it is the root or under it, or else neither a filesystem root nor the home directory
+    or one of its ancestors (`cwd_base`): a chat started at `/` or `~` does not make the machine or
+    the home an output base. A symlink out of both bases is left out. Hidden folders and `node_modules` are judged on the path relative to the deepest of those
+    two bases that holds it, so a worktree's own `figs/a.png` counts and its `.venv/x.png` does
+    not, while the root's own `.claude/…` stays out for a chat at the root. The plugin output cache
+    and an agent CLI's `tool-results` never count. A mention must also have been modified inside
+    the turn (± 3 s, the "Written this turn" rule). A path under the root is stored
+    workspace-relative, any other path absolute, as `evidence.files` is; the client makes both
+    absolute with `evidencePath` (`workspace/timeline.svelte.ts`). The check is one stat batch per
+    workspace at a time on the blocking pool, within 5 s; without a batch (catching up, no start
+    stamp, past the budget, or the previous batch still out) only the edit files count, checked by
+    path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
+    absent when empty.
   - **Status: partial.** Hook-less TUIs (codex TUI, other output-only agents) write no episodes
     — the `output` tier is declared but nothing records it. PTY sessions that crash write no
     `session` entry (chat crashes only).
