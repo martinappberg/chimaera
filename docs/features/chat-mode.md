@@ -795,7 +795,7 @@ unused week reads 0%); an
   folds away when the agent moves on without changing it; a new plan replaces it. The heading toggles
   the list at any time. Completion ticks and fold motion respect visibility and reduced motion.
   The workspace dashboard's Running section shows each chat's progress as `done/total` and the step in
-  progress, from the session row's `plan` (`{done, total, current?}`, `null` without a plan; folded in
+  progress, from the session row's `plan` (`{done, total, current?, next?}`, `null` without a plan; folded in
   `ChatInfo.plan`, cleared on exit, seeded again on a resume). **A subagent's task list is its own**: its `Task*` calls never reach the parent stream, so
   they cannot appear in the parent's plan (verified live) — the subagent surfaces as its Agent row
   and tray entry instead. Where the two connect is `owner`: a task claimed by a teammate shows

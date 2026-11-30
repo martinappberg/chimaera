@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "../workspace/sessions";
-import { foldLabel, foldRunning, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+import { cardFooter, cardSteps, foldLabel, foldRunning, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
 function s(over: Partial<Session>): Session {
   return {
@@ -137,5 +137,42 @@ describe("foldRunning", () => {
   it("shows all when expanded or within the limit", () => {
     expect(foldRunning(agents, busy, true)).toEqual({ shown: agents, hidden: 0 });
     expect(foldRunning([1, 2, 3], () => false, false)).toEqual({ shown: [1, 2, 3], hidden: 0 });
+  });
+});
+
+describe("cardSteps", () => {
+  const now = 1_000_000;
+  it("lists done, the step in progress with what it is doing, the next one and the rest", () => {
+    const a = s({ now_line: "editing qc.py", ui: "term", plan: { done: 3, total: 7, current: "Rerun batch 2", next: "Check the size factors" } });
+    const steps = cardSteps(a, runningPhrase(a, now));
+    expect(steps).toMatchObject({ done: 3, current: "Rerun batch 2", next: "Check the size factors", more: 2, aside: null });
+    // The phrase for a working chat with a step IS the step: nothing beside it.
+    const chat = s({ plan: { done: 3, total: 7, current: "Rerun batch 2" } });
+    expect(cardSteps(chat, runningPhrase(chat, now)).doing).toBeNull();
+  });
+  it("puts a state phrase beside the step, or on its own line without one", () => {
+    const waiting = s({ agent_state: "idle_prompt", plan: { done: 1, total: 3, current: "Pick a build" } });
+    expect(cardSteps(waiting, runningPhrase(waiting, now)).doing?.text).toBe("waiting on you");
+    const bare = s({ agent_state: "idle_prompt" });
+    expect(cardSteps(bare, runningPhrase(bare, now))).toMatchObject({ current: null, aside: { text: "waiting on you" }, more: 0, done: 0 });
+  });
+  it("is empty for an idle chat without a plan", () => {
+    const idle = s({ agent_state: "finished" });
+    expect(cardSteps(idle, runningPhrase(idle, now))).toEqual({ done: 0, current: null, doing: null, next: null, more: 0, aside: null });
+  });
+});
+
+describe("cardFooter", () => {
+  it("says files changed and the branch, or nothing", () => {
+    expect(cardFooter(s({ files_touched: ["/w/a", "/w/b", "/w/c"], git: { repo: "/w", worktree: "/w", branch: "fix/norm", detached: false, head: null } }))).toBe(
+      "3 files changed · fix/norm",
+    );
+    expect(cardFooter(s({ files_touched: ["/w/a"] }))).toBe("1 file changed");
+    expect(cardFooter(s({}))).toBeNull();
+  });
+  it("says the branch alone only when it is not the workspace's own", () => {
+    const git = (branch: string) => ({ repo: "/w", worktree: "/w", branch, detached: false, head: null });
+    expect(cardFooter(s({ git: git("main") }), "main")).toBeNull();
+    expect(cardFooter(s({ git: git("fix/norm") }), "main")).toBe("fix/norm");
   });
 });

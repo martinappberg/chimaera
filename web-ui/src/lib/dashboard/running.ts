@@ -5,7 +5,7 @@
  * (`scheduledWake`, `isBusy`, the agent states), never a state of our own. Unit-tested in running.test.ts.
  */
 import { shortDuration, untilLabel } from "../chat/ahead";
-import { isBusy, isMastermind, scheduledWake, type Session } from "../workspace/sessions";
+import { branchLabel, isBusy, isMastermind, scheduledWake, type Session } from "../workspace/sessions";
 import type { ComputeJob } from "../workspace/compute";
 import { parseSlurmTimeLeft } from "../workspace/compute";
 
@@ -114,6 +114,54 @@ export function runningPhrase(s: Session, nowMs: number): Phrase | null {
   const said = s.now_line ?? s.status_detail;
   if (said != null && said !== "") return { text: said, tone: "muted", markdown: true };
   return null;
+}
+
+/**
+ * A card's mini task list, drawn with the Tasks card's marks: how many are
+ * done, the step in progress (with what the agent is doing right now beside
+ * it, when that says more than the step), the next step, and how many
+ * remain past those. Without a step in progress the phrase stands on its
+ * own line (`aside`). Everything null/0 → the card is one line.
+ */
+export interface CardSteps {
+  done: number;
+  current: string | null;
+  /** Beside the step in progress. */
+  doing: Phrase | null;
+  next: string | null;
+  more: number;
+  /** The phrase on its own line, when there is no step in progress. */
+  aside: Phrase | null;
+}
+
+export function cardSteps(s: Session, phrase: Phrase | null): CardSteps {
+  const plan = s.plan != null && s.plan.total > 0 ? s.plan : null;
+  const current = plan !== null && typeof plan.current === "string" && plan.current !== "" ? plan.current : null;
+  const next = plan !== null && typeof plan.next === "string" && plan.next !== "" ? plan.next : null;
+  const done = plan !== null ? Math.max(0, Math.min(plan.done, plan.total)) : 0;
+  const more = plan !== null ? Math.max(0, plan.total - done - (current !== null ? 1 : 0) - (next !== null ? 1 : 0)) : 0;
+  const differs = phrase !== null && phrase.text !== current;
+  return {
+    done,
+    current,
+    doing: current !== null && differs ? phrase : null,
+    next,
+    more,
+    aside: current === null ? phrase : null,
+  };
+}
+
+/** The card's footer, when it has something true to say: "3 files changed ·
+ *  fix/normalization" from the row's written files and its branch. The
+ *  branch alone is news only when it is not the workspace's own checkout
+ *  (`wsBranch`) — a chat in a worktree; every card saying "main" is not. */
+export function cardFooter(s: Session, wsBranch: string | null = null): string | null {
+  const n = s.files_touched?.length ?? 0;
+  const branch = s.git != null ? branchLabel(s.git) : null;
+  const parts: string[] = [];
+  if (n > 0) parts.push(`${n} file${n === 1 ? "" : "s"} changed`);
+  if (branch !== null && (n > 0 || branch !== wsBranch)) parts.push(branch);
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 /** Running Slurm jobs, as the store has them. */

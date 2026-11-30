@@ -1,14 +1,19 @@
 <script lang="ts">
   /**
-   * One Outputs tile: the file's own compact viewer (`shared/embed/
-   * EmbedCard`, no chrome) in a fixed-height body, the file name, and one
-   * meta line — the producing chat, the age, an accent dot when newer than
-   * the viewer's last look, a pin when kept. Keep and Remove sit over the
-   * body's corner and appear on hover or keyboard focus by `visibility`
-   * (never a layout shift); on touch they always show.
+   * One Outputs tile, a media card: the file's own compact viewer
+   * (`shared/embed/EmbedCard`, no chrome, `thumbnail`) flush with the
+   * card's top and sides at one 4:3 shape (the lead tile fills its 2×2
+   * area), then a caption — the file name, and one muted line: the
+   * producing chat, the age, an accent dot when newer than the viewer's last
+   * look, a pin when kept. Pictures sit contained on the card's own tone;
+   * a PDF page is as wide as the tile, top-aligned; tables clip; markdown,
+   * code and notebooks are laid out at twice the width and drawn at half
+   * size, a page thumbnail; clipped documents fade out at the bottom. Keep
+   * and Remove sit over the preview's corner on hover or keyboard focus by
+   * `visibility` (never a layout shift); on touch they always show.
    */
   import EmbedCard from "../shared/embed/EmbedCard.svelte";
-  import type { TargetResult } from "../shared/embed/embed";
+  import { embedKind, type TargetResult } from "../shared/embed/embed";
   import { outputName, type OutputTile } from "./outputs";
   import { shortAge } from "./recent";
 
@@ -31,6 +36,14 @@
   let { tile, abs, info, source, fresh, now, big, onOpen, onKeep, onRemove }: Props = $props();
 
   const name = $derived(outputName(tile.path));
+  const kind = $derived(embedKind({ path: abs, kind: "file" }));
+  /** Drawn at twice the width and half the size: a page, not a crop. (An
+   *  HTML page scales itself — `HtmlBody`'s thumbnail.) */
+  const scaled = $derived(kind === "markdown" || kind === "code" || kind === "notebook");
+  /** Clipped at the bottom: ends in a short fade to the card's tone. */
+  const fades = $derived(
+    scaled || kind === "html" || kind === "pdf" || kind === "table" || kind === "xlsx",
+  );
   const meta = $derived([source, tile.ts !== null ? shortAge(tile.ts, now) : null].filter((x): x is string => x !== null && x !== ""));
 </script>
 
@@ -41,18 +54,23 @@
 {/snippet}
 
 <div class="tile" class:big>
-  <!-- A glance, not a viewer: the whole body opens the file (the name button
-       is the keyboard path), and the viewer inside takes no pointer input, so
-       a table, a page or a note never scrolls or swallows the click. -->
+  <!-- A glance, not a viewer: the whole preview opens the file (the name
+       button is the keyboard path), and the viewer inside takes no pointer
+       input, so a table, a page or a note never scrolls or swallows the
+       click. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="body" onclick={onOpen}>
-    <EmbedCard path={abs} {info} compact thumbnail chrome={false} onOpen={() => onOpen()} />
+  <div class="preview k-{kind}" class:fades onclick={onOpen}>
+    <div class="view" class:scaled>
+      <EmbedCard path={abs} {info} compact thumbnail chrome={false} onOpen={() => onOpen()} />
+    </div>
   </div>
-  <button class="name" title="open {tile.path} in a pane" onclick={onOpen}>{name}</button>
-  <div class="meta">
-    {#if meta.length > 0}<span class="what">{meta.join(" · ")}</span>{/if}
-    {#if fresh}<span class="new" title="new since you last looked"></span>{/if}
-    {#if tile.kept}<span class="kept" title="kept on the dashboard">{@render pin(11)}</span>{/if}
+  <div class="caption">
+    <button class="name" title="open {tile.path} in a pane" onclick={onOpen}>{name}</button>
+    <div class="meta">
+      {#if meta.length > 0}<span class="what">{meta.join(" · ")}</span>{/if}
+      {#if fresh}<span class="new" title="new since you last looked"></span>{/if}
+      {#if tile.kept}<span class="kept" title="kept on the dashboard">{@render pin(11)}</span>{/if}
+    </div>
   </div>
   <div class="acts">
     <button
@@ -76,50 +94,176 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 6px;
     min-width: 0;
-    padding: 8px 8px 9px;
     border: 1px solid var(--edge);
     border-radius: 8px;
     background: var(--overlay-bg);
+    overflow: hidden;
+    transition: border-color 0.12s ease;
+  }
+  .tile:hover,
+  .tile:focus-within {
+    border-color: color-mix(in srgb, var(--fg) 22%, var(--edge));
   }
   .tile.big {
     grid-column: span 2;
     grid-row: span 2;
   }
-  /* One height for every small tile: the tallest compact viewer whole —
-     a table's tile (shared/embed/TableBody: a header and six rows of
-     22px + a 1px rule, 4px insets top and bottom = 169px, then its
-     caption line, ~28px) = 197px, rounded up. The lead tile spans two rows
-     and lets its body fill the rest (flex), so the grid lines up. */
-  .body {
-    height: 200px;
-    min-height: 0;
-    border-radius: 5px;
+
+  /* The preview: flush with the card's top and sides (the card's radius
+     clips it), one 4:3 shape for every small tile; the lead tile's fills
+     its two rows. */
+  .preview {
+    position: relative;
+    flex: none;
+    aspect-ratio: 4 / 3;
     overflow: hidden;
-    background: color-mix(in srgb, var(--fg) 3%, transparent);
     cursor: pointer;
   }
-  .body > :global(*) {
+  /* The lead tile: at least 4:3 of its two columns, growing to fill the
+     two rows beside it. */
+  .big .preview {
+    flex: 1 0 auto;
+  }
+  /* Until the file resolves: a quiet skeleton in the card's own tone. */
+  .preview:has(:global(.embed-card[data-embed-kind="pending"])) {
+    background: color-mix(in srgb, var(--fg) 4%, var(--overlay-bg));
+  }
+  .view {
+    position: absolute;
+    inset: 0;
+  }
+  .view > :global(*) {
     pointer-events: none;
   }
-  /* The table and code viewers scroll in their own tile mode; here they clip. */
-  .body :global(.scroll) {
+  /* A page thumbnail: laid out at twice the tile's width, drawn at half. */
+  .view.scaled {
+    inset: auto;
+    top: 0;
+    left: 0;
+    width: 200%;
+    height: 200%;
+    transform: scale(0.5);
+    transform-origin: 0 0;
+  }
+  .fades::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 28px;
+    background: linear-gradient(to bottom, transparent, var(--overlay-bg));
+    pointer-events: none;
+  }
+  /* A PDF page and an HTML report are paper (white in either theme): they
+     fade into the paper, so the dark theme never gets a grey smear across
+     a white page; the caption's hairline is the edge. */
+  .k-pdf.fades::after,
+  .k-html.fades::after {
+    background: linear-gradient(to bottom, rgb(255 255 255 / 0), #ffffff);
+  }
+
+  /* The shared viewer, made to sit flush in the card. */
+  .preview :global(.embed-card) {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+  .preview :global(.state .quiet) {
+    visibility: hidden;
+  }
+  .preview :global(.state.tile) {
+    min-height: 0;
+    height: 100%;
+  }
+  /* Pictures: flush, contained and centred in the preview; the card's own
+     tone shows only where the picture's shape leaves bands. */
+  .preview :global(.image-body) {
+    height: 100%;
+    box-sizing: border-box;
+    padding: 0;
+    background: transparent;
+  }
+  /* The frame takes the whole preview (the viewer sizes it from the
+     picture's own pixels, which left a small picture floating in a 2×2
+     tile); the picture is contained in it. */
+  .preview :global(.image-body .frame) {
+    width: 100% !important;
+    height: 100%;
+    aspect-ratio: auto !important;
+    max-height: none;
+    border-radius: 0;
+  }
+  .preview :global(.image-body .frame.loaded) {
+    background: transparent;
+  }
+  /* A PDF: the first page as wide as the tile, from its top. */
+  .preview :global(.pdf-body) {
+    height: 100%;
+    background: #ffffff;
+  }
+  .preview :global(.pdf-body .pages) {
+    display: none;
+  }
+  /* A table fills the tile and clips; its "first 6 · ~37 rows" line is
+     the open table's business. */
+  .preview :global(.table-body) {
+    height: 100%;
+  }
+  .preview :global(.table-body .scroll) {
+    overflow: hidden;
+    padding: 0;
+  }
+  .preview :global(.table-body table) {
+    width: 100%;
+  }
+  .preview :global(.table-body .foot) {
+    display: none;
+  }
+  /* Markdown and code at their reading size (the half scale makes them a
+     page), never their own fade or scroller. */
+  .preview :global(.md-body) {
+    height: 100%;
+    padding: 12px 16px;
+  }
+  .preview :global(.md-body .prose) {
+    font-size: var(--text-sm);
+  }
+  .preview :global(.md-body.clipped::after),
+  .preview :global(.nb-body.clipped::after),
+  .preview :global(.code-body .more) {
+    display: none;
+  }
+  .preview :global(.code-body),
+  .preview :global(.nb-body) {
+    height: 100%;
+  }
+  .preview :global(.code-body .scroll) {
     overflow: hidden;
   }
-  .big .body {
-    flex: 1;
-    height: auto;
-    min-height: 300px;
+  .preview :global(.html-body.tile) {
+    min-height: 0;
+    height: 100% !important;
+  }
+
+  .caption {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 9px 12px 10px;
+    border-top: 1px solid color-mix(in srgb, var(--edge) 70%, transparent);
   }
   .name {
     appearance: none;
     border: none;
     background: none;
-    padding: 0 2px;
+    padding: 0;
     font: inherit;
-    font-family: var(--mono);
-    font-size: var(--text-xs);
+    font-family: var(--file-font);
+    font-size: var(--text-sm);
     font-weight: 500;
     color: var(--fg);
     text-align: left;
@@ -141,8 +285,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
-    min-height: 14px;
-    padding: 0 2px;
+    min-height: 16px;
     font-size: var(--text-xs);
     color: var(--muted);
   }
@@ -164,12 +307,20 @@
     display: inline-flex;
     margin-left: auto;
   }
+
+  /* Over the preview's top-right corner, on a small backing that stays
+     legible over any content; shown by visibility, so nothing moves. */
   .acts {
     position: absolute;
-    top: 13px;
-    right: 13px;
+    top: 8px;
+    right: 8px;
     display: flex;
-    gap: 4px;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--edge);
+    border-radius: 7px;
+    background: var(--overlay-bg);
+    box-shadow: 0 1px 3px color-mix(in srgb, #000 12%, transparent);
     visibility: hidden;
   }
   .tile:hover .acts,
@@ -188,20 +339,21 @@
     align-items: center;
     justify-content: center;
     padding: 0;
-    border: 1px solid var(--edge);
-    border-radius: 6px;
-    background: var(--overlay-bg);
+    border: none;
+    border-radius: 5px;
+    background: none;
     color: var(--muted);
     cursor: pointer;
   }
   .act:hover {
     color: var(--fg);
+    background: var(--row-hover);
   }
   .act.on {
     color: var(--accent);
   }
   .act:focus-visible {
     outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
+    outline-offset: -1px;
   }
 </style>

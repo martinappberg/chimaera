@@ -356,6 +356,7 @@ pub(crate) mod samples {
                 done: 2,
                 total: 5,
                 current: Some("Run the test suite".to_string()),
+                next: Some("Write the report".to_string()),
             }),
             open_items: if rich {
                 vec![chimaera_agent::model::OpenItem {

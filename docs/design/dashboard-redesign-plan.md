@@ -117,7 +117,7 @@ the whole list; `[]` clears it.
 - Chat journal event, daemon-authored through `annotate`:
   `{"type":"open_items","items":[{id, question, why, pick, because, otherwise?, raised_ms, updated_ms}]}`.
 - Roster: a chat row gains `open_items` (the same objects; `null` when empty)
-  and `plan` (`{done, total, current?}`; `null` without a plan). Both fold from
+  and `plan` (`{done, total, current?, next?}`; `null` without a plan). Both fold from
   journal events into `ChatInfo`, are seeded again when a chat resumes (a
   daemon restart, a relaunch), and clear when the chat exits. A fork and a
   fresh conversation start with neither.

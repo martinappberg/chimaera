@@ -356,6 +356,11 @@ pub struct PlanBrief {
     /// The in-progress entry's text, capped at [`PLAN_BRIEF_CURRENT_MAX`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
+    /// The step that comes after it, as the Tasks card's `advance` picks
+    /// it: the first to-do after the in-progress entry, else the first to-do
+    /// anywhere; with nothing in progress, the first to-do. Same cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// Cap on [`PlanBrief::current`].
@@ -367,16 +372,23 @@ impl PlanBrief {
         if entries.is_empty() {
             return None;
         }
+        let todo = |e: &&model::PlanEntry| e.status == model::PlanStatus::Todo;
+        let current = entries
+            .iter()
+            .position(|e| e.status == model::PlanStatus::InProgress);
+        let next = current
+            .and_then(|i| entries[i + 1..].iter().find(todo))
+            .or_else(|| entries.iter().find(todo))
+            .map(|e| model::truncate_label(&e.content, PLAN_BRIEF_CURRENT_MAX));
         Some(PlanBrief {
             done: entries
                 .iter()
                 .filter(|e| e.status == model::PlanStatus::Done)
                 .count(),
             total: entries.len(),
-            current: entries
-                .iter()
-                .find(|e| e.status == model::PlanStatus::InProgress)
-                .map(|e| model::truncate_label(&e.content, PLAN_BRIEF_CURRENT_MAX)),
+            current: current
+                .map(|i| model::truncate_label(&entries[i].content, PLAN_BRIEF_CURRENT_MAX)),
+            next,
         })
     }
 }
@@ -1790,8 +1802,31 @@ mod tests {
                 done: 1,
                 total: 3,
                 current: Some("Fit the model".into()),
+                next: Some("Plot".into()),
             })
         );
+        // The next step is what `advance` would pick: after the one in
+        // progress, else the first to-do from the top.
+        let wrapped = PlanBrief::of(&[
+            entry("Plot", PlanStatus::Todo),
+            entry("Read", PlanStatus::Done),
+            entry("Fit", PlanStatus::InProgress),
+        ])
+        .unwrap();
+        assert_eq!(wrapped.next.as_deref(), Some("Plot"));
+        let idle = PlanBrief::of(&[
+            entry("Read", PlanStatus::Done),
+            entry("Fit", PlanStatus::Todo),
+            entry("Plot", PlanStatus::Todo),
+        ])
+        .unwrap();
+        assert_eq!((idle.current, idle.next.as_deref()), (None, Some("Fit")));
+        let last = PlanBrief::of(&[
+            entry("Read", PlanStatus::Done),
+            entry("Fit", PlanStatus::InProgress),
+        ])
+        .unwrap();
+        assert_eq!(last.next, None);
         fold_session_metadata(&mut info, &AgentEvent::Plan { entries: vec![] });
         assert_eq!(info.plan, None, "an empty plan is no plan");
         fold_session_metadata(
@@ -1818,7 +1853,10 @@ mod tests {
         );
         assert_eq!(info.open_items, vec![item]);
         let row = serde_json::to_value(&info).unwrap();
-        assert_eq!(row["plan"], serde_json::json!({"done": 0, "total": 1}));
+        assert_eq!(
+            row["plan"],
+            serde_json::json!({"done": 0, "total": 1, "next": "Plot"})
+        );
         assert_eq!(row["open_items"][0]["id"], "a");
         fold_session_metadata(&mut info, &AgentEvent::Exited { status: Some(0) });
         assert_eq!(info.plan, None);

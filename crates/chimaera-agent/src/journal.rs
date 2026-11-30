@@ -1212,6 +1212,7 @@ mod tests {
                 done: 0,
                 total: 1,
                 current: Some("Step".into()),
+                next: None,
             })
         );
         assert_eq!(reopened.open_items, vec![item]);

@@ -4,7 +4,7 @@
    * Timeline's `evidence.outputs`), as a reflowing grid of tiles, at most
    * nine. Keep and Remove are this viewer's (localStorage per workspace);
    * a file that no longer resolves is left out. The lead tile spans two by
-   * two when it is a picture and the grid has three columns. Absent when
+   * two when it is a picture or a PDF and the grid has three columns. Absent when
    * nothing shows.
    */
   import { untrack } from "svelte";
@@ -35,7 +35,7 @@
   let { wsId, wsRoot, names, baseline, now, onOpenFile }: Props = $props();
 
   /** Tile track minimum and gap — the same numbers the CSS grid uses. */
-  const TILE_MIN = 176;
+  const TILE_MIN = 160;
   const GAP = 12;
 
   let prefs = $state<OutputPrefs>({ keep: [], remove: [] });
@@ -117,9 +117,10 @@
 
   let width = $state(0);
   const columns = $derived(gridColumns(width, TILE_MIN, GAP));
-  const leadBig = $derived(
-    columns >= 3 && tiles.length > 0 && embedKind({ path: tiles[0].path, kind: "file" }) === "image",
-  );
+  /** The lead tile spans 2×2 only for a picture or a PDF page, and only
+   *  with three columns to span. */
+  const leadKind = $derived(tiles.length > 0 ? embedKind({ path: tiles[0].path, kind: "file" }) : null);
+  const leadBig = $derived(columns >= 3 && (leadKind === "image" || leadKind === "pdf"));
 </script>
 
 {#if tiles.length > 0}

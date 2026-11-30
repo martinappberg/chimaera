@@ -74,8 +74,9 @@
     /** The chat whose answer shows the card: an HTML page in it may send
      *  to that chat (`shared/pageMessage.ts`). */
     chat?: string | null;
-    /** With `compact`: an HTML page is drawn as a scaled thumbnail of the
-     *  whole page (`HtmlBody`'s `thumbnail`). Opt-in; off by default. */
+    /** With `compact`: a thumbnail — an HTML page drawn as a scaled picture
+     *  of the whole page (`HtmlBody`), a PDF's page as wide as the box,
+     *  top-aligned (`PdfBody`). Opt-in; off by default. */
     thumbnail?: boolean;
   }
 
@@ -389,7 +390,7 @@
       {grip}
     />
   {:else if kind === "pdf"}
-    <PdfBody {url} page={frag.at?.page ?? 1} region={frag.at?.region} {compact} active={near} onOpen={open} {grip} />
+    <PdfBody {url} page={frag.at?.page ?? 1} region={frag.at?.region} {compact} thumbnail={thumbnail && compact} active={near} onOpen={open} {grip} />
   {:else if kind === "code"}
     <CodeBody path={hit.path} version={hit.version} lines={frag.lines} {compact} active={near} />
   {:else if kind === "table" || kind === "xlsx"}

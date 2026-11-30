@@ -171,10 +171,11 @@ export interface Session {
   goal?: { objective: string; status: string } | null;
   /**
    * The chat's own task list at a glance (its `update_plan` / TodoWrite):
-   * steps done, steps in all, and the step in progress in the agent's
-   * words. Chat rows only; absent without a plan and on old daemons.
+   * steps done, steps in all, the step in progress and the next step to
+   * do in the agent's words. Chat rows only; absent without a plan and on
+   * old daemons (`next` also on daemons before it was added).
    */
-  plan?: { done: number; total: number; current?: string } | null;
+  plan?: { done: number; total: number; current?: string; next?: string } | null;
   /**
    * The agent's open items (the `open_items` tool), raw from the wire:
    * absent when empty. Untrusted agent text — read them through

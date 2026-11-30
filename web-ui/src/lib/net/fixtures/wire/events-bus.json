@@ -106,6 +106,7 @@
             "plan": {
               "current": "Run the test suite",
               "done": 2,
+              "next": "Write the report",
               "total": 5
             },
             "remote_control_url": "https://claude.ai/code/session_01X",

@@ -152,11 +152,11 @@
        chat/OpenItemRow's horizontal geometry (8px in, a 12px mark, an 8px
        gap), and the items take this row height. The blocking cards keep
        their own height (an answerable card) on the same gutter (`flat`). */
-    --dash-row-height: 34px;
-    --dash-row-quiet-height: 34px;
+    --dash-row-height: 36px;
+    --dash-row-quiet-height: 36px;
     --dash-row-pad: 8px;
     --dash-row-gap: 8px;
     --dash-row-lead: 12px;
-    --open-row-height: 34px;
+    --open-row-height: 36px;
   }
 </style>

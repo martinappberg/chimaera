@@ -37,7 +37,7 @@
     gap: var(--dash-row-gap, 9px);
     min-width: 0;
     width: 100%;
-    min-height: var(--dash-row-height, 34px);
+    min-height: var(--dash-row-height, 36px);
     padding: 0 var(--dash-row-pad, 11px);
     border: none;
     background: none;

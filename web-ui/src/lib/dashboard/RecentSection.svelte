@@ -63,7 +63,7 @@
             {/if}
           {/snippet}
           <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
-          {@html inlineMarkdown(row.headline)}{#if folded !== ""}<span class="count"> · {folded}</span>{/if}
+          {@html inlineMarkdown(row.headline)}{#if folded !== ""}<span class="count">· {folded}</span>{/if}
           {#snippet tail()}
             <span>{shortAge(g.ts, now)}</span>
             <span class="new" class:on={fresh} title={fresh ? "new since you last looked" : undefined}></span>
@@ -81,6 +81,7 @@
     min-width: 0;
   }
   .count {
+    margin-left: 0.45em;
     font-family: var(--mono);
     font-size: var(--text-xs);
     color: var(--muted);

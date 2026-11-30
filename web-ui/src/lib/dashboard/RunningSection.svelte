@@ -17,6 +17,7 @@
   import { liveClock } from "../shared/liveClock.svelte";
   import { goalStatusWord } from "../chat/ahead";
   import { computeStatus } from "../workspace/compute";
+  import { gitStatus } from "../workspace/git";
   import { isUnread } from "../workspace/unread.svelte";
   import SameFileNotice from "../workspace/SameFileNotice.svelte";
   import { displayName, scheduledWake, type Session } from "../workspace/sessions";
@@ -24,7 +25,7 @@
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
   import StateDot from "./StateDot.svelte";
-  import { foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+  import { cardFooter, cardSteps, foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
   interface Props {
     sessions: Map<string, Session>;
@@ -73,6 +74,22 @@
   }
 </script>
 
+{#snippet mark(kind: "done" | "current" | "todo", working = false)}
+  <!-- The Tasks card's marks (chat/PlanCard): a neutral filled disc with the
+       tick cut out, a part-drawn accent arc, a dashed ring. Still here. -->
+  <svg class="mark {kind}" class:working viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+    {#if kind === "done"}
+      <circle cx="8" cy="8" r="6.5" class="fill" />
+      <path d="M5 8.3l2.1 2.1 4-4.4" class="tick" />
+    {:else if kind === "current"}
+      <circle cx="8" cy="8" r="5.75" class="track" />
+      <path d="M8 2.25a5.75 5.75 0 0 1 5.75 5.75" class="arc" />
+    {:else}
+      <circle cx="8" cy="8" r="5.75" class="ring" />
+    {/if}
+  </svg>
+{/snippet}
+
 {#snippet said(p: Phrase)}
   {#if p.markdown}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
@@ -87,11 +104,16 @@
     {#if cards}
       {#each agents as s (s.id)}
         {@const plan = planLabel(s.plan)}
-        {@const phrase = runningPhrase(s, clock.ms)}
+        {@const steps = cardSteps(s, runningPhrase(s, clock.ms))}
+        {@const footer = cardFooter(s, $gitStatus?.branch ?? null)}
+        {@const goal = s.goal != null && s.goal.objective !== "" ? s.goal : null}
+        {@const listed = steps.done > 0 || steps.current !== null || steps.next !== null || steps.more > 0}
         <!-- The card is the door; the same-file notice inside opens the other
-             session (its own button). -->
+             session (its own button). A chat with nothing more to say is one
+             line, the height of a list row. -->
         <div
           class="card"
+          class:single={goal === null && !listed && steps.aside === null && footer === null}
           role="button"
           tabindex="0"
           title="open {nameOf(s)}"
@@ -99,23 +121,60 @@
           onkeydown={(e) => onCardKey(e, s.id)}
         >
           <div class="line head">
-            <StateDot session={s} />
+            <span class="slot"><StateDot session={s} /></span>
             <span class="name" class:unread={isUnread(s.id)}>{nameOf(s)}</span>
             {#if plan !== null}<span class="mono">{plan}</span>{/if}
           </div>
-          {#if s.goal != null && s.goal.objective !== ""}
-            {@const word = goalStatusWord(s.goal.status)}
-            <div class="line goal">
-              <span class="glyph"><GoalGlyph tone={goalTone(s.goal.status)} /></span>
+          {#if goal !== null}
+            {@const word = goalStatusWord(goal.status)}
+            <div class="line">
+              <span class="slot"><GoalGlyph tone={goalTone(goal.status)} /></span>
               <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
-              <span class="grow">{@html inlineMarkdown(s.goal.objective)}</span>
-              {#if word !== null}<span class="mono" class:warn={goalTone(s.goal.status) === "warn"}>{word}</span>{/if}
+              <span class="grow">{@html inlineMarkdown(goal.objective)}</span>
+              {#if word !== null}<span class="mono" class:warn={goalTone(goal.status) === "warn"}>{word}</span>{/if}
             </div>
           {/if}
-          {#if phrase !== null}
-            <div class="line now {phrase.tone}">
-              <span class="grow">{@render said(phrase)}</span>
+          {#if listed}
+            <div class="steps">
+              {#if steps.done > 0}
+                <div class="step muted">
+                  <span class="slot">{@render mark("done")}</span>
+                  <span class="grow">{steps.done} done</span>
+                </div>
+              {/if}
+              {#if steps.current !== null}
+                <div class="step">
+                  <span class="slot">{@render mark("current", s.agent_state === "running")}</span>
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                  <span class="grow current">{@html inlineMarkdown(steps.current)}</span>
+                  {#if steps.doing !== null}
+                    <span class="doing {steps.doing.tone}">{@render said(steps.doing)}</span>
+                  {/if}
+                </div>
+              {/if}
+              {#if steps.next !== null}
+                <div class="step muted">
+                  <span class="slot">{@render mark("todo")}</span>
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                  <span class="grow">{@html inlineMarkdown(steps.next)}</span>
+                </div>
+              {/if}
+              {#if steps.more > 0}
+                <div class="step muted">
+                  <span class="slot"></span>
+                  <span class="grow">{steps.more} more</span>
+                </div>
+              {/if}
             </div>
+          {/if}
+          {#if steps.aside !== null}
+            <div class="line aside {steps.aside.tone}">
+              <span class="slot"></span>
+              <span class="grow">{@render said(steps.aside)}</span>
+            </div>
+          {/if}
+          {#if footer !== null}
+            <div class="foot">{footer}</div>
           {/if}
           <SameFileNotice sessionId={s.id} {visible} />
         </div>
@@ -174,26 +233,34 @@
     min-width: 0;
   }
 
+  /* The NoGoal sketch's agent card: a header line, then the goal, the mini
+     task list and a mono footer, 9px apart. */
   .card {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 9px;
     min-width: 0;
-    padding: 9px 12px 10px;
+    padding: 11px 13px 12px;
     border: 1px solid var(--edge);
     border-radius: 8px;
     background: var(--overlay-bg);
     cursor: pointer;
     transition: border-color 0.12s ease;
   }
+  /* Nothing to say beyond the name: one line, a list row's height (36px). */
+  .card.single {
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
   .card:hover {
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--edge));
+    border-color: color-mix(in srgb, var(--fg) 22%, var(--edge));
   }
   .card:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
-  .line {
+  .line,
+  .step {
     display: flex;
     align-items: center;
     gap: 9px;
@@ -203,27 +270,93 @@
   .line.head {
     font-size: var(--text-md);
   }
-  .line.now {
-    color: var(--muted);
-  }
-  .line.now.warn {
-    color: var(--warn);
-  }
-  .line.now.err {
-    color: var(--err);
-  }
-  /* The first line's dot and the lines below line up on one gutter. */
-  .line.head :global(.dot) {
-    margin: 0 3px;
-  }
-  .line.now {
-    padding-left: 22px;
-  }
-  .glyph {
+  /* One 14px gutter for the dot, the goal mark and the step marks, so every
+     line's text starts on the same edge. */
+  .slot {
     flex: none;
     display: inline-flex;
-    width: 13px;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
     color: var(--muted);
+  }
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .step {
+    padding: 1px 0;
+  }
+  .muted,
+  .aside {
+    color: var(--muted);
+  }
+  .aside.warn,
+  .doing.warn {
+    color: var(--warn);
+  }
+  .aside.err,
+  .doing.err {
+    color: var(--err);
+  }
+  .current {
+    font-weight: 500;
+  }
+  .doing {
+    flex: 0 1 auto;
+    max-width: 45%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .doing :global(code) {
+    font-size: 1em;
+  }
+  .mark .fill {
+    fill: color-mix(in srgb, var(--fg) 50%, var(--bg));
+  }
+  .mark .tick {
+    fill: none;
+    stroke: var(--overlay-bg);
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .mark .track,
+  .mark .ring {
+    fill: none;
+    stroke-width: 1.4;
+  }
+  .mark .track {
+    stroke: color-mix(in srgb, var(--muted) 45%, transparent);
+  }
+  /* As on the Tasks card: the arc takes the accent only while the turn
+     runs; a chat between turns keeps a muted, part-drawn step. */
+  .mark .arc {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+  }
+  .mark.working .arc {
+    stroke: var(--accent);
+  }
+  .mark .ring {
+    stroke: currentColor;
+    stroke-dasharray: 2.5 2.1;
+  }
+  .foot {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .name {
     flex: 1;
@@ -232,7 +365,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-family: var(--name-font);
-    font-weight: 500;
+    font-weight: 600;
   }
   .name.unread {
     font-weight: 700;

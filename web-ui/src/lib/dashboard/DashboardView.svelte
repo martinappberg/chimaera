@@ -297,7 +297,7 @@
             {$gitStatus.branch ?? ($gitStatus.detached ? "detached" : "—")}
             {#if $gitStatus.ahead > 0}<span class="gnum">↑{$gitStatus.ahead}</span>{/if}
             {#if $gitStatus.behind > 0}<span class="gnum">↓{$gitStatus.behind}</span>{/if}
-            {#if dirtyCount > 0}<span class="gnum dirty" aria-label="{dirtyCount} uncommitted changes">●{dirtyCount}</span>{/if}
+            {#if dirtyCount > 0}<span class="gnum" aria-label="{dirtyCount} uncommitted changes">· {dirtyCount}</span>{/if}
           </button>
         {/if}
         {#if computeChip !== null}
@@ -502,7 +502,8 @@
     font-size: var(--text-lg);
     font-weight: 600;
   }
-  /* The branch chip is git's whole presence here. */
+  /* The branch chip is git's whole presence here: a quiet mono chip, the
+     compute chip's twin (the sketch's). */
   .branch {
     appearance: none;
     background: none;
@@ -510,10 +511,10 @@
     font: inherit;
     font-family: var(--mono);
     font-size: var(--text-xs);
-    color: var(--git-modified);
-    border: 1px solid color-mix(in srgb, var(--git-modified) 35%, transparent);
-    border-radius: 999px;
-    padding: 1px 8px;
+    color: var(--muted);
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    padding: 1px 7px;
     max-width: 260px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -524,13 +525,11 @@
     transition: border-color 0.12s ease;
   }
   .branch:hover {
-    border-color: var(--git-modified);
+    color: var(--fg);
+    border-color: color-mix(in srgb, var(--fg) 25%, var(--edge));
   }
   .gnum {
     color: var(--muted);
-  }
-  .gnum.dirty {
-    font-size: 10px;
   }
   .compute {
     margin-left: auto;
@@ -538,9 +537,9 @@
     font-family: var(--mono);
     font-size: var(--text-xs);
     color: var(--muted);
-    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--edge));
-    border-radius: 999px;
-    padding: 1px 8px;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    padding: 1px 7px;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
