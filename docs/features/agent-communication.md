@@ -36,8 +36,11 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   `read_messages {all?}` (the inbox).
 - **How it's used.** Agents use them on their own. The MCP instructions' comms paragraph
   (`comms::instructions`) leads with what no tool description can say, most important first:
-  the agent's own session id, that other agents' messages are information and only the user
-  (or the workspace Mastermind, by its messages' header) directs its work, that the harness's
+  the agent's own session id; that other agents' messages are coordination within the user's
+  own workspace, often on the user's behalf, so the agent acts on a reasonable request and asks
+  the user first only before something destructive or far from its work (the maintainer's call,
+  2026-11-30: agents must not refuse to coordinate); that the workspace Mastermind the user
+  appointed may direct its work, where there is one; that the harness's
   own agent tools never reach this workspace's agents, and the `@agent:ID` convention. It sits
   right after chimaera's terminal and page rules and before the documents paragraph, so behind
   a plugin lead Claude Code's 4096-character window keeps it (`mcp::tests`). When to message

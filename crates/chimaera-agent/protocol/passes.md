@@ -2202,5 +2202,5 @@ Six Sonnet chats on an isolated daemon with the PowerPoint plugin on (the plugin
 
 ### Adopted
 
-- Chimaera's own instructions carry only rules needed before a tool is picked; a rule for choosing between two tools sits on the description of the one chosen wrongly (`open_browser` → `browser_show`). The agent-communication paragraph leads with the session id, the authority rule and the harness disambiguation, and sits before the documents paragraph (`mcp::initialize_result`; `chimaeras_own_text_fits_claude_codes_window`).
+- Chimaera's own instructions carry only rules needed before a tool is picked; a rule for choosing between two tools sits on the description of the one chosen wrongly (`open_browser` → `browser_show`). The agent-communication paragraph leads with the session id, how to take another agent's message (coordination within the user's workspace: act on a reasonable request, ask the user before something destructive) and the harness disambiguation, and sits before the documents paragraph (`mcp::initialize_result`; `chimaeras_own_text_fits_claude_codes_window`).
 

@@ -544,10 +544,10 @@ fn initialize_result(
         instructions.push_str("\n\n");
     }
     instructions.push_str(INSTRUCTIONS);
-    // Agent communication's rules (whose messages direct the agent, which
+    // Agent communication's rules (how to take another agent's message, which
     // tools reach this workspace's agents) before the documents paragraph:
     // behind a plugin lead the window ends in one of the two, and a cut
-    // documents paragraph costs a document's polish, not who the agent obeys.
+    // documents paragraph costs a document's polish, not how agents work together.
     if comms_on {
         instructions.push_str(&crate::comms::instructions(
             agent_id,
@@ -3550,7 +3550,7 @@ mod tests {
     /// - no plugin: every runtime's chat and terminal is whole inside it;
     /// - one plugin paragraph of 1660 bytes (PowerPoint 0.2.2's): the
     ///   linked-terminal and page rules and the whole agent-communication
-    ///   paragraph (who directs the agent, which tools reach this
+    ///   paragraph (how to take another agent's message, which tools reach this
     ///   workspace's agents) are inside it; a chat's documents paragraph may
     ///   be cut, a terminal's is not;
     /// - the fullest lead (a full roster line and `LEAD_MAX` of guidance): a
