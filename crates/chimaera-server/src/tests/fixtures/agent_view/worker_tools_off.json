@@ -13,7 +13,7 @@
       "name": "list_terminals"
     },
     {
-      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms). The user watches this shell and shares it with you: read it first (read_terminal), run one thing at a time, keep commands short, and start long jobs with the shell's own facilities (sbatch, nohup ... &) or a larger timeout_ms.",
+      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms). The user watches this shell and shares it with you: read it first when you haven't yet (read_terminal), run one thing at a time, keep commands short-running, and start long jobs with the shell's own facilities (sbatch, nohup ... &) or a larger timeout_ms.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -86,7 +86,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Check a markdown document before handing it over: broken relative links and embeds, missing heading anchors and line ranges, dangling footnotes, absolute local paths, images without alt text or over 10 MB, and syntax GitHub shows as literal text (wikilinks, MDX, ::: blocks, MyST directives, unsupported alert types). Returns each issue with its line and a fix.",
+      "description": "Check a markdown document written for a person to read (a report, notes, a README) before you hand it over: broken relative links and embeds, missing heading anchors and line ranges, dangling footnotes, absolute local paths, images without alt text or over 10 MB, and syntax GitHub shows as literal text (wikilinks, MDX, ::: blocks, MyST directives, unsupported alert types). Returns each issue with its line and a fix.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -124,7 +124,7 @@
       "name": "notify"
     },
     {
-      "description": "Show the user a web app you started (a dev server, a notebook, a dashboard) in a Chimaera browser pane beside this session. Only addresses on this host, loopback, or a node of the user's running Slurm jobs open; for anything else, give the user the URL. A successful call says nothing about whether the page loaded or works. Once open, the pane is shared with you: the browser_* tools read and drive it with the user watching (browser_navigate to the same app reuses it). To check something without touching the user's view, use a hidden page (browser_navigate to another app, or page \"own\"). Call once per app, not on every reload. Rate-limited per session.",
+      "description": "Show the user a web app you started (a dev server, a notebook, a dashboard) in a Chimaera browser pane beside this session. Only addresses on this host, loopback, or a node of the user's running Slurm jobs open; for anything else, give the user the URL. A successful call says nothing about whether the page loaded or works. Once open, the pane is shared with you: the browser_* tools read and drive it with the user watching (browser_navigate to the same app reuses it). To check something without touching the user's view, use a hidden page (browser_navigate to another app, or page \"own\"). Call once per app, not on every reload. If the app is already in your own page (browser_navigate), browser_show hands that page over instead. Rate-limited per session.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

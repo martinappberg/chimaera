@@ -58,6 +58,7 @@ The official extension's embedded SDK builds argv from `--output-format stream-j
 - Tokens in the 2.1.318 binary that the local `-p` init does not advertise: `start_shell_task_v1` ("Only a cloud worker on Linux with Bash answers"), `mcp_status_no_config_v1`, `background_tasks_moves_bash_v1`, `reply_gate_policy{,_disabled,_refused}_v1`, `read_widget_context_v1`, `program_use_case_stamps_v1` (Pass 59).
 - `system/init`'s `model` reports the resolved id, so current-model matching checks both `value` and `resolvedModel` (Pass 5).
 - `--resume` keeps the resumed session id; the id comes from `system/init`, which is where the driver takes it (Pass 33, claude 2.1.283). Older CLIs forked a new id on resume.
+- MCP server instructions and tools (Pass 68, claude 2.1.332, Sonnet chats): a server's `initialize` instructions reach the model as an `mcp_instructions_delta` attachment (`addedBlocks: ["## <server>\n<text>"]`), cut at 4096 characters of the block's text with `… [truncated]`. MCP tools are deferred: the model sees their names, and loads a tool's description with `ToolSearch select:mcp__<server>__<tool>,…` only for the tools it has already decided to use (in every probed chat the select named exactly the tools then called). So the instructions are what an agent reads before it picks a tool; a description is read once the tool is picked.
 
 ## Control protocol
 

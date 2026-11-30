@@ -51,6 +51,15 @@
 //! `browser_show`'s says to prefer it to `open_browser` once the agent used
 //! its own page. Every instruction file and every tool file changes, the
 //! `_off` view too; the settings and the codex argv do not.
+//! Re-blessed again 2026-11-30 after review: Claude Code loads a tool's
+//! description only for the tool it picked, so the opening keeps the rules
+//! needed before a pick (work needing a linked shell's environment runs
+//! there), `open_browser`'s description points to `browser_show`,
+//! `check_document`'s and the documents paragraph name documents written
+//! for a person to read, and the comms paragraph keeps only the session id,
+//! the authority rule, the harness disambiguation and `@agent:` (its
+//! how-to moved into `message_agent`'s description) and now comes before
+//! the documents paragraph. Every instruction and tool file changes.
 
 use super::support::*;
 use crate::{lock, AppState};
