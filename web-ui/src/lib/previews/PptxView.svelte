@@ -50,9 +50,10 @@
   import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
-  import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
+  import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { FileChangedError, RawReadError, TooLargeError } from "./rawBytes";
-  import { inBackground, isOwnerFile, loadNotes, materializeSlide, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { MediaUrls } from "./pptxMediaUrls";
   import { ZipLimitError } from "./rangeZip";
   import { showPosition, showReach } from "./slideShow";
   import { SlideShow } from "./show/showController.svelte";
@@ -241,14 +242,18 @@
   /** The show or the presenter's view: builds step, hidden slides skip. */
   const inShow = $derived(show.mode !== "browse");
 
-  /** Blob URLs for the deck's media, shared by every slide render; revoked
-   *  when the next deck lands and when the view goes. */
-  const media = ownedObjectUrls();
-  let mediaUrls = media.cache();
+  /** Blob URLs for the deck's media, shared by every slide render under a
+   *  byte budget (`pptxMediaUrls.ts`); all revoked when the next deck lands
+   *  and when the view goes. */
+  let mediaUrls = new MediaUrls(() => 0);
+  $effect(() => () => mediaUrls.revokeAll());
 
-  function revokeMedia(): void {
-    media.revokeAll();
-    mediaUrls = media.cache();
+  /** What a URL with nothing of the package behind it is counted as. */
+  const MEDIA_URL_GUESS = 1024 * 1024;
+
+  function revokeMedia(d: Deck): void {
+    mediaUrls.revokeAll();
+    mediaUrls = new MediaUrls((key) => mediaBytes(d, key, MEDIA_URL_GUESS));
   }
 
   /** A version read: the deck and what ends its reads (`life`: aborted when
@@ -345,8 +350,11 @@
   function applyVersion({ d, life }: Version, still: () => boolean): void {
       // A click or transition playing on the slides about to go lands first.
       stopPlaying();
+      // The old version's font hold ends before its draws go, so letting
+      // them go draws no keeper only for the presentation effect to drop it.
+      releaseFonts?.();
       disposeAll();
-      revokeMedia();
+      revokeMedia(d);
       clearMasks();
       clearPick();
       deckLife?.abort();
@@ -378,7 +386,12 @@
       // crash or reload left in the journal come back at once, not at the
       // next press of edit (the unsaved dot and the note show they're there).
       // Only then is the whole file read: opening a deck reads none of it.
-      if (edits.ready || editMode) void attachEdits(d, still);
+      // A clean history out of edit mode has nothing to rebase or draw, so
+      // its read waits for the next press of edit (`historyStale`): an agent
+      // rewriting a large deck would otherwise cost a whole download per
+      // version.
+      if (editMode || edits.dirty || edits.conflicts.length > 0) void attachEdits(d, still);
+      else if (edits.ready) historyStale = true;
       else
         void edits.hasJournal().then((has) => {
           if (has && still() && !disposed) void attachEdits(d, still);
@@ -400,10 +413,17 @@
   // many of its draws come and go (`holdFonts`). By the presentation, not
   // the deck: a reorder makes a new deck of the same presentation.
   const presentation = $derived(deck?.presentation ?? null);
+  /** The shown version's font hold (`applyVersion` ends it early). */
+  let releaseFonts: (() => void) | null = null;
   $effect(() => {
     const p = presentation;
     if (p === null) return;
-    return holdFonts(p);
+    const release = holdFonts(p);
+    releaseFonts = release;
+    return () => {
+      release();
+      if (releaseFonts === release) releaseFonts = null;
+    };
   });
 
   // --- rendering ------------------------------------------------------------------
@@ -415,9 +435,10 @@
     const d = deck;
     if (d === null) return null;
     if (d.presentation.slides[i] === undefined) return null;
+    const urls = mediaUrls.user();
     const draw = () =>
       drawSlide(d.presentation, i, {
-        mediaUrlCache: mediaUrls,
+        mediaUrlCache: urls.cache,
         tag,
         onNodeError: () => (nodeErrors += 1),
         onNavigate: (t) => {
@@ -428,11 +449,18 @@
       });
     const got = tag ? draw() : inBackground(d, draw);
     if (got === null) {
+      urls.release();
       nodeErrors += 1;
       return null;
     }
     if (got.tagged !== null) stageTags.set(got.handle.element, got.tagged);
-    return got.handle;
+    // Its pictures' URLs stay while the draw does; let go, they may be revoked.
+    const own = got.handle.dispose;
+    const dispose = (): void => {
+      own();
+      urls.release();
+    };
+    return { ...got.handle, dispose, [Symbol.dispose]: dispose };
   }
 
   /** Stage handles by slide index, most recently used last. */
@@ -883,6 +911,11 @@
   let editLayer = $state<{ key(e: KeyboardEvent): boolean | "typing" } | null>(null);
   /** The whole-file read an attach is waiting on (one at a time). */
   let attachRead: AbortController | null = null;
+  /** The history was attached from a version before the one shown: it
+   *  is attached again before anything edits (`toggleEdit`). */
+  let historyStale = $state(false);
+  /** The history holds the version shown: what edits may act on. */
+  const historyReady = $derived(edits.ready && !historyStale);
   /** The XML each part's slide was last drawn from, where that isn't disk. */
   const drawn = new Map<string, string>();
   /** `presentation.xml`'s relationship ids → slide parts (slide order). */
@@ -935,6 +968,7 @@
     if (!still() || disposed) return;
     await edits.attach(bytes, hash);
     if (!still() || disposed) return;
+    historyStale = false;
     await loadOrderParts();
     if (!still() || disposed) return;
     syncEdited();
@@ -1083,7 +1117,7 @@
   $effect(() => {
     // Also once the history attaches: entering edit mode starts the attach,
     // and the slide's part can only load after it.
-    if (!editMode || !edits.ready) return;
+    if (!editMode || !historyReady) return;
     const i = current;
     void deckGen;
     const d = untrack(() => deck);
@@ -1121,7 +1155,7 @@
     // The history follows every version once it exists; only the first
     // press of edit (or one after a refusal) reads the whole file.
     const d = deck;
-    if (d !== null && (!edits.ready || edits.blocked !== null)) await attachEdits(d, () => deck?.zip === d.zip);
+    if (d !== null && (!historyReady || edits.blocked !== null)) await attachEdits(d, () => deck?.zip === d.zip);
   }
 
   async function checkLock(): Promise<void> {
@@ -1210,7 +1244,7 @@
   });
 
   function onThumbDown(e: PointerEvent, i: number): void {
-    if (!editMode || e.button !== 0 || !edits.ready || relTargets === null) return;
+    if (!editMode || e.button !== 0 || !historyReady || relTargets === null) return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     thumbDrag = {
       from: i,
@@ -1926,7 +1960,7 @@
       <span class="edit-tools" role="group" aria-label="editing">
         {#if edits.blocked !== null}
           <span class="bar-err" title={edits.blocked}>can't edit: {edits.blocked}</span>
-        {:else if !edits.ready}
+        {:else if !edits.ready || (historyStale && edits.error === null)}
           <span class="status">getting ready…</span>
         {:else}
           {#if edits.error !== null}<span class="bar-err" title={edits.error}>{edits.error}</span>{/if}
@@ -2135,7 +2169,7 @@
           bind:this={slot}
         ></div>
         {#if show.mode === "browse"}
-          {#if editMode && edits.ready && edits.blocked === null && editSlide !== undefined}
+          {#if editMode && historyReady && edits.blocked === null && editSlide !== undefined}
             <PptxEditLayer
               bind:this={editLayer}
               {edits}

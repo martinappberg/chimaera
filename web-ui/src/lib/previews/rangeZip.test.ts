@@ -1,10 +1,11 @@
 import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseZipLazyMedia, RECOMMENDED_ZIP_LIMITS, type PptxFiles } from "@aiden0z/pptx-renderer";
-import { COALESCE_GAP, crc32, GATE_MAX, MemorySource, RangeZip, RequestGate, ZipFormatError, ZipLimitError } from "./rangeZip";
+import { COALESCE_GAP, crc32, deflateBound, GATE_MAX, MemorySource, RangeZip, RequestGate, ZipFormatError, ZipLimitError, type ByteSource } from "./rangeZip";
 import { FileChangedError, RawRanges, RawReadError } from "./rawBytes";
 import {
   deckHeldBytes,
+  mediaBytes,
   mediaCandidates,
   openPackageAt,
   RangeMedia,
@@ -16,7 +17,7 @@ import {
 
 // The UI's tsconfig carries no node types (see `pptxTiming.test.ts`).
 type NodeFs = { readFileSync(path: URL): Uint8Array; readdirSync(path: URL): string[] };
-type NodeZlib = { deflateRawSync(data: Uint8Array): Uint8Array };
+type NodeZlib = { deflateRawSync(data: Uint8Array, opts?: { strategy?: number; level?: number }): Uint8Array; constants: { Z_FIXED: number; Z_HUFFMAN_ONLY: number } };
 const proc = (globalThis as unknown as { process: { getBuiltinModule(id: string): unknown } }).process;
 const fs = proc.getBuiltinModule("node:fs") as NodeFs;
 const zlib = proc.getBuiltinModule("node:zlib") as NodeZlib;
@@ -429,15 +430,19 @@ describe("reading by range", () => {
     await expect(readPptxFiles(await raw.open())).rejects.toBeInstanceOf(ZipLimitError);
     expect(raw.bytesSent).toBeLessThan(200 * 1024);
 
-    // 8 MB declared as 200 bytes: inflating stops past the 200.
+    // 8 MB declared as 20,000 bytes (its ~8 KB of deflate could hold
+    // that many): inflating stops past the 20,000.
     const lying = makeZip([
       { name: "[Content_Types].xml", data: text("<Types/>"), deflate: true },
       { name: "ppt/slides/slide1.xml", data: text(`<p:sld>${"B".repeat(8 * 1024 * 1024)}</p:sld>`), deflate: true },
     ]);
-    const lie = lieAboutSize(lying, "ppt/slides/slide1.xml", 200);
+    const lie = lieAboutSize(lying, "ppt/slides/slide1.xml", 20_000);
     const z = await RangeZip.open(new MemorySource(lie));
     await expect(z.read(z.get("ppt/slides/slide1.xml")!, { cap: 32 * 1024 * 1024 })).rejects.toThrow(/inflates past/);
     await expect(readPptxFiles(z)).rejects.toBeInstanceOf(ZipFormatError);
+    // Declared as 200 bytes, its 8 KB can't be them: refused unread.
+    const z200 = await RangeZip.open(new MemorySource(lieAboutSize(lying, "ppt/slides/slide1.xml", 200)));
+    await expect(z200.read(z200.get("ppt/slides/slide1.xml")!, { cap: 32 * 1024 * 1024 })).rejects.toThrow(/declares \d+ bytes of data for 200 bytes/);
   });
 
   it("checks every entry's CRC and length", async () => {
@@ -471,6 +476,51 @@ describe("reading by range", () => {
       // The same answer from JSZip.
       const j = await JSZip.loadAsync(bytes);
       expect(Object.keys(j.files).filter((k) => !j.files[k].dir)).toEqual(["a.xml", "b.bin", "d.xml"]);
+    }
+  });
+
+  it("never reads more of an entry than its declared size can take", async () => {
+    // A 100-byte part whose directory says 3 MB of deflated data follow it,
+    // inside a file large enough to hold them: refused before any is read.
+    const part = text("<p:sld>" + "x".repeat(80) + "</p:sld>");
+    const bytes = makeZip([
+      { name: "a.xml", data: part, deflate: true },
+      { name: "pad.bin", data: new Uint8Array(4 * 1024 * 1024) },
+      { name: "s.bin", data: new Uint8Array(1000).fill(3) },
+    ]);
+    const src = new CountingSource(lieAboutCompressedSize(lieAboutCompressedSize(bytes, "a.xml", 3 * 1024 * 1024), "s.bin", 999));
+    const zip = await RangeZip.open(src);
+    src.bytesRead = 0;
+    const got = await zip.readMany([zip.get("a.xml")!, zip.get("s.bin")!], { cap: 32 * 1024 * 1024 });
+    expect(got.get(zip.get("a.xml")!)).toBeInstanceOf(ZipFormatError);
+    // A stored entry's two sizes must agree.
+    expect(got.get(zip.get("s.bin")!)).toBeInstanceOf(ZipFormatError);
+    expect(src.bytesRead).toBe(0);
+
+    // Declared within bounds but running into the next part (a local
+    // header claiming a longer extra than its directory): no follow-up read.
+    const next = makeZip([
+      { name: "b.xml", data: part, deflate: true },
+      { name: "pad.bin", data: new Uint8Array(512 * 1024) },
+    ]);
+    const long = next.slice();
+    new DataView(long.buffer).setUint16(28, 0xffff, true);
+    const src2 = new CountingSource(long);
+    const z2 = await RangeZip.open(src2);
+    src2.reads.length = 0;
+    src2.bytesRead = 0;
+    await expect(z2.read(z2.get("b.xml")!, { cap: 1 << 20 })).rejects.toThrow(/runs into the next part/);
+    expect(src2.reads).toHaveLength(1);
+    expect(src2.bytesRead).toBeLessThan(1024);
+
+    // Honest encoders stay inside the bound, incompressible data included.
+    const noise = new Uint8Array(300_000);
+    for (let i = 0; i < noise.length; i++) noise[i] = (i * 2654435761 + (i >> 7) * 40503) >>> 24;
+    for (const n of [0, 1, 100, 16 * 1024, 65_535, 65_537, noise.length]) {
+      const d = noise.subarray(0, n);
+      for (const opts of [{}, { level: 0 }, { strategy: zlib.constants.Z_FIXED }, { strategy: zlib.constants.Z_HUFFMAN_ONLY }]) {
+        expect(zlib.deflateRawSync(d, opts).length).toBeLessThanOrEqual(deflateBound(n));
+      }
     }
   });
 
@@ -654,6 +704,40 @@ describe("the stage's pictures go first", () => {
     expect(asked).toHaveLength(9);
   });
 
+  it("promotes only the picture the stage asks for, not the thumbnails read with it", async () => {
+    // Every other picture: 128 KiB between them, so one request each. One
+    // connection, so the order requests start in is the order the gate let
+    // them go.
+    const bytes = await interleavedDeck(8, 128 * 1024);
+    const raw = new FakeRaw(bytes);
+    raw.latencyMs = 5;
+    const { source, tail } = await RawRanges.open("/w/deck.pptx", { deps: { fetch: raw.fetch, mint: raw.mint } });
+    const zip = await RangeZip.open(source, { tail, gate: new RequestGate(1, 1), maxEntries: 4000 });
+    const files = await readPptxFiles(zip);
+    const media = files.mediaResolver as RangeMedia;
+    const before = raw.started.length;
+    // The strip draws four thumbnails in one task: image1 starts, the rest wait.
+    const thumbs = media.background(() => [1, 3, 5, 7].map((k) => media.resolve(`../media/image${k}.png`)));
+    await new Promise((r) => setTimeout(r, 0));
+    // The stage shows a slide with image5 (a thumbnail's, waiting) and image8.
+    const stage = [media.resolve("../media/image5.png"), media.resolve("../media/image8.png")];
+    await Promise.all([...thumbs, ...stage]);
+    const asked = raw.started.slice(before).map((r) => [...zip.entries.values()].find((e) => e.offset >= r.start && e.offset < r.end)!.name.replace("ppt/media/", ""));
+    expect(asked).toEqual(["image1.png", "image5.png", "image8.png", "image3.png", "image7.png"]);
+  });
+
+  it("a package opened again after a rewrite keeps its gate", async () => {
+    const { bytes } = await bigDeck(1);
+    const raw = new FakeRaw(bytes);
+    const zip = await raw.open();
+    const edited = bytes.slice();
+    edited[bytes.length - 30] ^= 0; // same bytes, a new version all the same
+    raw.rewrite(edited);
+    const again = await zip.reopen();
+    expect(again).not.toBeNull();
+    expect(again!.gate).toBe(zip.gate);
+  });
+
   it("counts what a deck holds, not its file's size", async () => {
     const raw = new FakeRaw(await interleavedDeck(3, 512 * 1024));
     const files = await readPptxFiles(await raw.open());
@@ -662,7 +746,47 @@ describe("the stage's pictures go first", () => {
     await files.mediaResolver!.resolve("../media/image2.png");
     expect(deckHeldBytes(deck)).toBe(1000 + 512 * 1024);
   });
+
+  it("weighs a media URL by the part behind it", async () => {
+    const raw = new FakeRaw(await interleavedDeck(2, 300 * 1024));
+    const files = await readPptxFiles(await raw.open());
+    const deck = { presentation: { mediaResolver: files.mediaResolver, media: files.media } } as unknown as Deck;
+    expect(mediaBytes(deck, "ppt/media/image1.png", 7)).toBe(300 * 1024);
+    expect(mediaBytes(deck, "ppt/media/image2.png:emf-bitmap", 7)).toBe(300 * 1024);
+    expect(mediaBytes(deck, "shape3d-lighting:1|x", 7)).toBe(7);
+  });
 });
+
+/** Bytes in memory, every read counted. */
+class CountingSource implements ByteSource {
+  readonly #inner: MemorySource;
+  readonly reads: [number, number][] = [];
+  bytesRead = 0;
+  constructor(bytes: Uint8Array) {
+    this.#inner = new MemorySource(bytes);
+  }
+  get size(): number {
+    return this.#inner.size;
+  }
+  read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array> {
+    this.reads.push([start, end]);
+    this.bytesRead += end - start;
+    return this.#inner.read(start, end, signal);
+  }
+}
+
+/** Rewrite `name`'s compressed size in its central record: a directory
+ *  that lies about how many bytes of data follow the local header. */
+function lieAboutCompressedSize(src: Uint8Array, name: string, size: number): Uint8Array {
+  const bytes = src.slice();
+  const view = new DataView(bytes.buffer);
+  const want = new TextEncoder().encode(name);
+  for (let at = 0; at + 46 < bytes.length; at++) {
+    const len = view.getUint16(at + 28, true);
+    if (view.getUint32(at, true) === 0x02014b50 && len === want.length && want.every((b, k) => bytes[at + 46 + k] === b)) view.setUint32(at + 20, size, true);
+  }
+  return bytes;
+}
 
 /** Rewrite every size field of `name` to `size`: a central directory that
  *  lies about how big the part inflates. */

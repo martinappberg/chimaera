@@ -132,6 +132,24 @@ describe("a deck's embedded fonts while a surface holds it", () => {
     expect(fonts.refs.size).toBe(0);
   });
 
+  it("a version replaced draws no keeper only when its hold ends before its draws go", async () => {
+    // PptxView's presentation effect ends the old hold in a later microtask
+    // than the draws' let-go: a keeper was drawn per version, then dropped.
+    // `applyVersion` now ends the hold first.
+    for (const holdFirst of [false, true]) {
+      const { kept, holds, draw } = setup();
+      const pres = deckWith(["F1"]);
+      const release = holds.hold(pres);
+      const stage = draw(pres, ["F1"]);
+      await settle();
+      if (holdFirst) release();
+      stage();
+      if (!holdFirst) queueMicrotask(release);
+      await settle();
+      expect(kept).toEqual(holdFirst ? [] : [["T F1"]]);
+    }
+  });
+
   it("keeps the faces until the last holder lets go; a release is idempotent", async () => {
     const { fonts, holds, draw } = setup();
     const pres = deckWith(["F1"]);

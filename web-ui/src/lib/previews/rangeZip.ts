@@ -14,7 +14,11 @@
  * - Every entry is checked against its directory record: stored or
  *   deflated only, never inflated past the size its directory declares nor
  *   past the caller's cap (a deflate stream of a few KB can expand a
- *   thousandfold), its length exact, its CRC-32 equal.
+ *   thousandfold), its length exact, its CRC-32 equal. Nor is more read
+ *   than its declared size can take (`deflateBound`; a stored entry's two
+ *   sizes equal), and never past where the next entry begins: a directory
+ *   declaring 100 bytes deflated from 900 MB would otherwise have that
+ *   much fetched for a thumbnail.
  * - Names are read the way JSZip reads them (UTF-8, Info-ZIP's Unicode path
  *   field, `.` and `..` resolved, a later duplicate replacing an earlier
  *   one), from the central directory: JSZip takes the local header's copy,
@@ -98,6 +102,9 @@ export const GATE_BACKGROUND = 2;
 export const CENTRAL_DIR_MAX = 16 * 1024 * 1024;
 /** Local header bytes past the central record's lengths a first read takes. */
 const LOCAL_SLACK = 64;
+/** Most a local header can outgrow its central record by (its own name
+ *  and extra lengths are 16-bit): all a follow-up read may ask for. */
+const LOCAL_SURPLUS_MAX = 2 * 0xffff;
 
 const SIG_LOCAL = 0x04034b50;
 const SIG_CENTRAL = 0x02014b50;
@@ -248,6 +255,10 @@ export interface ReadOptions {
    *  background read). Mutable: a waiting background read set urgent later
    *  is served as one (`RequestGate.pump`). */
   priority?: Priority;
+  /** Per entry instead, read live while a request waits: a request is
+   *  urgent while any entry it carries is, so promoting one entry promotes
+   *  only the request it rides in. */
+  urgentOf?: (entry: ZipEntry) => boolean;
 }
 
 export interface Priority {
@@ -255,6 +266,23 @@ export interface Priority {
 }
 
 const URGENT: Priority = { urgent: true };
+
+/**
+ * Most bytes a raw deflate stream of `size` bytes takes from any honest
+ * encoder: zlib's `deflateBound` for any settings (fixed-Huffman blocks
+ * grow incompressible data by under an eighth, stored blocks by 5 bytes
+ * each), with a few bytes of slack. Bounded by the caller's cap, so an
+ * entry whose directory declares more is refused before it is read.
+ */
+export function deflateBound(size: number): number {
+  return size + Math.ceil(size / 8) + Math.ceil(size / 64) + 16;
+}
+
+/** Why `e`'s compressed size can't be its data's, or null when it can. */
+function sizesDisagree(e: ZipEntry): ZipFormatError | null {
+  if (e.method === 0 ? e.compressedSize === e.size : e.compressedSize <= deflateBound(e.size)) return null;
+  return new ZipFormatError(`${e.name} declares ${e.compressedSize} bytes of data for ${e.size} bytes`);
+}
 
 /** One package's requests in flight (see the header). */
 export class RequestGate {
@@ -439,7 +467,8 @@ export class RangeZip {
   async reopen(signal?: AbortSignal): Promise<RangeZip | null> {
     const again = await this.source.reopen?.(signal);
     if (again === undefined) return null;
-    return RangeZip.open(again.source, { tail: again.tail, signal, maxEntries: this.#maxEntries });
+    // The same gate: the connection limit is the host's, whatever the version.
+    return RangeZip.open(again.source, { tail: again.tail, signal, maxEntries: this.#maxEntries, gate: this.gate });
   }
 
   /** The whole file, of the version this package was opened at. */
@@ -465,7 +494,11 @@ export class RangeZip {
     const wanted: ZipEntry[] = [];
     for (const e of new Set(list)) {
       if (e.size > opts.cap) out.set(e, new ZipLimitError(`${e.name} is ${e.size} bytes, more than the ${opts.cap} a part may be`));
-      else wanted.push(e);
+      else {
+        const bad = sizesDisagree(e);
+        if (bad !== null) out.set(e, bad);
+        else wanted.push(e);
+      }
     }
     wanted.sort((a, b) => a.offset - b.offset);
     const runs: Run[] = [];
@@ -481,12 +514,21 @@ export class RangeZip {
         runs.push({ start, end, entries: [e] });
       }
     }
+    const urgentOf = opts.urgentOf;
     const prio = opts.priority ?? URGENT;
     // One failed request fails the call: the runs still waiting don't ask.
     let failed = false;
     await Promise.all(
       runs.map(async (run) => {
-        const release = await this.gate.take(prio, opts.signal);
+        const runPrio: Priority =
+          urgentOf === undefined
+            ? prio
+            : {
+                get urgent() {
+                  return run.entries.some((e) => urgentOf(e));
+                },
+              };
+        const release = await this.gate.take(runPrio, opts.signal);
         try {
           if (!failed) await this.#readRun(run, opts, out);
         } catch (e) {
@@ -519,8 +561,17 @@ export class RangeZip {
         out.set(e, new ZipFormatError(`${e.name} runs past the end of the file`));
         continue;
       }
+      if (run.start + dataEnd > e.bound) {
+        out.set(e, new ZipFormatError(`${e.name} runs into the next part`));
+        continue;
+      }
       if (dataEnd > buf.length) {
-        // A local header longer than its central record: read the rest.
+        // A local header longer than its central record: read the rest,
+        // which only its own name and extra can account for.
+        if (dataEnd - buf.length > LOCAL_SURPLUS_MAX) {
+          out.set(e, new ZipFormatError(`${e.name}'s local header doesn't match its directory record`));
+          continue;
+        }
         const more = await this.source.read(run.start + buf.length, run.start + dataEnd, opts.signal);
         const joined = new Uint8Array(buf.length + more.length);
         joined.set(buf, 0);

@@ -135,9 +135,9 @@ function notesPath(slidePath: string, rels: Map<string, { type: string; target: 
 
 const LIMITS = RECOMMENDED_ZIP_LIMITS;
 /** Media bytes a deck keeps in memory once read (the renderer's media
- *  limit). Past it a media part is still handed to the renderer, which
- *  keeps its own blob URL for it, but not kept here: asked for again, it is
- *  read again. */
+ *  limit). Past it a media part is still handed to the renderer but not
+ *  kept here: asked for again, it is read again. The blob URLs the
+ *  renderer makes of them have their own budget (`pptxMediaUrls.ts`). */
 export const MEDIA_HELD_MAX = LIMITS.maxMediaBytes;
 
 type TextPart = "contentTypes" | "presentation" | "presentationRels" | "tableStyles";
@@ -229,6 +229,15 @@ interface MediaRef {
   entry: ZipEntry;
 }
 
+/** A media read waiting for its task's flush. */
+interface Queued {
+  ref: MediaRef;
+  /** This picture's own: promoting it promotes nothing else. */
+  prio: Priority;
+  done: (b: Uint8Array) => void;
+  fail: (e: unknown) => void;
+}
+
 /**
  * The deck's media, read by range when the renderer first asks for one
  * (the renderer's own lazy resolver, over `RangeZip`): reads asked for in
@@ -236,7 +245,8 @@ interface MediaRef {
  * they sit side by side. A read is urgent unless asked for inside
  * `background` (the thumbnail strip's draws): the package's `RequestGate`
  * starts a background read only while no urgent one waits, and an urgent
- * ask for a picture a background read is still waiting on promotes it.
+ * ask for a picture a background read is still waiting on promotes it,
+ * and only the request it rides in: each picture has its own priority.
  * Each is bounded by the renderer's per-part limit, and at most
  * `MEDIA_HELD_MAX` bytes are kept. A file rewritten since the deck was
  * read (this window's own save included) is opened again, and a part whose
@@ -254,9 +264,7 @@ export class RangeMedia implements MediaResolver {
   #held = 0;
   readonly #loaded = new Set<string>();
   readonly #inflight = new Map<string, { data: Promise<Uint8Array>; prio: Priority }>();
-  #queue: { ref: MediaRef; prio: Priority; done: (b: Uint8Array) => void; fail: (e: unknown) => void }[] = [];
-  /** The priorities this task's reads join (one per kind, per flush). */
-  #batch: { urgent: Priority | null; background: Priority | null } = { urgent: null, background: null };
+  #queue: Queued[] = [];
   #inBackground = 0;
 
   constructor(zip: RangeZip, entries: Map<string, MediaRef>, media: Map<string, Uint8Array>, life?: AbortSignal) {
@@ -276,6 +284,11 @@ export class RangeMedia implements MediaResolver {
 
   get loadedCount(): number {
     return this.#loaded.size;
+  }
+
+  /** The bytes media part `name` inflates to, when the deck has it. */
+  sizeOf(name: string): number | undefined {
+    return this.#entries.get(name)?.entry.size;
   }
 
   /** Run `draw` with the media it asks for read as background: the
@@ -312,8 +325,7 @@ export class RangeMedia implements MediaResolver {
       }
       return have.data;
     }
-    const kind = urgent ? "urgent" : "background";
-    const prio = (this.#batch[kind] ??= { urgent });
+    const prio: Priority = { urgent };
     const data = new Promise<Uint8Array>((done, fail) => {
       if (this.#queue.length === 0) queueMicrotask(() => void this.#flush());
       this.#queue.push({ ref, prio, done, fail });
@@ -333,32 +345,38 @@ export class RangeMedia implements MediaResolver {
     return data;
   }
 
+  /** This task's reads, the urgent ones and the background ones each in
+   *  one call, so neighbours share a request. */
   #flush(): void {
     const queue = this.#queue;
     this.#queue = [];
-    this.#batch = { urgent: null, background: null };
-    const groups = new Map<Priority, typeof queue>();
-    for (const q of queue) {
-      const g = groups.get(q.prio);
-      if (g === undefined) groups.set(q.prio, [q]);
-      else g.push(q);
-    }
-    for (const [prio, batch] of groups) void this.#readBatch(prio, batch);
+    const urgent = queue.filter((q) => q.prio.urgent);
+    const background = queue.filter((q) => !q.prio.urgent);
+    if (urgent.length > 0) void this.#readBatch(urgent);
+    if (background.length > 0) void this.#readBatch(background);
   }
 
-  async #readBatch(prio: Priority, batch: { ref: MediaRef; done: (b: Uint8Array) => void; fail: (e: unknown) => void }[]): Promise<void> {
-    const opts = { signal: this.#life, cap: LIMITS.maxEntryUncompressedBytes, priority: prio };
+  async #readBatch(batch: Queued[]): Promise<void> {
+    const read = (zip: RangeZip, now: (ZipEntry | Error)[]) => {
+      const prios = new Map<ZipEntry, Priority[]>();
+      for (const [k, e] of now.entries()) if (isEntry(e)) prios.set(e, [...(prios.get(e) ?? []), batch[k].prio]);
+      return zip.readMany(now.filter(isEntry), {
+        signal: this.#life,
+        cap: LIMITS.maxEntryUncompressedBytes,
+        urgentOf: (e) => prios.get(e)?.some((p) => p.urgent) ?? false,
+      });
+    };
     try {
       let zip = this.#zip;
       let got: Map<ZipEntry, Uint8Array | Error>;
       let now = batch.map((b) => current(zip, b.ref.entry));
       try {
-        got = await zip.readMany(now.filter(isEntry), opts);
+        got = await read(zip, now);
       } catch (e) {
         if (!(e instanceof FileChangedError)) throw e;
         zip = await this.#reopen(zip);
         now = batch.map((b) => current(zip, b.ref.entry));
-        got = await zip.readMany(now.filter(isEntry), opts);
+        got = await read(zip, now);
       }
       for (const [k, b] of batch.entries()) {
         const e = now[k];
@@ -488,6 +506,18 @@ const PART_BYTES = new WeakMap<PptxFiles, number>();
 export function deckHeldBytes(deck: Deck): number {
   const r = deck.presentation.mediaResolver;
   return deck.partBytes + (r instanceof RangeMedia ? r.loadedBytes : 0);
+}
+
+/** Bytes the renderer's media URL `key` stands for (`pptxMediaUrls.ts`):
+ *  a media part's own size, or the part's a derived key (`<part>:emf-pdf`)
+ *  names; `fallback` for one drawn from nothing in the package. */
+export function mediaBytes(deck: Deck, key: string, fallback: number): number {
+  const r = deck.presentation.mediaResolver;
+  const sizeOf = (name: string) => (r instanceof RangeMedia ? r.sizeOf(name) : undefined) ?? deck.presentation.media.get(name)?.byteLength;
+  const own = sizeOf(key);
+  if (own !== undefined) return own;
+  const colon = key.lastIndexOf(":");
+  return (colon > 0 ? sizeOf(key.slice(0, colon)) : undefined) ?? fallback;
 }
 
 /** Draw with the media it asks for read behind the stage's (a thumbnail). */

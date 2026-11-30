@@ -1106,7 +1106,11 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   open, each picture or video when a slide first shows it, the stage's before the thumbnails', the
   file pinned to one version; a deck of up to 24 MB on a fast local link is read whole in one go), and only
   a model past the renderer's limits (4,000 parts, a 32 MB part, 256 MB of XML) is refused, saying
-  what was too large. Edit mode reads the whole file once (up to 512 MB) for the save's hash. A reveal's
+  what was too large. A picture's directory sizes are checked before it is read (no more is fetched
+  than its declared size can take), and the pictures' blob URLs are bounded (192 MB past what the
+  drawn slides hold, the least recently used let go). Edit mode reads the whole file once (up to
+  512 MB) for the save's hash; a later version on disk is read whole again only while editing or
+  while unsaved edits must follow it, otherwise at the next press of edit. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.
   A click in the show advances one build, as the clicker would, except on a link in the slide (a
   web link opens through the app, a slide link jumps) and when the press dragged or selected text.
