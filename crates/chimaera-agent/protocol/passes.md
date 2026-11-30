@@ -2234,3 +2234,29 @@ Probed in a temp folder with throwaway settings and MCP configs (`--setting-sour
 - A Claude terminal (TUI, haiku) on an isolated daemon through start, a turn, `/compact` and a resume after a daemon restart: Claude's debug log shows the hook at `SessionStart:startup` (158 ms, status 0), `compact` (20 ms) and `resume` (306 ms, the daemon just booted), each answering `{}`; the terminal showed only Claude's own "Running SessionStart hooks…" progress, no error. With `http_proxy` / `ALL_PROXY` pointing at a dead port the hook still answered, where a plain curl failed.
 - Live smoke subset (claude 2.1.332, codex 0.164.0): `claude_hooks_fire_alongside_stream_json` (now with the SessionStart command hook: its POST arrived at startup with the Bearer header and `source:"startup"`), `claude_manual_compaction_emits_status_lifecycle`, `codex_fork_rollback_and_compact_surface`, `driver_codex_developer_note_reaches_fresh_and_resumed_threads`, `codex_native_plan_updates_through_completion`, both `driver_stack_end_to_end_*`: all passed.
 - Live through an isolated daemon (agent paths set to wrappers adding `CLAUDE_CODE_AUTO_COMPACT_WINDOW=40000` / `-c model_auto_compact_token_limit=21000`): a haiku Claude chat with a 3-step `update_plan` plan compacted twice mid-turn; the transcript holds the hook's plan note each time, and the agent advanced the card to all completed across two turns; a manual `/compact` with every step completed added no note. A Codex chat (gpt-6.1-sol) compacted five times in one turn; its rollout holds the injected plan note after the two compactions with a step left and none after the rest, and its plan reached all completed.
+
+## Pass 70 — 2026-11-30: what a compaction looks like from outside (claude 2.1.332, grok 1.0.70, agy acp 1.5.18, cursor 2026.10.14)
+
+Claude: a command hook logging every event in a throwaway `--settings`, `-p --resume … "/compact"` and an `Agent` call (3 haiku runs, $0.065). ACP: a raw ACP client over stdio in a temp workspace (initialize → authenticate → `session/new`), cheapest model: Grok `grok-4.7-build-fast` (3 billed turns, ≈ $0.08 by its `costUsdTicks`), `agy acp` `gemini-3.8-flash` (3 sessions on the free tier), Cursor handshake only (no turn) plus its bundle.
+
+### Observed
+
+- **Claude:** `/compact` fires `PreCompact {trigger:"manual"}`, then a `SubagentStop` with `agent_id` set and `agent_type: ""` (its `last_assistant_message` is the compaction summary, its `agent_transcript_path` under `subagents/`; no `SubagentStart` came before it), then `SessionStart {source:"compact"}` and `PostCompact`, and no `Stop`. A subagent the agent started fires `SubagentStart` and `SubagentStop`, both with `agent_type` named (`general-purpose`); its `SubagentStop` may come after the parent's `Stop`.
+- **Grok 1.0.70:** `/compact` ends with `_x.ai/session_notification {update: {sessionUpdate: "auto_compact_completed", tokens_before, tokens_after, summary_preview}}` (the manual command reports the auto kind); `_x.ai/session/info` then counts `compactionCount: 1`. The binary also has `auto_compact_started {tokens_used, context_window, percentage}`, `auto_compact_failed`, `auto_compact_cancelled` and `compaction_checkpoint`. Grok hands its own task list back after a compaction (binary: "This is your task list from before the conversation was compacted"): after `/compact` the model listed its `todo_write` list exactly. `GROK_CONFIG` `{"session":{"auto_compact_threshold_percent":3}}` left the reported threshold at 80, so no automatic compaction was run.
+- **Cursor 2026.10.14:** the ACP command list has no compaction command; the ACP presenter (`presentInteractionUpdate`) forwards only text, tool and thinking updates and drops the internal `summary_started` / `summary_completed` updates; `summarizeAction` is sent by the TUI alone. Nothing on the ACP wire marks a summarization. Its task list is its own (`updateTodos`, read back with `readTodos`).
+- **agy acp 1.5.18:** `/compact` sent no frame but `usage_update`, and `used` rose (10621 → 12244) before falling a little on the next turn (10801), so a drop in `used` does not mark it. `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 11000, 12000 and 25000 never started an automatic compaction, even at 34,756 used. `agy acp` now has a plan tool of its own, `update_steps` (`args.steps [{title, status}]`, `kind: "other"`, title "Run update_steps"), which the model called unprompted; its list survived `/compact`.
+
+### Adopted
+
+- Claude: `SubagentStop` maps to no agent state (`agent_state::map_event`), so neither a `/compact` nor a background subagent finishing after the session's `Stop` leaves an idle terminal reading "running"; a subagent that hands work back is followed by the session's own tool hooks. `PreCompact` and `PostCompact` (not wired) map to no state either, so wiring them would not bring it back.
+- ACP: nothing is sent after a compaction. Grok does it itself; Cursor and Antigravity give no signal.
+
+### Not adopted (recorded for later)
+
+- Grok's `auto_compact_*` notifications as a chat compaction status (the usage meter could show it).
+- How an `agy acp` chat shows `update_steps` beside Chimaera's `update_plan` (Pass 45's "Antigravity has no plan tool" no longer holds for `agy acp`).
+
+### Gate (Pass 70)
+
+- Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
+- Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.

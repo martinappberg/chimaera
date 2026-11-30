@@ -956,7 +956,7 @@ pub(crate) fn spawn_jobs_task(state: Arc<AppState>) {
     });
 }
 
-fn session_kind(state: &AppState, sid: &str) -> (Option<String>, &'static str) {
+pub(crate) fn session_kind(state: &AppState, sid: &str) -> (Option<String>, &'static str) {
     let agent = crate::lock(&state.agents)
         .get(sid)
         .map(|r| r.kind.as_str().to_string());
@@ -1469,6 +1469,35 @@ pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<
     }
 }
 
+/// [`place_highlight`] on the blocking pool within [`OUTPUT_STAT_BUDGET`],
+/// one check per workspace at a time ([`InFlight`], keyed apart from the
+/// output batches): a stat on a hung mount never returns, and the budget
+/// gives up the wait, not the thread, so a check still out refuses the
+/// next one instead of stranding another blocking thread.
+pub(crate) async fn check_highlight(
+    ws: &str,
+    written: String,
+    root: PathBuf,
+    cwd: PathBuf,
+) -> Result<String, String> {
+    let Some(claim) = InFlight::claim(&format!("highlight\u{0}{ws}")) else {
+        return Err(
+            "an earlier highlight's file is still being checked in this workspace".to_string(),
+        );
+    };
+    let shown = written.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        let _claim = claim;
+        place_highlight(&written, &root, &cwd)
+    });
+    match tokio::time::timeout(OUTPUT_STAT_BUDGET, check).await {
+        Ok(Ok(placed)) => placed,
+        _ => Err(format!(
+            "couldn't check {shown}: the file system didn't answer within 5 s"
+        )),
+    }
+}
+
 /// The session's folder as a second base for [`place_output`]: when it is
 /// the workspace root or under it, or a folder that is neither a
 /// filesystem root nor the home directory or one of its ancestors (a
@@ -1536,13 +1565,39 @@ impl Drop for InFlight {
     }
 }
 
+/// The turn's candidates with the final answer's embed targets first (the
+/// viewable ones, at most [`timeline::OUTPUTS_MAX`] of them, each an edit when an edit tool
+/// wrote the same path), so the outputs cap never drops a file the answer
+/// showed: the dashboard tiles only those. Paths compare as `candidate_path`
+/// resolves them against `cwd`.
+fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, bool)> {
+    let edited: Vec<PathBuf> = job
+        .candidates
+        .iter()
+        .filter(|(_, edit)| *edit)
+        .filter_map(|(written, _)| candidate_path(written, cwd))
+        .collect();
+    let mut out: Vec<(String, bool)> = job
+        .embeds
+        .iter()
+        .filter(|(target, _)| is_artifact_path(target))
+        .take(timeline::OUTPUTS_MAX)
+        .map(|(target, _)| {
+            let edit = candidate_path(target, cwd).is_some_and(|abs| edited.contains(&abs));
+            (target.clone(), edit)
+        })
+        .collect();
+    out.extend(job.candidates.iter().cloned());
+    out
+}
+
 /// The edit-tool files alone, checked lexically: what an episode lists
 /// when nothing may be stat'ed (no window, a backlog, a batch still out).
 fn lexical_edits(job: &OutputJob) -> Confirmed {
     let home = home_dir();
     let cwd = cwd_base(&job.root, &job.cwd, home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
-    for (written, edit) in &job.candidates {
+    for (written, edit) in &embeds_first(job, &job.cwd) {
         if !edit {
             continue;
         }
@@ -1580,7 +1635,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
-    for (written, edit) in &job.candidates {
+    for (written, edit) in &embeds_first(job, &real_cwd) {
         let Some(abs) = candidate_path(written, &real_cwd) else {
             continue;
         };
@@ -2174,6 +2229,37 @@ mod tests {
                 },
             ]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A turn that edits more viewable files than the outputs cap and then
+    /// embeds a figure still shows the figure: the dashboard tiles only what
+    /// an answer showed. With the stat batch and on the lexical fallback.
+    #[tokio::test]
+    async fn an_embedded_figure_survives_the_outputs_cap() {
+        let root = scratch("outputs-shown-cap");
+        let mut candidates: Vec<(String, bool)> = (0..timeline::OUTPUTS_MAX + 3)
+            .map(|i| (format!("docs/page{i}.md"), true))
+            .collect();
+        for (doc, _) in &candidates {
+            touch(&root.join(doc), 0);
+        }
+        touch(&root.join("plot.png"), 0);
+        candidates.push(("plot.png".into(), true));
+        let as_refs: Vec<(&str, bool)> = candidates.iter().map(|(p, e)| (p.as_str(), *e)).collect();
+        let now = crate::session_view::now_ms();
+        let shown = [timeline::Shown {
+            path: "plot.png".into(),
+            caption: Some("Accuracy by epoch".into()),
+        }];
+        for window in [Some((now - 1000, now + 1000)), None] {
+            let mut job = job(&root, &root, &as_refs);
+            job.embeds = prose_embeds("Done.\n\n![Accuracy by epoch](plot.png)");
+            let confirmed = confirm("ws-shown-cap", job, window).await;
+            assert_eq!(confirmed.shown, shown, "{window:?}");
+            assert_eq!(confirmed.outputs.len(), timeline::OUTPUTS_MAX);
+            assert_eq!(confirmed.outputs[0], "plot.png");
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 

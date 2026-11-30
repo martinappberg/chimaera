@@ -30,8 +30,9 @@ export interface OutputPrefs {
   keep: string[];
   /** Paths the viewer took off the grid, oldest first, each with the
    *  Timeline `ts` of the version that was showing (or the removal time):
-   *  Remove means "I have seen this version", so a LATER episode producing
-   *  the path again brings it back. */
+   *  Remove means "I have seen this version", so a LATER episode showing
+   *  the path, or a later highlight of it, brings it back (a removed
+   *  highlight leads again only when highlighted again). */
   remove: OutputRemoval[];
 }
 

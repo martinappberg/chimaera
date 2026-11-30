@@ -1014,7 +1014,10 @@ async fn highlight_result_names_one_checked_file_on_the_timeline() {
 
     // The same again appends nothing.
     let (is_error, text) = call(abs("figs/../figs/plot.png"), "Loss falls after warm-up").await;
-    assert!(!is_error && text.contains("already leads"), "{text}");
+    assert!(
+        !is_error && text.contains("already the newest highlight"),
+        "{text}"
+    );
     assert_eq!(highlights(&state).await.len(), 1);
 
     // A handful an hour: five more, then a refusal.

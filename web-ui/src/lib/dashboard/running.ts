@@ -64,6 +64,11 @@ export function useCards(density: string): boolean {
   return density === "comfortable";
 }
 
+/** How long an agent that stopped still counts as working for the order:
+ *  a hook-less terminal agent's busy signal is its output, which flickers
+ *  between bursts, and a row must not jump under the pointer. */
+export const WORKING_GRACE_MS = 20_000;
+
 /**
  * When this page saw each agent start or stop working (`isBusy` flipping),
  * in epoch ms. The roster carries no activity stamp, and a turn's Timeline
@@ -74,6 +79,7 @@ export function useCards(density: string): boolean {
 export class ActivityClock {
   private busy = new Map<string, boolean>();
   private at = new Map<string, number>();
+  private stopped = new Map<string, number>();
 
   observe(agents: readonly Session[], busy: (s: Session) => boolean, nowMs: number): void {
     const ids = new Set<string>();
@@ -81,13 +87,18 @@ export class ActivityClock {
       ids.add(s.id);
       const now = busy(s);
       const before = this.busy.get(s.id);
-      if (before !== undefined && before !== now) this.at.set(s.id, nowMs);
+      if (before !== undefined && before !== now) {
+        this.at.set(s.id, nowMs);
+        if (now) this.stopped.delete(s.id);
+        else this.stopped.set(s.id, nowMs);
+      }
       this.busy.set(s.id, now);
     }
     for (const id of [...this.busy.keys()]) {
       if (!ids.has(id)) {
         this.busy.delete(id);
         this.at.delete(id);
+        this.stopped.delete(id);
       }
     }
   }
@@ -95,6 +106,13 @@ export class ActivityClock {
   /** The last start or stop this page saw; undefined before one. */
   seen(id: string): number | undefined {
     return this.at.get(id);
+  }
+
+  /** Working for the order: busy, or stopped within `WORKING_GRACE_MS`. */
+  working(s: Session, busy: (s: Session) => boolean, nowMs: number): boolean {
+    if (busy(s)) return true;
+    const stop = this.stopped.get(s.id);
+    return stop !== undefined && nowMs - stop < WORKING_GRACE_MS;
   }
 }
 
@@ -111,21 +129,21 @@ export function lastTimelineActivity(entries: readonly { sid?: string; ts: numbe
 
 /**
  * Whoever did something latest first: agents working now lead (each is
- * doing something this moment), then the rest; within each, the newest of
- * what the page saw (`seen`), the newest Timeline entry (`timeline`) and the
- * session's start; creation order breaks ties. A working agent's stamp is
- * when it started working, so the working ones keep their places while
- * they work.
+ * doing something this moment), in the order they started, so a working
+ * row keeps its place while it works; then the rest, each by the newest of
+ * what the page saw (`seen`), its newest Timeline entry (`timeline`) and
+ * the session's start, creation order breaking ties. `agents` comes in
+ * creation order (`runningAgents`).
  */
 export function byActivity(
   agents: readonly Session[],
-  busy: (s: Session) => boolean,
+  working: (s: Session) => boolean,
   seen: (id: string) => number | undefined,
   timeline: ReadonlyMap<string, number>,
 ): Session[] {
   const stamp = (s: Session): number => Math.max(seen(s.id) ?? 0, timeline.get(s.id) ?? 0, s.created_at * 1000);
-  const keyed = agents.map((s, i) => ({ s, i, busy: busy(s), at: stamp(s) }));
-  keyed.sort((a, b) => Number(b.busy) - Number(a.busy) || b.at - a.at || a.i - b.i);
+  const keyed = agents.map((s, i) => ({ s, i, working: working(s), at: stamp(s) }));
+  keyed.sort((a, b) => Number(b.working) - Number(a.working) || (a.working ? 0 : b.at - a.at) || a.i - b.i);
   return keyed.map((k) => k.s);
 }
 

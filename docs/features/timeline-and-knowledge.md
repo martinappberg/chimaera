@@ -90,7 +90,8 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     job is stamped when the daemon notices, and only jobs seen live earlier can be noticed.
   - **Outputs** (`evidence.outputs`, `episodes.rs` `confirm_outputs` and `place_output`; detail
     in the [server reference](../../crates/chimaera-server/REFERENCE.md#episodesrs)): at most 12
-    paths (`timeline::OUTPUTS_MAX`), in the order the turn produced them, of files a person looks
+    paths (`timeline::OUTPUTS_MAX`), the files the final answer embedded first (so the cap never drops
+    one; the dashboard tiles only those), then in the order the turn produced them, of files a person looks
     at or opens — figures, HTML reports, PDFs, tables, notebooks, documents — by the chat
     gallery's rules (`web-ui/src/lib/chat/artifacts.ts`). Candidates are the turn's edit-tool
     files with such an extension and the paths its command lines, command output and final prose

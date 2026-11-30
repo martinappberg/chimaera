@@ -66,8 +66,9 @@
   const timelineAt = $derived(lastTimelineActivity(timelineStore.entries));
   const agents = $derived.by(() => {
     const live = runningAgents(sessions.values(), wsId);
-    activity.observe(live, isBusy, Date.now());
-    return byActivity(live, isBusy, (id) => activity.seen(id), timelineAt);
+    const now = Date.now();
+    activity.observe(live, isBusy, now);
+    return byActivity(live, (s) => activity.working(s, isBusy, now), (id) => activity.seen(id), timelineAt);
   });
   const cards = $derived(useCards(getSetting("dashboard.cardDensity")));
 
@@ -252,7 +253,7 @@
                 <button
                   class="tasks"
                   aria-expanded={open}
-                  aria-controls="dash-tasks-{s.id}"
+                  aria-controls={open ? `dash-tasks-${s.id}` : undefined}
                   aria-label="{open ? 'fold' : 'show'} the task list of {nameOf(s)} ({plan} done)"
                   title={open ? "fold the task list" : "show the task list"}
                   onclick={() => toggleTasks(s.id)}

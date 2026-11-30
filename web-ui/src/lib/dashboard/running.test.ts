@@ -3,6 +3,7 @@ import type { Session } from "../workspace/sessions";
 import { isBusy } from "../workspace/sessions";
 import {
   ActivityClock,
+  WORKING_GRACE_MS,
   byActivity,
   cardFooter,
   cardSteps,
@@ -78,6 +79,24 @@ describe("byActivity", () => {
       ["c", 50_000],
     ]);
     expect(byActivity(agents, isBusy, none, timeline).map((x) => x.id)).toEqual(["b", "a", "c", "d"]);
+  });
+
+  it("keeps working agents in the order they started, whatever they did since", () => {
+    const agents = [working("a", 1), working("b", 2), idle("c", 3)];
+    // b sent a message a moment ago; it keeps its place behind a.
+    const timeline = new Map([["b", 99_000]]);
+    expect(byActivity(agents, isBusy, none, timeline).map((x) => x.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("counts a stop as working for a short grace, so a flicker never moves a row", () => {
+    const clock = new ActivityClock();
+    const tui = (active: boolean) => s({ id: "t", created_at: 1, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    clock.observe([tui(true)], isBusy, 1_000);
+    clock.observe([tui(false)], isBusy, 2_000);
+    expect(clock.working(tui(false), isBusy, 2_000 + WORKING_GRACE_MS - 1)).toBe(true);
+    expect(clock.working(tui(false), isBusy, 2_000 + WORKING_GRACE_MS)).toBe(false);
+    clock.observe([tui(true)], isBusy, 3_000);
+    expect(clock.working(tui(true), isBusy, 99_999)).toBe(true);
   });
 
   it("falls back to creation order, newest first, with nothing else to go on", () => {

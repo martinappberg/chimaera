@@ -23,6 +23,17 @@ pub(super) fn test_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// A stand-in agent binary that stays up (`exec sleep 600`) whatever its
+/// arguments, so its session is not retired under a test that reads what
+/// the spawn wrote (a session that ends has its runtime files removed).
+pub(super) fn sleeping_agent(label: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = test_dir(label).join("agent");
+    std::fs::write(&path, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 /// Test state with its workspace registry persisted under a temp dir
 /// (equivalent to pointing data_dir at a temp HOME, without the global
 /// env-var mutation that races across parallel tests).

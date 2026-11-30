@@ -1035,8 +1035,6 @@ fn highlight_tool_def() -> Value {
 /// tile is for the rare result, and each one is a Timeline entry.
 const HIGHLIGHTS_PER_WINDOW: usize = 6;
 const HIGHLIGHT_WINDOW_MS: u64 = 60 * 60 * 1000;
-/// The path check's budget: a stat on a hung network mount never returns.
-const HIGHLIGHT_STAT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Per session, the stamps of its recent highlights (pruned on every call,
 /// so only sessions with one inside the window stay).
@@ -1045,7 +1043,7 @@ static HIGHLIGHTS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// `highlight_result`: check the file as an output is checked
-/// (`episodes::place_highlight`, off the reactor within a budget), then
+/// (`episodes::check_highlight`, off the reactor within a budget), then
 /// append a `highlight` Timeline entry naming it with the caption. The
 /// dashboard resolves the path when it draws, so a file deleted later just
 /// leaves the grid. A repeat of the workspace's newest highlight appends
@@ -1071,19 +1069,11 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
     let caption_raw = args.get("caption").and_then(|c| c.as_str()).unwrap_or("");
     let root = workspace.root.clone();
     let cwd = session_cwd(state, agent_id).unwrap_or_else(|| root.clone());
-    let written = raw.to_string();
-    let placed = tokio::time::timeout(
-        HIGHLIGHT_STAT_BUDGET,
-        tokio::task::spawn_blocking(move || {
-            crate::episodes::place_highlight(&written, &root, &cwd)
-        }),
-    )
-    .await;
-    let path = match placed {
-        Ok(Ok(Ok(path))) => path,
-        Ok(Ok(Err(why))) => return tool_error(why),
-        _ => return tool_error(format!("couldn't check {raw} in time; try again")),
-    };
+    let path =
+        match crate::episodes::check_highlight(&workspace.id, raw.to_string(), root, cwd).await {
+            Ok(path) => path,
+            Err(why) => return tool_error(why),
+        };
     let Some(caption) = crate::episodes::clean_caption(Some(caption_raw), &path) else {
         return tool_error(
             "caption: one line saying what the result shows (not only the file's name)".to_string(),
@@ -1100,7 +1090,9 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
         .as_ref()
         .is_some_and(|h| h.path == path && h.caption.as_deref() == Some(caption.as_str()))
     {
-        return tool_text(format!("{path} already leads the workspace dashboard."));
+        return tool_text(format!(
+            "{path} is already the newest highlight, with that caption."
+        ));
     }
     let now = crate::timeline::now_ms();
     {
@@ -1119,16 +1111,7 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
         }
         mine.push(now);
     }
-    let (agent, ui) = (
-        crate::lock(&state.agents)
-            .get(agent_id)
-            .map(|r| r.kind.as_str().to_string()),
-        if state.chat.get(agent_id).is_some() {
-            "chat"
-        } else {
-            "term"
-        },
-    );
+    let (agent, ui) = crate::episodes::session_kind(state, agent_id);
     let mut entry = Entry::new(Kind::Highlight);
     entry.sid = Some(agent_id.to_string());
     entry.name = crate::session_view::display_name_now(state, agent_id);
@@ -1141,6 +1124,8 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
         caption: Some(caption),
     });
     state.timeline.append(&workspace.id, entry).await;
+    // `append`'s contract: the caller wakes `/ws/events` for the nudge.
+    state.changes.notify_waiters();
     tool_text(format!(
         "{path} now leads the workspace dashboard's results. The user can remove it."
     ))
