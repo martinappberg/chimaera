@@ -1322,6 +1322,17 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
+        // The reused settings name the SessionStart hook script and its
+        // header file: written again, since a scrub may have taken them
+        // alone (the hook would fail at every start and compaction).
+        let hook = crate::lock(&state.agents).get(id).map(|record| {
+            (
+                state.runtime_dir(),
+                id.to_string(),
+                record.key.clone(),
+                state.port,
+            )
+        });
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1329,7 +1340,14 @@ async fn resolve_respawn_inputs(
             if !(probe_settings.exists() && probe_mcp.exists()) {
                 return false;
             }
-            match crate::agents::refresh_settings_compaction(&probe_settings, compaction) {
+            let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
+                .and_then(|()| match &hook {
+                    Some((runtime, id, key, port)) => {
+                        crate::agents::write_hook_script(runtime, id, key, *port).map(|_| ())
+                    }
+                    None => Ok(()),
+                });
+            match refreshed {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, path = %probe_settings.display(), "settings file unusable; regenerating");
