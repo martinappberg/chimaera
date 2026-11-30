@@ -694,6 +694,17 @@ pub(crate) fn subagent_identity(payload: &serde_json::Value) -> Option<(&str, &s
     Some((id, label))
 }
 
+/// Whether a subagent hook names its type: every subagent the agent started
+/// does (`general-purpose`, `Explore`, …); Claude's internal forks, such as
+/// the compaction's, carry `agent_type: ""` (claude 2.1.332, Pass 70).
+fn typed_subagent(payload: &serde_json::Value) -> bool {
+    payload
+        .get("agent_type")
+        .or_else(|| payload.get("agentType"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty())
+}
+
 /// The `now_line` update a hook event implies: `Some(Some(line))` replaces
 /// it, `Some(None)` clears it (a turn boundary — the old line is stale),
 /// `None` keeps the current one. Tool events yield the task's one-line
@@ -779,13 +790,18 @@ pub(crate) fn statusline_usage(payload: &serde_json::Value) -> AgentUsage {
 /// intentionally maps to `None`: the last state is kept, and the PTY exit
 /// still reaps the whole session (a closed claude TUI vanishes). Nor does
 /// `SessionStart`: its command hook runs for an idle session at startup and
-/// resume, and after a `/compact` that may end no turn (Pass 69).
+/// resume, and after a `/compact` that may end no turn (Pass 69). Nor does
+/// a `SubagentStop` with no `agent_type`: Claude's own compaction fork fires
+/// one, typeless and with no `SubagentStart`, between `PreCompact` and the
+/// `compact` SessionStart, and no `Stop` follows, so it would leave an idle
+/// session reading "running" (Pass 70).
 pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<AgentState> {
     match event {
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-        | "PostToolBatch" | "SubagentStart" | "SubagentStop" | "PreCompact" | "PostCompact" => {
+        | "PostToolBatch" | "SubagentStart" | "PreCompact" | "PostCompact" => {
             Some(AgentState::Running)
         }
+        "SubagentStop" => typed_subagent(payload).then_some(AgentState::Running),
         "Notification" => {
             let kind = payload
                 .get("notification_type")
@@ -931,6 +947,32 @@ mod tests {
         );
         assert_eq!(map_event("SessionEnd", &empty), None);
         assert_eq!(map_event("SomethingNew", &empty), None);
+    }
+
+    #[test]
+    fn only_a_typed_subagent_stop_means_running() {
+        // A subagent the agent started names its type.
+        assert_eq!(
+            map_event(
+                "SubagentStop",
+                &json!({"agent_id": "a7a0", "agent_type": "general-purpose"})
+            ),
+            Some(AgentState::Running)
+        );
+        // Claude's compaction fork (captured, claude 2.1.332 `/compact`): an
+        // id, an empty type, the summary as its last message. An idle
+        // session stays idle.
+        let compaction = json!({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "aeed33fa446d963dd",
+            "agent_type": "",
+            "stop_hook_active": false,
+            "last_assistant_message": "<analysis>\nThe conversation is very short.",
+            "background_tasks": [],
+            "session_crons": []
+        });
+        assert_eq!(map_event("SubagentStop", &compaction), None);
+        assert_eq!(map_event("SubagentStop", &json!({})), None);
     }
 
     #[test]

@@ -159,6 +159,51 @@ pub(crate) fn write_fork_context(
     Ok(path)
 }
 
+/// Every per-session file the daemon may have written under the runtime
+/// folder for `session_id`: the generated settings and MCP config, the fork
+/// context, the statusline wrapper and its two stamp files, the auth header
+/// and the SessionStart hook script. A new kind of per-session file belongs
+/// here, or it outlives its session.
+pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) -> Vec<PathBuf> {
+    let script = statusline_script_path(runtime, session_id);
+    vec![
+        settings_path(runtime, session_id),
+        mcp_config_path(runtime, session_id),
+        fork_context_path(runtime, session_id),
+        script.with_extension("stamp"),
+        script.with_extension("conv"),
+        script,
+        statusline_header_path(runtime, session_id),
+        hook_script_path(runtime, session_id),
+    ]
+}
+
+/// Remove a session's files ([`session_file_paths`]) once its identity has
+/// ended (`recents::retire`). Blocking: callers on the reactor go through
+/// [`remove_session_files_later`]. A file already gone is not an error.
+pub(crate) fn remove_session_files(runtime: &std::path::Path, session_id: &str) {
+    for path in session_file_paths(runtime, session_id) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, path = %path.display(), "failed to remove session file");
+            }
+        }
+    }
+}
+
+/// [`remove_session_files`] off the reactor when one is running (eight
+/// unlinks; a stalled NFS-backed runtime folder must not hold a worker),
+/// inline otherwise.
+pub(crate) fn remove_session_files_later(runtime: PathBuf, session_id: &str) {
+    let id = session_id.to_string();
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || remove_session_files(&runtime, &id));
+        }
+        Err(_) => remove_session_files(&runtime, &id),
+    }
+}
+
 pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
     let path = fork_context_path(runtime, session_id);
     if let Err(error) = std::fs::remove_file(&path) {

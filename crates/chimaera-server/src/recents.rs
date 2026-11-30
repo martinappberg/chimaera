@@ -421,10 +421,13 @@ fn retire_inner(
     // desktop drops): uploads are session-lifetime state, and leaving them
     // would grow ~/.chimaera without bound on shared login nodes.
     crate::upload::prune_session_uploads(state, session_id);
-    // And its prelude file (runtime tmp — night-scrub would get leftovers,
-    // but tidy is tidy).
+    // And its prelude file and the files its agent ran with (settings, MCP
+    // config, scripts, the key's header): runtime tmp a scrub would get,
+    // but one daemon can run hundreds of sessions between scrubs. No
+    // successor needs them: a view switch, rewind or parking never comes
+    // through here, and a Recents reopen is a new session id.
     crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
-    crate::agents::remove_fork_context(&state.runtime_dir(), session_id);
+    crate::agents::remove_session_files_later(state.runtime_dir(), session_id);
 
     // A dead Mastermind must not stay bound (the dock would show a ghost),
     // and it never lands in Recents: it is the observer, not a roster

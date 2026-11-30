@@ -444,6 +444,7 @@ async fn retire_mastermind_session(state: &Arc<AppState>, session_id: &str) {
     // recents::retire would have done).
     crate::upload::prune_session_uploads(state, session_id);
     crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
+    crate::agents::remove_session_files_later(state.runtime_dir(), session_id);
     state.changes.notify_waiters();
 }
 

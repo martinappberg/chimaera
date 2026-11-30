@@ -3530,29 +3530,12 @@ pub(crate) enum ChatSpawnFailure {
 }
 
 /// A failed fork seed must leave no visible session and no partial runtime
-/// identity behind. All paths are per-request fresh-session artifacts; async
-/// removal keeps file I/O off the reactor. The journal writer's partial-file
-/// guard independently rolls back an incomplete JSONL seed.
-async fn cleanup_failed_fork_seed(
-    runtime: PathBuf,
-    id: &str,
-    settings: Option<PathBuf>,
-    mcp_config: Option<PathBuf>,
-) {
-    let mut paths = vec![crate::agents::fork_context_path(&runtime, id)];
-    if let Some(path) = settings {
-        paths.push(path);
-        let script = crate::agents::statusline_script_path(&runtime, id);
-        paths.push(script.with_extension("stamp"));
-        paths.push(script.with_extension("conv"));
-        paths.push(script);
-        paths.push(crate::agents::statusline_header_path(&runtime, id));
-        paths.push(crate::agents::hook_script_path(&runtime, id));
-    }
-    if let Some(path) = mcp_config {
-        paths.push(path);
-    }
-    for path in paths {
+/// identity behind. All paths are per-request fresh-session artifacts
+/// (`agents::session_file_paths`); async removal keeps file I/O off the
+/// reactor. The journal writer's partial-file guard independently rolls back
+/// an incomplete JSONL seed.
+async fn cleanup_failed_fork_seed(runtime: PathBuf, id: &str) {
+    for path in crate::agents::session_file_paths(&runtime, id) {
         if let Err(error) = tokio::fs::remove_file(&path).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(%error, path = %path.display(), "fork seed cleanup failed");
@@ -3667,8 +3650,6 @@ pub(crate) async fn spawn_fresh_chat_at(
         }
     }
     let mastermind = spec.mastermind;
-    let cleanup_settings = settings.clone();
-    let cleanup_mcp_config = mcp_config.clone();
     let recipe = ChatRecipe {
         workspace_root: root,
         workspace_id: workspace.id.clone(),
@@ -3709,13 +3690,7 @@ pub(crate) async fn spawn_fresh_chat_at(
             Err(error) => Some(anyhow::anyhow!(error)),
         };
         if let Some(error) = error {
-            cleanup_failed_fork_seed(
-                state.runtime_dir(),
-                &id,
-                cleanup_settings,
-                cleanup_mcp_config,
-            )
-            .await;
+            cleanup_failed_fork_seed(state.runtime_dir(), &id).await;
             return Err(ChatSpawnFailure::Internal(error));
         }
     }
