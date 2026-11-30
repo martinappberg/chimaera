@@ -488,11 +488,14 @@ async fn a_build_the_host_cannot_run_is_its_fault_until_the_user_retries() {
             .is_some_and(|f| f.contains("not a component this host can run")),
         "{faulted}"
     );
+    // Not the catalog's fault: the agent-plugin install route still acts.
+    assert_eq!(faulted["fault_kind"], "runtime", "{faulted}");
 
     // The retry forgets it: no fault until the build is tried again.
     switch(false).await;
     switch(true).await;
-    assert!(card().await.get("fault").is_none());
+    let retried = card().await;
+    assert!(retried.get("fault").is_none() && retried.get("fault_kind").is_none());
     mcp_tool_call(&state, &sid, "k11", "broken_tool", serde_json::json!({})).await;
     assert!(
         card().await["fault"].is_string(),

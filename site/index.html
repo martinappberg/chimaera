@@ -4,15 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="max-image-preview:large" />
-    <title>Chimaera · A workspace for your AI agents</title>
+    <title>Chimaera · A workspace for everything you do with agents</title>
     <meta
       name="description"
-      content="A workspace for everything you do with agents. Keep conversations, files, and tools together, locally or on a remote host."
+      content="Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs."
     />
     <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="assets/css/styles.css?v=20261001" />
-    <link rel="stylesheet" href="assets/css/demo.css?v=20261016" />
-    <link rel="stylesheet" href="assets/css/demo-previews.css?v=20261001" />
+    <link rel="stylesheet" href="assets/css/styles.css?v=20261129c" />
+    <link rel="stylesheet" href="assets/css/asks.css?v=20261129c" />
+    <link rel="stylesheet" href="assets/css/home.css?v=20261129c" />
     <link rel="canonical" href="https://chimaera.sh/" />
     <link rel="sitemap" type="application/xml" href="sitemap.xml" />
 
@@ -22,7 +22,7 @@
     <meta property="og:title" content="Chimaera · a workspace for everything you do with agents" />
     <meta
       property="og:description"
-      content="A workspace for everything you do with agents. Keep conversations, files, and tools together, locally or on a remote host."
+      content="Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs."
     />
     <meta property="og:url" content="https://chimaera.sh/" />
     <!-- Version this filename when the card changes; social crawlers cache image URLs. -->
@@ -36,7 +36,7 @@
     <meta name="twitter:title" content="Chimaera · a workspace for everything you do with agents" />
     <meta
       name="twitter:description"
-      content="A workspace for everything you do with agents. Keep conversations, files, and tools together, locally or on a remote host."
+      content="Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs."
     />
     <meta name="twitter:image" content="https://chimaera.sh/assets/img/og-workspace-2026-10.png" />
     <meta name="twitter:image:alt" content="Chimaera. A workspace for everything you do with agents. Conversations, files, and a browser side by side." />
@@ -59,7 +59,7 @@
       "@id": "https://chimaera.sh/#software",
       "name": "Chimaera",
       "url": "https://chimaera.sh/",
-      "description": "A workspace for everything you do with agents. Keep conversations, files, and tools together, locally or on a remote host.",
+      "description": "Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs.",
       "codeRepository": "https://github.com/martinappberg/chimaera",
       "license": "https://github.com/martinappberg/chimaera/blob/main/LICENSE",
       "programmingLanguage": [
@@ -72,8 +72,8 @@
       "@type": "WebPage",
       "@id": "https://chimaera.sh/#webpage",
       "url": "https://chimaera.sh/",
-      "name": "Chimaera · A workspace for your AI agents",
-      "description": "A workspace for everything you do with agents. Keep conversations, files, and tools together, locally or on a remote host.",
+      "name": "Chimaera · A workspace for everything you do with agents",
+      "description": "Open-source workbench for your own coding agents. Inspect and point into slides, papers, figures, and data locally, over SSH, or inside Slurm jobs.",
       "inLanguage": "en",
       "isPartOf": {
         "@id": "https://chimaera.sh/#website"
@@ -121,9 +121,9 @@
         </a>
 
         <nav class="nav__links" aria-label="Primary">
-          <a href="#features">Features</a>
-          <a href="#how">How it works</a>
-          <a href="#download">Download</a>
+          <a href="#features">Workspace</a>
+          <a href="#extensions">Extensions</a>
+          <a href="#how">Where it runs</a>
           <a href="docs.html">Docs</a>
         </nav>
 
@@ -132,9 +132,14 @@
             <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
             <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /></svg>
           </button>
+          <a class="btn btn--solid btn--sm nav__get" href="#download">Download</a>
           <a class="btn btn--ghost btn--sm" href="https://github.com/martinappberg/chimaera" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.34-1.3-1.7-1.3-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.79 2.73 1.27 3.4.97.1-.76.41-1.27.74-1.56-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.38-5.25 5.67.42.36.8 1.08.8 2.18v3.23c0 .31.2.66.8.55A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z" /></svg>
             <span>GitHub</span>
+          </a>
+          <a class="btn btn--ghost btn--sm nav__star" href="https://github.com/martinappberg/chimaera" target="_blank" rel="noopener" aria-label="Star chimaera on GitHub">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>
+            <span>Star</span>
           </a>
           <button class="icon-btn nav__burger" id="burger" type="button" aria-label="Open menu" aria-controls="sheet" aria-expanded="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18" /></svg>
@@ -153,8 +158,9 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
           </button>
         </div>
-        <a href="#features" data-close>Features</a>
-        <a href="#how" data-close>How it works</a>
+        <a href="#features" data-close>Workspace</a>
+        <a href="#extensions" data-close>Extensions</a>
+        <a href="#how" data-close>Where it runs</a>
         <a href="#download" data-close>Download</a>
         <a href="docs.html" data-close>Docs</a>
         <a class="btn btn--primary" href="#download" data-close>Download</a>
@@ -165,165 +171,229 @@
       <section class="hero">
         <div class="wrap">
           <div class="hero__head">
-            <span class="eyebrow">chimaera / the agent workbench</span>
             <h1>A workspace for everything you do with agents.</h1>
-            <p class="hero__sub">Run the agents you already use, with your accounts, skills, and connections. Keep conversations, files, and outputs side by side. Work locally or on a remote host.</p>
+            <div class="hero__actions">
             <div class="hero__cta">
-              <a class="btn btn--primary btn--download" href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></svg>Get chimaera</a>
+              <a class="btn btn--solid" id="hero-dl" href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 20h14"/></svg><span id="hero-dl-label">Download</span></a>
             </div>
-            <div class="hero__meta">
-              <span><i class="dot"></i> open source</span>
-              <span><i class="dot"></i> your agents · your files</span>
-              <span><i class="dot"></i> macOS, Linux &amp; Windows (beta)</span>
+            <p class="hero__note"><span id="hero-dl-note">Free and open source</span> · <a href="#download">All platforms</a></p>
             </div>
           </div>
 
-          <figure class="workspace-demo" id="workspace">
-            <div class="wb-app" id="workspace-demo" data-scroll-active="false" tabindex="0" aria-describedby="wb-scroll-hint" data-nosnippet data-mobile-panel="file" data-pane-focus="" role="region" aria-label="Interactive sample Chimaera workspace">
-              <div class="wb-titlebar">
-                <img src="assets/img/favicon.svg" width="16" height="16" alt="">
-                <strong>chimaera</strong>
-                <button type="button" class="wb-icon-button wb-sidebar-toggle" data-action="sidebar" aria-label="Show workspace files" aria-expanded="false" aria-controls="wb-sidebar"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg></button>
-                <span class="wb-host">SSH · work-server</span>
-                <button type="button" class="wb-icon-button" data-action="expand" aria-label="Expand workspace preview" aria-pressed="false" title="Expand workspace"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/></svg></button>
+          <figure class="ask-stage" id="workspace" data-nosnippet>
+            <div class="ask-win" id="ask-win">
+              <div class="ask-rail" aria-hidden="true">
+                <div class="ask-rail__ws"><span>barley-drought-trial</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></div>
+                <div class="ask-rail__label">agents</div>
+                <div class="ask-rail__row is-active"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z" stroke-width="1.3"/></svg><span>Claude Code</span></div>
+                <div class="ask-rail__row" data-agent="Codex"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.4 4.8L3.6 8l2.8 3.2M9.6 4.8L12.4 8l-2.8 3.2" stroke-width="1.5"/></svg><span>Codex</span></div>
+                <div class="ask-rail__row" data-agent="Antigravity"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.1m-1.5 0a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M3.7 11.4q4.3-3.1 8.6 0" stroke-width="1.5"/></svg><span>Antigravity</span></div>
+                <div class="ask-rail__row ask-rail__row--more"><span>+2 more</span></div>
+                <div class="ask-rail__label">files</div>
+                <div class="ask-rail__row ask-rail__row--file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg><span>data</span></div>
+                <div class="ask-rail__row ask-rail__row--file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg><span>figures</span></div>
+                <div class="ask-rail__row ask-rail__row--file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg><span>manuscript</span></div>
+                <div class="ask-rail__row ask-rail__row--file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg><span>results</span></div>
+                <div class="ask-rail__row ask-rail__row--file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg><span>talk</span></div>
+                <div class="ask-rail__host"><i></i><span>lab-server</span><small>ssh</small></div>
               </div>
-              <div class="wb-mobile-nav" aria-label="Preview panes">
-                <button type="button" data-mobile="chat" aria-pressed="false">Agent</button>
-                <button type="button" data-mobile="file" aria-pressed="true">Files</button>
-                <button type="button" data-mobile="browser" aria-pressed="false">Browser</button>
-              </div>
-              <div class="wb-body">
-                <aside class="wb-sidebar" id="wb-sidebar" aria-label="Sample project navigation">
-                  <div class="wb-workspace-name">project-atlas <span>⌄</span></div>
-                  <nav class="wb-navigation" aria-label="Workspace views and agents">
-                    <button type="button" data-open="_dashboard" data-nav aria-pressed="false"><span class="wb-nav-icon">▦</span>dashboard</button>
-                    <button type="button" data-open="_knowledge" data-nav aria-pressed="false"><span class="wb-nav-icon">▤</span>knowledge</button>
-                    <button type="button" data-open="_extensions" data-nav aria-pressed="false"><span class="wb-nav-icon">◇</span>extensions</button>
-                    <div class="wb-rail-label">terminals</div>
-                    <button type="button" data-open="_terminal" data-nav aria-pressed="false"><span class="wb-nav-icon">›_</span>dev server</button>
-                    <div class="wb-rail-label">agents</div>
-                    <button type="button" data-agent="claude" aria-pressed="true"><svg class="wb-agent-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z"/></svg>Claude Code</button>
-                    <button type="button" data-agent="codex" aria-pressed="false"><svg class="wb-agent-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.4 4.8L3.6 8l2.8 3.2M9.6 4.8L12.4 8l-2.8 3.2"/></svg>Codex</button>
-                    <details class="wb-agent-menu"><summary>+ agent ⌄</summary><div><button type="button" data-agent="agy">Antigravity</button><button type="button" data-agent="grok">Grok Build</button><button type="button" data-agent="cursor">Cursor CLI</button></div></details>
-                  </nav>
-                  <div class="wb-files-section">
-                    <div class="wb-files-heading"><span>FILES</span><small>14</small><button type="button" class="wb-icon-button" data-action="search" aria-label="Search sample files" title="Search files"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.5" cy="6.5" r="4"/><path d="m10 10 3.5 3.5"/></svg></button></div>
-                    <input id="wb-search" type="search" aria-label="Filter sample files" placeholder="Find a file" hidden>
-                    <div class="wb-files" id="wb-files"><div class="wb-file">brief.md</div><div class="wb-file">report.pdf</div><div class="wb-file">data.xlsx</div></div>
-                  </div>
-                  <div class="wb-rail-footer"><span>⑂</span><span>main</span><span style="margin-left:auto">work-server</span></div>
-                </aside>
-                <div class="wb-stage">
-                  <section class="wb-pane wb-chat-pane" aria-label="Sample agent conversation">
-                    <div class="wb-pane-bar"><div class="wb-tab wb-tab--active" id="wb-agent-tab">Build the project overview</div></div>
-                    <div class="wb-chat-messages" id="wb-chat-messages"><div class="wb-chat-label">You</div><p>Turn the project notes and data into a report and a small interactive page.</p><div class="wb-chat-label">Claude Code</div><p>The report and interactive overview are ready.</p></div>
-                    <div class="wb-compose">
-                      <div id="wb-reference" class="wb-reference" hidden></div>
-                      <textarea id="wb-composer" aria-label="Sample message draft" placeholder="Message Claude Code" rows="2"></textarea>
-                      <div class="wb-compose-footer"><span id="wb-agent-name">Claude Code</span><span>⌄</span><span>Sample conversation</span></div>
-                    </div>
-                  </section>
-                  <div class="wb-right">
-                    <section class="wb-pane wb-preview-pane" aria-label="Sample file viewer">
-                      <div class="wb-pane-bar"><div class="wb-tabs" id="wb-tabs" role="tablist" aria-label="Open sample files"></div><button type="button" class="wb-icon-button" data-action="focus-file" aria-label="Expand file pane" title="Expand file pane"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/></svg></button></div>
-                      <div class="wb-preview-toolbar"><span id="wb-path">docs / brief.md</span><button type="button" id="wb-source" data-action="source" aria-pressed="false" hidden>Source</button><button type="button" id="wb-ref-button" data-action="reference">Reference file</button></div>
-                      <div class="wb-preview" id="wb-preview" role="tabpanel" tabindex="0"><div class="wb-page"><h2>Project atlas</h2><p>Project notes, source data, and outputs in one workspace.</p></div></div>
-                    </section>
-                    <section class="wb-pane wb-browser-pane" aria-label="Sample browser pane">
-                      <div class="wb-pane-bar"><span class="wb-tab wb-tab--active"><span aria-hidden="true">◎</span>localhost:5173</span><button type="button" class="wb-icon-button" data-action="focus-browser" aria-label="Expand browser pane" title="Expand browser pane"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/></svg></button></div>
-                      <div class="wb-browser-toolbar"><button type="button" class="wb-icon-button" data-action="reload-browser" aria-label="Reload sample browser"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 6a5 5 0 1 0 0 5M13 2v4H9"/></svg></button><span class="wb-browser-address">localhost:5173/overview</span></div>
-                      <div class="wb-browser-content" id="wb-browser-content"><div class="wb-page"><h3>Project atlas</h3><p>Interactive overview</p></div></div>
-                    </section>
-                  </div>
+              <div class="ask-chat" aria-hidden="true">
+                <div class="ask-chat__bar"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z" stroke-width="1.3"/></svg><span>Claude Code</span></div>
+                <div class="ask-chat__log" id="ask-log"></div>
+                <div class="ask-composer" id="hero-ask" data-typing="false">
+                  <div class="ask-composer__field"><span class="ask-composer__chips" id="hero-ask-chips"><span class="ask-chip">talk.pptx · slide 4 · chart</span></span><span class="ask-composer__text" id="hero-ask-text">Start this axis at zero.</span><span class="ask-composer__caret"></span></div>
+                  <span class="ask-composer__send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5v-9M4 7.5l4-4 4 4"/></svg></span>
                 </div>
               </div>
-              <span id="wb-status" class="wb-sr-only" aria-live="polite"></span>
+              <div class="ask-pane">
+                <div class="ask-pane__bar">
+                  <div class="ask-pane__tabs" role="group" aria-label="Sample files">
+                    <button type="button" data-scene="slide" aria-pressed="true">talk.pptx</button>
+                    <button type="button" data-scene="figure" aria-pressed="false">yield.png</button>
+                    <button type="button" data-scene="table" aria-pressed="false">results.csv</button>
+                    <button type="button" data-scene="pdf" aria-pressed="false">manuscript.pdf</button>
+                    <button type="button" data-scene="genome" aria-pressed="false">chr3H</button>
+                    <button type="button" data-scene="notes" aria-pressed="false" hidden>notes.md</button>
+                  </div>
+                </div>
+                <div class="ask-pane__body">
+
+                  <div class="ask-scene is-shown is-on" data-scene="slide" role="img" aria-label="A slide with its chart selected">
+                    <div class="ask-slide">
+                      <div class="ask-slide__title">Drought cuts yield at every site</div>
+                      <div class="ask-slide__cols">
+                        <div class="ask-slide__chart">
+                          <svg viewBox="0 0 240 150" aria-hidden="true"><path d="M28 12v112h204" fill="none" stroke="#c9c9cf"/><g class="ask-b4"><g fill="none" stroke="#c9c9cf" stroke-dasharray="2 3"><path d="M28 105.3h204"/><path d="M28 68.0h204"/><path d="M28 30.7h204"/></g><g fill="#6c6c74" font-size="8" font-family="system-ui, sans-serif"><text x="14" y="108.3">2</text><text x="14" y="71.0">4</text><text x="14" y="33.7">6</text></g><g fill="#3a7fc4"><rect x="42" y="26.9" width="15" height="97.1"/><rect x="92" y="41.9" width="15" height="82.1"/><rect x="142" y="15.7" width="15" height="108.3"/><rect x="192" y="51.2" width="15" height="72.8"/></g><g fill="#e0a13a"><rect x="59" y="66.1" width="15" height="57.9"/><rect x="109" y="96.0" width="15" height="28.0"/><rect x="159" y="60.5" width="15" height="63.5"/><rect x="209" y="109.1" width="15" height="14.9"/></g></g><g class="ask-af"><g fill="none" stroke="#c9c9cf" stroke-dasharray="2 3"><path d="M28 92.0h204"/><path d="M28 60.0h204"/><path d="M28 28.0h204"/></g><g fill="#6c6c74" font-size="8" font-family="system-ui, sans-serif"><text x="14" y="127.0">0</text><text x="14" y="95.0">2</text><text x="14" y="63.0">4</text><text x="14" y="31.0">6</text></g><g fill="#3a7fc4"><rect x="42" y="24.8" width="15" height="99.2"/><rect x="92" y="37.6" width="15" height="86.4"/><rect x="142" y="15.2" width="15" height="108.8"/><rect x="192" y="45.6" width="15" height="78.4"/></g><g fill="#e0a13a"><rect x="59" y="58.4" width="15" height="65.6"/><rect x="109" y="84.0" width="15" height="40.0"/><rect x="159" y="53.6" width="15" height="70.4"/><rect x="209" y="95.2" width="15" height="28.8"/></g></g><g fill="#6c6c74" font-size="8" font-family="system-ui, sans-serif"><text x="46" y="138">Site 1</text><text x="96" y="138">Site 2</text><text x="146" y="138">Site 3</text><text x="196" y="138">Site 4</text></g></svg>
+                          <span class="ask-sel ask-sel--shape"><i></i><i></i><i></i><i></i></span>
+                        </div>
+                        <ul class="ask-slide__points"><li>Yield fell at all four sites</li><li>Largest loss on sandy soil</li><li>Two lines held up under drought</li></ul>
+                      </div>
+                      <div class="ask-slide__foot"><span>Barley drought trial</span><span>4</span></div>
+                    </div>
+                  </div>
+
+                  <div class="ask-scene" data-scene="figure" role="img" aria-label="A two-panel figure with a box drawn around the second panel" hidden>
+                    <div class="ask-figure">
+                      <svg viewBox="0 0 520 220" aria-hidden="true"><g font-family="system-ui, sans-serif" fill="#3b3b40"><text x="14" y="22" font-size="12" font-weight="700">A</text><text x="30" y="22" font-size="10">Yield by site (t/ha)</text><text x="282" y="22" font-size="12" font-weight="700">B</text><text x="298" y="22" font-size="10">Yield loss under drought (%)</text></g><g fill="none" stroke="#c9c9cf"><path d="M40 36v150h200"/><path d="M308 36v150h196"/><path d="M40 146h200M40 106h200M40 66h200" stroke-dasharray="2 3"/></g><g fill="#3a7fc4"><rect x="56" y="66" width="18" height="120"/><rect x="104" y="82" width="18" height="104"/><rect x="152" y="56" width="18" height="130"/><rect x="200" y="92" width="18" height="94"/></g><g fill="#e0a13a"><rect x="76" y="112" width="18" height="74"/><rect x="124" y="140" width="18" height="46"/><rect x="172" y="104" width="18" height="82"/><rect x="220" y="152" width="18" height="34"/></g><g class="ask-b4"><g fill="none" stroke="#c9c9cf" stroke-dasharray="2 3"><path d="M308 148.5h196"/><path d="M308 111.0h196"/><path d="M308 73.5h196"/></g><g fill="#6c6c74" font-size="9" font-family="system-ui, sans-serif"><text x="292" y="151.5">20</text><text x="292" y="114.0">40</text><text x="292" y="76.5">60</text></g><g stroke="#3b3b40" stroke-width="1.4"><path d="M336 105.6V139.3"/><path d="M384 68.4V102.2"/><path d="M432 102.9V136.7"/><path d="M480 50.4V84.2"/></g><g fill="#c0504d"><circle cx="336" cy="122.4" r="4.5"/><circle cx="384" cy="85.3" r="4.5"/><circle cx="432" cy="119.8" r="4.5"/><circle cx="480" cy="67.3" r="4.5"/></g></g><g class="ask-af"><g fill="none" stroke="#c9c9cf" stroke-dasharray="2 3"><path d="M308 114.4h196"/><path d="M308 36.0h196"/></g><g fill="#6c6c74" font-size="9" font-family="system-ui, sans-serif"><text x="292" y="189.0">10</text><text x="292" y="117.4">30</text><text x="287" y="39.0">100</text></g><g stroke="#3b3b40" stroke-width="1.4"><path d="M336 93.5V119.4"/><path d="M384 63.5V89.5"/><path d="M432 90.9V116.8"/><path d="M480 52.8V78.7"/></g><g fill="#c0504d"><circle cx="336" cy="106.5" r="4.5"/><circle cx="384" cy="76.5" r="4.5"/><circle cx="432" cy="103.8" r="4.5"/><circle cx="480" cy="65.8" r="4.5"/></g></g><g fill="#6c6c74" font-size="9" font-family="system-ui, sans-serif"><text x="62" y="200">Site 1</text><text x="110" y="200">Site 2</text><text x="158" y="200">Site 3</text><text x="206" y="200">Site 4</text><text x="324" y="200">Site 1</text><text x="372" y="200">Site 2</text><text x="420" y="200">Site 3</text><text x="468" y="200">Site 4</text></g></svg>
+                      <span class="ask-sel ask-sel--area" style="left:52.5%;top:2%;width:46%;height:95%"></span>
+                    </div>
+                  </div>
+
+                  <div class="ask-scene" data-scene="table" role="img" aria-label="A table of results with three rows selected" hidden>
+                    <table class="ask-table">
+                      <thead><tr><th></th><th>site</th><th>soil</th><th>irrigated</th><th>drought</th><th>loss_pct</th><th>p_value</th></tr></thead>
+                      <tbody>
+                      <tr><td>1</td><td>Site 1</td><td>loam</td><td>6.2</td><td>4.1</td><td>33.9</td><td>0.004</td></tr>
+                      <tr><td>2</td><td>Site 2</td><td>sand</td><td>5.4</td><td>2.5</td><td>53.7</td><td>&lt;0.001</td></tr>
+                      <tr><td>3</td><td>Site 3</td><td>loam</td><td>6.8</td><td>4.4</td><td>35.3</td><td>0.002</td></tr>
+                      <tr class="ask-sel ask-sel--row"><td>4</td><td>Site 4</td><td class="ask-hit">sand</td><td>4.9</td><td>1.8</td><td>63.3</td><td>&lt;0.001</td></tr>
+                      <tr class="ask-sel ask-sel--row"><td>5</td><td>Site 5</td><td class="ask-hit">sand</td><td>4.6</td><td>1.9</td><td>58.7</td><td>&lt;0.001</td></tr>
+                      <tr class="ask-sel ask-sel--row"><td>6</td><td>Site 6</td><td class="ask-hit">sand</td><td>5.1</td><td>2.2</td><td>56.9</td><td>&lt;0.001</td></tr>
+                      <tr><td>7</td><td>Site 7</td><td>clay</td><td>6.0</td><td>4.6</td><td>23.3</td><td>0.011</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div class="ask-scene" data-scene="pdf" role="img" aria-label="A page of a manuscript with one sentence highlighted" hidden>
+                    <div class="ask-page">
+                      <div class="ask-page__h">3&ensp;Results</div>
+                      <p>We grew 24 barley lines at seven sites under irrigated and drought plots. <span class="ask-sel ask-sel--text"><span class="ask-b4">Drought reduced grain yield at every site.</span><span class="ask-af">Drought reduced grain yield at every site (mean loss 46%, 95% CI 33 to 60%).</span></span> The loss was largest on sandy soil, where it exceeded half of the irrigated yield at four sites.</p>
+                      <p>Two lines kept more than 80% of their irrigated yield. Both carry the same haplotype at a locus on chromosome 3H, described in Section 3.2.</p>
+                      <p>Soil type explained most of the variation between sites. Rainfall during grain filling explained little once soil was in the model.</p>
+                    </div>
+                  </div>
+
+                  <div class="ask-scene" data-scene="genome" role="img" aria-label="Genome tracks with one region marked" hidden>
+                    <div class="ask-genome">
+                      <svg class="ask-genome__tracks" viewBox="0 0 640 210" preserveAspectRatio="none" aria-hidden="true"><path class="ask-genome__axis" d="M0 24h640M40 19v10M200 19v10M360 19v10M520 19v10"/><path class="ask-genome__cov" d="M0 122 L40 116 L80 120 L120 110 L160 114 L200 106 L240 112 L280 98 L310 72 L335 46 L360 54 L385 80 L410 100 L450 108 L500 112 L560 116 L640 118 L640 126 L0 126Z"/><path class="ask-genome__var" d="M62 144v14M148 144v14M233 144v14M318 144v14M341 144v14M352 144v14M371 144v14M455 144v14M561 144v14"/><path class="ask-genome__var ask-genome__var--hit" d="M318 144v14M341 144v14M352 144v14M371 144v14"/><path class="ask-genome__gene-line" d="M70 186h120M290 186h130M480 186h110"/><g class="ask-genome__gene"><rect x="70" y="180" width="26" height="12" rx="2"/><rect x="130" y="180" width="60" height="12" rx="2"/><rect x="480" y="180" width="110" height="12" rx="2"/></g><g class="ask-genome__gene ask-genome__gene--hit"><rect x="290" y="180" width="40" height="12" rx="2"/><rect x="352" y="180" width="68" height="12" rx="2"/></g></svg>
+                      <span class="ask-genome__label" style="left:6.25%;top:1%;transform:translateX(-50%)">411.8 Mb</span><span class="ask-genome__label" style="left:31.25%;top:1%;transform:translateX(-50%)">412.0</span><span class="ask-genome__label" style="left:56.25%;top:1%;transform:translateX(-50%)">412.2</span><span class="ask-genome__label" style="left:81.25%;top:1%;transform:translateX(-50%)">412.4</span>
+                      <span class="ask-genome__label" style="left:14px;top:17%">coverage</span><span class="ask-genome__label" style="left:14px;top:63%">variants</span><span class="ask-genome__label" style="left:14px;top:80%">genes</span><span class="ask-genome__label ask-genome__label--hit" style="left:45.5%;top:95%">HvDRO1</span>
+                      <span class="ask-sel ask-sel--band" style="left:44%;width:23%"></span>
+                    </div>
+                  </div>
+
+                  <div class="ask-scene" data-scene="notes" role="img" aria-label="Rough notes with three lines selected" hidden>
+                    <div class="ask-notes">
+                      <div><b>1</b><span class="ask-notes__h">## friday</span></div>
+                      <div><b>2</b><span>- site 4 irrigated plot flooded again. drop it?</span></div>
+                      <div class="ask-sel ask-sel--row"><b>3</b><span><span class="ask-b4">- ok so drought = bad. everywhere. p is tiny</span><span class="ask-af">Water deficit reduced grain yield at all seven sites (p &lt; 0.001).</span></span></div>
+                      <div class="ask-sel ask-sel--row"><b>4</b><span><span class="ask-b4">- sandy sites are way worse, no idea why yet</span><span class="ask-af">The effect was most severe on sandy soils.</span></span></div>
+                      <div class="ask-sel ask-sel--row"><b>5</b><span><span class="ask-b4">- two lines barely care?? same haplotype on 3H</span><span class="ask-af">Two lines sharing a 3H haplotype were largely unaffected.</span></span></div>
+                      <div><b>6</b><span>- write this up properly at some point</span></div>
+                    </div>
+                  </div>
+
+                </div>
+              </div>
             </div>
-            <figcaption>Interactive preview. Sample files and conversations. <span id="wb-scroll-hint">Click inside to scroll the preview. Click outside to return to page scrolling.</span></figcaption>
+            <figcaption id="hero-ask-then">Slides open as editable .pptx decks. Click any shape to pass it to your agent.</figcaption>
           </figure>
         </div>
       </section>
 
-      <section class="section section--tight" id="why">
+      <section class="section" id="agents">
         <div class="wrap">
-          <div class="section-head">
-            <span class="eyebrow">built around the project</span>
-            <h2>The whole project, within reach.</h2>
-            <p>Open your project. Arrange the files, conversations, and tools you need for the task.</p>
-          </div>
-          <div class="workflow">
-            <div><span class="eyebrow">01 / your project</span><h3>Start with your files.</h3><p>Open a folder on your machine or a remote host. See the project you’re working on.</p></div>
-            <div><span class="eyebrow">02 / your workspace</span><h3>Put the work in view.</h3><p>Open a document, table, image, or app beside the conversation. Arrange the panes to suit the task.</p></div>
-            <div><span class="eyebrow">03 / your agents</span><h3>Choose who you work with.</h3><p>Use your preferred agent, bring files into the conversation, and point directly at what should change.</p></div>
+          <div class="split">
+            <div class="split__copy">
+              <h2>Use the agents and accounts you already have.</h2>
+              <p>Chimaera runs your own agent CLIs with the skills and connections you already set up, and you can install or sign in to one from the app. It provides no model and resells nothing.</p>
+              <ul class="points">
+                <li>Your agents can see and message each other in a workspace, and any prompt can reference another agent by name.</li>
+                <li>All five run as a chat, and Claude Code and Codex can switch a live conversation to their own terminal interface and back.</li>
+              </ul>
+              <a href="docs.html#agents">Supported agents <span aria-hidden="true">→</span></a>
+            </div>
+            <ul class="agent-list" aria-label="Supported agents"><li><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z" stroke-width="1.3"/></svg><span>Claude Code</span><small>Anthropic</small></li><li><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.4 4.8L3.6 8l2.8 3.2M9.6 4.8L12.4 8l-2.8 3.2" stroke-width="1.5"/></svg><span>Codex</span><small>OpenAI</small></li><li><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.1m-1.5 0a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0M3.7 11.4q4.3-3.1 8.6 0" stroke-width="1.5"/></svg><span>Antigravity</span><small>Google</small></li><li><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12L12 4M4 4h4M8 12h4" stroke-width="1.5"/></svg><span>Grok Build</span><small>xAI</small></li><li><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5v10l2.7-2.4 2 3.4 2-1.2-2-3.3 3.6-.5z" stroke-width="1.5"/></svg><span>Cursor CLI</span><small>Cursor</small></li></ul>
           </div>
         </div>
       </section>
 
       <section class="section" id="features">
         <div class="wrap">
-          <div class="section-head"><span class="eyebrow">inside the workspace</span><h2>Your agents, files, and tools. Together.</h2><p>Work with your agents, open what they make, and keep the whole project in view.</p></div>
-          <div class="features">
-            <article class="feature"><span class="eyebrow">agents + coordination</span><h3>Choose your agent. Keep your workspace.</h3><p>Chimaera runs your own Claude Code, Codex, Antigravity, Grok Build, or Cursor CLI, with your accounts, skills, and connections. Follow plans in chat, with loops and goals for supported agents.</p><a href="docs.html#agents">Meet the agent workspace →</a></article>
-            <article class="feature"><span class="eyebrow">files + feedback</span><h3>Work with what they make.</h3><p>Documents, spreadsheets, PDFs, images, notebooks, diagrams, and media beside the chat. Select a passage, region, or cell to give precise feedback. Edit text and Markdown in place.</p><a href="docs.html#previews">Explore files and previews →</a></article>
-            <article class="feature"><span class="eyebrow">context + continuity</span><h3>Put your project files to work.</h3><p>Reference a file, a passage, or a region in the conversation. Keep notes and decisions nearby, and follow the work through session history and Timeline.</p><a href="docs.html#knowledge">Put project context to work →</a></article>
-            <article class="feature"><span class="eyebrow">tools + review</span><h3>Keep your hands on the work.</h3><p>Review Git diffs and history, start an agent in its own worktree, and keep live web apps in panes. Give an agent access to a specific terminal, with its commands visible to you.</p><a href="docs.html#git">Review and run the work →</a></article>
-            <article class="feature"><span class="eyebrow">local + remote</span><h3>Go where the work is.</h3><p>Start with a folder on your machine. Connect a server over SSH, or open workspaces inside Slurm jobs. Bring the same agents, files, and tools to each project.</p><a href="docs.html#connect">Connect your machines →</a></article>
-            <article class="feature"><span class="eyebrow">extensions + skills</span><h3>Make room for your workflow.</h3><p>Bring project Knowledge into view. Compile LaTeX and Typst to PDF beside the source. Add agent skills and connections, or build new tools and views with the extension platform.</p><a href="docs.html#extensions">Extend the workbench →</a></article>
+          <div class="section-head">
+            <h2>Run analyses, build slide decks, and write papers in one workspace.</h2>
+          </div>
+          <div class="tour" id="tour">
+            <div class="tour__tabs" role="tablist" aria-label="Work in a workspace">
+              <button type="button" role="tab" id="tour-tab-analysis" aria-controls="tour-panel-analysis" aria-selected="true">Run the analysis</button>
+              <button type="button" role="tab" id="tour-tab-talk" aria-controls="tour-panel-talk" aria-selected="false" tabindex="-1">Build the talk</button>
+              <button type="button" role="tab" id="tour-tab-writeup" aria-controls="tour-panel-writeup" aria-selected="false" tabindex="-1">Write the paper</button>
+              <button type="button" role="tab" id="tour-tab-fieldview" aria-controls="tour-panel-fieldview" aria-selected="false" tabindex="-1">Explore domain data</button>
+            </div>
+            <div class="tour__panels">
+              <figure class="tour__panel is-active" role="tabpanel" id="tour-panel-analysis" aria-labelledby="tour-tab-analysis" data-nosnippet>
+                <div class="tour__shot"><picture class="only-dark"><source media="(max-width: 700px)" srcset="assets/img/showcase/analysis-dark-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/analysis-dark.webp" alt="A chat in which an agent has fitted a model, with its figure and results table open beside it and a region of the figure referenced in the message box" width="2160" height="1350" decoding="async"></picture><picture class="only-light"><source media="(max-width: 700px)" srcset="assets/img/showcase/analysis-light-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/analysis-light.webp" alt="A chat in which an agent has fitted a model, with its figure and results table open beside it and a region of the figure referenced in the message box" width="2160" height="1350" decoding="async"></picture></div>
+                <figcaption>Plots and result tables open beside the chat. Box a panel or select a few rows to steer the next run.</figcaption>
+              </figure>
+              <figure class="tour__panel" role="tabpanel" id="tour-panel-talk" aria-labelledby="tour-tab-talk" data-nosnippet>
+                <div class="tour__shot"><picture class="only-dark"><source media="(max-width: 700px)" srcset="assets/img/showcase/talk-dark-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/talk-dark.webp" alt="A chat in which an agent has built a slide deck, open beside it in the PowerPoint viewer with the chart selected and referenced in the message box" width="2160" height="1350" loading="lazy" decoding="async"></picture><picture class="only-light"><source media="(max-width: 700px)" srcset="assets/img/showcase/talk-light-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/talk-light.webp" alt="A chat in which an agent has built a slide deck, open beside it in the PowerPoint viewer with the chart selected and referenced in the message box" width="2160" height="1350" loading="lazy" decoding="async"></picture></div>
+                <figcaption>Decks are real .pptx files that play their builds and Morph transitions, and your agent sees every slide as a picture.</figcaption>
+              </figure>
+              <figure class="tour__panel" role="tabpanel" id="tour-panel-writeup" aria-labelledby="tour-tab-writeup" data-nosnippet>
+                <div class="tour__shot"><picture class="only-dark"><source media="(max-width: 700px)" srcset="assets/img/showcase/writeup-dark-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/writeup-dark.webp" alt="A manuscript source file and its compiled PDF side by side with an agent chat" width="2160" height="1350" loading="lazy" decoding="async"></picture><picture class="only-light"><source media="(max-width: 700px)" srcset="assets/img/showcase/writeup-light-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/writeup-light.webp" alt="A manuscript source file and its compiled PDF side by side with an agent chat" width="2160" height="1350" loading="lazy" decoding="async"></picture></div>
+                <figcaption>Manuscripts compile beside their source with build errors marked inline. Highlight the PDF itself to ask for an edit.</figcaption>
+              </figure>
+              <figure class="tour__panel" role="tabpanel" id="tour-panel-fieldview" aria-labelledby="tour-tab-fieldview" data-nosnippet>
+                <div class="tour__shot"><picture class="only-dark"><source media="(max-width: 700px)" srcset="assets/img/showcase/fieldview-dark-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/fieldview-dark.webp" alt="Genome tracks open beside an agent chat that refers to a region on a chromosome" width="2160" height="1350" loading="lazy" decoding="async"></picture><picture class="only-light"><source media="(max-width: 700px)" srcset="assets/img/showcase/fieldview-light-pane.webp" width="1500" height="1123"><img src="assets/img/showcase/fieldview-light.webp" alt="Genome tracks open beside an agent chat that refers to a region on a chromosome" width="2160" height="1350" loading="lazy" decoding="async"></picture></div>
+                <figcaption>Extensions pair an interactive view of a specialist format with agent tools that read the same files and know what you are viewing.</figcaption>
+              </figure>
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="section" id="knowledge">
+      <section class="section" id="files">
         <div class="wrap">
-          <div class="showcase project-context">
-            <figure class="context-view" aria-label="Illustrative Timeline and Knowledge views">
-              <div class="context-view__head"><span>project atlas</span><span>Project context</span></div>
-              <div class="context-view__timeline" data-nosnippet>
-                <div class="context-view__label"><h3>Timeline</h3><span>Today</span></div>
-                <div class="context-event"><span class="context-event__time">10:24</span><div><strong>Summary and chart completed</strong><span>Claude Code · report.md · figure.svg</span></div></div>
-                <div class="context-event"><span class="context-event__time">10:27</span><div><strong>Report reviewed against the source</strong><span>Codex · results.csv</span></div></div>
-              </div>
-              <div class="context-view__knowledge" data-nosnippet>
-                <div class="context-view__label"><h3>Knowledge</h3><span>From project files</span></div>
-                <div class="context-note"><span class="eyebrow">decision</span><p>Keep the source table alongside every report.</p></div>
-                <div class="context-note"><span class="eyebrow">handoff</span><p>Report reviewed. Next: compare with last month.</p></div>
-              </div>
-              <figcaption>Illustrative project activity and recorded knowledge</figcaption>
-            </figure>
-            <div class="showcase__body">
-              <span class="eyebrow">knowledge + extensions</span>
-              <h2>Put your project knowledge in view.</h2>
-              <p>Follow project activity in Timeline. Use Knowledge extensions to browse the findings, decisions, and handoffs recorded in your files.</p>
-              <p>Extensions add new views, file viewers, and tools for your agents. Choose the ones that suit your work, or build your own.</p>
-              <div class="context-links"><a href="docs.html#knowledge">Explore project context <span aria-hidden="true">→</span></a><a href="docs.html#extensions">Explore extensions <span aria-hidden="true">→</span></a></div>
+          <div class="split split--flip">
+            <div class="split__copy">
+              <h2>Open project files in place and point at any part of them.</h2>
+              <p>Inspect PDFs, notebooks, spreadsheets, and media without copying them off the host, and edit Markdown or slide decks directly. Select cells, passages, image regions, slide shapes, or timestamps to attach them straight to your message.</p>
+              <a href="docs.html#previews">Files and references <span aria-hidden="true">→</span></a>
             </div>
+            <ul class="file-wall" aria-label="Some of the file types that open as views"><li>.md</li><li>.pdf</li><li>.docx</li><li>.pptx</li><li>.xlsx</li><li>.csv</li><li>.parquet</li><li>.ipynb</li><li>.png</li><li>.svg</li><li>.mp4</li><li>.wav</li><li>.html</li><li>.tex</li><li>.typ</li><li>.py</li><li>.R</li><li>.vcf</li><li>.bam</li><li>.gff3</li></ul>
           </div>
+        </div>
+      </section>
+
+      <section class="section" id="extensions">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Rich, agent-first extensions you can customize.</h2>
+            <p>Each extension pairs an interactive view for you with native tools for your agents on the same files. Install curated extensions on a click, or build your own in a WebAssembly sandbox that declares its permissions up front.</p>
+          </div>
+          <div class="features">
+            <article class="feature"><h3>LaTeX and Typst</h3><p>Compiles the PDF beside its source with build errors marked inline. Gives your agents a compile tool and installs the compiler for you.</p></article>
+            <article class="feature"><h3>PowerPoint and Manimble</h3><p>Your agents see every slide and build as a picture, read each shape and its animation, see what changed in the file, and run a deck check. Manimble decks open beside their code.</p></article>
+            <article class="feature"><h3>GenomeSpy</h3><p>Opens BAM, VCF, BigWig, BigBed, GFF3, and FASTA files as interactive genome tracks. Your agents read file headers, check a view, and see which region you have open. A locus written in chat opens the view there.</p></article>
+            <article class="feature"><h3>Mycelium</h3><p>Structured project memory that your agents record and search as they work, with findings and decisions browsable in the workspace.</p></article>
+            <article class="feature"><h3>Chromium</h3><p>Installs a headless browser on servers or cluster nodes that have none, so your agents can inspect and test web apps they build.</p></article>
+            <article class="feature"><h3>Build your own</h3><p>Package a custom view and matching agent tools as a sandboxed WebAssembly plugin, using an authoring guide written for both people and agents.</p></article>
+          </div>
+          <p class="section-foot"><a href="docs.html#extensions">Using extensions <span aria-hidden="true">→</span></a><a href="https://github.com/martinappberg/chimaera/blob/main/docs/agent-guides/plugins.md" target="_blank" rel="noopener">Authoring guide <span aria-hidden="true">→</span></a></p>
         </div>
       </section>
 
       <section class="section" id="how">
         <div class="wrap">
-          <div class="workspace-reach">
-            <div class="workspace-reach__copy">
-              <span class="eyebrow">local + remote</span>
-              <h2>Your workspace,<br>wherever the work lives.</h2>
-              <p>Open a folder on your laptop or connect to a remote machine. Work with the files, agents, and tools on that host from the same app.</p>
-              <a href="docs.html#connect">Explore remote workspaces <span aria-hidden="true">→</span></a>
+          <div class="section-head">
+            <h2>Run Chimaera where the work lives.</h2>
+            <p>Your files, agents, and environment stay on the host while windows on your laptop connect to them. Live web apps (Jupyter, marimo, Streamlit) open right in a pane with no port forwarding to set up.</p>
+          </div>
+          <div class="hosts">
+            <div class="workspace-host">
+              <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="6" y="5" width="20" height="16" rx="2"/><path d="M3 26h26l-3-5H6l-3 5Z"/><path d="M13 24h6"/></svg>
+              <div><h3>Your computer</h3><p>Open any local folder and start working on macOS, Linux, or Windows (beta via WSL2).</p></div>
             </div>
-            <div class="workspace-hosts">
-              <div class="workspace-host">
-                <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="6" y="5" width="20" height="16" rx="2"/><path d="M3 26h26l-3-5H6l-3 5Z"/><path d="M13 24h6"/></svg>
-                <div><h3>On your machine</h3><p>Your local folders and agent setup.</p><span class="workspace-host__detail">macOS · Linux · Windows (beta)</span></div>
-                <span class="workspace-host__badge">Local</span>
-              </div>
-              <div class="workspace-host workspace-host--remote">
-                <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5" y="4" width="22" height="10" rx="2"/><rect x="5" y="18" width="22" height="10" rx="2"/><path d="M10 9h1m4 0h7M10 23h1m4 0h7"/></svg>
-                <div><h3>On a remote host</h3><p>Your remote files, agents, and tools.</p><span class="workspace-host__detail">Connect with your existing SSH configuration</span></div>
-                <span class="workspace-host__badge">SSH</span>
-              </div>
-              <div class="workspace-compute"><span>Need more compute?</span><a href="docs.html#clusters">Open a workspace inside a Slurm job <span aria-hidden="true">↗</span></a></div>
+            <div class="workspace-host">
+              <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5" y="4" width="22" height="10" rx="2"/><rect x="5" y="18" width="22" height="10" rx="2"/><path d="M10 9h1m4 0h7M10 23h1m4 0h7"/></svg>
+              <div><h3>SSH servers</h3><p>Pick any host from your SSH config. Chimaera deploys a static binary in your home directory, with no root access and no containers.</p></div>
+            </div>
+            <div class="workspace-host workspace-host--remote">
+              <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="4" y="5" width="10" height="9" rx="1.5"/><rect x="18" y="5" width="10" height="9" rx="1.5"/><rect x="4" y="18" width="10" height="9" rx="1.5"/><rect x="18" y="18" width="10" height="9" rx="1.5"/></svg>
+              <div><h3>Slurm clusters</h3><p>Start a Slurm job from the app and run workspaces directly on its compute node, leaving nothing running on the login node.</p></div>
             </div>
           </div>
+          <p class="section-foot"><a href="docs.html#connect">Remote workspaces <span aria-hidden="true">→</span></a><a href="docs.html#clusters">Cluster workspaces <span aria-hidden="true">→</span></a></p>
         </div>
       </section>
 
@@ -331,13 +401,8 @@
       <section class="section" id="download">
         <div class="wrap">
           <div class="section-head section-head--center">
-            <span class="eyebrow">download</span>
-            <h2>Get chimaera</h2>
-            <p>
-              The native app bundles the daemon and offers signed updates. The
-              standalone daemon binaries are for remote hosts, and
-              <code>chimaera connect</code> installs them for you.
-            </p>
+            <h2>Download Chimaera</h2>
+            <p>Install the native app for local and remote workspaces, or run the single <code>chimaera</code> binary from any Linux or macOS command line.</p>
           </div>
 
           <div class="dl">
@@ -345,9 +410,8 @@
               <div class="dl__primary">
                 <h3>Native app</h3>
                 <p>
-                  The workbench in real windows: a home screen of workspaces and
-                  remote hosts, one-click connect, and signature-verified
-                  updates.
+                  Open workspaces on this computer or on a remote host, with
+                  signature-verified updates.
                 </p>
                 <div class="dl__release" id="release-tag">latest release · native app</div>
                 <a class="btn btn--primary dl__mainbtn" id="dl-app" href="https://github.com/martinappberg/chimaera/releases/latest" target="_blank" rel="noopener">
@@ -439,17 +503,17 @@
       <section class="section section--tight">
         <div class="wrap">
           <div class="section-head section-head--center">
-            <span class="eyebrow">faq</span>
-            <h2>Good to know</h2>
+            <h2>Questions</h2>
           </div>
           <div class="faq">
-            <details class="qa"><summary>What kind of tool is Chimaera?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">An agent workbench: a folder-centered place to work with agents and their outputs. It combines conversations, file viewing, lightweight editing, terminals, review, and project context. Start with one agent and a local folder; add more agents, remote machines, or extensions when they help.</div></details>
-            <details class="qa"><summary>Which agents can I use?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Chimaera runs Claude Code, Codex, Antigravity, Grok Build, and Cursor CLI themselves, using your provider accounts and the skills and connections configured on the workspace’s host. All five support structured chat. Claude Code and Codex also support switching between chat and their real terminal UI. See <a href="docs.html#agents">agent support</a>.</div></details>
-            <details class="qa"><summary>How do accounts and billing work?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Use your own agent-provider accounts on the host where the agents run. Chimaera launches the agent CLIs using those accounts. Your provider handles authentication, usage limits, and billing for the mode you use.</div></details>
-            <details class="qa"><summary>How does it keep project context together?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Session history and Timeline connect the work to the agents and files involved. With a knowledge plugin enabled, you can browse recorded findings, decisions, and handoffs beside the project. Your files remain on the workspace’s host, with uploads and downloads for moving them where you need them.</div></details>
-            <details class="qa"><summary>What can I work on?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">You can use a local folder for writing, working with data, building software, or mixed projects. Remote hosts and Slurm jobs extend where that workspace can run. They are optional.</div></details>
-            <details class="qa"><summary>What platforms are supported?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">macOS on Apple Silicon, Linux (AppImage, .deb, and .rpm), and Windows in beta with a WSL2 daemon. See <a href="docs.html#platforms">platform setup</a>. Chimaera is pre-release and moving quickly.</div></details>
-            <details class="qa"><summary>What is the license?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">GNU AGPL-3.0. See the <a href="https://github.com/martinappberg/chimaera/blob/main/LICENSE">license</a> for terms. A commercial license is also available; <a href="mailto:mkjberg@gmail.com">contact the author</a>. Contributions require a CLA.</div></details>
+            <details class="qa"><summary>Does Chimaera include a model or charge for tokens?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">No. Chimaera provides no model and resells nothing. It runs your own Claude Code, Codex, Antigravity, Grok Build, and Cursor CLI with your accounts, skills, and connections on that host. Usage limits and billing stay directly with each provider. See <a href="docs.html#agents">agent support</a>.</div></details>
+            <details class="qa"><summary>How does Chimaera run on a Slurm cluster without crowding the login node?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Chimaera leaves nothing running on the login node. You start a Slurm job from the app and open one or more workspaces directly on its compute node. Your <code>module load</code> or <code>conda activate</code> commands run before each shell and agent, and work stops when the job's allocation ends.</div></details>
+            <details class="qa"><summary>Do I need root access or Docker on a remote server?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">No. Point Chimaera at any host in your SSH config. It deploys a single static binary in your home folder with no root access and no containers, and opens the workspace through an SSH tunnel. Files, agents, and tools run on that host.</div></details>
+            <details class="qa"><summary>Can I edit a slide deck in Microsoft PowerPoint while an agent works on it?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Yes. You can edit shapes and slide order inside Chimaera, touching only what you changed, or click one button to open the same <code>.pptx</code> file in Microsoft PowerPoint, even on a remote host. If both sides edit the file, Chimaera asks which version to keep instead of overwriting either one.</div></details>
+            <details class="qa"><summary>What happens if I close the window or lose my connection?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">A window is a view onto the server running on the workspace host. Closing it or losing your connection leaves terminals and agent sessions running while that host stays awake and its server stays up. Inside a Slurm job, they run until the allocation ends.</div></details>
+            <details class="qa"><summary>Are extensions sandboxed, and can I build my own?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Yes. Each extension is a WebAssembly component that runs in a sandbox, installed per host and enabled per workspace after showing what it can access. Anyone can build a custom view and matching agent tools with the <a href="https://github.com/martinappberg/chimaera/blob/main/docs/agent-guides/plugins.md">authoring guide</a>.</div></details>
+            <details class="qa"><summary>What platforms are supported?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">The native desktop app runs on macOS (Apple Silicon), Linux x86_64 (AppImage, .deb, and .rpm), and Windows x64 in beta through WSL2. Standalone server binaries are also published for Linux (x86_64 and aarch64) and macOS. See <a href="docs.html#platforms">platform setup</a>.</div></details>
+            <details class="qa"><summary>What is the license?<svg class="plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></summary><div class="qa__body">Chimaera is open source under the <a href="https://github.com/martinappberg/chimaera/blob/main/LICENSE">GNU AGPL-3.0</a>. A commercial license is available for closed-source use; <a href="mailto:mkjberg@gmail.com">contact the author</a>. Contributions require a CLA.</div></details>
 
           </div>
         </div>
@@ -465,13 +529,14 @@
               <svg class="hexmark" width="24" height="24" viewBox="0 0 240 240" aria-hidden="true"><g fill="none" stroke="var(--bm-1)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"><path d="M120 46 L186 84 L186 156 L120 194 L54 156 L54 84 Z"/><path d="M151.4 154.9 A 47 47 0 1 1 151.4 85.1"/></g></svg>
               <span class="wordmark" style="font-size: 16px">chimaera</span>
             </a>
-            <p>Your agents, their outputs, and your project context. Together in one workspace.</p>
+            <p>A workspace for everything you do with agents.</p>
           </div>
           <div class="footer__cols">
             <div class="footer__col">
               <h4>product</h4>
-              <a href="#features">Features</a>
-              <a href="#how">How it works</a>
+              <a href="#features">Workspace</a>
+              <a href="#extensions">Extensions</a>
+              <a href="#how">Where it runs</a>
               <a href="#download">Download</a>
               <a href="docs.html">Docs</a>
             </div>
@@ -495,10 +560,7 @@
       </div>
     </footer>
 
-    <script src="assets/js/site.js?v=20261001" defer></script>
-    <script src="assets/js/demo-icons.js?v=20261001" defer></script>
-    <script src="assets/js/demo-previews.js?v=20261001" defer></script>
-    <script src="assets/js/demo.js?v=20261016" defer></script>
-    <script src="assets/js/demo-scroll.js?v=20261016" defer></script>
+    <script src="assets/js/site.js?v=20261129c" defer></script>
+    <script src="assets/js/asks.js?v=20261129c" defer></script>
   </body>
 </html>

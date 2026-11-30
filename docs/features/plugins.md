@@ -1,13 +1,12 @@
 # Plugins & skills
 
-One **Extensions** tab, in four segments — **Plugins** · **Connections** · **Skills** · **Browse** — for two kinds
+One **Extensions** tab, in three segments — **Plugins** · **Connections** · **Skills** — for two kinds
 of add-on, different in who runs them: **workbench plugins** run in Chimaera (each a WebAssembly
 component the daemon runs in a sandbox, installed per host, opt-in per workspace, saying in words
 what it adds) and **agent plugins** run inside claude / codex (read from the agents themselves,
 installed only through their own plugin managers). Beside them: the **Skills** segment (every
 skill each agent can use here) and in-app **codex hook trust**. Agents talking to each other is
-built in now, no plugin: Agent communication (Settings → Agents). **Browse** (searching the
-marketplaces the agents already have) renders disabled, "later". Design: the WASM host, versions
+built in now, no plugin: Agent communication (Settings → Agents). Design: the WASM host, versions
 and updates in [docs/design/plugin-system-plan.md](../design/plugin-system-plan.md); trust — what a plugin can
 do and who approved it — in [docs/design/plugin-platform-plan.md](../design/plugin-platform-plan.md) §1–§2
 (its phase P6, [below](#trust-what-a-plugin-can-do-and-who-approved-it)); the seam and the tab in
@@ -39,9 +38,10 @@ sheet, hosted once in `web-ui/src/App.svelte`. Wire (all under `/api/v1`, bearer
 `DELETE /plugins/{pid}` · `GET /plugins/{pid}/details` · `POST /plugins/preview {github}` ·
 `POST /plugins/{pid}/trust {caps}` or `{allow_block: true}` · `DELETE /plugins/{pid}/trust` ·
 `POST /plugins/{pid}/skip {version}` · `GET /plugins/{pid}/activity` ·
-`POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?}` ·
+`POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?, update?, background?}` ·
+`DELETE /agent-plugin-installs/{agent}/{job}` · `POST /agent-plugin-installs/{agent}/{job}/ack` ·
 `POST …/{pid}/setup {agent}` · `POST …/{pid}/trust-hooks {hooks:[{key,hash}]}` ·
-`GET /workspaces/{id}/agent-plugins?refresh=` · `GET /workspaces/{id}/skills?refresh=` ·
+`GET /workspaces/{id}/agent-plugins?refresh=&partial=&have=` · `GET /workspaces/{id}/skills?refresh=&partial=&have=` ·
 `POST /workspaces/{id}/timeline/{seq}/deliver`; plugin tools ride the per-session MCP endpoint
 ([linked-terminals.md](linked-terminals.md#the-mcp-server)); a plugin's `emit` reaches
 `/ws/events` as a `{"type":"plugin","plugin":…,"workspace":…}` frame, sent only to windows
@@ -49,22 +49,42 @@ showing that workspace (no UI reads one yet).
 The additive `{"type":"agent_plugins","epoch":…}` frame invalidates agent reports after
 installation or hook trust and on reconnect; it carries no plugin payload.
 
+**How the agents' lists load** (Agent plugins, Connections, Skills). What the daemon already
+knows shows at once, whatever its age, and a list older than a minute is asked again in the
+background — one probe per agent and workspace however many windows ask — so the page fills
+instantly and updates quietly; the refresh icon turns while a newer answer is coming. On a
+cold start each agent shows the moment its own answer lands, with a quiet "asking claude…"
+line in its place until then (the client's `partial=true` chain, `plugins/probeFollow.ts`;
+each section carries `seq`, `pending` or `refreshing`). The refresh icon asks every agent
+again and keeps the old lists on screen meanwhile; an install or hook trust drops the old
+answers instead. Each agent's commands run in one captured copy of the login shell and the
+Environment prelude rather than a login shell per command, and on a host that isn't a cluster
+login node up to three agents are asked side by side
+([reference](../../crates/chimaera-server/REFERENCE.md#agent_probers)).
+
 ## Connections
 
 - **What & when.** The second segment lists configured MCP servers and installed hosted
   connectors for Claude Code, Codex, Antigravity, Grok Build and Cursor CLI in the current workspace on this host.
   Plugins remains the default. Agent account login is outside this flow.
-- **How it's used.** Open Extensions → Connections. **Check again** refreshes the agents'
-  reports. **Sign in** opens a dialog with a browser authorization link, progress,
+- **How it's used.** Open Extensions → Connections. Each agent (name · version · count) lists
+  one line per connection: a status dot (green connected, amber waiting on you, red failed,
+  hollow listed/disabled/available — the word in its tooltip), the name, its source when the
+  name doesn't already say it ("ChatGPT", not "MCP server"), the status in words only when it
+  needs you (sign-in, approval, failed, disabled), and one action. Rows waiting on you come
+  first, then connected, then listed, then disabled. Codex's merely available ChatGPT apps
+  sit behind one closed "N more available" row. The refresh icon top right asks again,
+  keeping the shown rows until each agent's new answer lands; an agent not yet answered
+  reads "asking claude…". **Sign in** opens a dialog with a browser authorization link, progress,
   cancel and retry. Hosted Claude connectors offer **Set up**, with a dialog linking to
   Claude's connector settings and a **Check connection** action after setup in the browser;
   local MCP sign-ins accept the full callback URL from the browser when needed. The agent
   still owns OAuth and credential storage. Hosted authorization is managed by the vendor,
-  not stored by chimaera on this host. Hosted connectors also offer **Manage** when
-  no setup is needed.
+  not stored by chimaera on this host. Hosted connectors also offer **Manage ↗** when
+  no setup is needed (shown on the row's hover or focus).
 - **Where it lives.** UI `plugins/ConnectionsView.svelte` and `plugins/connections.ts`;
   daemon `agent_probe/connections.rs`. Bearer-authenticated routes:
-  `GET /workspaces/{id}/connections?refresh=true` and
+  `GET /workspaces/{id}/connections?refresh=true&partial=true&have=…` and
   `POST /workspaces/{id}/connections/login {agent,name}`; job status/cancel at
   `GET/DELETE …/login/{attempt}`, callback input at `POST …/{attempt}/callback {url}`,
   and hosted verification at `POST …/{attempt}/check`. Auth jobs live in
@@ -74,8 +94,13 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   promise a live connection. Its `app/installed` snapshot reports effective availability
   of ChatGPT apps; policy restrictions are not treated as expired authentication. Missing
   or unsupported reports show an explicit error. No agent turn is started to list services.
+  Claude's statuses are read by the phrase after the glyph, whatever reason follows it:
+  "Failed to connect — …", "Connection error" and "Connected · tools fetch failed" are failed,
+  "Disabled for this project" disabled, "Pending approval" waits on approval in the agent.
   Probes use the host + workspace Environment, share the daemon's single-flight gate,
-  cache for 60 seconds, cap output and rows, and time out. Endpoints, environment values,
+  cache for 60 seconds, cap output and rows, and time out: each agent's budget starts once it
+  holds the gate, and the list answers within 50 seconds with what is in — an agent still
+  answering says so, and its answer shows on the next check. Endpoints, environment values,
   credentials, and raw CLI errors never enter the report. Sign-in revalidates the selected
   server and passes names as literal arguments. Its child process is cancelled on close,
   timeout or daemon shutdown. Claude's terminal requirements use an internal PTY without
@@ -100,7 +125,12 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   agents their slides, `deck_read` gives every slide and shape a stable id with its animation
   timeline and Morph pairs and says what changed in the file since the agent last looked,
   `render_slides` with `builds` shows a slide as it stands after each click,
-  `check_deck` finds layout and animation problems, and plain themes or the user's own),
+  `check_deck` finds layout and animation problems, `deck_edit` changes a deck in place
+  (slides, text and its formatting, pictures and SVG, icons and drawings as native shapes,
+  tables, web and mail links, animation timelines, transitions and Morph) and never over a
+  version of the file it has not seen, queueing while PowerPoint has
+  the deck open, `deck_icons` searches the icon packs a person chose to download, and plain
+  themes or the user's own),
   **Chromium** (a headless `chrome-headless-shell` for the
   [agent browser](agent-browser.md#engines-and-how-one-is-chosen) on a host with none, downloaded
   only from its Tools' Install), **Manimble** (a Manimble deck's slides beside its code in the
@@ -118,30 +148,40 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   "Extensions" and a chip naming the host ("Extensions and connections on this host") on the left, the
   segments in the far corner (under the title when the tab is narrow) — and each segment
   scrolls on its own below it, keeping its place when you switch away and back. The **Plugins**
-  segment opens with "Plugins add tools for your agents and views for you. Install one, then
-  switch it on per workspace." and shows, under **Chimaera plugins**, the plugins grouped by
-  category (**Writing**, **Presentations**, **Data**, **Biology**, **Knowledge**, **Agent tools**, then
-  **Other**; empty groups are left out, Chimaera's own first within a group), a
-  card per plugin with one primary control. Its head: a two-letter tile · the name (a link to
-  the plugin's `homepage`, opened in the system browser) · the check badge · version
-  ([below](#versions-installs--updates)) · on the right **Install** for a plugin not on this
-  host, else the switch meaning *on in this workspace* with its state in words beside it
-  ("active here", "on · not set up here yet", "off") · and a quiet **…** menu (click or
-  keyboard) holding everything secondary: Check for updates, Use previous version (x), Set up
-  in this workspace…, Open on GitHub, Remove…. Under it: the summary, then the author's
-  `description` clamped to two lines with a quiet "more"; a small definition list — **For
-  you** and **For agents** (from its `[adds]`) and **Here**, only when it means something
-  ("using .living/ in this workspace · 4 findings · 4 decisions", "found .living/ in this
-  workspace — switch it on to use it", "not set up in this workspace yet — Set it up"); the
-  **Agent-side plugin** box (below); an update callout; a fault callout; one outcome line.
-  A plugin not installed yet shows its head and summary, and opens in place — a click anywhere
-  on its top, or Enter / Space on its chevron — to that same body, read from its release before
-  anything is installed ([below](#versions-installs--updates)). Then a small form, **Install
-  from a repository** (with **Preview**), and under **Agent plugins** what each agent CLI
-  reports (below). Mycelium's **attach sheet** ("Use Mycelium for Knowledge", reached from
+  segment lists the plugins under quiet category labels (**Writing**, **Presentations**,
+  **Data**, **Biology**, **Knowledge**, **Agent tools**, then **Other**; empty groups left out,
+  Chimaera's own first within a group), one compact card each: a two-letter tile · the name (a
+  link to its `homepage`, opened in the system browser) · the summary (two
+  lines at most) · on the right **Install** for a plugin not on this host, else the switch for
+  *on in this workspace* (no words beside it) · and a quiet **…** menu (click or keyboard):
+  Check for updates, Use previous version (x), Set up…, Open on GitHub, Activity…, Withdraw
+  trust…, Remove…. Only a plugin outside the curated list is marked, "not verified" (and "runs
+  programs" when it does); a curated one says "verified by Chimaera" once, in its details. A click anywhere on a card's top (or Enter / Space on its chevron) opens its
+  details, in this order: the author's `description` (three lines, "more"); **For you** and
+  **For agents** (its `[adds]`); **Permissions** (what it can do — closed for a curated plugin,
+  open for any other); the **Agent-side plugin** (below); an installed plugin's views, Tools and
+  Settings; and one quiet line — version · verified by Chimaera · repository · download size. A plugin not installed
+  yet reads all of that from its release before anything is installed
+  ([below](#versions-installs--updates)). What needs you shows with the card folded: an update,
+  a fault, a hold, a refusal, and "2 setup steps left · Continue" while setup is genuinely
+  unfinished (warn when a needed agent plugin is missing). A finished install or update
+  says nothing — the card changing is the answer — and **Install** from a workspace also
+  switches the plugin on there, the switch's own way, unless it needs its setup, your trust, or
+  is held or faulted. Then, when anything is left to set up, the card opens **Set up <Name>** in
+  place: only the steps that apply, a row each — **Tools** (its downloads, Install, ticked when
+  there), **Agent skills** (the author's first sentence, "optional" or "needed", a row per agent
+  installed here: "added" or **Add**, the agent's own install, run in the background with "Adding…" on the button), hooks to
+  **Review**, and **Set up this workspace** — closed with **Done**, or **Later** while something
+  needed is left. Closed, it never opens by itself again; "…" → **Set up…** and **Continue**
+  bring it back. The folded line counts a needed agent plugin no agent here has, hooks waiting
+  for trust and the workspace setup of a plugin that is on here — and, until the panel was
+  first closed, every open step; optional things alone never make a line (the details keep
+  their actions). Nothing installs into an agent without your click. Under the list, **Add from GitHub…** reveals an `owner/repo` field whose
+  **Look up** shows the release as a card with its own **Install**. Then **Agent plugins**: what
+  each agent CLI reports (below). Mycelium's **attach sheet** ("Use Mycelium for Knowledge", reached from
   the card's menu, Knowledge's card and the Mastermind panel's quiet line) runs three
-  live-checked steps: 1 install for your agents (a visible terminal running
-  `<agent> plugin marketplace add arjunrajlaboratory/mycelium`, then `claude plugin install
+  live-checked steps: 1 install for your agents (in the background: `<agent> plugin
+  marketplace add arjunrajlaboratory/mycelium`, then `claude plugin install
   mycelium@mycelium` or `codex plugin add mycelium@mycelium`) · 2 trust codex's hooks (see
   below) · 3 set up this workspace (the plugin's own prompt, "Set up Mycelium in this
   repository.", sent to a new chat session of the agent the user picks — their click, their
@@ -153,6 +193,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   `Workspace.plugins_on` (`workspaces.rs`). UI `store.ts`, `PluginsView.svelte`,
   `InstalledView.svelte` (the list, the repository form, the agent plugins), `PluginCard.svelte`
   (one card), `installCopy.ts` (the card's words), `requirementsModel.ts` (the agent-side box),
+  `nextSteps.ts` + `setupPanel.ts` (the setup panel and the folded line), `agentInstall.ts` (every agent install click),
   `AttachSheet.svelte`. Tests:
   `crates/chimaera-server/src/tests/plugins.rs`.
 - **Key behaviors.**
@@ -267,30 +308,40 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     the plugin's release names the agent-side plugin's `version` and the agent reports an older
     installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's line reads
     "claude · installed 0.1.0 · 0.2.1 available [Update]" (the attach sheet: "claude has decks
-    0.1.0 (0.2.1 available)"). Update runs the agent's own commands in a visible terminal,
+    0.1.0 (0.2.1 available)"). Update runs the agent's own commands in the background,
     refreshing the plugin's marketplace first (claude: `plugin marketplace update`, then `plugin
     update`; codex: `plugin marketplace upgrade`, then `plugin add`), and only on that click.
     Before this an installed agent-side plugin stayed at the version it was first installed at:
     the card offered Install and nothing after.
-  - **Agent-plugin installs are the agent's own CLI** in a visible `install <plugin> for
-    <agent>` terminal (ids and marketplace sources charset-gated, never flag-shaped); 409 when
-    the agent binary is missing. `plugins/install-agent.sh` receives metadata as arguments,
-    never shell source. It inherits the host + workspace **Settings → Environment** commands
-    so module loads and PATH setup apply, and the git **Settings → Git binary path** names
-    goes first on its PATH when it is new enough (≥ 2.15) — a login node's stock
-    `/usr/bin/git` 1.8.3 can't do Claude's marketplace clone. A failed
-    Claude marketplace fetch explains missing Git or lack of `--shallow-submodules` support;
-    an existing cached marketplace can still install. Codex's fetcher is independent of this
-    Git requirement.
-    Success and failure output stay visible until **Enter** closes the
-    terminal; the original exit status is preserved. The probe cache is invalidated when the
-    command finishes, even while its result remains open, and visible Extensions tabs
-    automatically recheck via `/ws/events`. The card offers **continue setup**
-    after an agent install is opened, including one launched from the attach sheet. Returning
-    to Extensions during this flow and opening the sheet request a fresh agent report. Once
-    the specific requested add-on is detected (even disabled), the card says
-    **Installed for <agent> — continue setup**. Card and sheet select that add-on by
-    its manifest id, so a required and recommended plugin for one agent stay distinct.
+  - **Agent-plugin installs are the agent's own CLI, run in the background.** One click on
+    Install, Add or Update: the control reads "Adding…" / "Updating…" until the job ends,
+    nothing opens, and success shows nothing of its own — the row turns into what the agent
+    reports ("installed 0.2.1"); the agent's report, not the exit code, is the truth for
+    installed. A failure reads **failed** with **Retry** and **Details**, which shows the reason
+    and the output the commands printed (plain text, the last 16 KB); closing Details dismisses
+    it everywhere. The daemon (`plugins/agent_install.rs`) runs `plugins/install-agent.sh` with
+    the same arguments, login shell and Environment as the terminal path, as a bounded job per
+    agent: no terminal, its own process group, output capped and stripped of terminal
+    controls, stopped after 5 minutes. A second click for the same install joins it; another
+    install for that agent while one runs is refused (409); different agents run at once. The
+    jobs ride the agent-plugins report (`installs`), so a reload or another window mid-install
+    shows the row busy; a start, a finish and an acknowledgement advance the `agent_plugins`
+    epoch (a finish also clears the probe cache), so windows refetch without polling. A
+    finished job stays listed until acknowledged, replaced by the agent's next job, or 30
+    minutes old. Ids and marketplace sources are charset-gated, never flag-shaped; 409 when the
+    agent binary is missing or the Chimaera plugin is held. The script receives metadata as
+    arguments, never shell source. It inherits the host + workspace **Settings → Environment**
+    commands so module loads and PATH setup apply, and the git **Settings → Git binary path**
+    names goes first on its PATH when it is new enough (≥ 2.15) — a login node's stock
+    `/usr/bin/git` 1.8.3 can't do Claude's marketplace clone. A failed Claude marketplace fetch
+    explains missing Git or lack of `--shallow-submodules` support; an existing cached
+    marketplace can still install. Codex's fetcher is independent of this Git requirement.
+    The route still opens the old visible `install <plugin> for <agent>` terminal without
+    `background` (an older UI), and for Antigravity and Grok, whose installs are their own
+    terminal actions; the UI opens such an answer's session as before, so a UI newer than its
+    remote daemon keeps working. There the output stays until **Enter** closes the terminal
+    and the probe cache is invalidated when the command finishes. Card and sheet select the
+    add-on by its manifest id, so a required and recommended plugin for one agent stay distinct.
     Full marketplace ids take precedence over short names. If a short name could refer
     to different marketplaces in the manifest or report, the row says the marketplace
     is unclear and does not confirm installation or infer hook ownership.
@@ -309,7 +360,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     in separate repositories and install from locked releases; the daemon carries no plugin
     bytes. Capability trust, both WIT worlds, plugin screens and file views, query routes,
     switch events, program jobs and tool downloads are implemented (sections below).
-    LaTeX, Typst, PowerPoint, Chromium and Manimble use the 0.2 platform, and GenomeSpy the 0.3 one (web views). **Browse** remains disabled, "later".
+    LaTeX, Typst, Chromium and Manimble use the 0.2 platform, GenomeSpy the 0.3 one (web views), and PowerPoint the 0.6 one (data packs, with the package writes that arrived in 0.5; it asks for Chimaera 0.79.0 or later).
 
 ## The plugin host
 
@@ -399,47 +450,55 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   `SHA256SUMS` (and a first-party one against the lock too), and every installed copy again
   each time the catalog loads it; a copy that fails is never loaded, and only that failure
   reaches the card, as its fault line.
-- **How it's used.** The card's head: name · a small check badge when the plugin is in
-  Chimaera's curated list (tooltip "Verified by the Chimaera maintainers"; a plugin from any
-  other repository has none) · version (tooltip "chimaera pins x" when a first-party copy runs
-  another) · a quiet "local build" tag for a copy installed from a directory. A first-party
-  plugin with nothing installed shows **Install** (it installs the version shown, the one
-  chimaera pins) where the switch would be; its tooltip says what happens: "Downloads it from
-  github.com/<repo> into this host's ~/.chimaera/plugins. It does nothing until you switch it
-  on in a workspace." Its whole top is one button (a small chevron right of the summary shows
-  it; `aria-expanded`, Enter / Space; Install and **…** keep their own clicks) that opens the
-  card in place — several can stay open, and they stay open while the page lives: a quiet
-  "loading…", then everything an installed card shows, from the release chimaera pins — the
-  author's description in full, **For you** / **For agents**, the **Agent-side plugin** box with
-  each agent's state (no actions until the plugin is installed) — then "Installing downloads it
-  from github.com/<repo> (≈ 305 KB) into this host's ~/.chimaera/plugins. It does nothing until
-  you switch it on in a workspace." (the size when GitHub gives it) and a second **Install**, so
-  the reader needn't scroll back up. When GitHub can't be reached the body is one line: "couldn't
-  reach github.com — the summary above is all we know for now". Then the rest of the card
-  ([above](#workbench-plugins)). When a check
-  found a newer release, a calm callout inside the card says "0.1.2 is available" with a
-  "what changed" link (the release page) and a small **Update**. The **…** menu holds **Check
-  for updates** (afterwards a muted "No newer version · checked just now" line, which ages —
-  "checked 2 hours ago"), **Use previous version (0.1.1)**, **Open on GitHub** (the repository
-  it installs from) and **Remove…** (a dialog naming the versions it deletes). Each change
-  reports one outcome line, never a checksum ("installed Mycelium 0.2.1", "updated to
-  0.1.2", "back to 0.1.1 — Use previous returns to 0.1.2"). A plugin this daemon can't run
-  shows why in a callout ("needs chimaera ≥ x (this is y)", "needs a newer chimaera: …",
-  "needs a newer plugin: …", "The downloaded files don't match what the release published —
-  reinstall it", with **Reinstall** for that one; a retired plugin's "Built into Chimaera now:
-  …", [below](#agent-notes)) and stays off, its switch disabled; a plugin
-  that failed five times in a minute here adds "Switching it off and on starts it again."
-  Under the cards, the small **Install from a repository** form (label, an `owner/repo` field,
-  **Preview** and **Install**, both enabled once something is typed, and "The latest release of a
-  plugin's GitHub repository: Preview shows what it adds, Install puts it on this host. It does
-  nothing until you switch it on in a workspace.") takes `owner/repo` (or its
-  `https://github.com/owner/repo` URL). **Preview** shows that release as a card under the form —
-  the opened body above, the check badge only for a first-party repository, "not installed"
-  where the switch would be, a close button, and its own **Install** — without installing
-  anything; **Install** (the form's or the preview's) fetches the latest release (a first-party
-  plugin's repository: the pinned version), reporting the plugin and its version — or the
-  daemon's refusal, as a failed Preview does — in one outcome line, and a preview installed from
-  gives way to the new card; like any plugin, it runs only where it is switched on. On the
+- **How it's used.** The card's head marks only a plugin outside Chimaera's curated list: a
+  quiet "not verified" tag (tooltip "Not checked by the Chimaera maintainers"). The opened
+  card's last line says the rest: the version, "verified by Chimaera" for a curated plugin, the
+  repository and the download's size ("0.2.4 · verified by Chimaera · github.com/owner/repo ·
+  ≈ 8 MB"; the version's
+  tooltip "chimaera pins x" when a first-party copy runs another; "local build" for a copy
+  installed from a directory). A first-party plugin with nothing installed shows **Install**
+  (the version chimaera pins) where the switch would be; its tooltip: "Downloads it from
+  github.com/<repo> into this host's ~/.chimaera/plugins". Its top opens it in place — several
+  can stay open while the page lives: a quiet "loading…", then the details, read from the
+  release chimaera pins, with each agent's state in the **Agent-side plugin** (no actions until
+  the plugin is installed). When GitHub can't be reached the body is one line: "couldn't reach
+  github.com — the summary above is all we know for now". When a check found a newer release, a
+  calm callout says "0.1.2 is available" with a "what changed" link (the release page) and a
+  small **Update**. A first-party (curated) plugin's updates follow the lock: when a newer
+  Chimaera pins a later version, that version is the card's update at once, with no check, and
+  Update installs the pinned release, verified; at or past the pin, a newer release is offered
+  only if it would install without asking (a sandboxed one with the lock's digest, or one the
+  user already trusts), never a plain Update that ends in a trust prompt. A third-party
+  plugin's update may ask (with **Skip this version**). When an update could be taken here — an
+  installed plugin's offer that is neither held nor the skipped version, or an agent-side plugin
+  an installed agent runs behind the version the plugin names — the sidebar's **extensions** row
+  carries one faint muted dot (the count only in its tooltip, "2 updates available"); it goes by
+  itself once nothing is left to take. It follows without the tab open: the daemon pushes a
+  `plugins` frame when an offer, install, trust or hold changes, and the window re-pulls its
+  list (a hidden window on return); the agent half reads only the report the daemon already
+  holds, so no agent is asked for the mark. That half is best-effort: it reflects the last time
+  something asked the agents (an open Extensions tab) and says nothing otherwise — an
+  agent-plugin change empties that cache until the agents are asked again. A held or
+  catalog-faulted plugin offers and counts no agent-side update (the daemon would refuse it). Folded, a card whose agent-side plugin is behind
+  says so on one quiet line ("decks 0.3.0 for claude" · **Update**), the details row's Update.
+  The daemon checks releases once after boot and then daily, under `update.autoCheck`; a curated
+  copy behind the lock's pin is offered from the embedded lock without asking anything, so its
+  mark shows with the check turned off too. The **…** menu holds **Check for updates** (afterwards a muted "No newer
+  version · checked just now" line, which ages — "checked 2 hours ago"), **Use previous version
+  (0.1.1)**, **Open on GitHub** and **Remove…** (a dialog naming the versions it deletes). A
+  change that worked says nothing: the card changes (Install becomes the switch, the new version
+  shows in its meta line). A plugin this daemon can't run shows why in a callout ("needs
+  chimaera ≥ x (this is y)", "needs a newer chimaera: …", "needs a newer plugin: …", "The
+  downloaded files don't match what the release published — reinstall it", with **Reinstall**
+  for that one; a retired plugin's "Built into Chimaera now: …", [below](#agent-notes)) and
+  stays off, its switch disabled; a plugin that failed five times in a minute here adds
+  "Switching it off and on starts it again." Under the cards, **Add from GitHub…** reveals one
+  `owner/repo` field (or its `https://github.com/owner/repo` URL) and **Look up**, which shows
+  the latest release as a card — its details with Permissions open, "not verified" unless it is
+  a first-party repository, a close button — whose own **Install** installs it (a first-party
+  plugin's repository: the pinned version) and, as the list's Install does, switches it on in
+  this workspace when nothing needs the user first. Installed, the preview gives way to the new
+  card; a refusal is one line under the field. On the
   daemon's host: `chimaera plugin list` · `add <id>` · `add <owner/repo> [--version x]` ·
   `add --path <dir>` · `update <id>` · `remove <id>` — the same routes, one line per change
   ("installed mycelium 0.2.1") and a leading ✓ in the list for Chimaera's own plugins
@@ -449,9 +508,10 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   `plugins/installed.rs` (`scan`, which reads each copy and checks its files; `install_route`
   — a release or `{path}` —, `pinned_install_route`, `update_route`, `rollback_route`,
   `remove_route`), `plugins/releases.rs` (`check`, `check_all`,
-  `check_route`; run from `update.rs::run_checker`), `plugins/preview.rs` (`details_route`,
+  `check_route`; run from `update.rs::run_checker`; `announce`, the `plugins` frame's epoch), `plugins/preview.rs` (`details_route`,
   `preview_route`, the `Previews` caches), `crates/chimaera/src/plugin.rs`; UI
-  `PluginCard.svelte`, `InstalledView.svelte`, `store.ts`. Tests: `crates/chimaera-server/src/tests/plugin_updates.rs`,
+  `PluginCard.svelte`, `InstalledView.svelte`, `store.ts`, `extensionUpdates.ts` (the rail's
+  count), App.svelte's extensions row. Tests: `crates/chimaera-server/src/tests/plugin_updates.rs`,
   against a fake releases server and the locked releases in `plugins/dist-test`. The wire — one
   entry shape (`manifest_json`) on `GET /plugins`, `GET /workspaces/{id}/plugins` and in the
   `plugin` field of every change answer:
@@ -509,14 +569,14 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     `<data dir>/plugins/<id>/<version>/`. Only an installed copy loads, can be switched on,
     offers tools or is active. There is no embedded copy, so no precedence between two copies of
     one id.
-  - **`first_party`** (the card's check badge, "Verified by the Chimaera maintainers"): the id
+  - **`first_party`** (the card's "verified by Chimaera"; without it, "not verified"): the id
     is in the lock — the maintainers' curated list — AND the installed copy's
     `[release] github` matches the lock's `repo` (case-insensitive), with either exact pinned
     bytes or a `source-github` marker recorded by the host when installing from that repository.
     This origin test cannot be self-granted by a local build's manifest or copied marker.
     On the wire, `first_party` also requires **Verified** trust standing: an update that grows
-    capabilities, or an unpinned privileged build, loses the badge and requires trust.
-    Available lock entries carry the badge; eligible official updates keep it.
+    capabilities, or an unpinned privileged build, reads "not verified" and requires trust.
+    Available lock entries are verified; eligible official updates stay so.
   - **`verified`** — the integrity check, never shown on the card (only a failure is, as the
     fault line) — checked every time the catalog loads a copy (off the reactor): both files are
     re-hashed against the `SHA256SUMS` kept beside them. A match → `verified`; no `SHA256SUMS`
@@ -581,7 +641,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     `plugin.toml`, and offers a version only when it is strictly newer than the one that runs
     and passes the gates. Offers live in memory. **Update** installs it through the release path
     (its `SHA256SUMS` kept). An update retains checksum integrity (`verified`); a first-party
-    update keeps its check badge only while it retains Verified trust standing
+    update stays "verified by Chimaera" only while it retains Verified trust standing
     (sandboxed with the pinned capabilities, or the exact pinned privileged release); the card names the pin ("chimaera pins 0.1.0") only in a tooltip. What the lock
     pins changes only with a chimaera release, and that follows a plugin release on its own: the
     hourly `plugin-lock` workflow checks the newer release, bumps the lock in a `fix:` PR with
@@ -618,9 +678,14 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     (what it asks beyond the version that runs), then everything it can do. **Trust and install**
     / **Allow update** / **Trust it** send the same request again with the capability digest
     shown; an update also offers **Skip this version** (not offered again). A plugin that runs
-    programs is confirmed by typing its name. `chimaera plugin add` and `update` print the same
-    list and ask on the terminal (`--trust` answers yes for scripts; without a terminal the
-    answer is no).
+    programs is confirmed by typing its name — except a curated one (its id in Chimaera's
+    curated list and the release from that list's repository, e.g. a release ahead of the pin
+    installed from **Add from GitHub…**): the lead says "X 0.3.0 is from Chimaera's curated list;
+    the maintainers checked 0.2.4, not this one", the "It can" list names
+    its programs, and a click confirms (no typed name, no separate warning). `chimaera plugin
+    add` and `update` print the same list and ask on the terminal (a typed name only where the
+    window asks for one; `--trust` answers yes for scripts; without a terminal the answer is
+    no).
   - **A card that can't run here** says why in a callout: "X waits for your trust …" with
     **Review and trust**; "Chimaera turned X off: … You can switch it back on anyway." with
     **Use anyway** (a soft block); "Chimaera blocked X: … Update or remove it." (a hard block,
@@ -648,7 +713,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
   lock's `tier` / `caps`, `plugins/revoked.json` + `plugins/revocation-keys.txt` (embedded) and
   `scripts/revocations.mjs` (make a key, sign a list); UI `TrustDialog.svelte`,
   `ActivityDialog.svelte` (a document write's words: `activityPackage.ts`), `store.ts`
-  (`TrustNeeded`, `trustChange`), `installCopy.ts` (`holdWords`, `trustWords`, `activityWords`); tests `tests/plugin_trust.rs`.
+  (`TrustNeeded`, `trustChange`), `installCopy.ts` (`holdWords`, `trustWords`, `activityWords`); tests `tests/plugin_trust.rs`, `tests/plugin_curated.rs` (the pin moving under curated copies, past pins), `plugins/plugins.history` + `scripts/plugin-history.mjs`.
 - **Key behaviors.**
   - **Capabilities are atoms** (`["access","files","read"]`, `["agent-tool","knowledge_search"]`, …);
     the **digest** is the SHA-256 of the sorted atoms under `chimaera-caps/1`, so a kind added
@@ -658,8 +723,17 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     `[access]` doesn't allow (a file read errors, `timeline-recent` answers nothing,
     `timeline-append` errors, `sessions` answers nothing).
   - **Standing.** *Verified*: the lock covers it — the pinned release byte for byte, or a
-    sandboxed first-party update whose digest is the lock's `caps` (the check badge follows
-    this, so a first-party update that grew loses the badge and is the user's to trust).
+    sandboxed first-party update whose digest is the lock's `caps` (the card's verified mark
+    follows this, so a first-party update that grew reads "not verified" and is the user's to trust) — or
+    is a release the lock pinned before: `plugins/plugins.history`, embedded like the lock,
+    lists every past pin (id, version, both sha256s), so a copy installed at the pin stays
+    verified and on after a newer Chimaera pins a later version (Use previous back to it,
+    or installing it again, asks nothing). Only those exact bytes, from the lock's
+    repository: never another release with the same capabilities. Nothing on the host can
+    make a build verified — a withdrawn trust, a corrupt `trust.json` or an older daemon's
+    rewrite changes nothing about the list; a past pin missing from it costs one click.
+    Withdraw trust on a build the lock vouches for answers that there is nothing of the
+    user's to withdraw (the card offers it only for a trusted build).
     *Trusted*: a trust record for this id, source (`github:<repo>` or `path:<dir>`) and digest.
     *Untrusted*: installed and off everywhere until trusted. Records cover a digest, not a
     version: an update that asks for nothing new asks nothing. The first daemon with no
@@ -670,7 +744,11 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     download; the policy → 403; verified, trusted, or asking for no more than the covered build
     it replaces (a record is written, `how: "subset"`) → proceeds; the caller's `trust` equal to
     the digest → proceeds (`how: "prompt"`); else 409 with `trust` (`id`, `name`, `version`,
-    `source`, `tier`, `caps`, `can`, `grown`, `from_version`, `confirm`). All of it before the
+    `source`, `tier`, `caps`, `can`, `grown`, `from_version`, `confirm`, `curated`,
+    `checked_version`; `confirm`, the name to type, only for a privileged plugin that isn't
+    curated). The policy still wins over the lock: `allowPrivileged: "verified"` admits the pin
+    and past pins and refuses a release past the pin, `"none"`, `blocked` and the kill switch
+    refuse even the pinned one. All of it before the
     component is fetched. A local build asks once per id and digest (the rebuild loop asks
     nothing).
   - **Holds** — why a loaded plugin may not run here — are checked by `active`, so a held plugin
@@ -700,6 +778,8 @@ installation or hook trust and on reconnect; it carries no plugin payload.
     for a maintainer, and its body says which condition failed, whether provenance verified, and which
     Can lines the release adds and drops. CI checks only that the lock matches
     the release, which is not an approval: a green bump that waits still needs a person to read the code.
+    Each bump also appends the pin it replaces to `plugins/plugins.history` (above), in the same PR;
+    that only records the lock's own previous values, so it changes nothing about what merges by itself.
 
 ## Plugin screens, files and settings (the 0.2 platform)
 
@@ -998,7 +1078,7 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
     /plugins/{pid}/tools/{tool}/install`, `DELETE /plugins/{pid}/tools/{tool}`, `GET` / `DELETE
     /workspaces/{id}/jobs/{job}`. `/ws/events` carries `job` frames to that workspace's windows.
   - **UI**: `PluginTools.svelte` (the Tools section, with a progress bar while one
-    installs), the card's Downloads line (`platform.ts`'s `downloadWords`), and a
+    installs) and a
     screen's `install-tool` button (the same install, its progress at the top of the
     screen).
 - **Rules.**
@@ -1039,31 +1119,52 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 
 - **What & when.** "What can my agents do here?" — answered by asking each agent CLI, never by
   re-deriving its discovery rules.
-- **How it's used.** The Plugins segment's agent section lists each CLI's plugins: claude from
+- **How it's used.** The Plugins segment's **Agent plugins** has one folded group per agent
+  installed on this host (its name, version and plugin count; it opens by itself when hooks wait
+  for trust or the agent couldn't be asked), each plugin one line — name · version · enabled and
+  at most its actions, with "2 hooks not trusted" + **Review** visible and the scope, origin,
+  skills, hooks and always-on tokens in the row's tooltip. It lists each CLI's plugins: claude from
   `claude plugin list --json` (id, version, scope, enabled) plus `claude plugin details` totals
   (skills, hooks, always-on tokens — for the first 12); codex from a short-lived
   `codex app-server` (`skills/list`, `hooks/list` for the workspace cwd — no thread, no model
   call), a codex plugin being whatever `pluginId` codex attributes skills and hooks to. The
-  **Skills** segment keeps different source files separate, including equal skill names, grouped by origin — this project
-  (`<root>/.claude/skills`; codex `repo` scope) · from plugins (enabled claude plugins'
-  `skills/`; codex `pluginId`) · yours (`~/.claude/skills`; codex `user`) · built into the agent
-  (claude's catalog from a *live* claude chat session's handshake in this workspace — present
-  only while one runs, `_`-prefixed internals dropped) — split as **Built into claude** (`/name`
-  chips; without a running claude chat a muted "claude lists its built-in skills only while a
-  claude chat runs.") and **Built into codex** (codex's system skills as `$name` chips), each
-  chip copying its invocation. Each row carries one chip per agent —
-  available ✓ · off ◌ ("disabled in codex's config") · absent, with the reason in words ("codex
-  is not installed here", "the plugin is not installed for claude") — and the invocation in each
-  agent's own syntax (`/name` claude, `$name` codex). Codex's skill load errors are listed.
-  The controls use a compact agent selector (including All agents), a search field,
-  and a count of the matching skills — and a row opens in place into a small definition list: **Use it** (each
-  agent's invocation, copyable), **File** (open SKILL.md), **Problems** (load errors).
+  **Skills** segment lists a skill once when both agents load it from the same place — the same
+  name from this project (`.claude/skills` and `.agents/skills`), from the user's own folders
+  (`~/.claude/skills` and `~/.agents/skills`) or from the same plugin id (each agent's own
+  cache) — with each agent's badge and its own file; same names from different places (a
+  project and a user skill, two marketplaces' plugins) stay separate rows. Grouped by origin —
+  this project (`<root>/.claude/skills`; codex `repo` scope) · from plugins (enabled claude
+  plugins' `skills/`, in the folder claude reads for one it loads from a folder; codex
+  `pluginId`) · yours (`~/.claude/skills`, or `$CLAUDE_CONFIG_DIR/skills`; codex `user`) ·
+  **From claude.ai** (the skills claude syncs from the signed-in account,
+  `skills/synced/<organization>_<account>/`, named as claude names them: plain, or
+  `anthropic-skills:<name>` when the plain name is taken) · built into the agent
+  (claude's catalog from a *live* claude chat session in this workspace — its handshake, then
+  each whole list claude sends again — present only while one runs; names a file already gives
+  claude, `_`-prefixed internals and MCP prompts (`… (MCP)`) dropped) — split as **Built into
+  claude** (`/name` chips; without a running claude chat a muted "claude lists its built-in
+  skills only while a claude chat runs.") and **Built into codex** (codex's system skills as
+  `$name` chips), each chip copying its invocation. Claude's catalog marks built-ins
+  (`builtin`) but not which are commands (`/clear`) and which skills (`/simplify`), so both
+  are listed. Codex's skill load errors are listed, and so is an agent that couldn't be asked
+  (claude's plugin list failed, so its plugins' skills are missing; codex never answered).
+  Each row is one line: the mono name, the description cut to one line (in full on hover and
+  when opened) and a badge per agent (glyph + `claude` / `codex`), each agent in its own
+  column — struck through when off, with the reason ("disabled in codex's config") as its
+  tooltip; none when absent. The controls are an agent selector (installed agents by id, and all
+  agents), a search field, the count and a refresh icon (asks again, keeping the list on
+  screen; a failure shows inline with **Try again**). A row opens in place into a small
+  definition list: **Use it** (each agent's invocation, copyable), **File** (open SKILL.md;
+  **Files**, one per agent's copy, when they read different files),
+  **Problems** (load errors). A workspace switch clears the list before the new one loads.
 - **Where it lives.** `agent_probe.rs` (`claude_state`, `codex_raw` / `codex_state`,
   `CodexRpc`, `agent_plugins`, `skills`, `scan_skills`); UI `SkillsView.svelte`,
   `skillsModel.ts`. Wire facts: [PROTOCOL.md Pass 35](../../crates/chimaera-agent/protocol/passes.md#pass-35-2026-09-25--live-probes-codex-01530--claude-21259-agent-side-plugin-skill-and-hook-state-for-the-plugins-tab-adopted-daemon-agent_probers-not-a-driver).
 - **Key behaviors.** Every child is login-shell wrapped, time-boxed (20 s CLI, 15 s per RPC),
   output-capped, `kill_on_drop`; **one probe runs daemon-wide at a time** (a semaphore — three
-  windows on the tab never spawn three app-servers); answers are cached 60 s; `?refresh=true`,
+  windows on the tab never spawn three app-servers); both agents are asked in the workspace
+  (claude's plugin list depends on its cwd), and the view answers within 50 s with the agents
+  that answered; answers are cached 60 s per workspace; `?refresh=true`,
   an install ending and a trust write invalidate. Only writes broadcast a changed epoch;
   explicit refreshes do not. Probes started before invalidation cannot refill the cache with
   stale results. Claude has no skills-list API, so its side is
@@ -1072,8 +1173,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
 
 ### Antigravity, Grok Build and Cursor CLI
 
-Antigravity and Grok are core agents in Plugins, Connections and Skills; Cursor CLI in Plugins
-and Connections. Agent identity and action lists are open-ended on these reports; the UI never
+Antigravity and Grok are core agents in Plugins, Connections and Skills; Cursor CLI in
+Connections only. Agent identity and action lists are open-ended on these reports; the UI never
 assumes an unknown agent is Codex. This does not add third-party agent registration to the
 current Wasm plugin API.
 
@@ -1098,8 +1199,8 @@ current Wasm plugin API.
   on a localhost port of the CLI's host, so it runs in a managed terminal (`login_connection`,
   accepted only for a server the last report listed) and opens the browser itself; on a remote
   or cluster workspace the row says *sign in on the host*. The CLI has no plugin inventory
-  (`cursor-agent plugin` manages marketplaces only) and no skills command, so the Plugins group
-  says so (without a gate or a prelude, nothing runs) and Skills lists no Cursor column; nothing
+  (`cursor-agent plugin` manages marketplaces only) and no skills command, so Plugins shows no
+  Cursor group and Skills lists no Cursor column; nothing
   is derived from `.cursor/` by hand. Cursor's `mcp list` connects every server it knows, so its
   probe takes the shared gate first with the whole budget rather than queueing last.
 - **Connections:** Antigravity's list covers CLI-managed connections, not every project or
@@ -1154,7 +1255,7 @@ is supported. Unknown enablement blocks setup rather than claiming the package i
   Agents). Remove this copy." — and the card's **Remove**; it never runs (no tools, no hook, no
   update offer, no trust question) and its switch refuses on. Every way in answers 409 in the
   same words: Install by id (`chimaera plugin add agent-notes`), by its repository (before
-  anything is fetched), a release or local build whose manifest says `agent-notes` (Preview
+  anything is fetched), a release or local build whose manifest says `agent-notes` (Look up
   shows the reason as the fault), and Update, Use previous and Check of a kept copy. Its switch
   is dropped from every workspace's `plugins_on` when the daemon loads `workspaces.json`
   (written once). Old notes stay on the Timeline.
@@ -1292,3 +1393,42 @@ _Captured 2026-11-29 from what the maintainer said on 2026-11-28, as relayed in 
 - **How settled it is (intended vs provisional):** provisional. "EVerything here is provisional but it is for a Powerpoint plugin to be able to let agents to efficiently interract with powerpoint".
 - **Deliberately open / where it may go:** not asked as its own question; he called everything provisional. (Derived, not his words: Word and Excel kinds wait on the host telling when such a file is open.)
 - **Do not change (or: open to change):** open to change, all of it; the purpose in the line above is what is settled.
+
+### A calmer Extensions tab, curated plugins that never ask to type, guided setup and the update mark — why they exist
+_Captured 2026-11-29 from the maintainer's words in the chat that built them; the questionnaire's
+questions on promises and what must not change were not asked._
+
+- **Problem it solves (trust):** "the whole 'install extensions' and having to type their name
+  (even though they are trusted plugins that we curate) and such stuff like that makes it
+  really extra ? like you can just trust it ?" and "one can click trust instead of having to
+  actually type the name (when it is a trusted plugin that we curate for instance)".
+- **Problem it solves (the pages):** "it is also exploding with information in all of them so it
+  makes it very hard to understand and it is pretty poor UI / UX there (imagine users want to
+  install extensions and see what they are)"; "the whole UI / UX around the plugin and
+  everything is SOO extra, like we don't need all that information ?"; "in general we can do a
+  pretty nice UI / UX across those sites".
+- **Problem it solves (fetching):** "I also believe that possibly the connectors and skills etc.
+  don't really fetch correctly", and later "The 'extensions asking your agents' is pretty slow
+  right ? … Can we have it fill a[s] they arrive or something".
+- **Agent-side plugins:** "can we make UI / UX clearer ? so installing the agent plugins also
+  follow in a nice way when 'needed'". Shown a compact chip line, he said: "This is actually a
+  bit unclear and hard to understand what it is exactly, but good idea. I was thinking more
+  the setup only in the first install, but this is good too to highlight if things still need
+  setup". That is the setup panel at first install and the one line while setup is unfinished.
+- **The check badge:** "Surprisingkly, this almost reads as if it is installed already.. not
+  sure what we can do about that". It was removed; a plugin that is not curated is marked
+  instead.
+- **The update mark:** "it would be nice to show if Extensions have updates (if they are
+  installed) (maybe just as a VERY faint mark or something on the extensions in the left pane)
+  whenever there is an update they could intall … and like that this checks periodically like
+  the rest! (Same also with the claude and codex agent plugins ? (but those could be updated
+  only when you interface with the app etc.) Idk! Dont want to swarm the UI / UX of the user
+  either."
+- **Decided in this change by the coordinating agent, not by him (reported to him, not
+  answered; open to his correction):** a curated plugin's updates follow the lock's pin, and a
+  release that was once pinned stays verified (`plugins/plugins.history`), so pulling one needs
+  a revocation; Install switches the plugin on in the workspace it was clicked in; a tool
+  download is an optional setup step; agent plugins stay under Plugins, collapsed per agent;
+  claude and codex agent plugins install as a background job instead of a terminal (by analogy
+  with his earlier choice for MCP sign-in); the Browse segment was removed.
+- **How settled it is / do not change:** _pending capture._

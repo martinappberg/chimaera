@@ -270,8 +270,11 @@
     attachRequest,
     closeAttachSheet,
     knowledgeProviderActive,
+    knownAgentReport,
     onAgentPluginsChanged,
+    onPluginsChanged,
     setWorkspacePluginOn,
+    watchPluginLists,
     workspacePlugins,
   } from "./lib/plugins/store";
   import { registerPluginOffers } from "./lib/shared/pageNeeds";
@@ -1043,6 +1046,22 @@
   /** Sidebar rows active plugins ask for (`[[views]] rail`), and which one
    *  the focused pane shows. */
   const pluginRail = $derived(railViews($workspacePlugins?.plugins));
+  /** The update counter, loaded after the first paint: it carries the
+   *  agent-side requirement rules, which stay out of the entry bundle. */
+  let updateCounter = $state<typeof import("./lib/plugins/extensionUpdates") | null>(null);
+  $effect(() => {
+    let live = true;
+    void import("./lib/plugins/extensionUpdates").then((m) => {
+      if (live) updateCounter = m;
+    });
+    return () => {
+      live = false;
+    };
+  });
+  /** Updates the user could take here: the Extensions row's faint dot,
+   *  the count only in its title. */
+  const extUpdates = $derived(updateCounter?.extensionUpdates($workspacePlugins?.plugins, $knownAgentReport) ?? 0);
+  const extTitle = (base: string): string => updateCounter?.updatesTitle(base, extUpdates) ?? base;
   const pluginTabOpen = $derived.by(() => {
     const p = findPane(layout.root, layout.focusedPaneId);
     const t = p?.tabs[p.active];
@@ -1206,6 +1225,8 @@
   // Slurm strip: one probe at boot; the store keeps its own 60s poll gated on
   // "scheduler is slurm" + a visible window (see workspace/compute.ts).
   $effect(() => initCompute());
+  // A plugin-list change that landed while hidden is read on return.
+  $effect(() => watchPluginLists());
 
   // Daemon/app build skew (native) for the update toast.
   conn.trackBuildSkew((skew) => {
@@ -1407,6 +1428,7 @@
       onTimeline: onTimelineNudge,
       onComms: onCommsNudge,
       onAgentPlugins: onAgentPluginsChanged,
+      onPlugins: onPluginsChanged,
       onUpdate: (status) => {
         updateState.daemon = status;
       },
@@ -4795,12 +4817,18 @@
         <button
           class="row dash-row"
           class:dash-active={pluginsOpen}
-          title="extensions — install plugins, and see every skill your agents can use"
+          title={extTitle("extensions — install plugins, and see every skill your agents can use")}
+          aria-label={extTitle("extensions")}
           onclick={openPluginsSurface}
         >
           <!-- The Extensions tab's own glyph (plugins/glyph.ts): one glyph per surface. -->
           <ExtensionsGlyph class="dash-glyph" />
           <span class="dash-label">extensions</span>
+          {#if extUpdates > 0}
+            <!-- An update could be taken: a faint dot, quieter than unread,
+                 never a count (that is in the title). -->
+            <span class="update-dot" aria-hidden="true"></span>
+          {/if}
         </button>
 
         <!-- Terminals first (there are few), agents below (there are many);
@@ -6399,6 +6427,22 @@
   .row:hover .unread-dot,
   .row:focus-within .unread-dot {
     opacity: 0;
+  }
+
+  /* The Extensions row's "an update could be taken": the unread dot's slot,
+     smaller and in a muted tone — a mark, never a tick or a count. It stays
+     on hover (the row has no close button to yield to). */
+  .update-dot {
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--muted) 55%, transparent);
+    pointer-events: none;
+    animation: unread-in 0.28s ease-out;
   }
 
   .chip-unread {

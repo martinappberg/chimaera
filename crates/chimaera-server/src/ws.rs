@@ -1209,6 +1209,7 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
     let mut last_update_epoch: Option<u64> = None;
     let mut last_recents_epoch: Option<u64> = None;
     let mut last_agent_plugins_epoch: Option<u64> = None;
+    let mut last_plugins_epoch: Option<u64> = None;
     let mut last_timeline: Option<String> = None;
     let mut last_comms: Option<String> = None;
     // Notices start at the head: a (re)connecting window is told about what
@@ -1283,6 +1284,12 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
     }
 
     if send_agent_plugins_snapshot(&mut socket, &state, &mut last_agent_plugins_epoch)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if send_plugins_snapshot(&mut socket, &state, &mut last_plugins_epoch)
         .await
         .is_err()
     {
@@ -1403,6 +1410,12 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
             return;
         }
         if send_agent_plugins_snapshot(&mut socket, &state, &mut last_agent_plugins_epoch)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if send_plugins_snapshot(&mut socket, &state, &mut last_plugins_epoch)
             .await
             .is_err()
         {
@@ -1576,6 +1589,22 @@ async fn send_agent_plugins_snapshot(
         return Ok(());
     }
     send_json(socket, &frames::agent_plugins(epoch)).await?;
+    *last_epoch = Some(epoch);
+    Ok(())
+}
+
+/// The plugin lists changed (`plugins::releases::announce`): push only an
+/// invalidation; each window re-pulls its own workspace's list.
+async fn send_plugins_snapshot(
+    socket: &mut WebSocket,
+    state: &AppState,
+    last_epoch: &mut Option<u64>,
+) -> Result<(), axum::Error> {
+    let epoch = state.plugin_releases.epoch();
+    if *last_epoch == Some(epoch) {
+        return Ok(());
+    }
+    send_json(socket, &frames::plugins(epoch)).await?;
     *last_epoch = Some(epoch);
     Ok(())
 }
@@ -2248,6 +2277,7 @@ mod tests {
                 case("comms", "agent-communication epochs per workspace", frames::comms(&epochs)),
                 case("recents", "recents changed", frames::recents(3)),
                 case("agent_plugins", "agent plugin installs/trust changed", frames::agent_plugins(2)),
+                case("plugins", "a workspace's plugin list (an offer, an install, trust) changed", frames::plugins(3)),
                 case(
                     "fs",
                     "mounted paths that changed on disk",

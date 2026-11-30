@@ -70,6 +70,9 @@ export interface EventsSocketHandlers {
   onRecents?(epoch: number): void;
   /** An agent-plugin install or hook-trust write invalidated the reports. */
   onAgentPlugins?(epoch: number): void;
+  /** A workspace's plugin list may have changed (an update offer, an
+   *  install or removal, trust, a hold): sent after auth and on each change. */
+  onPlugins?(epoch: number): void;
   /** Exact mounted paths whose disk metadata/listing changed. */
   onFs?(change: {
     files: string[];
@@ -340,6 +343,9 @@ export class EventsSocket {
       } else if (msg.type === "agent_plugins" && typeof msg.epoch === "number") {
         this.backoffMs = INITIAL_BACKOFF_MS;
         this.handlers.onAgentPlugins?.(msg.epoch);
+      } else if (msg.type === "plugins" && typeof msg.epoch === "number") {
+        this.backoffMs = INITIAL_BACKOFF_MS;
+        this.handlers.onPlugins?.(msg.epoch);
       } else if (msg.type === "fs") {
         this.backoffMs = INITIAL_BACKOFF_MS;
         this.handlers.onFs?.({

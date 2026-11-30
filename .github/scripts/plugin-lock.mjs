@@ -13,7 +13,11 @@
 // one for every platform) is fetched once and compared with its sha256 and
 // size, so the lock's pin covers them too.
 // CI's plugin tests install the same release against the new lock,
-// so a bump this script writes still has to pass CI to merge.
+// so a bump this script writes still has to pass CI to merge. The pin a bump
+// replaces is appended to plugins/plugins.history (`appendHistory`) in the
+// same PR: the daemon keeps a copy installed at a past pin verified when
+// the pin moves on. The history only ever gains the lock's own previous
+// values, so it changes nothing about what auto-merges.
 //
 // No TOML is read here: the chimaera CLI built from this checkout
 // (`chimaera plugin caps <release.toml> --against <pinned.toml> --json`,
@@ -45,7 +49,7 @@
 // for review still needs a person to read the code.
 //
 //   node .github/scripts/plugin-lock.mjs --newer [--lock <file>]
-//   node .github/scripts/plugin-lock.mjs --chimaera <bin> [--write] [--lock <file>] [--out <dir>]
+//   node .github/scripts/plugin-lock.mjs --chimaera <bin> [--write] [--lock <file>] [--history <file>] [--out <dir>]
 //
 // --newer only says (`newer=` in $GITHUB_OUTPUT) whether any plugin has a
 // newer release, so the workflow builds the CLI just then. Without --write
@@ -411,13 +415,81 @@ function capabilitySection(b) {
 
 /** The lock's own path, as the registry and a diff name it. */
 export const LOCK_PATH = "plugins/plugins.lock";
+/** Every release the lock has pinned before (the daemon embeds it). */
+export const HISTORY_PATH = "plugins/plugins.history";
+/** What a bump changes. */
+export const BUMP_PATHS = [LOCK_PATH, HISTORY_PATH];
+const HISTORY_KEYS = ["id", "version", "sha256_wasm", "sha256_toml"];
+
+/**
+ * plugins.history's [[pinned]] tables, strictly (the lock's grammar: only
+ * headers, `key = "value"` lines, comments and blank lines), each with all
+ * four keys, a version, 64-hex hashes, and no (id, version) twice.
+ */
+export function parseHistory(text) {
+  const entries = [];
+  let current = null;
+  text.split("\n").forEach((line, i) => {
+    if (/^\s*(#.*)?$/.test(line)) return;
+    if (/^\s*\[\[pinned\]\]\s*(#.*)?$/.test(line)) {
+      current = { start: i };
+      entries.push(current);
+      return;
+    }
+    const m = /^\s*([a-z0-9_]+)\s*=\s*"([^"]*)"\s*(#.*)?$/.exec(line);
+    if (current !== null && m !== null) {
+      if (!HISTORY_KEYS.includes(m[1])) throw new Error(`plugins.history line ${i + 1}: unknown key ${m[1]}`);
+      if (m[1] in current) throw new Error(`plugins.history line ${i + 1}: ${m[1]} is set twice`);
+      current[m[1]] = m[2];
+      return;
+    }
+    throw new Error(`plugins.history line ${i + 1}: not a [[pinned]] header or a key = "value" line`);
+  });
+  const seen = new Set();
+  return entries.map(({ start, ...e }) => {
+    for (const key of HISTORY_KEYS) {
+      if (!(key in e)) throw new Error(`plugins.history: the [[pinned]] at line ${start + 1} has no ${key}`);
+    }
+    if (!VERSION_RE.test(e.version)) throw new Error(`plugins.history: ${e.id} has version "${e.version}"`);
+    for (const key of ["sha256_wasm", "sha256_toml"]) {
+      if (!/^[0-9a-f]{64}$/.test(e[key])) throw new Error(`plugins.history: ${e.id} ${e.version}: ${key} is not 64 lowercase hex digits`);
+    }
+    const key = `${e.id}@${e.version}`;
+    if (seen.has(key)) throw new Error(`plugins.history names ${e.id} ${e.version} twice`);
+    seen.add(key);
+    return e;
+  });
+}
+
+/** One [[pinned]] block. */
+export function historyBlock(e) {
+  for (const key of HISTORY_KEYS) {
+    if (/["\\\r\n]/.test(e[key])) throw new Error(`${e.id}: ${key} holds a character plugins.history can't store`);
+  }
+  return `[[pinned]]\nid = "${e.id}"\nversion = "${e.version}"\nsha256_wasm = "${e.sha256_wasm}"\nsha256_toml = "${e.sha256_toml}"\n`;
+}
+
+/** `text` with the pins in `outgoing` (lock entries a bump replaces)
+ *  appended, each once: an (id, version) already listed is left as it is. */
+export function appendHistory(text, outgoing) {
+  const have = new Set(parseHistory(text).map((e) => `${e.id}@${e.version}`));
+  let out = text.endsWith("\n") || text === "" ? text : `${text}\n`;
+  for (const e of outgoing) {
+    const key = `${e.id}@${e.version}`;
+    if (have.has(key)) continue;
+    have.add(key);
+    out += `\n${historyBlock(e)}`;
+  }
+  parseHistory(out);
+  return out;
+}
 
 /** The registered features and areas whose docs a change to the lock alone
  *  touches (`{ id, doc }`), asked of scripts/change-impact.mjs with the
  *  registry it reads (docs/features/registry.json): ownership is data there,
  *  never a list here. */
 export function lockDocs(registry) {
-  const { features, areas } = impactReport({ registry, changed: [LOCK_PATH] });
+  const { features, areas } = impactReport({ registry, changed: BUMP_PATHS });
   return [...features.map((f) => ({ id: f.id, doc: f.page })), ...areas.map((a) => ({ id: a.id, doc: a.map }))];
 }
 
@@ -450,7 +522,7 @@ export function capabilitiesUnchanged(bumps) {
  *  registry's ids and fixed words only, so no release text reaches it.
  *  `setLockValues` rewrites name and summary too, hence "text". */
 export function docsUnaffectedLine(ids) {
-  return `Docs unaffected: ${ids.join(", ")} — a version, hash and text bump of existing lock entries by the plugin-lock workflow; no new entry, key or category, and their tier and capabilities are unchanged.`;
+  return `Docs unaffected: ${ids.join(", ")} — a version, hash and text bump of existing lock entries by the plugin-lock workflow, the replaced pins recorded in plugins.history; no new lock entry, key or category, and their tier and capabilities are unchanged.`;
 }
 
 /** The body's last paragraph instead, when a bump changes tier or caps: the
@@ -948,7 +1020,8 @@ function option(args, name) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const lockPath = option(args, "--lock") ?? "plugins/plugins.lock";
+  const lockPath = option(args, "--lock") ?? LOCK_PATH;
+  const historyPath = option(args, "--history") ?? HISTORY_PATH;
   const out = option(args, "--out");
   const bin = option(args, "--chimaera") ?? "";
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -972,6 +1045,7 @@ async function main() {
     return;
   }
   let text = original;
+  const outgoing = [];
   const bumps = [];
   const problems = [];
   for (const entry of parseLock(original)) {
@@ -988,6 +1062,7 @@ async function main() {
         caps: bump.caps,
       });
       bumps.push(bump);
+      outgoing.push({ id: entry.id, version: entry.version, sha256_wasm: entry.sha256_wasm, sha256_toml: entry.sha256_toml });
       console.log(`${entry.id}: ${bump.from} → ${bump.to} (${bump.tier}, caps ${bump.caps})`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -995,7 +1070,13 @@ async function main() {
       console.log(`::error title=plugin-lock::${commandMessage(message)}`);
     }
   }
-  if (bumps.length > 0 && args.includes("--write")) await writeFile(lockPath, text);
+  if (bumps.length > 0 && args.includes("--write")) {
+    // Read and checked before either file is written: a history that
+    // doesn't parse fails the run, the lock untouched.
+    const history = appendHistory(await readFile(historyPath, "utf8"), outgoing);
+    await writeFile(historyPath, history);
+    await writeFile(lockPath, text);
+  }
   if (bumps.length > 0 && out !== null) {
     const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
     const pr = pullRequest(bumps, resolveLockDocs(() => loadRegistry(root)));

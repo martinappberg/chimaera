@@ -3,8 +3,8 @@
    * The Extensions tab (design §6; the layout surface, wire and store keep
    * the id "plugins"): Plugins (chimaera's own
    * plugins with Install / the switch and plain sentences, then the agent
-   * plugins each CLI reports), Connections, Skills (every skill each agent can use here),
-   * Browse (later — rendered disabled, honestly). Per workspace, naming the
+   * plugins each CLI reports), Connections, Skills (every skill each agent
+   * can use here). Per workspace, naming the
    * host, because plugins are installed per host. Agent state always comes
    * from the agents themselves (the daemon's probes), never re-derived here.
    *
@@ -22,11 +22,11 @@
   import InstalledView from "./InstalledView.svelte";
   import SkillsView from "./SkillsView.svelte";
   import ConnectionsView from "./ConnectionsView.svelte";
+  import { fetchErrorText } from "./connections";
+  import { NO_ANSWER, followOutcome, followProbe, markedAgents, settlePending } from "./probeFollow";
   import {
-    agentInstallContinuation,
     agentPluginsRevision,
-    fetchAgentPlugins,
-    fetchSkills,
+    noteAgentReport,
     openAttachSheet,
     pluginsAvailable,
     refreshWorkspacePlugins,
@@ -34,6 +34,7 @@
     type AgentPlugins,
     type SkillsReport,
   } from "./store";
+  import { fetchAgentPlugins, fetchSkills } from "./pluginActions";
 
   interface Props {
     dash: DashCtx;
@@ -47,7 +48,7 @@
 
   let { dash, wsId, wsRoot, paneId, ctrl, visible = true }: Props = $props();
 
-  let view = $state<"plugins" | "connections" | "skills" | "browse">("plugins");
+  let view = $state<"plugins" | "connections" | "skills">("plugins");
   let connectionsMounted = $state(false);
   /** Skills mounts on its first show and then stays, parked, like Plugins. */
   let skillsMounted = $state(false);
@@ -56,41 +57,123 @@
   let agentPlugins = $state<Fetch<AgentPlugins>>({ state: "idle", data: null, error: null });
   let skills = $state<Fetch<SkillsReport>>({ state: "idle", data: null, error: null });
 
+  /** The workspace + revision a read in flight answers for: a return to the
+   *  tab while it runs waits for it instead of throwing it away (the probe
+   *  can outlast a glance away). An explicit refresh always asks again. */
+  let apInflight: string | null = null;
+  let skInflight: string | null = null;
+
   let apSeq = 0;
   async function loadAgentPlugins(refresh = false): Promise<void> {
     if (wsId === null) return;
+    const ask = `${wsId}:${$agentPluginsRevision}`;
+    if (!refresh && agentPlugins.state === "loading" && apInflight === ask) return;
+    apInflight = ask;
     const mine = ++apSeq;
+    const ws = wsId;
     agentPlugins = { ...agentPlugins, state: "loading" };
     try {
-      const data = await fetchAgentPlugins(wsId, refresh || $agentInstallContinuation?.workspaceId === wsId);
-      if (mine !== apSeq) return;
-      agentPlugins = { state: "ok", data, error: null };
+      // Each agent's answer shows as it lands; the refresh icon turns while
+      // more are coming (`probeFollow.ts`).
+      const end = await followProbe({
+        ask: (have, first) => fetchAgentPlugins(ws, refresh && first, have),
+        agents: (data) => data.agents,
+        onAnswer: (data) => {
+          agentPlugins = { state: "loading", data, error: null };
+          // The rail's update mark reads the same answer.
+          noteAgentReport(ws, data);
+        },
+        current: () => mine === apSeq,
+        shown: () => visible && $pageVisible && view === "plugins",
+      });
+      const after = followOutcome(end);
+      if (after === null || mine !== apSeq) return;
+      // Ended while hidden: still loading, and the return starts a new chain.
+      apInflight = null;
+      if (after.loading) return;
+      const data = agentPlugins.data;
+      agentPlugins = {
+        state: "ok",
+        error: null,
+        data:
+          after.stalled && data !== null
+            ? { ...data, agents: settlePending(data.agents, (a) => ({ ...a, error: NO_ANSWER })) }
+            : data,
+      };
     } catch (e) {
       if (mine !== apSeq) return;
       agentPlugins =
         e instanceof ApiError && e.status === 404
           ? { state: "unavailable", data: null, error: null }
-          : { state: "error", data: agentPlugins.data, error: e instanceof Error ? e.message : String(e) };
+          : { state: "error", data: agentPlugins.data, error: fetchErrorText(e) };
     }
   }
 
   let skSeq = 0;
   async function loadSkills(refresh = false): Promise<void> {
     if (wsId === null) return;
+    const ask = `${wsId}:${$agentPluginsRevision}`;
+    if (!refresh && skills.state === "loading" && skInflight === ask) return;
+    skInflight = ask;
     const mine = ++skSeq;
+    const ws = wsId;
     skills = { ...skills, state: "loading" };
     try {
-      const data = await fetchSkills(wsId, refresh);
-      if (mine !== skSeq) return;
-      skills = { state: "ok", data, error: null };
+      const end = await followProbe({
+        ask: (have, first) => fetchSkills(ws, refresh && first, have),
+        agents: (data) => markedAgents(data.agents),
+        onAnswer: (data) => (skills = { state: "loading", data, error: null }),
+        current: () => mine === skSeq,
+        shown: () => visible && $pageVisible && view === "skills",
+      });
+      const after = followOutcome(end);
+      if (after === null || mine !== skSeq) return;
+      skInflight = null;
+      if (after.loading) return;
+      skills = { state: "ok", error: null, data: after.stalled && skills.data !== null ? settleSkills(skills.data) : skills.data };
     } catch (e) {
       if (mine !== skSeq) return;
       skills =
         e instanceof ApiError && e.status === 404
           ? { state: "unavailable", data: null, error: null }
-          : { state: "error", data: skills.data, error: e instanceof Error ? e.message : String(e) };
+          : { state: "error", data: skills.data, error: fetchErrorText(e) };
     }
   }
+
+  /** A skills report whose chain gave up waiting: an agent still answering
+   *  is said not to have answered (the "Couldn't load" list, with Try again). */
+  function settleSkills(r: SkillsReport): SkillsReport {
+    const silent = markedAgents(r.agents).filter((a) => a.pending === true);
+    const agents = Object.fromEntries(
+      Object.entries(r.agents).map(([id, a]) => [id, { ...a, pending: undefined, refreshing: undefined }]),
+    ) as SkillsReport["agents"];
+    return {
+      ...r,
+      agents,
+      errors: [...r.errors, ...silent.map((a) => ({ agent: a.agent, message: NO_ANSWER }))],
+    };
+  }
+
+  // A closed tab ends its chains: no read after it writes here.
+  $effect(() => () => {
+    apSeq++;
+    skSeq++;
+  });
+
+  // Another workspace's reports never stay on screen while this one's load:
+  // a workspace change drops both and cancels their reads in flight.
+  let shownWs: string | null = null;
+  $effect(() => {
+    const ws = wsId;
+    if (ws === shownWs) return;
+    const first = shownWs === null;
+    shownWs = ws;
+    if (first) return;
+    apSeq++;
+    skSeq++;
+    agentPlugins = { state: "idle", data: null, error: null };
+    skills = { state: "idle", data: null, error: null };
+  });
 
   // Fetch on show, return, and the daemon's install/trust invalidation.
   // Hidden tabs only catch up on return; no recurring CLI probes.
@@ -104,8 +187,8 @@
     }
     if (key === lastShown) return;
     lastShown = key;
-    // The loads read and write the fetch state (and read the install
-    // continuation): untracked, so their own writes can't re-run this.
+    // The loads read and write the fetch state: untracked, so their own
+    // writes can't re-run this.
     untrack(() => {
       refreshWorkspacePlugins();
       if (view === "plugins") void loadAgentPlugins();
@@ -135,13 +218,6 @@
             { value: "plugins", label: "Plugins" },
             { value: "connections", label: "Connections" },
             { value: "skills", label: "Skills" },
-            {
-              value: "browse",
-              label: "Browse",
-              disabled: true,
-              hint: "later",
-              title: "search plugins and skills from the marketplaces your agents already have",
-            },
           ]}
           onChange={(v) => {
             view = v as typeof view;
@@ -167,7 +243,6 @@
            inserted beside the other's content. -->
       <div class="view" class:parked={view !== "plugins"} inert={view !== "plugins"}>
         <div class="inner">
-          <p class="lead">Plugins add tools for your agents and views for you. Install one, then switch it on per workspace.</p>
           <InstalledView
             {plugins}
             visible={visible && view === "plugins"}
@@ -196,7 +271,6 @@
       <div class="view" class:parked={view !== "skills"} inert={view !== "skills"}>
         {#if skillsMounted}
           <div class="inner">
-            <p class="lead">Every skill your agents can use in this workspace, as the agents themselves report it.</p>
             <SkillsView
               report={skills.data}
               status={skills.state}
@@ -283,6 +357,12 @@
     grid-auto-flow: column;
     grid-auto-columns: 1fr;
   }
+  /* The selected label is bold, so "Connections" is wider when chosen:
+     every column reserves its bold width (in em, so it follows the
+     interface font size) and the bar keeps one width in every view. */
+  .segs :global(.seg-btn) {
+    min-width: 8.4em;
+  }
   /* Narrow: the title row over the bar — chosen by the tab's width alone,
      never by which view shows. 720px keeps a typical host name whole in the
      one-row layout; below it the bar squeezes to equal columns only when even
@@ -309,14 +389,14 @@
     }
   }
 
+  /* Phone width: the three segments share the full row. */
   @container (max-width: 520px) {
-    .segs { width: 100%; }
-    .segs :global(.seg) {
-      grid-auto-flow: row;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+    .segs {
+      width: 100%;
     }
-    .segs :global(.seg-btn:nth-child(3)) { border-left: 0; }
-    .segs :global(.seg-btn:nth-child(n + 3)) { border-top: 1px solid var(--edge); }
+    .segs :global(.seg-btn) {
+      min-width: 0;
+    }
   }
 
   .body {
@@ -342,12 +422,6 @@
     display: flex;
     flex-direction: column;
     gap: 26px;
-  }
-  .lead {
-    margin: 0;
-    font-size: var(--text-sm);
-    line-height: 1.5;
-    color: var(--muted);
   }
   @container (max-width: 720px) {
     .inner {

@@ -1,0 +1,79 @@
+# Every release plugins/plugins.lock has pinned before its current pins: the
+# daemon embeds this file and keeps a first-party copy verified while its
+# version and both sha256s are one of these, so a copy installed at the pin
+# stays on (and Use previous back to it asks nothing) after a newer chimaera
+# pins a later version. It vouches for those exact bytes only, never another
+# release with the same capabilities.
+#
+# The plugin-lock workflow (.github/scripts/plugin-lock.mjs) appends the pin
+# each bump replaces, in the bump's own PR; scripts/plugin-history.mjs
+# rebuilds the file from the lock's history on main. Same grammar as the
+# lock: [[pinned]] tables of one-line "string" values (id, version,
+# sha256_wasm, sha256_toml), no (id, version) twice. A release missing here
+# fails closed: that copy is treated as unverified, and keeping it costs the
+# user one click on the trust prompt.
+#
+# By hand: replacing a pin in the lock needs its entry added here in the same
+# change. A release that was pinned and must no longer run needs a revocation
+# (the kill switch), not a deletion here: a rebuild from git puts it back, and
+# hosts that have not updated chimaera still carry it.
+
+[[pinned]]
+id = "genomespy"
+version = "0.1.0"
+sha256_wasm = "736791aa34b72e11f7d2af4ca6b7cd7b2755c7fcd5d0c4e4283c94b5ed65fa1b"
+sha256_toml = "b810be52cf9efcdb12ca27d22839586a932286e3a37e1b3ef25722fc9ae6d8a0"
+
+[[pinned]]
+id = "manimble"
+version = "0.1.1"
+sha256_wasm = "4b8bc0dcf8c9d9d8a31cfda81f508ab4f26af9b0bd7c5cb6ba3a1f448ec2b1f1"
+sha256_toml = "eb4bbf0570158df1a79bb359c96b44cada53fd0003ad06c5da124cf4c7f61e75"
+
+[[pinned]]
+id = "mycelium"
+version = "0.1.2"
+sha256_wasm = "a1fd4ab8b6b0144a40b7337a7ac0cf22df92edb94edcbe755e50362c27896aa2"
+sha256_toml = "578d21a436e18aa966c9e2b992fd7cfa31f6b43e2f54f856e4256292b66d89ac"
+
+[[pinned]]
+id = "mycelium"
+version = "0.1.3"
+sha256_wasm = "b5c8bd3dccb75eb1976fe11c9535ee3781637a0c6beeda1c717fe47048d25f76"
+sha256_toml = "c12b0eacee74ec1f917d5b6809b55db9240289144c3984f97b149a353088f9f0"
+
+[[pinned]]
+id = "mycelium"
+version = "0.2.0"
+sha256_wasm = "bb7ec55a0da6b7a87b1e4605dd7bff51ef530b9a966390997f8b971ed1862b33"
+sha256_toml = "20c03da37e957cb4111b7d90ea5035e14b97bf8a028046dd9a2ab6dbc40edd86"
+
+[[pinned]]
+id = "pptx"
+version = "0.1.0"
+sha256_wasm = "5837fb6352ea99e5aa97970c9d14d4cf46ba53a55c3c6d0a973a9a1aef2d5d48"
+sha256_toml = "76b5581d07c4b09cb02ff37ba66f6a0df0c5b99912971ef565bf63cdfee4ee31"
+
+[[pinned]]
+id = "pptx"
+version = "0.2.0"
+sha256_wasm = "877891194f5a8435a779fe8d91e697076524df7c6c3ecb2c974d2ca0067e2c95"
+sha256_toml = "7bdb2eb076886f3aabd38324409f11865e608beb93448186f94f84663ced37b6"
+
+[[pinned]]
+id = "pptx"
+version = "0.2.1"
+sha256_wasm = "fd51b51092d66b593805608207a4de6ad001b101bd312677c5ce2e9c3eac4ff1"
+sha256_toml = "1a1c0fbc0c7358724c8b6d7e834b8a9ccd7ee9329838928d655510bfcfabe68b"
+
+[[pinned]]
+id = "pptx"
+version = "0.2.2"
+sha256_wasm = "3f7035ba7d874861e0dae758b5a9fde523d8fc77080352ee45519c1085c7615d"
+sha256_toml = "baaba50a8a4d081159eaef134b3891d5584e1afbeae012f98ed25576be8e2d83"
+
+[[pinned]]
+id = "pptx"
+version = "0.2.4"
+sha256_wasm = "83b2071f19d87b6c6632533a262364098962519890fd8886759775a8687f7e6b"
+sha256_toml = "c8b3448c97895574cfb51dcbe730dee3a482e92b07ffca1b3d7367670dc0c7c6"

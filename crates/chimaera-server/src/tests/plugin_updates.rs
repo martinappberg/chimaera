@@ -462,8 +462,11 @@ async fn a_newer_compatible_release_is_offered_and_an_older_or_incompatible_one_
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     };
+    // An install moves the `plugins` frame's epoch (windows re-pull).
+    assert!(state.plugin_releases.epoch() > 0);
     // The latest is what runs: nothing to offer.
     assert_eq!(check().await["update"], Value::Null);
+    let quiet = state.plugin_releases.epoch();
 
     // Older: never offered.
     fake.publish(
@@ -482,9 +485,23 @@ async fn a_newer_compatible_release_is_offered_and_an_older_or_incompatible_one_
         &manifest(true, "up-offer", "0.2.0", ""),
         &v2_wasm(),
     );
+    assert_eq!(
+        state.plugin_releases.epoch(),
+        quiet,
+        "a check that found nothing new tells no window"
+    );
     let body = check().await;
     assert_eq!(body["update"]["version"], "0.2.0");
     assert_eq!(body["plugin"]["update"]["version"], "0.2.0");
+    // A new offer moves it, so an open window's rail mark follows.
+    let offered = state.plugin_releases.epoch();
+    assert!(offered > quiet);
+    assert_eq!(check().await["update"]["version"], "0.2.0");
+    assert_eq!(
+        state.plugin_releases.epoch(),
+        offered,
+        "the same offer again: no push"
+    );
     let entry = listed(&state, "up-offer").await;
     assert_eq!(entry["update"]["version"], "0.2.0");
     assert!(entry["update"]["url"]
@@ -1222,6 +1239,7 @@ async fn the_gates_refuse_an_install_and_turn_off_an_installed_copy_that_stops_p
     assert_eq!(card["on"], false, "{card}");
     assert_eq!(card["active"], false);
     assert_eq!(card["fault"], "needs chimaera ≥ 0.5.0 (this is 0.4.1)");
+    assert_eq!(card["fault_kind"], "catalog", "{card}");
     assert!(!tool_names(&state, &sid, "kg1")
         .await
         .contains(&"echo".to_string()));

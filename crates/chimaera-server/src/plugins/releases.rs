@@ -8,7 +8,10 @@
 //! its own repository). For every installed plugin that names one, the
 //! checker asks for the latest release, reads that release's `plugin.toml`
 //! (small) and offers the version only when it is strictly newer than what
-//! runs here AND passes this daemon's gates. It never downloads a component
+//! runs here AND passes this daemon's gates (a first-party copy's, only when
+//! it would install without a prompt: its updates follow the lock). A
+//! first-party copy behind the pin is offered the pinned release with no
+//! check at all (`offer_for`). It never downloads a component
 //! on its own: that is the user's click (`installed`). Cadence: the daemon's
 //! own release checker (`update::run_checker`) runs `check_all` once after
 //! boot and then daily; `POST /plugins/{pid}/check` asks at once. Offers
@@ -52,6 +55,11 @@ const ACCEPT_GITHUB: &str = "Accept: application/vnd.github+json";
 pub(crate) struct Releases {
     /// plugin id → the newer, gate-passing release a check found.
     offers: Mutex<HashMap<String, Offer>>,
+    /// Moves whenever what a workspace's plugin list says may have changed
+    /// (an offer, an install or removal, trust, a hold): `/ws/events`
+    /// pushes it as the `plugins` frame and windows re-pull their list —
+    /// the rail's update mark follows without the Extensions tab open.
+    epoch: std::sync::atomic::AtomicU64,
     /// Tests only: the API and download bases (the env knobs are
     /// process-wide, and tests run in parallel).
     api_override: Mutex<Option<String>>,
@@ -113,23 +121,54 @@ impl Releases {
         std::env::var("CHIMAERA_PLUGIN_DOWNLOADS").unwrap_or_else(|_| GITHUB_DOWNLOADS.to_string())
     }
 
+    /// The `plugins` frame's epoch.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Drop what is known about `id` (it was removed).
     pub(crate) fn forget(&self, id: &str) {
         crate::lock(&self.offers).remove(id);
     }
 }
 
-/// The offer for `m`, if a check found a release newer than the version
-/// that runs now (an install since then may have caught up with it).
+/// The offer for `m`: for a curated copy behind the pin, the pinned
+/// release (the lock is embedded: no check needed); otherwise a release a
+/// check found newer than the version that runs now (an install since then
+/// may have caught up with it).
 pub(crate) fn offer_for(state: &AppState, m: &Manifest) -> Option<Offer> {
-    let offer = crate::lock(&state.plugin_releases.offers)
-        .get(&m.id)
-        .cloned()?;
+    let offer = match pinned_offer(m) {
+        Some(pinned) => pinned,
+        None => crate::lock(&state.plugin_releases.offers)
+            .get(&m.id)
+            .cloned()?,
+    };
     // A version whose growth the user skipped isn't offered again.
     if state.plugin_guard.skipped(&m.id).as_deref() == Some(offer.version.as_str()) {
         return None;
     }
     newer(&offer.version, &m.version).then_some(offer)
+}
+
+/// The pinned release, when the lock pins a version newer than the
+/// first-party copy `m` (it installs verified, never asking).
+fn pinned_offer(m: &Manifest) -> Option<Offer> {
+    let l = super::lock_entry(&m.id)?;
+    (m.origin.first_party && newer(&l.version, &m.version)).then(|| Offer {
+        version: l.version.clone(),
+        url: format!("https://github.com/{}/releases/tag/v{}", l.repo, l.version),
+        checked_ms: crate::timeline::now_ms(),
+    })
+}
+
+/// What the plugin lists say may have changed: windows re-pull theirs
+/// (the `plugins` frame), and every waiter wakes.
+pub(crate) fn announce(state: &AppState) {
+    state
+        .plugin_releases
+        .epoch
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.changes.notify_waiters();
 }
 
 /// `candidate` is strictly newer than `running` (both plain semver; an
@@ -298,10 +337,15 @@ pub(crate) async fn check(state: &Arc<AppState>, id: &str) -> Result<Option<Offe
     let Some(github) = m.origin.release.clone() else {
         return Err(no_source(&m));
     };
+    // Behind the pin, the pinned release is the offer: nothing to ask.
+    if pinned_offer(&m).is_some() {
+        crate::lock(&state.plugin_releases.offers).remove(id);
+        return Ok(offer_for(state, &m));
+    }
     let release = fetch_release(state, &github, None).await?;
     let offer = if newer(&release.version, &m.version) {
         let text = fetch_small(&release.toml_url, "the release's plugin.toml").await?;
-        match compatible(state, id, &release, &text) {
+        match compatible(state, id, &release, &text).and_then(|()| unasked(state, &m, &text)) {
             Ok(()) => Some(Offer {
                 version: release.version.clone(),
                 url: release.url.clone(),
@@ -329,7 +373,7 @@ pub(crate) async fn check(state: &Arc<AppState>, id: &str) -> Result<Option<Offe
         before != offer.as_ref().map(|o| o.version.clone())
     };
     if changed {
-        state.changes.notify_waiters();
+        announce(state);
     }
     Ok(offer)
 }
@@ -356,6 +400,24 @@ pub(crate) fn compatible(
     match super::gate(&m, &state.plugin_catalog.daemon_version()) {
         Some(why) => Err(why),
         None => Ok(()),
+    }
+}
+
+/// A first-party copy's update is offered only when it would install
+/// without a prompt (verified, or covered by trust already): its updates
+/// follow the lock, and one ahead of the pin that would ask is the user's
+/// to seek out, never a plain Update. A third-party copy's may ask.
+fn unasked(state: &AppState, running: &Manifest, toml: &[u8]) -> Result<(), String> {
+    if !running.origin.first_party {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(toml).map_err(|_| "its plugin.toml is not UTF-8".to_string())?;
+    let m = super::parse_manifest(text)?;
+    let source = super::trust::source_of(running);
+    if super::trust::admits_unasked(state, &m, &source) {
+        Ok(())
+    } else {
+        Err("it would need the user's trust (ahead of the version Chimaera has checked)".into())
     }
 }
 

@@ -4,9 +4,10 @@
  * the "only one agent" filter, and the search. Unit-tested in
  * skillsModel.test.ts.
  */
-import { agentName, type AgentId, type Skill, type SkillSource } from "./store";
+import { agentName, type AgentId, type Skill, type SkillSource, type SkillsReport } from "./store";
+import { joinPath } from "../shared/paths";
 
-export type SkillGroupKey = "project" | "plugin" | "user" | `builtin-${string}`;
+export type SkillGroupKey = "project" | "plugin" | "user" | "account" | `builtin-${string}`;
 
 export interface SkillGroup {
   key: SkillGroupKey;
@@ -16,19 +17,21 @@ export interface SkillGroup {
   skills: Skill[];
 }
 
-const GROUP_ORDER: SkillGroupKey[] = ["project", "plugin", "user", "builtin-claude", "builtin-codex"];
+const GROUP_ORDER: SkillGroupKey[] = ["project", "plugin", "user", "account", "builtin-claude", "builtin-codex"];
 
 const GROUP_LABELS: Record<SkillGroupKey, { label: string; hint: string }> = {
   project: { label: "This project", hint: "travels with the repository" },
   plugin: { label: "From plugins", hint: "" },
   user: { label: "Yours", hint: "every project on this host sees these" },
+  account: { label: "From claude.ai", hint: "synced from your Claude account" },
   "builtin-claude": { label: "Built into claude", hint: "" },
   "builtin-codex": { label: "Built into codex", hint: "" },
 };
 
-/** Where a skill comes from: this project, a plugin, the user, or the agent
- *  itself (claude's live catalog, codex's system skills). */
-export function groupOf(source: SkillSource | string): "project" | "plugin" | "user" | "builtin" {
+/** Where a skill comes from: this project, a plugin, the user, the user's
+ *  claude.ai account (skills claude syncs to this host), or the agent itself
+ *  (claude's live catalog, codex's system skills). */
+export function groupOf(source: SkillSource | string): "project" | "plugin" | "user" | "account" | "builtin" {
   switch (source) {
     case "project":
       return "project";
@@ -36,6 +39,8 @@ export function groupOf(source: SkillSource | string): "project" | "plugin" | "u
       return "plugin";
     case "user":
       return "user";
+    case "account":
+      return "account";
     default:
       return "builtin";
   }
@@ -164,4 +169,28 @@ export function pluginSections(skills: readonly Skill[]): PluginSection[] {
       skills: list,
       agents: [...new Set(list.flatMap(s => Object.keys(s.agents)))].filter((a) => list.some((s) => usable(s, a))),
     }));
+}
+
+/** A row's SKILL.md files, one per distinct path, with the agents that
+ *  load each: a skill both agents have from the same place is one row, but
+ *  each agent may read its own copy (`.claude/skills` and `.agents/skills`). */
+export function skillFiles(skill: Skill): { file: string; agents: AgentId[] }[] {
+  const out: { file: string; agents: AgentId[] }[] = [];
+  for (const [agent, p] of Object.entries(skill.paths)) {
+    if (!p) continue;
+    const file = p.endsWith("SKILL.md") ? p : joinPath(p, "SKILL.md");
+    const seen = out.find((f) => f.file === file);
+    if (seen === undefined) out.push({ file, agents: [agent] });
+    else seen.agents.push(agent);
+  }
+  return out;
+}
+
+/** The agents a row can badge and the filter can pick, in the report's
+ *  order: those installed here, plus any a listed skill names (a report
+ *  lists agents that aren't installed too, which would be dead options). */
+export function badgeAgents(agents: SkillsReport["agents"], skills: readonly Skill[]): AgentId[] {
+  const named = new Set(skills.flatMap((s) => Object.entries(s.agents).filter(([, st]) => st.state !== "absent").map(([a]) => a)));
+  const order = [...Object.keys(agents), ...[...named].filter((a) => !(a in agents))];
+  return order.filter((a) => agents[a]?.available === true || named.has(a));
 }

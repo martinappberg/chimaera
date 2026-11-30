@@ -256,6 +256,7 @@ fn check_files(m: &mut Manifest, toml_sha256: &str, sums: Option<&[u8]>, source:
     }
     m.origin.first_party = first_party;
     m.origin.verified = verified;
+    m.origin.toml_sha256 = toml_sha256.to_string();
 }
 
 /// `read_capped`, with a missing file as `None`.
@@ -509,7 +510,7 @@ async fn after_change(state: &Arc<AppState>, id: &str) {
     // The new build compiled, and its offer asked and kept, before a window
     // or a session asks for it — switched on anywhere yet or not.
     super::runtime::warm(state, Some(id.to_string()), std::time::Duration::ZERO);
-    state.changes.notify_waiters();
+    super::releases::announce(state);
 }
 
 /// What an install or update did.
@@ -681,6 +682,7 @@ async fn install(
             m: &m,
             source: source_key.clone(),
             wasm_sha256: &want_wasm,
+            toml_sha256: &want_toml,
             pinned: pin.is_some(),
         },
         token,
@@ -855,6 +857,7 @@ async fn install_path(
             m: &m,
             source: source_key.clone(),
             wasm_sha256: &files.wasm_sha256,
+            toml_sha256: &files.toml_sha256,
             pinned: at_pin,
         },
         token,
@@ -1035,8 +1038,10 @@ pub(crate) async fn pinned_install_route(
     installed_reply(&state, result)
 }
 
-/// POST /plugins/{pid}/update — install the plugin's latest release, when
-/// it is newer than what runs and this daemon can run it.
+/// POST /plugins/{pid}/update — install the version the card offers: for a
+/// curated copy behind the pin, the pinned release; otherwise the offered
+/// (else the latest) release, when it is newer than what runs and this
+/// daemon can run it.
 pub(crate) async fn update_route(
     State(state): State<Arc<AppState>>,
     AxPath(pid): AxPath<String>,
@@ -1055,11 +1060,20 @@ pub(crate) async fn update_route(
     let Some(github) = m.origin.release.clone() else {
         return releases::no_source(&m).into_response();
     };
+    // What the card offered (`releases::offer_for`): a curated copy behind
+    // the pin takes the pinned release, verified; anything else the
+    // offered version, or the latest release when nothing was offered.
+    let pinned = super::lock_entry(&pid)
+        .filter(|l| m.origin.first_party && releases::newer(&l.version, &m.version));
+    let offered = releases::offer_for(&state, &m).map(|o| o.version);
     let changing = state.clone();
     let result = detached(async move {
-        let from = Fetch::Release {
-            github: &github,
-            version: None,
+        let from = match pinned {
+            Some(l) => Fetch::Pinned(l),
+            None => Fetch::Release {
+                github: &github,
+                version: offered.as_deref(),
+            },
         };
         install(&changing, from, Some(&m), token.as_deref()).await
     })
@@ -1157,6 +1171,7 @@ async fn rollback(
             m: &m,
             source: source_key.clone(),
             wasm_sha256: &m.wasm.sha256,
+            toml_sha256: &m.origin.toml_sha256,
             pinned,
         },
         token,
@@ -1231,7 +1246,7 @@ async fn remove(state: &Arc<AppState>, pid: &str) -> Result<(), Refusal> {
     crate::lock(&state.plugin_state).forget_plugin(pid);
     super::platform::forget_plugin(state, pid).await;
     super::trust::forget(state, pid).await;
-    state.changes.notify_waiters();
+    super::releases::announce(state);
     tracing::info!(plugin = %pid, "plugin removed");
     super::activity::record(state, pid, json!({"kind": "remove"})).await;
     // A third-party plugin's switches go with it: nothing is left to show
