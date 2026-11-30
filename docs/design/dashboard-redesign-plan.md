@@ -85,8 +85,11 @@ from. One thing is new: agents can leave **open items**.
 18. **The recommendation stands out; options are a free list; nothing is
     forced.** A choice need not be binary: an item may name up to five
     other options, each with a short note. At the end of the answer the
-    recommendation gets a quiet accent rule and "Recommended", the pick in
-    bold with its reason; the card and dashboard keep it short with a
+    recommendation is an ordinary sentence led by a small "Recommended" tag
+    (the reply tag's look), the pick in bold with its reason; a first build
+    gave it an accent rule and a label column, which "kinda sticks out"
+    (Martin: "We want it to at least look and feel like the rest of the
+    transcript"); the card and dashboard keep it short with a
     "more" link to where the agent laid it out. Only the question and the
     pick are required: "let's not force it … It could also just mention it
     shorter." Replies stay free text. (A Codex test chat first listed its
@@ -189,15 +192,15 @@ All of these are additive. The wire fixtures change in the same PR.
 ### In the chat
 
 - A pinned **Open** card above the composer, built like the Tasks card. One
-  line per item in the chat's body type: the question and "Recommended:" with
-  the pick. It joins the folded work strip as its own kind. Unfolded, it
+  line per item in the chat's body type: the question and the pick led by a
+  small "Recommended" tag. It joins the folded work strip as its own kind. Unfolded, it
   grows with its items (at most about half the chat pane, then the card
   scrolls as a whole); a click opens one item's reasons as a paragraph, with
   quiet "Reply · asked at …" links. A first build unfolded into a small box
   that scrolled inside itself, in smaller text, with a chevron per row.
 - When a turn ends, the answer closes with a **Left open for you** block in
   the answer's own type: one paragraph per item the turn raised or changed
-  (the question in bold, "Recommended: …", why, and what the alternative
+  (the question in bold, the "Recommended" tag and the pick, why, and what the alternative
   means, then a quiet Reply), the label noting "N more from earlier" when
   others are still open. An item the agent says it decided gets one muted
   "went with" line with a tick; an item that was answered or no longer

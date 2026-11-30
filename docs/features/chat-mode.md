@@ -928,8 +928,8 @@ unused week reads 0%); an
     user's toggle holds until the list empties. Unfolded, its heading is the diamond, "Open", the
     count, **Reply to all** and the fold control, and the card grows with its items: there is no
     inner scroll box. Past half the chat pane the card scrolls as a whole. Each item is one line
-    in the chat's body type (`OpenItemRow.svelte`): the question, then "Recommended:" (muted) and
-    the pick in the accent text colour. A click opens that item in place: the reason and why as
+    in the chat's body type (`OpenItemRow.svelte`): the question, then the pick led by a small
+    "Recommended" tag, drawn like a reply tag (a faint accent tint). A click opens that item in place: the reason and why as
     one paragraph cut at two lines, the other options by name on one muted line, then quiet links:
     **Reply** · **more** · "asked at 5:46 PM" (· "changed at …" once its text changed). **more**
     shows only when the row hides something and jumps to the block where the agent laid it all
@@ -939,8 +939,8 @@ unused week reads 0%); an
   - **"Left open for you" at the end of the answer** (`OpenTurnBlock.svelte`). When a turn ends,
     its answer closes with a block in the answer's own type, after the "Written this turn" line:
     the label "Left open for you", then each item the turn raised or reworded: the question in
-    bold with why it matters, then the recommendation standing out (a thin accent rule, a small
-    "Recommended", the pick in bold, ": " and the reason), then "Other options" as a short list
+    bold with why it matters, then the recommendation as an ordinary sentence led by a small
+    "Recommended" tag (the reply tag's look), the pick in bold, ": " and the reason, then "Other options" as a short list
     (each name, ": " and its note) when the agent named any, and a quiet **Reply**. A short item
     is just the question and the recommendation. When older items still wait, the label adds "N more from earlier", which
     unfolds the pinned card. Nothing is drawn mid-turn, and the tool call itself draws no row.
@@ -980,7 +980,7 @@ unused week reads 0%); an
   `lib.rs` (`ChatInfo.open_items`, folded from the event, cleared on `Exited`, seeded on a
   resume), `journal.rs` (`reopened()` keeps the last list); the row field in
   `crates/chimaera-server/src/chat.rs`. UI `web-ui/src/lib/chat/` (`openItems.ts`,
-  `OpenCard.svelte`, `OpenItemRow.svelte`, `OpenTurnBlock.svelte`, `OpenGlyph.svelte`,
+  `OpenCard.svelte`, `OpenItemRow.svelte`, `OpenTurnBlock.svelte`, `OpenGlyph.svelte`, `RecommendedTag.svelte`,
   `replyTags.ts`, `SelectionReply.svelte`, `ReplyBox.svelte`, `UserText.svelte`,
   `openReveal.svelte.ts`, `chatReveal.ts`, the reducer in `store.svelte.ts`, `workStrip.ts`).
   Wire: the chat event `{"type":"open_items","items":[{id, question, pick, why?, because?,
