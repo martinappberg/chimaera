@@ -332,6 +332,21 @@ export class DeckEditsCore {
     return { conflicts: [...this.held] };
   }
 
+  /**
+   * The file on disk is another version now, not yet read: a clean history
+   * forgets its undo and redo steps, as `rebase` will (a step undone before
+   * that read would act on the version before). False, and nothing
+   * forgotten, while anything is unsaved or held: those wait for the rebase.
+   */
+  forgetSteps(): boolean {
+    if (this.dirty || this.held.length > 0) return false;
+    this.ops = [];
+    this.savedOps = [];
+    this.redoStack = [];
+    this.lastGesture = null;
+    return true;
+  }
+
   /** Put a journaled history back over the loaded file (same rules as a
    *  rebase: what doesn't fit is held). */
   async restore(ops: readonly DeckOp[]): Promise<void> {

@@ -603,16 +603,37 @@ export function deckHeldBytes(deck: Deck): number {
   return deck.partBytes + (r instanceof RangeMedia ? r.loadedBytes : 0);
 }
 
-/** Bytes the renderer's media URL `key` stands for (`pptxMediaUrls.ts`):
- *  a media part's own size, or the part's a derived key (`<part>:emf-pdf`)
- *  names; `fallback` for one drawn from nothing in the package. */
-export function mediaBytes(deck: Deck, key: string, fallback: number): number {
+/** What a URL the renderer drew from a picture (an EMF's bitmap as a
+ *  PNG, a bevel's lighting) is counted as at least: the renderer makes its
+ *  Blob, so its size isn't seen. */
+export const RASTER_URL_MIN = 4 * 1024 * 1024;
+
+/**
+ * Bytes the renderer's media URL `key` stands for (`pptxMediaUrls.ts`). A
+ * media part's URL: the part's own size (its Blob is those bytes). A URL
+ * the renderer rasterized, whose Blob it makes unseen, is estimated
+ * high: `<part>:emf-bitmap` (a PNG of the EMF's bitmap, RGBA where the EMF
+ * may hold 3 bytes a pixel or a compressed picture) at twice its part's
+ * size, a lighting texture at 4 bytes a pixel of the largest whole-pixel
+ * size its key names (its canvas is one of them); each at least
+ * `RASTER_URL_MIN`, which is also what a key naming nothing is counted as.
+ */
+export function mediaBytes(deck: Deck, key: string): number {
   const r = deck.presentation.mediaResolver;
-  const sizeOf = (name: string) => (r instanceof RangeMedia ? r.sizeOf(name) : undefined) ?? deck.presentation.media.get(name)?.byteLength;
+  const sizeOf = (name: string) => (r instanceof RangeMedia ? r.sizeOf(name) : undefined);
   const own = sizeOf(key);
   if (own !== undefined) return own;
+  if (key.startsWith("shape3d-lighting:")) {
+    let px = 0;
+    for (const field of key.split("|")) {
+      const m = /^(\d+)x(\d+)$/.exec(field);
+      if (m !== null) px = Math.max(px, Number(m[1]) * Number(m[2]));
+    }
+    return Math.max(px * 4, RASTER_URL_MIN);
+  }
   const colon = key.lastIndexOf(":");
-  return (colon > 0 ? sizeOf(key.slice(0, colon)) : undefined) ?? fallback;
+  const part = colon > 0 ? sizeOf(key.slice(0, colon)) : undefined;
+  return Math.max((part ?? 0) * 2, RASTER_URL_MIN);
 }
 
 /** `to` (the next version of `from`'s file) takes the pictures `from`

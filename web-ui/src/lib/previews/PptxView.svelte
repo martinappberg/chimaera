@@ -248,15 +248,12 @@
   let mediaUrls = new MediaUrls(() => 0);
   $effect(() => () => mediaUrls.revokeAll());
 
-  /** What a URL with nothing of the package behind it is counted as. */
-  const MEDIA_URL_GUESS = 1024 * 1024;
-
   /** The media of `d`, the version replacing `was`: the pictures it left
    *  unchanged keep their bytes and URLs (`carryMedia`, `mediaUnchanged`:
    *  same name, CRC-32, sizes and method), every other URL is revoked.
    *  After `disposeAll`, so no draw of `was` still holds a URL. */
   function nextMedia(was: Deck | null, d: Deck): void {
-    const sizeOf = (key: string) => mediaBytes(d, key, MEDIA_URL_GUESS);
+    const sizeOf = (key: string) => mediaBytes(d, key);
     if (was === null) {
       mediaUrls.revokeAll();
       mediaUrls = new MediaUrls(sizeOf);
@@ -401,7 +398,10 @@
       // rewriting a large deck would otherwise cost a whole download per
       // version.
       if (editMode || edits.dirty || edits.conflicts.length > 0) void attachEdits(d, still);
-      else if (edits.ready) historyStale = true;
+      else if (edits.ready) {
+        historyStale = true;
+        edits.superseded();
+      }
       else
         void edits.hasJournal().then((has) => {
           if (has && still() && !disposed) void attachEdits(d, still);
@@ -926,6 +926,9 @@
   let historyStale = $state(false);
   /** The history holds the version shown: what edits may act on. */
   const historyReady = $derived(edits.ready && !historyStale);
+  /** Why the attach edit mode waits on failed (`retryAttach`): the bar
+   *  never stays on "getting ready…". */
+  let attachFailed = $state<string | null>(null);
   /** The XML each part's slide was last drawn from, where that isn't disk. */
   const drawn = new Map<string, string>();
   /** `presentation.xml`'s relationship ids → slide parts (slide order). */
@@ -952,6 +955,7 @@
    */
   async function attachEdits(d: Deck, still: () => boolean): Promise<void> {
     attachRead?.abort();
+    attachFailed = null;
     const ctl = (attachRead = new AbortController());
     const life = deckLife?.signal;
     const stop = () => ctl.abort();
@@ -959,14 +963,19 @@
     let bytes: ArrayBuffer;
     try {
       if (d.zip.size > PACKAGE_EDIT_MAX) {
-        edits.unreadable("this deck is too large to edit here");
+        attachRefused("this deck is too large to edit here");
         return;
       }
       const got = await d.zip.whole(ctl.signal);
       bytes = got.byteOffset === 0 && got.byteLength === got.buffer.byteLength ? (got.buffer as ArrayBuffer) : got.slice().buffer;
     } catch (e) {
-      if (!ctl.signal.aborted && !(e instanceof FileChangedError) && still() && !disposed) {
-        edits.unreadable(e instanceof Error ? e.message : "the deck could not be read to edit it");
+      if (ctl.signal.aborted || !still() || disposed) return;
+      if (e instanceof FileChangedError) {
+        // The reload that follows attaches the new version; should it not
+        // come (a half-written file that doesn't open), edit mode says so.
+        if (!historyReady) attachFailed = "the deck changed on disk while it was read";
+      } else {
+        attachRefused(e instanceof Error ? e.message : "the deck could not be read to edit it");
       }
       return;
     } finally {
@@ -982,6 +991,24 @@
     await loadOrderParts();
     if (!still() || disposed) return;
     syncEdited();
+  }
+
+  /** The whole file couldn't be read to attach: a history waiting on it
+   *  (stale) shows why with a retry, any other takes the edit store's
+   *  refusal (read-only before a history exists, an error after). */
+  function attachRefused(reason: string): void {
+    if (historyStale) attachFailed = reason;
+    else edits.unreadable(reason);
+  }
+
+  /** Read the file as it is now and attach it again. */
+  async function retryAttach(): Promise<void> {
+    attachFailed = null;
+    // A newer version on disk is read by the version loop, whose apply
+    // attaches it while edit mode is on.
+    void file.current?.revalidate();
+    const d = deck;
+    if (d !== null) await attachEdits(d, () => deck?.zip === d.zip);
   }
 
   /** The slide list and its relationships, read once per version. */
@@ -1842,14 +1869,14 @@
     const t = e.target as HTMLElement | null;
     if (t !== null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     const k = e.key.toLowerCase();
-    if (k === "s") {
-      e.preventDefault();
-      void saveEdits();
-    } else if (k === "z" || k === "y") {
-      e.preventDefault();
-      if (k === "y" || e.shiftKey) redoEdit();
-      else undoEdit();
-    }
+    if (k !== "s" && k !== "z" && k !== "y") return;
+    e.preventDefault();
+    // A history not yet on the version shown neither saves nor steps: it
+    // would act on the version before.
+    if (!historyReady) return;
+    if (k === "s") void saveEdits();
+    else if (k === "y" || e.shiftKey) redoEdit();
+    else undoEdit();
   }
 
   async function togglePresent(): Promise<void> {
@@ -1970,8 +1997,13 @@
       <span class="edit-tools" role="group" aria-label="editing">
         {#if edits.blocked !== null}
           <span class="bar-err" title={edits.blocked}>can't edit: {edits.blocked}</span>
-        {:else if !edits.ready || (historyStale && edits.error === null)}
-          <span class="status">getting ready…</span>
+        {:else if !historyReady}
+          {#if attachFailed !== null}
+            <span class="bar-err" title={attachFailed}>can't edit yet: {attachFailed}</span>
+            <button class="bbtn" onclick={() => void retryAttach()} title="read the deck again to edit it">retry</button>
+          {:else}
+            <span class="status">getting ready…</span>
+          {/if}
         {:else}
           {#if edits.error !== null}<span class="bar-err" title={edits.error}>{edits.error}</span>{/if}
           {#if layerNotice !== null}<span class="status" role="status">{layerNotice}</span>{/if}

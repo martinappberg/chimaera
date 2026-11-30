@@ -8,6 +8,7 @@ import {
   deckHeldBytes,
   mediaBytes,
   mediaCandidates,
+  RASTER_URL_MIN,
   MediaStore,
   mediaUnchanged,
   openPackageAt,
@@ -817,9 +818,16 @@ describe("the stage's pictures go first", () => {
     const raw = new FakeRaw(await interleavedDeck(2, 300 * 1024));
     const files = await readPptxFiles(await raw.open());
     const deck = { presentation: { mediaResolver: files.mediaResolver, media: files.media } } as unknown as Deck;
-    expect(mediaBytes(deck, "ppt/media/image1.png", 7)).toBe(300 * 1024);
-    expect(mediaBytes(deck, "ppt/media/image2.png:emf-bitmap", 7)).toBe(300 * 1024);
-    expect(mediaBytes(deck, "shape3d-lighting:1|x", 7)).toBe(7);
+    expect(mediaBytes(deck, "ppt/media/image1.png")).toBe(300 * 1024);
+    // Rasterized by the renderer, its Blob unseen: estimated high.
+    expect(mediaBytes(deck, "ppt/media/image2.png:emf-bitmap")).toBe(RASTER_URL_MIN);
+    const bigRaw = new FakeRaw(await interleavedDeck(1, 3 * 1024 * 1024));
+    const bigFiles = await readPptxFiles(await bigRaw.open());
+    const bigDeck = { presentation: { mediaResolver: bigFiles.mediaResolver } } as unknown as Deck;
+    expect(mediaBytes(bigDeck, "ppt/media/image1.png:emf-bitmap")).toBe(6 * 1024 * 1024);
+    expect(mediaBytes(deck, "shape3d-lighting:3|shape|M0 0|100.5x40|1200x900|2400x1800|4:4")).toBe(2400 * 1800 * 4);
+    expect(mediaBytes(deck, "shape3d-lighting:3|shape|M0 0|10x4|12x9|24x18|4:4")).toBe(RASTER_URL_MIN);
+    expect(mediaBytes(deck, "something-else")).toBe(RASTER_URL_MIN);
   });
 });
 

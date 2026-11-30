@@ -102,6 +102,17 @@ export class DeckEdits {
     return rec !== null;
   }
 
+  /**
+   * The view shows a version on disk this history isn't attached to yet
+   * (its whole-file read waits for the next press of edit). A clean history
+   * drops its undo and redo now, as the rebase onto that version would:
+   * undone before it, a saved step would come back as an edit reverting
+   * the newer version.
+   */
+  superseded(): void {
+    if (this.core?.forgetSteps() === true) this.sync();
+  }
+
   /** Load `part` so edits to it apply at once (call before a gesture). */
   async ensure(part: string): Promise<string | null> {
     const c = this.core;
