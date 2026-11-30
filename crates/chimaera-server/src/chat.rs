@@ -241,6 +241,26 @@ pub(crate) fn claude_catalog_in_workspace(
     sessions.iter().find_map(|sid| catalogs.get(sid).cloned())
 }
 
+/// Catalog entries kept per claude session for the Skills view.
+const CATALOG_KEPT: usize = 200;
+
+/// The catalog an event carries for the Skills view: `Init`'s list, or a
+/// later `Catalog`'s whole list again. None for any other event, or an empty
+/// list (which never replaces what a session reported).
+fn claude_catalog_update(ev: &AgentEvent) -> Option<Vec<(String, String)>> {
+    let (AgentEvent::Init { slash_commands, .. } | AgentEvent::Catalog { slash_commands, .. }) = ev
+    else {
+        return None;
+    };
+    (!slash_commands.is_empty()).then(|| {
+        slash_commands
+            .iter()
+            .take(CATALOG_KEPT)
+            .map(|c| (c.name.clone(), c.description.clone()))
+            .collect()
+    })
+}
+
 /// Consume chat signals for the daemon's lifetime. Called once from `app()`;
 /// the receiver is stashed in AppState so construction stays sync.
 pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
@@ -290,17 +310,13 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     nudge_on_edit(&state, &mut pending_edits, &id, &entry.ev).await;
                     // A claude session's catalog (skills + commands, built-ins
                     // included) for the Skills view — the only source for
-                    // skills that have no file.
-                    if let AgentEvent::Init { slash_commands, .. } = &entry.ev {
+                    // skills that have no file. A later `Catalog` is the whole
+                    // list again (MCP servers that connected, synced skills).
+                    if let Some(catalog) = claude_catalog_update(&entry.ev) {
                         let is_claude = crate::lock(&state.agents)
                             .get(&id)
                             .is_some_and(|r| r.kind == crate::agents::AgentKind::Claude);
-                        if is_claude && !slash_commands.is_empty() {
-                            let catalog = slash_commands
-                                .iter()
-                                .take(200)
-                                .map(|c| (c.name.clone(), c.description.clone()))
-                                .collect();
+                        if is_claude {
                             crate::lock(&state.chat_catalogs).insert(id.clone(), catalog);
                         }
                     }
@@ -4605,6 +4621,47 @@ fn restart_message(carry: &chimaera_agent::Carryover, now_ms: u64) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// claude sends the whole list again after `initialize` (an MCP prompt
+    /// once its server connects, live 2.1.332): the Skills view's copy must
+    /// follow it, not stay at the handshake's.
+    #[test]
+    fn a_later_catalog_replaces_the_handshake_one() {
+        use chimaera_agent::model::SlashCommand;
+        let cmd = |name: &str| SlashCommand {
+            name: name.into(),
+            description: format!("{name} does it"),
+            skill_path: None,
+        };
+        let later = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: vec![cmd("docx"), cmd("claude.ai Docs:find (MCP)")],
+        };
+        assert_eq!(
+            claude_catalog_update(&later).unwrap(),
+            vec![
+                ("docx".to_string(), "docx does it".to_string()),
+                (
+                    "claude.ai Docs:find (MCP)".to_string(),
+                    "claude.ai Docs:find (MCP) does it".to_string()
+                ),
+            ]
+        );
+        let empty = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: vec![],
+        };
+        assert!(claude_catalog_update(&empty).is_none());
+        let many = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: (0..300).map(|i| cmd(&format!("c{i}"))).collect(),
+        };
+        assert_eq!(claude_catalog_update(&many).unwrap().len(), CATALOG_KEPT);
+        assert!(claude_catalog_update(&AgentEvent::Exited { status: None }).is_none());
+    }
 
     /// A chat driver that never speaks: alive until killed, then one Exited.
     struct IdleAdapter;

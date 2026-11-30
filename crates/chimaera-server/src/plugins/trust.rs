@@ -3,7 +3,11 @@
 //!
 //! - **Standing.** A build is *verified* when the lock covers it (the
 //!   release chimaera pins, byte for byte, or a sandboxed first-party update
-//!   whose capability digest is the one the lock recorded), *trusted* when
+//!   whose capability digest is the one the lock recorded) or covered it
+//!   once (a release `plugins/plugins.history` lists, byte for byte: the
+//!   lock pinned it before, so a newer chimaera moving the pin on doesn't
+//!   turn it off; evidence embedded in the binary, never per-host state),
+//!   *trusted* when
 //!   a trust record covers it (the user approved exactly that capability
 //!   digest from that source), and *untrusted* otherwise: it stays installed
 //!   and off until the user trusts what it can do.
@@ -18,7 +22,10 @@
 //!   build that is verified, trusted, a subset of the covered build it
 //!   replaces, or confirmed by the caller with the digest the user was shown
 //!   (`trust`). Anything else is refused with `409` and the capabilities to
-//!   show (`needs_trust`), so the window or the CLI can ask and try again.
+//!   show (`needs_trust`), so the window or the CLI can ask and try again. A
+//!   privileged plugin's answer is its name typed out, except a curated one
+//!   (its id in the lock, the release from the lock's repository: `curated`,
+//!   `checked_version`): the lock names it, so a click answers.
 //! - **Policy** (`policy`): the host setting `plugins.allowUnverified` and a
 //!   machine-wide `/etc/chimaera/policy.json` (`allowUnverified`,
 //!   `allowPrivileged`, `blocked`), which can only tighten. A file that
@@ -486,6 +493,22 @@ fn lock_covers(m: &Manifest) -> bool {
     })
 }
 
+/// `id` `version` from `source`, with these two files, is a release the lock
+/// pinned before (`plugins/plugins.history`) — from the lock's repository,
+/// byte for byte: never another release with the same capabilities.
+pub(crate) fn past_pin(
+    id: &str,
+    source: &str,
+    version: &str,
+    wasm_sha256: &str,
+    toml_sha256: &str,
+) -> bool {
+    super::lock_entry(id).is_some_and(|l| {
+        source == format!("github:{}", l.repo.to_ascii_lowercase())
+            && super::was_pinned(id, version, wasm_sha256, toml_sha256)
+    })
+}
+
 /// How a loaded build stands (see the module header).
 pub(crate) fn standing(state: &AppState, m: &Manifest) -> Standing {
     // A test build's catalog extras aren't installed copies: the test put
@@ -498,6 +521,20 @@ pub(crate) fn standing(state: &AppState, m: &Manifest) -> Standing {
         let pinned =
             super::lock_entry(&m.id).is_some_and(|l| l.version == m.version && m.origin.verified);
         if pinned || lock_covers(m) {
+            return Standing::Verified;
+        }
+        // A release the lock pinned before, its files still the ones
+        // released (checked against the kept SHA256SUMS at every load).
+        if m.origin.verified
+            && m.origin.fault.is_none()
+            && past_pin(
+                &m.id,
+                &source_of(m),
+                &m.version,
+                &m.wasm.sha256,
+                &m.origin.toml_sha256,
+            )
+        {
             return Standing::Verified;
         }
     }
@@ -615,6 +652,9 @@ pub(crate) struct Incoming<'a> {
     /// Where it comes from (`source_of`'s words).
     pub(crate) source: String,
     pub(crate) wasm_sha256: &'a str,
+    /// Its `plugin.toml`'s sha256 (what the release's `SHA256SUMS` lists,
+    /// the fetched manifest checked against it; an installed copy's own).
+    pub(crate) toml_sha256: &'a str,
     /// The release the lock pins, its bytes checked against the lock.
     pub(crate) pinned: bool,
 }
@@ -656,7 +696,15 @@ pub(crate) fn admit(
     let digest = m.caps.digest();
     let first_party_source = super::lock_entry(&m.id)
         .is_some_and(|l| incoming.source == format!("github:{}", l.repo.to_ascii_lowercase()));
-    let verified = incoming.pinned || (first_party_source && lock_covers(m));
+    let verified = incoming.pinned
+        || (first_party_source && lock_covers(m))
+        || past_pin(
+            &m.id,
+            &incoming.source,
+            &m.version,
+            incoming.wasm_sha256,
+            incoming.toml_sha256,
+        );
     let standing = if verified {
         Standing::Verified
     } else {
@@ -704,6 +752,23 @@ pub(crate) fn admit(
     ))
 }
 
+/// Whether `m` from `source` would be admitted without asking (an update
+/// offer's dry run: no answer, no file hashes, nothing written).
+pub(crate) fn admits_unasked(state: &AppState, m: &Manifest, source: &str) -> bool {
+    admit(
+        state,
+        &Incoming {
+            m,
+            source: source.to_string(),
+            wasm_sha256: "",
+            toml_sha256: "",
+            pinned: false,
+        },
+        None,
+    )
+    .is_ok()
+}
+
 /// A covered build that isn't blocked (its capabilities can vouch for a
 /// smaller update).
 fn standing_ok(state: &AppState, m: &Manifest) -> bool {
@@ -721,10 +786,30 @@ pub(crate) fn needs_trust(
     stale_token: bool,
 ) -> Refusal {
     let grown = running.map(|r| m.caps.beyond(&r.caps));
+    // From the curated list's own repository: the maintainers checked
+    // another version of it, so it is confirmed with a click, never typed.
+    let pin = super::lock_entry(&m.id)
+        .filter(|l| source == format!("github:{}", l.repo.to_ascii_lowercase()));
     let message = if stale_token {
         format!(
             "what {} {} can do changed since you looked — review it again",
             m.name, m.version
+        )
+    } else if let Some(l) = pin {
+        let relation = if super::releases::newer(&m.version, &l.version) {
+            "is newer than"
+        } else {
+            "isn't"
+        };
+        let more = match (running, grown.as_ref()) {
+            (Some(r), Some(g)) if !g.is_empty() => {
+                format!(", and would do more than {}", r.version)
+            }
+            _ => String::new(),
+        };
+        format!(
+            "{} {} {relation} the version Chimaera has checked ({}){more}",
+            m.name, m.version, l.version
         )
     } else if let (Some(r), Some(g)) = (running, grown.as_ref()) {
         if g.is_empty() {
@@ -753,8 +838,12 @@ pub(crate) fn needs_trust(
         "grown": grown.map(|g| g.lines_json()),
         "from_version": running.map(|r| r.version.clone()),
         "sha256": wasm_sha256,
-        // A privileged plugin is confirmed by typing its name.
-        "confirm": (tier == Tier::Privileged).then(|| m.name.clone()),
+        // A privileged plugin is confirmed by typing its name, unless it is
+        // curated: then the lock already names it, and a click confirms.
+        "confirm": (tier == Tier::Privileged && pin.is_none()).then(|| m.name.clone()),
+        "curated": pin.is_some(),
+        // The version the maintainers checked (the lock's pin), when curated.
+        "checked_version": pin.map(|l| l.version.clone()),
     }}))
 }
 
@@ -870,7 +959,7 @@ pub(crate) async fn trust_route(
     // Trusted now: compiled, and its offer asked and kept, before a session
     // or a window first needs it (`warm` skips a build still held).
     super::runtime::warm(&state, Some(m.id.clone()), std::time::Duration::ZERO);
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 
@@ -883,6 +972,24 @@ pub(crate) async fn untrust_route(
 ) -> Response {
     if !super::valid_id(&pid) {
         return super::not_found("unknown plugin");
+    }
+    // A build the lock vouches for (its pin, or one it pinned before) holds
+    // no trust of the user's: withdrawing would do nothing, so say so.
+    let holds_any = {
+        let store = crate::lock(&state.plugin_guard.store);
+        store.file.records.iter().any(|r| r.id == pid)
+            || store.file.allowed_blocks.iter().any(|a| a.id == pid)
+    };
+    if !holds_any {
+        if let Some(m) = super::manifest(&state, &pid) {
+            if standing(&state, &m) == Standing::Verified {
+                return Refusal::conflict(format!(
+                    "{} {} is verified by Chimaera's curated list, so there is no trust of yours to withdraw — switch it off or remove it",
+                    m.name, m.version
+                ))
+                .into_response();
+            }
+        }
     }
     {
         let mut store = crate::lock(&state.plugin_guard.store);
@@ -899,7 +1006,7 @@ pub(crate) async fn untrust_route(
     crate::lock(&state.plugin_platform.surfaces).forget_plugin(&pid);
     crate::lock(&state.knowledge).forget_provider(&pid, None);
     super::activity::record(&state, &pid, json!({"kind": "untrust"})).await;
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 
@@ -935,7 +1042,7 @@ pub(crate) async fn skip_route(
         json!({"kind": "skip", "version": body.version}),
     )
     .await;
-    state.changes.notify_waiters();
+    super::releases::announce(&state);
     Json(json!({"id": pid, "plugin": super::entry_json(&state, &pid)})).into_response()
 }
 
@@ -1029,6 +1136,86 @@ mod tests {
             refused_by(&verified_programs, Standing::Verified, Tier::Privileged),
             None
         );
+    }
+
+    /// A past pin matches on every part: the id, the lock's repository, the
+    /// version, and both files. Identical bytes under another version, or
+    /// from another source, are not it.
+    #[test]
+    fn a_past_pin_is_matched_on_version_source_and_both_files() {
+        let (w, t) = ("a".repeat(64), "b".repeat(64));
+        let toml = "id = \"unit-past\"\nname = \"U\"\nversion = \"2.0.0\"\nsummary = \"x\"\napi = \"0.1\"\n";
+        let m = super::super::parse_manifest(toml).unwrap();
+        super::super::pin_for_tests(super::super::Locked {
+            id: "unit-past".into(),
+            name: "U".into(),
+            summary: "x".into(),
+            category: "writing".into(),
+            version: "2.0.0".into(),
+            repo: "Acme/Unit-Past".into(),
+            sha256_wasm: "c".repeat(64),
+            sha256_toml: "d".repeat(64),
+            tier: m.caps.tier().as_str().into(),
+            caps: m.caps.digest(),
+        });
+        super::super::history_for_tests(super::super::PastPin {
+            id: "unit-past".into(),
+            version: "1.0.0".into(),
+            sha256_wasm: w.clone(),
+            sha256_toml: t.clone(),
+        });
+        let src = "github:acme/unit-past";
+        assert!(past_pin("unit-past", src, "1.0.0", &w, &t));
+        assert!(
+            !past_pin("unit-past", src, "1.0.1", &w, &t),
+            "the version counts"
+        );
+        assert!(!past_pin("unit-past", src, "1.0.0", &"e".repeat(64), &t));
+        assert!(!past_pin("unit-past", src, "1.0.0", &w, &"e".repeat(64)));
+        assert!(!past_pin(
+            "unit-past",
+            "github:other/unit-past",
+            "1.0.0",
+            &w,
+            &t
+        ));
+        assert!(!past_pin("unit-past", "path:/x", "1.0.0", &w, &t));
+        assert!(!past_pin("nobody", src, "1.0.0", &w, &t), "not a lock id");
+    }
+
+    /// The embedded history parses, names each (id, version) once, and
+    /// only plugins the lock lists or that were retired.
+    #[test]
+    fn the_embedded_history_parses_and_names_only_known_plugins() {
+        let text = include_str!("../../../../plugins/plugins.history");
+        let pins = super::super::parse_history(text).expect("plugins.history parses");
+        assert!(!pins.is_empty());
+        for p in &pins {
+            assert!(
+                super::super::lock_entries().iter().any(|l| l.id == p.id)
+                    || super::super::retired::of(&p.id).is_some(),
+                "{} is neither in the lock nor retired",
+                p.id
+            );
+        }
+        let twice = "[[pinned]]\nid = \"x\"\nversion = \"1.0.0\"\nsha256_wasm = \"{a}\"\nsha256_toml = \"{a}\"\n"
+            .replace("{a}", &"a".repeat(64));
+        assert!(super::super::parse_history(&format!("{twice}{twice}"))
+            .unwrap_err()
+            .contains("twice"));
+        assert!(super::super::parse_history("[[pinned]]\nid = \"x\"\n").is_err());
+    }
+
+    /// A file a dev build wrote with keys this daemon doesn't keep (an
+    /// earlier `pinned` list and its flag) still reads: unknown keys are
+    /// ignored, and they vouch for nothing.
+    #[test]
+    fn a_trust_file_with_keys_no_longer_kept_still_reads() {
+        let text =
+            r#"{"schema": 1, "records": [], "pinned": [{"id": "x"}], "pinned_backfill": true}"#;
+        let file: TrustFile = serde_json::from_str(text).unwrap();
+        assert_eq!(file.schema, 1);
+        assert!(file.records.is_empty());
     }
 
     #[test]

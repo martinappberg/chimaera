@@ -61,6 +61,7 @@ jobs:
   # Whether there is anything to do. Most hourly runs stop here.
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -139,6 +140,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.newer == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
@@ -182,6 +184,7 @@ jobs:
     needs: [gate, build]
     if: ${{ always() && needs.gate.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -244,7 +247,7 @@ jobs:
             echo "::notice title=plugin-lock::a PR for $branch was closed unmerged; that version was turned down, not reopening it"
             exit 0
           fi
-          git diff -- plugins/plugins.lock
+          git diff -- plugins/plugins.lock plugins/plugins.history
           if [ -z "$LOCK_TOKEN" ]; then
             echo "::warning title=plugin-lock::'$title' is ready, but the PLUGIN_LOCK_TOKEN secret isn't set, so no pull request was opened (setup: plugins/AGENTS.md)"
             exit 0
@@ -252,7 +255,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git commit -q -m "$title" -- plugins/plugins.lock
+          git commit -q -m "$title" -- plugins/plugins.lock plugins/plugins.history
           # --force: the branch is the workflow's own, left (if at all) by a
           # run that failed before its PR opened.
           git push -q --force "https://x-access-token:${LOCK_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${branch}"

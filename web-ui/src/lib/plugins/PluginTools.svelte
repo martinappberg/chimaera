@@ -12,6 +12,11 @@
    * is its own row with its own Install / Update / Remove, grouped under the
    * tool's name when there is more than one. A pack is for every computer,
    * so it never says "No build". Rows are keyed by tool and pack.
+   *
+   * `compact` (the card's setup panel): only the program tools this host
+   * can download or has, one 30 px row each — a tick when installed, the
+   * name, its state or progress, Install — and no Remove. `onTools` hears
+   * every read, so the panel's step ticks off as the install lands.
    */
   import { onDestroy } from "svelte";
   import {
@@ -31,20 +36,29 @@
     name: string;
     /** Held, faulted or switched off everywhere: Install waits for it. */
     canInstall: boolean;
+    /** The setup panel's one-line rows (program tools only). */
+    compact?: boolean;
+    /** Every read of the tools route, for whoever counts them. */
+    onTools?: (tools: ToolState[]) => void;
   }
 
-  let { plugin, name, canInstall }: Props = $props();
+  let { plugin, name, canInstall, compact = false, onTools }: Props = $props();
 
   let tools = $state<ToolState[] | null>(null);
   let error = $state<string | null>(null);
   let working = $state<{ key: string; what: "install" | "remove" } | null>(null);
   let rowError = $state<{ key: string; text: string } | null>(null);
   const groups = $derived(tools === null ? [] : groupTools(tools));
+  /** The compact list: program tools this host can download, or has. */
+  const programs = $derived(
+    (tools ?? []).filter((t) => t.kind === "programs" && (t.download !== null || t.installed !== null)),
+  );
 
   async function load(): Promise<void> {
     try {
       tools = await fetchTools(plugin);
       error = null;
+      onTools?.(tools);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -111,6 +125,30 @@
 
 {#if error !== null}
   <p class="err">{error}</p>
+{:else if compact}
+  {#each programs as t (toolKey(t))}
+    {@const key = toolKey(t)}
+    {@const busy = working?.key === key || t.installing}
+    {@const done = t.installed !== null}
+    <div class="crow">
+      <span class="tick" class:done aria-hidden="true">{#if done}<svg viewBox="0 0 16 16" width="10" height="10"
+            ><path d="M3.5 8.5l3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg
+          >{/if}</span>
+      <span class="ctitle">{t.name}</span>
+      <span class="cstate"
+        >{#if t.installing}{progressWords(t.progress).text}{:else if rowError?.key === key}<span class="err">{rowError.text}</span
+          >{:else if done}{t.installed?.version} installed{:else if t.download?.size != null}{sizeWords(t.download.size)}{/if}</span
+      >
+      {#if !done}
+        <button
+          class="opt small"
+          disabled={busy || !canInstall}
+          title={canInstall ? installTitle(t, name) : `${name} has to be able to run here first`}
+          onclick={() => void run(t, "install")}>{busy ? "Installing…" : "Install"}</button
+        >
+      {/if}
+    </div>
+  {/each}
 {:else if tools !== null && tools.length > 0}
   <div class="tools" aria-label="{name}'s tools">
     {#each groups as g (g.key)}
@@ -258,6 +296,45 @@
     .bar.indeterminate > span {
       animation: none;
     }
+  }
+  /* The setup panel's rows: one line, one height, whatever they hold. */
+  .crow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+    min-width: 0;
+    font-size: var(--text-sm);
+  }
+  .tick {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1px solid var(--edge);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .tick.done {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text);
+  }
+  .ctitle {
+    flex: none;
+  }
+  .cstate {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .crow .opt {
+    flex: none;
   }
   .err {
     color: var(--err);

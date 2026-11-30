@@ -138,6 +138,16 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/workspaces/{id}/plugins/{pid}/install",
             post(plugins::install_requirement),
         )
+        // Background agent-plugin installs (`plugins::agent_install`):
+        // stop one, or acknowledge a finished one.
+        .route(
+            "/agent-plugin-installs/{agent}/{job}",
+            delete(plugins::agent_install::cancel),
+        )
+        .route(
+            "/agent-plugin-installs/{agent}/{job}/ack",
+            post(plugins::agent_install::acknowledge),
+        )
         .route(
             "/workspaces/{id}/plugins/{pid}/setup",
             post(plugins::setup_workspace),
@@ -222,6 +232,11 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route(
             "/workspaces/{id}/agent-plugins",
             get(agent_probe::agent_plugins),
+        )
+        // Only what the daemon already knows (never asks an agent).
+        .route(
+            "/workspaces/{id}/agent-plugins/cached",
+            get(agent_probe::agent_plugins_cached),
         )
         .route("/workspaces/{id}/skills", get(agent_probe::skills))
         .route(

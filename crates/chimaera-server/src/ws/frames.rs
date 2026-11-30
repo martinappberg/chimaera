@@ -161,6 +161,13 @@ pub(crate) fn agent_plugins(epoch: u64) -> Value {
     json!({"type": "agent_plugins", "epoch": epoch})
 }
 
+/// Workbench-plugin invalidation (daemon-wide epoch): an offer, an install
+/// or removal, trust or a hold changed what a workspace's plugin list says.
+/// The list never rides the bus; a window re-pulls its own workspace's.
+pub(crate) fn plugins(epoch: u64) -> Value {
+    json!({"type": "plugins", "epoch": epoch})
+}
+
 /// Path-only filesystem invalidation for this window's mounted paths.
 pub(crate) fn fs(changes: &crate::fs_watch::FsChanges) -> Value {
     json!({

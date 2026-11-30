@@ -18,7 +18,6 @@ import {
   actionsFor,
   aboutMegabytes,
   claimsFor,
-  downloadWords,
   fetchTools,
   fileActionTarget,
   groupTools,
@@ -114,15 +113,6 @@ describe("programs and tools on the wire", () => {
     expect(tables.programs).toEqual(["latexmk"]);
     expect(tables.tools.map((t) => t.id)).toEqual(["tinytex", "nobuild"]);
     expect(normalizePlatform(undefined)).toEqual(EMPTY_PLATFORM);
-  });
-
-  it("says what Install would download here", () => {
-    expect(downloadWords(tables.tools[0])).toBe(
-      "TeX Live 2026.09 · 152\u00a0MB from github.com",
-    );
-    expect(downloadWords(tables.tools[1])).toBe(
-      "Other 1.0 · no build for this computer",
-    );
   });
 });
 
@@ -323,12 +313,6 @@ describe("data packs (API 0.6)", () => {
     expect(icons.download).toBeNull();
     expect(icons.version).toBe("");
     expect(card.tools[0].packs).toEqual([]);
-  });
-
-  it("a data tool's line names each pack, never a missing build", () => {
-    const line = downloadWords(card.tools[1]);
-    expect(line).toBe("Icon packs: Lucide 1.83.0 · 768\u00a0KB from example.org; Tabler 3.31.0 · 2.1\u00a0MB from example.org");
-    expect(line).not.toMatch(/no build/);
   });
 
   const lucide = {

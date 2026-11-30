@@ -24,7 +24,9 @@ route + per-session materialization) and `crates/chimaera-core/src/shellint.rs`
 - **How it's used.** Settings → **Environment**: a multiline editor for this machine's
   prelude and one for the active workspace's, explicit Save (no autosave). A save sends
   only the scopes the user changed, as a `PATCH`, so a window can't put back its stale copy
-  of a scope another window saved since. The launch
+  of a scope another window saved since. A saved or hand-edited prelude also drops what
+  the agents last reported for the Extensions tab, so its lists are asked again under the
+  new environment. The launch
   scope rides `POST /api/v1/sessions` `{"prelude": "..."}` (wire only in slice 1 — no
   launcher UI yet).
 - **Where it lives.** Storage: `~/.config/chimaera/env-profiles.json` (`EnvPreludeStore` —
