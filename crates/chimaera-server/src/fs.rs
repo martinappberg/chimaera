@@ -1856,7 +1856,7 @@ mod slice_tests {
     use super::*;
 
     fn temp_file(tag: &str, contents: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-slice-{tag}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1929,7 +1929,7 @@ mod write_tests {
     /// armed, so no failure after that point can leave a hidden temp behind.
     #[test]
     fn temp_guard_removes_unless_disarmed() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-temp-guard-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -3958,7 +3958,7 @@ mod table_tests {
     /// checkpoints the first one left instead of starting over.
     #[test]
     fn scan_budget_resumes_from_the_row_index() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-table-budget-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

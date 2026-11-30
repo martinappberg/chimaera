@@ -456,7 +456,7 @@ fn startup_failures_are_explained() {
 #[test]
 fn discovery_prefers_the_setting_then_path() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = chimaera_core::test_support::temp_path(format!(
         "chimaera-chromium-discovery-{}-{}",
         std::process::id(),
         now_ms() as u64

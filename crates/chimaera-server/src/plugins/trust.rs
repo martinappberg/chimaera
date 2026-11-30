@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn a_policy_file_tightens_and_fails_closed() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-policy-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

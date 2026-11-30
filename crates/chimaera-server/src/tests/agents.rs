@@ -516,7 +516,8 @@ async fn create_agent_spawns_command_with_generated_settings() {
     let id = session["id"].as_str().unwrap().to_string();
 
     // The generated settings file wires every hook to this daemon+session.
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{id}-settings.json"));
     let settings: serde_json::Value =
@@ -1088,7 +1089,8 @@ async fn claude_theme_fills_gap_in_generated_settings() {
 
     let generated_settings = |session: &serde_json::Value| -> serde_json::Value {
         let id = session["id"].as_str().unwrap();
-        let path = chimaera_core::runtime_dir()
+        let path = state
+            .runtime_dir()
             .join("agents")
             .join(format!("{id}-settings.json"));
         let value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1896,7 +1898,8 @@ async fn create_codex_agent_is_plain_tui_with_agent_kind() {
     assert_eq!(session["display_name"], "codex");
     // No hook settings file was generated (hooks are claude-only).
     let id = session["id"].as_str().unwrap();
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{id}-settings.json"));
     assert!(!settings_path.exists(), "codex must not get hook settings");
@@ -1961,7 +1964,7 @@ async fn agy_terminal_resumes_by_id_and_switches_once_its_conversation_is_known(
     assert_eq!(status, StatusCode::OK, "{session}");
     let id = session["id"].as_str().unwrap().to_string();
     let argv = argv_of().await;
-    let settings = agents::settings_path(&id);
+    let settings = agents::settings_path(&state.runtime_dir(), &id);
     assert_eq!(
         argv,
         [
@@ -2167,7 +2170,8 @@ async fn create_agent_validates_agent_model_and_resume() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     assert_eq!(session["agent_kind"], "claude");
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{}-settings.json", session["id"].as_str().unwrap()));
     assert!(settings_path.exists(), "claude keeps hook injection");
@@ -2818,4 +2822,23 @@ async fn real_claude_agent_session() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// The process-wide runtime dir is the developer's real one, shared with a
+/// running daemon: a test's state must never resolve to it.
+#[tokio::test]
+async fn a_test_state_has_a_runtime_dir_of_its_own() {
+    let data = test_dir("data");
+    let state = test_state_with_data_dir(0, data.clone());
+    let runtime = state.runtime_dir();
+    assert_eq!(runtime, data.join("run"));
+    // Mode bits are Unix's; on Windows the profile's inherited ACL is the
+    // privacy.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "private, like the real one");
+    }
+    assert!(agents::settings_path(&runtime, "s-own").starts_with(&data));
 }

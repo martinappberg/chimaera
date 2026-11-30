@@ -547,6 +547,7 @@ async fn spawn_chat_ui(
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let compaction = crate::chat::claude_compaction(state, body.resume.as_deref());
         match crate::agents::write_settings(
+            &state.runtime_dir(),
             &id,
             &key,
             state.port,
@@ -563,7 +564,7 @@ async fn spawn_chat_ui(
         None
     };
     let mcp_config = if agent_kind == crate::agents::AgentKind::Claude {
-        match crate::agents::write_mcp_config(&id, &key, state.port) {
+        match crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port) {
             Ok(path) => Some(path),
             Err(err) => return internal(err),
         }
@@ -769,7 +770,7 @@ pub(crate) async fn delete_session(
             // agent-only), so their uploads (and prelude file) are pruned
             // here.
             crate::upload::prune_session_uploads(&state, &id);
-            crate::environment::remove_prelude_file(&id);
+            crate::environment::remove_prelude_file(&state.runtime_dir(), &id);
             state.changes.notify_waiters();
             StatusCode::NO_CONTENT.into_response()
         }

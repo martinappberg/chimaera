@@ -2668,7 +2668,7 @@ pub(crate) async fn install_requirement(
     // Keep completion out of the untrusted PTY stream. The runtime directory
     // is private and the random, exclusively created marker is one byte at most.
     let (completion, prelude) = match tokio::task::spawn_blocking(move || {
-        let path = chimaera_core::runtime_dir().join(format!(
+        let path = prepare_state.runtime_dir().join(format!(
             "plugin-install-{}",
             chimaera_core::generate_token()
         ));
@@ -3432,7 +3432,7 @@ id = "future-kit"
 
     #[test]
     fn detect_needs_a_real_footprint_and_ignores_symlinks() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-plugins-detect-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

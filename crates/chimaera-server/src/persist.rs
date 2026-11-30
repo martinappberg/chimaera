@@ -268,7 +268,10 @@ mod tests {
 
     #[test]
     fn read_bounded_outcomes() {
-        let dir = std::env::temp_dir().join(format!("chimaera-bounded-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-bounded-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("state.json");
         assert!(matches!(read_bounded(&file, 8), Bounded::Missing));

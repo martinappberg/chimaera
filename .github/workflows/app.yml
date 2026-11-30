@@ -71,6 +71,10 @@ jobs:
             artifact: chimaera-windows-x64-setup.exe
             bundle: crates/chimaera-app/target/release/bundle/nsis/*.exe
     runs-on: ${{ matrix.os }}
+    # A hung step otherwise holds a scarce macOS runner for GitHub's 6 hours
+    # (a test sat 2 h 45 min in `cargo test` on 2026-11-28). Healthy macOS
+    # runs take 15–40 minutes, the cold-cache ones the longest.
+    timeout-minutes: 90
     defaults:
       run:
         # One shell everywhere; on Windows this also sidesteps pwsh quoting
@@ -117,8 +121,10 @@ jobs:
       # The app workspace pulls in chimaera-server, whose RustEmbed
       # derive requires web-ui/dist at compile time. Run tests after Tauri's
       # beforeBuildCommand has created that directory on a clean runner.
+      # Usually 1–9 minutes, compiling included; a hung test fails here.
       - run: cargo test
         working-directory: crates/chimaera-app
+        timeout-minutes: 30
       # Plugin execution must also work inside the hardened, signed executable;
       # cargo test runs an ordinary test binary and cannot catch macOS kills.
       - name: Exercise plugins in the signed macOS bundle

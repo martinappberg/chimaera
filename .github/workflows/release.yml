@@ -44,6 +44,7 @@ jobs:
     # this file; only main's ships.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -114,6 +115,7 @@ jobs:
     needs: version
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +138,7 @@ jobs:
     needs: [version, ui]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       matrix:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
@@ -170,6 +173,7 @@ jobs:
     needs: [version, ui]
     if: needs.version.outputs.release == 'true'
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,6 +198,9 @@ jobs:
     needs: [version, ui]
     if: needs.version.outputs.release == 'true'
     runs-on: macos-latest
+    # The build takes about 25 minutes; Apple's notarization of the app and
+    # then the DMG (up to 20 minutes each) can add most of the rest.
+    timeout-minutes: 120
     permissions:
       contents: write
     env:
@@ -294,6 +301,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     defaults:
       run:
         # GNU sed + one quoting dialect everywhere (Git-for-Windows bash).
@@ -352,6 +360,7 @@ jobs:
     needs: [version, app, daemon, daemon-macos]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -378,6 +387,7 @@ jobs:
     needs: [version, attach-daemons]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -610,7 +610,7 @@ mod tests {
     }
 
     fn dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-holds-{label}-{}",
             &chimaera_core::generate_token()[..12]
         ));

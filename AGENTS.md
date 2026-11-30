@@ -139,6 +139,15 @@ pane and no HPC access; a SessionStart hook installs the web-UI deps and builds
   adapters (live, billed). **Terminal state is
   server-side** (never serialize the `alacritty` `Term` grid). **UI quality is an
   acceptance criterion** (curated light/dark, the brand mark, a real workbench feel).
+- **A test never leaves anything in the system temp folder.** Build a test's
+  temp path with `chimaera_core::test_support::temp_path("chimaera-<what>-…")`
+  (a dev-dependency feature of `chimaera-core`), never
+  `std::env::temp_dir().join(…)`: the path is removed when the test ends, pass
+  or panic. `CHIMAERA_TEST_KEEP_TMP=1` keeps them to inspect a failure. A test
+  that points a process-wide variable (`HOME`, `CHIMAERA_HOME`) at such a path
+  puts it back before the test ends. Nor in the developer's runtime dir: daemon
+  code reaches it through `state.runtime_dir()`, which a test's state keeps
+  under its own data dir.
 - **Comments state constraints and *why*, not narration.** `cargo +1.99.1 fmt` and
   `clippy -D warnings` must pass clean.
 - Area-specific constraints live in `.claude/rules/*.md`; read every rule whose

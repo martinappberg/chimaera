@@ -9,7 +9,8 @@ pub(super) use axum::http::{header, Method, Request, StatusCode};
 pub(super) use http_body_util::BodyExt;
 pub(super) use tower::ServiceExt;
 
-/// Fresh temp directory, unique per call within this test process.
+/// Fresh temp directory, unique per call within this test process, removed
+/// when the calling test ends (`chimaera_core::test_support`).
 pub(super) fn test_dir(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -17,7 +18,7 @@ pub(super) fn test_dir(label: &str) -> PathBuf {
     // one per process would find an earlier process's leftovers.
     static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let run = RUN.get_or_init(|| chimaera_core::generate_token()[..6].to_string());
-    let dir = std::env::temp_dir().join(format!(
+    let dir = chimaera_core::test_support::temp_path(format!(
         "chimaera-server-test-{}-{run}-{label}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)

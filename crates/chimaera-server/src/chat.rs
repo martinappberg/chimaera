@@ -911,21 +911,23 @@ async fn switch_to_pty(
     .then(|| crate::runtimes::codex_theme_name(&recipe.theme));
     let fork_context_file = if recipe.kind == AgentKind::Claude {
         match recipe.portable_context.as_deref() {
-            Some(context) => match crate::agents::write_fork_context(id, context) {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    tracing::error!(%id, %error, "terminal switch could not materialize fork context");
-                    crate::recents::retire_with_resume(
-                        state,
-                        id,
-                        None,
-                        None,
-                        chimaera_agent::model::SessionUi::Chat,
-                        resume_hint,
-                    );
-                    return false;
+            Some(context) => {
+                match crate::agents::write_fork_context(&state.runtime_dir(), id, context) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        tracing::error!(%id, %error, "terminal switch could not materialize fork context");
+                        crate::recents::retire_with_resume(
+                            state,
+                            id,
+                            None,
+                            None,
+                            chimaera_agent::model::SessionUi::Chat,
+                            resume_hint,
+                        );
+                        return false;
+                    }
                 }
-            },
+            }
             None => None,
         }
     } else {
@@ -1264,8 +1266,8 @@ async fn resolve_respawn_inputs(
     resume: Option<&str>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, PathBuf, Option<String>), String> {
     let (settings, mcp_config) = if kind == AgentKind::Claude {
-        let settings_path = crate::agents::settings_path(id);
-        let mcp_path = crate::agents::mcp_config_path(id);
+        let settings_path = crate::agents::settings_path(&state.runtime_dir(), id);
+        let mcp_path = crate::agents::mcp_config_path(&state.runtime_dir(), id);
         // A reused file is the one this session started with; a toggle in
         // the chat since then lives only in the conversation's record, and
         // the threshold is read as it is now.
@@ -1312,6 +1314,7 @@ async fn resolve_respawn_inputs(
             let settings_theme = (!theme_set).then_some(theme);
             let plugin_tools = crate::plugins::spawn_allow(state, workspace_id).await;
             let settings = crate::agents::write_settings(
+                &state.runtime_dir(),
                 id,
                 &key,
                 state.port,
@@ -1322,7 +1325,7 @@ async fn resolve_respawn_inputs(
                 claude_compaction(state, resume),
             )
             .map_err(|err| err.to_string())?;
-            let mcp = crate::agents::write_mcp_config(id, &key, state.port)
+            let mcp = crate::agents::write_mcp_config(&state.runtime_dir(), id, &key, state.port)
                 .map_err(|err| err.to_string())?;
             tracing::info!(%id, "regenerated scrubbed chat runtime files");
             (Some(settings), Some(mcp))
@@ -3469,18 +3472,19 @@ pub(crate) enum ChatSpawnFailure {
 /// removal keeps file I/O off the reactor. The journal writer's partial-file
 /// guard independently rolls back an incomplete JSONL seed.
 async fn cleanup_failed_fork_seed(
+    runtime: PathBuf,
     id: &str,
     settings: Option<PathBuf>,
     mcp_config: Option<PathBuf>,
 ) {
-    let mut paths = vec![crate::agents::fork_context_path(id)];
+    let mut paths = vec![crate::agents::fork_context_path(&runtime, id)];
     if let Some(path) = settings {
         paths.push(path);
-        let script = crate::agents::statusline_script_path(id);
+        let script = crate::agents::statusline_script_path(&runtime, id);
         paths.push(script.with_extension("stamp"));
         paths.push(script.with_extension("conv"));
         paths.push(script);
-        paths.push(crate::agents::statusline_header_path(id));
+        paths.push(crate::agents::statusline_header_path(&runtime, id));
     }
     if let Some(path) = mcp_config {
         paths.push(path);
@@ -3551,6 +3555,7 @@ pub(crate) async fn spawn_fresh_chat_at(
         );
         compaction.enabled = inherited_auto_compact.or(compaction.enabled);
         let s = crate::agents::write_settings(
+            &state.runtime_dir(),
             &id,
             &key,
             state.port,
@@ -3561,7 +3566,7 @@ pub(crate) async fn spawn_fresh_chat_at(
             compaction,
         )
         .map_err(ChatSpawnFailure::Internal)?;
-        let m = crate::agents::write_mcp_config(&id, &key, state.port)
+        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port)
             .map_err(ChatSpawnFailure::Internal)?;
         (Some(s), Some(m))
     } else {
@@ -3641,7 +3646,13 @@ pub(crate) async fn spawn_fresh_chat_at(
             Err(error) => Some(anyhow::anyhow!(error)),
         };
         if let Some(error) = error {
-            cleanup_failed_fork_seed(&id, cleanup_settings, cleanup_mcp_config).await;
+            cleanup_failed_fork_seed(
+                state.runtime_dir(),
+                &id,
+                cleanup_settings,
+                cleanup_mcp_config,
+            )
+            .await;
             return Err(ChatSpawnFailure::Internal(error));
         }
     }
@@ -3838,9 +3849,13 @@ pub(crate) async fn spawn_chat_session(
     // runtime files are explicitly scrub-safe.
     let fork_context_file = if recipe.kind == AgentKind::Claude {
         match recipe.portable_context.as_deref() {
-            Some(context) => Some(crate::agents::write_fork_context(&id, context)?),
+            Some(context) => Some(crate::agents::write_fork_context(
+                &state.runtime_dir(),
+                &id,
+                context,
+            )?),
             None => {
-                crate::agents::remove_fork_context(&id);
+                crate::agents::remove_fork_context(&state.runtime_dir(), &id);
                 None
             }
         }
@@ -4203,6 +4218,7 @@ pub(crate) async fn resurrect_chat(
         let settings_theme = (!theme_set).then_some(entry.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let s = crate::agents::write_settings(
+            &state.runtime_dir(),
             &entry.id,
             &key,
             state.port,
@@ -4212,7 +4228,7 @@ pub(crate) async fn resurrect_chat(
             &plugin_tools,
             claude_compaction(state, agent.resume.as_deref()),
         )?;
-        let m = crate::agents::write_mcp_config(&entry.id, &key, state.port)?;
+        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &entry.id, &key, state.port)?;
         (Some(s), Some(m))
     } else {
         (None, None)
@@ -5355,8 +5371,10 @@ mod tests {
     /// TurnStarted shape mirrors what the drivers emit.
     #[test]
     fn truncate_journal_drops_selected_message_and_counts_turns() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-fork-truncate-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-fork-truncate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         let lines = [
@@ -5472,7 +5490,7 @@ mod tests {
     /// queued bubble, and still roll back the promoted turn exactly once.
     #[test]
     fn truncate_journal_neutralizes_early_queued_echo_at_late_checkpoint() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-queued-truncate-{}",
             std::process::id()
         ));
@@ -5592,7 +5610,7 @@ mod tests {
     #[test]
     fn truncate_journal_neutralizes_every_undelivered_queued_echo() {
         use chimaera_agent::model::UserMessageState::{Cancelled, Sent};
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-batch-truncate-{}",
             std::process::id()
         ));
@@ -5844,7 +5862,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-mcp-attention-{}-{nonce}",
             std::process::id()
         ));
@@ -5938,7 +5956,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-init-after-hook-{}-{nonce}",
             std::process::id()
         ));
@@ -6026,7 +6044,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-view-switch-seed-{}-{nonce}",
             std::process::id()
         ));

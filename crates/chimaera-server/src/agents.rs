@@ -45,29 +45,29 @@ pub(crate) fn fresh_agent_key() -> String {
 /// The runtime directory holding per-agent `--settings` / `--mcp-config`
 /// files. Hot state (scrubbed from `$XDG_RUNTIME_DIR`); reconstructed on
 /// respawn when absent.
-fn agents_runtime_dir() -> PathBuf {
-    chimaera_core::runtime_dir().join("agents")
+fn agents_runtime_dir(runtime: &std::path::Path) -> PathBuf {
+    runtime.join("agents")
 }
 
 /// Path to a session's generated `--settings` file. The single source for the
 /// `{id}-settings.json` convention — the writer ([`write_settings`]) and the
 /// respawn reader (`chat::resolve_respawn_inputs`) must agree.
-pub(crate) fn settings_path(session_id: &str) -> PathBuf {
-    agents_runtime_dir().join(format!("{session_id}-settings.json"))
+pub(crate) fn settings_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-settings.json"))
 }
 
 /// Path to a session's generated `--mcp-config` file. The single source for
 /// the `{id}-mcp.json` convention (see [`write_mcp_config`]).
-pub(crate) fn mcp_config_path(session_id: &str) -> PathBuf {
-    agents_runtime_dir().join(format!("{session_id}-mcp.json"))
+pub(crate) fn mcp_config_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-mcp.json"))
 }
 
 /// Path to the quiet portable-fork context Claude reads as an appended system
 /// prompt. The bounded transcript belongs in a mode-0600 file rather than argv
 /// (which is both world-readable on shared hosts and close to process argument
 /// ceilings).
-pub(crate) fn fork_context_path(session_id: &str) -> PathBuf {
-    agents_runtime_dir().join(format!("{session_id}-fork-context.txt"))
+pub(crate) fn fork_context_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-fork-context.txt"))
 }
 
 /// Set `path`'s Unix mode (owner-only for anything embedding a secret). On
@@ -87,10 +87,14 @@ fn set_mode(path: &std::path::Path, mode: u32) -> anyhow::Result<()> {
     }
 }
 
-pub(crate) fn write_fork_context(session_id: &str, context: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn write_fork_context(
+    runtime: &std::path::Path,
+    session_id: &str,
+    context: &str,
+) -> anyhow::Result<PathBuf> {
     use std::io::Write;
 
-    let path = fork_context_path(session_id);
+    let path = fork_context_path(runtime, session_id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -111,8 +115,8 @@ pub(crate) fn write_fork_context(session_id: &str, context: &str) -> anyhow::Res
     Ok(path)
 }
 
-pub(crate) fn remove_fork_context(session_id: &str) {
-    let path = fork_context_path(session_id);
+pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
+    let path = fork_context_path(runtime, session_id);
     if let Err(error) = std::fs::remove_file(&path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(%error, path = %path.display(), "failed to remove fork context");
@@ -140,9 +144,9 @@ const HOOK_EVENTS: [&str; 10] = [
 /// Path to a session's generated statusline wrapper script (see
 /// [`write_settings`]). Lives next to the settings file that references it,
 /// so the two are scrubbed and regenerated together.
-pub(crate) fn statusline_script_path(session_id: &str) -> PathBuf {
+pub(crate) fn statusline_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
     let ext = if cfg!(windows) { "ps1" } else { "sh" };
-    agents_runtime_dir().join(format!("{session_id}-statusline.{ext}"))
+    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.{ext}"))
 }
 
 /// Path to a session's statusline auth-header file (mode 0600): it holds the
@@ -150,8 +154,8 @@ pub(crate) fn statusline_script_path(session_id: &str) -> PathBuf {
 /// The key rides this file, NOT the curl argv — `/proc/<pid>/cmdline` is
 /// world-readable on shared login nodes, so the live curl must never carry
 /// the secret as an argument. Same runtime dir / lifecycle as the script.
-pub(crate) fn statusline_header_path(session_id: &str) -> PathBuf {
-    agents_runtime_dir().join(format!("{session_id}-statusline.hdr"))
+pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
 }
 
 /// What a Claude session's generated `--settings` file says about
@@ -190,6 +194,7 @@ pub(crate) struct Compaction {
 /// session (the PUT mastermind route) rather than editing in place.
 #[allow(clippy::too_many_arguments)] // one arg per optional key, like the argv builders
 pub(crate) fn write_settings(
+    runtime: &std::path::Path,
     session_id: &str,
     key: &str,
     port: u16,
@@ -256,7 +261,8 @@ pub(crate) fn write_settings(
     }
     settings["permissions"] = json!({ "allow": allow });
     if let Some(passthrough) = statusline_passthrough(user_statusline) {
-        let script = write_statusline_script(session_id, key, port, passthrough.as_deref())?;
+        let script =
+            write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
         settings["statusLine"] =
             json!({ "type": "command", "command": statusline_command(&script) });
         // Mirror the user's padding so their statusline spacing is unchanged.
@@ -265,7 +271,7 @@ pub(crate) fn write_settings(
         }
     }
 
-    let path = settings_path(session_id);
+    let path = settings_path(runtime, session_id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -305,6 +311,7 @@ fn statusline_command(script: &str) -> String {
 /// the user's statusLine cannot be reproduced: their own config stays in
 /// charge and the id stays unknown.
 pub(crate) fn write_agy_settings(
+    runtime: &std::path::Path,
     session_id: &str,
     key: &str,
     port: u16,
@@ -313,7 +320,7 @@ pub(crate) fn write_agy_settings(
     let Some(passthrough) = statusline_passthrough(user) else {
         return Ok(None);
     };
-    let script = write_statusline_script(session_id, key, port, passthrough.as_deref())?;
+    let script = write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
     let mut statusline = user
         .and_then(|u| u.as_object())
         .cloned()
@@ -324,7 +331,7 @@ pub(crate) fn write_agy_settings(
         statusline.insert("stack_with_default".into(), json!(true));
     }
     let settings = json!({ "statusLine": statusline });
-    let path = settings_path(session_id);
+    let path = settings_path(runtime, session_id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -355,9 +362,10 @@ pub(crate) async fn agy_session_settings(
     }
     let (id, key, port) = (session_id.to_string(), key.to_string(), state.port);
     let user_settings = state.agy_settings_path.clone();
+    let runtime = state.runtime_dir_later();
     let written = tokio::task::spawn_blocking(move || {
         let user = crate::runtimes::agy_user_statusline(&user_settings);
-        write_agy_settings(&id, &key, port, user.as_ref())
+        write_agy_settings(&runtime(), &id, &key, port, user.as_ref())
     })
     .await;
     match written {
@@ -469,6 +477,7 @@ fn sh_quote(s: &str) -> String {
 
 /// Returns the script path as the string the settings `command` carries.
 fn write_statusline_script(
+    runtime: &std::path::Path,
     session_id: &str,
     key: &str,
     port: u16,
@@ -482,7 +491,7 @@ fn write_statusline_script(
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?event=statusline");
     // Write the Bearer-header file (0600) the wrapper's curl authenticates
     // with. Same runtime dir as the script; regenerated on every spawn.
-    let hdr_path = statusline_header_path(session_id);
+    let hdr_path = statusline_header_path(runtime, session_id);
     if let Some(dir) = hdr_path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -490,7 +499,7 @@ fn write_statusline_script(
     std::fs::write(&hdr_path, format!("Authorization: Bearer {key}\n"))
         .with_context(|| format!("failed to write {}", hdr_path.display()))?;
     set_mode(&hdr_path, 0o600)?;
-    let stamp = statusline_script_path(session_id).with_extension("stamp");
+    let stamp = statusline_script_path(runtime, session_id).with_extension("stamp");
     #[cfg(windows)]
     let script = {
         let _ = passthrough;
@@ -498,7 +507,7 @@ fn write_statusline_script(
     };
     #[cfg(not(windows))]
     let script = statusline_sh(&url, &hdr_path, &stamp, passthrough);
-    let path = statusline_script_path(session_id);
+    let path = statusline_script_path(runtime, session_id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -637,12 +646,17 @@ pub(crate) fn mcp_url_bare(session_id: &str, port: u16) -> String {
 /// Write the per-agent MCP config wiring claude to this daemon's
 /// linked-terminal tools (`--mcp-config`; merges with the user's own MCP
 /// servers). Mode 0600 — the URL embeds the session secret.
-pub(crate) fn write_mcp_config(session_id: &str, key: &str, port: u16) -> anyhow::Result<PathBuf> {
+pub(crate) fn write_mcp_config(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+    port: u16,
+) -> anyhow::Result<PathBuf> {
     let url = mcp_url(session_id, key, port);
     let config = json!({
         "mcpServers": { "chimaera": { "type": "http", "url": url } }
     });
-    let path = mcp_config_path(session_id);
+    let path = mcp_config_path(runtime, session_id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -1300,11 +1314,23 @@ fn read_appended_lines(
 mod tests {
     use super::*;
 
+    /// A runtime dir of the calling test's own, removed when it ends.
+    fn run_dir() -> PathBuf {
+        static DIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        chimaera_core::test_support::temp_path(format!(
+            "chimaera-agents-run-{}-{}",
+            std::process::id(),
+            DIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
     #[test]
     fn auto_compact_rides_the_session_settings_file() {
+        let rt = run_dir();
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1350,14 +1376,16 @@ mod tests {
         assert_eq!(cleared["autoCompactEnabled"], json!(true));
         assert!(cleared.get("env").is_none());
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
 
     #[test]
     fn settings_file_embeds_hook_url() {
+        let rt = run_dir();
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1414,7 +1442,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
 
     /// The scheme-matched theme merges into the SAME settings file the hooks
@@ -1422,9 +1450,11 @@ mod tests {
     /// file re-themes the TUI).
     #[test]
     fn settings_file_merges_theme_next_to_hooks() {
+        let rt = run_dir();
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1444,7 +1474,7 @@ mod tests {
             "http"
         );
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
 
     /// The Mastermind's harness gating rides the generated settings: ask
@@ -1454,12 +1484,14 @@ mod tests {
     /// matches against — pin them.
     #[test]
     fn settings_permissions_gate_mastermind_modes() {
+        let rt = run_dir();
         use crate::workspaces::MastermindMode;
 
         let key = fresh_agent_key();
 
         let sid = fresh_session_id();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1501,13 +1533,14 @@ mod tests {
             ])
         );
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
 
         // The workspace's extras ride along — but an ask-first
         // Mastermind's sends keep their prompt.
         let sid = fresh_session_id();
         let extras: Vec<String> = crate::comms::TOOLS.iter().map(|t| t.to_string()).collect();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1532,10 +1565,11 @@ mod tests {
             "http"
         );
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
 
         let sid = fresh_session_id();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1550,7 +1584,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["permissions"]["allow"], json!(["mcp__chimaera"]));
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&sid)).ok();
+        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
 
     /// An agy terminal's session settings: the same heartbeat wrapper, which
@@ -1558,13 +1592,16 @@ mod tests {
     /// user has no statusLine of their own.
     #[test]
     fn agy_settings_report_the_conversation_and_keep_the_tui_as_it_was() {
+        let rt = run_dir();
         // No statusLine of the user's: the wrapper prints nothing and agy's
         // default line stays (stack_with_default).
         let sid = fresh_session_id();
-        let path = write_agy_settings(&sid, "k", 43999, None).unwrap().unwrap();
+        let path = write_agy_settings(&rt, &sid, "k", 43999, None)
+            .unwrap()
+            .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let script_path = statusline_script_path(&sid);
+        let script_path = statusline_script_path(&rt, &sid);
         assert_eq!(
             value,
             json!({"statusLine": {
@@ -1588,31 +1625,31 @@ mod tests {
         // Windows: which shell would run their command can't be known, so
         // it is not re-run from the wrapper and their line stays theirs.
         #[cfg(windows)]
-        assert!(write_agy_settings(&sid, "k", 43999, Some(&user))
+        assert!(write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
             .unwrap()
             .is_none());
         #[cfg(unix)]
         {
-            let path = write_agy_settings(&sid, "k", 43999, Some(&user))
+            let path = write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
                 .unwrap()
                 .unwrap();
             let value: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(value["statusLine"]["padding"], 1);
             assert!(value["statusLine"].get("stack_with_default").is_none());
-            let script = std::fs::read_to_string(statusline_script_path(&sid)).unwrap();
+            let script = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
             assert!(script.contains("| my-line --short"), "{script}");
         }
         for sid in [first, sid] {
-            std::fs::remove_file(settings_path(&sid)).ok();
-            std::fs::remove_file(statusline_script_path(&sid)).ok();
-            std::fs::remove_file(statusline_header_path(&sid)).ok();
+            std::fs::remove_file(settings_path(&rt, &sid)).ok();
+            std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+            std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
         }
 
         // A line the wrapper can't reproduce stays the user's: no settings.
         let multi = json!({"type": "command", "command": "a\nb"});
         assert!(
-            write_agy_settings(&fresh_session_id(), "k", 43999, Some(&multi))
+            write_agy_settings(&rt, &fresh_session_id(), "k", 43999, Some(&multi))
                 .unwrap()
                 .is_none()
         );
@@ -1625,10 +1662,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_changed_conversation_id_passes_the_statusline_throttle() {
+        let rt = run_dir();
         use std::io::Write;
         let sid = fresh_session_id();
-        let script = write_statusline_script(&sid, "k", 9, None).unwrap();
-        let conv = statusline_script_path(&sid).with_extension("conv");
+        let script = write_statusline_script(&rt, &sid, "k", 9, None).unwrap();
+        let conv = statusline_script_path(&rt, &sid).with_extension("conv");
         let run = |input: &str| {
             let mut child = std::process::Command::new("sh")
                 .arg(&script)
@@ -1654,10 +1692,10 @@ mod tests {
         // Claude's input names no conversation: the throttle alone decides.
         assert_eq!(run(r#"{"session_id": "abc"}"#), "");
         for path in [
-            statusline_script_path(&sid),
-            statusline_script_path(&sid).with_extension("stamp"),
+            statusline_script_path(&rt, &sid),
+            statusline_script_path(&rt, &sid).with_extension("stamp"),
             conv,
-            statusline_header_path(&sid),
+            statusline_header_path(&rt, &sid),
         ] {
             std::fs::remove_file(path).ok();
         }
@@ -1692,12 +1730,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn settings_statusline_wrapper_preserves_user_statusline() {
+        let rt = run_dir();
         use std::os::unix::fs::PermissionsExt;
 
         // (a) No user statusline: wrapper injected, prints nothing itself.
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1710,7 +1750,7 @@ mod tests {
         .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let script_path = statusline_script_path(&sid);
+        let script_path = statusline_script_path(&rt, &sid);
         assert_eq!(value["statusLine"]["type"], "command");
         // Shell-quoted: claude runs the command through a shell, and the
         // state-home path may carry whitespace.
@@ -1730,7 +1770,7 @@ mod tests {
         );
         assert!(!script.contains("?key="), "no key in the URL: {script}");
         // The key rides a 0600 header file curl reads via `-H @file`.
-        let hdr_path = statusline_header_path(&sid);
+        let hdr_path = statusline_header_path(&rt, &sid);
         assert!(
             script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
             "{script}"
@@ -1764,6 +1804,7 @@ mod tests {
         let sid = fresh_session_id();
         let user = json!({"type": "command", "command": "my-status --flag", "padding": 0});
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             43999,
@@ -1777,7 +1818,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["statusLine"]["padding"], 0);
-        let script_path = statusline_script_path(&sid);
+        let script_path = statusline_script_path(&rt, &sid);
         let script = std::fs::read_to_string(&script_path).unwrap();
         assert!(
             // %s\n: the command substitution stripped the trailing newline;
@@ -1804,6 +1845,7 @@ mod tests {
         ] {
             let sid = fresh_session_id();
             let path = write_settings(
+                &rt,
                 &sid,
                 &key,
                 43999,
@@ -1817,7 +1859,7 @@ mod tests {
             let value: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert!(value.get("statusLine").is_none(), "{user}");
-            assert!(!statusline_script_path(&sid).exists());
+            assert!(!statusline_script_path(&rt, &sid).exists());
             std::fs::remove_file(&path).ok();
         }
     }
@@ -1896,9 +1938,11 @@ mod tests {
             String::from_utf8_lossy(&buf).to_string()
         });
 
+        let rt = run_dir();
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
+            &rt,
             &sid,
             &key,
             port,
@@ -1952,9 +1996,9 @@ mod tests {
         );
         for p in [
             path,
-            statusline_script_path(&sid),
-            statusline_header_path(&sid),
-            statusline_script_path(&sid).with_extension("stamp"),
+            statusline_script_path(&rt, &sid),
+            statusline_header_path(&rt, &sid),
+            statusline_script_path(&rt, &sid).with_extension("stamp"),
         ] {
             std::fs::remove_file(p).ok();
         }

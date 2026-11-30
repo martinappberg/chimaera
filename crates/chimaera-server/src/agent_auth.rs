@@ -912,7 +912,7 @@ async fn run_login(
     let prelude = crate::agent_probe::ProbePrelude::write(state, Some(&workspace)).await;
     let mut env = crate::api::session_env(state, &id, "dark", prelude.path());
     if no_browser {
-        match no_browser_env(env).await {
+        match no_browser_env(env, state.runtime_dir()).await {
             Ok(quiet) => env = quiet,
             Err(err) => {
                 return (
@@ -1005,8 +1005,11 @@ fn marked(argv: Vec<String>) -> Vec<String> {
 /// PATH, so the most that can be done is `BROWSER` naming a no-op script:
 /// a CLI that honors it stays quiet, one that doesn't opens the system
 /// browser as well.
-async fn no_browser_env(env: Vec<(String, String)>) -> std::io::Result<Vec<(String, String)>> {
-    let dir = no_browser_dir().await?;
+async fn no_browser_env(
+    env: Vec<(String, String)>,
+    runtime: PathBuf,
+) -> std::io::Result<Vec<(String, String)>> {
+    let dir = no_browser_dir(runtime).await?;
     #[cfg(unix)]
     {
         Ok(with_path_prefix(env, &dir))
@@ -1025,8 +1028,8 @@ async fn no_browser_env(env: Vec<(String, String)>) -> std::io::Result<Vec<(Stri
 
 /// The folder of [`no_browser_env`]'s do-nothing programs. Under the runtime
 /// dir; rewritten when missing.
-async fn no_browser_dir() -> std::io::Result<PathBuf> {
-    let dir = chimaera_core::runtime_dir().join("no-browser");
+async fn no_browser_dir(runtime: PathBuf) -> std::io::Result<PathBuf> {
+    let dir = runtime.join("no-browser");
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -1578,8 +1581,10 @@ mod tests {
     // The login stand-ins are shell scripts.
     #[cfg(unix)]
     fn state() -> Arc<AppState> {
-        let root =
-            std::env::temp_dir().join(format!("chimaera-auth-{}", chimaera_core::generate_token()));
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-auth-{}",
+            chimaera_core::generate_token()
+        ));
         Arc::new(AppState::new(
             "token".into(),
             "test".into(),
@@ -1643,7 +1648,7 @@ mod tests {
         let state = state();
         // The verdict after a clean exit is the CLI's status command, here a
         // stand-in that answers nothing readable (never the host's real codex).
-        let stand_in = std::env::temp_dir().join(format!(
+        let stand_in = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-codex-{}",
             chimaera_core::generate_token()
         ));
@@ -1734,7 +1739,7 @@ mod tests {
     async fn antigravity_s_pasted_code_reaches_it_through_a_terminal() {
         let state = state();
         // The verdict's status command: a stand-in, never the host's agy.
-        let stand_in = std::env::temp_dir().join(format!(
+        let stand_in = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-agy-{}",
             chimaera_core::generate_token()
         ));

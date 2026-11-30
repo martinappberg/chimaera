@@ -433,7 +433,7 @@ mod tests {
     use crate::operation::Progress as _;
 
     fn state() -> Arc<AppState> {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-setup-{}",
             chimaera_core::generate_token()
         ));

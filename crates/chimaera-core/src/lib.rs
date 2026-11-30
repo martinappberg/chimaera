@@ -5,6 +5,8 @@ pub mod paths;
 pub mod proc;
 pub mod shellint;
 pub mod slurm;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 use std::io::ErrorKind;
 use std::io::Write;
@@ -648,7 +650,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn private_dir_refuses_a_foreign_mode_or_symlink() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_support::temp_path(format!(
             "chimaera-private-dir-test-{}-{}",
             std::process::id(),
             &generate_token()[..8]
@@ -768,8 +770,21 @@ mod tests {
     #[test]
     fn manifest_round_trip() {
         let tmp_home =
-            std::env::temp_dir().join(format!("chimaera-core-test-{}", std::process::id()));
+            crate::test_support::temp_path(format!("chimaera-core-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_home).unwrap();
+        // `tmp_home` is removed when this test ends. Put HOME back then, pass
+        // or panic: a later test in this process that resolves a per-user
+        // dir would make the folder again, and nothing would remove it.
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("HOME"));
         std::env::set_var("HOME", &tmp_home);
 
         assert!(Manifest::load().unwrap().is_none(), "no manifest yet");
@@ -915,7 +930,7 @@ mod tests {
         // Explicit-path variants: no HOME mutation (which would race the
         // manifest test across parallel test threads).
         let dir =
-            std::env::temp_dir().join(format!("chimaera-handoff-test-{}", std::process::id()));
+            crate::test_support::temp_path(format!("chimaera-handoff-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("handoff.json");
 

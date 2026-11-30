@@ -806,7 +806,10 @@ mod unit_tests {
     #[cfg(unix)] // FIFOs and `mkfifo` exist only on Unix
     #[test]
     fn a_fifo_in_place_of_the_notebook_never_blocks() {
-        let dir = std::env::temp_dir().join(format!("chimaera-nb-fifo-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-nb-fifo-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("swapped.ipynb");
         std::fs::remove_file(&fifo).ok();

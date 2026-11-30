@@ -185,7 +185,7 @@ pub(crate) async fn run(
     let prepare_sid = sid.clone();
     let prepare_ws = ws.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let completion = chimaera_core::runtime_dir().join(format!(
+        let completion = prepare_state.runtime_dir().join(format!(
             "extension-action-{}",
             chimaera_core::generate_token()
         ));
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn grok_install_trust_requires_an_explicit_answer() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-extension-trust-{}",
             chimaera_core::generate_token()
         ));

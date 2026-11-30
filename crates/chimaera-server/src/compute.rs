@@ -1166,8 +1166,10 @@ mod tests {
     use super::*;
 
     fn test_dir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-compute-{label}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-compute-{label}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -241,9 +241,10 @@ async fn put_mastermind_creates_binds_reputs_and_deletes() {
     assert_eq!(entry["mastermind"]["mode"], "ask");
 
     // The generated settings pre-allow ONLY the read tools in ask mode.
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(agents::settings_path(&first)).unwrap())
-            .unwrap();
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agents::settings_path(&state.runtime_dir(), &first)).unwrap(),
+    )
+    .unwrap();
     let allow = settings["permissions"]["allow"].as_array().unwrap();
     assert!(allow.contains(&serde_json::json!("mcp__chimaera__workspace_status")));
     assert!(!allow.contains(&serde_json::json!("mcp__chimaera")));
@@ -268,9 +269,10 @@ async fn put_mastermind_creates_binds_reputs_and_deletes() {
     let entry = workspace_entry(&state, &ws).await;
     assert_eq!(entry["mastermind"]["session_id"], serde_json::json!(second));
     assert_eq!(entry["mastermind"]["mode"], "auto");
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(agents::settings_path(&second)).unwrap())
-            .unwrap();
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agents::settings_path(&state.runtime_dir(), &second)).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         settings["permissions"]["allow"],
         serde_json::json!(["mcp__chimaera"])

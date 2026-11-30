@@ -2181,7 +2181,7 @@ mod tests {
     #[test]
     fn a_hold_is_asked_of_the_path_as_written() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-holdpath-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

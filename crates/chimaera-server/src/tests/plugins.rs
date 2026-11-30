@@ -861,6 +861,7 @@ async fn first_party_plugins_are_available_until_installed() {
 async fn worker_settings_pre_allow_only_active_plugin_tools() {
     let tools = vec!["knowledge_search".to_string(), "knowledge_get".to_string()];
     let path = crate::agents::write_settings(
+        &test_dir("run"),
         "s-plugin-allow",
         "K",
         1,

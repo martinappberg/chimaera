@@ -395,8 +395,10 @@ mod tests {
     use super::*;
 
     fn tmp_store(tag: &str) -> (HostsStore, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-hosts-test-{tag}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-hosts-test-{tag}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hosts.json");
         (HostsStore::load(path.clone()), dir)
@@ -606,8 +608,10 @@ mod tests {
     /// adjacency-only `dedup_by` left both, so the host showed up twice.
     #[test]
     fn load_dedups_non_adjacent_aliases_after_heal() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-hosts-test-nonadj-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-hosts-test-nonadj-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hosts.json");
         // "ssh cluster" heals to "cluster", colliding with the last entry —
