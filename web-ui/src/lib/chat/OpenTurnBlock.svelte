@@ -101,8 +101,9 @@
   }
   .lbl {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 7px;
+    gap: 2px 7px;
     margin-top: 6px;
     color: var(--muted);
     font-size: 0.86em;
