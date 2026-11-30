@@ -361,10 +361,27 @@ pub struct PlanBrief {
     /// anywhere; with nothing in progress, the first to-do. Same cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// The whole list in order, each step's text at most
+    /// [`PLAN_BRIEF_STEP_MAX`], the first [`PLAN_BRIEF_STEPS_MAX`] steps
+    /// (`total` counts them all): what the dashboard unfolds under a chat's
+    /// row without opening its transcript. Additive.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<PlanStep>,
+}
+
+/// One entry of [`PlanBrief::steps`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: model::PlanStatus,
 }
 
 /// Cap on [`PlanBrief::current`].
 pub const PLAN_BRIEF_CURRENT_MAX: usize = 200;
+/// Caps on [`PlanBrief::steps`]: it rides every roster row, as
+/// `open_items` does, so a long plan costs at most about 2 KB a chat.
+pub const PLAN_BRIEF_STEPS_MAX: usize = 16;
+pub const PLAN_BRIEF_STEP_MAX: usize = 120;
 
 impl PlanBrief {
     /// `None` for an empty plan: a cleared list is no plan.
@@ -389,6 +406,14 @@ impl PlanBrief {
             current: current
                 .map(|i| model::truncate_label(&entries[i].content, PLAN_BRIEF_CURRENT_MAX)),
             next,
+            steps: entries
+                .iter()
+                .take(PLAN_BRIEF_STEPS_MAX)
+                .map(|e| PlanStep {
+                    text: model::truncate_label(&e.content, PLAN_BRIEF_STEP_MAX),
+                    status: e.status,
+                })
+                .collect(),
         })
     }
 }
@@ -1807,6 +1832,20 @@ mod tests {
                 total: 3,
                 current: Some("Fit the model".into()),
                 next: Some("Plot".into()),
+                steps: vec![
+                    PlanStep {
+                        text: "Read the data".into(),
+                        status: PlanStatus::Done,
+                    },
+                    PlanStep {
+                        text: "Fit the model".into(),
+                        status: PlanStatus::InProgress,
+                    },
+                    PlanStep {
+                        text: "Plot".into(),
+                        status: PlanStatus::Todo,
+                    },
+                ],
             })
         );
         // The next step is what `advance` would pick: after the one in
@@ -1831,6 +1870,17 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(last.next, None);
+        // The steps are capped in number and length; `total` counts all.
+        let long: Vec<PlanEntry> = (0..PLAN_BRIEF_STEPS_MAX + 4)
+            .map(|i| entry(&format!("{i} {}", "x".repeat(300)), PlanStatus::Todo))
+            .collect();
+        let capped = PlanBrief::of(&long).unwrap();
+        assert_eq!(capped.total, PLAN_BRIEF_STEPS_MAX + 4);
+        assert_eq!(capped.steps.len(), PLAN_BRIEF_STEPS_MAX);
+        assert!(capped
+            .steps
+            .iter()
+            .all(|s| s.text.len() <= PLAN_BRIEF_STEP_MAX + 3));
         fold_session_metadata(&mut info, &AgentEvent::Plan { entries: vec![] });
         assert_eq!(info.plan, None, "an empty plan is no plan");
         fold_session_metadata(
@@ -1860,7 +1910,8 @@ mod tests {
         let row = serde_json::to_value(&info).unwrap();
         assert_eq!(
             row["plan"],
-            serde_json::json!({"done": 0, "total": 1, "next": "Plot"})
+            serde_json::json!({"done": 0, "total": 1, "next": "Plot",
+                "steps": [{"text": "Plot", "status": "todo"}]})
         );
         assert_eq!(row["open_items"][0]["id"], "a");
         fold_session_metadata(&mut info, &AgentEvent::Exited { status: Some(0) });

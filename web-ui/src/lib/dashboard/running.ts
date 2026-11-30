@@ -1,21 +1,21 @@
 /**
  * Pure derivations for the dashboard's Running section: who is listed, in
- * what order, cards or rows, and the one honest phrase a card or row
- * carries when it has something to say — the rail's vocabulary
- * (`scheduledWake`, `isBusy`, the agent states), never a state of our own. Unit-tested in running.test.ts.
+ * what order (whoever worked most recently first: `byActivity`), cards or
+ * rows, the task list a row unfolds to, and the one honest phrase a card or
+ * row carries when it has something to say — the rail's vocabulary
+ * (`scheduledWake`, `isBusy`, the agent states), never a state of our own.
+ * Unit-tested in running.test.ts.
  */
 import { shortDuration, untilLabel } from "../chat/ahead";
 import { branchLabel, isBusy, isMastermind, scheduledWake, type Session } from "../workspace/sessions";
 import type { ComputeJob } from "../workspace/compute";
 import { parseSlurmTimeLeft } from "../workspace/compute";
 
-/** Cards for this many agents or fewer (auto density). */
-export const CARDS_MAX = 3;
 /** Rows shown before "N more": a normal busy workspace shows everyone. */
 export const ROWS_MAX = 10;
 
-/** Live agent sessions of `wsId`, in the order they were created (stable:
- *  a turn ending never reshuffles the list). Never the Mastermind. */
+/** Live agent sessions of `wsId`, in the order they were created (the
+ *  tie-break under `byActivity`). Never the Mastermind. */
 export function runningAgents(sessions: Iterable<Session>, wsId: string | null): Session[] {
   return [...sessions]
     .filter((s) => s.workspace_id === wsId && s.kind === "agent" && s.alive && !isMastermind(s))
@@ -58,11 +58,103 @@ export function foldLabel(hidden: number): string {
   return `${hidden} more idle`;
 }
 
-/** Cards or one row each, by `dashboard.cardDensity`. */
-export function useCards(count: number, density: string): boolean {
-  if (density === "comfortable") return true;
-  if (density === "compact") return false;
-  return count <= CARDS_MAX;
+/** Cards only when `dashboard.cardDensity` asks for them ("comfortable");
+ *  otherwise one row each, which unfolds to its task list. */
+export function useCards(density: string): boolean {
+  return density === "comfortable";
+}
+
+/**
+ * When this page saw each agent start or stop working (`isBusy` flipping),
+ * in epoch ms. The roster carries no activity stamp, and a turn's Timeline
+ * episode lands a moment after it ends, so the page notes the transitions
+ * it watches. A memo, not reactive state: `observe` runs inside the
+ * section's derivation, and a reload forgets it (the Timeline then speaks).
+ */
+export class ActivityClock {
+  private busy = new Map<string, boolean>();
+  private at = new Map<string, number>();
+
+  observe(agents: readonly Session[], busy: (s: Session) => boolean, nowMs: number): void {
+    const ids = new Set<string>();
+    for (const s of agents) {
+      ids.add(s.id);
+      const now = busy(s);
+      const before = this.busy.get(s.id);
+      if (before !== undefined && before !== now) this.at.set(s.id, nowMs);
+      this.busy.set(s.id, now);
+    }
+    for (const id of [...this.busy.keys()]) {
+      if (!ids.has(id)) {
+        this.busy.delete(id);
+        this.at.delete(id);
+      }
+    }
+  }
+
+  /** The last start or stop this page saw; undefined before one. */
+  seen(id: string): number | undefined {
+    return this.at.get(id);
+  }
+}
+
+/** Per session, the newest Timeline stamp it left (a turn's end, a
+ *  message, a highlight), epoch ms. */
+export function lastTimelineActivity(entries: readonly { sid?: string; ts: number }[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const e of entries) {
+    if (typeof e.sid !== "string") continue;
+    if (e.ts > (out.get(e.sid) ?? -1)) out.set(e.sid, e.ts);
+  }
+  return out;
+}
+
+/**
+ * Whoever did something latest first: agents working now lead (each is
+ * doing something this moment), then the rest; within each, the newest of
+ * what the page saw (`seen`), the newest Timeline entry (`timeline`) and the
+ * session's start; creation order breaks ties. A working agent's stamp is
+ * when it started working, so the working ones keep their places while
+ * they work.
+ */
+export function byActivity(
+  agents: readonly Session[],
+  busy: (s: Session) => boolean,
+  seen: (id: string) => number | undefined,
+  timeline: ReadonlyMap<string, number>,
+): Session[] {
+  const stamp = (s: Session): number => Math.max(seen(s.id) ?? 0, timeline.get(s.id) ?? 0, s.created_at * 1000);
+  const keyed = agents.map((s, i) => ({ s, i, busy: busy(s), at: stamp(s) }));
+  keyed.sort((a, b) => Number(b.busy) - Number(a.busy) || b.at - a.at || a.i - b.i);
+  return keyed.map((k) => k.s);
+}
+
+export type StepStatus = "done" | "in_progress" | "todo";
+
+export interface StepRow {
+  text: string;
+  status: StepStatus;
+}
+
+/** A row's whole task list from the wire (`plan.steps`), tolerantly:
+ *  `{text, status}` with string text; an unknown status reads as to-do.
+ *  Empty on an older daemon (the caller falls back to `cardSteps`). */
+export function planStepRows(plan: Session["plan"]): StepRow[] {
+  const raw = plan?.steps;
+  if (!Array.isArray(raw)) return [];
+  const out: StepRow[] = [];
+  for (const x of raw) {
+    if (x === null || typeof x !== "object") continue;
+    const { text, status } = x as { text?: unknown; status?: unknown };
+    if (typeof text !== "string" || text === "") continue;
+    out.push({ text, status: status === "done" || status === "in_progress" ? status : "todo" });
+  }
+  return out;
+}
+
+/** Steps past the listed ones ("N more"), when the wire capped the list. */
+export function stepsBeyond(plan: Session["plan"], listed: number): number {
+  return plan != null && plan.total > listed ? plan.total - listed : 0;
 }
 
 /** "3/7" from the wire plan; null without one (or an empty one). */

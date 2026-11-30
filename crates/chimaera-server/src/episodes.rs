@@ -1342,7 +1342,7 @@ const SHOWN_CAPTION_MAX: usize = 120;
 /// folded), no control or invisible formatting characters, at most
 /// [`SHOWN_CAPTION_MAX`] characters (cut), and none when that leaves it
 /// empty or it only repeats the file's name.
-fn clean_caption(caption: Option<&str>, path: &str) -> Option<String> {
+pub(crate) fn clean_caption(caption: Option<&str>, path: &str) -> Option<String> {
     let caption = caption?;
     let folded = caption
         .chars()
@@ -1429,6 +1429,44 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
         Ok(under_root) => under_root.to_string_lossy().into_owned(),
         Err(_) => path.to_string_lossy().into_owned(),
     })
+}
+
+/// How a highlighted file is named (`mcp::highlight_result`), checked as an
+/// output is: `written` resolved against the session's `cwd` (absolute as
+/// written), a file a person views ([`is_artifact_path`], by the name given
+/// and by the real one), whose real path lies under the workspace's real
+/// root or the session's folder ([`cwd_base`]) outside hidden and
+/// `node_modules` folders ([`place_output`]). Blocking (stats and
+/// canonicalizes): run it on the blocking pool. The error is the agent's.
+pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<String, String> {
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let Some(abs) = candidate_path(written.trim(), &real_cwd) else {
+        return Err(format!(
+            "{written}: give the path relative to your working directory, or absolute"
+        ));
+    };
+    let viewable = |p: &Path| is_artifact_path(&p.to_string_lossy());
+    if !viewable(&abs) {
+        return Err(format!(
+            "{written} isn't a file a person views on the dashboard: a figure, report, PDF, \
+             table, notebook or document"
+        ));
+    }
+    match std::fs::metadata(&abs) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err(format!("no file at {written}")),
+    }
+    let real = std::fs::canonicalize(&abs).map_err(|_| format!("no file at {written}"))?;
+    let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
+    match place_output(&real, &real_root, base) {
+        Some(named) if viewable(&real) => Ok(named),
+        _ => Err(format!(
+            "{written} isn't in this workspace's files (hidden folders and node_modules \
+             don't count)"
+        )),
+    }
 }
 
 /// The session's folder as a second base for [`place_output`]: when it is

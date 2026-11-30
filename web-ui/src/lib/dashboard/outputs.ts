@@ -1,13 +1,22 @@
 /**
- * The dashboard's Outputs grid, as data: the files recent turns produced
- * (each Timeline episode's `evidence.outputs`), newest first, one tile per
+ * The dashboard's Outputs grid, as data: the results agents put in front of
+ * the user — the files a turn embedded inline in its answer (each Timeline
+ * episode's `evidence.shown`, with its caption) — newest first, one tile per
  * path, minus what this viewer removed, with what this viewer kept listed
- * first — a kept path stays after its episode has rotated out of the
- * Timeline window. Keep/remove live per workspace in this browser's
- * localStorage (the `chimaera.timeline.seen.<wsId>` style: every access
- * wrapped, a failure degrades to "nothing kept"). Nothing here is daemon
- * state, so nothing stored can go stale against the files. Unit-tested in
- * outputs.test.ts.
+ * first; a kept path stays after its episode has rotated out of the
+ * Timeline window. A file a turn merely wrote or edited (`evidence.outputs`
+ * without being shown) is not a tile: embedding is the agent's own pick of
+ * something worth looking at, every written file is not (Martin, 2026-11-30:
+ * "a suggestion … to put something interesting, like an interesting result
+ * for the project … not all"). Keep/remove live per workspace in this
+ * browser's localStorage (the `chimaera.timeline.seen.<wsId>` style: every
+ * access wrapped, a failure degrades to "nothing kept"). Nothing here is
+ * daemon state, so nothing stored can go stale against the files.
+ * An agent may also highlight one result (`highlight_result`, a Timeline
+ * entry of kind `highlight`): it is a tile like a shown one, and the newest
+ * highlight still on the grid leads it ("they should also be allowed to
+ * like highlight something big that is cool maybe? as a suggestion").
+ * Unit-tested in outputs.test.ts.
  */
 import type { TimelineEntry } from "../workspace/timeline.svelte";
 
@@ -47,13 +56,17 @@ export interface OutputTile {
   shown: boolean;
   /** Its caption there, from the newest episode that showed it. */
   caption: string | null;
+  /** The seq of the newest `highlight` entry naming it, else null. */
+  highlighted: number | null;
 }
 
 /**
- * The tiles, at most `max`: kept paths first (newest production first,
- * then kept paths no longer in the window in the order they were kept,
- * newest kept first), then the rest newest first. Each path once — the
- * newest episode that produced it wins.
+ * The tiles, at most `max`: the newest highlight, then kept paths (newest
+ * production first, then kept paths no longer in the window in the order
+ * they were kept, newest kept first), then the rest newest first. A path is
+ * a tile when an episode showed it, an agent highlighted it, or the viewer
+ * kept it. Each path once — the newest entry that showed (or, for a kept
+ * path, produced) it wins.
  */
 export function deriveOutputs(
   entries: readonly TimelineEntry[],
@@ -67,20 +80,34 @@ export function deriveOutputs(
   const newest = [...entries].sort((a, b) => b.seq - a.seq);
   /** Path → the caption it was shown with, newest episode first. */
   const shownAs = new Map<string, string | null>();
+  /** Path → the seq of the newest highlight naming it. */
+  const highlightedAt = new Map<string, number>();
   for (const e of newest) {
-    for (const x of e.evidence?.shown ?? []) {
+    for (const x of shownBy(e)) {
       if (typeof x?.path !== "string" || shownAs.has(x.path)) continue;
       shownAs.set(x.path, typeof x.caption === "string" && x.caption !== "" ? x.caption : null);
     }
+    // A highlight the viewer removed stays removed, even when a later turn
+    // shows the file again.
+    const h = e.kind === "highlight" ? e.highlight?.path : undefined;
+    if (typeof h === "string" && !highlightedAt.has(h) && !(e.ts <= (removedAt.get(h) ?? -Infinity))) {
+      highlightedAt.set(h, e.seq);
+    }
   }
-  const shownOf = (p: string): { shown: boolean; caption: string | null } => ({
+  const shownOf = (p: string): { shown: boolean; caption: string | null; highlighted: number | null } => ({
     shown: shownAs.has(p),
     caption: shownAs.get(p) ?? null,
+    highlighted: highlightedAt.get(p) ?? null,
   });
   for (const e of newest) {
-    const outs = e.evidence?.outputs;
-    if (outs === undefined) continue;
-    for (const p of outs) {
+    // What this entry showed (an episode's embeds in order, or a
+    // highlight's file), then what it produced that the viewer kept (a pin
+    // outlives the rule that put it there).
+    const paths = [
+      ...shownBy(e).map((x) => x?.path),
+      ...(e.evidence?.outputs ?? []).filter((p) => kept.has(p)),
+    ];
+    for (const p of paths) {
       if (typeof p !== "string" || p === "" || seen.has(p)) continue;
       // Newest first: the first sighting is the newest version. Seen and
       // removed unless it is newer than the removal.
@@ -108,29 +135,48 @@ export function deriveOutputs(
     .filter((p, i, all) => all.indexOf(p) === i && !seen.has(p) && !removedAt.has(p))
     .map((p) => ({ path: p, seq: null, ts: null, sid: null, name: null, kept: true, ...shownOf(p) }));
   const rest = all.filter((t) => !t.kept);
-  return [...keptInWindow, ...keptGone, ...rest].slice(0, max);
+  // The newest highlight leads the grid, so a cap never cuts it.
+  const lead = all.reduce<OutputTile | null>(
+    (best, t) => (t.highlighted !== null && (best === null || t.highlighted > (best.highlighted ?? -1)) ? t : best),
+    null,
+  );
+  const ordered = [...keptInWindow, ...keptGone, ...rest];
+  return (lead === null ? ordered : [lead, ...ordered.filter((t) => t !== lead)]).slice(0, max);
+}
+
+/** What an entry put in front of the user: an episode's embeds, or a
+ *  highlight's one file with its caption. */
+function shownBy(e: TimelineEntry): readonly { path?: unknown; caption?: unknown }[] {
+  if (e.kind === "highlight") return e.highlight !== undefined ? [e.highlight] : [];
+  return e.evidence?.shown ?? [];
 }
 
 /**
- * The headline: the picture the viewer most recently kept, else the newest
- * picture an agent showed in its answer, else the newest picture. Only a
- * picture can be the headline; none → null. "Newest" is the producing
- * episode's seq (a kept tile that rotated out has none and is oldest).
+ * The headline: the newest highlight still on the grid, whatever its kind;
+ * else the newest picture an agent showed, else the picture the viewer most
+ * recently kept. Without a highlight only a picture leads; none → null.
+ * "Newest" is the entry's seq.
  */
 export function pickHeadline(
   tiles: readonly OutputTile[],
   keep: readonly string[],
   isPicture: (path: string) => boolean,
 ): OutputTile | null {
+  const highlight = tiles
+    .filter((t) => t.highlighted !== null)
+    .reduce<OutputTile | null>((best, t) => (best === null || (t.highlighted ?? -1) > (best.highlighted ?? -1) ? t : best), null);
+  if (highlight !== null) return highlight;
   const pictures = tiles.filter((t) => isPicture(t.path));
   if (pictures.length === 0) return null;
+  const shown = pictures
+    .filter((t) => t.shown && t.seq !== null)
+    .reduce<OutputTile | null>((best, t) => (best === null || (t.seq ?? -1) > (best.seq ?? -1) ? t : best), null);
+  if (shown !== null) return shown;
   for (let i = keep.length - 1; i >= 0; i--) {
-    const kept = pictures.find((t) => t.path === keep[i]);
-    if (kept !== undefined) return kept;
+    const k = pictures.find((t) => t.path === keep[i]);
+    if (k !== undefined) return k;
   }
-  const newest = (list: OutputTile[]): OutputTile | null =>
-    list.reduce<OutputTile | null>((best, t) => (best === null || (t.seq ?? -1) > (best.seq ?? -1) ? t : best), null);
-  return newest(pictures.filter((t) => t.shown)) ?? newest(pictures);
+  return pictures[0];
 }
 
 /** The headline first; every other tile keeps its order. */

@@ -553,13 +553,10 @@ which the free plans still have. Once available, the host's account-specific cat
   context at start and resume and again after a compaction or a `/clear`, active plugins'
   SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
   (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. SessionStart sets
-  no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
-  one (Claude runs it as a subagent of its own), and a background subagent's can come after the
-  session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
+  no attention state: it fires for idle sessions. Measured on a Claude terminal: the hook took
   158 ms at a first start (beside Claude's own startup work), 20 ms at `/compact`, about 10 ms
   warm, and showed no error in the terminal. The session's files live in a private runtime folder
-  (`agents::ensure_agents_dir`) and are removed when the session ends (`recents::retire`); a view
-  switch keeps them.
+  (`agents::ensure_agents_dir`).
 - **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
   statusLine command receives JSON that names the conversation (`conversation_id`, empty until
   the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`
@@ -661,11 +658,11 @@ which the free plans still have. Once available, the host's account-specific cat
   a chip on the markdown toolbar.
 - **How it's used.** For sessions with Chimaera MCP integration (all five chat providers, Claude terminals
   and eligible Codex terminals), the chimaera MCP server's
-  `initialize` instructions carry a short documents paragraph (embed and link by relative path, run `check_document`, cite files workspace-relative), `document_guide` (no args)
+  `initialize` instructions carry a short documents paragraph (embed and link by relative path, run `check_document`, cite files workspace-relative; a result embedded in a reply also shows on the workspace dashboard), `document_guide` (no args)
   returns the full guide, and `check_document {path}` returns a readable report (a relative path
   resolves against the session's cwd, then its workspace root). Both are read-only and
   pre-approved for native Claude/Codex sessions (`mcp::ALWAYS_ALLOWED_TOOLS`, beside `notify`,
-  `open_browser`, `update_plan` and `open_items`); ACP providers retain their native approval behavior. In the preview, a quiet
+  `highlight_result`, `open_browser`, `update_plan` and `open_items`); ACP providers retain their native approval behavior. In the preview, a quiet
   **"N issues"** chip appears on the markdown toolbar when the document has errors or warnings
   (red with any error, amber otherwise; notes only appear in its popover); clicking an issue
   reveals its line in reading, live or source. For agents launched **outside** Chimaera,

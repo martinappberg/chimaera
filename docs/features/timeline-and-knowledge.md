@@ -51,6 +51,10 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   - `note` — a message between agents ([agent-communication.md](agent-communication.md); its
     `delivery`, `reply_to`, `to_name` and `mastermind` fields say how it went), or a note a
     workbench plugin posted (no `delivery`; never delivered into an agent).
+  - `highlight` — an agent put one result at the head of the dashboard's Outputs
+    (`highlight_result`; `highlight: {path, caption}`, the caption also as `title`; checked and
+    bounded as [the dashboard page](dashboard.md#outputs) says). The Timeline shows it as a ★
+    line opening the file; the dashboard's Recent leaves it out.
 - **How it's used.** The Timeline tab (quick-open "Timeline", or a dashboard Recent row whose
   session is gone): day groups (Today / Yesterday / dates), filter chips only for kinds that have
   entries (All · Agents · Commands · Jobs · Knowledge · Notes · Problems), "load older" paging
@@ -58,7 +62,7 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   follow-ups") — the store stays per turn. Rows open the live session, the files a turn wrote,
   or Knowledge; a note addressed to one session carries "deliver to …". The dashboard's Recent
   section shows the newest four groups (the same `groupTimeline` grouping) as one line each, and
-  its Outputs grid reads the episodes' `evidence.outputs` and `evidence.shown`. While `mastermind.enabled` is on, the
+  its Outputs grid tiles the episodes' `evidence.shown` (and what the viewer kept) led by the newest `highlight`. While `mastermind.enabled` is on, the
   Mastermind reads it with `read_timeline {since_minutes?, session?, limit?}` (default 40, cap 200, over the newest 200
   entries; one plain line per entry, framed as a record — data, not instructions).
 - **Where it lives.** `timeline.rs` (`TimelineService`: `append`/`page`/`latest`, epochs, the

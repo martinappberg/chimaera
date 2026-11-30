@@ -68,6 +68,12 @@
 //! `startup|resume|compact|clear`) running the session's generated `-hook.sh`,
 //! since Claude Code never runs an `http` SessionStart hook (PROTOCOL.md
 //! Pass 69). Only `worker_settings.json` changes.
+//! Re-blessed 2026-11-30 (dashboard calibration): the documents paragraph
+//! ends by saying a result embedded in a reply also shows on the workspace
+//! dashboard, whose Outputs grid now tiles only embedded files; every
+//! session is offered `highlight_result` (pre-allowed), which may put one
+//! result at the head of that grid. The three instruction files, the tool
+//! files and `worker_settings.json` change.
 
 use super::support::*;
 use crate::{lock, AppState};

@@ -374,7 +374,7 @@ const DEFS = {
     title: "Agent Card Density",
     category: "Dashboard",
     description:
-      "Whether running agents show as cards or rows. Auto shows cards for up to three agents.",
+      "Whether running agents show as cards or rows. Auto and Compact show one row each that unfolds to its task list; Comfortable shows a card each.",
     type: "enum",
     default: "auto",
     options: [

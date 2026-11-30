@@ -124,6 +124,9 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// harmless where it isn't listed. `open_items` likewise only draws the
 /// chat's Open card (a journaled level-set the user reads; the agent never
 /// waits on it), so a prompt per call would make a note into a question.
+/// `highlight_result` only picks which of the workspace's own files the
+/// dashboard shows first (the user removes it with one click), so it needs
+/// no prompt either.
 ///
 /// The agent browser's read tools (`snapshot`, `screenshot`, `inspect`,
 /// `source`, `console`, `network`, `wait`, and `pages`, the list) only read; `show` hands the
@@ -132,8 +135,9 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// it can navigate or reload a pane the user shared, logged in. It and the
 /// act tools (`click`, `type`, `press`, `scroll`, `select`, `eval`) follow
 /// the user's permission mode: a click can run a notebook cell.
-pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 16] = [
+pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 17] = [
     "notify",
+    "highlight_result",
     "document_guide",
     "check_document",
     "open_browser",
@@ -189,14 +193,18 @@ instructions.";
 /// and for citing files in a reply, which no chimaera tool sees.
 /// `document_guide` carries the dialect; the check's scope matches
 /// `check_document`'s description (a project's own markdown — an AGENTS.md,
-/// a changelog, a vault with wikilinks — keeps its own conventions).
+/// a changelog, a vault with wikilinks — keeps its own conventions). The
+/// last clause is how a result reaches the dashboard's Outputs grid: it
+/// tiles only what an answer embedded (`evidence.shown`), never every file a
+/// turn wrote.
 const DOCUMENTS_INSTRUCTIONS: &str = "\n\n\
 Documents for the user to read (a report, notes, a README): write portable \
 markdown (document_guide has the rules), embed files as \
 `![alt text](relative/path)` and link with relative paths, never absolute \
 local ones; run check_document on one you wrote before you reply. In replies, \
 cite files workspace-relative as `path:line`, `path#L10-L20` or a relative \
-markdown link.";
+markdown link; a result you embed in a reply also shows on the workspace \
+dashboard.";
 
 /// The plan paragraph: the workbench draws one plan card beside a CHAT from
 /// the agent's plan level-set — a Claude chat through chimaera's own
@@ -713,6 +721,7 @@ fn tool_defs(
 ) -> Value {
     let mut tools = base_tool_defs();
     tools.push(notify_tool_def());
+    tools.push(highlight_tool_def());
     tools.push(open_browser_tool_def());
     tools.extend(crate::agent_browser::tools::tool_defs());
     if plan_tool {
@@ -782,6 +791,12 @@ fn tool_annotations(name: &str) -> Option<Value> {
         // A whole-list level-set: a repeat of the same list changes nothing
         // (it journals nothing and keeps every stamp).
         "open_items" => Some(json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+        })),
+        // A repeat of the workspace's newest highlight changes nothing.
+        "highlight_result" => Some(json!({
             "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -982,6 +997,153 @@ fn notify(state: &AppState, agent_id: &str, args: &Value) -> Value {
         Ok(text) => tool_text(text),
         Err(text) => tool_error(text),
     }
+}
+
+/// The `highlight_result` tool def (every session). Worded as permission,
+/// and only here: the dashboard's Outputs grid tiles what an answer embeds,
+/// and a highlight is the rare result an agent judges worth leading it —
+/// the user asked not to steer agents into producing outputs (2026-11-30),
+/// so no instruction paragraph mentions it.
+fn highlight_tool_def() -> Value {
+    json!({
+        "name": "highlight_result",
+        "description": "When a result is worth the user's attention — a key figure or \
+                        finding — you may put it on the workspace dashboard, where it leads \
+                        the results the user sees first. One file in this workspace that a \
+                        person views (a figure, report, PDF, table, notebook or document), \
+                        with a one-line caption saying what it shows. The newest highlight \
+                        leads; the user can remove it.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["path", "caption"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The file: relative to your working directory, or absolute.",
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "One line saying what the result shows (at most 120 characters).",
+                },
+            },
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Highlights one session may place per [`HIGHLIGHT_WINDOW_MS`]: the lead
+/// tile is for the rare result, and each one is a Timeline entry.
+const HIGHLIGHTS_PER_WINDOW: usize = 6;
+const HIGHLIGHT_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// The path check's budget: a stat on a hung network mount never returns.
+const HIGHLIGHT_STAT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Per session, the stamps of its recent highlights (pruned on every call,
+/// so only sessions with one inside the window stay).
+static HIGHLIGHTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<u64>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// `highlight_result`: check the file as an output is checked
+/// (`episodes::place_highlight`, off the reactor within a budget), then
+/// append a `highlight` Timeline entry naming it with the caption. The
+/// dashboard resolves the path when it draws, so a file deleted later just
+/// leaves the grid. A repeat of the workspace's newest highlight appends
+/// nothing.
+async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -> Value {
+    use crate::timeline::{Entry, Kind, Shown};
+    let Some(raw) = args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .filter(|p| !p.trim().is_empty())
+    else {
+        return tool_error("missing required argument: path".to_string());
+    };
+    if mastermind_of(state, agent_id) {
+        return tool_error(
+            "the Mastermind watches the workspace; it doesn't put results on its dashboard"
+                .to_string(),
+        );
+    }
+    let Some(workspace) = workspace_of(state, agent_id) else {
+        return tool_error("this session has no workspace".to_string());
+    };
+    let caption_raw = args.get("caption").and_then(|c| c.as_str()).unwrap_or("");
+    let root = workspace.root.clone();
+    let cwd = session_cwd(state, agent_id).unwrap_or_else(|| root.clone());
+    let written = raw.to_string();
+    let placed = tokio::time::timeout(
+        HIGHLIGHT_STAT_BUDGET,
+        tokio::task::spawn_blocking(move || {
+            crate::episodes::place_highlight(&written, &root, &cwd)
+        }),
+    )
+    .await;
+    let path = match placed {
+        Ok(Ok(Ok(path))) => path,
+        Ok(Ok(Err(why))) => return tool_error(why),
+        _ => return tool_error(format!("couldn't check {raw} in time; try again")),
+    };
+    let Some(caption) = crate::episodes::clean_caption(Some(caption_raw), &path) else {
+        return tool_error(
+            "caption: one line saying what the result shows (not only the file's name)".to_string(),
+        );
+    };
+    let newest = state
+        .timeline
+        .in_memory(&workspace.id)
+        .await
+        .into_iter()
+        .find(|e| e.kind == Kind::Highlight)
+        .and_then(|e| e.highlight.clone());
+    if newest
+        .as_ref()
+        .is_some_and(|h| h.path == path && h.caption.as_deref() == Some(caption.as_str()))
+    {
+        return tool_text(format!("{path} already leads the workspace dashboard."));
+    }
+    let now = crate::timeline::now_ms();
+    {
+        let mut recent = crate::lock(&HIGHLIGHTS);
+        recent.retain(|_, stamps| {
+            stamps.retain(|t| now.saturating_sub(*t) < HIGHLIGHT_WINDOW_MS);
+            !stamps.is_empty()
+        });
+        let mine = recent.entry(agent_id.to_string()).or_default();
+        if mine.len() >= HIGHLIGHTS_PER_WINDOW {
+            return tool_error(
+                "you've highlighted several results in the last hour; the dashboard keeps \
+                 the newest one leading"
+                    .to_string(),
+            );
+        }
+        mine.push(now);
+    }
+    let (agent, ui) = (
+        crate::lock(&state.agents)
+            .get(agent_id)
+            .map(|r| r.kind.as_str().to_string()),
+        if state.chat.get(agent_id).is_some() {
+            "chat"
+        } else {
+            "term"
+        },
+    );
+    let mut entry = Entry::new(Kind::Highlight);
+    entry.sid = Some(agent_id.to_string());
+    entry.name = crate::session_view::display_name_now(state, agent_id);
+    entry.agent = agent;
+    entry.ui = Some(ui.to_string());
+    // A client that predates the kind still shows its caption.
+    entry.title = Some(caption.clone());
+    entry.highlight = Some(Shown {
+        path: path.clone(),
+        caption: Some(caption),
+    });
+    state.timeline.append(&workspace.id, entry).await;
+    tool_text(format!(
+        "{path} now leads the workspace dashboard's results. The user can remove it."
+    ))
 }
 
 /// The `update_plan` tool def (Claude and Antigravity chats — `plan_tool_for`):
@@ -1916,6 +2078,7 @@ async fn tools_call(
         "document_guide" => Ok(tool_text(crate::agent_docs::GUIDE.to_string())),
         "check_document" => Ok(check_document(state, agent_id, &args).await),
         "notify" => Ok(notify(state, agent_id, &args)),
+        "highlight_result" => Ok(highlight_result(state, agent_id, &args).await),
         "update_plan" => Ok(update_plan(state, agent_id, &args)),
         "open_items" => Ok(open_items(state, agent_id, &args)),
         "open_browser" => Ok(open_browser(state, agent_id, &args).await),
@@ -2559,6 +2722,14 @@ fn render_timeline_entry(e: &crate::timeline::Entry, now: u64) -> String {
                 n.text.replace('\n', " ")
             ),
             None => format!("- [{ago} ago] note"),
+        },
+        Kind::Highlight => match &e.highlight {
+            Some(h) => format!(
+                "- [{ago} ago] {who} ({sid}) highlighted {} on the dashboard: \"{}\"",
+                h.path,
+                h.caption.as_deref().unwrap_or("")
+            ),
+            None => format!("- [{ago} ago] {who} ({sid}) highlighted a result"),
         },
         Kind::Unknown => format!("- [{ago} ago] (an entry this daemon version can't render)"),
     }

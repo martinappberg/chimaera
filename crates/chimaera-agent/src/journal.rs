@@ -1217,6 +1217,10 @@ mod tests {
                 total: 1,
                 current: Some("Step".into()),
                 next: None,
+                steps: vec![crate::PlanStep {
+                    text: "Step".into(),
+                    status: PlanStatus::InProgress,
+                }],
             })
         );
         assert_eq!(reopened.open_items, vec![item]);

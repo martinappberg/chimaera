@@ -229,7 +229,6 @@ pub(crate) async fn spawn_session(
                     Ok(path) => Some(path),
                     Err(err) => {
                         tracing::error!(%err, "failed to write agent mcp config");
-                        crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
                         return Err(SpawnFailure::Internal(err));
                     }
                 }
@@ -360,8 +359,6 @@ pub(crate) async fn spawn_session(
         }
         Err(err) => {
             crate::lock(&state.agents).remove(&id);
-            // A session that never started takes its files too.
-            crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
             tracing::error!(%err, "failed to spawn session");
             Err(SpawnFailure::Internal(err))
         }

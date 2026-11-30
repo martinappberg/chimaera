@@ -39,7 +39,7 @@ async fn mcp_handshake_auth_and_tool_listing() {
     assert_eq!(status, StatusCode::ACCEPTED);
 
     // tools/list names the three linked-terminal tools, the two document
-    // tools, notify, open_browser, the agent browser's sixteen, and agent
+    // tools, notify, highlight_result, open_browser, the agent browser's sixteen, and agent
     // communication's four — and no update_plan for a terminal session.
     let (status, out) = mcp_post(
         &state,
@@ -64,6 +64,7 @@ async fn mcp_handshake_auth_and_tool_listing() {
             "document_guide",
             "check_document",
             "notify",
+            "highlight_result",
             "open_browser",
             "browser_navigate",
             "browser_snapshot",
@@ -705,7 +706,10 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     };
     assert_eq!(
         row["plan"],
-        serde_json::json!({"done": 1, "total": 2, "current": "Fit"})
+        serde_json::json!({"done": 1, "total": 2, "current": "Fit", "steps": [
+            {"text": "Load", "status": "done"},
+            {"text": "Fit", "status": "in_progress"},
+        ]})
     );
     assert_eq!(row["open_items"].as_array().unwrap().len(), 2);
     assert_eq!(row["open_items"][0]["pick"], "scVI");
@@ -884,4 +888,142 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     .await;
     assert!(is_error && text.contains("terminal session"), "{text}");
     state.sessions.kill(&tui).ok();
+}
+
+/// `highlight_result`: offered to every session, pre-allowed, checked as an
+/// output is (a viewable file under the workspace or the session's folder,
+/// outside hidden folders), written as a `highlight` Timeline entry; a
+/// repeat of the newest is a no-op and a session gets a handful an hour.
+#[tokio::test]
+async fn highlight_result_names_one_checked_file_on_the_timeline() {
+    let state = test_state();
+    let root = test_dir("mcp-highlight-ws");
+    std::fs::create_dir_all(root.join("figs")).unwrap();
+    std::fs::create_dir_all(root.join(".venv")).unwrap();
+    std::fs::write(root.join("figs/plot.png"), b"png").unwrap();
+    std::fs::write(root.join("figs/other.png"), b"png").unwrap();
+    std::fs::write(root.join("a.py"), b"print(1)").unwrap();
+    std::fs::write(root.join(".venv/x.png"), b"png").unwrap();
+    let elsewhere = test_dir("mcp-highlight-elsewhere");
+    std::fs::write(elsewhere.join("far.png"), b"png").unwrap();
+    let (status, ws) = request(
+        &state,
+        Method::POST,
+        "/api/v1/workspaces",
+        Some(serde_json::json!({"root": root.to_string_lossy()})),
+    )
+    .await;
+    assert!(status.is_success(), "{ws}");
+    let ws = ws["id"].as_str().unwrap().to_string();
+    let sid = inject_agent(&state, "hl-key");
+    crate::lock(&state.session_workspaces).insert(sid.clone(), ws.clone());
+
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        "hl-key",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let tool = out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "highlight_result")
+        .cloned()
+        .unwrap_or_else(|| panic!("no highlight_result: {out}"));
+    assert_eq!(
+        tool["annotations"],
+        serde_json::json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true})
+    );
+    assert!(crate::mcp::ALWAYS_ALLOWED_TOOLS.contains(&"highlight_result"));
+    // Permission, never an instruction: the opening says nothing of it.
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        "hl-key",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
+    let text = out["result"]["instructions"].as_str().unwrap();
+    assert!(!text.contains("highlight"), "{text}");
+
+    let abs = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let call = |path: String, caption: &str| {
+        let state = state.clone();
+        let sid = sid.clone();
+        let caption = caption.to_string();
+        async move {
+            mcp_tool_call(
+                &state,
+                &sid,
+                "hl-key",
+                "highlight_result",
+                serde_json::json!({"path": path, "caption": caption}),
+            )
+            .await
+        }
+    };
+    let refusals = [
+        (abs("a.py"), "Fit", "isn't a file a person views"),
+        (abs(".venv/x.png"), "Fit", "isn't in this workspace's files"),
+        (abs("figs/missing.png"), "Fit", "no file at"),
+        (
+            elsewhere.join("far.png").to_string_lossy().into_owned(),
+            "Fit",
+            "isn't in this workspace's files",
+        ),
+        (abs("figs/plot.png"), "plot.png", "caption"),
+        (abs("figs/plot.png"), "   ", "caption"),
+    ];
+    for (path, caption, said) in refusals {
+        let (is_error, text) = call(path.clone(), caption).await;
+        assert!(is_error && text.contains(said), "{path}: {text}");
+    }
+    let highlights = |state: &Arc<crate::AppState>| {
+        let state = state.clone();
+        let ws = ws.clone();
+        async move {
+            state
+                .timeline
+                .in_memory(&ws)
+                .await
+                .into_iter()
+                .filter(|e| e.kind == crate::timeline::Kind::Highlight)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(highlights(&state).await.is_empty());
+
+    let (is_error, text) = call(abs("figs/plot.png"), "  Loss falls\nafter warm-up ").await;
+    assert!(!is_error, "{text}");
+    let got = highlights(&state).await;
+    assert_eq!(got.len(), 1);
+    let h = got[0].highlight.clone().unwrap();
+    assert_eq!(h.path, "figs/plot.png");
+    assert_eq!(h.caption.as_deref(), Some("Loss falls after warm-up"));
+    assert_eq!(got[0].title.as_deref(), Some("Loss falls after warm-up"));
+    assert_eq!(got[0].sid.as_deref(), Some(sid.as_str()));
+    let wire = serde_json::to_value(&*got[0]).unwrap();
+    assert_eq!(wire["kind"], "highlight");
+    assert_eq!(
+        wire["highlight"],
+        serde_json::json!({"path": "figs/plot.png", "caption": "Loss falls after warm-up"})
+    );
+
+    // The same again appends nothing.
+    let (is_error, text) = call(abs("figs/../figs/plot.png"), "Loss falls after warm-up").await;
+    assert!(!is_error && text.contains("already leads"), "{text}");
+    assert_eq!(highlights(&state).await.len(), 1);
+
+    // A handful an hour: five more, then a refusal.
+    for i in 0..5 {
+        let (is_error, text) = call(abs("figs/other.png"), &format!("Take {i}")).await;
+        assert!(!is_error, "{text}");
+    }
+    let (is_error, text) = call(abs("figs/plot.png"), "One more").await;
+    assert!(is_error && text.contains("last hour"), "{text}");
+    assert_eq!(highlights(&state).await.len(), 6);
+    state.sessions.kill(&sid).ok();
 }

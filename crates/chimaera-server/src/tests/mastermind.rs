@@ -9,13 +9,14 @@ use crate::*;
 
 /// Every session's MCP tools (linked-terminal, document, notify, open_browser,
 /// the agent browser's).
-const BASE_TOOLS: [&str; 24] = [
+const BASE_TOOLS: [&str; 25] = [
     "list_terminals",
     "run_in_terminal",
     "read_terminal",
     "document_guide",
     "check_document",
     "notify",
+    "highlight_result",
     "open_browser",
     "browser_navigate",
     "browser_snapshot",
