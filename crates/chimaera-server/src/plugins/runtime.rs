@@ -384,12 +384,14 @@ fn guest_runtime() -> Option<&'static tokio::runtime::Runtime> {
 /// (`tokio::spawn` of a job or a package write, timers, sockets,
 /// `spawn_blocking`) is the daemon's, as before.
 ///
-/// A caller that goes away aborts the task (`AbortOnDrop`), which drops
-/// `fut`, and with it the instance it owns, at the guest's next yield or
-/// at the host function it awaits: the same as a dropped caller's own
-/// future, at most one `TICK` of guest CPU later. `Err` only when the task
-/// was cancelled without that, which a runtime never shut down does not
-/// do; a panic is the caller's again.
+/// A caller that goes away aborts the task (`AbortOnDrop`). Abort is not
+/// immediate: `fut`, and the instance it owns, is dropped at the guest's
+/// next yield (up to one `TICK` of guest CPU) or once the host function it
+/// is inside returns to an await, while the caller is already gone. So
+/// whatever must outlive the instance (the slot's lock) goes into `fut`
+/// with it (`in_slot`), never stays with the caller. `Err` only when the
+/// task was cancelled without that, which a runtime never shut down does
+/// not do; a panic is the caller's again.
 async fn on_guest_threads<F>(fut: F) -> Result<F::Output, String>
 where
     F: Future + Send + 'static,
@@ -697,6 +699,45 @@ pub(crate) fn instances_for_tests(m: &Manifest) -> usize {
     test_value(&INSTANCES, &format!("{}@{}", m.id, m.wasm.sha256)).unwrap_or(0)
 }
 
+/// Tests only: stores alive per `plugin@workspace` now, and the most there
+/// were at once.
+#[cfg(test)]
+static STORES: TestHook<(usize, usize)> = Mutex::new(Vec::new());
+
+/// Tests only: one store's place in `STORES`, left when the store drops.
+#[cfg(test)]
+struct StoreAlive(String);
+
+#[cfg(test)]
+impl StoreAlive {
+    fn enter(key: String) -> Self {
+        let mut stores = crate::lock(&STORES);
+        match stores.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, (now, peak))) => {
+                *now += 1;
+                *peak = (*peak).max(*now);
+            }
+            None => stores.push((key.clone(), (1, 1))),
+        }
+        StoreAlive(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoreAlive {
+    fn drop(&mut self) {
+        if let Some((_, (now, _))) = crate::lock(&STORES).iter_mut().find(|(k, _)| *k == self.0) {
+            *now -= 1;
+        }
+    }
+}
+
+/// Tests only: (alive now, most at once) of `plugin`'s stores in `ws`.
+#[cfg(test)]
+pub(crate) fn stores_for_tests(plugin: &str, ws: &str) -> (usize, usize) {
+    test_value(&STORES, &format!("{plugin}@{ws}")).unwrap_or((0, 0))
+}
+
 #[cfg(test)]
 fn count(hook: &TestHook<usize>, id: &str) {
     let mut hook = crate::lock(hook);
@@ -951,6 +992,8 @@ pub(crate) struct HostState {
     /// (`host_work`), read by the abandon timer while the call runs; reset
     /// by `begin`.
     extra_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    _alive: StoreAlive,
 }
 
 /// What the host knows about the call in flight. The host serves from this,
@@ -1006,6 +1049,8 @@ impl HostState {
             manifest: None,
             call: None,
             extra_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            _alive: StoreAlive::enter(format!("{plugin}@{workspace}")),
         }
     }
 
@@ -1197,10 +1242,45 @@ impl Default for InstanceBudget {
 }
 
 /// One (plugin, workspace)'s instance slot. `live` is None until first use
-/// and after a trap.
+/// and after a trap. Its guard is owned so it can ride with the guest's
+/// work to the guest threads (`in_slot`).
 struct Slot {
-    live: tokio::sync::Mutex<Option<Live>>,
+    live: Arc<tokio::sync::Mutex<Option<Live>>>,
     last_used: Mutex<Instant>,
+}
+
+type SlotGuard = tokio::sync::OwnedMutexGuard<Option<Live>>;
+
+/// `work` (which owns the store it runs) on the guest threads with the
+/// slot's guard held beside it, both handed back when it finishes. A caller
+/// that goes away aborts the task, which drops `work` and only then the
+/// guard (`Held`'s field order): the slot stays locked until the instance,
+/// its permit and its share of `GUEST_MEMORY_CAP` are gone, so the next
+/// call on it never runs beside a dying instance, as it never could when
+/// the call ran on the caller's own task.
+async fn in_slot<F>(slot: SlotGuard, work: F) -> Result<(F::Output, SlotGuard), String>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    struct Held<F> {
+        work: Pin<Box<F>>,
+        slot: SlotGuard,
+    }
+    // Built before the spawn, so even a task aborted before its first poll
+    // drops one value, whose fields go in declaration order: the store first.
+    let mut held = Held {
+        work: Box::pin(work),
+        slot,
+    };
+    on_guest_threads(async move {
+        let out = (&mut held.work).await;
+        let Held { work, slot } = held;
+        drop(work);
+        // The output before the guard, should the answer itself be dropped.
+        (out, slot)
+    })
+    .await
 }
 
 impl Slot {
@@ -1909,7 +1989,7 @@ impl PluginRuntime {
             }
         }
         let slot = Arc::new(Slot {
-            live: tokio::sync::Mutex::new(None),
+            live: Arc::new(tokio::sync::Mutex::new(None)),
             last_used: Mutex::new(Instant::now()),
         });
         slots.insert(key.clone(), slot.clone());
@@ -1998,7 +2078,7 @@ impl PluginRuntime {
             mastermind: session.is_some_and(|s| crate::mcp::mastermind_of(state, s)),
         };
         let slot = self.slot(&key)?;
-        let mut guard = slot.live.lock().await;
+        let mut guard = slot.live.clone().lock_owned().await;
         // An instance of another build (the plugin's `current` moved while
         // this slot lived) is never called again.
         if guard
@@ -2020,17 +2100,18 @@ impl PluginRuntime {
             // A component's start-up is guest code too. The permit rides
             // with the store, so an aborted start still counts until its
             // store is gone.
-            let made = on_guest_threads(async move {
+            let made = in_slot(guard, async move {
                 let made =
                     tokio::time::timeout(budget + HOST_GRACE, instantiate(&pre, &mut store)).await;
                 store.data_mut().end();
                 (store, permit, made)
             })
             .await;
-            let (store, permit, made) = match made {
+            let ((store, permit, made), back) = match made {
                 Ok(made) => made,
                 Err(why) => return Err(format!("{} did not start: {why}", m.name)),
             };
+            guard = back;
             match made {
                 Ok(Ok(plugin)) => {
                     *guard = Some(Live {
@@ -2056,11 +2137,12 @@ impl PluginRuntime {
         // Out of the slot for the call, back only when it finished: a
         // caller dropped mid-call (a hook claude stopped waiting for, a
         // closed window's request) drops the instance with it (its guest
-        // task is aborted), instead of leaving one wasmtime can't enter
-        // again to trap the next call.
+        // task is aborted, the slot held until the instance is gone),
+        // instead of leaving one wasmtime can't enter again to trap the
+        // next call.
         let mut live = guard.take().expect("instantiated above");
         let app = state.clone();
-        let ran = on_guest_threads(async move {
+        let ran = in_slot(guard, async move {
             live.store.data_mut().begin(&app, &cx, budget, kind);
             live.store.set_epoch_deadline(1);
             let extra_ms = live.store.data().extra_ms.clone();
@@ -2073,7 +2155,8 @@ impl PluginRuntime {
         slot.touch();
         // Cancelled under the call (never, short of a runtime shutdown): the
         // instance went with the task, and it is no fault of the plugin's.
-        let (live, outcome) = ran.map_err(|why| format!("{} did not answer: {why}", m.name))?;
+        let ((live, outcome), mut guard) =
+            ran.map_err(|why| format!("{} did not answer: {why}", m.name))?;
         let why = match outcome {
             Ok(Ok(reply)) => {
                 *guard = Some(live);

@@ -455,6 +455,9 @@ export class ThumbMarks {
   put(path: string, timeline: SlideTimeline | null): void {
     this.#marks.put(path, timeline);
     this.#write(path);
+    // An edit that adds the deck's first animation, or removes its last,
+    // offers or withdraws the rail now, not at the next read pass.
+    this.animated = this.#marks.animated;
   }
 
   /** A read pass (`DeckMarks.read`); true when slides are left. */

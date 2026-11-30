@@ -50,7 +50,8 @@ const EXEMPT_FILE = [
 const DATED_HEADING = /\(reviewed \d{4}-\d{2}-\d{2}\)\s*$/;
 
 // Backticked repo-rooted paths that are legitimately absent from the tree. Each entry
-// says why; add one only for a path that can never exist in a checkout.
+// says why and, when only one doc may cite it, which doc (`only`); add one only for
+// a path that can never exist in a checkout.
 const ALLOWED = new Map([
   // Claude Code's own runtime file in a user's project (durable cron jobs); not ours.
   ['.claude/scheduled_tasks.json', 'Claude Code runtime state in a user project'],
@@ -58,7 +59,7 @@ const ALLOWED = new Map([
   ['plugins/dist', 'removed build folder, named as what gets cleaned up'],
   ['plugins/cache', 'removed build folder, named as what gets cleaned up'],
   // chat-mode.md's example of how a bare name claims the shallowest match.
-  ['docs/notes.md', 'an example path in a user workspace'],
+  ['docs/notes.md', { why: 'an example path in a user workspace', only: 'docs/features/chat-mode.md' }],
 ]);
 
 const ROOTED = /^(crates|web-ui|scripts|docs|plugins|site|\.claude|\.codex|\.agents|\.github)\//;
@@ -166,7 +167,8 @@ for (const rel of mds) {
           .replace(/(::|#).*$/, '') // a symbol or an anchor after the path
           .replace(/:\d.*$/, '') // a line reference: rule (a) reports it
           .replace(/[,.;:)]+$/, '');
-        if (ALLOWED.has(tok.replace(/\/$/, ''))) continue;
+        const allowed = ALLOWED.get(tok.replace(/\/$/, ''));
+        if (allowed !== undefined && (typeof allowed === 'string' || allowed.only === rel)) continue;
         const glob = /[*?[{]/.test(tok);
         const bare = tok.replace(/\/$/, '');
         if (glob ? globMatches(tok) : exists(bare) || (SHORTHAND.test(bare) && shorthandHit(bare)))

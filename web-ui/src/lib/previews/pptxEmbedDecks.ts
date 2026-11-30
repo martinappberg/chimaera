@@ -34,6 +34,8 @@ export const EMBED_DECK_MAX_BYTES = 48 * 1024 * 1024;
 export const IDLE_MS = 20_000;
 /** Decks kept with nobody showing them. */
 export const IDLE_MAX = 2;
+/** Versions whose first sighting is remembered (a few dozen bytes each). */
+const SEEN_MAX = 256;
 
 /** A deck ready to draw slides from. */
 export interface HeldDeck {
@@ -60,7 +62,9 @@ export interface DeckLease {
 interface Entry {
   key: string;
   path: string;
-  /** When it was asked for first: the later of two versions is the newer. */
+  /** When this window first saw the version (`DeckPool.#bornOf`). The
+   *  token is a hash, not a time, so the order versions first appeared in
+   *  stands in for their age. */
   born: number;
   uses: number;
   ready: Promise<HeldDeck>;
@@ -105,6 +109,10 @@ export class DeckPool {
   readonly #idleMax: number;
   #tick = 0;
   #born = 0;
+  /** Each version's first sighting, kept after its deck is dropped so a
+   *  card that missed a change and asks for an older version again does
+   *  not rank it above the newer one. Oldest forgotten past `SEEN_MAX`. */
+  readonly #firstSeen = new Map<string, number>();
 
   constructor(load: DeckLoader = readDeck, idleMs = IDLE_MS, idleMax = IDLE_MAX) {
     this.#load = load;
@@ -132,7 +140,7 @@ export class DeckPool {
         size !== null && size > EMBED_DECK_MAX_BYTES
           ? Promise.reject<HeldDeck>(new DeckEmbedError("too large to draw here"))
           : this.#load(path, abort.signal, urls);
-      const made: Entry = { key, path, born: (this.#born += 1), uses: 0, ready, abort, urls, idle: null, idleSince: 0, loaded: false };
+      const made: Entry = { key, path, born: this.#bornOf(key), uses: 0, ready, abort, urls, idle: null, idleSince: 0, loaded: false };
       // A deck that failed is not kept: the next ask tries again (the file
       // may have been half-written). Whoever leased it has the rejection.
       ready.then(
@@ -178,6 +186,15 @@ export class DeckPool {
   /** Drop every deck nobody leases (a test's, and a low-memory hook's, reset). */
   clearIdle(): void {
     for (const e of [...this.#entries.values()]) if (e.uses === 0) this.#drop(e);
+  }
+
+  #bornOf(key: string): number {
+    const seen = this.#firstSeen.get(key);
+    if (seen !== undefined) return seen;
+    const born = (this.#born += 1);
+    this.#firstSeen.set(key, born);
+    if (this.#firstSeen.size > SEEN_MAX) this.#firstSeen.delete(this.#firstSeen.keys().next().value as string);
+    return born;
   }
 
   /** A newer version of the same file has been asked for: nothing will

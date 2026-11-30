@@ -400,7 +400,13 @@ export async function uploadChunked(
       /** Where the daemon is after this piece, once known. */
       let landed: number;
       if (res === null) {
-        // No answer. The piece may or may not have been committed: ask.
+        // No answer: the piece may have been too big for the link (a fast
+        // start or a remembered size on a link that has since slowed), and
+        // the same size would only time out again. Halve it and measure
+        // afresh; the next answered piece grows it back.
+        size = Math.max(CHUNK_MIN, Math.floor(size / 2));
+        linkMemory.delete(io);
+        // The piece may or may not have been committed: ask.
         const where = await standing(uploadId, offset);
         if (where.kind === "gone") return false;
         landed = where.offset;

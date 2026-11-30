@@ -1340,7 +1340,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
   loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
   and sanitizing, one read per deck, the click's landed state, nothing played, released when it
-  scrolls away or its chat has been parked 5 minutes; a deck version a newer write replaced is let
+  scrolls away or its chat has been parked 5 minutes (30 s for a deck over 16 MB); a deck version a newer write replaced is let
   go as soon as no slide shows it); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);

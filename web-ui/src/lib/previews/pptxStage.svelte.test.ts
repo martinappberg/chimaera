@@ -427,6 +427,14 @@ describe("ThumbMarks", () => {
     marks.put(slides[1].slidePath, timeline(1));
     expect(written).toEqual(["a", "b", "c", "d", "e", "b"]);
     expect(marks.of(slides[1].slidePath)?.clicks).toBe(1);
+    // Edits that remove the deck's last animations withdraw the rail at
+    // once, and one that adds an animation offers it at once.
+    marks.put(slides[1].slidePath, null);
+    expect(marks.animated).toBe(true);
+    marks.put(slides[3].slidePath, null);
+    expect(marks.animated).toBe(false);
+    marks.put(slides[4].slidePath, timeline(3));
+    expect(marks.animated).toBe(true);
     // A new version: every slide unread again.
     marks.reset(slides);
     expect(marks.of(slides[1].slidePath)).toBeNull();

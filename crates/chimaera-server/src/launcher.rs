@@ -507,10 +507,12 @@ pub(crate) const MISS_TTL: Duration = Duration::from_secs(90);
 /// shows, and each one was an interactive login shell (seconds on a slow
 /// rc) plus a `--version` per installed agent. Inside this window it serves
 /// the cache, which every read still validates by mtime, so an agent
-/// updated or removed in place shows at once; what waits up to a minute is
-/// only a new install or a changed PATH choice seen from the launcher, and
-/// a Retry (`verify`), Settings' Check (`check=true`), Extensions' re-check
-/// and a changed path setting (`forget_misses`) look at once. Under
+/// updated or removed in place shows at once. What waits up to a minute is
+/// only a new install or a changed PATH choice, on every catalog refresh:
+/// the launcher's, and Settings → Agents' on show, after a save, an
+/// uninstall or a sign-in. A Retry (`verify`), Settings' Check
+/// (`check=true`), Extensions' re-check and a changed path setting
+/// (`forget_misses`) look at once. Under
 /// `MISS_TTL`, so no miss is served longer than before.
 pub(crate) const CATALOG_REFRESH_EVERY: Duration = Duration::from_secs(60);
 

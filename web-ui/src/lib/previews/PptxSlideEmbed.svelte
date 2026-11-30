@@ -34,6 +34,12 @@
    *  cover moving between a chat and its deck or terminal while an agent
    *  works, short enough that a chat left parked doesn't hold a deck. */
   const PARKED_RELEASE_MS = 5 * 60_000;
+  /** A leased deck is not counted against the pool's idle cap, so each
+   *  parked chat showing another deck holds one parsed: past this size (or
+   *  of unknown size) a parked pane lets go after `PARKED_BIG_RELEASE_MS`,
+   *  so the decks held for minutes are small ones. */
+  const PARKED_BIG_BYTES = 16 * 1024 * 1024;
+  const PARKED_BIG_RELEASE_MS = 30_000;
   /** Drawn from this far outside the scroller's viewport… */
   const NEAR = "480px 0px";
   /** …and let go this far out: wide apart, so reading back and forth
@@ -102,7 +108,8 @@
       parked = false;
       return;
     }
-    const t = setTimeout(() => (parked = true), PARKED_RELEASE_MS);
+    const big = size === null || size > PARKED_BIG_BYTES;
+    const t = setTimeout(() => (parked = true), big ? PARKED_BIG_RELEASE_MS : PARKED_RELEASE_MS);
     return () => clearTimeout(t);
   });
 

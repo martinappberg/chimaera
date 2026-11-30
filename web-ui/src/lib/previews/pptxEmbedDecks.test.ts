@@ -131,6 +131,30 @@ describe("DeckPool", () => {
     expect(calls[0].signal.aborted).toBe(true);
   });
 
+  it("does not rank an older version asked for again above the newer one", async () => {
+    const { calls, load } = fakeLoader();
+    const pool = new DeckPool(load, 60_000, 2);
+    const v1 = pool.lease("/w/deck.pptx", "v1");
+    calls[0].done(held("one"));
+    await v1.ready;
+    const v2 = pool.lease("/w/deck.pptx", "v2");
+    calls[1].done(held("two"));
+    await v2.ready;
+    v1.release();
+    expect(pool.size).toBe(1); // v1 replaced: gone
+    // A card that missed the change asks for v1 again.
+    const stale = pool.lease("/w/deck.pptx", "v1");
+    calls[2].done(held("one again"));
+    await stale.ready;
+    // v2 is still the newer: going idle it waits, and v1 goes at once.
+    v2.release();
+    expect(pool.size).toBe(2);
+    stale.release();
+    expect(pool.size).toBe(1);
+    expect(calls[2].signal.aborted).toBe(true);
+    expect(calls[1].signal.aborted).toBe(false);
+  });
+
   it("stops a read at once when its last lease is handed back", () => {
     const { calls, load } = fakeLoader();
     const pool = new DeckPool(load, 1000, 2);
