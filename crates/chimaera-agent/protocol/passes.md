@@ -2176,3 +2176,15 @@ No new CLI behavior was probed: every shape below is one an earlier pass capture
 ### Gate (Pass 66)
 
 - Hermetic driver tests only (`chimaera_open_items_renders_no_row`, `chimaera_open_items_call_draws_no_row`, `chimaera_open_items_calls_draw_no_row`); the live smoke is the coordinator's call.
+
+## Pass 67 — 2026-11-29: open items record what a call settled (no CLI probed)
+
+No CLI behavior was probed: this changes the daemon's own event and tool.
+
+### Adopted
+
+- `AgentEvent::OpenItems` gains `closed` (additive, omitted when empty, at most 10): `{id, question, pick, because?, otherwise?, decided, raised_ms}`. The `open_items` tool takes a per-item `state: "decided"` (the agent went with `pick` itself; at most 5 a call, not counted toward the 5 open items, never kept in the standing list); a decided item is recorded `decided: true` with its `raised_ms` the standing item's when the id was open, else the call's time, and a standing id the call leaves out is recorded `decided: false` with its last text. `items` keeps its meaning for every fold and replay; `closed` is a record of that event only, and the fork / fresh-conversation reset journals none ([cross-agent.md › Open items](cross-agent.md#open-items)). A decided item restated in a later call (same id, question and pick) is recorded once; a standing item decided with its choice only keeps the reason the card showed.
+
+### Gate (Pass 67)
+
+- Hermetic: `mcp::tests::open_items_settle_into_the_closed_record`, `a_decided_item_needs_only_its_choice`, `the_open_items_sentence_fits_claude_codes_window`, `tests::mcp::open_items_journals_a_stamped_level_set_for_chats_only` (incl. a restated decision recorded once and an 11-item call refused), and the `open_items_closed` case of `tests/wire_contract.rs` (chat-events fixture).

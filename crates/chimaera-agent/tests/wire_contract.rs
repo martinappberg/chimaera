@@ -1789,6 +1789,43 @@ fn chat_events_fixture() {
                         updated_ms: 1_700_000_030_000,
                     },
                 ],
+                closed: Vec::new(),
+            },
+        ),
+        (
+            "open_items_closed",
+            "a call that settled items: one the agent decided itself, one it dropped",
+            AgentEvent::OpenItems {
+                items: vec![chimaera_agent::model::OpenItem {
+                    id: "min-genes".into(),
+                    question: "Minimum genes per cell?".into(),
+                    why: "It sets how many low-quality cells stay in.".into(),
+                    pick: "200".into(),
+                    because: "The usual floor for this chemistry.".into(),
+                    otherwise: None,
+                    raised_ms: 1_700_000_030_000,
+                    updated_ms: 1_700_000_030_000,
+                }],
+                closed: vec![
+                    chimaera_agent::model::ClosedItem {
+                        id: "batch-correction".into(),
+                        question: "Which batch correction?".into(),
+                        pick: "Harmony".into(),
+                        because: Some("It keeps the rare populations apart and runs on CPU in minutes.".into()),
+                        otherwise: Some("scVI mixes better, but needs a GPU job of about two hours.".into()),
+                        decided: true,
+                        raised_ms: 1_700_000_000_000,
+                    },
+                    chimaera_agent::model::ClosedItem {
+                        id: "doublets".into(),
+                        question: "Remove doublets first?".into(),
+                        pick: "Yes, with scDblFinder".into(),
+                        because: None,
+                        otherwise: None,
+                        decided: false,
+                        raised_ms: 1_700_000_010_000,
+                    },
+                ],
             },
         ),
     ];

@@ -507,7 +507,9 @@ async fn drain(state: Arc<AppState>, ws: String) {
                         .flatten()
                         .map(|start| (start, entry.ts));
                     if let Some(job) = outputs {
-                        evidence.outputs = confirm_outputs(&ws, job, window).await;
+                        let confirmed = confirm(&ws, job, window).await;
+                        evidence.outputs = confirmed.outputs;
+                        evidence.shown = confirmed.shown;
                     }
                 }
                 if catching_up {
@@ -591,6 +593,13 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
     let outputs = match (root.clone(), cwd) {
         (Some(root), Some(cwd)) if !draft.outputs.is_empty() => Some(OutputJob {
             candidates: draft.outputs.clone(),
+            // Only a chat turn's final answer is prose the agent wrote for
+            // the reader; a hooks turn has none to read.
+            embeds: if tier == "protocol" {
+                prose_embeds(&draft.text)
+            } else {
+                Vec::new()
+            },
             root,
             cwd,
         }),
@@ -628,6 +637,7 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
         tools: draft.tools,
         recorded: None,
         outputs: Vec::new(),
+        shown: Vec::new(),
     });
     let job = Job::Episode {
         sid: sid.to_string(),
@@ -1189,8 +1199,197 @@ fn normalized(path: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OutputJob {
     candidates: Vec<(String, bool)>,
+    /// The final answer's embeds, as written: (target, caption). Empty for
+    /// a hooks turn (no final prose to read).
+    embeds: Vec<(String, Option<String>)>,
     root: PathBuf,
     cwd: PathBuf,
+}
+
+/// What a turn produced, as an episode names it: its outputs, and the ones
+/// its final answer showed inline (`Evidence::shown`).
+#[derive(Debug, Default, PartialEq)]
+struct Confirmed {
+    outputs: Vec<String>,
+    shown: Vec<timeline::Shown>,
+}
+
+/// Fenced and inline code, where an embed is text, not a picture.
+fn without_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('`') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let fence = if tail.starts_with("```") { "```" } else { "`" };
+        let body = &tail[fence.len()..];
+        // An unclosed span is text (as markdown reads it); inline code
+        // ends at its line.
+        let close = if fence == "`" {
+            body.find(['`', '\n'])
+                .filter(|&j| body.as_bytes()[j] == b'`')
+        } else {
+            body.find(fence)
+        };
+        match close {
+            Some(j) => rest = &body[j + fence.len()..],
+            None => {
+                out.push_str(fence);
+                rest = body;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `%XX` escapes decoded (markdown lets a target percent-encode a space);
+/// the text as written when they do not decode to UTF-8.
+fn percent_decoded(target: &str) -> String {
+    let bytes = target.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| target.to_string())
+}
+
+/// The images the final answer embeds, as written, in order: markdown
+/// `![caption](target)` (a `<…>`-wrapped target may hold spaces; a bare one
+/// ends at whitespace, so a `"title"` after it is not part of it) and the
+/// wiki form `![[target]]` / `![[target|caption]]` on one line, the rules
+/// of the chat's `proseEmbedTargets` (`web-ui/src/lib/chat/artifacts.ts`)
+/// and the document parser's wiki embeds. Code spans are skipped; the
+/// target's `#fragment` comes off and its `%XX` escapes are decoded. At
+/// most [`OUTPUT_CANDIDATES_MAX`].
+pub(crate) fn prose_embeds(text: &str) -> Vec<(String, Option<String>)> {
+    let text = without_code(&scanned(text));
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let entry = |target: &str, caption: &str| {
+        let path = target.split('#').next().unwrap_or_default().trim();
+        if path.is_empty() || path.contains("://") || path.starts_with("//") {
+            return None;
+        }
+        let caption = caption.trim();
+        Some((
+            percent_decoded(path),
+            (!caption.is_empty()).then(|| caption.to_string()),
+        ))
+    };
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("![") {
+        let after = &rest[i + 2..];
+        if let Some(wiki) = after.strip_prefix('[') {
+            // `![[target|caption]]` on one line, holding no bracket. The
+            // search stops at the line's end, so unclosed `![[` cost no more
+            // than their own line (the text is capped at 8 KiB).
+            let line = &wiki[..wiki.find('\n').unwrap_or(wiki.len())];
+            let end = line.find("]]").filter(|&j| !line[..j].contains(['[', ']']));
+            if let Some(j) = end {
+                let inner = &wiki[..j];
+                let (target, caption) = inner.split_once('|').unwrap_or((inner, ""));
+                out.extend(entry(target, caption));
+                rest = &wiki[j + 2..];
+                continue;
+            }
+            rest = wiki;
+            continue;
+        }
+        // `![caption](target …)`: the caption holds no `]`.
+        let Some(j) = after.find(']') else {
+            break;
+        };
+        let caption = &after[..j];
+        let Some(link) = after[j + 1..].strip_prefix('(') else {
+            rest = &after[j + 1..];
+            continue;
+        };
+        let link = link.trim_start();
+        let target = if let Some(wrapped) = link.strip_prefix('<') {
+            wrapped.find('>').map(|k| &wrapped[..k])
+        } else {
+            let k = link
+                .find(|c: char| c.is_whitespace() || c == ')')
+                .unwrap_or(link.len());
+            Some(&link[..k])
+        };
+        if let Some(target) = target {
+            out.extend(entry(target, caption));
+        }
+        rest = link;
+        if out.len() >= OUTPUT_CANDIDATES_MAX {
+            break;
+        }
+    }
+    out.truncate(OUTPUT_CANDIDATES_MAX);
+    out
+}
+
+/// Caption cap (`Shown::caption`), in characters.
+const SHOWN_CAPTION_MAX: usize = 120;
+
+/// An embed's caption as the dashboard shows it: one line (whitespace
+/// folded), no control or invisible formatting characters, at most
+/// [`SHOWN_CAPTION_MAX`] characters (cut), and none when that leaves it
+/// empty or it only repeats the file's name.
+fn clean_caption(caption: Option<&str>, path: &str) -> Option<String> {
+    let caption = caption?;
+    let folded = caption
+        .chars()
+        .filter(|c| !crate::mcp::is_invisible_format(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cut: String = folded.chars().take(SHOWN_CAPTION_MAX).collect();
+    let cut = cut.trim_end().to_string();
+    let name = Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let lower = cut.to_lowercase();
+    (!cut.is_empty() && lower != name && lower != stem).then_some(cut)
+}
+
+/// The embeds that name a confirmed output, in order, deduped, at most
+/// [`timeline::OUTPUTS_MAX`]; `place` turns an embed's target into the
+/// output's name, or `None` when it is not one.
+fn shown_of(
+    embeds: &[(String, Option<String>)],
+    place: impl Fn(&str) -> Option<String>,
+) -> Vec<timeline::Shown> {
+    let mut out: Vec<timeline::Shown> = Vec::new();
+    for (target, caption) in embeds {
+        let Some(path) = place(target) else {
+            continue;
+        };
+        if out.iter().any(|s| s.path == path) {
+            continue;
+        }
+        out.push(timeline::Shown {
+            caption: clean_caption(caption.as_deref(), &path),
+            path,
+        });
+        if out.len() >= timeline::OUTPUTS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether a workspace-relative path lies under a folder no person browses
@@ -1301,8 +1500,10 @@ impl Drop for InFlight {
 
 /// The edit-tool files alone, checked lexically: what an episode lists
 /// when nothing may be stat'ed (no window, a backlog, a batch still out).
-fn lexical_edits(job: &OutputJob) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn lexical_edits(job: &OutputJob) -> Confirmed {
+    let home = home_dir();
+    let cwd = cwd_base(&job.root, &job.cwd, home.as_deref());
+    let mut kept: Vec<(PathBuf, String)> = Vec::new();
     for (written, edit) in &job.candidates {
         if !edit {
             continue;
@@ -1310,16 +1511,22 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
         let Some(abs) = candidate_path(written, &job.cwd) else {
             continue;
         };
-        let home = home_dir();
-        let cwd = cwd_base(&job.root, &job.cwd, home.as_deref());
         let Some(rel) = place_output(&abs, &job.root, cwd) else {
             continue;
         };
-        if !out.contains(&rel) {
-            out.push(rel);
+        if !kept.iter().any(|(_, r)| *r == rel) {
+            kept.push((abs, rel));
         }
     }
-    out
+    kept.truncate(timeline::OUTPUTS_MAX);
+    let shown = shown_of(&job.embeds, |target| {
+        let abs = candidate_path(target, &job.cwd)?;
+        kept.iter().find(|(a, _)| *a == abs).map(|(_, r)| r.clone())
+    });
+    Confirmed {
+        outputs: kept.into_iter().map(|(_, r)| r).collect(),
+        shown,
+    }
 }
 
 /// The blocking batch: the root and the session folder resolved to their
@@ -1329,13 +1536,12 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
 /// the real cwd (a symlink out of both is neither listed nor confirmed),
 /// placed by [`place_output`], and — for a mention — modified inside
 /// `(start, end)`.
-fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
+fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
     let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
     let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut out = Vec::new();
+    let mut kept: Vec<(PathBuf, String)> = Vec::new();
     for (written, edit) in &job.candidates {
         let Some(abs) = candidate_path(written, &real_cwd) else {
             continue;
@@ -1365,14 +1571,25 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
                 continue;
             }
         }
-        if seen.insert(real.clone()) {
-            out.push(rel);
-            if out.len() >= timeline::OUTPUTS_MAX {
+        if !kept.iter().any(|(r, _)| *r == real) {
+            kept.push((real, rel));
+            if kept.len() >= timeline::OUTPUTS_MAX {
                 break;
             }
         }
     }
-    out
+    // An embed names an output when its target, resolved as a mention is,
+    // is one of the files just confirmed (the same real path).
+    let shown = shown_of(&job.embeds, |target| {
+        let real = std::fs::canonicalize(candidate_path(target, &real_cwd)?).ok()?;
+        kept.iter()
+            .find(|(r, _)| *r == real)
+            .map(|(_, rel)| rel.clone())
+    });
+    Confirmed {
+        outputs: kept.into_iter().map(|(_, rel)| rel).collect(),
+        shown,
+    }
 }
 
 /// The first [`timeline::OUTPUTS_MAX`] outputs, in the turn's order. With
@@ -1380,12 +1597,8 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
 /// a budget ([`stat_outputs`]); without one, past the budget, or while the
 /// workspace's previous batch is still out, the edit tools' files alone,
 /// checked lexically ([`lexical_edits`]).
-async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Vec<String> {
-    let fallback = |job: &OutputJob| {
-        let mut edits = lexical_edits(job);
-        edits.truncate(timeline::OUTPUTS_MAX);
-        edits
-    };
+async fn confirm(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Confirmed {
+    let fallback = lexical_edits;
     let Some((start, end)) = window else {
         return fallback(&job);
     };
@@ -1411,6 +1624,12 @@ async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -
             fallback(&job)
         }
     }
+}
+
+/// [`confirm`]'s outputs alone (tests).
+#[cfg(test)]
+async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Vec<String> {
+    confirm(ws, job, window).await.outputs
 }
 
 fn relative_to(root: Option<&Path>, path: &str) -> String {
@@ -1583,6 +1802,7 @@ mod tests {
 
     fn job(root: &Path, cwd: &Path, candidates: &[(&str, bool)]) -> OutputJob {
         OutputJob {
+            embeds: Vec::new(),
             candidates: candidates
                 .iter()
                 .map(|(p, e)| (p.to_string(), *e))
@@ -1720,7 +1940,9 @@ mod tests {
         .await;
         assert_eq!(out, ["wt/fig.png"]);
         // Lexically too (the no-stat fallback): machine folders stay out.
-        assert!(lexical_edits(&job(&real_root, &real_root, &candidates)).is_empty());
+        assert!(lexical_edits(&job(&real_root, &real_root, &candidates))
+            .outputs
+            .is_empty());
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1766,11 +1988,11 @@ mod tests {
         // Lexically too, for an edit file in each.
         let edit = [("figs/a.png", true), (".venv/x.png", true)];
         assert_eq!(
-            lexical_edits(&job(&root, &inner, &edit)),
+            lexical_edits(&job(&root, &inner, &edit)).outputs,
             [".claude/worktrees/feat/figs/a.png"]
         );
         assert_eq!(
-            lexical_edits(&job(&root, &outer, &edit)),
+            lexical_edits(&job(&root, &outer, &edit)).outputs,
             [outer.join("figs/a.png").to_string_lossy().into_owned()]
         );
         // A chat at the root does not list what lies in its `.claude`.
@@ -1827,6 +2049,130 @@ mod tests {
         );
     }
 
+    /// Both embed forms, as the chat reads them: a title and a fragment come
+    /// off, a `<…>` target keeps its spaces, `%20` decodes, code spans and
+    /// URLs are not embeds.
+    #[test]
+    fn prose_embeds_read_markdown_and_wiki_forms() {
+        let text = "Here it is:\n\n![UMAP after Harmony](figs/umap.png \"the title\")\n\
+                    and ![](<my plots/a b.png>), page two ![p](report.pdf#page=2),\n\
+                    ![[figs/wiki.png|From the vault]] ![[figs/bare.png]] ![](figs/my%20plot.png)\n\
+                    not `![c](figs/code.png)` nor\n```\n![f](figs/fenced.png)\n```\n\
+                    ![remote](https://example.org/x.png) ![no link] [x](y.png)";
+        let got = prose_embeds(text);
+        let want: Vec<(String, Option<String>)> = [
+            ("figs/umap.png", Some("UMAP after Harmony")),
+            ("my plots/a b.png", None),
+            ("report.pdf", Some("p")),
+            ("figs/wiki.png", Some("From the vault")),
+            ("figs/bare.png", None),
+            ("figs/my plot.png", None),
+        ]
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.map(str::to_string)))
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    /// A caption is one clean line of at most 120 characters, and none when
+    /// it is empty or only the file's name.
+    #[test]
+    fn shown_captions_are_cleaned_and_cut() {
+        let path = "figs/umap.png";
+        assert_eq!(
+            clean_caption(Some("  UMAP\nafter\t\tHarmony\u{7}\u{202E} "), path).as_deref(),
+            Some("UMAP after Harmony")
+        );
+        let long = "word ".repeat(40);
+        let cut = clean_caption(Some(&long), path).unwrap();
+        assert!(
+            cut.chars().count() <= 120 && cut.starts_with("word word"),
+            "{cut}"
+        );
+        for repeat in ["umap.png", "UMAP", "  ", "\u{200B}"] {
+            assert_eq!(clean_caption(Some(repeat), path), None, "{repeat:?}");
+        }
+        assert_eq!(clean_caption(None, path), None);
+    }
+
+    /// `shown` lists only embeds of confirmed outputs, under the name the
+    /// outputs use, in embed order, once each.
+    #[tokio::test]
+    async fn shown_names_the_outputs_the_answer_embedded() {
+        let root = scratch("outputs-shown");
+        let cwd = root.join("analysis");
+        touch(&cwd.join("figs/umap.png"), 0);
+        touch(&cwd.join("figs/qc.png"), 0);
+        touch(&cwd.join("figs/old.png"), 3600);
+        let now = crate::session_view::now_ms();
+        let mut job = job(
+            &root,
+            &cwd,
+            &[
+                ("figs/qc.png", false),
+                ("figs/umap.png", false),
+                ("figs/old.png", false),
+            ],
+        );
+        job.embeds = prose_embeds(
+            "![QC per sample](figs/qc.png) ![Old](figs/old.png) ![[figs/umap.png|UMAP after Harmony]]\n\
+             ![again](./figs/qc.png#top) ![](figs/missing.png)",
+        );
+        let confirmed = confirm("ws-shown", job, Some((now - 1000, now + 1000))).await;
+        assert_eq!(
+            confirmed.outputs,
+            ["analysis/figs/qc.png", "analysis/figs/umap.png"]
+        );
+        assert_eq!(
+            confirmed.shown,
+            [
+                timeline::Shown {
+                    path: "analysis/figs/qc.png".into(),
+                    caption: Some("QC per sample".into()),
+                },
+                timeline::Shown {
+                    path: "analysis/figs/umap.png".into(),
+                    caption: Some("UMAP after Harmony".into()),
+                },
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `shown` rides an episode's evidence only when there is some; a
+    /// caption-less entry has no `caption` key.
+    #[test]
+    fn evidence_shown_is_additive_on_the_wire() {
+        let ev = Evidence {
+            files: Vec::new(),
+            files_n: 0,
+            tools: 2,
+            recorded: None,
+            outputs: vec!["figures/umap.png".into(), "report.html".into()],
+            shown: vec![
+                timeline::Shown {
+                    path: "figures/umap.png".into(),
+                    caption: Some("UMAP after Harmony integration".into()),
+                },
+                timeline::Shown {
+                    path: "report.html".into(),
+                    caption: None,
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            serde_json::json!({"files_n": 0, "tools": 2,
+            "outputs": ["figures/umap.png", "report.html"],
+            "shown": [
+                {"path": "figures/umap.png", "caption": "UMAP after Harmony integration"},
+                {"path": "report.html"}
+            ]})
+        );
+        let old: Evidence = serde_json::from_str(r#"{"files_n":0,"tools":0}"#).unwrap();
+        assert!(old.shown.is_empty());
+    }
+
     /// `outputs` rides an episode's evidence only when there are some.
     #[test]
     fn evidence_outputs_are_additive_on_the_wire() {
@@ -1836,6 +2182,7 @@ mod tests {
             tools: 3,
             recorded: None,
             outputs: Vec::new(),
+            shown: Vec::new(),
         };
         assert!(serde_json::to_value(&ev).unwrap().get("outputs").is_none());
         ev.outputs = vec!["figs/umap.png".into(), "report.html".into()];

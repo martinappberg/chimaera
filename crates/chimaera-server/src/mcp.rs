@@ -302,8 +302,10 @@ just to clear the list.";
 /// paragraph, so it cannot push either out of Claude Code's 4096-character
 /// window; the tool's own description carries the rules.
 const OPEN_ITEMS_INSTRUCTIONS: &str = "\n\n\
-Open items: when you make a choice on the user's behalf that they may want \
-to change, note it with open_items and keep working with your pick.";
+Open items: a choice you would otherwise ask the user about goes in \
+open_items with your recommendation, and you carry on with what does not \
+depend on it; send the list without an item once it is answered or no longer \
+applies. The app shows them after your reply.";
 
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
@@ -1208,45 +1210,55 @@ pub(crate) fn open_items_enabled(state: &AppState) -> bool {
 /// The `open_items` tool def (every chat session while the setting is on).
 fn open_items_tool_def() -> Value {
     use chimaera_agent::model::{
-        OPEN_ITEMS_CAP, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX, OPEN_ITEM_QUESTION_MAX,
-        OPEN_ITEM_TEXT_MAX,
+        OPEN_ITEMS_CAP, OPEN_ITEMS_DECIDED_CAP, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX,
+        OPEN_ITEM_QUESTION_MAX, OPEN_ITEM_TEXT_MAX,
     };
     let text =
         |max: usize, what: &str| json!({ "type": "string", "maxLength": max, "description": what });
     json!({
         "name": "open_items",
-        "description": "Tell the user about a decision you made on their behalf that they may \
-                        want to change, or a question you are leaving open while you keep \
-                        working. It shows as a small Open card beside the chat and on the \
-                        workspace dashboard. It is a note, not a question: do not wait for an \
-                        answer and do not ask again; keep working with your pick. Send `items`, \
-                        the WHOLE list each time (it replaces the last one). Add an item when a \
-                        choice changes what gets built and the user would want a say. Drop it \
-                        when it no longer matters or the user has answered. Send [] to clear. \
-                        Not for things you can check yourself, not for progress, and not for \
-                        anything that blocks you (ask the user directly for that). Write each \
-                        field in plain words for a reader who was not following: `why` says \
-                        what depends on the choice, `pick` what you are going with, `because` \
-                        why, `otherwise` what the alternative would mean. Reuse an item's `id` \
-                        when you update it.",
+        "description": "List what waits on the user: a choice you would otherwise have asked \
+                        about, with your recommendation as `pick`. It shows beside the chat, at \
+                        the end of your reply and on the workspace dashboard, so you do not \
+                        need to list it again in your text. Do not stop for it: carry on with \
+                        what does not depend on the choice. Send `items`, the WHOLE \
+                        list each time (it replaces the last one); reuse an item's `id` when \
+                        you update it; [] clears it. Once an item is answered (the user's \
+                        words count, however they put it) or no longer applies, send the list \
+                        without it. If you made the choice yourself, you may send it once with \
+                        state \"decided\" and the `pick` you went with, so it reads as settled. \
+                        Only for choices you \
+                        would otherwise have asked about, not every small one; not for things \
+                        you can check yourself, progress, or anything that blocks you (ask the \
+                        user directly for that). Write each field in plain words for a reader \
+                        who was not following: `why` what depends on the choice, `pick` what \
+                        you recommend, `because` why, `otherwise` what the alternative would \
+                        mean.",
         "inputSchema": {
             "type": "object",
             "required": ["items"],
             "properties": {
                 "items": {
                     "type": "array",
-                    "maxItems": OPEN_ITEMS_CAP,
-                    "description": "The whole list (at most 5); [] clears it.",
+                    "maxItems": OPEN_ITEMS_CAP + OPEN_ITEMS_DECIDED_CAP,
+                    "description": "The whole list of open items (at most 5), plus any you \
+                                    settle now with state \"decided\" (at most 5); [] \
+                                    clears it.",
                     "items": {
                         "type": "object",
-                        "required": ["id", "question", "why", "pick", "because"],
+                        "required": ["id", "question", "pick"],
                         "properties": {
                             "id": text(OPEN_ITEM_ID_MAX, "Your own stable name for the item, e.g. \"batch-correction\"."),
                             "question": text(OPEN_ITEM_QUESTION_MAX, "The choice, as a short question."),
-                            "why": text(OPEN_ITEM_TEXT_MAX, "What depends on the choice."),
-                            "pick": text(OPEN_ITEM_PICK_MAX, "What you are going with."),
-                            "because": text(OPEN_ITEM_TEXT_MAX, "Why you picked it."),
+                            "why": text(OPEN_ITEM_TEXT_MAX, "What depends on the choice (needed for an open item)."),
+                            "pick": text(OPEN_ITEM_PICK_MAX, "What you recommend."),
+                            "because": text(OPEN_ITEM_TEXT_MAX, "Why you recommend it (needed for an open item)."),
                             "otherwise": text(OPEN_ITEM_TEXT_MAX, "What the alternative would mean (optional)."),
+                            "state": {
+                                "type": "string",
+                                "enum": ["decided"],
+                                "description": "\"decided\": you went with `pick` yourself; the item is shown as settled and leaves the list. Leave it out for an item that waits on the user.",
+                            },
                         },
                         "additionalProperties": false,
                     },
@@ -1268,9 +1280,22 @@ static OPEN_ITEMS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Vec<chimaera_agent::model::OpenItem>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// The choices each chat already recorded as decided (id, question and pick, newest
+/// last, at most [`SETTLED_PER_CHAT`]), so an agent that restates the same
+/// call, or a client that retries it, records the decision once. A decided
+/// item with a different pick is a new decision. Lives and dies with
+/// [`OPEN_ITEMS`]; a daemon restart forgets it, so at worst one repeat
+/// after a restart is recorded again.
+/// Per chat: `(id, question, pick)` of each recorded decision.
+type SettledByChat = std::collections::HashMap<String, Vec<(String, String, String)>>;
+static SETTLED_ITEMS: std::sync::LazyLock<std::sync::Mutex<SettledByChat>> =
+    std::sync::LazyLock::new(Default::default);
+const SETTLED_PER_CHAT: usize = 32;
+
 /// Drop a chat's stored open items: its driver exited.
 pub(crate) fn forget_open_items(agent_id: &str) {
     crate::lock(&OPEN_ITEMS).remove(agent_id);
+    crate::lock(&SETTLED_ITEMS).remove(agent_id);
 }
 
 /// Unicode format characters that change how a line reads without showing:
@@ -1278,7 +1303,7 @@ pub(crate) fn forget_open_items(agent_id: &str) {
 /// the zero-width space and the direction marks, the word joiner and
 /// invisible operators (plus the BOM). The zero-width (non-)joiners
 /// U+200C/U+200D are kept: Persian, Indic scripts and emoji need them.
-fn is_invisible_format(c: char) -> bool {
+pub(crate) fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{202A}'..='\u{202E}'
         | '\u{2066}'..='\u{2069}'
@@ -1293,7 +1318,12 @@ fn is_invisible_format(c: char) -> bool {
 /// One item from the call, checked: every required field present and
 /// non-empty after trimming, each within its cap (an error names the field,
 /// so the agent rewrites it rather than losing the end of a sentence).
-fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::OpenItem, String> {
+/// An item sent with `state: "decided"` (the agent went with `pick`
+/// itself) needs no `why` or `because`; an open one needs both.
+fn parse_open_item(
+    n: usize,
+    item: &Value,
+) -> Result<(chimaera_agent::model::OpenItem, bool), String> {
     use chimaera_agent::model::{
         OpenItem, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX, OPEN_ITEM_QUESTION_MAX, OPEN_ITEM_TEXT_MAX,
     };
@@ -1310,13 +1340,23 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
     };
     if let Some(extra) = object
         .keys()
-        .find(|k| !FIELDS.iter().any(|(f, _, _)| f == k))
+        .find(|k| *k != "state" && !FIELDS.iter().any(|(f, _, _)| f == k))
     {
         return Err(format!(
             "item {n} has an unknown field `{extra}`; an item has id, question, why, pick, \
-             because and, optionally, otherwise"
+             because and, optionally, otherwise and state"
         ));
     }
+    let decided = match object.get("state") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s == "decided" => true,
+        Some(other) => {
+            return Err(format!(
+                "item {n}: `state` is {other}; the one state is \"decided\" (you went with \
+                 the pick yourself), or leave it out for an open item"
+            ))
+        }
+    };
     let mut values: [Option<String>; 6] = Default::default();
     for (slot, (field, max, required)) in values.iter_mut().zip(FIELDS) {
         // `id`, `question` and `pick` are one line: a control character
@@ -1354,6 +1394,7 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
             }
             Some(_) => return Err(format!("item {n}: `{field}` must be a string")),
         };
+        let required = required && !(decided && matches!(field, "why" | "because"));
         match value {
             None if required => {
                 return Err(format!(
@@ -1371,16 +1412,89 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
         }
     }
     let [id, question, why, pick, because, otherwise] = values;
-    Ok(OpenItem {
-        id: id.unwrap_or_default(),
-        question: question.unwrap_or_default(),
-        why: why.unwrap_or_default(),
-        pick: pick.unwrap_or_default(),
-        because: because.unwrap_or_default(),
-        otherwise,
-        raised_ms: 0,
-        updated_ms: 0,
-    })
+    Ok((
+        OpenItem {
+            id: id.unwrap_or_default(),
+            question: question.unwrap_or_default(),
+            why: why.unwrap_or_default(),
+            pick: pick.unwrap_or_default(),
+            because: because.unwrap_or_default(),
+            otherwise,
+            raised_ms: 0,
+            updated_ms: 0,
+        },
+        decided,
+    ))
+}
+
+/// What one `open_items` call does to the standing list: `next` stamped
+/// against `previous` (an id seen before keeps `raised_ms`; `updated_ms`
+/// moves only with its text), and the `closed` record — every `decided`
+/// item (`decided: true`, its `raised_ms` the standing item's when the id
+/// was open, else `now`), then every standing id the call left out and did
+/// not decide (`decided: false`, its last text) — at most
+/// `OPEN_ITEMS_CLOSED_CAP`. Pure; the handler journals it.
+fn settle_open_items(
+    previous: &[chimaera_agent::model::OpenItem],
+    mut next: Vec<chimaera_agent::model::OpenItem>,
+    decided: &[chimaera_agent::model::OpenItem],
+    now: u64,
+) -> (
+    Vec<chimaera_agent::model::OpenItem>,
+    Vec<chimaera_agent::model::ClosedItem>,
+) {
+    use chimaera_agent::model::{ClosedItem, OPEN_ITEMS_CLOSED_CAP};
+    for item in &mut next {
+        match previous.iter().find(|p| p.id == item.id) {
+            Some(before) => {
+                item.raised_ms = before.raised_ms;
+                item.updated_ms = if before.same_text(item) {
+                    before.updated_ms
+                } else {
+                    now.max(before.raised_ms)
+                };
+            }
+            None => (item.raised_ms, item.updated_ms) = (now, now),
+        }
+    }
+    let nonempty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let mut closed: Vec<ClosedItem> = decided
+        .iter()
+        .map(|d| {
+            // A standing item settled with only its choice keeps the
+            // explanation the user saw on the card.
+            let standing = previous.iter().find(|p| p.id == d.id);
+            ClosedItem {
+                id: d.id.clone(),
+                question: d.question.clone(),
+                pick: d.pick.clone(),
+                because: nonempty(&d.because)
+                    .or_else(|| standing.and_then(|p| nonempty(&p.because))),
+                otherwise: d
+                    .otherwise
+                    .clone()
+                    .or_else(|| standing.and_then(|p| p.otherwise.clone())),
+                decided: true,
+                raised_ms: standing.map_or(now, |p| p.raised_ms),
+            }
+        })
+        .collect();
+    closed.extend(
+        previous
+            .iter()
+            .filter(|p| !next.iter().any(|n| n.id == p.id) && !decided.iter().any(|d| d.id == p.id))
+            .map(|p| ClosedItem {
+                id: p.id.clone(),
+                question: p.question.clone(),
+                pick: p.pick.clone(),
+                because: nonempty(&p.because),
+                otherwise: p.otherwise.clone(),
+                decided: false,
+                raised_ms: p.raised_ms,
+            }),
+    );
+    closed.truncate(OPEN_ITEMS_CLOSED_CAP);
+    (next, closed)
 }
 
 /// `open_items`: the whole list becomes the chat's `OpenItems` event
@@ -1390,7 +1504,7 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
 /// call that changes nothing journals nothing. A terminal session has no
 /// card to show the items on, and is told so.
 fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
-    use chimaera_agent::model::{AgentEvent, OPEN_ITEMS_CAP};
+    use chimaera_agent::model::{AgentEvent, OPEN_ITEMS_CAP, OPEN_ITEMS_DECIDED_CAP};
     if !open_items_enabled(state) {
         return tool_error(
             "open items are switched off in Chimaera's settings: mention the choice in your \
@@ -1411,66 +1525,84 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
                 .to_string(),
         );
     };
-    if items.len() > OPEN_ITEMS_CAP {
+    // Refused before any item is parsed: a body may hold thousands of them,
+    // and this handler runs on the reactor.
+    if items.len() > OPEN_ITEMS_CAP + OPEN_ITEMS_DECIDED_CAP {
         return tool_error(format!(
-            "open_items holds at most {OPEN_ITEMS_CAP} items (got {}): drop the one that matters \
-             least first",
+            "open_items takes at most {OPEN_ITEMS_CAP} open items plus {OPEN_ITEMS_DECIDED_CAP} \
+             decided ones (got {}): drop the ones that matter least",
             items.len()
         ));
     }
-    let mut next = Vec::with_capacity(items.len());
+    let mut next: Vec<chimaera_agent::model::OpenItem> = Vec::with_capacity(items.len());
+    let mut decided: Vec<chimaera_agent::model::OpenItem> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     for (i, item) in items.iter().enumerate() {
-        match parse_open_item(i + 1, item) {
-            Ok(item) => {
-                if next
-                    .iter()
-                    .any(|o: &chimaera_agent::model::OpenItem| o.id == item.id)
-                {
-                    return tool_error(format!(
-                        "two items share the id `{}`: give each item its own id",
-                        item.id
-                    ));
-                }
-                next.push(item);
-            }
+        let (item, is_decided) = match parse_open_item(i + 1, item) {
+            Ok(parsed) => parsed,
             Err(e) => return tool_error(e),
+        };
+        if !ids.insert(item.id.clone()) {
+            return tool_error(format!(
+                "two items share the id `{}`: give each item its own id",
+                item.id
+            ));
         }
+        if is_decided {
+            decided.push(item);
+        } else {
+            next.push(item);
+        }
+    }
+    if next.len() > OPEN_ITEMS_CAP {
+        return tool_error(format!(
+            "open_items holds at most {OPEN_ITEMS_CAP} open items (got {}): drop the one that \
+             matters least first",
+            next.len()
+        ));
+    }
+    if decided.len() > OPEN_ITEMS_DECIDED_CAP {
+        return tool_error(format!(
+            "one call settles at most {OPEN_ITEMS_DECIDED_CAP} decided items (got {}): send the \
+             rest in the next call",
+            decided.len()
+        ));
     }
     let mut stored = crate::lock(&OPEN_ITEMS);
     let previous = stored
         .get(agent_id)
         .cloned()
         .unwrap_or_else(|| info.open_items.clone());
+    // A decision this chat already recorded (same id, question and pick, not open
+    // again) is not recorded twice: agents restate whole lists.
+    let mut settled_before = crate::lock(&SETTLED_ITEMS);
+    let known = settled_before.get(agent_id);
+    decided.retain(|d| {
+        previous.iter().any(|p| p.id == d.id)
+            || !known.is_some_and(|k| {
+                k.iter()
+                    .any(|(id, q, pick)| *id == d.id && *q == d.question && *pick == d.pick)
+            })
+    });
     let now = crate::session_view::now_ms();
-    let (mut raised, mut updated) = (0, 0);
-    for item in &mut next {
-        match previous.iter().find(|p| p.id == item.id) {
-            Some(before) => {
-                item.raised_ms = before.raised_ms;
-                item.updated_ms = if before.same_text(item) {
-                    before.updated_ms
-                } else {
-                    updated += 1;
-                    now.max(before.raised_ms)
-                };
-            }
-            None => {
-                raised += 1;
-                (item.raised_ms, item.updated_ms) = (now, now);
-            }
-        }
-    }
-    if next == previous {
+    let (next, closed) = settle_open_items(&previous, next, &decided, now);
+    if next == previous && closed.is_empty() {
         return tool_text(match next.len() {
             0 => "Nothing changed: there are no open items.".to_string(),
             1 => "Nothing changed: the Open card already shows this item.".to_string(),
             n => format!("Nothing changed: the Open card already shows these {n}."),
         });
     }
-    let dropped = previous
+    let raised = next
         .iter()
-        .filter(|p| !next.iter().any(|n| n.id == p.id))
+        .filter(|n| !previous.iter().any(|p| p.id == n.id))
         .count();
+    let updated = next
+        .iter()
+        .filter(|n| previous.iter().any(|p| p.id == n.id && !p.same_text(n)))
+        .count();
+    let settled = closed.iter().filter(|c| c.decided).count();
+    let dropped = closed.len() - settled;
     let count = next.len();
     // The session is a chat (checked above): a refusal here is its queue,
     // full for a moment, or a driver that just went away — never "a
@@ -1481,6 +1613,7 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
             agent_id,
             AgentEvent::OpenItems {
                 items: next.clone(),
+                closed,
             },
         )
         .is_err()
@@ -1501,11 +1634,28 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
         }
     }
     stored.insert(agent_id.to_string(), next);
-    if count == 0 {
-        return tool_text("Open items cleared.".to_string());
+    if !decided.is_empty() {
+        if !settled_before.contains_key(agent_id) && settled_before.len() >= PLANS_MAX {
+            settled_before.retain(|id, _| state.chat.get(id).is_some_and(|info| info.alive));
+            if settled_before.len() >= PLANS_MAX {
+                settled_before.clear();
+            }
+        }
+        let known = settled_before.entry(agent_id.to_string()).or_default();
+        for d in &decided {
+            known.retain(|(id, _, _)| *id != d.id);
+            known.push((d.id.clone(), d.question.clone(), d.pick.clone()));
+        }
+        let over = known.len().saturating_sub(SETTLED_PER_CHAT);
+        known.drain(..over);
     }
     let mut changes = Vec::new();
-    for (n, what) in [(raised, "new"), (updated, "updated"), (dropped, "dropped")] {
+    for (n, what) in [
+        (raised, "new"),
+        (updated, "updated"),
+        (settled, "decided"),
+        (dropped, "closed"),
+    ] {
         if n > 0 {
             changes.push(format!("{n} {what}"));
         }
@@ -1513,11 +1663,15 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
     if changes.is_empty() {
         changes.push("reordered".to_string());
     }
+    let changes = changes.join(", ");
+    if count == 0 {
+        return tool_text(format!("No open items left ({changes})."));
+    }
     tool_text(format!(
-        "Open card shows {count} item{} ({}). Keep working with your picks; do not wait for an \
-         answer.",
+        "Open card shows {count} item{} ({changes}). Carry on with what does not depend on \
+         {}; send the list without one once it is answered or no longer applies.",
         if count == 1 { "" } else { "s" },
-        changes.join(", ")
+        if count == 1 { "it" } else { "them" },
     ))
 }
 
@@ -3173,6 +3327,34 @@ mod tests {
         }
     }
 
+    /// With no plugin on, the open-items sentence ends inside the 4096
+    /// characters Claude Code keeps, with agent communication and the
+    /// Mastermind on too (both follow it). With plugin guidance leading, the
+    /// tool's own description carries the rules.
+    #[test]
+    fn the_open_items_sentence_fits_claude_codes_window() {
+        for kind in KINDS {
+            let result = initialize_result(
+                &json!({}),
+                "a",
+                Some(kind),
+                true,
+                true,
+                true,
+                true,
+                true,
+                &[],
+            );
+            let text = result["instructions"].as_str().unwrap();
+            let at = text
+                .find(OPEN_ITEMS_INSTRUCTIONS.trim_start())
+                .expect("the open-items sentence");
+            let end =
+                text[..at].chars().count() + OPEN_ITEMS_INSTRUCTIONS.trim_start().chars().count();
+            assert!(end < crate::plugins::lead::CLAUDE_WINDOW, "{kind:?}: {end}");
+        }
+    }
+
     /// With no plugin on nothing changes: a chat opens with its runtime's
     /// plan paragraph, a terminal with chimaera's own text; and in a Claude
     /// chat chimaera's own opening and its documents paragraph fit what
@@ -3217,6 +3399,98 @@ mod tests {
             .starts_with(INSTRUCTIONS));
     }
 
+    fn open(id: &str, pick: &str, raised: u64) -> chimaera_agent::model::OpenItem {
+        chimaera_agent::model::OpenItem {
+            id: id.into(),
+            question: format!("Which {id}?"),
+            why: "w".into(),
+            pick: pick.into(),
+            because: "b".into(),
+            otherwise: None,
+            raised_ms: raised,
+            updated_ms: raised,
+        }
+    }
+
+    /// The `closed` record of a call: a decided new id (raised now), a
+    /// decided standing id (its own `raised_ms`), a dropped id (its last
+    /// text, not decided), and nothing for items re-sent unchanged; the
+    /// standing list never holds a decided item.
+    #[test]
+    fn open_items_settle_into_the_closed_record() {
+        let previous = vec![
+            open("a", "Harmony", 10),
+            open("b", "200", 20),
+            open("c", "yes", 30),
+        ];
+        // Unchanged: nothing closes, the stamps stay.
+        let (next, closed) = settle_open_items(&previous, previous.clone(), &[], 99);
+        assert_eq!((next, closed.len()), (previous.clone(), 0));
+        // `a` decided (standing, sent with its choice only: it keeps the
+        // reason the card showed), `d` decided (new), `c` dropped, `b` kept.
+        let mut decided_a = open("a", "Harmony", 0);
+        decided_a.because = String::new();
+        let decided = vec![decided_a, open("d", "keep raw counts", 0)];
+        let (next, closed) = settle_open_items(&previous, vec![open("b", "200", 0)], &decided, 99);
+        assert_eq!(next, vec![open("b", "200", 20)]);
+        let summary: Vec<(&str, bool, u64, Option<&str>)> = closed
+            .iter()
+            .map(|c| (c.id.as_str(), c.decided, c.raised_ms, c.because.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("a", true, 10, Some("b")),
+                ("d", true, 99, Some("b")),
+                ("c", false, 30, Some("b")),
+            ]
+        );
+        assert_eq!(closed[2].pick, "yes");
+        // Clearing closes every standing item, undecided.
+        let (next, closed) = settle_open_items(&previous, Vec::new(), &[], 99);
+        assert!(next.is_empty());
+        assert!(closed.iter().all(|c| !c.decided) && closed.len() == 3);
+        // At most ten closed entries.
+        let many: Vec<_> = (0..5).map(|i| open(&format!("s{i}"), "p", 1)).collect();
+        let decided: Vec<_> = (0..5).map(|i| open(&format!("n{i}"), "p", 0)).collect();
+        let more: Vec<_> = many
+            .iter()
+            .cloned()
+            .chain((0..3).map(|i| open(&format!("x{i}"), "p", 1)))
+            .collect();
+        let (_, closed) = settle_open_items(&more, Vec::new(), &decided, 5);
+        assert_eq!(closed.len(), chimaera_agent::model::OPEN_ITEMS_CLOSED_CAP);
+        assert!(closed[..5].iter().all(|c| c.decided));
+    }
+
+    /// `state` takes only "decided"; a decided item needs no `why` or
+    /// `because`, an open one still does.
+    #[test]
+    fn a_decided_item_needs_only_its_choice() {
+        let (item, decided) = parse_open_item(
+            1,
+            &json!({"id": "a", "question": "Which?", "pick": "Harmony", "state": "decided"}),
+        )
+        .unwrap();
+        assert!(decided && item.why.is_empty() && item.because.is_empty());
+        let err =
+            parse_open_item(1, &json!({"id": "a", "question": "Which?", "pick": "p"})).unwrap_err();
+        assert!(err.contains("needs `why`"), "{err}");
+        let err = parse_open_item(
+            1,
+            &json!({"id": "a", "question": "Which?", "pick": "p", "why": "w", "because": "b",
+                "state": "done"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("the one state is"), "{err}");
+        let err = parse_open_item(
+            1,
+            &json!({"id": "a", "question": "Two\nlines", "pick": "p", "state": "decided"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("one line"), "{err}");
+    }
+
     /// One-line fields refuse line breaks and control characters; the
     /// prose fields fold whitespace runs to one space and refuse other
     /// control characters; caps count characters, not bytes.
@@ -3226,7 +3500,7 @@ mod tests {
             let mut v = json!({"id": "a", "question": "Which?", "why": "w", "pick": "p",
                 "because": "b"});
             v[field] = json!(value);
-            parse_open_item(1, &v)
+            parse_open_item(1, &v).map(|(item, _)| item)
         };
         for field in ["id", "question", "pick"] {
             for bad in ["two\nlines", "tab\there", "bell\u{7}"] {

@@ -141,7 +141,7 @@ impl Reopened {
             AgentEvent::Goal { goal, .. } => self.goal = goal.clone(),
             AgentEvent::Schedule { jobs, .. } => self.jobs = jobs.clone(),
             AgentEvent::Plan { entries } => self.plan = crate::PlanBrief::of(entries),
-            AgentEvent::OpenItems { items } => self.open_items = items.clone(),
+            AgentEvent::OpenItems { items, .. } => self.open_items = items.clone(),
             // A fork's copied prefix is its parent's conversation: the
             // task list and the notes on it are the parent's, not the fork's.
             AgentEvent::Forked { .. } => {
@@ -1200,6 +1200,7 @@ mod tests {
             journal
                 .append(AgentEvent::OpenItems {
                     items: vec![item.clone()],
+                    closed: Vec::new(),
                 })
                 .await;
             journal.append(AgentEvent::Exited { status: None }).await;

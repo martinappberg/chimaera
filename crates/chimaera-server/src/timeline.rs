@@ -119,6 +119,20 @@ pub(crate) struct Evidence {
     /// (`episodes::confirm_outputs`). Additive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) outputs: Vec<String>,
+    /// The outputs the turn's final answer embedded inline, with the
+    /// caption the agent wrote, in embed order, at most [`OUTPUTS_MAX`];
+    /// each `path` is one of `outputs`. Chat (protocol) episodes only: a
+    /// hooks turn has no final prose to read. Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shown: Vec<Shown>,
+}
+
+/// One entry of [`Evidence::shown`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Shown {
+    pub(crate) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caption: Option<String>,
 }
 
 /// What an episode wrote into the project's knowledge (attributed only when

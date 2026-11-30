@@ -103,6 +103,10 @@ pub const OPEN_ITEM_QUESTION_MAX: usize = 120;
 pub const OPEN_ITEM_PICK_MAX: usize = 80;
 /// An open item's `why`, `because` and `otherwise`, a sentence or two each.
 pub const OPEN_ITEM_TEXT_MAX: usize = 240;
+/// Items one `open_items` call may settle with `state: "decided"`.
+pub const OPEN_ITEMS_DECIDED_CAP: usize = 5;
+/// Bound on [`AgentEvent::OpenItems`]'s `closed` record.
+pub const OPEN_ITEMS_CLOSED_CAP: usize = 10;
 /// Per-workflow bound on stored per-agent entries — exactly the client's
 /// dot-row budget (`DOTS_MAX` in BackgroundTray), so nothing is journaled
 /// that never paints. A workflow can spawn up to 1000 agents lifetime; the
@@ -849,15 +853,21 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<String>,
     },
-    /// Decisions the agent made on the user's behalf and questions it left
-    /// open while it keeps working: notes, never blocking. Journal-only: the
-    /// DAEMON appends it (`ChatManager::annotate`) from the agent's
-    /// `open_items` MCP tool; no driver emits it. LEVEL-SET: every event
-    /// carries the whole list (empty = none), consumers replace. At most
-    /// [`OPEN_ITEMS_CAP`] items, each field capped (`OPEN_ITEM_*`), checked
-    /// by the tool before the event is built. APPENDED last: additive.
+    /// What waits on the user while the agent keeps working: choices it
+    /// would otherwise have asked about, each with its recommendation
+    /// (`pick`). Notes, never blocking. Journal-only: the DAEMON appends it
+    /// (`ChatManager::annotate`) from the agent's `open_items` MCP tool; no
+    /// driver emits it. LEVEL-SET: `items` is the whole standing list (empty
+    /// = none), consumers replace. At most [`OPEN_ITEMS_CAP`] items, each
+    /// field capped (`OPEN_ITEM_*`), checked by the tool before the event is
+    /// built. `closed` is a record of THIS event only — what the call settled
+    /// ([`ClosedItem`]) — never state: folds and replays use `items`.
+    /// APPENDED last: additive.
     OpenItems {
         items: Vec<OpenItem>,
+        /// At most [`OPEN_ITEMS_CLOSED_CAP`]; omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed: Vec<ClosedItem>,
     },
 }
 
@@ -1906,6 +1916,24 @@ pub struct OpenItem {
     pub otherwise: Option<String>,
     pub raised_ms: u64,
     pub updated_ms: u64,
+}
+
+/// One entry of [`AgentEvent::OpenItems`]'s `closed`: an item this event
+/// settled. `decided` = the agent went with `pick` itself (it sent the item
+/// with `state: "decided"`); `false` = the item left the list without a
+/// decision (dropped: answered, or no longer mattering). `raised_ms` is the
+/// standing item's when the id was open before, else the event's time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosedItem {
+    pub id: String,
+    pub question: String,
+    pub pick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<String>,
+    pub decided: bool,
+    pub raised_ms: u64,
 }
 
 impl OpenItem {

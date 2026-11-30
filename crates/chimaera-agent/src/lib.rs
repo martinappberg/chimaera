@@ -798,7 +798,7 @@ fn fold_session_metadata(info: &mut ChatInfo, ev: &AgentEvent) {
             });
         }
         AgentEvent::Plan { entries } => info.plan = PlanBrief::of(entries),
-        AgentEvent::OpenItems { items } => info.open_items = items.clone(),
+        AgentEvent::OpenItems { items, .. } => info.open_items = items.clone(),
         // The bridge is process-owned: a dead process has no live link, even
         // if the driver never got to journal its Off (a hard kill). Nothing
         // resumes a dead process on its own either.
@@ -1052,7 +1052,11 @@ impl ChatManager {
             .expect("fresh driver event queue has room for lifecycle reset");
         if end_old_notes {
             ev_tx
-                .try_send(AgentEvent::OpenItems { items: Vec::new() })
+                .try_send(AgentEvent::OpenItems {
+                    items: Vec::new(),
+                    // A reset is not a decision: nothing is recorded closed.
+                    closed: Vec::new(),
+                })
                 .expect("fresh driver event queue has room for lifecycle reset");
         }
         if end_old_plan {
@@ -1849,6 +1853,7 @@ mod tests {
             &mut info,
             &AgentEvent::OpenItems {
                 items: vec![item.clone()],
+                closed: Vec::new(),
             },
         );
         assert_eq!(info.open_items, vec![item]);

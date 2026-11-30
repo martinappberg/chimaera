@@ -512,7 +512,7 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
         tool["annotations"],
         serde_json::json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true})
     );
-    assert_eq!(tool["inputSchema"]["properties"]["items"]["maxItems"], 5);
+    assert_eq!(tool["inputSchema"]["properties"]["items"]["maxItems"], 10);
     assert!(crate::mcp::ALWAYS_ALLOWED_TOOLS.contains(&"open_items"));
 
     let item = |id: &str, pick: &str| {
@@ -662,7 +662,62 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
         .count();
     assert_eq!(count, 3, "unchanged and refused calls journal nothing");
 
-    // [] clears the list.
+    // Deciding `a` itself: it leaves the list and is recorded as settled,
+    // with its own raised stamp.
+    let decided_a = serde_json::json!({"id": "a", "question": "Which a?", "pick": "scVI",
+        "because": "It mixed the batches best.", "state": "decided"});
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [b.clone(), decided_a.clone()]}),
+    )
+    .await;
+    assert!(!is_error && text.contains("1 decided"), "{text}");
+    // Agents restate whole lists, and a client may retry: the same decision
+    // sent again records nothing.
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": [b.clone(), decided_a]}),
+    )
+    .await;
+    assert!(!is_error && text.starts_with("Nothing changed"), "{text}");
+    // More items than the two caps together are refused before parsing.
+    let many: Vec<_> = (0..11)
+        .map(|i| {
+            serde_json::json!({"id": format!("m{i}"), "question": "Q?", "pick": "p",
+            "state": "decided"})
+        })
+        .collect();
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &sid,
+        &key,
+        "open_items",
+        serde_json::json!({"items": many}),
+    )
+    .await;
+    assert!(is_error && text.contains("got 11"), "{text}");
+    let settled = open_items_events(&state, &sid, 4).await;
+    let ev = &settled[3]["ev"];
+    assert_eq!(ev["items"].as_array().unwrap().len(), 1);
+    assert_eq!(ev["items"][0]["id"], "b");
+    assert_eq!(
+        ev["closed"],
+        serde_json::json!([{"id": "a", "question": "Which a?", "pick": "scVI",
+            "because": "It mixed the batches best.", "decided": true, "raised_ms": a_raised}])
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.chat.get(&sid).unwrap().open_items.len() != 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // [] clears the list: `b` closes, not decided.
     let (is_error, text) = mcp_tool_call(
         &state,
         &sid,
@@ -671,10 +726,19 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
         serde_json::json!({"items": []}),
     )
     .await;
-    assert_eq!((is_error, text.as_str()), (false, "Open items cleared."));
-    let cleared = open_items_events(&state, &sid, 4).await;
-    assert_eq!(cleared[3]["ev"]["items"], serde_json::json!([]));
-    assert!(state.chat.get(&sid).unwrap().open_items.is_empty());
+    assert!(
+        !is_error && text.contains("No open items left (1 closed)"),
+        "{text}"
+    );
+    let cleared = open_items_events(&state, &sid, 5).await;
+    assert_eq!(cleared[4]["ev"]["items"], serde_json::json!([]));
+    assert_eq!(cleared[4]["ev"]["closed"][0]["id"], "b");
+    assert_eq!(cleared[4]["ev"]["closed"][0]["decided"], false);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !state.chat.get(&sid).unwrap().open_items.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     // The setting off: absent from tools/list, refused on call.
     let (status, body) = request(
@@ -728,8 +792,12 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     )
     .await;
     assert!(!is_error, "{text}");
-    open_items_events(&state, &sid, 5).await;
-    assert_eq!(state.chat.get(&sid).unwrap().open_items.len(), 1);
+    open_items_events(&state, &sid, 6).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.chat.get(&sid).unwrap().open_items.len() != 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(state.chat.kill(&sid));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     // Until the dead entry shows it (or the exit path removes the entry).

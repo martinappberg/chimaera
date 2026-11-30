@@ -864,6 +864,7 @@ async fn a_fresh_conversation_ends_the_old_open_items_and_plan() {
             id,
             AgentEvent::OpenItems {
                 items: vec![item.clone()],
+                closed: Vec::new(),
             },
         )
         .unwrap();
@@ -931,7 +932,7 @@ async fn a_fresh_conversation_ends_the_old_open_items_and_plan() {
                 .replay
         };
         let last_items = replay.iter().rev().find_map(|e| match &e.ev {
-            AgentEvent::OpenItems { items } => Some(items.len()),
+            AgentEvent::OpenItems { items, .. } => Some(items.len()),
             _ => None,
         });
         let last_plan = replay.iter().rev().find_map(|e| match &e.ev {
