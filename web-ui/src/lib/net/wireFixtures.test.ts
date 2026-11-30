@@ -182,10 +182,32 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     expect(store.mcpServers?.map((s) => s.name)).toEqual(["github", "db"]);
     expect(store.backgroundTasks.map((t) => t.id)).toEqual(["bg-1", "bg-2"]);
     expect(store.jobs.map((j) => j.id)).toEqual(["f2143f41"]);
-    expect(store.openItems.map((i) => i.id)).toEqual(["batch-correction", "min-genes"]);
+    // The last open_items case closed batch-correction: min-genes is left.
+    expect(store.openItems.map((i) => i.id)).toEqual(["min-genes"]);
   });
 
-  it("reads the open items level-set: the list, its stamps, one transcript line per item", () => {
+  it("settles what a turn closed (`closed`): decided says so, a drop is not mentioned", () => {
+    const raise = cases.find((c) => c.name === "open_items")?.frame;
+    const close = cases.find((c) => c.name === "open_items_closed")?.frame;
+    expect(raise, "chat-events.json has an open_items case").toBeDefined();
+    expect(close, "chat-events.json has an open_items_closed case").toBeDefined();
+    const store = new ChatStore();
+    store.apply({ seq: 1, ts: 0, ev: { type: "init", native_session_id: "s" } } as SeqEvent);
+    store.apply({ seq: 2, ts: 0, ev: { type: "turn_started", turn_id: "t" } } as SeqEvent);
+    store.apply({ ...raise!, seq: 3 } as unknown as SeqEvent);
+    store.apply({ ...close!, seq: 4 } as unknown as SeqEvent);
+    store.apply({ seq: 5, ts: 0, ev: { type: "turn_completed", turn_id: "t", usage: {} } } as SeqEvent);
+    expect([...store.unhandledEventTypes]).toEqual([]);
+    const block = store.blocks.find((b) => b.kind === "open_turn");
+    expect(block?.kind).toBe("open_turn");
+    if (block?.kind !== "open_turn") return;
+    // Raised and closed in one turn: only under Settled.
+    expect(block.open.map((o) => o.item.id)).toEqual(["min-genes"]);
+    // Only the decided one; "doublets" was dropped and is not mentioned.
+    expect(block.settled.map((c) => [c.id, c.decided])).toEqual([["batch-correction", true]]);
+  });
+
+  it("reads the open items level-set: the list, its stamps, and the turn-end block it closes into", () => {
     const frame = cases.find((c) => c.frame.ev.type === "open_items")?.frame;
     expect(frame, "chat-events.json has an open_items case").toBeDefined();
     const store = new ChatStore();
@@ -196,11 +218,11 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     expect(batch.otherwise).not.toBeNull();
     expect(batch.updatedMs).toBeGreaterThan(batch.raisedMs);
     expect(genes.otherwise).toBeNull();
-    const lines = store.blocks.flatMap((b) => (b.kind === "open_marker" ? [[b.label, b.itemId, b.seq]] : []));
-    expect(lines).toEqual([
-      ["Left open", "batch-correction", frame!.seq],
-      ["Left open", "min-genes", frame!.seq],
-    ]);
+    // Nothing is drawn mid-turn: the turn's close writes its block.
+    expect(store.blocks.some((b) => b.kind === "open_turn")).toBe(false);
+    store.apply({ seq: frame!.seq + 1, ts: frame!.ts + 1, ev: { type: "turn_completed", turn_id: "t", usage: {} } } as SeqEvent);
+    const turnEnd = store.blocks.filter((b) => b.kind === "open_turn");
+    expect(turnEnd.flatMap((b) => (b.kind === "open_turn" ? b.open.map((o) => o.item.id) : []))).toEqual(["batch-correction", "min-genes"]);
   });
 
   it("reads where the agent compacts off the context meter frame", () => {

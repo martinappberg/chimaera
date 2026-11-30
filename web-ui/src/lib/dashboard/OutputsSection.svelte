@@ -14,6 +14,8 @@
   import OutputTile from "./OutputTile.svelte";
   import {
     OUTPUTS_GRID_MAX,
+    arrangeOutputs,
+    pickHeadline,
     deriveOutputs,
     gridColumns,
     readOutputPrefs,
@@ -106,7 +108,7 @@
     onOpenFile(r != null && !isMissing(r) ? r.path : abs);
   }
 
-  const tiles = $derived(
+  const fitting = $derived(
     candidates
       .filter((t) => {
         const r = resolved.get(absOf(t.path));
@@ -117,10 +119,14 @@
 
   let width = $state(0);
   const columns = $derived(gridColumns(width, TILE_MIN, GAP));
-  /** The lead tile spans 2×2 only for a picture or a PDF page, and only
-   *  with three columns to span. */
-  const leadKind = $derived(tiles.length > 0 ? embedKind({ path: tiles[0].path, kind: "file" }) : null);
-  const leadBig = $derived(columns >= 3 && (leadKind === "image" || leadKind === "pdf"));
+  /** The headline (`pickHeadline`: the picture kept last, else the newest
+   *  picture an agent showed, else the newest picture) goes first and
+   *  spans 2×2 with three columns to span; every other tile keeps one size
+   *  and its order. */
+  const isPicture = (p: string): boolean => embedKind({ path: p, kind: "file" }) === "image";
+  const headline = $derived(pickHeadline(fitting, prefs.keep, isPicture));
+  const tiles = $derived(arrangeOutputs(fitting, headline));
+  const leadBig = $derived(columns >= 3 && headline !== null);
 </script>
 
 {#if tiles.length > 0}
@@ -135,6 +141,7 @@
         fresh={baseline !== null && t.seq !== null && t.seq > baseline.seq}
         {now}
         big={i === 0 && leadBig}
+        headline={i === 0 && leadBig}
         onOpen={() => openTile(abs)}
         onKeep={() => update(toggleKeep(prefs, t.path))}
         onRemove={() => update(removeOutput(prefs, t.path, t.ts ?? Date.now()))}
@@ -147,7 +154,6 @@
   .outputs {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(var(--tile-min), 1fr));
-    grid-auto-flow: row dense;
     gap: var(--gap);
     align-content: start;
     min-width: 0;

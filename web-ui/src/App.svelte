@@ -89,6 +89,7 @@
   import { terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
+  import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
   import { volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
@@ -105,7 +106,6 @@
     activeSelection,
     clearSelection,
     composeAgentPathReference,
-    composeChatQuote,
     composeCommitReference,
     composeSelectionReference,
     composeShellPathReference,
@@ -1661,11 +1661,12 @@
     if (sel === null || target === null) return;
     const targetId = target.id;
     if (sel.kind === "chat") {
-      // Quoted into the reply of the chat it was selected in: that chat is
-      // on screen (the selection is in it, maybe in the Mastermind panel
-      // rather than a pane), so nothing is split open or activated.
-      const quote = composeChatQuote(sel.text);
-      if (targetId === sel.sessionId && quote !== "") insertIntoComposer(targetId, quote, "block", sel.view);
+      // Quoted into the reply of the chat it was selected in, as a quote tag
+      // on a new line of its draft (`chat/replyTags.ts`, the reply box's
+      // own path): that chat is on screen (the selection is in it, maybe in
+      // the Mastermind panel rather than a pane), so nothing is split open.
+      const tag = quoteTag(sel.text);
+      if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
     const kind = target.ui === "chat" ? "chat" : "terminal";

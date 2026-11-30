@@ -10,6 +10,8 @@ import {
   removeOutput,
   toggleKeep,
   writeOutputPrefs,
+  arrangeOutputs,
+  pickHeadline,
   type OutputPrefs,
   type PrefStorage,
 } from "./outputs";
@@ -193,5 +195,70 @@ describe("gridColumns", () => {
     expect(gridColumns(372, 180, 12)).toBe(2);
     expect(gridColumns(100, 180, 12)).toBe(1);
     expect(gridColumns(0, 180, 12)).toBe(1);
+  });
+});
+
+describe("the headline", () => {
+  const isPicture = (p: string) => p.endsWith(".png");
+  function shown(seq: number, outputs: string[], shownList: { path: string; caption?: string }[]): TimelineEntry {
+    const e = ep(seq, outputs);
+    e.evidence = { ...e.evidence!, shown: shownList };
+    return e;
+  }
+
+  it("carries whether a tile was shown and its newest caption", () => {
+    const tiles = deriveOutputs(
+      [shown(1, ["a.png"], [{ path: "a.png", caption: "old" }]), shown(2, ["b.png"], [{ path: "a.png", caption: "UMAP after Harmony" }])],
+      none,
+    );
+    const a = tiles.find((t) => t.path === "a.png")!;
+    expect([a.shown, a.caption]).toEqual([true, "UMAP after Harmony"]);
+    const b = tiles.find((t) => t.path === "b.png")!;
+    expect([b.shown, b.caption]).toEqual([false, null]);
+  });
+
+  it("is the most recently kept picture, over a shown one and the newest", () => {
+    const entries = [ep(1, ["kept.png", "old-kept.png"]), shown(2, ["shown.png"], [{ path: "shown.png" }]), ep(3, ["newest.png"])];
+    const prefs = { keep: ["kept.png", "old-kept.png"].reverse(), remove: [] };
+    // keep is oldest first: "kept.png" was kept last.
+    const tiles = deriveOutputs(entries, prefs);
+    expect(pickHeadline(tiles, prefs.keep, isPicture)?.path).toBe("kept.png");
+  });
+
+  it("is the newest shown picture when nothing is kept, else the newest picture", () => {
+    const tiles = deriveOutputs([shown(1, ["s1.png"], [{ path: "s1.png" }]), shown(2, ["s2.png"], [{ path: "s2.png" }]), ep(3, ["n.png"])], none);
+    expect(pickHeadline(tiles, [], isPicture)?.path).toBe("s2.png");
+    const plain = deriveOutputs([ep(1, ["a.png"]), ep(2, ["b.png"])], none);
+    expect(pickHeadline(plain, [], isPicture)?.path).toBe("b.png");
+  });
+
+  it("is never a non-picture, even kept or shown", () => {
+    const entries = [ep(1, ["pic.png"]), shown(2, ["report.pdf"], [{ path: "report.pdf", caption: "Report" }])];
+    const prefs = { keep: ["report.pdf"], remove: [] };
+    expect(pickHeadline(deriveOutputs(entries, prefs), prefs.keep, isPicture)?.path).toBe("pic.png");
+  });
+
+  it("is absent without pictures", () => {
+    expect(pickHeadline(deriveOutputs([ep(1, ["a.pdf", "b.tsv"])], none), [], isPicture)).toBeNull();
+  });
+
+  it("goes first; the rest keep their order", () => {
+    const tiles = deriveOutputs([ep(1, ["old.png"]), ep(2, ["t.tsv"]), ep(3, ["p.pdf"])], none);
+    expect(tiles.map((t) => t.path)).toEqual(["p.pdf", "t.tsv", "old.png"]);
+    const arranged = arrangeOutputs(tiles, pickHeadline(tiles, [], isPicture));
+    expect(arranged.map((t) => t.path)).toEqual(["old.png", "p.pdf", "t.tsv"]);
+    expect(arrangeOutputs(tiles, null).map((t) => t.path)).toEqual(["p.pdf", "t.tsv", "old.png"]);
+  });
+});
+
+describe("parseShown", () => {
+  it("keeps paths with string captions, tolerantly", () => {
+    const e = parseEntry({
+      seq: 1,
+      ts: 1,
+      kind: "episode",
+      evidence: { files: [], files_n: 0, tools: 0, shown: [{ path: "a.png", caption: " UMAP " }, "b.png", { path: 3 }, { caption: "x" }, null, { path: "c.png", caption: 4 }] },
+    });
+    expect(e?.evidence?.shown).toEqual([{ path: "a.png", caption: "UMAP" }, { path: "b.png" }, { path: "c.png" }]);
   });
 });

@@ -43,6 +43,10 @@ export interface OutputTile {
   /** The producing session's name as the episode recorded it. */
   name: string | null;
   kept: boolean;
+  /** The agent embedded it inline in an answer (`evidence.shown`). */
+  shown: boolean;
+  /** Its caption there, from the newest episode that showed it. */
+  caption: string | null;
 }
 
 /**
@@ -61,6 +65,18 @@ export function deriveOutputs(
   /** Path → its tile; null = its newest version was removed. */
   const seen = new Map<string, OutputTile | null>();
   const newest = [...entries].sort((a, b) => b.seq - a.seq);
+  /** Path → the caption it was shown with, newest episode first. */
+  const shownAs = new Map<string, string | null>();
+  for (const e of newest) {
+    for (const x of e.evidence?.shown ?? []) {
+      if (typeof x?.path !== "string" || shownAs.has(x.path)) continue;
+      shownAs.set(x.path, typeof x.caption === "string" && x.caption !== "" ? x.caption : null);
+    }
+  }
+  const shownOf = (p: string): { shown: boolean; caption: string | null } => ({
+    shown: shownAs.has(p),
+    caption: shownAs.get(p) ?? null,
+  });
   for (const e of newest) {
     const outs = e.evidence?.outputs;
     if (outs === undefined) continue;
@@ -80,6 +96,7 @@ export function deriveOutputs(
         sid: e.sid ?? null,
         name: e.name ?? null,
         kept: kept.has(p),
+        ...shownOf(p),
       });
     }
   }
@@ -89,9 +106,37 @@ export function deriveOutputs(
     .reverse()
     // Each path once even if handed a repeat (a repeated key freezes the window).
     .filter((p, i, all) => all.indexOf(p) === i && !seen.has(p) && !removedAt.has(p))
-    .map((p) => ({ path: p, seq: null, ts: null, sid: null, name: null, kept: true }));
+    .map((p) => ({ path: p, seq: null, ts: null, sid: null, name: null, kept: true, ...shownOf(p) }));
   const rest = all.filter((t) => !t.kept);
   return [...keptInWindow, ...keptGone, ...rest].slice(0, max);
+}
+
+/**
+ * The headline: the picture the viewer most recently kept, else the newest
+ * picture an agent showed in its answer, else the newest picture. Only a
+ * picture can be the headline; none → null. "Newest" is the producing
+ * episode's seq (a kept tile that rotated out has none and is oldest).
+ */
+export function pickHeadline(
+  tiles: readonly OutputTile[],
+  keep: readonly string[],
+  isPicture: (path: string) => boolean,
+): OutputTile | null {
+  const pictures = tiles.filter((t) => isPicture(t.path));
+  if (pictures.length === 0) return null;
+  for (let i = keep.length - 1; i >= 0; i--) {
+    const kept = pictures.find((t) => t.path === keep[i]);
+    if (kept !== undefined) return kept;
+  }
+  const newest = (list: OutputTile[]): OutputTile | null =>
+    list.reduce<OutputTile | null>((best, t) => (best === null || (t.seq ?? -1) > (best.seq ?? -1) ? t : best), null);
+  return newest(pictures.filter((t) => t.shown)) ?? newest(pictures);
+}
+
+/** The headline first; every other tile keeps its order. */
+export function arrangeOutputs(tiles: readonly OutputTile[], headline: OutputTile | null): OutputTile[] {
+  if (headline === null) return [...tiles];
+  return [headline, ...tiles.filter((t) => t !== headline)];
 }
 
 function bounded<T>(list: T[]): T[] {

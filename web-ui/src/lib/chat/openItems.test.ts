@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   OPEN_ITEMS_MAX,
-  OPEN_MARK_SLACK_MS,
+  settledLine,
+  turnParagraph,
+  asSentence,
+  explanation,
   openItemChanges,
-  openItemMarks,
-  openMarkKey,
   openJumpLinks,
-  openMarkerText,
   openMarkerUids,
   openSummary,
+  openTurnSummary,
+  otherwiseSentence,
+  parseClosedItems,
   parseOpenItems,
+  pickJoiner,
   type OpenItem,
 } from "./openItems";
 
@@ -104,44 +108,16 @@ describe("openItemChanges", () => {
   });
 });
 
-describe("markers and links", () => {
-  it("words a marker line", () => {
-    expect(openMarkerText({ label: "Left open", question: "Which batch correction?" })).toBe(
-      "Left open · Which batch correction?",
-    );
-  });
-
-  it("finds each current item's first line (its current raise) and its newest line since", () => {
-    const a = item({ id: "a", raisedMs: 2_000, updatedMs: 4_000 });
-    const b = item({ id: "b", raisedMs: 5_000, updatedMs: 5_000 });
-    const blocks = [
-      { kind: "message", uid: 1 },
-      // b's earlier incarnation, before it was dropped and raised again.
-      { kind: "open_marker", uid: 2, itemId: "b", label: "Left open", stampMs: 1_000 },
-      { kind: "open_marker", uid: 3, itemId: "a", label: "Left open", stampMs: 2_000 },
-      { kind: "open_marker", uid: 4, itemId: "a", label: "Updated", stampMs: 4_000 },
-      { kind: "open_marker", uid: 5, itemId: "b", label: "Left open", stampMs: 5_000 },
-    ];
-    const at = openMarkerUids(blocks, [a, b]);
-    expect(at.get("a")).toEqual({ first: 3, latest: 4 });
-    expect(at.get("b")).toEqual({ first: 5, latest: 5 });
-    // The raise trimmed away: no first, the update still reachable.
-    expect(openMarkerUids(blocks.slice(3), [a, b]).get("a")).toEqual({ latest: 4 });
-    // Only b's old line left: nothing of the current raise.
-    expect(openMarkerUids(blocks.slice(0, 2), [b]).get("b")).toEqual({});
-  });
-
-  it("offers one link until the text changes, then two", () => {
-    const now = 1_795_990_000_000 + 40 * 60_000;
-    const raised = item();
-    expect(openJumpLinks(raised, now)).toEqual([{ which: "first", text: "raised 40m ago" }]);
-    const updated = item({ updatedMs: now - 12 * 60_000 });
-    expect(openJumpLinks(updated, now)).toEqual([
-      { which: "first", text: "raised 40m ago" },
-      { which: "latest", text: "updated 12m ago" },
-    ]);
-    expect(openJumpLinks(item({ raisedMs: now, updatedMs: now }), now)[0].text).toBe("raised just now");
-    expect(openJumpLinks(item({ raisedMs: 0, updatedMs: 0 }), now)[0].text).toBe("raised");
+describe("links and summary", () => {
+  it("offers one link until the text changes, then two, as clock times", () => {
+    const now = new Date(2026, 10, 29, 18, 30).getTime();
+    const raised = item({ raisedMs: new Date(2026, 10, 29, 17, 46).getTime(), updatedMs: new Date(2026, 10, 29, 17, 46).getTime() });
+    expect(openJumpLinks(raised, now, "en-US")).toEqual([{ which: "first", text: "asked at 5:46 PM" }]);
+    const updated = { ...raised, updatedMs: new Date(2026, 10, 29, 18, 2).getTime() };
+    expect(openJumpLinks(updated, now, "en-US").map((l) => l.text)).toEqual(["asked at 5:46 PM", "changed at 6:02 PM"]);
+    const yesterday = item({ raisedMs: new Date(2026, 10, 28, 9, 5).getTime(), updatedMs: new Date(2026, 10, 28, 9, 5).getTime() });
+    expect(openJumpLinks(yesterday, now, "en-US")[0].text).toBe("asked 9:05 AM yesterday");
+    expect(openJumpLinks(item({ raisedMs: 0, updatedMs: 0 }), now)[0].text).toBe("asked");
   });
 
   it("summarizes a list by its first question", () => {
@@ -150,28 +126,126 @@ describe("markers and links", () => {
   });
 });
 
-describe("openItemMarks: lines from the daemon's stamps", () => {
-  const ts = 1_795_990_000_500;
-  const fresh = item({ raisedMs: ts - 400, updatedMs: ts - 400 });
+describe("parseClosedItems", () => {
+  it("reads decided and dropped records, tolerant of junk", () => {
+    const out = parseClosedItems([
+      { id: "cells", question: "Drop the cells?", pick: "Dropping them", because: "They fail QC.", decided: true, raised_ms: 5, zz: 1 },
+      { id: "genes", question: "Min genes?", pick: "200" },
+      { id: "", question: "no id" },
+      null,
+      { id: "cells", question: "again" },
+    ]);
+    expect(out.map((c) => [c.id, c.decided, c.otherwise, c.raisedMs])).toEqual([
+      ["cells", true, null, 5],
+      ["genes", false, null, 0],
+    ]);
+    expect(parseClosedItems(undefined)).toEqual([]);
+  });
+});
 
-  it("draws Left open for a raise stamped at the event, once", () => {
-    expect(openItemMarks([fresh], ts, new Set()).map((m) => [m.label, m.stampMs])).toEqual([["Left open", fresh.raisedMs]]);
-    expect(openItemMarks([fresh], ts, new Set([openMarkKey(fresh.id, fresh.raisedMs)]))).toEqual([]);
+describe("openTurnSummary: what a turn did to the open items", () => {
+  const a = item({ id: "a", question: "A?", raisedMs: 100, updatedMs: 100 });
+  const b = item({ id: "b", question: "B?", raisedMs: 200, updatedMs: 200 });
+  const closed = (id: string, decided: boolean) => parseClosedItems([{ id, question: `${id}?`, pick: "x", decided }])[0];
+
+  it("lists raised and reworded items, counts the untouched", () => {
+    const reworded = { ...a, pick: "scVI", updatedMs: 300 };
+    expect(openTurnSummary([a], [reworded, b], [])).toEqual({
+      open: [
+        { item: reworded, raised: false },
+        { item: b, raised: true },
+      ],
+      earlier: 0,
+      settled: [],
+    });
+    expect(openTurnSummary([a, b], [a, { ...b, why: "new why" }], [])).toMatchObject({ earlier: 1 });
   });
 
-  it("draws Updated for a rewording stamped at the event, once", () => {
-    const old = ts - 3_600_000;
-    const reworded = item({ raisedMs: old, updatedMs: ts - 10 });
-    const seen = new Set([openMarkKey(reworded.id, old)]);
-    expect(openItemMarks([reworded], ts, seen).map((m) => m.label)).toEqual(["Updated"]);
-    seen.add(openMarkKey(reworded.id, reworded.updatedMs));
-    expect(openItemMarks([reworded], ts, seen)).toEqual([]);
+  it("is null when the turn did nothing to them", () => {
+    expect(openTurnSummary([a], [a], [])).toBeNull();
+    expect(openTurnSummary([], [], [])).toBeNull();
+    // Dropped without a record (an old journal): nothing to say.
+    expect(openTurnSummary([a], [], [])).toBeNull();
   });
 
-  it("draws nothing for stamps far from the event: carried over, restated, or raised before the journal", () => {
-    const old = item({ raisedMs: ts - OPEN_MARK_SLACK_MS - 1, updatedMs: ts - OPEN_MARK_SLACK_MS - 1 });
-    expect(openItemMarks([old], ts, new Set())).toEqual([]);
-    expect(openItemMarks([fresh], 0, new Set())).toEqual([]);
-    expect(openItemMarks([item({ raisedMs: 0, updatedMs: 0 })], ts, new Set())).toEqual([]);
+  it("settles decided items only; a dropped one is not mentioned", () => {
+    const s = openTurnSummary([a], [], [closed("a", true), closed("c", false)])!;
+    expect(s.open).toEqual([]);
+    expect(s.settled.map((c) => [c.id, c.decided])).toEqual([["a", true]]);
+    // A turn that only dropped items says nothing.
+    expect(openTurnSummary([a], [], [closed("a", false)])).toBeNull();
+    // Closed, then raised again in the same turn: open, not settled.
+    expect(openTurnSummary([], [a], [closed("a", true)])!.settled).toEqual([]);
+  });
+
+  it("with a known baseline, absent at the start is raised whatever its stamp; after a cut, only if stamped in the turn", () => {
+    const early = item({ id: "e", raisedMs: 8000, updatedMs: 8000 });
+    expect(openTurnSummary([], [early], [], 10000)!.open).toEqual([{ item: early, raised: true }]);
+    expect(openTurnSummary([], [early], [], 10000, false)).toBeNull();
+    const reworded = { ...early, updatedMs: 10500 };
+    expect(openTurnSummary([], [reworded], [], 10000, false)!.open).toEqual([{ item: reworded, raised: false }]);
+  });
+
+  it("a re-raised id (new raise stamp) is raised again", () => {
+    expect(openTurnSummary([a], [{ ...a, raisedMs: 999, updatedMs: 999 }], [])!.open[0].raised).toBe(true);
+  });
+});
+
+describe("openMarkerUids: where an item's turn-end block is", () => {
+  it("first: the block of the turn that raised it; latest: the newest block since", () => {
+    const a = item({ id: "a", raisedMs: 2_000, updatedMs: 4_000 });
+    const old = item({ id: "a", raisedMs: 1_000, updatedMs: 1_000 });
+    const blocks = [
+      { kind: "message", uid: 1 },
+      { kind: "open_turn", uid: 2, open: [{ item: old, raised: true }] },
+      { kind: "open_turn", uid: 3, open: [{ item: { ...a, updatedMs: 2_000 }, raised: true }] },
+      { kind: "open_turn", uid: 4, open: [{ item: a, raised: false }] },
+    ];
+    expect(openMarkerUids(blocks, [a]).get("a")).toEqual({ first: 3, latest: 4 });
+    // The raising turn's block trimmed: the rewording still reachable.
+    expect(openMarkerUids(blocks.slice(3), [a]).get("a")).toEqual({ latest: 4 });
+    // Still running: no block yet.
+    expect(openMarkerUids(blocks.slice(0, 2), [a]).get("a")).toEqual({});
+  });
+});
+
+describe("prose", () => {
+  it("joins the pick and its reason as two sentences", () => {
+    expect(pickJoiner("Harmony")).toBe(". ");
+    expect(pickJoiner("Drop them!")).toBe(" ");
+    expect(pickJoiner("Recompute.")).toBe(" ");
+  });
+
+  it("words the alternative once, as a sentence", () => {
+    expect(otherwiseSentence("scVI mixes better, but needs a GPU")).toBe("Otherwise scVI mixes better, but needs a GPU.");
+    expect(otherwiseSentence("Keep and flag them.")).toBe("Otherwise keep and flag them.");
+    expect(otherwiseSentence("Otherwise keep them")).toBe("Otherwise keep them.");
+    expect(otherwiseSentence("otherwise: keep them!")).toBe("Otherwise: keep them!");
+    expect(otherwiseSentence("GPU job of two hours")).toBe("Otherwise GPU job of two hours.");
+    expect(otherwiseSentence("")).toBeNull();
+    expect(otherwiseSentence(null)).toBeNull();
+  });
+
+  it("writes the end-of-answer paragraph and the settled line", () => {
+    expect(
+      turnParagraph({ pick: "recompute", because: "It takes ten minutes", why: "Mixing methods would skew batch 3", otherwise: "the rerun is saved" }),
+    ).toBe("Recommended: recompute. It takes ten minutes. Mixing methods would skew batch 3. Otherwise the rerun is saved.");
+    expect(turnParagraph({ pick: "", because: "", otherwise: null })).toBe("");
+    expect(settledLine({ question: "Drop the 212 low-quality cells?", pick: "dropping them" })).toBe(
+      "Drop the 212 low-quality cells? Went with dropping them.",
+    );
+  });
+
+  it("writes an explanation as one paragraph, never a run-on", () => {
+    expect(asSentence("It runs on CPU")).toBe("It runs on CPU.");
+    expect(asSentence("Really?")).toBe("Really?");
+    expect(
+      explanation({
+        why: "Batches still separate by donor",
+        because: "It keeps rare populations apart.",
+        otherwise: "scVI mixes better",
+      }),
+    ).toBe("It keeps rare populations apart. Batches still separate by donor. Otherwise scVI mixes better.");
+    expect(explanation({ because: "", otherwise: null })).toBe("");
   });
 });

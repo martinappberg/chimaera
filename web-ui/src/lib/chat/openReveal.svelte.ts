@@ -29,8 +29,15 @@ export interface OpenRevealHost {
   markers: () => Map<string, { first?: number; latest?: number }>;
   /** History was trimmed from the front of this chat. */
   trimmed: () => boolean;
+  /** The item was raised by the turn still running: its block is not
+   *  written yet. */
+  pending: (openItem: string, which: "first" | "latest") => boolean;
+  /** Bring the transcript to its live end. */
+  toEnd: () => void;
   /** Bring the row with this uid into view; the row, or null. */
   reveal: (uid: number) => Promise<HTMLElement | null>;
+  /** Scroll so this element sits in the middle of the visible transcript. */
+  center: (el: HTMLElement) => void;
   notice: (text: string) => void;
 }
 
@@ -51,14 +58,20 @@ export function openItemReveal(host: OpenRevealHost): { jump: (target: ChatRevea
     const gen = ++generation;
     const uid = host.markers().get(target.openItem)?.[target.which];
     if (uid === undefined) {
-      if (host.trimmed()) host.notice(TRIMMED_REASON);
+      if (host.pending(target.openItem, target.which)) host.toEnd();
+      else if (host.trimmed()) host.notice(TRIMMED_REASON);
       return;
     }
     const row = await host.reveal(uid);
     if (gen !== generation || row === null) return;
+    // The item's own paragraph in its turn's block, in the middle of the
+    // view and marked, not the whole block at the edge.
+    const targetEl =
+      row.querySelector<HTMLElement>(`[data-open-item="${CSS.escape(target.openItem)}"]`) ?? row;
+    host.center(targetEl);
     unmark();
-    marked = row;
-    row.classList.add("find-current-message");
+    marked = targetEl;
+    targetEl.classList.add("find-current-message");
     markTimer = setTimeout(unmark, MARK_MS);
   }
 

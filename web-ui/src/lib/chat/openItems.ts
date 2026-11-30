@@ -94,7 +94,7 @@ export type OpenMarkerLabel = "Left open" | "Updated";
  *  open" line for each id that is new, an "Updated" line for each whose words
  *  changed, nothing for an item restated as it was. In the new list's order.
  *  A comparison of two lists only (the dashboard's "changed since"): the
- *  chat's transcript lines come from the daemon's stamps, `openItemMarks`. */
+ *  chat's turn-end block comes from `openTurnSummary`. */
 export function openItemChanges(
   previous: readonly OpenItem[],
   next: readonly OpenItem[],
@@ -109,93 +109,214 @@ export function openItemChanges(
   return out;
 }
 
-/** How far a stamp may sit from its event's journal time and still be that
- *  event's own: the daemon stamps an item and journals it at once, so only
- *  clock steps and serialization separate the two. */
-export const OPEN_MARK_SLACK_MS = 30_000;
-
-/** The key a transcript line is known by: the item and the stamp it marks. */
-export function openMarkKey(id: string, stampMs: number): string {
-  return `${id}\u0000${stampMs}`;
+/** An item the agent closed during a turn (`closed` on an `open_items`
+ *  event): settled by its choice (`decided`), or dropped without saying,
+ *  when what happened is not known. Additive on the wire, absent in older
+ *  journals. */
+export interface ClosedOpenItem {
+  id: string;
+  question: string;
+  pick: string;
+  because: string;
+  otherwise: string | null;
+  /** The agent said it went with its pick; false: it only dropped the
+   *  item, so nothing is claimed about the outcome. */
+  decided: boolean;
+  raisedMs: number;
 }
 
-/** The transcript lines an `open_items` event at journal time `tsMs` adds,
- *  decided from the daemon's stamps alone, never from the previous list: a
- *  "Left open" line when `raisedMs` is this event's own (within
- *  {@link OPEN_MARK_SLACK_MS} of `tsMs`) and no line marks it yet; an
- *  "Updated" line likewise for `updatedMs` once it is past `raisedMs`. A list
- *  carried over a restart, restated, or first seen after its raise was
- *  trimmed adds nothing, so live, replayed and truncated journals agree. */
-export function openItemMarks(
-  items: readonly OpenItem[],
-  tsMs: number,
-  seen: ReadonlySet<string>,
-): { item: OpenItem; label: OpenMarkerLabel; stampMs: number }[] {
-  const own = (ms: number) => ms > 0 && tsMs > 0 && Math.abs(ms - tsMs) <= OPEN_MARK_SLACK_MS;
-  const out: { item: OpenItem; label: OpenMarkerLabel; stampMs: number }[] = [];
-  for (const item of items) {
-    if (own(item.raisedMs) && !seen.has(openMarkKey(item.id, item.raisedMs))) {
-      out.push({ item, label: "Left open", stampMs: item.raisedMs });
-    }
-    if (item.updatedMs > item.raisedMs && own(item.updatedMs) && !seen.has(openMarkKey(item.id, item.updatedMs))) {
-      out.push({ item, label: "Updated", stampMs: item.updatedMs });
-    }
+/** Closed items from the wire: tolerant like `parseOpenItems`, the first of
+ *  a repeated id kept, bounded. */
+export function parseClosedItems(raw: unknown): ClosedOpenItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ClosedOpenItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (out.length >= 16) break;
+    if (entry === null || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    const id = text(e.id, ID_MAX);
+    const question = text(e.question, LINE_MAX);
+    if (id === "" || question === "" || seen.has(id)) continue;
+    seen.add(id);
+    const otherwise = text(e.otherwise, TEXT_MAX);
+    out.push({
+      id,
+      question,
+      pick: text(e.pick, LINE_MAX),
+      because: text(e.because, TEXT_MAX),
+      otherwise: otherwise === "" ? null : otherwise,
+      decided: e.decided === true,
+      raisedMs: stamp(e.raised_ms ?? e.raisedMs),
+    });
   }
   return out;
 }
 
-/** A transcript marker's line: "Left open · Which batch correction?". */
-export function openMarkerText(marker: { label: string; question: string }): string {
-  return `${marker.label} · ${marker.question}`;
+/** One turn's open items, as its turn-end block lists them. */
+export interface OpenTurnSummary {
+  /** Raised or reworded in the turn and still open, in the list's order;
+   *  `raised`: new in the turn (else reworded). */
+  open: { item: OpenItem; raised: boolean }[];
+  /** Still open from before the turn, untouched by it. */
+  earlier: number;
+  /** Closed in the turn with the agent's decision (`decided`), the newest
+   *  record of each id. An item dropped without one is not listed: it just
+   *  leaves the open list; the block that raised it is its trace. */
+  settled: ClosedOpenItem[];
 }
 
-/** The marker blocks' shape, as much of it as the lookup needs. */
-interface MarkerLike {
+/** Slack between a turn's journal start and the daemon's item stamps. */
+const TURN_SLACK_MS = 1_000;
+
+/** What a turn did to the open items, from the list at its start, the list
+ *  at its end and what it closed. Null when it did nothing worth saying (a
+ *  turn that only dropped items says nothing). An item raised and settled
+ *  inside the turn shows only as settled. */
+export function openTurnSummary(
+  start: readonly OpenItem[],
+  end: readonly OpenItem[],
+  closed: readonly ClosedOpenItem[],
+  startedMs = 0,
+  baselineKnown = true,
+): OpenTurnSummary | null {
+  const before = new Map(start.map((item) => [item.id, item]));
+  // With a trustworthy start list, absent from it means raised in the turn.
+  // After a cut (compaction) the start list may be missing standing items:
+  // then an item counts as raised only when stamped during this turn (a
+  // little slack for the two clocks' order).
+  const trusted = baselineKnown || startedMs <= 0;
+  const during = (ms: number) => ms >= startedMs - TURN_SLACK_MS;
+  const open: { item: OpenItem; raised: boolean }[] = [];
+  for (const item of end) {
+    const was = before.get(item.id);
+    if (was !== undefined && was.raisedMs === item.raisedMs) {
+      if (wording(was) !== wording(item)) open.push({ item, raised: false });
+    } else if (trusted || was !== undefined || during(item.raisedMs)) {
+      open.push({ item, raised: true });
+    } else if (item.updatedMs > item.raisedMs && during(item.updatedMs)) {
+      // Raised before this journal reached it (a compacted journal starts at
+      // a turn with no standing list): reworded here, not raised here.
+      open.push({ item, raised: false });
+    }
+  }
+  const still = new Set(end.map((item) => item.id));
+  const byId = new Map<string, ClosedOpenItem>();
+  for (const c of closed) if (!still.has(c.id) && c.decided) byId.set(c.id, c);
+  const settled = [...byId.values()];
+  if (open.length === 0 && settled.length === 0) return null;
+  return { open, earlier: end.length - open.length, settled };
+}
+
+/** The turn-end blocks' shape, as much of it as the lookup needs. */
+interface TurnBlockLike {
   kind: string;
   uid: number;
-  itemId?: unknown;
-  label?: unknown;
-  stampMs?: unknown;
+  open?: unknown;
 }
 
-/** Where each current item's transcript lines are (uids): `first`, the "Left
- *  open" line of its current raise (`raisedMs`); `latest`, its newest line
- *  since that raise. Either is absent when its line is not in `blocks` (it
- *  was trimmed from a long chat, or the raise predates this journal). One
- *  pass over the blocks. */
+/** Where each current item's transcript trace is (block uids): `first`,
+ *  the turn-end block of the turn that raised it (its current
+ *  `raisedMs`); `latest`, the newest block that lists it since. Either is
+ *  absent while the turn is still running, or when its block was trimmed
+ *  from a long chat or predates this journal. One pass over the blocks. */
 export function openMarkerUids(
-  blocks: readonly MarkerLike[],
+  blocks: readonly TurnBlockLike[],
   items: readonly OpenItem[],
 ): Map<string, { first?: number; latest?: number }> {
   const raised = new Map(items.map((item) => [item.id, item.raisedMs]));
   const out = new Map<string, { first?: number; latest?: number }>();
   for (const item of items) out.set(item.id, {});
   for (const block of blocks) {
-    if (block.kind !== "open_marker" || typeof block.itemId !== "string") continue;
-    const since = raised.get(block.itemId);
-    const stampMs = typeof block.stampMs === "number" ? block.stampMs : 0;
-    if (since === undefined || stampMs < since) continue;
-    const at = out.get(block.itemId)!;
-    if (block.label === "Left open" && stampMs === since) at.first = block.uid;
-    at.latest = block.uid;
+    if (block.kind !== "open_turn" || !Array.isArray(block.open)) continue;
+    for (const entry of block.open as { item: OpenItem; raised: boolean }[]) {
+      const since = raised.get(entry.item.id);
+      if (since === undefined || entry.item.raisedMs !== since) continue;
+      const at = out.get(entry.item.id)!;
+      if (entry.raised) at.first = block.uid;
+      at.latest = block.uid;
+    }
   }
   return out;
 }
 
+// --- prose ---------------------------------------------------------------------
+
+/** The end-of-answer paragraph after an item's bold question:
+ *  "Recommended: <pick>." then the reason, the why and the alternative. */
+export function turnParagraph(item: { why?: string; pick: string; because: string; otherwise: string | null }): string {
+  return [
+    item.pick.trim() !== "" ? `Recommended: ${asSentence(item.pick)}` : "",
+    asSentence(item.because),
+    asSentence(item.why ?? ""),
+    otherwiseSentence(item.otherwise) ?? "",
+  ]
+    .filter((s) => s !== "")
+    .join(" ");
+}
+
+/** A settled item's one quiet line: "<question> Went with <pick>." */
+export function settledLine(item: { question: string; pick: string }): string {
+  return item.pick.trim() !== "" ? `${item.question} Went with ${asSentence(item.pick)}` : `${item.question} Settled.`;
+}
+
+/** Ends like a sentence: the agent's own mark, else a full stop. */
+export function asSentence(text: string): string {
+  const t = text.trim();
+  if (t === "") return "";
+  return /[.!?…]["”’)\]]*$/.test(t) ? t : `${t}.`;
+}
+
+/** What goes between the pick and its reason so the two read as two
+ *  sentences: "Harmony. It keeps…" — no second mark when the pick already
+ *  ends in one ("Drop them!"). */
+export function pickJoiner(pick: string): string {
+  return /[.!?…:;]["”’)\]]*$/.test(pick.trim()) ? " " : ". ";
+}
+
+/** The alternative as one sentence: "Otherwise " + the agent's text (its
+ *  own leading "Otherwise" not doubled, a sentence-initial capital lowered
+ *  unless it starts an acronym or a name like "scVI"), ending in a mark.
+ *  Null when there is none. */
+export function otherwiseSentence(text: string | null): string | null {
+  const t = (text ?? "").trim();
+  if (t === "") return null;
+  if (/^otherwise\b/i.test(t)) return asSentence(`O${t.slice(1)}`);
+  const lowered = /^[A-Z][a-z]/.test(t) ? t[0].toLowerCase() + t.slice(1) : t;
+  return asSentence(`Otherwise ${lowered}`);
+}
+
+/** An item's explanation as one paragraph — the reason, then the why, then
+ *  the alternative, the order the end-of-answer paragraph uses, so the
+ *  reason sits right after the pick it explains ("It keeps…") — for a place
+ *  that names the pick already (the Open card's row line). */
+export function explanation(item: { why?: string; because: string; otherwise: string | null }): string {
+  return [asSentence(item.because), asSentence(item.why ?? ""), otherwiseSentence(item.otherwise) ?? ""]
+    .filter((s) => s !== "")
+    .join(" ");
+}
+
 export type OpenJump = "first" | "latest";
 
-/** The links into the transcript an item's row offers, in order: "raised 40m
- *  ago" and "updated 12m ago" once its text changed, else "raised 12m ago".
- *  Times through the chat's one timestamp ladder (`shared/time.ts`). */
-export function openJumpLinks(item: OpenItem, nowMs: number): { which: OpenJump; text: string }[] {
+/** When a stamp was, as a link says it: "at 5:46 PM" today, else the
+ *  chat's own timestamp ladder ("5:46 PM yesterday", "Mon 5:46 PM", a
+ *  date). "" for a missing stamp. */
+export function openWhen(ms: number, nowMs: number, locale?: string): string {
+  if (ms <= 0) return "";
+  const at = new Date(ms);
+  if (at.toDateString() === new Date(nowMs).toDateString()) {
+    return `at ${new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(at)}`;
+  }
+  return formatMessageTimestamp(ms, nowMs, locale);
+}
+
+/** The links into the transcript an item's row offers, in order: "asked at
+ *  5:46 PM", and "changed at 6:02 PM" once its text changed. */
+export function openJumpLinks(item: OpenItem, nowMs: number, locale?: string): { which: OpenJump; text: string }[] {
   // A journal without stamps says the verb alone, never "1970".
-  const ago = (verb: string, ms: number) => {
-    if (ms <= 0) return verb;
-    const label = formatMessageTimestamp(ms, nowMs);
-    return `${verb} ${label === "now" ? "just now" : label}`;
-  };
-  const raised = { which: "first" as const, text: ago("raised", item.raisedMs) };
-  if (item.updatedMs > item.raisedMs) return [raised, { which: "latest", text: ago("updated", item.updatedMs) }];
+  const say = (verb: string, ms: number) => [verb, openWhen(ms, nowMs, locale)].filter((s) => s !== "").join(" ");
+  const raised = { which: "first" as const, text: say("asked", item.raisedMs) };
+  if (item.updatedMs > item.raisedMs) return [raised, { which: "latest", text: say("changed", item.updatedMs) }];
   return [raised];
 }
 

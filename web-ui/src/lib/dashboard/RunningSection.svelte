@@ -11,6 +11,7 @@
    * `dashboard.cardDensity` can pin either. No label: the section reads as
    * itself. Absent when nothing runs.
    */
+  import { fold } from "../chat/motion";
   import GoalGlyph from "../shared/GoalGlyph.svelte";
   import Chevron from "../shared/Chevron.svelte";
   import { inlineMarkdown } from "../shared/inlineMarkdown";
@@ -24,6 +25,7 @@
   import { getSetting } from "../settings/store.svelte";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
+  import SectionLabel from "./SectionLabel.svelte";
   import StateDot from "./StateDot.svelte";
   import { cardFooter, cardSteps, foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
@@ -53,7 +55,7 @@
   /** Only idle agents fold: anyone with something to say always shows. */
   const hasPhrase = (s: Session): boolean => runningPhrase(s, clock.ms) !== null;
   const folded = $derived(foldRunning(agents, hasPhrase, false));
-  const rows = $derived(expanded ? agents : folded.shown);
+  const foldedIds = $derived(new Set(folded.shown.map((s) => s.id)));
 
   function goalTone(status: string): "active" | "idle" | "warn" {
     return status === "active" ? "active" : status === "paused" ? "idle" : "warn";
@@ -90,6 +92,15 @@
   </svg>
 {/snippet}
 
+{#snippet inProgress()}
+  <!-- The label's mark: the task list's step-in-hand ring, in the label's
+       own muted tone (Open's diamond is its pair). -->
+  <svg class="label-mark" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.5" class="track" />
+    <path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="arc" />
+  </svg>
+{/snippet}
+
 {#snippet said(p: Phrase)}
   {#if p.markdown}
     <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
@@ -100,7 +111,8 @@
 {/snippet}
 
 {#if agents.length > 0 || jobs.length > 0 || terminals !== null}
-  <section class="running" aria-label="Running">
+  <section class="running" aria-labelledby="dash-running">
+    <SectionLabel id="dash-running" text="In progress" glyph={inProgress} />
     {#if cards}
       {#each agents as s (s.id)}
         {@const plan = planLabel(s.plan)}
@@ -184,7 +196,7 @@
     {#if (!cards && agents.length > 0) || jobs.length > 0}
       <ListBox>
         {#if !cards}
-          {#each rows as s (s.id)}
+          {#snippet row(s: Session)}
             {@const plan = planLabel(s.plan)}
             {@const phrase = runningPhrase(s, clock.ms)}
             <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
@@ -200,6 +212,15 @@
                 {#if plan !== null}<span>{plan}</span>{/if}
               {/snippet}
             </ListRow>
+          {/snippet}
+          <!-- In order, one wrapper per row: it folds in or out only when the
+               row joins or leaves what is listed (the fold toggled, a row
+               crossing the fold while folded); a row crossing while the list
+               is open keeps its node, so it is never drawn twice. -->
+          {#each agents as s (s.id)}
+            {#if expanded || foldedIds.has(s.id)}
+              <div class="row-wrap" transition:fold>{@render row(s)}</div>
+            {/if}
           {/each}
           {#if folded.hidden > 0}
             <ListRow quiet onclick={() => (expanded = !expanded)}>
@@ -231,6 +252,26 @@
     flex-direction: column;
     gap: 8px;
     min-width: 0;
+  }
+  /* The label keeps the distance to its first card that Open's label has to
+     its list (its own 7px), not that plus the cards' gap. */
+  .running > :global(.sec) {
+    margin-bottom: -8px;
+  }
+  .label-mark {
+    flex: none;
+  }
+  .label-mark .track,
+  .label-mark .arc {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+  }
+  .label-mark .track {
+    opacity: 0.4;
+  }
+  .label-mark .arc {
+    stroke-linecap: round;
   }
 
   /* The NoGoal sketch's agent card: a header line, then the goal, the mini
@@ -450,5 +491,10 @@
     padding: 0 2px;
     font-size: var(--text-xs);
     color: var(--muted);
+  }
+  .row-wrap {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
 </style>

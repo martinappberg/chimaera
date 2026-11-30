@@ -35,6 +35,15 @@ export interface TimelineEvidence {
    *  tables…): workspace-relative, at most 12 (`OUTPUTS_MAX`). Absent on
    *  older rows. */
   outputs?: string[];
+  /** The produced files the agent embedded inline in its answer, with its
+   *  caption when it gave one (same path convention as `outputs`), at most
+   *  12. Absent on older rows. */
+  shown?: TimelineShown[];
+}
+
+export interface TimelineShown {
+  path: string;
+  caption?: string;
 }
 
 /** The daemon's cap on an episode's `evidence.outputs`. */
@@ -149,6 +158,27 @@ async function json<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** `evidence.shown`, tolerantly: `{path, caption?}` objects with string
+ *  fields (a bare path string is read as one without a caption), at most
+ *  `OUTPUTS_MAX`; anything else is dropped. */
+export function parseShown(raw: unknown): TimelineShown[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TimelineShown[] = [];
+  for (const x of raw) {
+    if (out.length >= OUTPUTS_MAX) break;
+    if (typeof x === "string") {
+      if (x !== "") out.push({ path: x });
+      continue;
+    }
+    if (x === null || typeof x !== "object") continue;
+    const { path, caption } = x as { path?: unknown; caption?: unknown };
+    if (typeof path !== "string" || path === "") continue;
+    const c = typeof caption === "string" ? caption.trim().slice(0, 200) : "";
+    out.push(c !== "" ? { path, caption: c } : { path });
+  }
+  return out;
+}
+
 /** Defensive entry parse (the compute.ts idiom): a malformed row is dropped,
  *  never allowed to blank the whole list. Optional sub-objects pass through
  *  typed — every consumer treats their fields as possibly absent. */
@@ -159,13 +189,18 @@ export function parseEntry(raw: unknown): TimelineEntry | null {
     return null;
   }
   const ev = r.evidence as Record<string, unknown> | undefined;
-  if (typeof ev === "object" && ev !== null && "outputs" in ev) {
-    // Paths render as tiles and become file opens: only strings, bounded.
-    const raw = ev.outputs;
-    const outputs = Array.isArray(raw)
-      ? raw.filter((p): p is string => typeof p === "string" && p !== "").slice(0, OUTPUTS_MAX)
-      : [];
-    return { ...(r as unknown as TimelineEntry), evidence: { ...(ev as unknown as TimelineEvidence), outputs } };
+  if (typeof ev === "object" && ev !== null && ("outputs" in ev || "shown" in ev)) {
+    // Paths render as tiles and become file opens, captions as text: only
+    // strings, bounded.
+    const evidence = { ...(ev as unknown as TimelineEvidence) };
+    if ("outputs" in ev) {
+      const raw = ev.outputs;
+      evidence.outputs = Array.isArray(raw)
+        ? raw.filter((p): p is string => typeof p === "string" && p !== "").slice(0, OUTPUTS_MAX)
+        : [];
+    }
+    if ("shown" in ev) evidence.shown = parseShown(ev.shown);
+    return { ...(r as unknown as TimelineEntry), evidence };
   }
   return r as unknown as TimelineEntry;
 }

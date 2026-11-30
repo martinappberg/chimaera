@@ -16,20 +16,23 @@
 </script>
 
 <script lang="ts">
-  import Chevron from "../shared/Chevron.svelte";
   import { watchPaneVisible } from "../previews/paneVisible";
   import { pageVisible } from "../shared/visibility";
   import { messageTimestampRefreshIn } from "../shared/time";
   import OpenGlyph from "./OpenGlyph.svelte";
-  import { openJumpLinks, type OpenItem, type OpenJump } from "./openItems";
+  import { fold } from "./motion";
+  import { explanation, openJumpLinks, type OpenItem, type OpenJump } from "./openItems";
 
   /**
-   * One open item: a line that is always exactly one line tall (the
-   * question, then "→ pick"), opening in place to the agent's explanation —
-   * why it matters, what it went with and why, what the alternative would
-   * mean — a Reply, and the links into the chat where it was raised and
-   * last changed. The chat's Open card and the dashboard draw this same row.
-   * Agent text is plain text here: never markup.
+   * One open item: one line in the host's body type — the question, then
+   * "Recommended: <pick>" with only the word muted — and the whole line is
+   * the button. Opened, the agent's reasons follow as one paragraph (why,
+   * the reason, the alternative), then quiet links: Reply, and "asked at
+   * 5:46 PM" into the chat where it was raised ("changed at …" when it
+   * changed). The chat's Open card and the dashboard draw this same row;
+   * the host sets the type (`--open-row-font-size`, `--open-row-line-height`)
+   * and may set a minimum height (`--open-row-height`). Agent text is plain
+   * text here: never markup.
    */
   interface Props {
     item: OpenItem;
@@ -49,6 +52,10 @@
   let { item, sourceLabel = null, onReply = null, onJump, jumpDisabledReason = null, groupKey = null }: Props = $props();
 
   const group = getContext<RowGroup | undefined>(GROUP);
+  /** In a group (the chat's Open card, a dashboard chat's items) the
+   *  heading carries the diamond: the rows are plain. */
+  const grouped = $derived(group !== undefined || groupKey !== null);
+  const said = $derived(explanation(item));
   let ownOpen = $state(false);
   const key = $derived(groupKey ?? item.id);
   const expanded = $derived(group !== undefined ? group.open === key : ownOpen);
@@ -102,85 +109,84 @@
   };
 </script>
 
-<div class="open-row" class:expanded bind:this={rowEl}>
-  <button
-    type="button"
-    class="line"
-    aria-expanded={expanded}
-    title={item.question}
-    onclick={toggle}
-  >
-    <span class="mark"><OpenGlyph /></span>
+<div class="open-row" class:expanded class:grouped bind:this={rowEl}>
+  <button type="button" class="line" aria-expanded={expanded} title={item.question} onclick={toggle}>
+    {#if !grouped}<span class="mark"><OpenGlyph /></span>{/if}
     <span class="words">
       <span class="question">{item.question}</span>
       {#if sourceLabel}<span class="source" style:min-width="{Math.min([...sourceLabel].length, 6)}ch"
           >{sourceLabel}</span
         >{/if}
       {#if item.pick !== ""}
-        <span class="pick"><span class="arrow" aria-hidden="true">→</span><span class="sr-only">going with</span> {item.pick}</span>
+        <span class="pick"><span class="rec">Recommended:</span> {item.pick}</span>
       {/if}
     </span>
-    <Chevron open={expanded} />
   </button>
   {#if expanded}
-    <div class="body">
-      {#if item.why !== ""}<p>{item.why}</p>{/if}
-      <p><span class="picked">{item.pick}</span>{item.because !== "" ? ` ${item.because}` : ""}</p>
-      {#if item.otherwise !== null}<p class="otherwise">Otherwise {item.otherwise}</p>{/if}
-      <div class="actions">
+    <div class="body" transition:fold>
+      {#if said !== ""}<p>{said}</p>{/if}
+      <div class="links">
         {#if onReply}
-          <button type="button" class="opt reply" onclick={() => onReply?.()}>Reply</button>
+          <button type="button" class="link" onclick={() => onReply?.()}>Reply</button>
         {/if}
-        <span class="trace">
-          {#each links as link (link.which)}
-            <button
-              type="button"
-              class="jump"
-              aria-disabled={link.disabled ? "true" : undefined}
-              title={link.disabled ?? LINK_TITLE[link.which]}
-              onclick={() => {
-                if (!link.disabled) onJump(link.which);
-              }}>{link.text}</button
-            >
-          {/each}
-        </span>
+        {#each links as link, i (link.which)}
+          {#if onReply || i > 0}<span class="dot" aria-hidden="true">·</span>{/if}
+          <button
+            type="button"
+            class="link jump"
+            aria-disabled={link.disabled ? "true" : undefined}
+            title={link.disabled ?? LINK_TITLE[link.which]}
+            onclick={() => {
+              if (!link.disabled) onJump(link.which);
+            }}>{link.text}</button
+          >
+        {/each}
       </div>
     </div>
   {/if}
 </div>
 
 <style>
-  /* Its own size: the dashboard mounts it straight into a list whose other
-     rows are --text-sm, where it would otherwise take the page's base size. */
+  /* The host's body type (the chat card passes the transcript's); the
+     dashboard's list size otherwise. */
   .open-row {
     min-width: 0;
-    font-size: var(--text-sm);
+    font-size: var(--open-row-font-size, var(--text-md));
+    line-height: var(--open-row-line-height, 1.5);
+    color: var(--fg);
   }
-  /* One line, hover or not: everything that might grow clips instead, and
-     hover changes only colors. */
+  /* A hairline between rows of one group. */
+  :global(.open-row.grouped) + .open-row.grouped {
+    border-top: 1px solid color-mix(in srgb, var(--edge) 70%, transparent);
+  }
+  /* One line, hover or not; the tint runs into the host's side padding so
+     the words stay on its edge. Hover and focus change only colours. */
   .line {
     display: flex;
     align-items: center;
     gap: 8px;
-    width: 100%;
+    box-sizing: border-box;
+    width: calc(100% + 16px);
     min-width: 0;
-    /* The host may set the row's height (the dashboard matches its other
-       list rows); it stays one line at any value. */
-    height: var(--open-row-height, 26px);
-    padding: 0 8px;
+    min-height: var(--open-row-height, auto);
+    margin: 0 -8px;
+    padding: 6px 8px;
     border: none;
-    border-radius: 5px;
+    border-radius: 6px;
     background: none;
-    color: var(--fg);
+    color: inherit;
     font: inherit;
     text-align: left;
     white-space: nowrap;
     cursor: pointer;
     transition: background-color 0.12s ease;
   }
-  .line:hover,
-  .line:focus-visible {
+  .line:hover {
     background: var(--hover-tint);
+  }
+  /* Opened, its reasons follow the question closely (a click's change). */
+  .expanded .line {
+    padding-bottom: 2px;
   }
   .line:focus-visible {
     outline: 2px solid var(--focus-ring);
@@ -191,18 +197,13 @@
     flex: none;
     color: var(--muted);
   }
-  .expanded .mark {
-    color: var(--accent);
-  }
-  /* The words share one baseline (the name is smaller, so by baseline, not
-     by box); the glyph and chevron stay centred on the line. Squeezed, the
-     name gives way first (its far larger shrink weight) from about 14
-     characters down to about 6 (its inline min-width, or its own length when
-     shorter), then the question; the pick keeps its place at the end. */
+  /* The words on one baseline: the question takes the room it needs, the
+     chat's name gives way first (its far larger shrink weight) down to
+     about six characters, then the question, then the pick. */
   .words {
     display: flex;
     align-items: baseline;
-    gap: 8px;
+    gap: 6px;
     flex: 1 1 auto;
     min-width: 0;
   }
@@ -211,6 +212,24 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .expanded .question {
+    font-weight: 600;
+  }
+  /* Opened, nothing is cut: the question and the pick wrap as one sentence
+     in a narrow pane instead of ending in "…". */
+  .expanded .line {
+    white-space: normal;
+  }
+  .expanded .words {
+    display: block;
+  }
+  .expanded .question,
+  .expanded .pick {
+    overflow: visible;
+  }
+  .expanded .question {
+    margin-right: 6px;
   }
   .source {
     flex: 0 1000 auto;
@@ -222,60 +241,37 @@
     font-size: var(--text-xs);
   }
   .pick {
-    flex: 0 1 auto;
-    margin-left: auto;
-    padding-left: 4px;
-    max-width: 40%;
+    flex: 0 2 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    color: var(--fg);
   }
-  .arrow {
+  .rec {
     color: var(--muted);
   }
   .body {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    padding: 3px 8px 8px 28px;
-    color: var(--fg);
-    line-height: 1.45;
-    overflow-wrap: anywhere;
+    padding: 0 0 8px;
+  }
+  /* Under the question: past the diamond when the row has one. */
+  .open-row:not(.grouped) .body {
+    padding-left: 22px;
   }
   p {
     margin: 0;
+    overflow-wrap: anywhere;
   }
-  .picked {
-    font-weight: 500;
-  }
-  .otherwise {
-    color: var(--muted);
-  }
-  .actions {
+  .links {
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    margin-top: 2px;
-  }
-  .reply {
-    padding: 1px 10px;
-    font-size: var(--text-xs);
-  }
-  .trace {
-    display: inline-flex;
     align-items: baseline;
     flex-wrap: wrap;
-    gap: 2px 10px;
-    min-width: 0;
+    gap: 2px 7px;
+    margin-top: 4px;
     color: var(--muted);
     font-size: var(--text-xs);
+    line-height: 1.5;
   }
-  /* Both links alike, and plainly links: a dotted underline at rest, a
-     solid one under the pointer (color and line only; nothing moves). */
-  .jump {
-    padding: 2px 0;
+  .link {
+    padding: 0;
     border: 0;
     background: none;
     color: var(--muted);
@@ -286,18 +282,18 @@
     text-underline-offset: 3px;
     cursor: pointer;
   }
-  .jump:hover {
+  .link:hover {
     color: var(--fg);
     text-decoration-style: solid;
     text-decoration-color: currentColor;
   }
-  .jump:focus-visible {
+  .link:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
     border-radius: 2px;
   }
-  .jump[aria-disabled="true"],
-  .jump[aria-disabled="true"]:hover {
+  .link[aria-disabled="true"],
+  .link[aria-disabled="true"]:hover {
     opacity: 0.55;
     color: var(--muted);
     cursor: default;

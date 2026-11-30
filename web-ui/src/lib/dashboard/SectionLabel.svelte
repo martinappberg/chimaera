@@ -1,8 +1,7 @@
 <script lang="ts">
   /**
    * A section's small label row: an optional glyph, the word, a count or a
-   * "from …" in regular weight, and a quiet link at the end. Sections that
-   * read as themselves (Running) carry no label at all.
+   * "from …" in regular weight, and a quiet link at the end.
    */
   import type { Snippet } from "svelte";
 

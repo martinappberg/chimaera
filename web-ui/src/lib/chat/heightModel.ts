@@ -133,9 +133,12 @@ export function blockWeight(
         return failureLines(block.reason ?? block.text, block.reason !== undefined, charsPerLine) + 0.5;
       }
       return textLines(block.text, charsPerLine) + 0.5;
+    case "open_turn":
+      // The label, a paragraph of about three lines an item, one quiet
+      // line per settled item.
+      return (block.open.length > 0 ? 1 + 3 * block.open.length : 0) + block.settled.length;
     case "wake":
     case "goal":
-    case "open_marker":
     case "finished":
       return 1;
   }

@@ -26,14 +26,16 @@
     source: string | null;
     fresh: boolean;
     now: number;
-    /** Two columns by two rows (the lead picture). */
+    /** Two columns by two rows (the headline, with three columns). */
     big: boolean;
+    /** The grid's headline picture (its caption reads as the sketch's). */
+    headline?: boolean;
     onOpen: () => void;
     onKeep: () => void;
     onRemove: () => void;
   }
 
-  let { tile, abs, info, source, fresh, now, big, onOpen, onKeep, onRemove }: Props = $props();
+  let { tile, abs, info, source, fresh, now, big, headline = false, onOpen, onKeep, onRemove }: Props = $props();
 
   const name = $derived(outputName(tile.path));
   const kind = $derived(embedKind({ path: abs, kind: "file" }));
@@ -44,6 +46,7 @@
   const fades = $derived(
     scaled || kind === "html" || kind === "pdf" || kind === "table" || kind === "xlsx",
   );
+  const ageOnly = $derived(tile.ts !== null ? [shortAge(tile.ts, now)] : []);
   const meta = $derived([source, tile.ts !== null ? shortAge(tile.ts, now) : null].filter((x): x is string => x !== null && x !== ""));
 </script>
 
@@ -64,10 +67,23 @@
       <EmbedCard path={abs} {info} compact thumbnail chrome={false} onOpen={() => onOpen()} />
     </div>
   </div>
-  <div class="caption">
-    <button class="name" title="open {tile.path} in a pane" onclick={onOpen}>{name}</button>
+  <div class="caption" class:headline>
+    {#if tile.caption !== null}
+      <!-- The agent's own caption (plain text) as the title; the file then
+           sits in the meta line by its path. -->
+      <button class="title" title="open {tile.path} in a pane" onclick={onOpen}>{tile.caption}</button>
+    {:else}
+      <button class="name" title="open {tile.path} in a pane" onclick={onOpen}>{name}</button>
+    {/if}
     <div class="meta">
-      {#if meta.length > 0}<span class="what">{meta.join(" · ")}</span>{/if}
+      {#if tile.caption !== null}
+        <!-- Under a caption the file is named in the file face: the headline
+             has room for its path and the chat; a small tile says the file
+             and the age. -->
+        <span class="path">{headline ? tile.path : name}</span>
+        {#if (headline ? meta : ageOnly).length > 0}<span class="sep">·</span>{/if}
+        <span class="what">{(headline ? meta : ageOnly).join(" · ")}</span>
+      {:else if meta.length > 0}<span class="what">{meta.join(" · ")}</span>{/if}
       {#if fresh}<span class="new" title="new since you last looked"></span>{/if}
       {#if tile.kept}<span class="kept" title="kept on the dashboard">{@render pin(11)}</span>{/if}
     </div>
@@ -178,8 +194,13 @@
     min-height: 0;
     height: 100%;
   }
-  /* Pictures: flush, contained and centred in the preview; the card's own
-     tone shows only where the picture's shape leaves bands. */
+  /* A figure is drawn for paper: where its shape leaves bands, and under a
+     transparent picture, the ground is white in either theme (the dark
+     card's tone put dark bars around a white plot). */
+  .preview.k-image {
+    background: var(--figure-ground);
+  }
+  /* Pictures: flush, contained and centred in the preview. */
   .preview :global(.image-body) {
     height: 100%;
     box-sizing: border-box;
@@ -272,9 +293,29 @@
     white-space: nowrap;
     cursor: pointer;
   }
+  .title {
+    appearance: none;
+    border: none;
+    background: none;
+    padding: 0;
+    font: inherit;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--fg);
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .headline .title {
+    font-size: var(--text-md);
+  }
+  .title:hover,
   .name:hover {
     text-decoration: underline;
   }
+  .title:focus-visible,
   .name:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
@@ -289,11 +330,27 @@
     font-size: var(--text-xs);
     color: var(--muted);
   }
+  .path {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--file-font);
+  }
+  .sep {
+    flex: none;
+  }
   .what {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* Beside a path, the path gives way first. */
+  .path ~ .what {
+    flex: none;
+    max-width: 60%;
   }
   .new {
     flex: none;

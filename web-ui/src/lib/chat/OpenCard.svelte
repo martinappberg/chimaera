@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import Chevron from "../shared/Chevron.svelte";
   import OpenGlyph from "./OpenGlyph.svelte";
+  import { fold } from "./motion";
   import OpenItemRow, { openRowGroup } from "./OpenItemRow.svelte";
   import { openItemKey, openSummary, type OpenItem } from "./openItems";
 
@@ -20,10 +22,15 @@
     /** A read-only view (a subagent's): no Reply. */
     readOnly?: boolean;
     onReply: (item: OpenItem) => void;
+    /** Reply to every item at once (the unfolded heading's "Reply to all"). */
+    onReplyAll?: (items: OpenItem[]) => void;
     onJump: (item: OpenItem, which: "first" | "latest") => void;
     jumpDisabledReason?: (item: OpenItem, which: "first" | "latest") => string | null;
+    /** Bumped to unfold the card (a turn's "N more still open from
+     *  earlier"); a value it mounts with does nothing. */
+    showRequest?: number;
   }
-  let { items, visible = true, embedded = false, readOnly = false, onReply, onJump, jumpDisabledReason }: Props =
+  let { items, visible = true, embedded = false, readOnly = false, onReply, onReplyAll, onJump, jumpDisabledReason, showRequest = 0 }: Props =
     $props();
 
   openRowGroup();
@@ -33,30 +40,55 @@
   $effect(() => {
     if (items.length === 0) userOpen = false;
   });
+  let seenRequest = untrack(() => showRequest);
+  $effect(() => {
+    if (showRequest === seenRequest) return;
+    seenRequest = showRequest;
+    userOpen = true;
+  });
   const folded = $derived(!embedded && !userOpen);
   const summary = $derived(openSummary(items));
   const toggleLabel = $derived(folded ? "show open items" : "collapse open items");
 </script>
 
-<section class="open-card" class:pinned-card={!embedded} class:visible class:folded aria-label="Open">
+<section
+  class="open-card quiet-scrollbar"
+  class:pinned-card={!embedded}
+  class:visible
+  class:folded
+  class:embedded
+  aria-label="Open"
+>
   {#if !embedded}
-    <button
-      type="button"
-      class="heading"
-      aria-expanded={!folded}
-      aria-label="{toggleLabel} ({items.length})"
-      title={folded ? `${toggleLabel} · ${summary}` : toggleLabel}
-      onclick={() => (userOpen = folded)}
-    >
-      <span class="glyph"><OpenGlyph /></span>
-      <span class="kind">Open</span>
-      <span class="summary">{folded ? summary : ""}</span>
-      <span class="count">{items.length}</span>
-      <Chevron open={!folded} />
-    </button>
+    <div class="head">
+      <button
+        type="button"
+        class="heading"
+        aria-expanded={!folded}
+        aria-label="{toggleLabel} ({items.length})"
+        title={folded ? `${toggleLabel} · ${summary}` : toggleLabel}
+        onclick={() => (userOpen = folded)}
+      >
+        <span class="glyph"><OpenGlyph /></span>
+        <span class="kind">Open</span>
+        {#if folded}
+          <span class="summary">{summary}</span>
+          <span class="count">{items.length}</span>
+        {:else}
+          <span class="count">{items.length}</span>
+          <span class="summary"></span>
+        {/if}
+        <Chevron open={!folded} />
+      </button>
+      {#if !folded && !readOnly && onReplyAll && items.length > 1}
+        <!-- Beside the fold control, over the heading's empty middle: the
+             heading stays one toggle and nothing in it moves. -->
+        <button type="button" class="reply-all" onclick={() => onReplyAll?.(items)}>Reply to all</button>
+      {/if}
+    </div>
   {/if}
   {#if !folded}
-    <div class="rows quiet-scrollbar" class:embedded>
+    <div class="rows" transition:fold>
       {#each items as item (openItemKey(item))}
         <OpenItemRow
           {item}
@@ -65,18 +97,36 @@
           jumpDisabledReason={(which) => jumpDisabledReason?.(item, which) ?? null}
         />
       {/each}
+      {#if embedded && !readOnly && onReplyAll && items.length > 1}
+        <!-- The work strip owns the heading: Reply to all closes the rows. -->
+        <div class="all">
+          <button type="button" class="reply-all" onclick={() => onReplyAll?.(items)}>Reply to all</button>
+        </div>
+      {/if}
     </div>
   {/if}
 </section>
 
 <style>
   /* Chrome (edge, radius, tint, entrance) is the shared .pinned-card recipe
-     in app.css; this is the card's own layout, PlanCard's heading. */
+     in app.css. The rows are in the transcript's own type; the card grows
+     with them, up to half the chat pane, past which the CARD scrolls as a
+     whole — never a small box inside it. */
   .open-card {
     display: flex;
     flex-direction: column;
     font-size: var(--text-sm);
     line-height: 1.45;
+    --open-row-font-size: var(--chat-font-size, var(--text-md));
+    --open-row-line-height: var(--chat-line-height, 1.5);
+  }
+  .open-card.pinned-card:not(.folded) {
+    max-height: 50%;
+    overflow-y: auto;
+  }
+  .head {
+    position: relative;
+    flex: none;
   }
   .heading {
     display: flex;
@@ -93,9 +143,16 @@
     text-align: left;
     cursor: pointer;
   }
+  .open-card:not(.folded) .heading {
+    padding: 8px 14px 4px;
+    font-size: var(--text-xs);
+  }
   .heading:hover,
   .heading:focus-visible {
     color: var(--fg);
+  }
+  .folded .heading:hover,
+  .folded .heading:focus-visible {
     background: var(--hover-tint);
   }
   .heading:focus-visible {
@@ -133,15 +190,41 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    padding: 2px 3px 4px;
-    /* Five items at most, but an opened explanation can run long: the
-       card scrolls inside itself rather than push the chat away. */
-    max-height: min(260px, 40vh);
-    overflow-y: auto;
+    padding: 0 14px 6px;
   }
-  .rows.embedded {
+  .embedded .rows {
+    padding: 0 8px;
+  }
+  .head .reply-all {
+    position: absolute;
+    top: calc(50% + 2px);
+    right: 36px;
+    transform: translateY(-50%);
+  }
+  .all {
+    display: flex;
+    justify-content: flex-end;
+    padding: 4px 0 2px;
+  }
+  .reply-all {
     padding: 0;
-    max-height: none;
-    overflow: visible;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: var(--text-xs);
+    text-decoration: underline dotted;
+    text-decoration-color: color-mix(in srgb, var(--muted) 70%, transparent);
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  .reply-all:hover {
+    color: var(--fg);
+    text-decoration-style: solid;
+  }
+  .reply-all:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 2px;
   }
 </style>
