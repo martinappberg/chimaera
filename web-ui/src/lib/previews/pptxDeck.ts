@@ -1,27 +1,35 @@
 /**
- * Loading a .pptx for PptxView: parse the package with pptx-renderer (media
- * and slide nodes decoded lazily, zip limits for untrusted input), take every
- * external load target out of its relationships first (`stripExternalRels`;
- * the renderer would otherwise point <img>/<video> at remote URLs while it
- * lays a slide out attached to the page), and read the speaker notes the
- * renderer doesn't model, straight from the package — under the same entry
- * cap, and never inflating a notes part past its own small cap (a zip bomb in
- * `notesSlide*.xml` is skipped, not decompressed).
+ * Loading a .pptx for PptxView and the chat's slide embeds: the package is
+ * read by byte range (`rangeZip.ts`): its directory, then the XML parts the
+ * renderer models, while media are fetched when a slide first asks for one
+ * (`RangeMedia`), so a deck's file size never decides whether it opens. The
+ * renderer's `files` are built here exactly as its own `parseZipLazyMedia`
+ * builds them (`readPptxFiles`, held to it by `rangeZip.test.ts`), under
+ * its zip limits for untrusted input. Every external load target is taken
+ * out of the relationships first (`stripExternalRels`; the renderer would
+ * otherwise point <img>/<video> at remote URLs while it lays a slide out
+ * attached to the page), and the speaker notes the renderer doesn't model
+ * are read from the package — never inflating a notes part past its own
+ * small cap (a zip bomb in `notesSlide*.xml` is skipped, not decompressed).
  */
 
-import JSZip from "jszip";
 import {
   buildPresentation,
   materializeSlideNodes,
-  parseZipLazyMedia,
   RECOMMENDED_ZIP_LIMITS,
+  type MediaResolver,
   type PptxFiles,
   type PresentationData,
+  type ResolvedMedia,
   type SlideData,
 } from "@aiden0z/pptx-renderer";
+import { humanSize } from "./files";
 import { stripExternalRels } from "./officeSafety";
 import { inheritLooks, placeholderLooks, type MapRel, type PlaceholderLook } from "./pptxInherit";
 import { relTargets, slideIdList } from "./pptxXml";
+import { linkRttNow } from "../net/rtt";
+import { FileChangedError, RawRanges, type RawDeps } from "./rawBytes";
+import { MemorySource, RangeZip, ZIP_TAIL, ZipLimitError, type Priority, type ZipEntry } from "./rangeZip";
 
 export interface Deck {
   presentation: PresentationData;
@@ -34,6 +42,11 @@ export interface Deck {
   /** Each slide's own id (`p:sldId@id`) by its part path: what
    *  `#slide=id:257` names, and still the slide's after a reorder. */
   slideIds: Map<string, number>;
+  /** The package, pinned to the version this deck was read from: notes and
+   *  an edit's whole-file read come from it. */
+  zip: RangeZip;
+  /** Bytes of the parts read at open (the XML the model was built from). */
+  partBytes: number;
 }
 
 /** The package part the slide list lives in. */
@@ -118,11 +131,380 @@ function notesPath(slidePath: string, rels: Map<string, { type: string; target: 
   return null;
 }
 
-/** `signal`: a read superseded while it unzipped (a newer version, the view
- *  gone) stops before the model is built in one synchronous task. */
-export async function loadDeck(bytes: ArrayBuffer, signal?: AbortSignal): Promise<Deck> {
-  const files = await parseZipLazyMedia(bytes, RECOMMENDED_ZIP_LIMITS);
+// --- reading the package ---------------------------------------------------------------
+
+const LIMITS = RECOMMENDED_ZIP_LIMITS;
+/** Media bytes a deck keeps in memory once read (the renderer's media
+ *  limit). Past it a media part is still handed to the renderer, which
+ *  keeps its own blob URL for it, but not kept here: asked for again, it is
+ *  read again. */
+export const MEDIA_HELD_MAX = LIMITS.maxMediaBytes;
+
+type TextPart = "contentTypes" | "presentation" | "presentationRels" | "tableStyles";
+type TextMap =
+  | "slides"
+  | "slideRels"
+  | "slideLayouts"
+  | "slideLayoutRels"
+  | "slideMasters"
+  | "slideMasterRels"
+  | "themes"
+  | "themeOverrides"
+  | "charts"
+  | "chartRels"
+  | "chartStyles"
+  | "chartColors"
+  | "diagramDrawings";
+
+const TEXT_PARTS = new Map<string, TextPart>([
+  ["[Content_Types].xml", "contentTypes"],
+  ["ppt/presentation.xml", "presentation"],
+  ["ppt/_rels/presentation.xml.rels", "presentationRels"],
+  ["ppt/tableStyles.xml", "tableStyles"],
+]);
+const FONT_PART = /^ppt\/fonts\/[^/]+\.fntdata$/i;
+/** The renderer's own routing (`parseZipLazyMedia`), in its order: the
+ *  first that matches takes the part. */
+const TEXT_MAPS: [RegExp, TextMap][] = [
+  [/^ppt\/slides\/_rels\/[^/]+\.xml\.rels$/, "slideRels"],
+  [/^ppt\/slides\/[^/]+\.xml$/, "slides"],
+  [/^ppt\/slideLayouts\/_rels\/[^/]+\.xml\.rels$/, "slideLayoutRels"],
+  [/^ppt\/slideLayouts\/[^/]+\.xml$/, "slideLayouts"],
+  [/^ppt\/slideMasters\/_rels\/[^/]+\.xml\.rels$/, "slideMasterRels"],
+  [/^ppt\/slideMasters\/[^/]+\.xml$/, "slideMasters"],
+  [/^ppt\/theme\/(?!themeOverride[^/]*\.xml$)[^/]+\.xml$/, "themes"],
+  [/^ppt\/theme\/themeOverride[^/]*\.xml$/, "themeOverrides"],
+  [/^ppt\/charts\/_rels\/[^/]+\.xml\.rels$/, "chartRels"],
+  [/^ppt\/charts\/(?!style[^/]*\.xml$)(?!colors[^/]*\.xml$)[^/]+\.xml$/, "charts"],
+  [/^ppt\/charts\/style[^/]*\.xml$/, "chartStyles"],
+  [/^ppt\/charts\/colors[^/]*\.xml$/, "chartColors"],
+  [/^ppt\/diagrams\/[^/]+\.xml$/, "diagramDrawings"],
+];
+
+/** A percent-encoded name also stands under its decoded form (the
+ *  renderer's `Fe`: relationship targets are URI references). */
+function setPart<T>(map: Map<string, T>, key: string, value: T): void {
+  map.set(key, value);
+  const decoded = key
+    .split("/")
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    })
+    .join("/");
+  if (decoded !== key && !map.has(decoded)) map.set(decoded, value);
+}
+
+/** Where the renderer looks a relationship target up among the media (its
+ *  `resolveMediaPathCandidates`, which it doesn't export). */
+export function mediaCandidates(target: string): string[] {
+  const q = target.search(/[?#]/);
+  const segs: string[] = [];
+  for (const s of (q >= 0 ? target.slice(0, q) : target).replace(/\\/g, "/").split("/")) {
+    if (s === "" || s === ".") continue;
+    if (s === "..") segs.pop();
+    else segs.push(s);
+  }
+  const at = segs.lastIndexOf("media");
+  const rel = (at >= 0 && at < segs.length - 1 ? segs.slice(at + 1) : segs.slice(-1)).join("/");
+  const decoded = `ppt/media/${rel
+    .split("/")
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    })
+    .join("/")}`;
+  const raw = `ppt/media/${rel}`;
+  return decoded === raw ? [decoded] : [decoded, raw];
+}
+
+interface MediaRef {
+  path: string;
+  entry: ZipEntry;
+}
+
+/**
+ * The deck's media, read by range when the renderer first asks for one
+ * (the renderer's own lazy resolver, over `RangeZip`): reads asked for in
+ * one task go out together, so a slide's pictures are one request when
+ * they sit side by side. A read is urgent unless asked for inside
+ * `background` (the thumbnail strip's draws): the package's `RequestGate`
+ * starts a background read only while no urgent one waits, and an urgent
+ * ask for a picture a background read is still waiting on promotes it.
+ * Each is bounded by the renderer's per-part limit, and at most
+ * `MEDIA_HELD_MAX` bytes are kept. A file rewritten since the deck was
+ * read (this window's own save included) is opened again, and a part whose
+ * name, size and CRC are unchanged is read from the new version; a changed
+ * one isn't this deck's any more and isn't shown.
+ */
+export class RangeMedia implements MediaResolver {
+  readonly totalBytes: number;
+  readonly totalCount: number;
+  readonly #entries: Map<string, MediaRef>;
+  readonly #media: Map<string, Uint8Array>;
+  readonly #life: AbortSignal | undefined;
+  #zip: RangeZip;
+  #reopening: Promise<RangeZip> | null = null;
+  #held = 0;
+  readonly #loaded = new Set<string>();
+  readonly #inflight = new Map<string, { data: Promise<Uint8Array>; prio: Priority }>();
+  #queue: { ref: MediaRef; prio: Priority; done: (b: Uint8Array) => void; fail: (e: unknown) => void }[] = [];
+  /** The priorities this task's reads join (one per kind, per flush). */
+  #batch: { urgent: Priority | null; background: Priority | null } = { urgent: null, background: null };
+  #inBackground = 0;
+
+  constructor(zip: RangeZip, entries: Map<string, MediaRef>, media: Map<string, Uint8Array>, life?: AbortSignal) {
+    this.#zip = zip;
+    this.#entries = entries;
+    this.#media = media;
+    this.#life = life;
+    const paths = new Map<string, number>();
+    for (const r of entries.values()) paths.set(r.path, r.entry.size);
+    this.totalCount = paths.size;
+    this.totalBytes = [...paths.values()].reduce((a, b) => a + b, 0);
+  }
+
+  get loadedBytes(): number {
+    return this.#held;
+  }
+
+  get loadedCount(): number {
+    return this.#loaded.size;
+  }
+
+  /** Run `draw` with the media it asks for read as background: the
+   *  renderer asks while it draws, synchronously. */
+  background<T>(draw: () => T): T {
+    this.#inBackground += 1;
+    try {
+      return draw();
+    } finally {
+      this.#inBackground -= 1;
+    }
+  }
+
+  async resolve(target: string): Promise<ResolvedMedia | undefined> {
+    const names = mediaCandidates(target);
+    for (const n of names) {
+      const data = this.#media.get(n);
+      if (data !== undefined) return { mediaPath: n, data };
+    }
+    for (const n of names) {
+      const ref = this.#entries.get(n);
+      if (ref !== undefined) return { mediaPath: n, data: await this.#read(ref) };
+    }
+    return undefined;
+  }
+
+  #read(ref: MediaRef): Promise<Uint8Array> {
+    const urgent = this.#inBackground === 0;
+    const have = this.#inflight.get(ref.path);
+    if (have !== undefined) {
+      if (urgent && !have.prio.urgent) {
+        have.prio.urgent = true;
+        this.#zip.gate.pump();
+      }
+      return have.data;
+    }
+    const kind = urgent ? "urgent" : "background";
+    const prio = (this.#batch[kind] ??= { urgent });
+    const data = new Promise<Uint8Array>((done, fail) => {
+      if (this.#queue.length === 0) queueMicrotask(() => void this.#flush());
+      this.#queue.push({ ref, prio, done, fail });
+    }).then((bytes) => {
+      if (this.#held + bytes.byteLength <= MEDIA_HELD_MAX && !this.#loaded.has(ref.path)) {
+        setPart(this.#media, ref.path, bytes);
+        this.#held += bytes.byteLength;
+      }
+      this.#loaded.add(ref.path);
+      return bytes;
+    });
+    this.#inflight.set(ref.path, { data, prio });
+    void data.then(
+      () => this.#inflight.delete(ref.path),
+      () => this.#inflight.delete(ref.path),
+    );
+    return data;
+  }
+
+  #flush(): void {
+    const queue = this.#queue;
+    this.#queue = [];
+    this.#batch = { urgent: null, background: null };
+    const groups = new Map<Priority, typeof queue>();
+    for (const q of queue) {
+      const g = groups.get(q.prio);
+      if (g === undefined) groups.set(q.prio, [q]);
+      else g.push(q);
+    }
+    for (const [prio, batch] of groups) void this.#readBatch(prio, batch);
+  }
+
+  async #readBatch(prio: Priority, batch: { ref: MediaRef; done: (b: Uint8Array) => void; fail: (e: unknown) => void }[]): Promise<void> {
+    const opts = { signal: this.#life, cap: LIMITS.maxEntryUncompressedBytes, priority: prio };
+    try {
+      let zip = this.#zip;
+      let got: Map<ZipEntry, Uint8Array | Error>;
+      let now = batch.map((b) => current(zip, b.ref.entry));
+      try {
+        got = await zip.readMany(now.filter(isEntry), opts);
+      } catch (e) {
+        if (!(e instanceof FileChangedError)) throw e;
+        zip = await this.#reopen(zip);
+        now = batch.map((b) => current(zip, b.ref.entry));
+        got = await zip.readMany(now.filter(isEntry), opts);
+      }
+      for (const [k, b] of batch.entries()) {
+        const e = now[k];
+        const r = e instanceof Error ? e : got.get(e);
+        if (r instanceof Uint8Array) b.done(r);
+        else b.fail(r ?? new FileChangedError());
+      }
+    } catch (e) {
+      for (const b of batch) b.fail(e);
+    }
+  }
+
+  /** The package as it is now, opened once however many reads found it changed. */
+  #reopen(from: RangeZip): Promise<RangeZip> {
+    if (this.#zip !== from) return Promise.resolve(this.#zip);
+    this.#reopening ??= from
+      .reopen(this.#life)
+      .then((zip) => {
+        if (zip === null) throw new FileChangedError();
+        this.#zip = zip;
+        return zip;
+      })
+      .finally(() => {
+        this.#reopening = null;
+      });
+    return this.#reopening;
+  }
+}
+
+/** `entry` as the package `zip` holds it now: the same part only when its
+ *  size and CRC are unchanged (a rewrite may have compressed it again). */
+function current(zip: RangeZip, entry: ZipEntry): ZipEntry | Error {
+  const now = zip.get(entry.name);
+  if (now === entry) return now;
+  if (now === undefined || now.crc !== entry.crc || now.size !== entry.size) return new FileChangedError();
+  return now;
+}
+
+function isEntry(e: ZipEntry | Error): e is ZipEntry {
+  return !(e instanceof Error);
+}
+
+/**
+ * The renderer's `files` from a package read by range: every part
+ * `parseZipLazyMedia` reads is read here, routed to the same field under
+ * the same names, and media are left to a `RangeMedia` (`life`: its reads
+ * stop when it aborts). The renderer's limits apply to what is read: at
+ * most `maxEntries` parts, no part past `maxEntryUncompressedBytes`, and
+ * the parts read at open together under `maxTotalUncompressedBytes`;
+ * media, embedded workbooks and the rest are never read here, so they
+ * count against nothing until a slide shows one.
+ */
+export async function readPptxFiles(zip: RangeZip, signal?: AbortSignal, life: AbortSignal | undefined = signal): Promise<PptxFiles> {
+  const files: PptxFiles = {
+    contentTypes: "",
+    presentation: "",
+    presentationRels: "",
+    slides: new Map(),
+    slideRels: new Map(),
+    slideLayouts: new Map(),
+    slideLayoutRels: new Map(),
+    slideMasters: new Map(),
+    slideMasterRels: new Map(),
+    themes: new Map(),
+    themeOverrides: new Map(),
+    media: new Map(),
+    fonts: new Map(),
+    charts: new Map(),
+    chartRels: new Map(),
+    chartStyles: new Map(),
+    chartColors: new Map(),
+    diagramDrawings: new Map(),
+  };
+  if (zip.entries.size > LIMITS.maxEntries) {
+    throw new ZipLimitError(`it has ${zip.entries.size} parts, more than the ${LIMITS.maxEntries} this viewer reads`);
+  }
+  const media = new Map<string, MediaRef>();
+  const eager: { path: string; entry: ZipEntry; put: (bytes: Uint8Array) => void }[] = [];
+  const text = new TextDecoder("utf-8", { ignoreBOM: true });
+  let total = 0;
+  for (const [name, entry] of zip.entries) {
+    const path = name.replace(/\\/g, "/");
+    let put: ((bytes: Uint8Array) => void) | null = null;
+    const single = TEXT_PARTS.get(path);
+    if (single !== undefined) {
+      put = (b) => (files[single] = text.decode(b));
+    } else if (path.startsWith("ppt/media/")) {
+      setPart(media, path, { path, entry });
+      continue;
+    } else if (FONT_PART.test(path)) {
+      put = (b) => setPart(files.fonts!, path, b);
+    } else {
+      const field = TEXT_MAPS.find(([re]) => re.test(path))?.[1];
+      if (field !== undefined) put = (b) => setPart(files[field]!, path, text.decode(b));
+    }
+    if (put === null) continue;
+    if (entry.size > LIMITS.maxEntryUncompressedBytes) {
+      throw new ZipLimitError(`${path} is ${humanSize(entry.size)}, over the ${humanSize(LIMITS.maxEntryUncompressedBytes)} a part may be`);
+    }
+    total += entry.size;
+    if (total > LIMITS.maxTotalUncompressedBytes) {
+      throw new ZipLimitError(`its slides, layouts and other parts come to more than ${humanSize(LIMITS.maxTotalUncompressedBytes)}`);
+    }
+    eager.push({ path, entry, put });
+  }
+  const got = await zip.readMany(
+    eager.map((e) => e.entry),
+    { signal, cap: LIMITS.maxEntryUncompressedBytes },
+  );
   signal?.throwIfAborted();
+  for (const e of eager) {
+    const bytes = got.get(e.entry);
+    if (bytes instanceof Error) throw bytes;
+    if (bytes === undefined) throw new Error(`${e.path} wasn't read`);
+    e.put(bytes);
+  }
+  files.mediaResolver = new RangeMedia(zip, media, files.media, life);
+  PART_BYTES.set(files, total);
+  return files;
+}
+
+/** What `readPptxFiles` read for each `files`, in bytes. */
+const PART_BYTES = new WeakMap<PptxFiles, number>();
+
+/** About what a deck holds in memory: the parts read at open and the media
+ *  kept since (`RangeMedia`). Its file's size says nothing about it. */
+export function deckHeldBytes(deck: Deck): number {
+  const r = deck.presentation.mediaResolver;
+  return deck.partBytes + (r instanceof RangeMedia ? r.loadedBytes : 0);
+}
+
+/** Draw with the media it asks for read behind the stage's (a thumbnail). */
+export function inBackground<T>(deck: Deck, draw: () => T): T {
+  const r = deck.presentation.mediaResolver;
+  return r instanceof RangeMedia ? r.background(draw) : draw();
+}
+
+/**
+ * The deck in an open package. `signal`: a read superseded while it read
+ * (a newer version, the view gone) stops before the model is built in one
+ * synchronous task. `life`: the deck's media reads stop when it aborts
+ * (the deck was replaced or its view went); the load's signal by default.
+ */
+export async function openDeck(zip: RangeZip, opts: { signal?: AbortSignal; life?: AbortSignal } = {}): Promise<Deck> {
+  const files = await readPptxFiles(zip, opts.signal, opts.life ?? opts.signal);
+  opts.signal?.throwIfAborted();
   const blocked = stripFiles(files);
   const presentation = buildPresentation(files, { lazySlides: true });
   INHERIT.set(presentation, { layouts: files.slideLayouts, masters: files.slideMasters, looks: new Map(), done: new WeakSet(), rels: 0 });
@@ -132,7 +514,58 @@ export async function loadDeck(bytes: ArrayBuffer, signal?: AbortSignal): Promis
     notesSkipped: new Set(),
     blocked,
     slideIds: readSlideIds(files.presentation, files.presentationRels),
+    zip,
+    partBytes: PART_BYTES.get(files) ?? 0,
   };
+}
+
+/** A deck already in memory (tests): the same reader over its bytes. */
+export async function loadDeck(bytes: ArrayBuffer, signal?: AbortSignal): Promise<Deck> {
+  const zip = await RangeZip.open(new MemorySource(bytes), { signal, maxEntries: LIMITS.maxEntries });
+  return openDeck(zip, { signal });
+}
+
+/** A deck at most this large on a fast link is read whole at open, in one
+ *  request (or two, without a size to go by), then served from memory: on
+ *  a loopback or LAN link a request's own cost is what a small deck's open
+ *  pays for, and a deck whose pictures sit between its slides (as
+ *  PowerPoint and python-pptx write them) needs a request per slide read
+ *  by range. 24 MiB moves in tens of ms on loopback and ~0.2 s on gigabit,
+ *  and is held for the deck's life as the whole file always was before
+ *  decks were read by range (then up to 100 MB). */
+export const WHOLE_READ_MAX = 24 * 1024 * 1024;
+/** A link this fast reads small decks whole (`net/chunkedUpload.ts`
+ *  `FAST_LINK_RTT_MS`, the same "fast link" threshold). */
+export const WHOLE_READ_RTT_MS = 10;
+
+export interface ReadDeckOptions {
+  deps?: RawDeps;
+  /** The file's size when the caller knows it: a small deck on a fast link
+   *  is then one request. */
+  sizeHint?: number | null;
+  /** The link's round trip (`net/rtt.ts` by default). */
+  rttMs?: number | null;
+}
+
+/** The package at `path` on the daemon, opened by range (`RawRanges`); a
+ *  small one on a fast link read whole (`WHOLE_READ_MAX`). */
+export async function openPackageAt(path: string, signal: AbortSignal, opts: ReadDeckOptions = {}): Promise<RangeZip> {
+  const rtt = opts.rttMs === undefined ? linkRttNow() : opts.rttMs;
+  const fast = rtt !== null && rtt <= WHOLE_READ_RTT_MS;
+  const hint = opts.sizeHint ?? null;
+  const tailBytes = fast && hint !== null && hint <= WHOLE_READ_MAX ? Math.max(ZIP_TAIL, hint) : ZIP_TAIL;
+  // No measure of the link yet (the first seconds after launch, when restored
+  // tabs open): the tail's own answer time stands in for the round trip.
+  const wholeUnder =
+    rtt === null ? (answeredMs: number) => (answeredMs <= WHOLE_READ_RTT_MS ? WHOLE_READ_MAX : 0) : fast ? WHOLE_READ_MAX : 0;
+  const { source, tail } = await RawRanges.open(path, { signal, deps: opts.deps, tailBytes, wholeUnder });
+  return RangeZip.open(source, { tail, signal, maxEntries: LIMITS.maxEntries });
+}
+
+/** The deck at `path` on the daemon (`openPackageAt`): its directory and
+ *  XML at open, media as slides show them. */
+export async function readDeckAt(path: string, signal: AbortSignal, life: AbortSignal = signal, opts: ReadDeckOptions = {}): Promise<Deck> {
+  return openDeck(await openPackageAt(path, signal, opts), { signal, life });
 }
 
 // --- what a placeholder takes from its layout ---------------------------------------
@@ -175,11 +608,30 @@ export function absoluteTarget(part: string, target: string): string {
   return `/${base.join("/")}`;
 }
 
-/** The slide part reads as XML here: what the renderer is about to parse.
- *  The scanner that wrote into it is laxer than a browser's parser. */
-function parses(xml: string): boolean {
+/** What a deck's inherited elements parsed to, by their text: a layout's
+ *  few elements are written into every slide on it. */
+const PARSED = new WeakMap<PresentationData, { seen: Map<string, boolean>; units: number }>();
+/** UTF-16 units of element text remembered per deck (past it, still asked). */
+const PARSED_UNITS = 1024 * 1024;
+
+/** An element `inheritLooks` writes reads as XML on its own with a
+ *  browser's parser, as the renderer will parse the slide: the scanner it
+ *  was copied with is laxer. A slide that parsed still parses with only
+ *  such elements put in (`inheritLooks`' `accept`), so the slide itself is
+ *  never parsed twice. */
+function parses(pres: PresentationData, xml: string): boolean {
   if (typeof DOMParser === "undefined") return true;
-  return new DOMParser().parseFromString(xml, "application/xml").getElementsByTagName("parsererror").length === 0;
+  let memo = PARSED.get(pres);
+  if (memo === undefined) PARSED.set(pres, (memo = { seen: new Map(), units: 0 }));
+  let ok = memo.seen.get(xml);
+  if (ok === undefined) {
+    ok = new DOMParser().parseFromString(xml, "application/xml").getElementsByTagName("parsererror").length === 0;
+    if (memo.units + xml.length <= PARSED_UNITS) {
+      memo.seen.set(xml, ok);
+      memo.units += xml.length;
+    }
+  }
+  return ok;
 }
 
 /**
@@ -227,9 +679,9 @@ export function materializeSlide(pres: PresentationData, slide: SlideData): void
         slide.rels.set(fresh, { ...rel, target });
         return fresh;
       };
-      const written = inheritLooks(slide.sourceXml, looksOf(inh, inh.layouts, layoutPath), looksOf(inh, inh.masters, masterPath), mapRel);
-      // Drawn as written rather than not at all, should what was copied not parse.
-      if (written !== slide.sourceXml && parses(written)) slide.sourceXml = written;
+      // Drawn as written rather than not at all, should anything copied not parse.
+      const accept = (xml: string): boolean => parses(pres, xml);
+      slide.sourceXml = inheritLooks(slide.sourceXml, looksOf(inh, inh.layouts, layoutPath), looksOf(inh, inh.masters, masterPath), mapRel, accept);
     } catch {
       // Drawn without what it would inherit, as before.
     }
@@ -245,63 +697,9 @@ export const NOTES_TOTAL_MAX = 32 * 1024 * 1024;
 /** Most characters of notes text kept per slide. */
 const NOTES_TEXT_MAX = 64 * 1024;
 
-/** JSZip's streaming reader: public in its source, missing from its types. */
-interface ZipStream {
-  on(event: "data", fn: (chunk: Uint8Array) => void): ZipStream;
-  on(event: "error", fn: (e: Error) => void): ZipStream;
-  on(event: "end", fn: () => void): ZipStream;
-  pause(): ZipStream;
-  resume(): ZipStream;
-}
-
-/** The size an entry's central directory declares, if it says. */
-function declaredSize(file: JSZip.JSZipObject): number | null {
-  const n = (file as unknown as { _data?: { uncompressedSize?: unknown } })._data?.uncompressedSize;
-  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-/** An entry's bytes, inflated a chunk at a time and abandoned (null) once
- *  they pass `cap`: a declared size can lie, and a deflate stream of a few
- *  KB can expand a thousandfold. Nothing past the cap is kept; JSZip feeds
- *  the inflater 16 KB at a time, so pausing stops it within one block. */
-function readCapped(file: JSZip.JSZipObject, cap: number): Promise<Uint8Array | null> {
-  const stream = (file as unknown as { internalStream(type: "uint8array"): ZipStream }).internalStream("uint8array");
-  return new Promise((resolve, reject) => {
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    let settled = false;
-    stream
-      .on("data", (chunk) => {
-        if (settled) return;
-        size += chunk.byteLength;
-        if (size > cap) {
-          settled = true;
-          parts.length = 0;
-          stream.pause();
-          resolve(null);
-          return;
-        }
-        parts.push(chunk);
-      })
-      .on("error", (e) => {
-        if (settled) return;
-        settled = true;
-        reject(e);
-      })
-      .on("end", () => {
-        if (settled) return;
-        settled = true;
-        const out = new Uint8Array(size);
-        let at = 0;
-        for (const p of parts) {
-          out.set(p, at);
-          at += p.byteLength;
-        }
-        resolve(out);
-      })
-      .resume();
-  });
-}
+/** Notes parts read in one go at most: neighbours share a request, and
+ *  little is held at once however many slides the deck has. */
+const NOTES_BATCH_BYTES = 2 * 1024 * 1024;
 
 /** One slide's place in the package, as the notes reader needs it. */
 export interface NotesSlideRef {
@@ -313,39 +711,59 @@ export interface NotesSlideRef {
  * Each slide's notes part as XML (index-aligned; null when it has none or
  * it was skipped), read under the deck's entry cap. A part is inflated only
  * when its declared size fits NOTES_PART_MAX and the NOTES_TOTAL_MAX budget,
- * and inflating stops at NOTES_PART_MAX whatever it declared; `skipped`
- * lists the slides whose notes were too large. One part at a time, so a
- * deck of thousands of slides never holds more than one part inflating.
+ * and inflating stops at its declared size (and so at NOTES_PART_MAX)
+ * whatever it holds (`rangeZip.ts`); `skipped` lists the slides whose notes
+ * were too large or unreadable. Read `NOTES_BATCH_BYTES` at a time.
  */
 export async function readNotesParts(
-  bytes: ArrayBuffer,
+  source: ArrayBuffer | RangeZip,
   slides: readonly NotesSlideRef[],
+  signal?: AbortSignal,
 ): Promise<{ xml: (string | null)[]; skipped: Set<number> }> {
   const xml: (string | null)[] = slides.map(() => null);
   const skipped = new Set<number>();
-  const zip = await JSZip.loadAsync(bytes);
-  if (Object.keys(zip.files).length > RECOMMENDED_ZIP_LIMITS.maxEntries) {
-    slides.forEach((_, i) => skipped.add(i));
-    return { xml, skipped };
+  let zip: RangeZip;
+  if (source instanceof RangeZip) {
+    zip = source;
+  } else {
+    try {
+      zip = await RangeZip.open(new MemorySource(source), { signal, maxEntries: LIMITS.maxEntries });
+    } catch (e) {
+      if (!(e instanceof ZipLimitError)) throw e;
+      slides.forEach((_, i) => skipped.add(i));
+      return { xml, skipped };
+    }
   }
-  const decoder = new TextDecoder();
+  const want: { i: number; entry: ZipEntry }[] = [];
   let budget = NOTES_TOTAL_MAX;
   for (const [i, slide] of slides.entries()) {
     const p = notesPath(slide.slidePath, slide.rels);
-    const file = p === null ? null : zip.file(p);
-    if (file === null || file === undefined) continue;
-    const declared = declaredSize(file);
-    if (declared === null || declared > NOTES_PART_MAX || declared > budget) {
+    const entry = p === null ? undefined : zip.get(p);
+    if (entry === undefined) continue;
+    if (entry.size > NOTES_PART_MAX || entry.size > budget) {
       skipped.add(i);
       continue;
     }
-    budget -= declared;
-    const raw = await readCapped(file, NOTES_PART_MAX).catch(() => null);
-    if (raw === null) {
-      skipped.add(i);
-      continue;
+    budget -= entry.size;
+    want.push({ i, entry });
+  }
+  const decoder = new TextDecoder();
+  for (let k = 0; k < want.length; ) {
+    const batch: typeof want = [];
+    let bytes = 0;
+    while (k < want.length && (batch.length === 0 || bytes + want[k].entry.size <= NOTES_BATCH_BYTES)) {
+      bytes += want[k].entry.size;
+      batch.push(want[k++]);
     }
-    xml[i] = decoder.decode(raw);
+    const got = await zip.readMany(
+      batch.map((b) => b.entry),
+      { signal, cap: NOTES_PART_MAX },
+    );
+    for (const b of batch) {
+      const raw = got.get(b.entry);
+      if (raw instanceof Uint8Array) xml[b.i] = decoder.decode(raw);
+      else skipped.add(b.i);
+    }
   }
   return { xml, skipped };
 }
@@ -354,8 +772,8 @@ export async function readNotesParts(
  *  never hold up the stage). Bounded: see `readNotesParts`, and at most
  *  64 KB of text per slide. True when any slide has notes, or had notes too
  *  large to show (the viewer says so on that slide). */
-export async function loadNotes(bytes: ArrayBuffer, deck: Deck): Promise<boolean> {
-  const { xml, skipped } = await readNotesParts(bytes, deck.presentation.slides);
+export async function loadNotes(deck: Deck, signal?: AbortSignal): Promise<boolean> {
+  const { xml, skipped } = await readNotesParts(deck.zip, deck.presentation.slides, signal);
   let any = skipped.size > 0;
   for (const [i, part] of xml.entries()) {
     if (part === null) continue;

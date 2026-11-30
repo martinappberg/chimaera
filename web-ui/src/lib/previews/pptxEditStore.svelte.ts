@@ -114,10 +114,21 @@ export class DeckEdits {
     }
   }
 
+  /** The view couldn't read the file's bytes to hand them over: before the
+   *  history exists that leaves the deck read-only, after it the history
+   *  stays on the version it has (a save then meets the hash check). */
+  unreadable(reason: string): void {
+    if (this.ready) this.error = reason;
+    else this.blocked = reason;
+  }
+
   /**
    * The view loaded a version of the file: `bytes` hashing to `hash` (null
-   * when this page can't hash, which leaves the deck read-only). Serialized,
-   * so two quick disk versions rebase in order.
+   * when this page can't hash, which leaves the deck read-only). The view
+   * reads the whole file only for this, pinned to the version it shows, and
+   * keeps none of it: the history's part reader holds these bytes until the
+   * next version replaces them. Serialized, so two quick disk versions
+   * rebase in order.
    */
   attach(bytes: ArrayBuffer, hash: string | null): Promise<void> {
     const run = this.attachChain.then(() => this.attachNow(bytes, hash));

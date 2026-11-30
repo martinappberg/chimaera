@@ -131,6 +131,20 @@ describe("a slide's placeholder takes what it leaves unsaid", () => {
     expect(inheritLooks(once, layout, none)).toBe(once);
   });
 
+  it("asks of each element it writes, exactly as written, and writes nothing when one is refused", () => {
+    const slide = part("sld", sp(2, ph("ctrTitle", null), null) + sp(7, ph("body", 3), XFRM));
+    const asked: string[] = [];
+    const out = inheritLooks(slide, layout, none, undefined, (xml) => (asked.push(xml), true));
+    expect(out).toBe(inheritLooks(slide, layout, none));
+    // Every element asked about is in the slide as asked, and the slide
+    // gained exactly them (and the end tag of the `p:spPr` that opened).
+    expect(asked.length).toBe(5);
+    for (const xml of asked) expect(out).toContain(xml);
+    const opened = "<p:spPr></p:spPr>".length - "<p:spPr/>".length;
+    expect(out.length - slide.length).toBe(asked.reduce((n, x) => n + x.length, opened));
+    for (const refused of asked) expect(inheritLooks(slide, layout, none, undefined, (xml) => xml !== refused)).toBe(slide);
+  });
+
   it("a shape that is no placeholder takes nothing", () => {
     const slide = part("sld", `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Box"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>`);
     expect(inheritLooks(slide, layout, none)).toBe(slide);
