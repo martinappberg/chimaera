@@ -851,6 +851,7 @@ async fn first_party_plugins_are_available_until_installed() {
 async fn worker_settings_pre_allow_only_active_plugin_tools() {
     let tools = vec!["knowledge_search".to_string(), "knowledge_get".to_string()];
     let path = crate::agents::write_settings(
+        &test_dir("run"),
         "s-plugin-allow",
         "K",
         1,
@@ -887,4 +888,365 @@ async fn worker_settings_pre_allow_only_active_plugin_tools() {
         ])
     );
     let _ = std::fs::remove_file(path);
+}
+
+/// A stub agent for the background install tests: `plugin list` answers the
+/// probe (and counts it), `marketplace` and `install`/`add`/`update` are
+/// recorded; an install waits for `release-<agent>` and exits with its
+/// contents. It refuses to run without the host Environment prelude.
+fn background_stub(root: &std::path::Path, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join(name);
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/bash
+cd -- "${{0%/*}}" || exit 1
+[ "$CHIMAERA_TEST_INSTALL_ENV" = host ] || exit 90
+case "$2" in
+    list) printf 'probe\n' >> probes; printf '[]\n';;
+    marketplace) printf '%s\n' "$*" >> calls-{name}; printf 'refreshed\n';;
+    install|add|update)
+        printf '%s\n' "$*" >> calls-{name}
+        while [ ! -f release-{name} ]; do sleep 0.05; done
+        printf '\033[31magent install output\033[0m\n'
+        printf 'survived\n' >> after-{name}
+        exit "$(cat release-{name})"
+        ;;
+    *) printf '%s\n' "$*" >> other-{name};;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    bin
+}
+
+async fn background_state(label: &str) -> (Arc<AppState>, String, PathBuf) {
+    let state = test_state();
+    install_first_party(&state, "mycelium").await;
+    let ws = make_workspace(&state, label).await;
+    let root = root_of(&state, &ws);
+    let (status, _) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/environment",
+        Some(serde_json::json!({"host": {"text": "export CHIMAERA_TEST_INSTALL_ENV=host"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    (state, ws, root)
+}
+
+async fn post_background(
+    state: &Arc<AppState>,
+    ws: &str,
+    agent: &str,
+    update: bool,
+) -> (StatusCode, serde_json::Value) {
+    request(
+        state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/mycelium/install"),
+        Some(serde_json::json!({
+            "agent": agent,
+            "agent_plugin_id": "mycelium@mycelium",
+            "update": update,
+            "background": true,
+        })),
+    )
+    .await
+}
+
+/// The report's job for `agent` once `done` says so.
+async fn job_when(
+    state: &Arc<AppState>,
+    agent: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(job) = crate::plugins::agent_install::report(state)
+                .into_iter()
+                .find(|j| j["agent"] == agent && done(j))
+            {
+                return job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job never reached the expected state")
+}
+
+/// `background: true` runs the terminal path's script, arguments and
+/// Environment as a job: no session, the job in the POST's answer and in
+/// the report while it runs and after, a second identical click joins, a
+/// different one is refused, completion clears the probe cache and advances
+/// the epoch, and an acknowledgement takes it out of the report.
+#[tokio::test]
+async fn agent_plugin_background_install_runs_without_a_terminal() {
+    use crate::agents::AgentKind;
+    let (state, ws, root) = background_state("plugin-bg-install").await;
+    let bin = background_stub(&root, "claude");
+    preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
+    preset_agent(
+        &state,
+        AgentKind::Codex,
+        Err("test: unavailable".into()),
+        None,
+    );
+    let report_url = format!("/api/v1/workspaces/{ws}/agent-plugins");
+    let probes = || std::fs::read_to_string(root.join("probes")).unwrap_or_default();
+    let (status, report) = request(&state, Method::GET, &report_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["installs"], serde_json::json!([]));
+    assert_eq!(probes(), "probe\n");
+
+    let (status, answer) = post_background(&state, &ws, "claude", false).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let job = &answer["job"];
+    let id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(job["phase"], "running");
+    assert_eq!(job["agent"], "claude");
+    assert_eq!(job["plugin"], "mycelium");
+    assert_eq!(job["agent_plugin_id"], "mycelium@mycelium");
+    assert_eq!(job["mode"], "install");
+    assert!(job["output"].is_null());
+    assert!(state.sessions.list().is_empty(), "no terminal opens");
+    // A start is announced without forgetting the agents' answers.
+    assert_eq!(state.probes.changed_epoch(), 1);
+    let (_, report) = request(&state, Method::GET, &report_url, None).await;
+    assert_eq!(report["installs"][0]["id"], id.as_str());
+    assert_eq!(report["installs"][0]["phase"], "running");
+    assert_eq!(probes(), "probe\n", "a start keeps the probe cache");
+
+    // The same click joins; another job for the agent is refused.
+    let (status, again) = post_background(&state, &ws, "claude", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["job"]["id"], id.as_str());
+    let (status, other) = post_background(&state, &ws, "claude", true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{other}");
+    assert!(other["error"]
+        .as_str()
+        .unwrap()
+        .contains("already installing"));
+    let ack = format!("/api/v1/agent-plugin-installs/claude/{id}/ack");
+    let (status, _) = request(&state, Method::POST, &ack, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a running job can't be acknowledged"
+    );
+
+    std::fs::write(root.join("release-claude"), "0").unwrap();
+    let done = job_when(&state, "claude", |j| j["phase"] != "running").await;
+    assert_eq!(done["phase"], "done");
+    assert_eq!(done["exit_status"], 0);
+    assert!(done["output"].is_null(), "success shows no output");
+    assert!(done["ended_ms"].as_u64().is_some());
+    assert!(done["message"].as_str().unwrap().starts_with("Installed."));
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls-claude")).unwrap(),
+        "plugin marketplace add arjunrajlaboratory/mycelium\nplugin install mycelium@mycelium\n"
+    );
+    // Completion: the cache cleared (an epoch), then the job marked done
+    // (another), so a refetch pairs "done" with a fresh answer.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.probes.changed_epoch() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.probes.changed_epoch(), 3);
+    let (_, report) = request(&state, Method::GET, &report_url, None).await;
+    assert_eq!(report["installs"][0]["phase"], "done");
+    assert_eq!(
+        probes(),
+        "probe\nprobe\n",
+        "completion cleared the probe cache"
+    );
+    assert!(state.sessions.list().is_empty());
+
+    let (status, _) = request(&state, Method::POST, &ack, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(state.probes.changed_epoch(), 4);
+    let (_, report) = request(&state, Method::GET, &report_url, None).await;
+    assert_eq!(report["installs"], serde_json::json!([]));
+    let (status, _) = request(&state, Method::POST, &ack, None).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "acknowledging twice is harmless"
+    );
+    assert_eq!(state.probes.changed_epoch(), 4);
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agent-plugin-installs/claude/nope/ack",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A failure keeps the script's own words and the CLI's output (controls
+/// stripped) on the job; an update runs the update arguments.
+#[tokio::test]
+async fn agent_plugin_background_failure_carries_its_output() {
+    use crate::agents::AgentKind;
+    let (state, ws, root) = background_state("plugin-bg-failure").await;
+    let bin = background_stub(&root, "codex");
+    preset_agent(&state, AgentKind::Codex, Ok(bin), Some("test"));
+    std::fs::write(root.join("release-codex"), "7").unwrap();
+    let (status, answer) = post_background(&state, &ws, "codex", true).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["job"]["mode"], "update");
+    let failed = job_when(&state, "codex", |j| j["phase"] != "running").await;
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["exit_status"], 7);
+    assert_eq!(failed["message"], "Update failed (exit 7).");
+    let output = failed["output"].as_str().unwrap();
+    assert!(output.contains("agent install output"), "{output}");
+    assert!(output.contains("Update failed (exit 7)"), "{output}");
+    assert!(!output.contains('\x1b'), "{output:?}");
+    assert!(!output.contains("Press Enter"), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls-codex")).unwrap(),
+        "plugin marketplace upgrade mycelium\nplugin add mycelium@mycelium\n"
+    );
+    assert!(state.sessions.list().is_empty());
+    // The next click replaces the finished job.
+    std::fs::write(root.join("release-codex"), "0").unwrap();
+    let (status, next) = post_background(&state, &ws, "codex", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(next["job"]["id"], failed["id"]);
+    let done = job_when(&state, "codex", |j| j["phase"] == "done").await;
+    assert_eq!(done["id"], next["job"]["id"]);
+}
+
+/// Different agents run at once; a cancel stops only its own job and its
+/// whole process group; the deadline stops a hung one and says so.
+#[tokio::test]
+async fn agent_plugin_background_cancel_and_deadline_stop_the_group() {
+    use crate::agents::AgentKind;
+    let (state, ws, root) = background_state("plugin-bg-stop").await;
+    let claude = background_stub(&root, "claude");
+    let codex = background_stub(&root, "codex");
+    preset_agent(&state, AgentKind::Claude, Ok(claude), Some("test"));
+    preset_agent(&state, AgentKind::Codex, Ok(codex), Some("test"));
+    state
+        .agent_plugin_installs
+        .set_deadline_for_tests(std::time::Duration::from_secs(4));
+    let (status, a) = post_background(&state, &ws, "claude", false).await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    let (status, b) = post_background(&state, &ws, "codex", false).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let codex_id = b["job"]["id"].as_str().unwrap();
+    // Wait until codex's install is under way, then stop it.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !std::fs::read_to_string(root.join("calls-codex"))
+            .unwrap_or_default()
+            .contains("plugin add")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        "/api/v1/agent-plugin-installs/codex/older-card",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an old card never stops a newer job"
+    );
+    let (status, stopping) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/agent-plugin-installs/codex/{codex_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    let cancelled = job_when(&state, "codex", |j| j["phase"] != "running").await;
+    assert_eq!(cancelled["phase"], "cancelled");
+    assert!(cancelled["output"].is_null());
+
+    let timed_out = job_when(&state, "claude", |j| j["phase"] != "running").await;
+    assert_eq!(timed_out["phase"], "failed");
+    assert!(
+        timed_out["message"]
+            .as_str()
+            .unwrap()
+            .contains("took longer than 4 seconds"),
+        "{timed_out}"
+    );
+    // Neither stub got past its wait: the group was killed, not orphaned.
+    std::fs::write(root.join("release-claude"), "0").unwrap();
+    std::fs::write(root.join("release-codex"), "0").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!root.join("after-claude").exists());
+    assert!(!root.join("after-codex").exists());
+}
+
+/// The terminal path's validation, plus a held plugin's manifest is never
+/// acted on.
+#[tokio::test]
+async fn agent_plugin_background_refusals() {
+    use crate::agents::AgentKind;
+    let (state, ws, root) = background_state("plugin-bg-refusals").await;
+    let bin = background_stub(&root, "claude");
+    preset_agent(&state, AgentKind::Claude, Ok(bin), Some("test"));
+    let post = |body: serde_json::Value, ws: String| {
+        let state = state.clone();
+        async move {
+            request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/workspaces/{ws}/plugins/mycelium/install"),
+                Some(body),
+            )
+            .await
+            .0
+        }
+    };
+    let undeclared =
+        serde_json::json!({"agent": "claude", "agent_plugin_id": "other@m", "background": true});
+    assert_eq!(post(undeclared, ws.clone()).await, StatusCode::BAD_REQUEST);
+    let fine = serde_json::json!({"agent": "claude", "background": true});
+    assert_eq!(
+        post(fine.clone(), "nope".into()).await,
+        StatusCode::NOT_FOUND
+    );
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/no-such-plugin/install"),
+        Some(fine.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agent-plugin-installs/nobody/x/ack",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let policy = test_dir("plugin-bg-policy").join("policy.json");
+    std::fs::write(&policy, r#"{"plugins": {"blocked": ["mycelium"]}}"#).unwrap();
+    state.plugin_guard.set_policy_path_for_tests(policy);
+    assert_eq!(post(fine, ws).await, StatusCode::CONFLICT);
+    assert!(crate::plugins::agent_install::report(&state).is_empty());
+    assert!(!root.join("calls-claude").exists());
 }

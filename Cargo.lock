@@ -488,6 +488,7 @@ name = "chimaera-agent"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "chimaera-core",
  "chimaera-wire-fixtures",
  "nix 0.31.3",
  "rand 0.10.3",

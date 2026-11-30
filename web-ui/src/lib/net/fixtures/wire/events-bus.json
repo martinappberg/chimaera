@@ -207,6 +207,14 @@
     },
     {
       "frame": {
+        "epoch": 3,
+        "type": "plugins"
+      },
+      "name": "plugins",
+      "note": "a workspace's plugin list (an offer, an install, trust) changed"
+    },
+    {
+      "frame": {
         "dirs": [
           "/home/u/proj/src"
         ],

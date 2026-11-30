@@ -406,6 +406,7 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
       onUpdate: (status) => seen.push({ kind: "update", detail: status }),
       onRecents: (epoch) => seen.push({ kind: "recents", detail: epoch }),
       onAgentPlugins: (epoch) => seen.push({ kind: "agent_plugins", detail: epoch }),
+      onPlugins: (epoch) => seen.push({ kind: "plugins", detail: epoch }),
       onFs: (changes) => seen.push({ kind: "fs", detail: changes }),
       onPlatform: (frame) => seen.push({ kind: "platform", detail: frame.type }),
       onNotices: (notices) => seen.push({ kind: "notices", detail: notices.length }),
@@ -431,6 +432,7 @@ describe("events-bus: /ws/events frames through EventsSocket", () => {
     comms: (seen) => expect(seen).toEqual([{ kind: "comms", detail: { w1: 3 } }]),
     recents: (seen) => expect(seen).toEqual([{ kind: "recents", detail: 3 }]),
     agent_plugins: (seen) => expect(seen).toEqual([{ kind: "agent_plugins", detail: 2 }]),
+    plugins: (seen) => expect(seen).toEqual([{ kind: "plugins", detail: 3 }]),
     fs: (seen) =>
       expect(seen).toEqual([
         {

@@ -494,7 +494,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn never_writes_through_a_symlinked_folder() {
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-include-link-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn copies_only_matching_ignored_files_within_bounds() {
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-include-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

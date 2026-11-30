@@ -246,6 +246,17 @@ fn parse_capture(
         .collect())
 }
 
+/// [`parse_capture`] for another module's dump between the same kind of
+/// nonce lines (`agent_probe::probe_env`): None on any failure, no reason —
+/// the output may hold the values this module must not log.
+pub(crate) fn parse_env_dump(
+    bytes: &[u8],
+    start: &str,
+    end: &str,
+) -> Option<Vec<(String, String)>> {
+    parse_capture(bytes, start, end).ok()
+}
+
 /// Whose environment to read: the login shell, and the environment it starts
 /// from — the daemon's, minus what every spawn scrubs, so a launcher marker
 /// the daemon inherited is never mistaken for something the user's rc set.

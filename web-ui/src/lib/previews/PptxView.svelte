@@ -2724,6 +2724,12 @@
 
   .strip {
     flex: none;
+    /* Its own layout island. The renderer fits each text box by writing a
+       style and reading the box's size, once per box, two frames after a
+       slide is drawn. Without this, in WebKit every such read on the stage
+       laid out every thumbnail again: about 3.6 ms a text box on a deck of
+       native shapes, half a second a slide. */
+    contain: layout;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: thin;
@@ -2758,6 +2764,12 @@
     border: 0;
     border-radius: 3px;
     overflow: hidden;
+    /* Each thumbnail lays out alone, for the same reason: a text box fitted
+       in one thumbnail otherwise laid out all the others. The button takes
+       its size from top, bottom and an inline width, so the size containment
+       a skipped thumbnail gets cannot collapse it. WebKit before 18 ignores
+       this declaration and keeps only the strip's boundary. */
+    content-visibility: auto;
     background: #fff;
     cursor: pointer;
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 12%, transparent);

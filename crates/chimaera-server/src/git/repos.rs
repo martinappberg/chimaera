@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn two_level_probe_finds_repos_and_skips_ignored_and_deep() {
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-probe-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn finds_managed_checkouts_without_descending_into_them() {
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-managed-walk-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

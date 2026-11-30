@@ -3728,8 +3728,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn manifest_pid_sed_matches_serde_pretty_and_compact() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-remote-pid-sed-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-remote-pid-sed-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = fake_manifest(Some("b.1"), 4242);
         // The pattern takes the FIRST "pid" line: the real Manifest must stay
@@ -3819,7 +3821,10 @@ mod tests {
     #[test]
     fn scheduler_check_walks_the_login_path_under_every_shell() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("chimaera-sched-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-sched-{}",
+            std::process::id()
+        ));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let tool = |name: &str| {
@@ -3967,8 +3972,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_script_runs_under_every_login_shell() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-probe-script-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-probe-script-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("manifest.json");
         let script = probe_script(&path.display().to_string());
@@ -4044,8 +4051,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_wait_script_runs_under_every_login_shell() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-start-script-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-start-script-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("manifest.json");
         for shell in login_shells() {
@@ -4132,7 +4141,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wait_loops_report_a_missing_sleep_instead_of_spinning() {
-        let dir = std::env::temp_dir().join(format!("chimaera-no-sleep-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-no-sleep-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("/bin/sh", dir.join("sh")).ok();
         let run = |script: &str| {
@@ -5945,7 +5957,8 @@ mod tests {
 
     #[tokio::test]
     async fn sha256_file_streams_the_known_digest() {
-        let path = std::env::temp_dir().join(format!("chimaera-sha-{}", std::process::id()));
+        let path =
+            chimaera_core::test_support::temp_path(format!("chimaera-sha-{}", std::process::id()));
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             sha256_file(&path).await.unwrap(),
@@ -6049,7 +6062,10 @@ mod tests {
     #[test]
     fn the_shared_control_dir_must_be_private() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("chimaera-cm-test-{}", std::process::id()));
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-cm-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let fresh = root.join("chimaera-fresh").join("cm");
@@ -6109,7 +6125,7 @@ mod tests {
         ] {
             for (i, (label, script)) in runs.iter().enumerate() {
                 let shell = label.split(' ').next().unwrap();
-                let home = std::env::temp_dir().join(format!(
+                let home = chimaera_core::test_support::temp_path(format!(
                     "chimaera-start-{}-{i}-{fallback}",
                     std::process::id()
                 ));
@@ -6152,8 +6168,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let installed = "#!/bin/sh\necho 'chimaera 1.0.0'\n";
         for shell in login_shells() {
-            let dir = std::env::temp_dir()
-                .join(format!("chimaera-install-{}-{shell}", std::process::id()));
+            let dir = chimaera_core::test_support::temp_path(format!(
+                "chimaera-install-{}-{shell}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("chimaera");
@@ -6218,8 +6236,10 @@ mod tests {
     impl FakeSsh {
         fn install(tag: &str, body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir()
-                .join(format!("chimaera-fake-ssh-{tag}-{}", std::process::id()));
+            let dir = chimaera_core::test_support::temp_path(format!(
+                "chimaera-fake-ssh-{tag}-{}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let script = dir.join("transport");

@@ -26,23 +26,29 @@ const WAIT: Duration = Duration::from_secs(20);
 struct Fixture {
     manager: Arc<ChatManager>,
     exits: mpsc::UnboundedReceiver<String>,
-    _dir: tempfile::TempDir,
     cwd: PathBuf,
 }
 
 fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cwd = dir.path().to_path_buf();
+    // Removed when the test's thread ends, so after its runtime has shut
+    // down: a `TempDir` in the fixture went first, and the manager's
+    // fire-and-forget index and prefs writes then made the folder again.
+    static FIXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cwd = chimaera_core::test_support::temp_path(format!(
+        "chimaera-agent-test-{}-{}",
+        std::process::id(),
+        FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&cwd).expect("create the fixture's folder");
     let (exit_tx, exits) = mpsc::unbounded_channel();
     let on_event: EventHook = Box::new(|_, _| {});
     let on_exit: ExitHook = Box::new(move |id, exit| {
         let _ = exit_tx.send(format!("{id}:{exit:?}"));
     });
-    let manager = Arc::new(ChatManager::new(dir.path().join("chat"), on_event, on_exit));
+    let manager = Arc::new(ChatManager::new(cwd.join("chat"), on_event, on_exit));
     Fixture {
         manager,
         exits,
-        _dir: dir,
         cwd,
     }
 }

@@ -458,7 +458,7 @@ mod tests {
     }
 
     fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-agent-docs-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

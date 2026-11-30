@@ -1,11 +1,17 @@
 /**
  * Client for the daemon's plugin seam (design §6) and the small reactive
- * store the workbench needs from it:
+ * store the workbench needs from it. The routes below that only the
+ * Extensions views use are called from `pluginActions.ts` (kept out of the
+ * entry bundle); this module keeps the wire types, the workspace status,
+ * the rail mark's inputs and the attach-sheet request:
  *   GET  /workspaces/{id}/plugins                per-workspace status (on / detected / active)
  *   PUT  /workspaces/{id}/plugins/{pid}          {on}
  *   GET  /workspaces/{id}/agent-plugins          what each agent CLI reports (installed, hooks)
+ *   GET  /workspaces/{id}/agent-plugins/cached   the same, only what the daemon already holds (asks no agent)
  *   GET  /workspaces/{id}/skills                 every skill each agent can use here
- *   POST /workspaces/{id}/plugins/{pid}/install  {agent} → a visible terminal session
+ *   POST /workspaces/{id}/plugins/{pid}/install  {agent, agent_plugin_id, update?, background: true} → {job}
+ *                                                (an older daemon: a visible terminal session, {session_id})
+ *   POST /agent-plugin-installs/{agent}/{job}/ack  a finished background install, seen
  *   POST /workspaces/{id}/plugins/{pid}/setup    {agent} → a chat session with the setup prompt
  *   POST /workspaces/{id}/plugins/{pid}/trust-hooks {hooks:[{key,hash}]}
  *   POST /plugins/install {github, version?}      install a plugin from its GitHub release
@@ -28,15 +34,18 @@
  * module keep the name "plugins".
  *
  * Only the active workspace's plugin status is held reactively (the rail's
- * knowledge row and the dashboard's attach line read it); agent-plugins and
- * skills are fetched on demand by the views that show them — the daemon
- * asks the agents' own CLIs, which is bounded but not free.
+ * knowledge row, its update mark and the dashboard's attach line read it),
+ * re-pulled on the `plugins` frame; agent-plugins and skills are fetched on
+ * demand by the views that show them — the daemon asks the agents' own
+ * CLIs, which is bounded but not free. The mark's agent half reads only the
+ * daemon's cached report (`knownAgentReport`).
  */
-import { derived, get, writable, type Readable } from "svelte/store";
+import { derived, writable, type Readable } from "svelte/store";
 
 import { api, ApiError } from "../net/api";
 import { refreshKnowledge } from "../workspace/knowledge";
 import { normalizePlatform, type PlatformTables } from "./platform";
+import type { ProbeMarks } from "./probeFollow";
 import { agentProductName } from "../shared/agentNames";
 
 /** Stable provider identity; extension surfaces never default unknown IDs to Codex. */
@@ -105,8 +114,15 @@ export interface TrustAsk {
   /** An update: what it would do beyond `from_version` (null otherwise). */
   grown: CanLine[] | null;
   from_version: string | null;
-  /** For a plugin that runs programs, the name the user types to confirm. */
+  /** For a plugin that runs programs, the name the user types to confirm
+   *  (null for a curated one: a click confirms it). */
   confirm: string | null;
+  /** The id is in Chimaera's curated list and this release comes from its
+   *  repository: a version other than the one the maintainers checked.
+   *  False from a daemon that doesn't say. */
+  curated: boolean;
+  /** The version the maintainers checked (the pin), when curated. */
+  checked_version: string | null;
 }
 
 /** This host's plugin policy: the Unverified Plugins setting and an
@@ -189,6 +205,10 @@ export interface WorkspacePlugin {
   update: PluginUpdate | null;
   /** Why it can't run on this daemon, or isn't answering here. */
   fault: string | null;
+  /** Which `fault` it is: `catalog` (the copy can't run on this daemon;
+   *  the daemon refuses its agent-side installs) or `runtime` (it failed in
+   *  this workspace; installs still run). Absent from an older daemon. */
+  fault_kind?: "catalog" | "runtime" | null;
   /** `privileged`: it runs or downloads programs. */
   tier: "sandboxed" | "privileged";
   /** Its capability digest (what a trust answer confirms). */
@@ -261,7 +281,9 @@ export interface AgentHook {
   hash: string;
 }
 
-export interface AgentPluginsEntry {
+/** Each agent's section also carries the daemon's `ProbeMarks` (`seq`,
+ *  `pending`, `refreshing`) when it answered a partial read. */
+export interface AgentPluginsEntry extends ProbeMarks {
   agent: AgentId | string;
   available: boolean;
   version?: string;
@@ -273,13 +295,36 @@ export interface AgentPluginsEntry {
   hooks?: AgentHook[];
 }
 
+/** A background agent-plugin install or update (`plugins/agent_install.rs`):
+ *  listed in the agent-plugins report while it runs and, once finished,
+ *  until acknowledged, replaced or half an hour old. `output` is a failed
+ *  run's captured tail, plain text. */
+export interface AgentInstallJob {
+  id: string;
+  agent: string;
+  plugin: string;
+  workspace_id: string;
+  agent_plugin_id: string;
+  mode: "install" | "update";
+  phase: "running" | "done" | "failed" | "cancelled";
+  message: string;
+  output: string | null;
+  truncated: boolean;
+  exit_status: number | null;
+  started_ms: number;
+  ended_ms: number | null;
+}
+
 export interface AgentPlugins {
   schema: number;
   host: string;
   agents: AgentPluginsEntry[];
+  /** Background installs (an older daemon: none). */
+  installs?: AgentInstallJob[];
 }
 
-export type SkillSource = "project" | "plugin" | "user" | "builtin" | "system";
+/** `account`: synced to this host from the user's claude.ai account. */
+export type SkillSource = "project" | "plugin" | "user" | "account" | "builtin" | "system";
 export type SkillState = "available" | "off" | "absent";
 
 export interface SkillAgentState {
@@ -301,7 +346,7 @@ export interface Skill {
 export interface SkillsReport {
   schema: number;
   host: string;
-  agents: Record<string, { available: boolean; version?: string; live?: boolean }>;
+  agents: Record<string, { available: boolean; version?: string; live?: boolean } & ProbeMarks>;
   skills: Skill[];
   errors: { agent: string; path?: string; message: string }[];
 }
@@ -309,7 +354,7 @@ export interface SkillsReport {
 /** The message of a refusal that carried no `{error}` body. */
 const generic = (status: number): string => `request failed with status ${status}`;
 
-async function json<T>(res: Response): Promise<T> {
+export async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = generic(res.status);
     let trust: unknown = null;
@@ -348,6 +393,8 @@ export function normalizeTrustAsk(raw: unknown): TrustAsk | null {
     grown: t.grown === null || t.grown === undefined ? null : canLines(t.grown),
     from_version: str(t.from_version),
     confirm: str(t.confirm),
+    curated: t.curated === true,
+    checked_version: t.curated === true ? str(t.checked_version) : null,
   };
 }
 
@@ -373,20 +420,20 @@ function normalizePolicy(raw: unknown): PluginPolicy | null {
   };
 }
 
-const ws = (id: string): string => `/workspaces/${encodeURIComponent(id)}`;
+export const ws = (id: string): string => `/workspaces/${encodeURIComponent(id)}`;
 
-function arr<T>(v: unknown): T[] {
+export function arr<T>(v: unknown): T[] {
   return Array.isArray(v) ? (v as T[]) : [];
 }
 
-function str(v: unknown): string | null {
+export function str(v: unknown): string | null {
   return typeof v === "string" && v !== "" ? v : null;
 }
 
 /** Defensive: an older daemon omits the newer fields (and says `"embedded"`
  *  for what is now simply installed), and an available entry sends
  *  `api: null`. */
-function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
+export function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
   const adds = (raw.adds ?? {}) as Partial<WorkspacePlugin["adds"]>;
   const update = raw.update as Partial<PluginUpdate> | null | undefined;
   const provides = (raw.provides ?? {}) as Partial<WorkspacePlugin["provides"]>;
@@ -427,6 +474,7 @@ function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
         ? { version: update.version, url: str(update.url) ?? "", checked_ms: Number(update.checked_ms ?? 0) }
         : null,
     fault: str(raw.fault),
+    fault_kind: raw.fault_kind === "catalog" || raw.fault_kind === "runtime" ? raw.fault_kind : null,
     tier: raw.tier === "privileged" ? "privileged" : "sandboxed",
     caps: typeof raw.caps === "string" ? raw.caps : "",
     can: canLines(raw.can),
@@ -435,16 +483,6 @@ function normalizePlugin(raw: WorkspacePlugin): WorkspacePlugin {
     hold: normalizeHold(raw.hold),
     skipped_version: str(raw.skipped_version),
     platform: normalizePlatform((raw as { platform?: unknown }).platform),
-  };
-}
-
-function normalizeDetails(raw: PluginDetails): PluginDetails {
-  const d = raw.download as Partial<{ wasm_bytes: number }> | null | undefined;
-  const bytes = d !== null && d !== undefined ? Number(d.wasm_bytes) : NaN;
-  return {
-    ...normalizePlugin(raw),
-    release_url: str(raw.release_url),
-    download: Number.isFinite(bytes) && bytes > 0 ? { wasm_bytes: bytes } : null,
   };
 }
 
@@ -471,219 +509,10 @@ export async function putWorkspacePlugin(
   );
 }
 
-export async function fetchAgentPlugins(workspaceId: string, refresh = false): Promise<AgentPlugins> {
-  const body = await json<AgentPlugins>(await api(`${ws(workspaceId)}/agent-plugins${refresh ? "?refresh=true" : ""}`));
-  return {
-    schema: body.schema ?? 1,
-    host: typeof body.host === "string" ? body.host : "",
-    agents: arr<AgentPluginsEntry>(body.agents).map((a) => ({
-      ...a,
-      available: a.available === true,
-      plugins: arr<AgentPlugin>(a.plugins),
-      hooks: a.hooks === undefined ? undefined : arr<AgentHook>(a.hooks),
-    })),
-  };
-}
-
-export async function fetchSkills(workspaceId: string, refresh = false): Promise<SkillsReport> {
-  const body = await json<SkillsReport>(await api(`${ws(workspaceId)}/skills${refresh ? "?refresh=true" : ""}`));
-  const agents = (body.agents ?? {}) as Partial<SkillsReport["agents"]>;
-  return {
-    schema: body.schema ?? 1,
-    host: typeof body.host === "string" ? body.host : "",
-    agents: {
-      claude: { available: false, live: false, ...(agents.claude ?? {}) },
-      codex: { available: false, ...(agents.codex ?? {}) },
-      ...agents,
-    },
-    skills: arr<Skill>(body.skills).map((s) => ({
-      ...s,
-      paths: s.paths ?? {},
-      agents: {
-        claude: s.agents?.claude ?? { state: "absent" },
-        codex: s.agents?.codex ?? { state: "absent" },
-        ...s.agents,
-      },
-    })),
-    errors: arr<SkillsReport["errors"][number]>(body.errors),
-  };
-}
-
-/** Keep the handoff from the card or setup sheet after its terminal opens.
- *  One pending continuation, scoped to the workspace that requested it. */
-export const agentInstallContinuation = writable<{
-  workspaceId: string; pluginId: string; agent: AgentId; agentPluginId: string;
-  /** The agent's update of an installed copy, not an install. */
-  update?: boolean;
-} | null>(null);
-
-/** The agent's own install of its plugin (or, with `update`, its update of
- *  the installed copy) in a visible terminal; answers that terminal's id. */
-export async function installPlugin(
-  workspaceId: string,
-  pluginId: string,
-  agent: AgentId,
-  agentPluginId: string,
-  update = false,
-): Promise<{ session_id: string }> {
-  const result = await json<{ session_id: string }>(
-    await api(`${ws(workspaceId)}/plugins/${encodeURIComponent(pluginId)}/install`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update ? { agent, agent_plugin_id: agentPluginId, update: true } : { agent, agent_plugin_id: agentPluginId }),
-    }),
-  );
-  agentInstallContinuation.set({ workspaceId, pluginId, agent, agentPluginId, update });
-  return result;
-}
-
-export async function setupPlugin(
-  workspaceId: string,
-  pluginId: string,
-  agent: AgentId,
-): Promise<{ session_id: string }> {
-  return json(
-    await api(`${ws(workspaceId)}/plugins/${encodeURIComponent(pluginId)}/setup`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent }),
-    }),
-  );
-}
-
-export async function trustHooks(
-  workspaceId: string,
-  pluginId: string,
-  hooks: { key: string; hash: string }[],
-): Promise<{ trusted: string[]; skipped: { key: string; reason: string }[] }> {
-  return json(
-    await api(`${ws(workspaceId)}/plugins/${encodeURIComponent(pluginId)}/trust-hooks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hooks }),
-    }),
-  );
-}
-
-const plugin = (pid: string): string => `/plugins/${encodeURIComponent(pid)}`;
-
 /** A route this daemon doesn't have — a bare 404 with no `{error}` body —
  *  as opposed to a refusal the daemon explains ("unknown plugin"). */
 export function isMissingRoute(e: unknown): boolean {
   return e instanceof ApiError && e.status === 404 && e.message === generic(404);
-}
-
-/** Install a first-party plugin at the version chimaera pins in its
- *  `plugins.lock` (downloaded from its release, checked against both the
- *  release's SHA256SUMS and the pinned checksums). */
-export async function installPinnedRelease(pid: string): Promise<PluginChange> {
-  return json(await api(`${plugin(pid)}/install`, { method: "POST" }));
-}
-
-/** A POST whose body is `{trust}` only when the user answered a prompt. */
-function trustBody(trust: string | undefined): RequestInit {
-  return trust === undefined
-    ? { method: "POST" }
-    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trust }) };
-}
-
-/** Install a plugin from its GitHub release (`owner/repo`, the latest or
- *  `version`); `trust`: the digest a trust prompt confirmed. */
-export async function installFromRelease(github: string, version?: string, trust?: string): Promise<PluginChange> {
-  return json(
-    await api("/plugins/install", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ github, version: version ?? null, ...(trust === undefined ? {} : { trust }) }),
-    }),
-  );
-}
-
-/** Update an installed plugin to its latest compatible release. */
-export async function updateWorkbenchPlugin(pid: string, trust?: string): Promise<PluginChange> {
-  return json(await api(`${plugin(pid)}/update`, trustBody(trust)));
-}
-
-/** Use previous: swap the installed copy back to its previous version. */
-export async function rollbackWorkbenchPlugin(pid: string, trust?: string): Promise<PluginChange> {
-  return json(await api(`${plugin(pid)}/rollback`, trustBody(trust)));
-}
-
-/** Trust what the installed build can do (`caps`: the digest shown). */
-export async function trustPlugin(pid: string, caps: string): Promise<{ id: string }> {
-  return json(
-    await api(`${plugin(pid)}/trust`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ caps }),
-    }),
-  );
-}
-
-/** Run a build the kill switch turned off (a soft block) anyway. */
-export async function allowBlockedPlugin(pid: string): Promise<{ id: string }> {
-  return json(
-    await api(`${plugin(pid)}/trust`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ allow_block: true }),
-    }),
-  );
-}
-
-/** Withdraw every trust answer: it goes off everywhere until trusted again. */
-export async function untrustPlugin(pid: string): Promise<{ id: string }> {
-  return json(await api(`${plugin(pid)}/trust`, { method: "DELETE" }));
-}
-
-/** Skip this version: an update that asks for more isn't offered again. */
-export async function skipPluginVersion(pid: string, version: string): Promise<{ id: string }> {
-  return json(
-    await api(`${plugin(pid)}/skip`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version }),
-    }),
-  );
-}
-
-/** One activity entry: `kind` and `ts` (ms), plus the kind's own fields. */
-export type ActivityEntry = { kind: string; ts: number } & Record<string, unknown>;
-
-/** The activity log, newest first (kept after a Remove). */
-export async function fetchPluginActivity(pid: string): Promise<ActivityEntry[]> {
-  const body = await json<{ entries?: unknown }>(await api(`${plugin(pid)}/activity`));
-  return arr<ActivityEntry>(body.entries).filter((e) => typeof e?.kind === "string");
-}
-
-/** Remove the installed copy (every version of it). */
-export async function removeWorkbenchPlugin(pid: string): Promise<PluginChange> {
-  return json(await api(plugin(pid), { method: "DELETE" }));
-}
-
-/** Check for updates: ask the installed copy's release source for a newer version. */
-export async function checkWorkbenchPlugin(pid: string): Promise<{ id: string; update: PluginUpdate | null }> {
-  return json(await api(`${plugin(pid)}/check`, { method: "POST" }));
-}
-
-/** Everything a card shows about `pid` — for a plugin not installed yet,
- *  what its pinned release says (the daemon fetches it once and keeps it). */
-export async function fetchPluginDetails(pid: string): Promise<PluginDetails> {
-  return normalizeDetails(await json<PluginDetails>(await api(`${plugin(pid)}/details`)));
-}
-
-/** A repository's plugin as its latest release describes it (`owner/repo` or
- *  its github.com URL, passed through as typed); nothing is installed. */
-export async function previewPlugin(github: string): Promise<PluginDetails> {
-  return normalizeDetails(
-    await json<PluginDetails>(
-      await api("/plugins/preview", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ github }),
-      }),
-    ),
-  );
 }
 
 // ---- reactive store (active workspace only) ---------------------------------
@@ -694,6 +523,7 @@ const agentPluginsRevisionStore = writable(0);
 export const agentPluginsRevision: Readable<number> = agentPluginsRevisionStore;
 export function onAgentPluginsChanged(): void {
   agentPluginsRevisionStore.update((revision) => revision + 1);
+  syncKnownAgentReport();
 }
 
 const pluginsStore = writable<WorkspacePlugins | null>(null);
@@ -722,59 +552,6 @@ export const knowledgePlugin: Readable<WorkspacePlugin | null> = derived(plugins
   return providers.find((x) => x.active) ?? providers[0] ?? null;
 });
 
-const checkedStore = writable<ReadonlyMap<string, number>>(new Map());
-/** When this page last asked each plugin's release source (Check for
- *  updates), by plugin id — the card's quiet "checked just now" line. Only
- *  the user's own checks: the daemon's daily check says nothing here. */
-export const checkedAt: Readable<ReadonlyMap<string, number>> = checkedStore;
-
-// ---- available cards opened in place (this page's session only) -------------
-
-const expandedStore = writable<ReadonlySet<string>>(new Set());
-/** The cards the user opened, by plugin id (available and installed alike,
- *  so one opened before its install stays open) — kept while this page
- *  lives (a tab switch or a re-render keeps them open), never persisted. */
-export const expandedPlugins: Readable<ReadonlySet<string>> = expandedStore;
-
-/** A card's fetched details: in flight, answered, or the daemon's refusal. */
-export type DetailsState =
-  | { state: "loading" }
-  | { state: "ok"; plugin: PluginDetails }
-  | { state: "error"; message: string; missingRoute: boolean };
-
-const detailsStore = writable<ReadonlyMap<string, DetailsState>>(new Map());
-/** Details by `detailsKey` (id + the version the card shows). */
-export const pluginDetails: Readable<ReadonlyMap<string, DetailsState>> = detailsStore;
-
-export const detailsKey = (pid: string, version: string): string => `${pid}@${version}`;
-
-/** Open or close an available card; opening fetches its details once (an
- *  earlier refusal is asked again). */
-export function toggleExpanded(pid: string, version: string, details = true): void {
-  let opened = false;
-  expandedStore.update((set) => {
-    const next = new Set(set);
-    opened = !next.delete(pid);
-    if (opened) next.add(pid);
-    return next;
-  });
-  // An installed card has its details already.
-  if (opened && details) void loadPluginDetails(pid, version);
-}
-
-async function loadPluginDetails(pid: string, version: string): Promise<void> {
-  const key = detailsKey(pid, version);
-  const known = get(detailsStore).get(key);
-  if (known !== undefined && known.state !== "error") return;
-  const put = (s: DetailsState) => detailsStore.update((m) => new Map(m).set(key, s));
-  put({ state: "loading" });
-  try {
-    put({ state: "ok", plugin: await fetchPluginDetails(pid) });
-  } catch (e) {
-    put({ state: "error", message: e instanceof Error ? e.message : String(e), missingRoute: isMissingRoute(e) });
-  }
-}
-
 let currentWs: string | null = null;
 let refreshSeq = 0;
 
@@ -784,6 +561,8 @@ export async function activatePluginsWorkspace(wsId: string | null): Promise<voi
   currentWs = wsId;
   pluginsStore.set(null);
   availableStore.set(null);
+  knownAgentStore.set(null);
+  syncKnownAgentReport();
   if (wsId !== null) await refresh(wsId);
 }
 
@@ -800,77 +579,89 @@ async function refresh(wsId: string): Promise<void> {
   }
 }
 
+/** Re-pull the active workspace's status and wait for it (the changes in
+ *  `pluginActions.ts` re-sync with this). */
+export async function resyncActivePlugins(): Promise<void> {
+  if (currentWs !== null) await refresh(currentWs);
+}
+
 /** Re-pull the active workspace's status (after a PUT, a setup, the sheet
  *  closing, a view regaining focus — footprints appear without a push). */
 export function refreshWorkspacePlugins(): void {
   if (currentWs !== null) void refresh(currentWs);
 }
 
-/** One installed-plugin change (Update, Use previous, Remove, Check for updates), then
- *  the active workspace's cards re-synced — a new version can add or drop a
- *  knowledge provider, so Knowledge refreshes too. */
-export async function changeWorkbenchPlugin(
-  kind: "update" | "rollback" | "remove" | "check",
-  pid: string,
-  trust?: string,
-): Promise<PluginChange | { id: string; update: PluginUpdate | null }> {
-  const call = {
-    update: (id: string) => updateWorkbenchPlugin(id, trust),
-    rollback: (id: string) => rollbackWorkbenchPlugin(id, trust),
-    remove: removeWorkbenchPlugin,
-    check: checkWorkbenchPlugin,
-  }[kind];
-  try {
-    const res = await call(pid);
-    if (kind === "check") checkedStore.update((m) => new Map(m).set(pid, Date.now()));
-    return res;
-  } finally {
-    if (currentWs !== null) await refresh(currentWs);
-    if (kind !== "check") refreshKnowledge();
-  }
+// ---- the rail's update mark: kept current without the Extensions tab -------
+
+const knownAgentStore = writable<AgentPlugins | null>(null);
+/** The active workspace's agent-plugins report as the daemon last knew it
+ *  (`fetchCachedAgentPlugins`, or a report a view asked the agents for):
+ *  null until one is read. Read for the rail's update mark only; never the
+ *  reason an agent is asked. */
+export const knownAgentReport: Readable<AgentPlugins | null> = knownAgentStore;
+
+/** A report a view asked the agents for (`PluginsView`), shared with the
+ *  mark: fresher than the cache it would otherwise wait for. */
+export function noteAgentReport(wsId: string, report: AgentPlugins): void {
+  if (wsId === currentWs) knownAgentStore.set(report);
 }
 
-/** Install a plugin from its repository's latest release (`owner/repo` or its
- *  github.com URL — the daemon normalizes both), then re-sync like any other
- *  change: a switch left on under that id comes back active, and a 409 for a
- *  version already installed (say, by the CLI) still brings its card up. */
-export async function installWorkbenchPlugin(github: string, version?: string, trust?: string): Promise<PluginChange> {
-  try {
-    return await installFromRelease(github, version, trust);
-  } finally {
-    if (currentWs !== null) await refresh(currentWs);
-    refreshKnowledge();
-  }
+let knownSeq = 0;
+/** Something landed while the document was hidden: read on return. */
+let listsStale = false;
+
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
-/** Install a first-party plugin at the version chimaera pins, then re-sync
- *  like an install from a repository (a switch left on under that id comes
- *  back active; Knowledge may gain a provider). */
-export async function installFirstPartyPlugin(pid: string): Promise<PluginChange> {
-  try {
-    return await installPinnedRelease(pid);
-  } finally {
-    if (currentWs !== null) await refresh(currentWs);
-    refreshKnowledge();
-  }
+/** Re-read the daemon's cached agent report for the active workspace (a
+ *  hidden document waits for its return). A failure keeps the last. */
+function syncKnownAgentReport(): void {
+  const wsId = currentWs;
+  if (wsId === null) return;
+  // A hidden document reads on its return (`onVisibility`).
+  if (documentHidden()) return;
+  const seq = ++knownSeq;
+  // The Extensions half loads here, after the first paint, not in the entry.
+  import("./pluginActions").then((m) => m.fetchCachedAgentPlugins(wsId)).then(
+    (report) => {
+      if (currentWs === wsId && seq === knownSeq) knownAgentStore.set(report);
+    },
+    () => {
+      // An older daemon (a bare 404) or a dropped read: the mark counts only
+      // what it knows, so it keeps the last report or none.
+    },
+  );
 }
 
-/** A trust answer, a soft block allowed, trust withdrawn or a version
- *  skipped — then the cards (and Knowledge: a provider may come or go). */
-export async function trustChange(
-  kind: "trust" | "allow-block" | "untrust" | "skip",
-  pid: string,
-  arg = "",
-): Promise<void> {
-  try {
-    if (kind === "trust") await trustPlugin(pid, arg);
-    else if (kind === "allow-block") await allowBlockedPlugin(pid);
-    else if (kind === "untrust") await untrustPlugin(pid);
-    else await skipPluginVersion(pid, arg);
-  } finally {
-    if (currentWs !== null) await refresh(currentWs);
-    refreshKnowledge();
+/** The `plugins` frame (an update offer, an install, trust, a hold changed
+ *  what a workspace's list says): re-pull the active workspace's list —
+ *  the rail's mark, its views and Knowledge follow — or, while the
+ *  document is hidden, on its return. */
+export function onPluginsChanged(): void {
+  if (currentWs === null) return;
+  if (documentHidden()) {
+    listsStale = true;
+    return;
   }
+  listsStale = false;
+  void refresh(currentWs);
+}
+
+function onVisibility(): void {
+  if (documentHidden()) return;
+  if (listsStale) onPluginsChanged();
+  // Always, not only after a missed epoch: an agent-plugin change empties
+  // the daemon's cache, and whatever asked the agents since (another
+  // window's Extensions tab) has refilled it. A read of memory, no probe.
+  syncKnownAgentReport();
+}
+
+/** Catch up on return to a hidden document. App runs this from an effect
+ *  and the teardown removes the listener. */
+export function watchPluginLists(): () => void {
+  document.addEventListener("visibilitychange", onVisibility);
+  return () => document.removeEventListener("visibilitychange", onVisibility);
 }
 
 /** Switch a plugin on/off in the active workspace and re-sync. */
@@ -896,12 +687,4 @@ export function openAttachSheet(pluginId: string): void {
 
 export function closeAttachSheet(): void {
   attachRequest.set(null);
-}
-
-/** Explicit native management, in a retained terminal owned by the user. */
-export async function agentExtensionAction(workspaceId: string, agent: AgentId, action: string, target?: string): Promise<string> {
-  const result = await json<{session_id: string}>(await api(`${ws(workspaceId)}/agent-extensions/action`, {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({agent, action, target}),
-  }));
-  return result.session_id;
 }

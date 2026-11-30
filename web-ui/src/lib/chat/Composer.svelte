@@ -1272,6 +1272,7 @@
         if (ghost !== null && el !== null) ghost.scrollTop = el.scrollTop;
         if (decoratedMirror !== null && el !== null) decoratedMirror.scrollTop = el.scrollTop;
       }}
+      autocomplete="off"
       role="combobox"
       aria-expanded={popover !== null}
       aria-controls="{uid}-pop"

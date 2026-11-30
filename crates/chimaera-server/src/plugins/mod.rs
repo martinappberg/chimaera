@@ -54,6 +54,7 @@ use crate::AppState;
 
 pub(crate) mod active;
 pub(crate) mod activity;
+pub(crate) mod agent_install;
 pub(crate) mod browser;
 pub mod capabilities;
 pub(crate) mod files;
@@ -108,6 +109,12 @@ pub(crate) struct DistTest;
 /// daemon installs, and that release's checksums. The only plugin data this
 /// binary carries.
 const LOCK: &str = include_str!("../../../../plugins/plugins.lock");
+
+/// `plugins/plugins.history`: every release the lock pinned before its
+/// current pins (the plugin-lock workflow appends each pin it replaces). A
+/// first-party copy that is one of these, byte for byte, stays verified when
+/// the pin moves on.
+const HISTORY: &str = include_str!("../../../../plugins/plugins.history");
 
 /// The groups the Extensions page sorts plugins into, in the order it shows
 /// them (the page's words for each: `web-ui/src/lib/plugins/categories.ts`).
@@ -221,6 +228,86 @@ static LOCKED: LazyLock<Vec<Locked>> = LazyLock::new(|| {
     })
 });
 
+/// One `[[pinned]]` of the history: a release the lock pinned before.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PastPin {
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) sha256_wasm: String,
+    pub(crate) sha256_toml: String,
+}
+
+/// Parse and check the history: ids, versions and sha256s well-formed, no
+/// (id, version) twice.
+pub(crate) fn parse_history(text: &str) -> Result<Vec<PastPin>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct History {
+        #[serde(default)]
+        pinned: Vec<PastPin>,
+    }
+    let entries = toml::from_str::<History>(text)
+        .map_err(|e| format!("plugins.history: {e}"))?
+        .pinned;
+    let mut seen = BTreeSet::new();
+    for p in &entries {
+        if !valid_id(&p.id) {
+            return Err(format!("plugins.history: id {:?} is not a plugin id", p.id));
+        }
+        plugin_version(&p.version).map_err(|e| format!("plugins.history: {}: {e}", p.id))?;
+        for sha in [&p.sha256_wasm, &p.sha256_toml] {
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(format!(
+                    "plugins.history: {} {}: a sha256 is not 64 lowercase hex digits",
+                    p.id, p.version
+                ));
+            }
+        }
+        if !seen.insert((p.id.as_str(), p.version.as_str())) {
+            return Err(format!(
+                "plugins.history names {} {} twice",
+                p.id, p.version
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// The history, parsed once. One that doesn't parse is a build bug (a test
+/// fails on it); the daemon then vouches for no past pin — a copy at one
+/// asks for trust — rather than refusing to start.
+static HISTORY_PINS: LazyLock<Vec<PastPin>> = LazyLock::new(|| {
+    parse_history(HISTORY).unwrap_or_else(|err| {
+        tracing::error!(%err, "no past pins: the embedded plugins.history is invalid");
+        Vec::new()
+    })
+});
+
+/// `id` `version` with these two files is a release the lock pinned before.
+pub(crate) fn was_pinned(id: &str, version: &str, sha256_wasm: &str, sha256_toml: &str) -> bool {
+    let is = |p: &PastPin| {
+        p.id == id
+            && p.version == version
+            && p.sha256_wasm == sha256_wasm
+            && p.sha256_toml == sha256_toml
+    };
+    #[cfg(test)]
+    if crate::lock(&TEST_HISTORY).iter().any(is) {
+        return true;
+    }
+    HISTORY_PINS.iter().any(is)
+}
+
+/// Tests only: past pins a test adds under its own id.
+#[cfg(test)]
+static TEST_HISTORY: std::sync::Mutex<Vec<PastPin>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn history_for_tests(p: PastPin) {
+    crate::lock(&TEST_HISTORY).push(p);
+}
+
 /// Every first-party plugin, sorted by id.
 pub(crate) fn lock_entries() -> &'static [Locked] {
     &LOCKED
@@ -228,7 +315,24 @@ pub(crate) fn lock_entries() -> &'static [Locked] {
 
 /// The lock's entry for `id`, if it is a first-party plugin.
 pub(crate) fn lock_entry(id: &str) -> Option<&'static Locked> {
+    #[cfg(test)]
+    if let Some(l) = crate::lock(&TEST_PINS).get(id).copied() {
+        return Some(l);
+    }
     lock_entries().iter().find(|l| l.id == id)
+}
+
+/// Tests only: lock entries a test pins under its own id (never listed as
+/// available, so no other test sees them); pinning the id again moves the
+/// pin, as a newer chimaera would.
+#[cfg(test)]
+static TEST_PINS: std::sync::Mutex<BTreeMap<String, &'static Locked>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn pin_for_tests(l: Locked) {
+    let l: &'static Locked = Box::leak(Box::new(l));
+    crate::lock(&TEST_PINS).insert(l.id.clone(), l);
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -360,6 +464,9 @@ pub(crate) struct Origin {
     /// The repository a release install came from (the host-written
     /// `source-github` marker): where trust records say it came from.
     pub(crate) source_github: Option<String>,
+    /// Its `plugin.toml`'s sha256 (empty for a test build's catalog extra):
+    /// with the component's, what a past pin is matched by.
+    pub(crate) toml_sha256: String,
 }
 
 /// Workspace-relative paths whose presence makes the plugin active here.
@@ -2028,6 +2135,10 @@ pub(crate) fn manifest_json(state: &AppState, m: &Manifest) -> Value {
     }
     if let Some(fault) = &o.fault {
         v["fault"] = json!(fault);
+        // Additive: which fault this is, so a client never infers it. A
+        // catalog fault (`origin.fault`) is what the agent-plugin install
+        // route refuses on; a runtime one (`workspace_plugins`) is not.
+        v["fault_kind"] = json!("catalog");
     }
     v
 }
@@ -2201,6 +2312,7 @@ pub(crate) async fn workspace_plugins(
             if m.origin.fault.is_none() {
                 if let Some(fault) = state.plugin_runtime.fault(m, &id) {
                     v["fault"] = json!(fault);
+                    v["fault_kind"] = json!("runtime");
                 }
             }
             v["requires"] = agent_plugins_json(&m.requires.agent_plugins);
@@ -2348,7 +2460,7 @@ pub(crate) async fn put_workspace_plugin(
             });
         }
     }
-    state.changes.notify_waiters();
+    releases::announce(&state);
     Json(json!({"workspace_id": id, "plugins_on": workspace.plugins_on})).into_response()
 }
 
@@ -2389,6 +2501,12 @@ pub(crate) struct InstallAgentBody {
     /// Run the agent's update of an installed copy instead of its install.
     #[serde(default)]
     update: bool,
+    /// Run it as a background job (`agent_install`) instead of in a visible
+    /// terminal: the answer is `{job}`, not `{session_id}`. An older daemon
+    /// ignores the field and answers a session; agents whose installs are
+    /// their own terminal actions (Antigravity, Grok) do too.
+    #[serde(default)]
+    background: bool,
 }
 
 /// The marketplace name an agent plugin id names (`name@marketplace`): what
@@ -2406,13 +2524,15 @@ pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
 }
 
-/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?, update?} — install
+/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?, update?, background?} — install
 /// the agent plugin this workbench plugin requires or recommends (or, with
-/// `update`, update the installed copy), with the AGENT's own plugin manager,
-/// in a visible terminal the user watches (chimaera never reimplements
-/// `claude plugin` / `codex plugin`). The session is theirs to
-/// read and close; the probe cache is invalidated when the command finishes,
-/// even while its terminal waits for the user to dismiss the result.
+/// `update`, update the installed copy), with the AGENT's own plugin manager
+/// (chimaera never reimplements `claude plugin` / `codex plugin`). With
+/// `background` (claude and codex), the same script runs as a bounded job
+/// (`agent_install`) and the answer is `{job}`; otherwise in a visible
+/// terminal the user watches, `{session_id}`: the session is theirs to read
+/// and close; the probe cache is invalidated when the command finishes, even
+/// while its terminal waits for the user to dismiss the result.
 pub(crate) async fn install_requirement(
     State(state): State<Arc<AppState>>,
     AxPath((id, pid)): AxPath<(String, String)>,
@@ -2466,6 +2586,23 @@ pub(crate) async fn install_requirement(
     if !cli_safe(&req.id) || !cli_safe(&req.marketplace) {
         return bad_request("manifest requirement is not CLI-safe");
     }
+    if body.background {
+        // A held plugin's manifest is not acted on: the same rule as its
+        // tools (`still_current`).
+        if m.origin.fault.is_some() || trust::hold(&state, &m).is_some() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("{} can't run here now. Review it in Extensions first.", m.name)})),
+            )
+                .into_response();
+        }
+        // Before any preparation: one job per agent.
+        if let Some(answer) =
+            agent_install::join_or_refuse(&state, kind, &m.id, &req.id, body.update)
+        {
+            return answer;
+        }
+    }
     let is_codex = kind == crate::agents::AgentKind::Codex;
     // An update refreshes the plugin's marketplace first (claude `plugin
     // marketplace update`, codex `plugin marketplace upgrade`): without it
@@ -2512,7 +2649,7 @@ pub(crate) async fn install_requirement(
     // Keep completion out of the untrusted PTY stream. The runtime directory
     // is private and the random, exclusively created marker is one byte at most.
     let (completion, prelude) = match tokio::task::spawn_blocking(move || {
-        let path = chimaera_core::runtime_dir().join(format!(
+        let path = prepare_state.runtime_dir().join(format!(
             "plugin-install-{}",
             chimaera_core::generate_token()
         ));
@@ -2551,37 +2688,60 @@ pub(crate) async fn install_requirement(
         .await
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Login-shell wrap, like every agent spawn and the probes that found
+    // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
+    // user's PATH, which an app-launched daemon's own env lacks.
+    let argv = crate::launcher::wrap_login_shell(
+        &crate::launcher::login_shell(),
+        // Values are arguments, never interpolated shell source. Plugin
+        // names and executable paths can contain quotes or shell syntax.
+        vec![
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            include_str!("install-agent.sh").to_string(),
+            "chimaera-plugin-install".to_string(),
+            m.name.clone(),
+            agent.to_string(),
+            bin.to_string_lossy().into_owned(),
+            req.marketplace.clone(),
+            req.id.clone(),
+            install_verb.to_string(),
+            completion.to_string_lossy().into_owned(),
+            git_dir,
+            mode.to_string(),
+            refresh_verb.to_string(),
+            market.to_string(),
+            scope,
+        ],
+    );
+    if body.background {
+        // The same program, arguments and environment, without a PTY: its
+        // stdin is not a terminal, so the script never waits for Enter.
+        return agent_install::start(
+            state,
+            agent_install::Start {
+                kind,
+                plugin: m.id.clone(),
+                workspace_id: workspace.id.clone(),
+                agent_plugin_id: req.id.clone(),
+                update: body.update,
+                cwd: workspace.root.clone(),
+                argv,
+                env,
+                env_remove,
+                completion,
+                prelude,
+                usage,
+            },
+        )
+        .await;
+    }
     let opts = chimaera_pty::SpawnOpts {
         cwd: workspace.root.clone(),
         name: Some(format!("{mode} {} for {agent}", m.id)),
         cols: 100,
         rows: 24,
-        // Login-shell wrap, like every agent spawn and the probes that found
-        // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
-        // user's PATH, which an app-launched daemon's own env lacks.
-        command: Some(crate::launcher::wrap_login_shell(
-            &crate::launcher::login_shell(),
-            // Values are arguments, never interpolated shell source. Plugin
-            // names and executable paths can contain quotes or shell syntax.
-            vec![
-                "/bin/bash".to_string(),
-                "-c".to_string(),
-                include_str!("install-agent.sh").to_string(),
-                "chimaera-plugin-install".to_string(),
-                m.name.clone(),
-                agent.to_string(),
-                bin.to_string_lossy().into_owned(),
-                req.marketplace.clone(),
-                req.id.clone(),
-                install_verb.to_string(),
-                completion.to_string_lossy().into_owned(),
-                git_dir,
-                mode.to_string(),
-                refresh_verb.to_string(),
-                market.to_string(),
-                scope,
-            ],
-        )),
+        command: Some(argv),
         id: Some(session_id.clone()),
         env,
         env_remove,
@@ -3253,7 +3413,7 @@ id = "future-kit"
 
     #[test]
     fn detect_needs_a_real_footprint_and_ignores_symlinks() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-plugins-detect-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

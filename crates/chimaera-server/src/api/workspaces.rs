@@ -443,7 +443,7 @@ async fn retire_mastermind_session(state: &Arc<AppState>, session_id: &str) {
     // Session-lifetime state goes with the identity (the same cleanup
     // recents::retire would have done).
     crate::upload::prune_session_uploads(state, session_id);
-    crate::environment::remove_prelude_file(session_id);
+    crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
     state.changes.notify_waiters();
 }
 
