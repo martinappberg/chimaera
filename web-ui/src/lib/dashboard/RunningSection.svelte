@@ -17,6 +17,7 @@
   import Chevron from "../shared/Chevron.svelte";
   import { inlineMarkdown } from "../shared/inlineMarkdown";
   import { liveClock } from "../shared/liveClock.svelte";
+  import { pageVisible } from "../shared/visibility";
   import { goalStatusWord } from "../chat/ahead";
   import { computeStatus } from "../workspace/compute";
   import { gitStatus } from "../workspace/git";
@@ -64,11 +65,29 @@
   /** Starts and stops this page watched (a memo; see `ActivityClock`). */
   const activity = new ActivityClock();
   const timelineAt = $derived(lastTimelineActivity(timelineStore.entries));
-  const agents = $derived.by(() => {
+  /** Bumped when a stop's working grace ends: the order reads the time
+   *  once (untracked), so without it a row that stopped would keep its
+   *  working place until something else changed. */
+  let graceEnded = $state(0);
+  const ordered = $derived.by(() => {
+    void graceEnded;
     const live = runningAgents(sessions.values(), wsId);
     const now = Date.now();
     activity.observe(live, isBusy, now);
-    return byActivity(live, (s) => activity.working(s, isBusy, now), (id) => activity.seen(id), timelineAt);
+    return {
+      at: now,
+      list: byActivity(live, (s) => activity.working(s, isBusy, now), (id) => activity.seen(id), timelineAt),
+    };
+  });
+  const agents = $derived(ordered.list);
+  // One timer for the next grace to end, while the page is seen; returning
+  // to it re-runs this, and a grace that ended meanwhile fires at once.
+  $effect(() => {
+    if (!visible || !$pageVisible) return;
+    const end = activity.graceEndAfter(ordered.at);
+    if (end === null) return;
+    const timer = setTimeout(() => (graceEnded += 1), Math.max(0, end - Date.now()));
+    return () => clearTimeout(timer);
   });
   const cards = $derived(useCards(getSetting("dashboard.cardDensity")));
 
@@ -267,11 +286,14 @@
               {@const list = planStepRows(s.plan)}
               {@const steps = cardSteps(s, phrase)}
               {@const working = s.agent_state === "running"}
-              <div class="tasklist" id="dash-tasks-{s.id}" transition:fold>
+              <!-- A list for assistive tech: each step says its status in
+                   words (the marks are drawn, hidden from it). -->
+              <div class="tasklist" id="dash-tasks-{s.id}" role="list" aria-label="task list of {nameOf(s)}" transition:fold>
                 {#if list.length > 0}
                   {#each list as st, i (i)}
-                    <div class="step" class:muted={st.status === "done"} class:current={st.status === "in_progress"}>
+                    <div class="step" role="listitem" class:muted={st.status === "done"} class:current={st.status === "in_progress"}>
                       <span class="slot">{@render mark(st.status === "done" ? "done" : st.status === "in_progress" ? "current" : "todo", st.status === "in_progress" && working)}</span>
+                      <span class="sr-only">{st.status === "done" ? "done" : st.status === "in_progress" ? "in progress" : "to do"}:</span>
                       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
                       <span class="grow">{@html inlineMarkdown(st.text)}</span>
                       {#if st.status === "in_progress" && steps.doing !== null}
@@ -280,7 +302,7 @@
                     </div>
                   {/each}
                   {#if stepsBeyond(s.plan, list.length) > 0}
-                    <div class="step muted">
+                    <div class="step muted" role="listitem">
                       <span class="slot"></span>
                       <span class="grow">{stepsBeyond(s.plan, list.length)} more</span>
                     </div>
@@ -288,24 +310,26 @@
                 {:else}
                   <!-- An older daemon sends the counts and two steps only. -->
                   {#if steps.done > 0}
-                    <div class="step muted"><span class="slot">{@render mark("done")}</span><span class="grow">{steps.done} done</span></div>
+                    <div class="step muted" role="listitem"><span class="slot">{@render mark("done")}</span><span class="grow">{steps.done} done</span></div>
                   {/if}
                   {#if steps.current !== null}
-                    <div class="step current">
+                    <div class="step current" role="listitem">
                       <span class="slot">{@render mark("current", working)}</span>
+                      <span class="sr-only">in progress:</span>
                       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
                       <span class="grow">{@html inlineMarkdown(steps.current)}</span>
                     </div>
                   {/if}
                   {#if steps.next !== null}
-                    <div class="step">
+                    <div class="step" role="listitem">
                       <span class="slot">{@render mark("todo")}</span>
+                      <span class="sr-only">to do:</span>
                       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
                       <span class="grow">{@html inlineMarkdown(steps.next)}</span>
                     </div>
                   {/if}
                   {#if steps.more > 0}
-                    <div class="step muted"><span class="slot"></span><span class="grow">{steps.more} more</span></div>
+                    <div class="step muted" role="listitem"><span class="slot"></span><span class="grow">{steps.more} more</span></div>
                   {/if}
                 {/if}
               </div>

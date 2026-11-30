@@ -1492,7 +1492,13 @@ pub(crate) async fn check_highlight(
     });
     match tokio::time::timeout(OUTPUT_STAT_BUDGET, check).await {
         Ok(Ok(placed)) => placed,
-        _ => Err(format!(
+        Ok(Err(failed)) => {
+            tracing::error!(workspace = ws, error = %failed, "highlight check failed");
+            Err(format!(
+                "couldn't check {shown}: an internal error stopped the check"
+            ))
+        }
+        Err(_) => Err(format!(
             "couldn't check {shown}: the file system didn't answer within 5 s"
         )),
     }
@@ -1566,39 +1572,34 @@ impl Drop for InFlight {
 }
 
 /// The turn's candidates with the final answer's embed targets first (the
-/// viewable ones, at most [`timeline::OUTPUTS_MAX`] of them, each an edit when an edit tool
-/// wrote the same path), so the outputs cap never drops a file the answer
-/// showed: the dashboard tiles only those. Paths compare as `candidate_path`
-/// resolves them against `cwd`.
-fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, bool)> {
-    let edited: Vec<PathBuf> = job
-        .candidates
-        .iter()
-        .filter(|(_, edit)| *edit)
-        .filter_map(|(written, _)| candidate_path(written, cwd))
-        .collect();
+/// viewable ones, at most [`timeline::OUTPUTS_MAX`] of them), so the outputs
+/// cap never drops a file the answer showed: the dashboard tiles only those.
+/// The flag says the file needs no fresh mtime: an edit tool wrote it, or
+/// the answer embedded it — embedding is the agent's own choice to show a
+/// file, whenever it was written (a figure a Bash command made, one from an
+/// earlier turn). Every path check still applies ([`place_output`]).
+fn embeds_first(job: &OutputJob) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = job
         .embeds
         .iter()
         .filter(|(target, _)| is_artifact_path(target))
         .take(timeline::OUTPUTS_MAX)
-        .map(|(target, _)| {
-            let edit = candidate_path(target, cwd).is_some_and(|abs| edited.contains(&abs));
-            (target.clone(), edit)
-        })
+        .map(|(target, _)| (target.clone(), true))
         .collect();
     out.extend(job.candidates.iter().cloned());
     out
 }
 
-/// The edit-tool files alone, checked lexically: what an episode lists
-/// when nothing may be stat'ed (no window, a backlog, a batch still out).
-fn lexical_edits(job: &OutputJob) -> Confirmed {
+/// The answer's embeds and the edit-tool files alone, checked lexically:
+/// what an episode lists when nothing may be stat'ed (no window, a backlog,
+/// a batch still out). The dashboard resolves each path and leaves out one
+/// that is missing.
+fn lexical_outputs(job: &OutputJob) -> Confirmed {
     let home = home_dir();
     let cwd = cwd_base(&job.root, &job.cwd, home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
-    for (written, edit) in &embeds_first(job, &job.cwd) {
-        if !edit {
+    for (written, trusted) in &embeds_first(job) {
+        if !trusted {
             continue;
         }
         let Some(abs) = candidate_path(written, &job.cwd) else {
@@ -1627,15 +1628,15 @@ fn lexical_edits(job: &OutputJob) -> Confirmed {
 /// worktree cwd under or outside the root), each candidate stat'ed and kept
 /// only when it is a file whose real path is still under the real root or
 /// the real cwd (a symlink out of both is neither listed nor confirmed),
-/// placed by [`place_output`], and — for a mention — modified inside
-/// `(start, end)`.
+/// placed by [`place_output`], and — for a mention the answer did not
+/// embed — modified inside `(start, end)`.
 fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
     let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
     let real_home = home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
-    for (written, edit) in &embeds_first(job, &real_cwd) {
+    for (written, trusted) in &embeds_first(job) {
         let Some(abs) = candidate_path(written, &real_cwd) else {
             continue;
         };
@@ -1654,7 +1655,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
         let Some(rel) = place_output(&real, &real_root, cwd_base) else {
             continue;
         };
-        if !edit {
+        if !trusted {
             let fresh = meta
                 .modified()
                 .ok()
@@ -1688,17 +1689,17 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
 /// The first [`timeline::OUTPUTS_MAX`] outputs, in the turn's order. With
 /// a window, one stat batch per workspace runs on the blocking pool within
 /// a budget ([`stat_outputs`]); without one, past the budget, or while the
-/// workspace's previous batch is still out, the edit tools' files alone,
-/// checked lexically ([`lexical_edits`]).
+/// workspace's previous batch is still out, the answer's embeds and the
+/// edit tools' files alone, checked lexically ([`lexical_outputs`]).
 async fn confirm(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Confirmed {
-    let fallback = lexical_edits;
+    let fallback = lexical_outputs;
     let Some((start, end)) = window else {
         return fallback(&job);
     };
     let Some(claim) = InFlight::claim(ws) else {
         tracing::debug!(
             workspace = ws,
-            "an output stat batch is still out; listing edit files only"
+            "an output stat batch is still out; listing embeds and edit files only"
         );
         return fallback(&job);
     };
@@ -1712,7 +1713,7 @@ async fn confirm(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Confir
         _ => {
             tracing::debug!(
                 workspace = ws,
-                "output stats timed out or failed; listing edit files only"
+                "output stats timed out or failed; listing embeds and edit files only"
             );
             fallback(&job)
         }
@@ -2033,7 +2034,7 @@ mod tests {
         .await;
         assert_eq!(out, ["wt/fig.png"]);
         // Lexically too (the no-stat fallback): machine folders stay out.
-        assert!(lexical_edits(&job(&real_root, &real_root, &candidates))
+        assert!(lexical_outputs(&job(&real_root, &real_root, &candidates))
             .outputs
             .is_empty());
         std::fs::remove_dir_all(&base).ok();
@@ -2081,11 +2082,11 @@ mod tests {
         // Lexically too, for an edit file in each.
         let edit = [("figs/a.png", true), (".venv/x.png", true)];
         assert_eq!(
-            lexical_edits(&job(&root, &inner, &edit)).outputs,
+            lexical_outputs(&job(&root, &inner, &edit)).outputs,
             [".claude/worktrees/feat/figs/a.png"]
         );
         assert_eq!(
-            lexical_edits(&job(&root, &outer, &edit)).outputs,
+            lexical_outputs(&job(&root, &outer, &edit)).outputs,
             [outer.join("figs/a.png").to_string_lossy().into_owned()]
         );
         // A chat at the root does not list what lies in its `.claude`.
@@ -2189,7 +2190,8 @@ mod tests {
     }
 
     /// `shown` lists only embeds of confirmed outputs, under the name the
-    /// outputs use, in embed order, once each.
+    /// outputs use, in embed order, once each; an embedded file needs no
+    /// fresh mtime (the answer chose to show it), a missing one stays out.
     #[tokio::test]
     async fn shown_names_the_outputs_the_answer_embedded() {
         let root = scratch("outputs-shown");
@@ -2214,7 +2216,11 @@ mod tests {
         let confirmed = confirm("ws-shown", job, Some((now - 1000, now + 1000))).await;
         assert_eq!(
             confirmed.outputs,
-            ["analysis/figs/qc.png", "analysis/figs/umap.png"]
+            [
+                "analysis/figs/qc.png",
+                "analysis/figs/old.png",
+                "analysis/figs/umap.png"
+            ]
         );
         assert_eq!(
             confirmed.shown,
@@ -2222,6 +2228,10 @@ mod tests {
                 timeline::Shown {
                     path: "analysis/figs/qc.png".into(),
                     caption: Some("QC per sample".into()),
+                },
+                timeline::Shown {
+                    path: "analysis/figs/old.png".into(),
+                    caption: None,
                 },
                 timeline::Shown {
                     path: "analysis/figs/umap.png".into(),
@@ -2261,6 +2271,48 @@ mod tests {
             assert_eq!(confirmed.outputs[0], "plot.png");
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A figure the answer embedded shows whenever it was written (a Bash
+    /// command made it, or an earlier turn) and whatever the turn's tools
+    /// were: with the stat batch and on the lexical fallback. Every path
+    /// check still holds: an embed outside the workspace, through a symlink
+    /// out of it, under a hidden folder or `node_modules`, or not a viewable
+    /// kind is refused; on the stat batch a missing one is too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_embedded_file_shows_whenever_it_was_written() {
+        let base = scratch("outputs-embed-old");
+        let root = base.join("proj");
+        touch(&root.join("figs/made_by_bash.png"), 3600);
+        touch(&root.join(".cache/hidden.png"), 0);
+        touch(&root.join("node_modules/p/logo.png"), 0);
+        touch(&root.join("notes.bin"), 0);
+        touch(&base.join("outside/leak.png"), 0);
+        std::os::unix::fs::symlink(base.join("outside/leak.png"), root.join("link.png")).unwrap();
+        let now = crate::session_view::now_ms();
+        let embeds = "Here it is: ![Loss](figs/made_by_bash.png)\n\
+             ![x](../outside/leak.png) ![y](link.png) ![z](.cache/hidden.png)\n\
+             ![w](node_modules/p/logo.png) ![v](notes.bin) ![u](/etc/passwd.png)";
+        let shown = [timeline::Shown {
+            path: "figs/made_by_bash.png".into(),
+            caption: Some("Loss".into()),
+        }];
+        // The stat batch: no tool wrote it, its mtime is an hour old.
+        let mut with_window = job(&root, &root, &[]);
+        with_window.embeds = prose_embeds(embeds);
+        let confirmed = confirm("ws-embed-old", with_window, Some((now - 1000, now + 1000))).await;
+        assert_eq!(confirmed.outputs, ["figs/made_by_bash.png"]);
+        assert_eq!(confirmed.shown, shown);
+        // The lexical fallback (no window): the embed survives; the symlink
+        // can't be seen without a stat, so it is named as written and the
+        // dashboard's own file check decides — everything else stays out.
+        let mut lexical = job(&root, &root, &[]);
+        lexical.embeds = prose_embeds(embeds);
+        let confirmed = confirm("ws-embed-old", lexical, None).await;
+        assert_eq!(confirmed.outputs, ["figs/made_by_bash.png", "link.png"]);
+        assert_eq!(confirmed.shown[0], shown[0]);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// `shown` rides an episode's evidence only when there is some; a

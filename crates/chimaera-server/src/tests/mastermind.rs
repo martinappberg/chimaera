@@ -53,6 +53,16 @@ fn worker_tools() -> Vec<&'static str> {
         .collect()
 }
 
+/// The base tools a bound Mastermind is offered: all but `highlight_result`
+/// (it watches the workspace; it doesn't lead the dashboard's results).
+fn mastermind_base() -> Vec<&'static str> {
+    BASE_TOOLS
+        .iter()
+        .copied()
+        .filter(|t| *t != "highlight_result")
+        .collect()
+}
+
 /// Switch agent communication (and with it the Mastermind) on or off. The
 /// PUT replaces the whole map, so it keeps `mastermind.enabled` on.
 async fn set_comms(state: &Arc<AppState>, on: bool) {
@@ -384,6 +394,7 @@ async fn mcp_tier_gates_on_the_binding() {
         "list_agents",
         "read_session",
         "tell_mastermind",
+        "highlight_result",
     ] {
         assert!(
             !mm_tools.contains(&gone.to_string()),
@@ -442,7 +453,10 @@ async fn mcp_tier_gates_on_the_binding() {
     // Agent communication off: the Mastermind's tier and every comms tool
     // go at once — listed nowhere, refused by name — and the binding stays.
     set_comms(&state, false).await;
-    assert_eq!(tool_names(&state, &mastermind, "mmk").await, BASE_TOOLS);
+    assert_eq!(
+        tool_names(&state, &mastermind, "mmk").await,
+        mastermind_base()
+    );
     assert_eq!(tool_names(&state, &worker, "wk").await, BASE_TOOLS);
     let (is_error, text) = mcp_tool_call(
         &state,
@@ -917,7 +931,13 @@ async fn by_default_a_bound_mastermind_is_retired_for_agents() {
     bind_as_mastermind(&state, &ws, &mm);
 
     // No tier, listed or called.
-    assert_eq!(tool_names(&state, &mm, "kmm-off").await, worker_tools());
+    assert_eq!(
+        tool_names(&state, &mm, "kmm-off").await,
+        worker_tools()
+            .into_iter()
+            .filter(|t| *t != "highlight_result")
+            .collect::<Vec<_>>()
+    );
     let (status, out) = mcp_post(
         &state,
         &mm,

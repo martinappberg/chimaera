@@ -114,6 +114,18 @@ export class ActivityClock {
     const stop = this.stopped.get(s.id);
     return stop !== undefined && nowMs - stop < WORKING_GRACE_MS;
   }
+
+  /** The first moment after `sinceMs` a stop's grace ends (the order an
+   *  ordering taken at `sinceMs` goes stale), or null when none is pending.
+   *  The order reads the time once, so the page re-derives it then. */
+  graceEndAfter(sinceMs: number): number | null {
+    let first: number | null = null;
+    for (const stop of this.stopped.values()) {
+      const end = stop + WORKING_GRACE_MS;
+      if (end > sinceMs && (first === null || end < first)) first = end;
+    }
+    return first;
+  }
 }
 
 /** Per session, the newest Timeline stamp it left (a turn's end, a

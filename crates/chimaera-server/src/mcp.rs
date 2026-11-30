@@ -445,6 +445,9 @@ pub(crate) async fn mcp(
                 comms_on,
                 mastermind,
                 mastermind_here || mastermind,
+                // The bound Mastermind is refused a highlight (whatever the
+                // setting, as `highlight_result` checks): never offered one.
+                !mastermind_of(&state, &agent_id),
                 plugin_tools
             )
         })),
@@ -717,11 +720,14 @@ fn tool_defs(
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
+    highlight: bool,
     plugin_tools: Vec<Value>,
 ) -> Value {
     let mut tools = base_tool_defs();
     tools.push(notify_tool_def());
-    tools.push(highlight_tool_def());
+    if highlight {
+        tools.push(highlight_tool_def());
+    }
     tools.push(open_browser_tool_def());
     tools.extend(crate::agent_browser::tools::tool_defs());
     if plan_tool {
@@ -817,7 +823,7 @@ fn tool_annotations(name: &str) -> Option<Value> {
 pub(crate) fn is_core_tool(name: &str) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
         std::sync::LazyLock::new(|| {
-            tool_defs(true, true, true, true, true, Vec::new())
+            tool_defs(true, true, true, true, true, true, Vec::new())
                 .as_array()
                 .expect("tool definitions are an array")
                 .iter()
@@ -1047,7 +1053,7 @@ static HIGHLIGHTS: std::sync::LazyLock<
 /// append a `highlight` Timeline entry naming it with the caption. The
 /// dashboard resolves the path when it draws, so a file deleted later just
 /// leaves the grid. A repeat of the workspace's newest highlight appends
-/// nothing.
+/// nothing (so it never brings back a highlight the user removed).
 async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -> Value {
     use crate::timeline::{Entry, Kind, Shown};
     let Some(raw) = args
@@ -1086,12 +1092,15 @@ async fn highlight_result(state: &Arc<AppState>, agent_id: &str, args: &Value) -
         .into_iter()
         .find(|e| e.kind == Kind::Highlight)
         .and_then(|e| e.highlight.clone());
+    // The daemon can't see a removal (it is per browser), so the answer
+    // never claims the file is showing — only that nothing changed.
     if newest
         .as_ref()
         .is_some_and(|h| h.path == path && h.caption.as_deref() == Some(caption.as_str()))
     {
         return tool_text(format!(
-            "{path} is already the newest highlight, with that caption."
+            "Nothing changed: {path} is already this workspace's newest highlight, with that \
+             caption. If the user removed it from the dashboard, it stays removed."
         ));
     }
     let now = crate::timeline::now_ms();
@@ -4121,7 +4130,7 @@ mod tests {
         assert!(plan_tool_for(Some(AgentKind::Claude), true));
         assert!(!plan_tool_for(Some(AgentKind::Codex), true));
         let listed = |plan: bool| {
-            tool_defs(plan, false, false, false, false, Vec::new())
+            tool_defs(plan, false, false, false, false, true, Vec::new())
                 .as_array()
                 .unwrap()
                 .iter()

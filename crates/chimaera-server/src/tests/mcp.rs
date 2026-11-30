@@ -892,8 +892,9 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
 
 /// `highlight_result`: offered to every session, pre-allowed, checked as an
 /// output is (a viewable file under the workspace or the session's folder,
-/// outside hidden folders), written as a `highlight` Timeline entry; a
-/// repeat of the newest is a no-op and a session gets a handful an hour.
+/// outside hidden folders, not through a symlink or a `../` out of both),
+/// written as a `highlight` Timeline entry; a repeat of the newest is a
+/// no-op, the bound Mastermind gets none, and a session a handful an hour.
 #[tokio::test]
 async fn highlight_result_names_one_checked_file_on_the_timeline() {
     let state = test_state();
@@ -906,6 +907,8 @@ async fn highlight_result_names_one_checked_file_on_the_timeline() {
     std::fs::write(root.join(".venv/x.png"), b"png").unwrap();
     let elsewhere = test_dir("mcp-highlight-elsewhere");
     std::fs::write(elsewhere.join("far.png"), b"png").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(elsewhere.join("far.png"), root.join("figs/leak.png")).unwrap();
     let (status, ws) = request(
         &state,
         Method::POST,
@@ -977,6 +980,26 @@ async fn highlight_result_names_one_checked_file_on_the_timeline() {
         (abs("figs/plot.png"), "plot.png", "caption"),
         (abs("figs/plot.png"), "   ", "caption"),
     ];
+    // A relative path that climbs out of the session's folder (`../`), and
+    // (unix) a symlink inside the workspace whose file lies outside it.
+    let cwd = crate::mcp::session_cwd(&state, &sid).unwrap();
+    assert!(!elsewhere.starts_with(&cwd) && !elsewhere.starts_with(&root));
+    let climb = format!(
+        "../{}/far.png",
+        elsewhere.file_name().unwrap().to_string_lossy()
+    );
+    assert!(
+        cwd.join(&climb).exists(),
+        "the escape must name a real file"
+    );
+    let mut refusals = refusals.to_vec();
+    refusals.push((climb, "Fit", "isn't in this workspace's files"));
+    #[cfg(unix)]
+    refusals.push((
+        abs("figs/leak.png"),
+        "Fit",
+        "isn't in this workspace's files",
+    ));
     for (path, caption, said) in refusals {
         let (is_error, text) = call(path.clone(), caption).await;
         assert!(is_error && text.contains(said), "{path}: {text}");
@@ -1012,13 +1035,55 @@ async fn highlight_result_names_one_checked_file_on_the_timeline() {
         serde_json::json!({"path": "figs/plot.png", "caption": "Loss falls after warm-up"})
     );
 
-    // The same again appends nothing.
+    // The same again appends nothing, and never claims it is showing (the
+    // user may have removed it, which the daemon can't see).
     let (is_error, text) = call(abs("figs/../figs/plot.png"), "Loss falls after warm-up").await;
     assert!(
-        !is_error && text.contains("already the newest highlight"),
+        !is_error && text.starts_with("Nothing changed") && text.contains("stays removed"),
         "{text}"
     );
     assert_eq!(highlights(&state).await.len(), 1);
+
+    // The workspace's bound Mastermind is neither offered the tool nor let
+    // through, whatever the setting.
+    let mm = inject_agent(&state, "hl-mm");
+    crate::lock(&state.session_workspaces).insert(mm.clone(), ws.clone());
+    crate::lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: mm.clone(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let (_, out) = mcp_post(
+        &state,
+        &mm,
+        "hl-mm",
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    )
+    .await;
+    assert!(
+        !out["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "highlight_result"),
+        "{out}"
+    );
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &mm,
+        "hl-mm",
+        "highlight_result",
+        serde_json::json!({"path": abs("figs/other.png"), "caption": "Mine"}),
+    )
+    .await;
+    assert!(is_error && text.contains("Mastermind"), "{text}");
+    assert_eq!(highlights(&state).await.len(), 1);
+    state.sessions.kill(&mm).ok();
 
     // A handful an hour: five more, then a refusal.
     for i in 0..5 {

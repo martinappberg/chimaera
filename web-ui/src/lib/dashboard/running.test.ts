@@ -99,6 +99,23 @@ describe("byActivity", () => {
     expect(clock.working(tui(true), isBusy, 99_999)).toBe(true);
   });
 
+  it("names when a grace ends, so the order re-derives then", () => {
+    const clock = new ActivityClock();
+    const a = (active: boolean) => s({ id: "a", created_at: 1, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    const b = (active: boolean) => s({ id: "b", created_at: 2, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    expect(clock.graceEndAfter(0)).toBeNull();
+    clock.observe([a(true), b(true)], isBusy, 1_000);
+    clock.observe([a(false), b(true)], isBusy, 2_000);
+    clock.observe([a(false), b(false)], isBusy, 5_000);
+    expect(clock.graceEndAfter(5_000)).toBe(2_000 + WORKING_GRACE_MS);
+    // An ordering taken after a's grace ended waits on b's only.
+    expect(clock.graceEndAfter(2_000 + WORKING_GRACE_MS)).toBe(5_000 + WORKING_GRACE_MS);
+    expect(clock.graceEndAfter(5_000 + WORKING_GRACE_MS)).toBeNull();
+    // Working again: no grace pending for it.
+    clock.observe([a(true), b(true)], isBusy, 6_000);
+    expect(clock.graceEndAfter(6_000)).toBeNull();
+  });
+
   it("falls back to creation order, newest first, with nothing else to go on", () => {
     const agents = [idle("a", 1), idle("b", 2), idle("c", 2)];
     expect(byActivity(agents, isBusy, none, new Map()).map((x) => x.id)).toEqual(["b", "c", "a"]);
