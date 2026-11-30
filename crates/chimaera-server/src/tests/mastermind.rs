@@ -52,16 +52,35 @@ fn worker_tools() -> Vec<&'static str> {
         .collect()
 }
 
-/// Switch agent communication (and with it the Mastermind) on or off.
+/// Switch agent communication (and with it the Mastermind) on or off. The
+/// PUT replaces the whole map, so it keeps `mastermind.enabled` on.
 async fn set_comms(state: &Arc<AppState>, on: bool) {
     let (status, body) = request(
         state,
         Method::PUT,
         "/api/v1/settings",
-        Some(serde_json::json!({"agents.communication.enabled": on})),
+        Some(serde_json::json!({
+            "agents.communication.enabled": on,
+            "mastermind.enabled": true,
+        })),
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
+}
+
+/// A test state with the Mastermind switched on (`mastermind.enabled`
+/// defaults off: retired, not deleted).
+async fn mastermind_state() -> Arc<AppState> {
+    let state = test_state();
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"mastermind.enabled": true})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    state
 }
 
 /// PUT the mastermind and return (status, body).
@@ -110,7 +129,7 @@ async fn wait_session_gone(state: &Arc<AppState>, id: &str) {
 
 #[tokio::test]
 async fn put_mastermind_validates_and_rolls_back() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-validate").await;
 
     // Unknown workspace.
@@ -210,7 +229,7 @@ async fn put_mastermind_validates_and_rolls_back() {
 /// and rebinds with auto settings, DELETE unbinds and kills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn put_mastermind_creates_binds_reputs_and_deletes() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-lifecycle").await;
     preset_agent(
         &state,
@@ -334,7 +353,7 @@ async fn tool_names(state: &Arc<AppState>, sid: &str, key: &str) -> Vec<String> 
 /// agent communication off the Mastermind is off too.
 #[tokio::test]
 async fn mcp_tier_gates_on_the_binding() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-tier").await;
     let mastermind = inject_agent(&state, "mmk");
     let worker = inject_agent(&state, "wk");
@@ -471,7 +490,7 @@ async fn mcp_tier_gates_on_the_binding() {
 /// and open to the Mastermind; other workspaces are walled off.
 #[tokio::test]
 async fn read_agent_scopes_to_the_workspace_and_the_leash() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-read").await;
     let other_ws = make_workspace(&state, "mm-read-other").await;
     let worker = inject_agent(&state, "wk");
@@ -550,7 +569,7 @@ async fn read_agent_scopes_to_the_workspace_and_the_leash() {
 /// interrupt_agent still stops at the TUI wall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-msg").await;
     let mastermind = inject_agent(&state, "mmk");
     bind_as_mastermind(&state, &ws, &mastermind);
@@ -661,7 +680,7 @@ async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
 /// junk and spawns a scripted worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_tools_create_workspace_sessions() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-spawn").await;
     let mastermind = inject_agent(&state, "mmk");
     bind_as_mastermind(&state, &ws, &mastermind);
@@ -752,7 +771,7 @@ async fn spawn_tools_create_workspace_sessions() {
 /// a 409 instead of racing — and the guard releases on every exit path.
 #[tokio::test]
 async fn mastermind_changes_are_serialized_per_workspace() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "mm-race").await;
     preset_agent(
         &state,
@@ -810,7 +829,7 @@ async fn mastermind_changes_are_serialized_per_workspace() {
 /// inbox (never a wake) and its next hook carries it.
 #[tokio::test]
 async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
-    let state = test_state();
+    let state = mastermind_state().await;
     let ws = make_workspace(&state, "tell-mm").await;
     let mm = inject_silent_agent(&state, "kmm");
     let worker = inject_agent(&state, "kw");
@@ -879,4 +898,555 @@ async fn workers_message_the_mastermind_and_ask_mode_keeps_it_in_the_inbox() {
     for sid in [mm, worker] {
         state.sessions.kill(&sid).ok();
     }
+}
+
+/// `mastermind.enabled` defaults off, and off a bound Mastermind is retired
+/// for everything agents see: no tier listed or callable, no Mastermind
+/// paragraph, workers neither told of it nor able to reach it ("mastermind"
+/// answers as with none bound), and a message to everyone never reaches
+/// it. The binding and the wire flag stay; turning the setting on restores
+/// the tier.
+#[tokio::test]
+async fn by_default_a_bound_mastermind_is_retired_for_agents() {
+    let state = test_state();
+    let ws = make_workspace(&state, "mm-off").await;
+    let mm = inject_silent_agent(&state, "kmm-off");
+    let worker = inject_agent(&state, "kw-off");
+    lock(&state.session_workspaces).insert(worker.clone(), ws.clone());
+    bind_as_mastermind(&state, &ws, &mm);
+
+    // No tier, listed or called.
+    assert_eq!(tool_names(&state, &mm, "kmm-off").await, worker_tools());
+    let (status, out) = mcp_post(
+        &state,
+        &mm,
+        "kmm-off",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "workspace_status", "arguments": {}},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["error"]["message"], "unknown tool: workspace_status",
+        "{out}"
+    );
+
+    // No Mastermind in anyone's instructions.
+    for (sid, key) in [(&mm, "kmm-off"), (&worker, "kw-off")] {
+        let (_, init) = mcp_post(
+            &state,
+            sid,
+            key,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"}}),
+        )
+        .await;
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(!text.contains("Mastermind"), "{text}");
+        assert!(!text.contains("\"mastermind\""), "{text}");
+    }
+
+    // Nor in the tool descriptions, nor in the refusal for a missing `to`;
+    // the schema still takes any string.
+    let (_, out) = mcp_post(
+        &state,
+        &worker,
+        "kw-off",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    for tool in out["result"]["tools"].as_array().unwrap() {
+        let text = tool.to_string();
+        assert!(!text.to_lowercase().contains("mastermind"), "{text}");
+    }
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"text": "hello?"}),
+    )
+    .await;
+    assert!(
+        is_err && text.contains("missing required argument: to"),
+        "{text}"
+    );
+    assert!(!text.contains("mastermind"), "{text}");
+
+    // Workers cannot reach it, by role or by id, and never see it listed.
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": "mastermind", "text": "hello?"}),
+    )
+    .await;
+    assert!(is_err && text.contains("no Mastermind"), "{text}");
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": mm, "text": "hello?"}),
+    )
+    .await;
+    assert!(is_err, "{text}");
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "workspace_agents",
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(!is_err && !text.contains(mm.as_str()), "{text}");
+
+    // A message to everyone is not delivered to it, and its next hook
+    // carries nothing.
+    let (is_err, text) = mcp_tool_call(
+        &state,
+        &worker,
+        "kw-off",
+        "message_agent",
+        serde_json::json!({"to": "everyone", "text": "the loader API changed"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let (_, comms) = request(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/comms"),
+        None,
+    )
+    .await;
+    assert!(comms["unread"].get(&mm).is_none(), "{comms}");
+    let (_, answer) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{mm}?key=kmm-off"),
+        Some(serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "brief me"})),
+    )
+    .await;
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!context.contains("the loader API changed"), "{answer}");
+
+    // The binding and the wire flag stay; switched on, the tier is back.
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        mm.as_str()
+    );
+    set_comms(&state, true).await;
+    assert!(tool_names(&state, &mm, "kmm-off")
+        .await
+        .contains(&"workspace_status".to_string()));
+    // And the workers' descriptions name it again.
+    let (_, out) = mcp_post(
+        &state,
+        &worker,
+        "kw-off",
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    )
+    .await;
+    let message_agent = out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "message_agent")
+        .unwrap()
+        .clone();
+    assert!(
+        message_agent["inputSchema"]["properties"]["to"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("\"mastermind\""),
+        "{message_agent}"
+    );
+
+    for sid in [mm, worker] {
+        state.sessions.kill(&sid).ok();
+    }
+}
+
+/// A bound Mastermind is never respawned at boot while the Mastermind is
+/// off: its ledger entry and binding wait (other chats come back as
+/// usual). Switching the setting on respawns it from that entry; switching
+/// it off again stops it, keeping the binding and the entry.
+#[tokio::test]
+async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
+    let data = test_dir("mm-dormant");
+    let state = test_state_with_data_dir(0, data);
+    let ws = make_workspace(&state, "mm-dormant-ws").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("mm-dormant-fake")),
+        Some("9.9.9-fake"),
+    );
+    lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: "s-mm-dormant".to_string(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let chat = |id: &str| ledger::LedgerEntry {
+        id: id.to_string(),
+        workspace_id: ws.clone(),
+        cwd: root.clone(),
+        pinned_name: None,
+        cols: 120,
+        rows: 40,
+        theme: "dark".to_string(),
+        created_at: 0,
+        agent: Some(ledger::LedgerAgent {
+            kind: agents::AgentKind::Claude,
+            resume: None,
+            transcript: None,
+            title: "watch the jobs".to_string(),
+            ui: chimaera_agent::model::SessionUi::Chat,
+            model: None,
+            carryover: None,
+        }),
+    };
+    let boot = ledger::BootLedger {
+        sessions: vec![chat("s-mm-dormant"), chat("s-worker-chat")],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert!(state.chat.get("s-worker-chat").is_some_and(|c| c.alive));
+    assert!(
+        !state.chat.contains("s-mm-dormant"),
+        "never respawned while off"
+    );
+    assert_eq!(ledger::dormant_ids(&state), ["s-mm-dormant"]);
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        "s-mm-dormant"
+    );
+    assert!(
+        lock(&state.recents).list(&ws).is_empty(),
+        "a Mastermind never lands in Recents"
+    );
+
+    async fn wait(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    // On: it comes back from its entry, as the Mastermind.
+    let put = |on: bool| {
+        let state = state.clone();
+        async move {
+            let (status, body) = request(
+                &state,
+                Method::PUT,
+                "/api/v1/settings",
+                Some(serde_json::json!({"mastermind.enabled": on})),
+            )
+            .await;
+            assert!(status.is_success(), "{status} {body}");
+        }
+    };
+    put(true).await;
+    wait("respawned when switched on", || {
+        state.chat.get("s-mm-dormant").is_some_and(|c| c.alive)
+    })
+    .await;
+    assert!(ledger::dormant_ids(&state).is_empty());
+
+    // Off: it stops, keeps its binding, and waits again.
+    put(false).await;
+    wait("stopped when switched off", || {
+        !state.chat.get("s-mm-dormant").is_some_and(|c| c.alive)
+    })
+    .await;
+    wait("its identity left the live maps", || {
+        !lock(&state.agents).contains_key("s-mm-dormant")
+    })
+    .await;
+    assert_eq!(ledger::dormant_ids(&state), ["s-mm-dormant"]);
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        "s-mm-dormant"
+    );
+    assert!(lock(&state.recents).list(&ws).is_empty());
+    assert!(state.chat.get("s-worker-chat").is_some_and(|c| c.alive));
+    state.chat.kill("s-worker-chat");
+}
+
+/// A daemon over a fresh data dir whose workspace binds `sid` as its
+/// Mastermind, and that Mastermind's ledger entry (a chat).
+async fn bound_mastermind_boot(
+    label: &str,
+    sid: &str,
+) -> (Arc<AppState>, String, ledger::BootLedger) {
+    let state = test_state_with_data_dir(0, test_dir(label));
+    let ws = make_workspace(&state, &format!("{label}-ws")).await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude(&format!("{label}-fake"))),
+        Some("9.9.9-fake"),
+    );
+    lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: sid.to_string(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let boot = ledger::BootLedger {
+        sessions: vec![ledger::LedgerEntry {
+            id: sid.to_string(),
+            workspace_id: ws.clone(),
+            cwd: root,
+            pinned_name: None,
+            cols: 120,
+            rows: 40,
+            theme: "dark".to_string(),
+            created_at: 0,
+            agent: Some(ledger::LedgerAgent {
+                kind: agents::AgentKind::Claude,
+                resume: None,
+                transcript: None,
+                title: "watch the jobs".to_string(),
+                ui: chimaera_agent::model::SessionUi::Chat,
+                model: None,
+                carryover: None,
+            }),
+        }],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    (state, ws, boot)
+}
+
+async fn set_mastermind_enabled(state: &Arc<AppState>, on: bool) {
+    let (status, body) = request(
+        state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"mastermind.enabled": on})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+}
+
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Settled live: the session runs, is no longer dormant, keeps its identity.
+fn settled_live(state: &AppState, sid: &str) -> bool {
+    state.chat.get(sid).is_some_and(|c| c.alive)
+        && ledger::dormant_ids(state).is_empty()
+        && lock(&state.agents).contains_key(sid)
+}
+
+/// Settled parked: the session is gone from the live maps and dormant.
+fn settled_parked(state: &AppState, sid: &str) -> bool {
+    !state.chat.contains(sid)
+        && !lock(&state.agents).contains_key(sid)
+        && ledger::dormant_ids(state) == [sid.to_string()]
+}
+
+/// Quick switches converge on the setting as it ends up, and never lose
+/// the Mastermind's entry: off then on before the parked exit is handled
+/// brings it back; on then off while it is still spawning parks it.
+#[tokio::test]
+async fn quick_mastermind_switches_converge_and_keep_the_entry() {
+    let sid = "s-mm-quick";
+    let (state, ws, boot) = bound_mastermind_boot("mm-quick", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+
+    // On, then off while it spawns.
+    set_mastermind_enabled(&state, true).await;
+    set_mastermind_enabled(&state, false).await;
+    wait_until("parked after on→off", || settled_parked(&state, sid)).await;
+
+    // On, settled; then off and straight back on, before the exit lands.
+    set_mastermind_enabled(&state, true).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !settled_live(&state, sid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live after on: chat {:?} agents {} dormant {:?}",
+            state.chat.get(sid).map(|c| c.alive),
+            lock(&state.agents).contains_key(sid),
+            ledger::dormant_ids(&state)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    set_mastermind_enabled(&state, false).await;
+    set_mastermind_enabled(&state, true).await;
+    wait_until("live again after off→on", || settled_live(&state, sid)).await;
+    // Still bound, and whole after a moment more.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(settled_live(&state, sid));
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        sid
+    );
+    state.chat.kill(sid);
+}
+
+/// A switch while the boot restore is respawning a bound Mastermind ends
+/// with the session parked, whichever side wins the race.
+#[tokio::test]
+async fn a_switch_during_restore_parks_the_mastermind() {
+    let sid = "s-mm-restore";
+    let (state, _ws, boot) = bound_mastermind_boot("mm-restore", sid).await;
+    set_mastermind_enabled(&state, true).await;
+    state.restored.send_replace(false);
+    let restore = ledger::consume_boot(&state, boot);
+    let flip = set_mastermind_enabled(&state, false);
+    tokio::join!(restore, flip);
+    wait_until("parked after a flip during restore", || {
+        settled_parked(&state, sid)
+    })
+    .await;
+}
+
+/// A dormant entry ends with its binding: unbinding (DELETE) or re-binding
+/// drops it, so the next boot never respawns it as an ordinary chat.
+#[tokio::test]
+async fn a_dormant_mastermind_goes_with_its_binding() {
+    let sid = "s-mm-unbound";
+    let (state, ws, boot) = bound_mastermind_boot("mm-unbound", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot.clone()).await;
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/workspaces/{ws}/mastermind"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(ledger::dormant_ids(&state).is_empty());
+
+    // Re-bound to another session: the old entry goes at the next write.
+    let (state, ws, boot) = bound_mastermind_boot("mm-rebound", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: "s-other".to_string(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let (entries, _) = ledger::snapshot_for_tests(&state);
+    assert!(!entries.iter().any(|e| e.id == sid), "{entries:?}");
+    assert!(ledger::dormant_ids(&state).is_empty());
+}
+
+/// With the Mastermind off, appointing one is refused before anything is
+/// touched (it would run hidden with nothing to park it); unbinding stays
+/// open.
+#[tokio::test]
+async fn appointing_a_mastermind_is_refused_while_it_is_off() {
+    let sid = "s-mm-refused";
+    let (state, ws, boot) = bound_mastermind_boot("mm-refused", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let (status, body) = put_mastermind(
+        &state,
+        &ws,
+        serde_json::json!({"agent": "claude", "mode": "ask"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("switched off (mastermind.enabled)"),
+        "{body}"
+    );
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        sid
+    );
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    assert_eq!(state.chat.list().len(), 0, "nothing spawned");
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/workspaces/{ws}/mastermind"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(ledger::dormant_ids(&state).is_empty());
+}
+
+/// While a re-PUT is in flight (the binding names a successor whose spawn
+/// may still fail), ledger writes keep the previous binding's dormant
+/// record, so the rollback finds it; only the route that completes the
+/// change drops it.
+#[tokio::test]
+async fn a_rebind_in_flight_keeps_the_old_dormant_record() {
+    let sid = "s-mm-inflight";
+    let (state, ws, boot) = bound_mastermind_boot("mm-inflight", sid).await;
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    let rebind = |to: &str| {
+        lock(&state.workspaces)
+            .set_mastermind(
+                &ws,
+                Some(crate::workspaces::MastermindCfg {
+                    session_id: to.to_string(),
+                    mode: crate::workspaces::MastermindMode::Ask,
+                    agent: "claude".to_string(),
+                }),
+            )
+            .unwrap();
+    };
+    // The PUT's guard is held and the binding names the successor.
+    lock(&state.mastermind_switching).insert(ws.clone());
+    rebind("s-successor");
+    let (entries, _) = ledger::snapshot_for_tests(&state);
+    assert!(entries.iter().any(|e| e.id == sid), "{entries:?}");
+    // The spawn failed: the binding rolls back, the record is still there.
+    rebind(sid);
+    lock(&state.mastermind_switching).remove(&ws);
+    let (entries, _) = ledger::snapshot_for_tests(&state);
+    assert!(entries.iter().any(|e| e.id == sid), "{entries:?}");
+    assert_eq!(ledger::dormant_ids(&state), [sid]);
+    // A change the caller completes (its guard still held) drops it.
+    lock(&state.mastermind_switching).insert(ws.clone());
+    rebind("s-successor");
+    ledger::forget_unbound_dormant(&state, Some(&ws));
+    lock(&state.mastermind_switching).remove(&ws);
+    assert!(ledger::dormant_ids(&state).is_empty());
 }

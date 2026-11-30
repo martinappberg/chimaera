@@ -223,6 +223,23 @@ export function browserTitle(call: BrowserCall, live: boolean): string {
   return call.opened ? `Showed ${what} in a browser pane` : `Didn't open ${what} in a browser pane`;
 }
 
+// --- open items (the chimaera MCP `open_items` tool) --------------------------
+
+/** An `open_items` call: the agent noting the decisions it made and the
+ *  questions it left open. The daemon's drivers hide its row (the transcript
+ *  shows "Left open · …" lines instead); this words it for a driver that
+ *  does not. */
+export function isOpenItemsCall(t: { tool: string; title?: string }): boolean {
+  const title = t.title?.trim();
+  if (t.tool !== "other" || title === undefined) return false;
+  return COMMS_TITLE.some((re) => re.exec(title)?.[1] === "open_items");
+}
+
+/** An `open_items` card title: "Noted open items", "Noting …" while it runs. */
+export function openItemsTitle(live: boolean): string {
+  return live ? "Noting open items" : "Noted open items";
+}
+
 /** A row's title as its head draws it: the kind of call in the prose face
  *  (`name`), what it acted on after it (`detail`, in mono when it is a
  *  path, a pattern, a URL or a command). */
@@ -280,6 +297,7 @@ export function readableToolTitle(t: {
   if (t.tool !== "other") return t.title;
   const browser = browserCall(t);
   if (browser !== null) return browserTitle(browser, isLive({ status: t.status ?? "" }));
+  if (isOpenItemsCall(t)) return openItemsTitle(isLive({ status: t.status ?? "" }));
   const call = commsCall(t.title);
   return call === null ? t.title : commsTitle(call);
 }
@@ -348,12 +366,19 @@ function browserPhrases(tools: LabelledTool[], live: boolean): string[] {
   ];
 }
 
+/** The `open_items` calls among `tools` as one phrase: however many times
+ *  the agent restated its list, it noted its open items. */
+function openItemsPhrases(tools: LabelledTool[], live: boolean): string[] {
+  if (!tools.some(isOpenItemsCall)) return [];
+  return [live ? "noting open items" : "noted open items"];
+}
+
 /** Calls the count says in words rather than as "used a tool". */
 function isCommsTool(t: LabelledTool): boolean {
   return (
     t.tool === "other" &&
     t.title !== undefined &&
-    (commsCall(t.title) !== null || browserCall(t) !== null)
+    (commsCall(t.title) !== null || browserCall(t) !== null || isOpenItemsCall(t))
   );
 }
 
@@ -383,7 +408,7 @@ export function countPhrase(tools: LabelledTool[]): string {
       // catch-all "used a tool".
       if (k.kind === "other") {
         const now = tools.filter((t) => isLive(t) === live);
-        parts.push(...commsPhrases(now, live), ...browserPhrases(now, live));
+        parts.push(...commsPhrases(now, live), ...browserPhrases(now, live), ...openItemsPhrases(now, live));
       }
       const of = tools.filter(
         (t) =>

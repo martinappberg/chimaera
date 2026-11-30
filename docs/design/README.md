@@ -33,7 +33,7 @@ It covers feature boundaries, architecture, tests, agent guidance, and worktree 
 | Area | Design record | Current guide |
 |---|---|---|
 | Workspace and files | [Document workbench](document-workbench-plan.md) | [Files and previews](../features/files-and-previews.md) |
-| Agent coordination | [Communication](agent-communication-plan.md), [dashboard](agent-dashboard-plan.md) | [Agent communication](../features/agent-communication.md), [dashboard](../features/dashboard.md) |
+| Agent coordination | [Communication](agent-communication-plan.md), [dashboard](agent-dashboard-plan.md), [dashboard rebuilt + open items](dashboard-redesign-plan.md) | [Agent communication](../features/agent-communication.md), [dashboard](../features/dashboard.md) |
 | Project context | [Timeline and Knowledge](timeline-knowledge-plugins-plan.md), [Knowledge redesign](knowledge-redesign-plan.md) | [Timeline and Knowledge](../features/timeline-and-knowledge.md) |
 | Git and history | [Git and session history](git-and-session-history-plan.md) | [Git](../features/git.md), [session history](../features/session-history.md) |
 | Extensions | [Plugin system](plugin-system-plan.md), [extension platform](plugin-platform-plan.md), [Mod compatibility](mods-extension-compatibility.md), [LaTeX workflows](latex-reports-plan.md), [rich views: agents' pages, plugin web views, GenomeSpy (planned)](rich-views-plan.md) | [Plugins](../features/plugins.md), [extension authoring](../agent-guides/plugins.md) |

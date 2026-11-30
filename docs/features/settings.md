@@ -30,7 +30,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   cache within two seconds (one off-reactor poll), `GET /settings` and a new window's first
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
-  `git.path`, `agents.*.path`, `agents.communication.*`, `notifications.*`,
+  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `mastermind.enabled`, `notifications.*`,
   `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
@@ -64,7 +64,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   tokens rather than fixed rem/px sizes.
 - **Content surfaces stay independently legible.** Chat defaults to a 14 px base at line height
   1.6 and overrides the shared scale within each `ChatView` (panes, the subagent read-only view,
-  and the dashboard's embedded Mastermind) and exposes font size/family and line height. Terminal
+  and the Mastermind panel) and exposes font size/family and line height. Terminal
   keeps its xterm-specific font controls. Editor typography
   covers code, diffs, and the JSON editor; rendered Markdown defaults to the same 14 px as Chat, so
   an agent's reply and the document it wrote read alike,
@@ -76,7 +76,11 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   rendered Markdown column (plus its padding) on every chat surface; a narrower pane still fits its
   space. It used to cap a 48em column, so any value above 48em did nothing.
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
-  `dashboard.cardDensity` selects automatic, comfortable, or compact agent cards. Mastermind's
+  `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto: cards for up
+  to three). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
+  ([chat-mode.md](chat-mode.md#open-items)) and `mastermind.enabled` (default off) turns the
+  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); both are daemon-read, and
+  `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 

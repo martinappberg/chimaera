@@ -1,8 +1,8 @@
-export type WorkPart = "goal" | "plan" | "agents" | "background" | "schedule";
+export type WorkPart = "goal" | "plan" | "open" | "agents" | "background" | "schedule";
 
 /** One inventory for both the folding threshold and the visible buttons. */
 export function workParts(present: Record<WorkPart, boolean>): WorkPart[] {
-  const order: WorkPart[] = ["goal", "plan", "agents", "background", "schedule"];
+  const order: WorkPart[] = ["goal", "plan", "open", "agents", "background", "schedule"];
   return order.filter((part) => present[part]);
 }
 

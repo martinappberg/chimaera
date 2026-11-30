@@ -446,7 +446,8 @@ Recurring reasons:
 | `lib/chat/PlanApprovalCard.svelte:88` | no_noninteractive_element_interactions | keep | Card keys. |
 | `lib/chat/PlanApprovalCard.svelte:139` | no_noninteractive_element_interactions | removed (stale) | `role="dialog"` with a key handler does not warn. |
 | `lib/chat/PlanApprovalCard.svelte:154` | no_noninteractive_tabindex | removed (stale) | `tabindex="-1"` does not warn. |
-| `lib/dashboard/AgentCard.svelte:337` | no_static_element_interactions, click_events_have_key_events | keep | Wrapper only stops propagation to the card's open handler. |
+| `lib/dashboard/AgentCard.svelte:337` | no_static_element_interactions, click_events_have_key_events | removed (file deleted 2026-11-29) | The rebuilt dashboard has no agent card. |
+| `lib/dashboard/OutputTile.svelte:47` | click_events_have_key_events, no_static_element_interactions | keep (added 2026-11-29) | An Outputs tile's preview is a mouse target that opens the file; the tile's name button is the keyboard path. |
 | `lib/knowledge/EntryBody.svelte:126` | click_events_have_key_events, no_static_element_interactions | keep | Delegation. |
 | `lib/knowledge/KnowledgeView.svelte:334` | no_static_element_interactions | keep | Delegation for chips and view keys. |
 | `lib/layout/CloseDirtyDialog.svelte:60` | click_events_have_key_events | keep (trimmed) | Dialog panel; unused `no_static_element_interactions` removed. |

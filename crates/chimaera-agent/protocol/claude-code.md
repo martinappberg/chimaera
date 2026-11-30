@@ -243,6 +243,7 @@ Chimaera's mapping:
 - `TaskList`'s result is the only full-state level-set and the only way a resumed session recovers its list. It resyncs ids, status and blockers; subject, description and owner keep the values from tool inputs.
 - The harness reports only open blockers: a completed blocker drops out of `[blocked by …]` and deleted tasks vanish. Accumulated `addBlockedBy` is filtered against still-open tasks at snapshot time.
 - `TaskStop` / `TaskOutput` are background-lane tools keyed by `task_id` and render as ordinary rows.
+- Chimaera's own MCP calls `mcp__chimaera__update_plan` (`CHIMAERA_PLAN_TOOL`) and `mcp__chimaera__open_items` (`CHIMAERA_OPEN_ITEMS_TOOL`) draw no transcript row: the daemon journals the plan and the open items itself ([Pass 66](passes.md#pass-66--2026-11-29-chimaeras-open_items-tool-draws-no-row-no-cli-probed)).
 
 ## Narration and tool labels
 

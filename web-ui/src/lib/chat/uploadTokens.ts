@@ -23,6 +23,13 @@ import { extractFileRefs } from "../shared/fileRef";
 import { agentMention } from "../shared/reference";
 import { regexEscape } from "./composer";
 import { uploadName } from "./paths";
+import { OPEN_TAG_MARK, QUOTE_TAG_MARK, replyTagKind } from "./replyTags";
+
+/** Whether `text` can hold a short form at all: every one starts with `@`
+ *  or a reply tag's mark (`replyTags.ts`). */
+export function mayHoldTokens(text: string): boolean {
+  return text.includes("@") || text.includes(OPEN_TAG_MARK) || text.includes(QUOTE_TAG_MARK);
+}
 
 /** Short form → the whole mention it stands for. */
 export type UploadTokens = Map<string, string>;
@@ -53,17 +60,21 @@ const compiled = new WeakMap<UploadTokens, { size: number; re: RegExp }>();
 
 /** Every short form in `text`, in order. */
 export function tokenSpans(text: string, tokens: UploadTokens): TokenSpan[] {
-  if (tokens.size === 0 || !text.includes("@")) return [];
+  if (tokens.size === 0 || !mayHoldTokens(text)) return [];
   let hit = compiled.get(tokens);
   if (hit === undefined || hit.size !== tokens.size) {
     hit = { size: tokens.size, re: tokenRe(tokens.keys()) };
     compiled.set(tokens, hit);
   }
-  return [...text.matchAll(hit.re)].map((m) => ({
-    start: m.index,
-    end: m.index + m[0].length,
-    token: m[0],
-  }));
+  return [...text.matchAll(hit.re)]
+    // A reply tag is a sentence, not a name: one ends at whitespace or the
+    // end, so a mark glued on ("?!") is the user's edit, not trimmed off.
+    .filter((m) => replyTagKind(m[0]) === null || !/\S/.test(text.charAt(m.index + m[0].length)))
+    .map((m) => ({
+      start: m.index,
+      end: m.index + m[0].length,
+      token: m[0],
+    }));
 }
 
 /**
@@ -98,23 +109,61 @@ export function collapseUploadMentions(text: string, tokens: UploadTokens, conte
  * after whitespace, so one written against the text before it gets a space
  * there; after it only punctuation can follow (`tokenSpans`), which claude
  * trims off the mention.
+ *
+ * A reply tag (`replyTags.ts`) is a block, not a word: its whole text goes
+ * on lines of its own, so the words before it end their line and the words
+ * after it start the next one (the spaces between dropped). `keepTags`: the
+ * saved draft's form, every tag left as the short form the user sees (its
+ * pair is saved beside it, `drafts.ts`).
  */
-export function expandUploadMentions(text: string, tokens: UploadTokens): string {
+export function expandUploadMentions(text: string, tokens: UploadTokens, keepTags = false): string {
   let out = "";
   let last = 0;
+  /** A tag's whole text was just written and nothing since: what follows
+   *  starts a line of its own. */
+  let afterTag = false;
+  // A tag's whole text ends its block with a blank line before what follows:
+  // a Markdown blockquote takes a following line into the quote (lazy
+  // continuation), so the words must never sit right under it.
+  const emit = (between: string) => {
+    if (!afterTag) {
+      out += between;
+      return;
+    }
+    const rest = between.replace(/^[ \t]+/, "");
+    if (rest === "") return;
+    out += rest.startsWith("\n\n") ? rest : rest.startsWith("\n") ? `\n${rest}` : `\n\n${rest}`;
+    afterTag = false;
+  };
   for (const span of tokenSpans(text, tokens)) {
-    out += text.slice(last, span.start);
-    if (out.length > 0 && !/\s$/.test(out)) out += " ";
-    out += tokens.get(span.token) ?? span.token;
+    const tag = replyTagKind(span.token) !== null;
+    if (tag && keepTags) continue;
+    emit(text.slice(last, span.start));
+    const whole = tokens.get(span.token) ?? span.token;
+    if (tag) {
+      if (afterTag) out += "\n\n";
+      else if (out.length > 0 && !out.endsWith("\n")) out = `${out.replace(/[ \t]+$/, "")}\n`;
+      out += whole;
+      afterTag = true;
+    } else {
+      if (afterTag) {
+        out += "\n\n";
+        afterTag = false;
+      }
+      if (out.length > 0 && !/\s$/.test(out)) out += " ";
+      out += whole;
+    }
     last = span.end;
   }
-  return out + text.slice(last);
+  emit(text.slice(last));
+  return out;
 }
 
 /**
  * Where a caret or selection may sit: a caret inside a short form moves to
- * its nearer edge (the end on a tie); a selection grows to take every short
- * form it touches whole.
+ * its nearer edge (the end on a tie) — inside a reply tag, always to its
+ * end, since what is typed next answers it; a selection grows to take every
+ * short form it touches whole.
  */
 export function snapRange(spans: TokenSpan[], start: number, end: number): [number, number] {
   let a = start;
@@ -122,7 +171,8 @@ export function snapRange(spans: TokenSpan[], start: number, end: number): [numb
   for (const span of spans) {
     if (a === b) {
       if (span.start < a && a < span.end) {
-        const edge = a - span.start < span.end - a ? span.start : span.end;
+        const edge =
+          replyTagKind(span.token) !== null || a - span.start >= span.end - a ? span.end : span.start;
         return [edge, edge];
       }
       continue;
@@ -131,6 +181,27 @@ export function snapRange(spans: TokenSpan[], start: number, end: number): [numb
     if (span.start < b && b < span.end) b = span.end;
   }
   return [a, b];
+}
+
+/**
+ * Where typing at a collapsed caret really goes when the caret is inside a
+ * reply tag or right at its first character: after the tag (past the space
+ * that follows it), so words never stick to a tag's front. `space`: the
+ * typed text needs a space before it there. Null when the caret is
+ * anywhere else. Decided at the keystroke itself, so it holds however fast
+ * the caret got there (the snap that follows a caret move is async).
+ */
+export function tagTypingTarget(
+  text: string,
+  caret: number,
+  tokens: UploadTokens,
+): { at: number; space: boolean } | null {
+  const tag = tokenSpans(text, tokens).find(
+    (s) => replyTagKind(s.token) !== null && s.start <= caret && caret < s.end,
+  );
+  if (tag === undefined) return null;
+  if (text[tag.end] === " ") return { at: tag.end + 1, space: false };
+  return { at: tag.end, space: true };
 }
 
 /**
@@ -278,4 +349,39 @@ export function settleEdit(
     changed = true;
   }
   return changed ? { text, caret: at } : null;
+}
+
+/** The reply tags `text` holds, each with the whole text it stands for, in
+ *  order and once each: what a saved draft keeps beside its short forms. */
+export function draftTags(text: string, tokens: UploadTokens): { short: string; whole: string }[] {
+  const out: { short: string; whole: string }[] = [];
+  for (const span of tokenSpans(text, tokens)) {
+    const whole = tokens.get(span.token);
+    if (whole === undefined || replyTagKind(span.token) === null || out.some((t) => t.short === span.token)) continue;
+    out.push({ short: span.token, whole });
+  }
+  return out;
+}
+
+/**
+ * `text` with exactly the spans of `tags` short forms renamed to `finals`
+ * (what a composer gave them, `replyTags.ts` `adoptTags`), each found by
+ * its own token rule; the words around them are never touched.
+ */
+export function renameTags(text: string, tags: readonly { short: string; whole: string }[], finals: readonly string[]): string {
+  const rename = new Map<string, string>();
+  tags.forEach((tag, i) => {
+    if (finals[i] !== undefined && finals[i] !== tag.short) rename.set(tag.short, finals[i]);
+  });
+  if (rename.size === 0) return text;
+  const own: UploadTokens = new Map(tags.map((t) => [t.short, t.whole]));
+  let out = "";
+  let last = 0;
+  for (const span of tokenSpans(text, own)) {
+    const to = rename.get(span.token);
+    if (to === undefined) continue;
+    out += text.slice(last, span.start) + to;
+    last = span.end;
+  }
+  return out + text.slice(last);
 }

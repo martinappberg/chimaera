@@ -1,6 +1,6 @@
 <script lang="ts">
   import { RecentSessions } from "./lib/workspace/recentSessions";
-  import AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
+  import type AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
   import { agentSetup } from "./lib/workspace/agentSetup";
   import { agentCatalog } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
@@ -89,6 +89,7 @@
   import { terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
+  import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
   import { volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
@@ -105,7 +106,6 @@
     activeSelection,
     clearSelection,
     composeAgentPathReference,
-    composeChatQuote,
     composeCommitReference,
     composeSelectionReference,
     composeShellPathReference,
@@ -351,7 +351,7 @@
   import type { BrowserLink } from "./lib/net/browserWire";
   import { targetLabel } from "./lib/browser/proxy";
   import { paneViewsPossible, zoomPaneView } from "./lib/shared/paneViewRoute";
-  import UpdateToast from "./lib/workspace/UpdateToast.svelte";
+  import type UpdateToast from "./lib/workspace/UpdateToast.svelte";
   import WindowNameCard from "./lib/workspace/WindowNameCard.svelte";
   import {
     applyAppStatus,
@@ -943,15 +943,38 @@
   // One right-hand panel per window, on every view; its only entry points are
   // the corner icon (in the pane touching the window's top-right), ⌘J and
   // Quick Open. A workspace without a Mastermind shows no icon at all.
+  // `mastermind.enabled` (default off) gates every one of those ways in, and
+  // the panel itself; the remembered open state is left alone, so turning the
+  // setting back on restores the window as it was.
+  const mastermindOn = $derived(getSetting("mastermind.enabled"));
   const mmCfg = $derived(workspace?.mastermind ?? null);
   const mmSession = $derived(
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
   );
   const mmCornerPaneId = $derived(zoomedPane?.id ?? topRightPane(layout.root).id);
   let bodyWidth = $state(0);
+  // The agent setup dialog opens rarely (a missing or signed-out CLI), so it
+  // loads with its first request instead of riding the always-loaded entry.
+  let AgentSetupDialogView = $state<typeof AgentSetupDialog | null>(null);
+  $effect(() => {
+    if (!$agentSetup || AgentSetupDialogView !== null) return;
+    import("./lib/workspace/AgentSetupDialog.svelte").then(
+      (m) => {
+        AgentSetupDialogView = m.default;
+      },
+      (err: unknown) => {
+        // A chunk that can't load (stale assets after an update) must not
+        // leave a request nobody can see or answer: drop it, and say so —
+        // the click would otherwise do nothing at all.
+        console.error("Agent setup dialog failed to load", err);
+        agentSetup.set(null);
+        showFlash("Agent setup couldn't open — reload the window and try again.");
+      },
+    );
+  });
   let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
   $effect(() => {
-    if (!mastermindPanel.open || MastermindPanelView !== null) return;
+    if (!mastermindOn || !mastermindPanel.open || MastermindPanelView !== null) return;
     import("./lib/dashboard/MastermindPanel.svelte").then(
       (m) => {
         MastermindPanelView = m.default;
@@ -967,7 +990,7 @@
   });
   $effect(() => {
     setMastermindChrome({
-      available: mmCfg !== null,
+      available: mastermindOn && mmCfg !== null,
       cornerPaneId: mmCornerPaneId,
       attention:
         mmSession !== null &&
@@ -979,7 +1002,7 @@
   // the icon's dot the moment the panel closes.
   $effect(() => {
     const id = mmSession?.id;
-    if (id !== undefined && mastermindPanel.open && $pageVisible && isUnread(id)) markSeen(id);
+    if (id !== undefined && mastermindOn && mastermindPanel.open && $pageVisible && isUnread(id)) markSeen(id);
   });
   /** What the focused tab IS, for the panel's one context question ("How's
    *  <session> doing?", "What changed in <file>?") — null when the focused
@@ -1090,8 +1113,7 @@
     wsName: workspace?.name ?? "",
     ready: gotSessions,
     recents: recentsRail.visible,
-    mru: agentMru,
-    mastermind: workspace?.mastermind ?? null,
+    mastermind: mastermindOn ? (workspace?.mastermind ?? null) : null,
     refreshWorkspaces,
     onOpenRecent: recentsRail.open,
     onNewTerminal: newShell,
@@ -1100,8 +1122,6 @@
     onOpenSession: openSess,
     onOpenTimeline: openTimelineSurface,
     onOpenKnowledge: openKnowledgeSurface,
-    onOpenExtensions: openPluginsSurface,
-    onOpenActivity: openActivitySurface,
   });
 
   /**
@@ -1237,6 +1257,19 @@
   // The bare ssh alias, not `scopeAlias`: a job window's composite tunnel
   // key is no host a reconnect could reach.
   const updateNotice = $derived(currentNotice(isRemoteWindow ? hostAlias : null, jobCtx));
+  // The update notice is rare, so its toast loads with the first notice
+  // instead of riding the always-loaded entry. A chunk that can't load only
+  // costs the toast: Settings still shows the update.
+  let UpdateToastView = $state<typeof UpdateToast | null>(null);
+  $effect(() => {
+    if (updateNotice === null || UpdateToastView !== null) return;
+    import("./lib/workspace/UpdateToast.svelte").then(
+      (m) => {
+        UpdateToastView = m.default;
+      },
+      (err: unknown) => console.error("Update notice failed to load", err),
+    );
+  });
   updateState.scope = scopeAlias;
   updateState.job = jobCtx;
 
@@ -1650,11 +1683,12 @@
     if (sel === null || target === null) return;
     const targetId = target.id;
     if (sel.kind === "chat") {
-      // Quoted into the reply of the chat it was selected in: that chat is
-      // on screen (the selection is in it, maybe in the Mastermind panel
-      // rather than a pane), so nothing is split open or activated.
-      const quote = composeChatQuote(sel.text);
-      if (targetId === sel.sessionId && quote !== "") insertIntoComposer(targetId, quote, "block", sel.view);
+      // Quoted into the reply of the chat it was selected in, as a quote tag
+      // on a new line of its draft (`chat/replyTags.ts`, the reply box's
+      // own path): that chat is on screen (the selection is in it, maybe in
+      // the Mastermind panel rather than a pane), so nothing is split open.
+      const tag = quoteTag(sel.text);
+      if (targetId === sel.sessionId && tag !== null) insertReplyTags(targetId, [tag], { view: sel.view });
       return;
     }
     const kind = target.ui === "chat" ? "chat" : "terminal";
@@ -2782,6 +2816,8 @@
         layout = { ...layout, focusMode: !layout.focusMode };
         return;
       case "mastermind":
+        // Off: the chord isn't ours, so it passes through untouched.
+        if (!mastermindOn) return;
         intercept();
         toggleMastermindPanel();
         return;
@@ -3532,12 +3568,16 @@
       glyph: "extensions" as const,
       run: openPluginsSurface,
     },
-    {
-      id: "mastermind",
-      label: "Mastermind",
-      hint: "the workspace's Mastermind panel",
-      run: () => setMastermindPanelOpen(true),
-    },
+    ...(mastermindOn
+      ? [
+          {
+            id: "mastermind",
+            label: "Mastermind",
+            hint: "the workspace's Mastermind panel",
+            run: () => setMastermindPanelOpen(true),
+          },
+        ]
+      : []),
     ...gitQuickOpenCommands(),
     {
       id: "reload-window",
@@ -4339,7 +4379,8 @@
       // pane it opened names it as the opener).
       const s = sessionsById.get(sessionId);
       if (s !== undefined && isMastermind(s)) {
-        setMastermindPanelOpen(true);
+        // Off: nothing to reveal (it never opens as a pane tab either).
+        if (mastermindOn) setMastermindPanelOpen(true);
         return;
       }
       revealSession(sessionId, besidePaneId);
@@ -4413,9 +4454,9 @@
   }
 </script>
 
-{#if $agentSetup}
+{#if $agentSetup && AgentSetupDialogView !== null}
   {#key $agentSetup}
-    <AgentSetupDialog request={$agentSetup} onclose={() => agentSetup.set(null)} onlaunch={launcher.pick} />
+    <AgentSetupDialogView request={$agentSetup} onclose={() => agentSetup.set(null)} onlaunch={launcher.pick} />
   {/key}
 {/if}
 
@@ -5435,7 +5476,7 @@
         {/if}
       {/if}
     </main>
-    {#if mastermindPanel.open && MastermindPanelView !== null && layoutReady && activeWsId !== null}
+    {#if mastermindOn && mastermindPanel.open && MastermindPanelView !== null && layoutReady && activeWsId !== null}
       <MastermindPanelView
         cfg={mmCfg}
         session={mmSession}
@@ -5733,8 +5774,8 @@
   />
 {/if}
 
-{#if updateNotice !== null && $assetTransition === null}
-  <UpdateToast notice={updateNotice} />
+{#if updateNotice !== null && $assetTransition === null && UpdateToastView !== null}
+  <UpdateToastView notice={updateNotice} />
 {/if}
 
 <!-- Transient outcome chip: an action that would otherwise fail in silence

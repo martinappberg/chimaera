@@ -106,12 +106,11 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   folder when it isn't the main checkout; click opens "Changes on this branch"). Linked terminals
   share that row when present; `@term` opens the terminal picker. A detached checkout reads
   `Commit <hash>` with a commit glyph and an explanatory tooltip; a folder outside Git shows no
-  Git row. Dashboard cards and rail metadata use the same branch label. The Branches section lists each session under
+  Git row. Rail metadata uses the same branch label (the rebuilt dashboard shows no per-agent branch). The Branches section lists each session under
   the worktree it is in.
 - **Where it lives.** Daemon `git/session.rs` (the tracker task, `note_hook_cwd`, `session_git`),
   `git/anchor.rs`, `agents.rs` (the hook's `cwd`), `session_view.rs` (the additive `git` row field and
-  the agent's `cwd_current`). UI `shared/BranchChip.svelte`, `chat/ChatView.svelte`,
-  `dashboard/AgentCard.svelte`.
+  the agent's `cwd_current`). UI `shared/BranchChip.svelte`, `chat/ChatView.svelte`.
 - **Key behaviors.** A session's folder is its shell's polled cwd, the `cwd` every claude hook carries,
   else its spawn folder (hook-less agent TUIs keep their start folder). A hook fired inside a subagent
   (`agent_id` set) carries the subagent's folder — its own worktree when isolated — and never moves

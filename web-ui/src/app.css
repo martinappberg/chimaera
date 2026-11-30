@@ -60,6 +60,16 @@
   /* A floating surface's corners and shadow (menus, popovers, tooltips). */
   --overlay-radius: 8px;
   --overlay-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+  /* One feel for things that open and close in place (a card's rows, an
+     item's reasons, the work strip's parts, the dashboard's folds): the
+     height eases out, the content fades a touch quicker. `chat/motion.ts`
+     reads these for Svelte transitions. Reduced motion zeroes them. */
+  --motion-fold: 180ms;
+  --motion-fade: 150ms;
+  --ease-fold: cubic-bezier(0.2, 0, 0, 1);
+  /* The ground a figure is drawn for: white in both themes (plots and
+     slides are made on white; a dark ground would change what they say). */
+  --figure-ground: #ffffff;
   /* The hover wash of a quiet text control (activity lines, card toggles,
      the finished rows' links): a breath of the ink, never a solid row. */
   --hover-tint: color-mix(in srgb, var(--fg) 4%, transparent);
@@ -899,4 +909,12 @@ body.dragging {
   --pane-toolbar-edge: color-mix(in srgb, var(--edge) 60%, transparent);
   --pane-control-hover: color-mix(in srgb, var(--fg) 5%, transparent);
   --pane-control-selected: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+/* Reduced motion: every fold and fade is instant. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fold: 0ms;
+    --motion-fade: 0ms;
+  }
 }

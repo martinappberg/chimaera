@@ -1,216 +1,148 @@
 # The workspace dashboard
 
-The landing surface of a workspace, re-centred on questions: what needs me (the attention
-lane), what happened while I was away (**Since you left**), where the project stands
-(**Where things stand**), and who is running (the one-line **Now**) — every element one click
-from the live session, the Timeline, or Knowledge. An empty workspace layout opens onto it;
-the rail's `dashboard` row reaches it any time. This is the dashboard/Mastermind design
-([docs/design/agent-dashboard-plan.md](../design/agent-dashboard-plan.md)) through v1 — the surface (v0.1),
-the status-feed depth (v0.2), the Mastermind (v1, now a window panel) — re-centred by
-[docs/design/timeline-knowledge-plugins-plan.md](../design/timeline-knowledge-plugins-plan.md) §3 and §8.
+The landing surface of a workspace. It gathers what the workspace already records into five sections — **Open**, **Running**, **To do**, **Recent** and **Outputs** — and each section is absent when it has nothing to show. Every row routes into the live session, a file, the Timeline or Knowledge. The page shows work and never starts it. An empty workspace layout opens onto it; the rail's `dashboard` row reaches it any time. Design record: [docs/design/dashboard-redesign-plan.md](../design/dashboard-redesign-plan.md) (2026-11-29), which supersedes the page described in [agent-dashboard-plan.md](../design/agent-dashboard-plan.md) and §3 of [timeline-knowledge-plugins-plan.md](../design/timeline-knowledge-plugins-plan.md). The Mastermind's daemon side from those records is kept, off by default ([below](#the-mastermind-panel)).
 
-**Where it lives (shared):** UI `web-ui/src/lib/dashboard/` (`DashboardView.svelte`,
-`SinceYouLeft.svelte`, `WhereThingsStand.svelte`, `NowLine.svelte`, `AgentCard.svelte`,
-`AttentionCard.svelte`, `MastermindDock.svelte`, `MastermindPanel.svelte`,
-`mastermindPanelState.svelte.ts`, `dash.ts`); the
-`dashboard` surface in `web-ui/src/lib/layout/layout.ts` (`DashboardTab`, `openDashboard`,
-key `v:dashboard`) and its branches in `Pane.svelte`/`PaneTabs.svelte`; the landing switch
-+ rail row in `web-ui/src/App.svelte` (`pruneAndAutoOpen`, `openDashboardSurface`,
-`dashCtx`). The surface renders from the existing `/ws/events` roster, the chat journal
-via `web-ui/src/lib/chat/chatPool.ts` (`acquireChat`/`releaseChat`, refcounted), the git status store,
-the Timeline / Knowledge / plugin stores (`workspace/timeline.svelte.ts`,
-`workspace/knowledge.ts`, `plugins/store.ts` — see
-[timeline-and-knowledge.md](timeline-and-knowledge.md) and [plugins.md](plugins.md)), and
-the rail's recents (blank state); the Mastermind panel additionally rides the Mastermind daemon surface
-(`PUT`/`DELETE /api/v1/workspaces/{id}/mastermind` in
-`crates/chimaera-server/src/api/workspaces.rs`, the `mastermind` fields on the
-workspace/session wire, helpers in `web-ui/src/lib/workspace/sessions.ts`).
+**Where it lives (shared):** UI `web-ui/src/lib/dashboard/` ([map](../../web-ui/src/lib/dashboard/AGENTS.md)): `DashboardView.svelte` (the page), one component per section (`OpenSection.svelte`, `RunningSection.svelte`, `TodoSection.svelte`, `RecentSection.svelte`, `OutputsSection.svelte` + `OutputTile.svelte`), their pure logic with Vitest suites (`open.ts`, `running.ts`, `todo.ts`, `recent.ts`, `outputs.ts`), the shared list pieces (`ListBox.svelte`, `ListRow.svelte`, `SectionLabel.svelte`, `StateDot.svelte`), `AttentionCard.svelte`, `WakeRequestCard.svelte`, `PluginPanels.svelte`, `dash.ts` (`DashCtx`), and the Mastermind panel (`MastermindDock.svelte`, `MastermindPanel.svelte`, `mastermindPanelState.svelte.ts`). The open-item row and the reveal leaf come from chat: `web-ui/src/lib/chat/OpenItemRow.svelte`, `openItems.ts`, `chatReveal.ts`. The `dashboard` surface is in `web-ui/src/lib/layout/layout.ts` (`DashboardTab`, `openDashboard`, key `v:dashboard`) with its branches in `Pane.svelte`/`PaneTabs.svelte`; the landing switch and rail row are in `web-ui/src/App.svelte` (`pruneAndAutoOpen`, `openDashboardSurface`, `dashCtx`).
+
+**What it reads:** the `/ws/events` roster (the session rows, including a chat row's `plan`, `goal`, `next_wake` and `open_items`), the git status store, the compute store, the comms store (`workspace/comms.svelte.ts`), the Timeline store (`workspace/timeline.svelte.ts`, including each episode's `evidence.outputs`), the Knowledge stores (`workspace/knowledge.ts`, `knowledge/store.ts`), the plugin store (`plugins/store.ts`) and settings. It holds one thing of its own: a bounded set of warm chat stores for the chats blocked on a permission, through `web-ui/src/lib/chat/chatPool.ts` (`acquireChat`/`releaseChat`, refcounted, at most `RICH_LANE_MAX = 8`). See [timeline-and-knowledge.md](timeline-and-knowledge.md), [agent-communication.md](agent-communication.md) and [plugins.md](plugins.md).
 
 ## Landing & entry points
 
-- **What & when.** Opening a workspace whose layout is empty lands on the dashboard instead
-  of the first session. A restored non-empty layout is never touched.
-- **How it's used.** Automatic (setting `dashboard.landing`, default `auto`; `never`
-  restores the old first-session behavior). Manual: the fixed `dashboard` rail row above
-  the terminals section. (Mod+0 opened it until 2026-11-05; it is now the font/zoom reset,
-  as in a browser.) The
-  `dashboard.roster` setting (default `line`) picks the one-line Now or today's roster as
-  cards (the dashboard's "show cards" / "show one line" links flip it); in cards mode
-  `dashboard.cardDensity` keeps cards comfortable, forces compact rows, or retains the
-  automatic seven-agent threshold.
-- **Key behaviors.** Singleton tab (re-opening focuses it); serialized additively in the
-  layout blob (`{v:"dashboard"}` — older builds skip it without resetting the layout).
-  When **nothing is running** (no agents, no terminals, no Mastermind) the surface shows
-  no dashboard chrome at all — a launcher-style blank state (brand mark, `+ new agent` /
-  `+ terminal` / a quiet `+ mastermind` opening the window's Mastermind panel on its setup
-  card, recents, quick-open hint). A **bound Mastermind counts as something running**: the
-  chrome shows (an honest "No workers running yet." roster area with the same spawners)
-  instead of the blank state. Before the first session snapshot it shows a skeleton,
-  never a false "everything died".
+- **What & when.** Opening a workspace whose layout is empty lands on the dashboard instead of the first session. A restored non-empty layout is never touched.
+- **How it's used.** Automatic, by the setting `dashboard.landing` (default `auto`; `never` restores the old first-session behavior). Manual: the fixed `dashboard` rail row above the terminals section. (Mod+0 opened it until 2026-11-05; it is now the font/zoom reset, as in a browser.)
+- **Key behaviors.** The tab is a singleton (re-opening focuses it). It serializes additively in the layout blob (`{v:"dashboard"}`); older builds skip it without resetting the layout. Before the first session snapshot it shows a skeleton ("connecting…"), never a false "everything died".
+- **The blank state.** When nothing runs in the workspace, the surface shows no dashboard chrome: the brand mark, the workspace name, "Nothing running here yet.", `+ new agent` and `+ terminal`, the rail's recents ("pick up where you left off", at most 5) and the Quick Open hint. With `mastermind.enabled` on, a quiet `+ mastermind` opens the window's Mastermind panel on its setup card, and a bound Mastermind counts as something running: the page shows, with a "No workers running yet." box holding the same two spawners.
 
-## The attention lane ("needs you")
+## The page
 
-- **What & when.** Every live session waiting on the human — `needs_permission`,
-  `idle_prompt`, `errored` — as a wide card ahead of everything else.
-- **How it's used.** For **chat** sessions the pending permission renders inline as the
-  real `PermissionCard` (the same component the chat surface uses) and answering it rides
-  the session's live `/ws/chat/{id}` socket (`{type:"permission"}` — answering here IS
-  answering there). Structured questions surface as "has a question — answer in the chat"
-  (the door, not an inline form). TUI sessions say honestly what is known ("needs
-  permission — answer in the terminal") and offer the door.
-- **Wake requests** ([agent-communication.md](agent-communication.md#wakes-and-wake-requests)).
-  When a message to an idle chat agent needs the user's OK (the **Ask me** wake policy, or
-  agents that kept waking each other since the user last stepped in), Needs you adds a card — "analyst
-  wants to wake reviewer" with the message — offering **Wake** (its chevron wakes it "from
-  now on": Within limits or Always, as the agent's own wake bar does) / **Leave in inbox**; a
-  conversation past its wake limit asks "… have been going back and forth — let them
-  continue?" (**Continue**). From the comms store (`workspace/comms.svelte.ts`, over
-  `GET /workspaces/{id}/comms` and the `comms` epoch frame), counted in "needs you"; a refused
-  answer stays as a dismissible card in the daemon's words. Agent cards show "✉ N messages
-  waiting" for an agent's unread messages.
-- **Key behaviors.** Renders only when non-empty, under the label **Needs you** — quiet
-  means quiet. Dead errored sessions stay in the roster, not the lane.
+- **Header.** The workspace name, the branch chip (a neutral mono chip: ahead/behind and the uncommitted count, opening source control; the live `gitStatus` store, epoch-driven, never polled) and a compute chip, the same neutral mono chip, when the daemon sees a scheduler (`computeStatus`: Slurm running/pending counts, or a live walltime countdown inside an allocation that ticks only while the pane and the document are visible; nothing renders otherwise).
+- **Layout.** At 900 px or more of the page's own width (a container query), Open, Running, To do and Recent form a left column (flex-basis 460 px, at most 520 px; 720 px when Outputs is absent) and Outputs fills the right. Below that width, one column in that order.
+- **Plugin panels.** Active plugins' `slot = "panel"` views render after the core sections, full width (`PluginPanels.svelte`; [plugins.md](plugins.md#workbench-plugins)). Nothing renders when no active plugin has one.
+- **The last look.** A per-viewer baseline marks Recent rows and Outputs tiles newer than it with an accent dot. The baseline is the Timeline seq this browser had looked up to (localStorage through `lastSeen`/`markSeen` in `workspace/timeline.svelte.ts`). The page captures it each time it becomes visible and holds it while it stays visible, so the dots do not vanish under the reader. The stored mark follows the head only while the window is also focused. A stored seq above the daemon's head (data dir wiped) resets.
 
-## Since you left
+## Open
 
-- **What & when.** "What happened while I was away?" — the workspace
-  [Timeline](timeline-and-knowledge.md#the-timeline) past this viewer's last look.
-- **How it's used.** Rows (the shared `workspace/TimelineRow.svelte` anatomy: the user's
-  prompt as headline, the agent's first real sentence as result, evidence) grouped per
-  session, **bad news first** (failed commands and jobs, crashes, errored turns, and entries
-  whose status the knowledge provider's own words call bad — `workspace/timelineModel.ts`,
-  `knowledgeBadStatus`), ≤8 rows, then "open timeline →" for the rest;
-  empty is one line ("Nothing new since 14:02").
-- **Key behaviors.** Per viewer, not daemon state: the baseline is the seq this browser had
-  looked up to (localStorage via `lastSeen`/`markSeen`), captured each time the dashboard
-  becomes visible and held while it stays visible so rows don't vanish under the reader; the
-  mark advances only while the window is also focused. A stored seq above the daemon's head
-  (data dir wiped) resets. Hidden entirely on a daemon without a Timeline route.
+- **What & when.** Everything that waits on the user, and the items agents left open for them.
+  Label: a hollow diamond, "Open", the count of every blocking row and item. Absent when empty.
+- **How it's used.** One list (`OpenSection.svelte`), every collapsed row one line, 36 px tall:
+  - **Blocking rows first**, one each. An `AttentionCard` for each live agent that
+    `needsAttention` (`needs_permission`, `idle_prompt`, `errored`), in creation order. For a
+    **chat** the pending permission is the real `PermissionCard` (the component the chat uses),
+    answered in place over the session's own `/ws/chat/{id}` socket (`{type:"permission"}`):
+    answering here is answering there. A send that finds the socket closed leaves the card
+    answerable and says so. Structured questions keep their door into the chat. A **TUI** session
+    says what is known ("needs permission — answer in the terminal") and offers the door.
+  - **Wake requests** ([agent-communication.md](agent-communication.md#wakes-and-wake-requests))
+    as `WakeRequestCard`s: "⟨from⟩ wants to wake ⟨to⟩" with the message on one clamped line,
+    **Wake** (its chevron wakes it "from now on") and **Leave in inbox**; past a conversation's
+    wake limit, "… have been going back and forth — let them continue?" with **Continue**. A
+    refused answer stays as a card in the daemon's words with **Dismiss**.
+  - **One line per chat with open items** (`open.ts` `openChats`, through `chat/openItems.ts`
+    `parseOpenItems`; every live chat of the workspace except the Mastermind), newest activity
+    first: a chevron, the chat's name, its first question muted, the count in mono. With twelve
+    items across five chats the section is five lines. A click unfolds the chat's items in place
+    on a tinted ground, with a quiet **Reply to all** beside the line. Each item is a
+    `chat/OpenItemRow.svelte` in body type: the question, then "Recommended:" (muted) and the
+    pick in the accent text colour. A click opens one item at a time: the reason and why cut at two
+    lines, the other options by name, then quiet links: **Reply** · **more** · "asked at 5:46 PM"
+    (· "changed at …"); **more** opens the chat at the block where the agent laid it all out. A link asks the chat to scroll
+    to the "Left open for you" block that lists the item (`chat/chatReveal.ts`
+    `requestChatReveal`) and opens the chat. The chat side is in
+    [chat-mode.md](chat-mode.md#open-items).
+  - **The knowledge plugin's asks** (`knowledge/overview.ts` `waitingOnYou`) as one more such
+    line, named by the provider's source, only while a knowledge provider is active. Each ask
+    opens its Knowledge entry.
+- **The reply box.** An item's **Reply** or a chat's **Reply to all** opens a small reply box
+  right under that chat's line (`chat/ReplyBox.svelte`, loaded on first use), with one tag per
+  item and room for the user's words, as in the chat's composer. There is one box on the page;
+  **Reply** on another item of the same chat adds its tag to it. Sending sends one message to that
+  chat over its own socket, as the composer's Enter does; a refused send keeps the draft and says
+  so. **continue in the chat** moves the draft, tags and all, into the chat's composer and opens
+  the chat.
+- **Key behaviors.** Every blocking row shows. More than six chat lines (`OPEN_GROUPS_MAX`) fold
+  into "N more", which expands in place; a single extra line is never hidden behind "1 more".
+  Which lines are unfolded lasts for the page's life only. Item rows key by session and id,
+  because ids repeat across chats. Agent text is plain text.
 
-## Where things stand
+## Running
 
-- **What & when.** "Where is the project?" — the top of
-  [Knowledge](timeline-and-knowledge.md#knowledge): what is waiting on you, what was
-  recorded recently (corrections and supersessions first), the next steps and a warn-toned
-  blocker from the handoff, headed "from <the provider's own name>"; "open knowledge →".
-- **Key behaviors.** Without an active knowledge provider it is one calm sentence, never in
-  the way: the installed knowledge plugin's own summary and that it is off here, or, with none
-  installed, that a knowledge plugin lets the project remember what its agents learned — with
-  one link, **Extensions**, which opens that tab ([plugins.md](plugins.md#workbench-plugins)).
-  Core names no plugin here. Hidden on a daemon without a knowledge route.
+- **What & when.** Who is working now, under the small label "In progress" (the task list's
+  step-in-hand ring as its mark). Absent when nothing runs.
+- **How it's used.** Live agent sessions in creation order (`running.ts` `runningAgents`), never re-ranked by activity, never the Mastermind. A click opens the live session.
+  - **Cards** for three agents or fewer (`CARDS_MAX`), or always with `dashboard.cardDensity: "comfortable"`. A card is a header (the state dot from the rail's `dotState`, the name — bold while unread — and `done/total` from the row's `plan`), the goal line when the chat has one (`GoalGlyph`, the objective, `goalStatusWord`), then a mini task list drawn with the Tasks card's marks (`running.ts` `cardSteps`): "N done", the step in progress with what the agent is doing beside it when that says more than the step, the next step (`plan.next`), and "N more". Without a plan, the phrase stands on its own line. A footer reads "N files changed · branch" (`cardFooter`); the branch shows beside changed files, or alone when it differs from the workspace's checkout. A chat with nothing to say is one line, and an idle chat shows no status line. A card also carries the same-file notice ([session-history.md](session-history.md#two-sessions-one-file)).
+  - **Rows** for more agents, or always with `dashboard.cardDensity: "compact"`: dot, name, the same phrase muted, the goal glyph, `done/total`, in creation order. Only agents with no phrase (idle or finished) fold: every agent with something to say always shows, idle ones fill the places left up to ten (`ROWS_MAX`), and the rest fold into one row, "N more idle" (`running.ts` `foldRunning`, `foldLabel`), never a single agent behind it.
+  - Then running Slurm jobs (name in mono, time left) and one quiet terminals line ("2 terminals · 1 running a command").
+- **Key behaviors.** The phrase (`runningPhrase`) comes from the rail's vocabulary, never a state of its own: "needs permission", "waiting on you", "agent error", "rate limited", "wakes in 4m · ⟨reason⟩" ([loops-and-goals.md](loops-and-goals.md#rail-dashboard-and-notifications)), "no output for a while" for a stalled claim, else while the session works the plan's step in progress, then its `now_line` or `status_detail`. A chat that is simply idle or finished has no phrase; the hollow dot says so. Unread uses the shared rules (`workspace/unread.svelte.ts`; [notifications.md](notifications.md)).
 
-## Now (the roster line)
+## To do
 
-- **What & when.** "Who's running?" as ONE line by default (`NowLine.svelte`) — the rail
-  already lists sessions, so the dashboard stops competing: each agent's name plus an
-  honest phrase from the rail's vocabulary (its `now_line` / status detail while working,
-  "waiting on you", "errored", "finished", "idle", "exited"), up to 6 then "+N more",
-  terminals folded into a count ("2 terminals · 1 running"), a quiet `↳` on the agent this
-  window was in most recently (the old "last active" jump), and "show cards".
-- **Key behaviors.** Every name opens its live session. "show cards" sets
-  `dashboard.roster: "cards"`, which renders the roster cards below instead.
+- **What & when.** The project-wide to-dos the knowledge plugin reads, only while a knowledge provider is active and has open to-dos.
+- **How it's used.** The provider's word for to-dos, "from ⟨source⟩", a "knowledge" link, then three rows (`todo.ts` `TODO_MAX` over `openWork`): the status as written in a `Badge`, the title, the qualified id in mono. A row opens its entry in Knowledge; "N more" opens Knowledge.
+- **Key behaviors.** The badge's tone comes only from the provider's own status words. Core has no task list of its own.
 
-## Roster cards
+## Recent
 
-- **What & when.** One card per agent session: who, doing what, needs what, produced what —
-  shown in cards mode (`dashboard.roster: "cards"`) under the "Now" label, with plain shells
-  summarized beneath.
-- **How it's used.** The whole card opens the live session (via the same reveal path the
-  git panel uses, `LayoutCtrl.revealWorktreeSession`-adjacent `onOpenSession`). The
-  evidence row ("N files · view changes") opens the session-scoped Changes view beside the
-  dashboard (`LayoutCtrl.openChangesFrom`). A work line ("✳ 2 subagents · 1 background
-  task") expands in place to per-row detail — live subagents ∪ background tasks on the
-  shared `WorkTray` shell, with stop controls (claude chat: `{type:"stop_task"}` for both
-  kinds) — the `AgentsTray`/`BackgroundTray` derivations promoted workspace-wide. Cards
-  without a warm store get the same drop-down fed by the wire `subagents` field (claude
-  TUI hooks): label + relative age, read-only — hooks can't stop a TUI subagent, and the
-  wire and store rows never merge (double counting). The "still working off-screen" CUE
-  (a pulsing state dot for an idle turn with live background work) needs no warm store at
-  all: it reads the wire `background_running` count—Claude backgrounded Bash/workflows plus
-  Codex delegated threads that outlive their parent turn—the same predicate the rail glyph
-  uses, so a card and its rail row always agree. The dashboard's working total uses that
-  predicate too, rather than counting only parent turns.
-- **Key behaviors.**
-  - **Provenance is worn openly, in plain words**: the fidelity tier is `protocol`
-    (chat, authoritative) › `hooks` (claude TUI) › `output-only` (other TUIs)
-    (`dash.ts::provenanceOf`), but the card never shows the raw jargon. A chat row's
-    kind chip (`claude · chat`) already says it's the authoritative tier — the tier
-    story rides its tooltip. Only the degraded tiers wear an extra chip, worded for a
-    human: `status via hooks` / `output only`. Output-only cards read the
-    daemon's output-recency signal for the now-line ("working — terminal output flowing" /
-    "quiet — no recent output"); "state unknown" survives only on old daemons. Hooks
-    cards read the v0.2 status-feed fields: the wire `now_line` ("ran Bash" /
-    "editing foo.rs") beats the last-file-edited fallback, and `stalled: true` (the
-    record claims running but the PTY has been silent 3+ min) overrides the now-line
-    with a warn-toned "stalled — no output for 3+ min" — the claim is likely stale and
-    the card says so.
-  - **Density-adaptive**: one agent → a hero card (plan snapshot, subagents open by
-    default); 2–6 → a card grid; 7+ → compact triage rows (`dashboard.cardDensity` can pin
-    either).
-  - **Calm ordering**: the roster sorts live-before-dead only (`dash.ts::rosterWeight`),
-    NOT per activity state — a chat agent cycles running↔finished every turn, and a
-    roster that re-ranks on each turn boundary reads as chaos (the state dot + strip
-    sentence + attention lane already say who's working). Within a bucket the order is
-    stable (created_at). Cards that REORDER within a list (the live-before-dead resort, a
-    new sibling shifting the grid) glide via Svelte `animate:flip` rather than teleporting
-    (zeroed under reduced motion); a card crossing between the lane and the roster is an
-    add+remove across two lists, so that boundary cuts — fine, since it marks an
-    attention-state change worth noticing.
-  - **Unread output**: an agent whose whole turn has FINISHED (the main turn handed the
-    floor back AND no subagents are still on the wire) while it is NOT the focused session
-    earns the "unread" cue — a bolder name plus a small accent dot (the unread-mail
-    convention: the name you read, the dot you scan for), over a barely-there accent wash on
-    the roster card; the rail row, pane tab (dot in the close button's slot), and focus-strip
-    chip wear the same name + dot (`workspace/unread.svelte.ts`). It is deliberately NOT triggered by mid-turn output: a
-    paused stream (a hook-less TUI thinking, a gap between tool calls) is still "working",
-    so a genuinely busy session never wears the mark. Per-window and in-memory ("unread"
-    is about this viewer's eyes, not daemon state); focusing the session clears it. Never
-    a state color — the state dot owns state; the highlight only says "new".
-  - **Bounded rich detail**: warm chat stores are acquired for attention-lane chat
-    sessions first (up to `RICH_LANE_MAX = 8`), then running chats top up to a shared
-    cap (`RICH_CAP = 4`), so the
-    dashboard can never churn the chat pool's LRU out from under open tabs; released on
-    unmount (`releaseChat`, never `disposeChat`). Cards beyond the cap render wire truth
-    only — empty is honest, fabricated is lying.
-  - **Cost + context ride the v0.2 `usage` field** (the claude-TUI statusline heartbeat):
-    with no warm store the same context meter renders from `usage.context_pct` (the
-    tooltip names the model when the heartbeat carries one) and a quiet mono `$0.42`
-    joins the footer from `usage.cost_usd`. Chat rows carry `usage` null on the wire —
-    their meter stays store-derived and a chat cost line is a later pass.
-- Plain shells collapse to one summary row ("N terminals · M running a command") with
-  per-shell chips, plus `+ terminal` / `+ agent` spawners.
+- **What & when.** What finished lately: the newest four Timeline groups (`recent.ts` `recentRows` over `groupTimeline`, `RECENT_MAX`). Groups of the same kind, outcome and headline fold into one row with a count (a daemon restart gives every resumed chat the same pick-up prompt); bad news never folds into good.
+- **How it's used.** One line each: a red dot for bad news (the Timeline model's `bad`), else the task list's done mark; the headline; a short age; an accent dot past the last look. A row opens its live session, else the Timeline.
+- **Key behaviors.** Absent when the Timeline route is missing or has no rows. The "new" dot keeps its slot when off, so nothing shifts.
 
-## Git, changed files & recents
+## Outputs
 
-The surface is one column of question-shaped sections — there is no separate activity
-column any more. **Git** is the strip's branch chip (ahead/behind + uncommitted count,
-opening source control; the live `gitStatus` store, epoch-driven, never polled).
-**Changed files** ride each Timeline episode's evidence (and a card's evidence row in cards
-mode). **Recents** show only in the blank state ("pick up where you left off", cap 5). The
-old "last active" jump is the `↳` mark on the Now line. The last line of the surface is the
-workspace's **activity** for the last seven days (`ActivityLine.svelte`: "This week: 38 sessions ·
-1.2M tokens", opening Settings → Activity) — [session-history.md](session-history.md#activity). A
-card whose session wrote a file another live session also wrote, recently or in its running turn,
-carries a small warn-toned notice ("qc.py also edited by 'fix normalization' · 3 min ago"), which
-opens that session; it ages out with the write, exactly like the chat's
-([session-history.md](session-history.md#two-sessions-one-file)).
+- **What & when.** The files recent turns produced that a person looks at or opens — figures, HTML
+  reports, PDFs, tables, notebooks, documents — as a grid of up to nine tiles (`outputs.ts`
+  `OUTPUTS_GRID_MAX`). The daemon records them on each Timeline episode as `evidence.outputs`, and
+  the ones the turn embedded in its answer, with their captions, as `evidence.shown`
+  ([timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)). No agent tool places
+  anything here, and nobody has to choose a tile.
+- **How it's used.** Kept tiles first, then the rest newest first, each path once
+  (`deriveOutputs`). A tile is a preview (`EmbedCard` with `compact`, `thumbnail` and no chrome)
+  flush with the card's top and sides at one 4:3 shape, then a caption. A click opens the file in
+  a pane (`ctrl.openFileFrom`). **Keep** and **Remove** sit on a backing at the preview's
+  top-right, shown on hover or focus by `visibility` (always on touch). Until the file resolves,
+  the preview is a quiet skeleton in the card's tone.
+- **The headline tile.** One picture leads (`pickHeadline`, placed first by `arrangeOutputs`): the
+  picture kept most recently, else the newest picture an agent embedded in its answer
+  (`evidence.shown`), else the newest picture. Only a picture can lead. It spans two by two when
+  the grid has three columns; every other tile keeps one size and its order. Without a picture
+  every tile is the same size.
+- **Captions.** A tile the agent embedded with a caption takes that caption as its title
+  (semibold; larger on the headline), over a muted line with the path in the file face, the
+  producing chat and the age. Otherwise the title is the file name, over the chat and the age. The
+  line also carries the new dot and a pin when kept.
+- **Previews by kind.** A picture is contained, flush and centred on a white ground in either
+  theme (a dark ground put dark bars around a white plot). A PDF shows its first page at the
+  tile's width from its top (`PdfBody`'s `thumbnail` mode). A table fills the tile with no
+  caption. Markdown, code and notebooks are laid out at twice the tile's width and drawn at half
+  scale. Clipped document previews end in a short fade; a PDF page and an HTML report are paper
+  and fade into white.
+- **HTML tiles.** In the browser an HTML page shows as a scaled thumbnail of the whole page. In
+  the native app no live view is mounted for a tile (a native view lies over the card, where CSS
+  can neither scale it nor make it inert): the tile shows that page's still from another card in
+  this window, scaled (`liveViews.anyStill`), else the file's icon.
+- **Key behaviors.** The grid's columns are `repeat(auto-fill, minmax(160px, 1fr))`. A path is
+  stored workspace-relative when the file is under the root and absolute otherwise (a chat in a
+  worktree outside the root; [what counts](timeline-and-knowledge.md#the-timeline)); the tile keys
+  on it as stored and opens, resolves and checks the absolute form (`workspace/timeline.svelte.ts`
+  `evidencePath`). Each path is resolved (`shared/embed/embed.ts` `resolveFile`, asked again on a
+  disk change) and left out when missing. Keep and Remove are per browser profile and per
+  workspace in localStorage (`chimaera.dashboard.outputs.<wsId>`, each list at most 50, every
+  access wrapped). A kept path stays after its episode rotates out of the Timeline window. Remove
+  hides the version that was showing; a newer episode that produces the path again brings it back.
+  Nothing is stored on the daemon, so nothing can go stale against the files.
 
 ## The Mastermind panel
 
-- **What & when.** The one home of the workspace's privileged agent (plan §7: exactly one
-  per workspace, it delegates rather than does): a right-hand panel of the **window**, on
-  every view — a file, a chat, a terminal, the dashboard — never one per pane
-  (`MastermindPanel.svelte` hosting `MastermindDock.svelte`, mounted beside the stage in
-  `App.svelte`). Until one exists the panel shows a **setup card**
-  — brand mark, plain-English help (sees every session, answers questions, delegates
-  work; never does the work itself; bills as your own account), the agent choice, the
-  ask-first/auto mode choice, and Start.
+- **Off by default.** The Mastermind is retired, not deleted: the daemon setting `mastermind.enabled` (Settings → Agents → **Mastermind**, default off) gates it. The binding on the workspace, the `PUT`/`DELETE /api/v1/workspaces/{id}/mastermind` routes (`crates/chimaera-server/src/api/workspaces.rs`), the `mastermind` fields on the workspace and session wire and the roster filters stay unchanged either way, so turning it on restores it whole.
+  - **Off, in the UI** (`App.svelte`): no panel mounts (even one a window remembered open), the pane bar draws no Mastermind icon, the ⌘J chord passes through, Quick Open has no "Mastermind" entry, the blank state has no `+ mastermind`, and the dashboard gets no Mastermind. Settings hides the `keys.mastermind` row (`settings/gates.ts` `settingRowHidden`). The roster surfaces still filter out a bound Mastermind session.
+  - **Off, in the daemon** (`crates/chimaera-server/src/workspaces.rs` `mastermind_enabled`, `agent_mastermind`): agents see no Mastermind. The Mastermind MCP tier does not exist (its tools answer as unknown tools), the instructions and the comms tool descriptions do not name it, `"mastermind"` is not an addressee, and a bound Mastermind is never listed, delivered to or woken ([agent-communication.md](agent-communication.md#the-mastermind-inside-it)). The Mastermind also needs agent communication (the setting's note says so). A bound Mastermind is not respawned at boot: the ledger keeps its entry dormant with its journal (`crates/chimaera-server/src/ledger.rs` `park`, `dormant_ids`). Switching the setting off stops a live bound Mastermind the same way, without moving it to Recents or unbinding it; switching it on respawns every dormant one that is still bound, and an entry leaves the dormant list only once its session is back (`ledger::mastermind_switched`, from both a settings PUT and a hand-edit). Switches run one at a time, each on the setting as it reads then, and a boot restore's respawn of a bound Mastermind takes the same turn; after any such respawn the setting is read again and the session parked if it went off, so a quick off/on/off, or a switch during boot or during a spawn, ends in the state the setting asks for. Appointing is refused while off: `PUT /workspaces/{id}/mastermind` answers 409 ("turn it on in Settings first"); `DELETE` still works. A dormant record goes when its binding goes — a `DELETE`, the workspace's removal, or (with the setting on) a `PUT` once its successor is confirmed bound; a `PUT` whose spawn fails rolls back to the old binding and keeps the record — so it never comes back at a later boot as an ordinary chat (`forget_unbound_dormant`).
+  - **On:** everything below.
+- **What & when.** The one home of the workspace's privileged agent (plan §7: exactly one per workspace, it delegates rather than does): a right-hand panel of the **window**, on every view — a file, a chat, a terminal, the dashboard — never one per pane (`MastermindPanel.svelte` hosting `MastermindDock.svelte`, mounted beside the stage in `App.svelte`, lazy-loaded on first open). Until one exists the panel shows a **setup card** — brand mark, plain-English help (sees every session, answers questions, delegates work; never does the work itself; bills as your own account), the agent choice, the ask-first/auto mode choice, and Start.
 - **How it's used.** Start `PUT`s `/workspaces/{id}/mastermind {agent, mode, theme}`; the
   daemon creates the chat session AND binds it in one step and the panel swaps to the
   identity header (mark · "Mastermind" · agent chip · the clickable `acts:` gate badge)
   over an **embedded `ChatView`** — the same component the panes use, on the same chat
   pool, so permission prompts of an ask-mode Mastermind render inline in its own chat
-  (never in the attention lane). The header's `acts:` badge (and its `⋯` menu) switches
+  (never in the dashboard's Open section). The header's `acts:` badge (and its `⋯` menu) switches
   the gate with an inline confirm — a mode change is a re-PUT that restarts the session;
   neither agent re-reads its gating after spawn — and the menu's "retire" (inline confirm
   → `DELETE`) unbinds and ends the session. For a chat Mastermind a **prompt row** sits
@@ -263,13 +195,13 @@ opens that session; it ages out with the write, exactly like the chat's
     pre-allowed in ask mode via the shared `MASTERMIND_READ_TOOLS` list. Terminal output is
     read with `read_agent` (`read_terminal` reaches only terminals linked to it).
   - **The observer, not the observed**: session rows flagged `mastermind: true` are
-    filtered out of the rail, the roster/lane, the chord map, quick-open, the home-screen
+    filtered out of the rail, the dashboard's sections, the chord map, quick-open, the home-screen
     rollups, and the recents-adjacent surfaces. The panel is where it renders.
   - **Getting to it — never pushy.** It never opens on its own. The ways in: the
     Mastermind mark in the tab bar of the pane touching the window's **top-right corner**
     (exactly one per window, only while a Mastermind is bound — no Mastermind, no icon),
     **⌘J** (`keys.mastermind`, rebindable; also opens the setup card), Quick Open's
-    "Mastermind", and the dashboard strip's quiet "Ask the Mastermind ⌘J" pill. The icon's
+    "Mastermind", and the blank state's `+ mastermind`. The dashboard has no Mastermind pill. The icon's
     only signal is a dot when the Mastermind waits on a permission or finished a reply
     while the panel was closed (the per-window unread mark, which a Mastermind earns like
     any agent and which clears whenever the panel is open in a visible window).
@@ -294,20 +226,29 @@ opens that session; it ages out with the write, exactly like the chat's
 
 ## Key constraints
 
-- **Status must be honest** (design spine): a card can never fake-green; every state comes
-  from the same `agent_state`/`dotState` vocabulary the rail uses.
-- **Composes, never owns, state**: the surface reads existing client stores — the
-  roster, git, and the Timeline, Knowledge and plugin stores behind
-  `GET /workspaces/{id}/timeline` / `…/knowledge` / `…/plugins`, refetched off the
-  `/ws/events` `timeline` epoch nudge and quiet while hidden. A daemon without those routes
-  hides the sections rather than showing a spinner.
-- **Only user-clicked turns**: nothing on the dashboard or the Mastermind panel starts an agent turn on its
-  own (Brief me, the suggestion chips and the inbox chip are each one click, one turn).
-- The return strip is the workspace vital-signs line: name · branch chip (ahead/behind +
-  uncommitted count) · the summary sentence ("2 working · 1 needs you · 1 finished", or
-  "all quiet" — counts agents) · a compute chip when the daemon sees a scheduler
-  (`computeStatus`: Slurm running/pending counts, or a live walltime countdown inside an
-  allocation; nothing renders otherwise — never a queue table).
+- **Each section is absent when it has nothing.** No heading, placeholder or prompt to set something up.
+- **Shows work, never starts it.** The only turns the dashboard causes are the user's own Allow / Deny / Wake / Continue clicks. Nothing on the dashboard or the Mastermind panel starts an agent turn on its own (Brief me, the suggestion chips and the inbox chip are each one click, one turn).
+- **Status must be honest** (design spine): Running derives from the same `agent_state`/`dotState` vocabulary as the rail (`running.ts` reuses `scheduledWake` and `isBusy`), and a dot never shows confident green from a liveness-only signal. A to-do's status and a goal's status show as written.
+- **Composes, never owns, state.** The sections read the client stores; a daemon without the Timeline or Knowledge route leaves those sections out rather than showing a spinner. The stores refetch off their `/ws/events` epoch nudges (`timeline`, `comms`) and stay quiet while hidden; the minute clock for ages ticks only while the page is visible.
+- **Bounded.** Open shows every blocking row and one line per chat, six lines before "N more"; Running cards up to three agents and ten rows (only idle agents fold); To do three; Recent four; Outputs nine. The warm chat stores are capped at `RICH_LANE_MAX` and released on unmount (`releaseChat`, never `disposeChat`).
+- **Hover never shifts layout.** Outputs' Keep/Remove swap by `visibility`; an open item's row is one line tall, hover or not.
+
+## How to extend it
+
+- A new section: add its component and a pure `*.ts` with a Vitest suite beside the others, render it in `DashboardView.svelte` in the left column, and keep it absent when empty. Follow the [dashboard map](../../web-ui/src/lib/dashboard/AGENTS.md).
+- A plugin's own panel: declare a `slot = "panel"` view ([plugins.md](plugins.md#workbench-plugins)); core needs no change.
+
+## Acceptance checks
+
+- `npm --prefix web-ui run check` and `npm --prefix web-ui run test` (the section suites `open.test.ts`, `running.test.ts`, `todo.test.ts`, `recent.test.ts`, `outputs.test.ts`; `chat/openItems.test.ts`; `settings/gates.test.ts`; `net/wireFixtures.test.ts` for the row and episode fields).
+- `cargo test -p chimaera-server` for `evidence.outputs` (`episodes.rs` tests) and the Mastermind switch (`tests/mastermind.rs`).
+- Live, with **verify-app**: an empty workspace lands on the blank state; a chat that asks a permission shows in Open and is answered there; a chat that calls `open_items` shows one line in Open that unfolds to its items, a reply from the reply box reaches the chat, and the links open the chat at the item's block; a turn that writes a figure adds an Outputs tile; Keep and Remove survive a reload; `mastermind.enabled` off hides every Mastermind entry point, on brings a bound one back.
+
+**Verified live (2026-11-29, a throwaway daemon and stand-in agents, nothing billed):** the blank state, a three-chat day and a seventeen-chat day in light and dark, down to a 420 px pane with no horizontal scroll; Allow and Deny on a real permission request answered from the Open section (the turn continued and wrote its file; denied wrote none); Keep, Remove, a removed file returning after a later turn rewrote it and a deleted file dropping out; To do rows and asks from Mycelium 0.2.1 installed from the locked build; two columns at 900 px; the Mastermind's entry points gone with the setting off and back with it on, a bound Mastermind not respawned across four restarts while off, stopped when switched off while live and restored when switched on. The page was then polished against the approved sketch on realistic demo workspaces (three chats, twelve chats, a new project) and re-shot in light and dark after a daemon restart that restored every chat's task list, goal and open items.
+
+**Verified live (2026-11-29, the same run):** `open_items` through a chat's MCP endpoint: a first call, a reworded item ("Updated · …" for that item only), an identical call (nothing journaled), `[]`, and every refusal (a sixth item, a missing field, over-long text, a duplicate id, line breaks and control characters, a terminal session, the setting off); no tool row for the stand-in claude's own `mcp__chimaera__open_items` calls; the folded card, one row open at a time, rows 26 px with and without hover; "raised" and "updated" links landing on their lines, also from the dashboard into a long chat that was not open yet; Reply quoting the question; after a daemon restart with a real resume the card and the roster kept the same items and stamps and a reworded item drew exactly one "Updated" line; a fork and a fresh conversation started with none; a symlink out of the workspace and files under `.venv` and `node_modules` stayed out of an episode's outputs. Not exercised live: Slurm job rows (no scheduler on the test machine), the native app's HTML tile, and real agent CLIs calling the tool (covered by the smoke suite). That run exercised the first build, which marked items with transcript lines ("Left open · …", "Updated · …") and showed every item as its own Open row; the turn-end block and one line per chat replaced them.
+
+The notes below are history: they verified the surface this page described before the 2026-11-29 rebuild (the attention lane, the roster cards, the Mastermind end to end).
 
 **Verified live (2026-07-15):** empty-workspace landing + blank state; spawn terminal +
 claude chat from the dashboard; the attention lane rendering a real Write permission and
@@ -345,9 +286,7 @@ recorded in PROTOCOL.md Pass 19. `chat-smoke` after the driver change: 16/16 (on
 claude-side flake passed alone).
 
 **Not exercised live yet:** the compute chip against a real Slurm scheduler (it reuses
-`ComputeStrip`'s exact parsing; needs a pass on a real cluster); the output-only TUI now-line
-flip on screen (the shared `output_active`/`dotTitle` path shipped verified in #59);
-the store-tier work drop-down rendering subagents ∪ background tasks simultaneously.
+`ComputeStrip`'s exact parsing; needs a pass on a real cluster).
 
 ---
 
@@ -384,3 +323,15 @@ _Captured 2026-09-25 (from the maintainer, via capture-feature-intent)._
 - **How settled it is (intended vs provisional):** only the *why* is settled. Which sections exist, their order, the one-line Now and the Brief me shape are how it works for now.
 - **Deliberately open / where it may go:** all left open for later, not ruled out: a Browse/marketplace for skills and plugins; more workbench plugins (LaTeX, built by another agent; the specified-but-unbuilt views/settings/commands contribution points); a Chimaera-side knowledge store (today, without mycelium, Knowledge shows guidance files and Claude memory only); and agents directing each other beyond informational notes (subagents addressable).
 - **Do not change (or: open to change):** open to change — an addition to the core, not a core bet. Offered four candidates to freeze (nothing changes for agents unless a plugin is on; Chimaera never curates knowledge; notes never start a turn; hook trust is never silent), the maintainer answered "all can change". They are how it was built today, not locked contracts.
+
+### The rebuilt dashboard, open items and the retired Mastermind — why they exist
+_Captured 2026-11-29 from the maintainer during the design session (his own words, quoted). Design record: [docs/design/dashboard-redesign-plan.md](../design/dashboard-redesign-plan.md)._
+
+- **Problem it solves:** the dashboard was "abundantly missing and out of place + poorly designed"; "one doesn't really work with stuff like that anymore".
+- **The bar:** it "needs to be SUPER DUPER SUPER DUPER UI / UX friendly, like not cluttered, not unclear"; open items "CANNOT swamp the UI / UX in anyway".
+- **Goals and lists:** the goal is "what someone is working towards? and how far that is", but "we also don't want like a total Kanban that is out of sync"; "nothing should be contingent on that"; "We dont want people to HAVE to put in a goal when they start a project"; on several goals at once: "WITHOUT too many moving parts". His summary of the result: "So it essentially just a combination of the task_lists?"
+- **Agents keep it current:** "the user should not have to do stuff like that"; "it should just be part of the Chimaera MCP directly, not too much stuff of like 'ask and allow' etc. please, but opt out should be Okay".
+- **Open items:** "they have like open items that need to be settled (or decisions)"; "what is really important there is traceability, like one should be able to go back to where that open item was mentioned (in the actual chat transcript)"; agents "explain that poorly the why and the how so that needs to be included in open decisions"; "the recommendation is really good, and it should say why it recommends it too"; no settle buttons: "this is not a control board in that sense I feel. We don't want too many moving parts!"; and agents must not get anxious about them: "we don't want them to go crazy being like 'oh something is open! not sure what to do' at LEAST not more than what is already in regular chat. So try to occam's razor this ... the task list is for instance a really good example of what works well".
+- **Not starting work from the dashboard:** "Maybe we hold off with starting things here for now and LATER in another PR we would have like 'suggested tasks / nested session chats' but should then come as a separate feature".
+- **The Mastermind:** "we should retire the mastermind because I am certain nobody uses that"; "mastermind should be retired but actually doesnt need to be deleted ! I have plans later for mastermind being the entrypoint for when you want to consolidate many projects into the PRO workflow and have like a mobile app".
+- **How settled it is:** Not captured.

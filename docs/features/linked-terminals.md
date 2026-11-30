@@ -68,7 +68,7 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   session; one-way, pre-allowed like `notify`) — see [browser-pane.md](browser-pane.md#agent-opened-panes-open_browser) — and
   the agent browser's `browser_*` tools (see and drive a page of the agent's own, or a browser pane the user shares by the same
   chain link) — see [agent-browser.md](agent-browser.md).
-  A Claude chat is also offered `update_plan`, the plan card's source there (Codex and ACP chats keep their own plan tools, terminals get none) — see [chat-mode.md](chat-mode.md). `mcp::ALWAYS_ALLOWED_TOOLS` pre-allows `notify`, `document_guide`, `check_document`, `open_browser`, `update_plan`, and the agent browser's read tools plus `browser_navigate`, `browser_show` and `browser_close` for native Claude/Codex sessions. Every tool that only reads (`list_terminals`, `read_terminal`, the document tools, the workspace and agent readers, the agent browser's read tools) carries the MCP annotation `readOnlyHint` (`mcp::READ_ONLY_TOOLS`), so Claude Code retries one whose connection dropped mid-call and lets plan mode call it; `run_in_terminal` carries none, so a dropped call is never typed twice, and `read_messages` says it is not idempotent (it settles what it shows).
+  A Claude chat is also offered `update_plan`, the plan card's source there (Codex and ACP chats keep their own plan tools, terminals get none) — see [chat-mode.md](chat-mode.md). Every chat is offered `open_items` while `agents.openItems.enabled` is on (terminals get none) — see [chat-mode.md](chat-mode.md#open-items). `mcp::ALWAYS_ALLOWED_TOOLS` pre-allows `notify`, `document_guide`, `check_document`, `open_browser`, `update_plan`, `open_items`, and the agent browser's read tools plus `browser_navigate`, `browser_show` and `browser_close` for native Claude/Codex sessions. Every tool that only reads (`list_terminals`, `read_terminal`, the document tools, the workspace and agent readers, the agent browser's read tools) carries the MCP annotation `readOnlyHint` (`mcp::READ_ONLY_TOOLS`), so Claude Code retries one whose connection dropped mid-call and lets plan mode call it; `run_in_terminal` carries none, so a dropped call is never typed twice, and `read_messages` says it is not idempotent (it settles what it shows).
 - **Where it lives.** `mcp.rs` (`mcp`, `tool_defs`, `list_terminals`/`run_in_terminal`/`read_terminal`,
   `autolink_mentions`, `resolve_terminal`). The same server gives every session the document
   tools `document_guide` and `check_document`; see
@@ -88,8 +88,9 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   ([agent-communication.md](agent-communication.md)). The workspace **Mastermind** additionally
   gets its tier — reads `workspace_status` / `read_timeline` / `list_changed_files`, acts
   `spawn_agent` / `spawn_terminal` / `interrupt_agent`, and its `message_agent` carries direction
-  ([dashboard.md](dashboard.md#the-mastermind-panel)) — by who it is, not by a grant; off, there
-  is no tier. **Workbench plugins** add tools only where they're active — `knowledge_search` /
+  ([dashboard.md](dashboard.md#the-mastermind-panel)) — by who it is, not by a grant, and only
+  while `mastermind.enabled` is on; off (the default, or agent communication off), there is no
+  tier. **Workbench plugins** add tools only where they're active — `knowledge_search` /
   `knowledge_get` (mycelium) — each with an instruction paragraph at `initialize`
   ([plugins.md](plugins.md#workbench-plugins)). A plugin-free worker's view (tools,
   instructions, generated settings, codex argv), with agent communication on and off, is pinned

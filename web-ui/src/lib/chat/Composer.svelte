@@ -34,10 +34,13 @@
   import { uploadChips } from "./uploadChips";
   import {
     collapseUploadMentions,
+    draftTags,
     expandUploadMentions,
+    renameTags,
     tokenSpans,
     type UploadTokens,
   } from "./uploadTokens";
+  import { adoptTags, tagLines } from "./replyTags";
   import {
     draftWithInsert,
     slashChoices as choicesForSlash,
@@ -157,6 +160,8 @@
    *  the whole mention goes back into every text that leaves the composer —
    *  the send, a copy, and the saved draft. */
   const uploadTokens: UploadTokens = new Map();
+  // A saved draft keeps its reply tags short, their pairs beside it.
+  adoptTags(savedDraft.tags ?? [], uploadTokens);
   function collapseMentions(text: string, context = ""): string {
     const files = collapseUploadMentions(text, uploadTokens, context);
     const shells = collapseTerminalMentions(files, terminals, uploadTokens, context);
@@ -203,10 +208,10 @@
   // loop, no timer.
   $effect(() => persistDraft());
   function persistDraft(): void {
-    const text = expandUploadMentions(draft, uploadTokens);
+    const text = expandUploadMentions(draft, uploadTokens, true);
     const imgs = $state.snapshot(images);
     if (sessionId === null) return;
-    saveDraft(sessionId, text, imgs);
+    saveDraft(sessionId, text, imgs, draftTags(draft, uploadTokens));
   }
   let el = $state<HTMLTextAreaElement | null>(null);
   let nativeSuggestion = $state("");
@@ -246,7 +251,10 @@
     lastNativeText = text;
     nativeTimer = setTimeout(() => {
       nativeTimer = null;
-      void onNativeEdit!({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
+      // The prop can go away while the timer waits (the chat's mods detach).
+      const edit = onNativeEdit;
+      if (!edit) return;
+      void edit({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
         // App edits only synchronize Claude's previous-box state. Its ack has
         // no decoration runs and must not erase the fill the app just painted.
         if (by === "app") return;
@@ -468,12 +476,19 @@
     if (sessionId === null) return;
     return registerComposer(
       sessionId,
-      (inserted, placement, image) => {
+      (inserted, placement, image, extra) => {
         if (image !== undefined) addImage(image);
         if (inserted !== "") {
-          const text = collapseMentions(inserted, draft);
+          // Reply tags: the short forms this composer gives them; lines built
+          // from those, or only the tag spans of a carried draft renamed.
+          const tags = extra?.tags ?? [];
+          const finals = adoptTags(tags, uploadTokens);
+          const tagged = extra?.build !== undefined ? tagLines(finals, extra.build.trailing) : renameTags(inserted, tags, finals);
+          const text = collapseMentions(tagged, draft);
           draft = draftWithInsert(draft, text, placement);
-          focusAt(draft.length);
+          // After the first line's words (a reply tag's answer), else the end.
+          const firstLine = text.indexOf("\n");
+          focusAt(extra?.caret === "firstLine" && firstLine >= 0 ? draft.length - text.length + firstLine : draft.length);
         } else {
           el?.focus();
         }
