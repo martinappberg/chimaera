@@ -101,9 +101,10 @@ describe("DeckPool", () => {
     expect(revoked.map((r) => r.mock.calls.length)).toEqual([1, 1, 1, 0]);
   });
 
-  it("drops a version a newer one replaced as soon as nobody shows it", async () => {
+  it("drops a version a newer one replaced once that one is read, handing it the pictures", async () => {
     const { calls, load } = fakeLoader();
-    const pool = new DeckPool(load, 60_000, 2);
+    const { carry, bytes, urls } = fakeCarry();
+    const pool = new DeckPool(load, 60_000, 2, carry);
     const v1 = pool.lease("/w/deck.pptx", "v1");
     const other = pool.lease("/w/other.pptx", "v1");
     const one = held("one");
@@ -112,21 +113,51 @@ describe("DeckPool", () => {
     await Promise.all([v1.ready, other.ready]);
     const revoked = vi.spyOn(one.mediaUrls, "revokeAll");
     // An agent rewrote the deck: the card leases v2 before it lets v1 go.
+    // v2 is still being read, so v1 waits for it.
     const v2 = pool.lease("/w/deck.pptx", "v2");
     v1.release();
-    expect(revoked).toHaveBeenCalledTimes(1);
-    expect(pool.size).toBe(2);
+    expect(pool.size).toBe(3);
     // Another file's idle deck is not touched by this one's versions.
     other.release();
-    expect(pool.size).toBe(2);
+    expect(pool.size).toBe(3);
     // Rewritten again before v2 finished reading: v2 stops and goes.
     const v3 = pool.lease("/w/deck.pptx", "v3");
     v2.release();
     expect(calls[2].signal.aborted).toBe(true);
-    expect(pool.size).toBe(2); // v3 and the other file's idle deck
-    calls[3].done(held("three"));
+    expect(pool.size).toBe(3); // v1 waiting, v3, the other file's idle deck
+    const three = held("three");
+    calls[3].done(three);
     await v3.ready;
+    // v3 took v1's pictures, then v1 went with its URLs handed over.
+    expect(bytes).toEqual([[one, three]]);
+    expect(urls).toEqual([[one, three]]);
+    expect(revoked).not.toHaveBeenCalled();
+    expect(calls[0].signal.aborted).toBe(true);
     expect(pool.size).toBe(2);
+  });
+
+  it("carries the pictures when several cards follow a rewrite one by one", async () => {
+    const { calls, load } = fakeLoader();
+    const { carry, bytes, urls } = fakeCarry();
+    const pool = new DeckPool(load, 60_000, 2, carry);
+    const x1 = pool.lease("/w/deck.pptx", "v1");
+    const y1 = pool.lease("/w/deck.pptx", "v1");
+    const one = held("one");
+    calls[0].done(one);
+    await x1.ready;
+    // Each card's effect re-runs in turn: let v1 go, take v2.
+    x1.release();
+    const x2 = pool.lease("/w/deck.pptx", "v2");
+    y1.release(); // v1 at no lease while v2 is still read
+    const y2 = pool.lease("/w/deck.pptx", "v2");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].signal.aborted).toBe(false);
+    const two = held("two");
+    calls[1].done(two);
+    await Promise.all([x2.ready, y2.ready]);
+    expect(bytes).toEqual([[one, two]]);
+    expect(urls).toEqual([[one, two]]);
+    expect(pool.size).toBe(1);
   });
 
   it("lets an idle older version go once a newer one has loaded", async () => {

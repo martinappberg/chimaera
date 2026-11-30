@@ -100,8 +100,9 @@ export class FileEntry {
   /** The token this window's last in-app save landed (`noteWrite`). */
   private writtenMtime: string | null = null;
   /** The file's size the probe that learned `mtime` saw (`X-File-Size`):
-   *  a hint for a view that reads the file by range (a `.pptx` deck), never
-   *  a promise — the file may have changed since. */
+   *  a hint for a view that reads a package by range (a `.pptx` deck), never
+   *  a promise — the file may have changed since, and for a `.gz` the
+   *  daemon sends a slice's size, not the file's. */
   size: number | null = null;
   /** The mtime probe in flight, joined rather than repeated. */
   private mtimeProbe: Promise<void> | null = null;

@@ -170,7 +170,13 @@
       onPlace?.({ slide: i + 1, of: n, click: null });
       return null;
     }
-    onPlace?.({ slide: i + 1, of: n, click });
+    // The slide is on the page: a host's callback failing must not take
+    // it down (its URLs would count as unheld under a shown picture).
+    try {
+      onPlace?.({ slide: i + 1, of: n, click });
+    } catch {
+      // The host's own failure; the slide stays drawn.
+    }
     return got;
   }
 

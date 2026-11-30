@@ -14,8 +14,8 @@
  * - a read still running when its last lease is handed back is stopped at
  *   once, and a dropped deck's media reads stop with it;
  * - a version a newer one of the same file replaced is dropped as soon as
- *   nobody shows it, not kept idle (an agent rewriting a deck would
- *   otherwise hold a parsed copy per write);
+ *   nobody shows it and the newer one is read, not kept idle (an agent
+ *   rewriting a deck would otherwise hold a parsed copy per write);
  * - a version takes from another of the same file held at once the
  *   pictures it left unchanged, as the viewer does: their bytes when it
  *   loads (`carryMedia`), their URLs when the other is dropped
@@ -208,7 +208,10 @@ export class DeckPool {
         entry.uses -= 1;
         if (entry.uses > 0 || this.#entries.get(key) !== entry) return;
         // Still reading, and nobody is waiting: stop, rather than fetch a
-        // deck to the end for a tile that scrolled past.
+        // deck to the end for a tile that scrolled past. Replaced by a
+        // version still being read: kept idle until that one is read (it
+        // drops this one then, taking its pictures), so several cards
+        // following a rewrite one by one still carry them.
         if (!entry.loaded || this.#superseded(entry)) {
           this.#drop(entry);
           return;
@@ -243,10 +246,11 @@ export class DeckPool {
     return best;
   }
 
-  /** A newer version of the same file has been asked for: nothing will
-   *  ask for this one again (a card follows its file's latest version). */
+  /** A newer version of the same file has been read: nothing will ask for
+   *  this one again (a card follows its file's latest version), and the
+   *  newer one can take its pictures now. */
   #superseded(e: Entry): boolean {
-    for (const o of this.#entries.values()) if (o.path === e.path && o.born > e.born) return true;
+    for (const o of this.#entries.values()) if (o.path === e.path && o.born > e.born && o.held !== null) return true;
     return false;
   }
 
@@ -265,7 +269,8 @@ export class DeckPool {
     e.held = null;
     if (held === null) return;
     // No slide of it is drawn (dropped at zero leases): the pictures another
-    // version held now shares keep their URLs there.
+    // version held now shares keep their URLs there. A hand-over cut short
+    // revokes only what it had not handed (`handTo` moves key by key).
     const to = this.#otherVersion(e)?.held;
     try {
       if (to) this.#carry.urls(held, to);

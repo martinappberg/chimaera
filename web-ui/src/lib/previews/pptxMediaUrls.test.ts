@@ -147,6 +147,27 @@ describe("a viewer's media blob URLs", () => {
     expect(revoked.slice(2).sort()).toEqual([same, own].sort());
   });
 
+  it("a hand-over cut short leaves here only what was not handed", () => {
+    const { urls, revoked, mint } = setup(100 * MB);
+    const to = new MediaUrls(() => 4 * MB, 100 * MB, (u) => revoked.push(u));
+    for (const key of ["a.jpg", "b.jpg", "c.jpg"]) {
+      const d = urls.user();
+      show(d.cache, key, mint);
+      d.release();
+    }
+    expect(() =>
+      urls.handTo(to, (k) => {
+        if (k === "b.jpg") throw new Error("unreadable");
+        return true;
+      }),
+    ).toThrow("unreadable");
+    // a moved; b and c still here, so the fallback revokes them and not a.
+    urls.revokeAll();
+    expect(to.size).toBe(1);
+    expect(revoked.sort()).toEqual(["blob:2", "blob:3"]);
+    expect(urls.bytes).toBe(0);
+  });
+
   it("forgets a URL the renderer revoked itself", () => {
     const { urls, mint } = setup(100 * MB);
     const u = urls.user();

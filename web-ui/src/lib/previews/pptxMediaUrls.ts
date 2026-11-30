@@ -154,13 +154,16 @@ export class MediaUrls {
    * version is live.
    */
   handTo(to: MediaUrls, keep: (key: string) => boolean): void {
-    for (const [key, u] of this.#urls) {
-      if (keep(key) && to.touch(key) === undefined) to.put(key, u.url);
+    // Key by key, each gone from here before it moves: if `keep` throws,
+    // what is left here is only what `to` never took.
+    for (const [key, u] of [...this.#urls]) {
+      const move = keep(key) && to.touch(key) === undefined;
+      this.#urls.delete(key);
+      this.#bytes -= u.bytes;
+      if (move) to.put(key, u.url);
       else this.#revoke(u.url);
     }
     for (const url of this.#orphans.splice(0)) this.#revoke(url);
-    this.#urls.clear();
-    this.#bytes = 0;
     to.trim();
   }
 
