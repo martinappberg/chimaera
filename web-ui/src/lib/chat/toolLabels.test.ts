@@ -214,6 +214,17 @@ describe("agent-communication tools", () => {
   });
 });
 
+describe("open_items", () => {
+  it("reads in words under every driver title, and counts as one phrase", () => {
+    for (const title of ["open_items (chimaera)", "mcp__chimaera__open_items", "chimaera.open_items", "chimaera · open_items"]) {
+      expect(readableToolTitle({ tool: "other", title, status: "completed" })).toBe("Noted open items");
+    }
+    expect(readableToolTitle({ tool: "other", title: "open_items (chimaera)", status: "in_progress" })).toBe("Noting open items");
+    const note = () => tool("other", { title: "mcp__chimaera__open_items" });
+    expect(toolGroupTitle([tool("execute"), note(), note()])).toBe("Ran a command, noted open items");
+  });
+});
+
 describe("open_browser", () => {
   const ok = (url: string) => ({
     kind: "output",

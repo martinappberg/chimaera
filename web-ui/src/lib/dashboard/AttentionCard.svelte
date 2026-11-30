@@ -19,9 +19,11 @@
     onOpen: () => void;
     /** Answer a pending permission over the session's live socket. */
     onDecide?: (requestId: string, optionId: string, destination?: string, feedback?: string) => void;
+    /** A row of the dashboard's Open list: the list draws the box. */
+    flat?: boolean;
   }
 
-  let { session, name, store, onOpen, onDecide }: Props = $props();
+  let { session, name, store, onOpen, onDecide, flat = false }: Props = $props();
 
   const pending = $derived(store?.pending[0] ?? null);
   const questionCount = $derived(store?.questions.length ?? 0);
@@ -43,7 +45,7 @@
   });
 </script>
 
-<div class="acard">
+<div class="acard" class:flat>
   <button class="top" onclick={onOpen} title="open the session">
     <SessionGlyph
       kind={session.kind}
@@ -93,6 +95,13 @@
     .acard {
       animation: none;
     }
+  }
+  .acard.flat {
+    /* The Open list's gutter (8px in, a 12px mark, an 8px gap). */
+    padding: 9px 8px;
+    background: none;
+    border: none;
+    border-radius: 0;
   }
 
   .top {

@@ -38,6 +38,8 @@ pub(crate) const TITLE_MAX: usize = 300;
 pub(crate) const RESULT_MAX: usize = 400;
 pub(crate) const TEXT_MAX: usize = 2 * 1024;
 pub(crate) const FILES_MAX: usize = 10;
+/// Outputs one episode names (`Evidence::outputs`).
+pub(crate) const OUTPUTS_MAX: usize = 12;
 /// Page size bounds for the route and the MCP reader.
 pub(crate) const PAGE_DEFAULT: usize = 100;
 pub(crate) const PAGE_MAX: usize = 200;
@@ -111,6 +113,26 @@ pub(crate) struct Evidence {
     pub(crate) tools: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recorded: Option<Recorded>,
+    /// Files the turn produced that a person looks at or opens (figures,
+    /// reports, PDFs, tables, notebooks, documents), workspace-relative, in
+    /// the order the turn produced them, at most [`OUTPUTS_MAX`]
+    /// (`episodes::confirm_outputs`). Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) outputs: Vec<String>,
+    /// The outputs the turn's final answer embedded inline, with the
+    /// caption the agent wrote, in embed order, at most [`OUTPUTS_MAX`];
+    /// each `path` is one of `outputs`. Chat (protocol) episodes only: a
+    /// hooks turn has no final prose to read. Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shown: Vec<Shown>,
+}
+
+/// One entry of [`Evidence::shown`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Shown {
+    pub(crate) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caption: Option<String>,
 }
 
 /// What an episode wrote into the project's knowledge (attributed only when

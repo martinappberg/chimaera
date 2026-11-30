@@ -147,7 +147,12 @@ export function skillBlocksForText(
  * its own paragraph, so a quote's `>` begins a line whatever came before it.
  * Always appended: the caret moves to the end, where the reply is written.
  */
-export function draftWithInsert(draft: string, text: string, placement: "inline" | "block"): string {
+export function draftWithInsert(draft: string, text: string, placement: "inline" | "line" | "block"): string {
+  if (placement === "line") {
+    if (draft.trim() === "") return text;
+    const body = draft.replace(/[ \t]+$/, "");
+    return body.endsWith("\n") ? body + text : `${body}\n${text}`;
+  }
   if (placement === "block") {
     if (draft.trim() === "") return text;
     const body = draft.replace(/[ \t]+$/, "");

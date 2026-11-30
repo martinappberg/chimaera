@@ -1,0 +1,693 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the terminal sessions linked to this agent: name, id, working directory, shell state (ready/running), and the most recent command. Linked terminals are the only ones reachable.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_terminals"
+    },
+    {
+      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Single-line shell command (join steps with ';' or '&&')",
+            "type": "string"
+          },
+          "queue_timeout_ms": {
+            "description": "Max wait for the shell's prompt before typing (default 15000, cap 600000; 0 = only if free now)",
+            "type": "integer"
+          },
+          "terminal": {
+            "description": "Linked terminal: session id or display name (as in @term:NAME)",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Max runtime once typed (default 30000, cap 3600000). On timeout the command keeps running and partial output is returned.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "terminal",
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "run_in_terminal"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read a linked terminal's recent activity: the command journal (commands, outputs, exit codes) by default, or the visible screen text with screen=true (for TUIs, boot output, or shells without integration marks).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "commands": {
+            "description": "How many recent journal entries (default 5, cap 50)",
+            "type": "integer"
+          },
+          "screen": {
+            "description": "Return the visible screen text instead of the journal",
+            "type": "boolean"
+          },
+          "terminal": {
+            "description": "Linked terminal: session id or display name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "terminal"
+        ],
+        "type": "object"
+      },
+      "name": "read_terminal"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "The full guide to writing documents the user reads in Chimaera: the portable markdown dialect (it also renders on GitHub and in Obsidian), links and embeds with fragments, frontmatter, and how to reference files in replies. Read it before writing a report, README or notes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "document_guide"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Check a markdown document before handing it over: broken relative links and embeds, missing heading anchors and line ranges, dangling footnotes, absolute local paths, images without alt text or over 10 MB, and syntax GitHub shows as literal text (wikilinks, MDX, ::: blocks, MyST directives, unsupported alert types). Returns each issue with its line and a fix.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "The markdown file: relative to this session's working directory (then the workspace root), or absolute",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "check_document"
+    },
+    {
+      "description": "Show the user a Chimaera desktop notification (it reaches them even when Chimaera is in the background). Use it when the user asked to be told about something (\"ping me when the build is done\", \"let me know if the job fails\"), or when long-running work you were watching finishes or fails mid-turn. The user is already notified automatically when your turn ends or you need permission/input, so do not use it for routine progress. Rate-limited per session.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "description": "The notification text: one or two short sentences with the outcome.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Optional short headline (defaults to this session's name).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "notify"
+    },
+    {
+      "description": "Show the user a web app you started (a dev server, a notebook, a dashboard) in a Chimaera browser pane beside this session. Only addresses on this host, loopback, or a node of the user's running Slurm jobs open; for anything else, give the user the URL. A successful call says nothing about whether the page loaded or works. Once open, the pane is shared with you: the browser_* tools read and drive it with the user watching (browser_navigate to the same app reuses it). To check something without touching the user's view, use a hidden page (browser_navigate to another app, or page \"own\"). Call once per app, not on every reload. Rate-limited per session.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "description": "The app's http:// address, e.g. http://localhost:5173/ (path and query are kept; a port is required unless the host is loopback).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "name": "open_browser"
+    },
+    {
+      "description": "Open a web app and wait for it to load (up to 15 s). Checking something opens a hidden page of your own; a pane the user is watching (one you opened with open_browser, say) is reused only for the same app, navigated in place. Page \"own\" always means the hidden page (to check something in the background without touching the user's view); page \"p1\" sends a shared pane to another app. Only addresses on this host, loopback, or a node of the user's running Slurm jobs load. To check a file you wrote (an HTML report, a plot), pass `path` instead (HTML, SVG or an image): no web server needed; it loads like the user's HTML preview (scripts run, relative assets from its own folder load, fetch/XHR of other files is blocked). Your own page is invisible to the user until you call browser_show. `url` may also be \"back\", \"forward\" or \"reload\" (a reload picks up a file you rewrote). Returns the final URL, title and HTTP status when known. The app engine loads pages through Chimaera's proxy, so an app that calls absolute /api/v1 or /ws/ paths (Chimaera's own UI) reaches the hosting daemon instead of itself: start that page with engine \"chromium\".",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "engine": {
+            "description": "The engine for a NEW own page (default: app when a Chimaera app window is connected, else chromium). A page never changes engine: close yours with browser_close first.",
+            "enum": [
+              "app",
+              "chromium"
+            ],
+            "type": "string"
+          },
+          "height": {
+            "description": "Viewport height in CSS px for your own page (default 800).",
+            "type": "integer"
+          },
+          "page": {
+            "description": "\"own\" (your hidden page) or a shared pane's id (\"p1\"…). Default: the shared pane showing the same app, else your hidden page.",
+            "type": "string"
+          },
+          "path": {
+            "description": "A file on this host to open as a page, e.g. report/index.html: relative to your working directory (then the workspace root), or absolute. Pass this or `url`.",
+            "type": "string"
+          },
+          "url": {
+            "description": "An http:// address, e.g. http://localhost:8888/lab, a file:// URL, or back/forward/reload. Pass this or `path`.",
+            "type": "string"
+          },
+          "width": {
+            "description": "Viewport width in CSS px for your own page (default 1280).",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_navigate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "The page as compact text: roles, names and states, each interactive element tagged with a ref ([e12] button \"Run\") that browser_click, browser_type and the other tools take. The cheap default way to see a page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_chars": {
+            "description": "Cap on the text (default 24000, at most 100000).",
+            "type": "integer"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "viewport_only": {
+            "description": "Only what is scrolled into view (landmarks kept).",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_snapshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "An image of the viewport, the full page, or one element (by ref or CSS selector): PNG (JPEG when large), at most 1600 px wide and 2000 px on its long edge. A page too tall to stay legible in one image gives the viewport instead.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "full_page": {
+            "description": "The whole scrollable page (capped in height).",
+            "type": "boolean"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          },
+          "selector": {
+            "description": "A CSS selector for the element to capture.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_screenshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "One element by ref or CSS selector: outerHTML (first 4 KB), attributes, computed styles (a default set, or the properties named), its box, and whether it is visible or covered.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "styles": {
+            "description": "CSS property names to report instead of the default set.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_inspect"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "The page's live DOM serialized now, or with original=true the original response body (fetched again by the page). Paged: pass the returned next offset.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_chars": {
+            "description": "Characters to return (default 20000, at most 50000).",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Character offset to start at (default 0).",
+            "type": "integer"
+          },
+          "original": {
+            "type": "boolean"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_source"
+    },
+    {
+      "description": "Click an element by ref (scrolled into view first) or at x,y in CSS px, with real mouse input. A native <select> is refused: use browser_select. Returns what changed, and the URL and title after.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "double": {
+            "description": "A double click.",
+            "type": "boolean"
+          },
+          "modifiers": {
+            "description": "Modifier keys held during the action.",
+            "items": {
+              "enum": [
+                "shift",
+                "meta",
+                "ctrl",
+                "alt"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_click"
+    },
+    {
+      "description": "Type text with real keyboard input into the focused element, or into `ref` after clicking it. submit=true presses Enter after. per_key=true sends one key event per character (slower; for pages that listen to keydown) instead of inserting the text.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "per_key": {
+            "type": "boolean"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          },
+          "submit": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "browser_type"
+    },
+    {
+      "description": "Press one key with real keyboard input: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space, Insert, or a single character (with modifiers for shortcuts, e.g. key \"a\" + [\"meta\"]).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "modifiers": {
+            "description": "Modifier keys held during the action.",
+            "items": {
+              "enum": [
+                "shift",
+                "meta",
+                "ctrl",
+                "alt"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "browser_press"
+    },
+    {
+      "description": "Scroll with the mouse wheel by dy (and dx) CSS px, over `ref` (a scrollable element) or the middle of the viewport. Positive dy scrolls down.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dx": {
+            "type": "number"
+          },
+          "dy": {
+            "type": "number"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dy"
+        ],
+        "type": "object"
+      },
+      "name": "browser_scroll"
+    },
+    {
+      "description": "Choose an option of a native <select> (by ref) by its value or its visible label; fires input and change like a person's choice.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "An element ref from browser_snapshot, e.g. \"e12\".",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
+      "name": "browser_select"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Console messages and uncaught errors since your last call on this page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "description": "error: errors and uncaught exceptions; warn: those and warnings; all (default).",
+            "enum": [
+              "all",
+              "error",
+              "warn"
+            ],
+            "type": "string"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_console"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Failed (HTTP status >= 400, network error) and slow (>= 1 s) requests since your last call on this page. No bodies.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_network"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Wait until the page shows `text`, an element matches `selector`, and/or the network is idle (nothing in flight for 500 ms); all given conditions must hold. Answers ok or timeout.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "network_idle": {
+            "type": "boolean"
+          },
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Default 10000, at most 30000.",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_wait"
+    },
+    {
+      "description": "Run JavaScript in the page: `script` is an async function body; what it returns comes back as JSON (first 20 KB). On the app engine it runs in an isolated world (the page's DOM, not its JavaScript globals); on Chromium in the page's own world.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          },
+          "script": {
+            "description": "e.g. return document.querySelectorAll('.cell').length;",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Default 10000, at most 30000.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "script"
+        ],
+        "type": "object"
+      },
+      "name": "browser_eval"
+    },
+    {
+      "description": "Hand your own page to the user: it opens as a browser pane beside you. On the app engine it is the same live page (nothing reloads) and becomes a shared pane you can keep using; on Chromium the pane loads the same URL afresh in the user's window.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_show"
+    },
+    {
+      "description": "Close your own page (it is also closed after 10 idle minutes). Panes the user shared stay theirs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "description": "\"own\" (your own page) or a shared pane's id (\"p1\"…). Default: your own page when you have one; otherwise the pane the user shared with you, if exactly one is.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_close"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List every page you can see: your hidden page, panes shared with you (pN, you can drive them) and panes the user has open in this workspace (vN, read-only: the read tools work on them with page \"vN\"; ask the user to share one to act).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "browser_pages"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Who is working in this chimaera workspace: every agent session (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) with its id, what it is doing right now, its branch and recent files, whether it is the Mastermind, and how a message reaches it. Not your harness's own peers or subagents. Check it before starting work that could overlap someone else's.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_exited": {
+            "description": "Also list agents that have exited",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "workspace_agents"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read what another agent in this workspace has been doing: a chat session's recent conversation (messages, tool titles), a terminal agent's screen, or an ended session's record. Costs them nothing — try it before asking. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "description": "The agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote)",
+            "type": "string"
+          },
+          "lines": {
+            "description": "Transcript items / screen lines (default 60, cap 200)",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent"
+        ],
+        "type": "object"
+      },
+      "name": "read_agent"
+    },
+    {
+      "description": "Send another agent in this workspace a short message: a finding it needs, a blocker, a heads-up (\"I'm changing the loader API\"), or a question (set expect_reply to get the answer back as a message). It reaches a working agent at its next step; an idle one per the user's settings. Not for progress chatter or long content (write a file and send its path).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expect_reply": {
+            "description": "You want an answer: their reply comes back to you (and may wake you)",
+            "type": "boolean"
+          },
+          "reply_to": {
+            "description": "The message number (#N) this answers",
+            "type": "integer"
+          },
+          "text": {
+            "description": "The message (under 2 KB)",
+            "type": "string"
+          },
+          "to": {
+            "description": "An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote), \"mastermind\", or \"everyone\"",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "message_agent"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Messages other agents sent you (and everyone) that you haven't seen — they usually reach you on their own; call this when told some are waiting.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "all": {
+            "description": "Show the recent ones you already saw too",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "read_messages"
+    }
+  ]
+}

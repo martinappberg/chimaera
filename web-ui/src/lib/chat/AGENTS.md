@@ -38,8 +38,10 @@ daemon  ──WS /ws/chat/{id}──▶  chatWs.ts (ChatSocket)
 | `DiffView`, `lineDiff.ts` | One file's change as changed lines; shared by edit rows and the approval card. |
 | `Activity*`, `activityFold.ts`, `FinishedFold`, `FinishedRow` | Folds of settled activity. |
 | `ThoughtRow`, `thoughtText.ts`, `HookRow`, `hookNotice.ts`, `statusWord.ts` | Thought and hook lines; status word. |
-| `AgentsTray`, `BackgroundTray`, `PlanCard`, `AheadCard`, `WorkStrip`, `workStrip.ts` | Pinned work cards; one shared inventory folds three kinds (including tasks) into a labelled strip; Running groups background agents and commands behind an activity icon. Idle tasks fold without adding a status label or refresh action; task tools own completion. A recurring job's "ends" date is the agent's own (`ahead.ts` `jobEndsAtMs`: `expires_at_ms`, else 7 days from creation). |
+| `AgentsTray`, `BackgroundTray`, `PlanCard`, `AheadCard`, `OpenCard`, `WorkStrip`, `workStrip.ts` | Pinned work cards; one shared inventory folds three or more kinds (tasks and open items among them) into a labelled strip; Running groups background agents and commands behind an activity icon. Idle tasks fold without adding a status label or refresh action; task tools own completion. A recurring job's "ends" date is the agent's own (`ahead.ts` `jobEndsAtMs`: `expires_at_ms`, else 7 days from creation). |
 | `subagent*.ts`, `SubagentBanner`, `SubagentChip`, `ModelChip` | A subagent as a read-only chat. |
+| `openItems.ts`, `OpenItemRow`, `OpenCard`, `OpenGlyph`, `OpenTurnBlock`, `openReveal.svelte.ts`, `chatReveal.ts` | An agent's open items (`open_items` level-set with `closed`; [design](../../../../docs/design/dashboard-redesign-plan.md#open-items)): the pure parse, turn summary and prose (`parseOpenItems`, shared with the dashboard), the one-line row both surfaces draw ("Recommended: <pick>" in the host's body type), the card above Tasks (no inner scroll box), the block at the end of a turn's answer ("Left open for you", a decided item's "Went with" line), and the links that scroll to it. `chatReveal.ts` is the leaf the dashboard asks through. |
+| `replyTags.ts`, `SelectionReply`, `ReplyBox` | Replies as tags: `◇ question` and `“passage…` short forms on the composer's one token machinery (`uploadTokens.ts`), expanded on send to quoted lines; the reply box at a transcript selection; the reply box the dashboard mounts (lazily: keep it out of the entry). |
 | `AgentMessageCards`, `agentMessages.ts`, `WakeRequestBar` | Other agents' messages and wake requests. |
 | `PermissionCard`, `approval.ts`, `QuestionCard`, `PlanApprovalCard`, `Elicitation*` | Answers to the agent; an approval shows its command or diff, read from the tool row it points at. |
 | `RewindDialog`, `ForkDialog`, `AgentMessageMeta` | Rewind, fork, message actions. |
@@ -55,7 +57,8 @@ daemon  ──WS /ws/chat/{id}──▶  chatWs.ts (ChatSocket)
 
 | State | Owner | Who mutates |
 |---|---|---|
-| `blocks`, `pendingSends`, plan, subagents, flags | `ChatStore` | `apply` and store methods only. |
+| `blocks`, `pendingSends`, plan, open items, subagents, flags | `ChatStore` | `apply` and store methods only. |
+| A reveal request waiting for a chat's view | `chatReveal.ts` | `requestChatReveal`; the view's `openItemReveal` takes it. |
 | Waiting messages taken back to edit (`editing`, `edited`) | `ChatStore` | `requestEdit` / `takeEdited` / `releaseEdits`; only a live `cancelled` returns words, never replay. |
 | Socket, resume `lastSeq` | `ChatSocket` | The socket; it feeds the store. |
 | Warm entries, scroll cursor | `chatPool.ts` | Acquire; App disposes. |
@@ -75,7 +78,7 @@ daemon  ──WS /ws/chat/{id}──▶  chatWs.ts (ChatSocket)
 - **Keep floating chrome off `.column`** ([quote](REFERENCE.md#copy-and-quote-selection)).
 - **`ForkDialog` is pane-local, not a window modal:** no focus trap, so App's chords stay live; Escape anywhere in its pane or a press outside it in its pane cancels, and that Escape never reaches the composer's interrupt ([ui-contracts §3](../../../../docs/agent-guides/ui-contracts.md#3-focus-escape-and-keyboard-navigation)).
 - **Never infer controls from the agent's brand** ([capabilities](REFERENCE.md#session-capabilities)).
-- **App imports only leaves from here.** App sits in the always-loaded entry, which the build caps at 500 kB (`vite.config.ts`). A registry App fills (`linkContext.ts`, `composerBus.ts`) must not live in a module that carries the chat's logic: importing `paths.ts` for one setter cost 8 kB.
+- **App imports only leaves from here.** App sits in the always-loaded entry, which the build caps at 500 kB (`vite.config.ts`). A registry App fills (`linkContext.ts`, `composerBus.ts`, `chatReveal.ts`) must not live in a module that carries the chat's logic: importing `paths.ts` for one setter cost 8 kB.
 - **Mutate `$state` only in store methods, tear down every `$effect` timer, use theme tokens, share chrome instead of re-pasting it per card** ([conventions](REFERENCE.md#runes-and-ui-conventions)).
 
 ## Adding to the chat UI

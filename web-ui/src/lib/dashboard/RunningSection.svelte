@@ -1,0 +1,500 @@
+<script lang="ts">
+  /**
+   * Running: every live agent of the workspace in the order they started
+   * (never the Mastermind), then running Slurm jobs and one line for the
+   * terminals. Three agents or fewer get a card each (name and task
+   * progress; the goal when the chat has one; a third line only when it
+   * says something — the step in progress, waiting on you, a wake, a stall,
+   * an error); more get one row each carrying that same phrase. Stable
+   * creation order, never re-ranked; only idle agents fold, past ten rows
+   * (`foldRunning`), so nobody with something to say is ever hidden.
+   * `dashboard.cardDensity` can pin either. No label: the section reads as
+   * itself. Absent when nothing runs.
+   */
+  import { fold } from "../chat/motion";
+  import GoalGlyph from "../shared/GoalGlyph.svelte";
+  import Chevron from "../shared/Chevron.svelte";
+  import { inlineMarkdown } from "../shared/inlineMarkdown";
+  import { liveClock } from "../shared/liveClock.svelte";
+  import { goalStatusWord } from "../chat/ahead";
+  import { computeStatus } from "../workspace/compute";
+  import { gitStatus } from "../workspace/git";
+  import { isUnread } from "../workspace/unread.svelte";
+  import SameFileNotice from "../workspace/SameFileNotice.svelte";
+  import { displayName, scheduledWake, type Session } from "../workspace/sessions";
+  import { getSetting } from "../settings/store.svelte";
+  import ListBox from "./ListBox.svelte";
+  import ListRow from "./ListRow.svelte";
+  import SectionLabel from "./SectionLabel.svelte";
+  import StateDot from "./StateDot.svelte";
+  import { cardFooter, cardSteps, foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+
+  interface Props {
+    sessions: Map<string, Session>;
+    names: Map<string, string>;
+    wsId: string | null;
+    /** This dashboard tab is showing (gates the "wakes in 4m" clock). */
+    visible: boolean;
+    onOpenSession: (id: string) => void;
+  }
+
+  let { sessions, names, wsId, visible, onOpenSession }: Props = $props();
+
+  const agents = $derived(runningAgents(sessions.values(), wsId));
+  const cards = $derived(useCards(agents.length, getSetting("dashboard.cardDensity")));
+  const jobs = $derived($computeStatus !== null ? runningJobs($computeStatus.jobs) : []);
+  const terminals = $derived(terminalsLine(sessions.values(), wsId));
+
+  let expanded = $state(false);
+
+  /** Ticks "wakes in 4m" while a card or row shows one (shared clock, gated). */
+  const clock = liveClock(() => visible && agents.some((s) => scheduledWake(s) !== null));
+
+  const nameOf = (s: Session): string => names.get(s.id) ?? displayName(s);
+
+  /** Only idle agents fold: anyone with something to say always shows. */
+  const hasPhrase = (s: Session): boolean => runningPhrase(s, clock.ms) !== null;
+  const folded = $derived(foldRunning(agents, hasPhrase, false));
+  const foldedIds = $derived(new Set(folded.shown.map((s) => s.id)));
+
+  function goalTone(status: string): "active" | "idle" | "warn" {
+    return status === "active" ? "active" : status === "paused" ? "idle" : "warn";
+  }
+
+  /** A control inside the card (the same-file notice) is its own door. */
+  function onCardClick(e: MouseEvent, id: string): void {
+    if (e.target instanceof Element && e.target.closest("button, a") !== null) return;
+    onOpenSession(id);
+  }
+
+  function onCardKey(e: KeyboardEvent, id: string): void {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onOpenSession(id);
+    }
+  }
+</script>
+
+{#snippet mark(kind: "done" | "current" | "todo", working = false)}
+  <!-- The Tasks card's marks (chat/PlanCard): a neutral filled disc with the
+       tick cut out, a part-drawn accent arc, a dashed ring. Still here. -->
+  <svg class="mark {kind}" class:working viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+    {#if kind === "done"}
+      <circle cx="8" cy="8" r="6.5" class="fill" />
+      <path d="M5 8.3l2.1 2.1 4-4.4" class="tick" />
+    {:else if kind === "current"}
+      <circle cx="8" cy="8" r="5.75" class="track" />
+      <path d="M8 2.25a5.75 5.75 0 0 1 5.75 5.75" class="arc" />
+    {:else}
+      <circle cx="8" cy="8" r="5.75" class="ring" />
+    {/if}
+  </svg>
+{/snippet}
+
+{#snippet inProgress()}
+  <!-- The label's mark: the task list's step-in-hand ring, in the label's
+       own muted tone (Open's diamond is its pair). -->
+  <svg class="label-mark" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.5" class="track" />
+    <path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="arc" />
+  </svg>
+{/snippet}
+
+{#snippet said(p: Phrase)}
+  {#if p.markdown}
+    <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+    {@html inlineMarkdown(p.text)}
+  {:else}
+    {p.text}
+  {/if}
+{/snippet}
+
+{#if agents.length > 0 || jobs.length > 0 || terminals !== null}
+  <section class="running" aria-labelledby="dash-running">
+    <SectionLabel id="dash-running" text="In progress" glyph={inProgress} />
+    {#if cards}
+      {#each agents as s (s.id)}
+        {@const plan = planLabel(s.plan)}
+        {@const steps = cardSteps(s, runningPhrase(s, clock.ms))}
+        {@const footer = cardFooter(s, $gitStatus?.branch ?? null)}
+        {@const goal = s.goal != null && s.goal.objective !== "" ? s.goal : null}
+        {@const listed = steps.done > 0 || steps.current !== null || steps.next !== null || steps.more > 0}
+        <!-- The card is the door; the same-file notice inside opens the other
+             session (its own button). A chat with nothing more to say is one
+             line, the height of a list row. -->
+        <div
+          class="card"
+          class:single={goal === null && !listed && steps.aside === null && footer === null}
+          role="button"
+          tabindex="0"
+          title="open {nameOf(s)}"
+          onclick={(e) => onCardClick(e, s.id)}
+          onkeydown={(e) => onCardKey(e, s.id)}
+        >
+          <div class="line head">
+            <span class="slot"><StateDot session={s} /></span>
+            <span class="name" class:unread={isUnread(s.id)}>{nameOf(s)}</span>
+            {#if plan !== null}<span class="mono">{plan}</span>{/if}
+          </div>
+          {#if goal !== null}
+            {@const word = goalStatusWord(goal.status)}
+            <div class="line">
+              <span class="slot"><GoalGlyph tone={goalTone(goal.status)} /></span>
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+              <span class="grow">{@html inlineMarkdown(goal.objective)}</span>
+              {#if word !== null}<span class="mono" class:warn={goalTone(goal.status) === "warn"}>{word}</span>{/if}
+            </div>
+          {/if}
+          {#if listed}
+            <div class="steps">
+              {#if steps.done > 0}
+                <div class="step muted">
+                  <span class="slot">{@render mark("done")}</span>
+                  <span class="grow">{steps.done} done</span>
+                </div>
+              {/if}
+              {#if steps.current !== null}
+                <div class="step">
+                  <span class="slot">{@render mark("current", s.agent_state === "running")}</span>
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                  <span class="grow current">{@html inlineMarkdown(steps.current)}</span>
+                  {#if steps.doing !== null}
+                    <span class="doing {steps.doing.tone}">{@render said(steps.doing)}</span>
+                  {/if}
+                </div>
+              {/if}
+              {#if steps.next !== null}
+                <div class="step muted">
+                  <span class="slot">{@render mark("todo")}</span>
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                  <span class="grow">{@html inlineMarkdown(steps.next)}</span>
+                </div>
+              {/if}
+              {#if steps.more > 0}
+                <div class="step muted">
+                  <span class="slot"></span>
+                  <span class="grow">{steps.more} more</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+          {#if steps.aside !== null}
+            <div class="line aside {steps.aside.tone}">
+              <span class="slot"></span>
+              <span class="grow">{@render said(steps.aside)}</span>
+            </div>
+          {/if}
+          {#if footer !== null}
+            <div class="foot">{footer}</div>
+          {/if}
+          <SameFileNotice sessionId={s.id} {visible} />
+        </div>
+      {/each}
+    {/if}
+
+    {#if (!cards && agents.length > 0) || jobs.length > 0}
+      <ListBox>
+        {#if !cards}
+          {#snippet row(s: Session)}
+            {@const plan = planLabel(s.plan)}
+            {@const phrase = runningPhrase(s, clock.ms)}
+            <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
+              {#snippet lead()}<StateDot session={s} />{/snippet}
+              <span class="rline">
+                <span class="rname" class:unread={isUnread(s.id)}>{nameOf(s)}</span>
+                {#if phrase !== null}<span class="rphrase {phrase.tone}">{@render said(phrase)}</span>{/if}
+              </span>
+              {#snippet tail()}
+                {#if s.goal != null && s.goal.objective !== ""}
+                  <span class="goalmark" title={s.goal.objective}><GoalGlyph tone={goalTone(s.goal.status)} size={12} /></span>
+                {/if}
+                {#if plan !== null}<span>{plan}</span>{/if}
+              {/snippet}
+            </ListRow>
+          {/snippet}
+          <!-- In order, one wrapper per row: it folds in or out only when the
+               row joins or leaves what is listed (the fold toggled, a row
+               crossing the fold while folded); a row crossing while the list
+               is open keeps its node, so it is never drawn twice. -->
+          {#each agents as s (s.id)}
+            {#if expanded || foldedIds.has(s.id)}
+              <div class="row-wrap" transition:fold>{@render row(s)}</div>
+            {/if}
+          {/each}
+          {#if folded.hidden > 0}
+            <ListRow quiet onclick={() => (expanded = !expanded)}>
+              {#snippet lead()}<Chevron open={expanded} />{/snippet}
+              {expanded ? "Show fewer" : foldLabel(folded.hidden)}
+            </ListRow>
+          {/if}
+        {/if}
+        {#each jobs as j (`job:${j.id}`)}
+          {@const left = jobTimeLeft(j.time_left)}
+          <ListRow title="slurm job {j.id} on {j.nodes}">
+            {#snippet lead()}<span class="jobdot" aria-hidden="true"></span>{/snippet}
+            <span class="jobname">{j.name}</span>
+            {#snippet tail()}{left !== "" ? `job · ${left}` : "job"}{/snippet}
+          </ListRow>
+        {/each}
+      </ListBox>
+    {/if}
+
+    {#if terminals !== null}
+      <p class="terms">{terminals}</p>
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .running {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  /* The label keeps the distance to its first card that Open's label has to
+     its list (its own 7px), not that plus the cards' gap. */
+  .running > :global(.sec) {
+    margin-bottom: -8px;
+  }
+  .label-mark {
+    flex: none;
+  }
+  .label-mark .track,
+  .label-mark .arc {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+  }
+  .label-mark .track {
+    opacity: 0.4;
+  }
+  .label-mark .arc {
+    stroke-linecap: round;
+  }
+
+  /* The NoGoal sketch's agent card: a header line, then the goal, the mini
+     task list and a mono footer, 9px apart. */
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-width: 0;
+    padding: 11px 13px 12px;
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    background: var(--overlay-bg);
+    cursor: pointer;
+    transition: border-color 0.12s ease;
+  }
+  /* Nothing to say beyond the name: one line, a list row's height (36px). */
+  .card.single {
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+  .card:hover {
+    border-color: color-mix(in srgb, var(--fg) 22%, var(--edge));
+  }
+  .card:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .line,
+  .step {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    font-size: var(--text-sm);
+  }
+  .line.head {
+    font-size: var(--text-md);
+  }
+  /* One 14px gutter for the dot, the goal mark and the step marks, so every
+     line's text starts on the same edge. */
+  .slot {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    color: var(--muted);
+  }
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .step {
+    padding: 1px 0;
+  }
+  .muted,
+  .aside {
+    color: var(--muted);
+  }
+  .aside.warn,
+  .doing.warn {
+    color: var(--warn);
+  }
+  .aside.err,
+  .doing.err {
+    color: var(--err);
+  }
+  .current {
+    font-weight: 500;
+  }
+  .doing {
+    flex: 0 1 auto;
+    max-width: 45%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .doing :global(code) {
+    font-size: 1em;
+  }
+  .mark .fill {
+    fill: color-mix(in srgb, var(--fg) 50%, var(--bg));
+  }
+  .mark .tick {
+    fill: none;
+    stroke: var(--overlay-bg);
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .mark .track,
+  .mark .ring {
+    fill: none;
+    stroke-width: 1.4;
+  }
+  .mark .track {
+    stroke: color-mix(in srgb, var(--muted) 45%, transparent);
+  }
+  /* As on the Tasks card: the arc takes the accent only while the turn
+     runs; a chat between turns keeps a muted, part-drawn step. */
+  .mark .arc {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+  }
+  .mark.working .arc {
+    stroke: var(--accent);
+  }
+  .mark .ring {
+    stroke: currentColor;
+    stroke-dasharray: 2.5 2.1;
+  }
+  .foot {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--name-font);
+    font-weight: 600;
+  }
+  .name.unread {
+    font-weight: 700;
+  }
+  .grow {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .grow :global(code) {
+    font-family: var(--mono);
+    font-size: 0.92em;
+  }
+  .mono {
+    flex: none;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .mono.warn {
+    color: var(--warn);
+  }
+  /* A row: the name, then what it is doing taking the rest of the width. */
+  .rline {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .rname {
+    flex: 0 1 auto;
+    max-width: 55%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--name-font);
+    font-weight: 500;
+  }
+  .rname.unread {
+    font-weight: 700;
+  }
+  .rphrase {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+  .rphrase.warn {
+    color: var(--warn);
+  }
+  .rphrase.err {
+    color: var(--err);
+  }
+  .rphrase :global(code) {
+    font-family: var(--mono);
+    font-size: 0.92em;
+  }
+  .goalmark {
+    display: inline-flex;
+    color: var(--muted);
+  }
+  .jobdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .jobname {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+  }
+  .terms {
+    margin: 0;
+    padding: 0 2px;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .row-wrap {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+</style>

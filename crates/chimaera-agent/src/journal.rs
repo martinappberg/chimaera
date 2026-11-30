@@ -116,6 +116,13 @@ pub struct Journal {
 pub struct Reopened {
     pub goal: Option<crate::model::GoalState>,
     pub jobs: Vec<crate::model::ScheduledJob>,
+    /// The last task list's brief and the last open items, what a resumed
+    /// chat's row starts with. Kept across `Exited`: a daemon stop journals
+    /// one, and the restart's resume continues the same conversation. Reset
+    /// by `Forked` (the copied prefix is the parent's) and by the empty
+    /// level-sets a fresh, non-resumed spawn journals (`ChatManager::spawn`).
+    pub plan: Option<crate::PlanBrief>,
+    pub open_items: Vec<crate::model::OpenItem>,
     /// Waiting user messages (a `queued` echo) no `UserMessageUpdate` has
     /// settled yet, oldest first. A driver's teardown settles its own, so
     /// any left when a new process starts were stranded by a process that
@@ -133,6 +140,14 @@ impl Reopened {
         match ev {
             AgentEvent::Goal { goal, .. } => self.goal = goal.clone(),
             AgentEvent::Schedule { jobs, .. } => self.jobs = jobs.clone(),
+            AgentEvent::Plan { entries } => self.plan = crate::PlanBrief::of(entries),
+            AgentEvent::OpenItems { items, .. } => self.open_items = items.clone(),
+            // A fork's copied prefix is its parent's conversation: the
+            // task list and the notes on it are the parent's, not the fork's.
+            AgentEvent::Forked { .. } => {
+                self.plan = None;
+                self.open_items.clear();
+            }
             AgentEvent::UserMessage {
                 id: Some(id),
                 queued: true,
@@ -1152,6 +1167,71 @@ mod tests {
         assert_eq!(reopened.reopened().goal.as_ref().unwrap().objective, "new");
         assert_eq!(reopened.reopened().jobs.len(), 1);
         assert_eq!(reopened.reopened().jobs[0].id, "b");
+    }
+
+    /// A reopened journal remembers the last task list's brief and the last
+    /// open items, past the `Exited` a daemon stop journals: what a resumed
+    /// chat's row is seeded with.
+    #[tokio::test]
+    async fn reopening_remembers_the_plan_brief_and_open_items() {
+        use crate::model::{OpenItem, PlanEntry, PlanStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let item = OpenItem {
+            id: "x".into(),
+            question: "q".into(),
+            why: "w".into(),
+            pick: "p".into(),
+            because: "b".into(),
+            options: vec![crate::model::OpenOption {
+                name: "o".into(),
+                note: Some("n".into()),
+            }],
+            raised_ms: 5,
+            updated_ms: 7,
+        };
+        {
+            let journal = Journal::open(dir.path(), "s-plan").unwrap();
+            journal
+                .append(AgentEvent::Plan {
+                    entries: vec![PlanEntry {
+                        content: "Step".into(),
+                        status: PlanStatus::InProgress,
+                        ..PlanEntry::default()
+                    }],
+                })
+                .await;
+            journal
+                .append(AgentEvent::OpenItems {
+                    items: vec![item.clone()],
+                    closed: Vec::new(),
+                })
+                .await;
+            journal.append(AgentEvent::Exited { status: None }).await;
+            journal.sync_async().await;
+        }
+        let reopened = Journal::open(dir.path(), "s-plan").unwrap().reopened();
+        assert_eq!(
+            reopened.plan,
+            Some(crate::PlanBrief {
+                done: 0,
+                total: 1,
+                current: Some("Step".into()),
+                next: None,
+            })
+        );
+        assert_eq!(reopened.open_items, vec![item]);
+
+        // A fork's copied prefix is its parent's: the marker ends both.
+        let journal = Journal::open(dir.path(), "s-plan").unwrap();
+        journal
+            .append(AgentEvent::Forked {
+                source_agent: "claude".into(),
+                source_seq: 3,
+                native: true,
+            })
+            .await;
+        let forked = journal.reopened();
+        assert!(forked.plan.is_none() && forked.open_items.is_empty());
     }
 
     /// A reopened journal knows which waiting messages nothing settled, in

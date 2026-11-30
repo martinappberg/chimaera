@@ -66,6 +66,15 @@ class LiveViews {
     return url === null ? null : (this.stills.get(stillKey(url, width)) ?? null);
   }
 
+  /** The newest still of `url` at any width (a thumbnail scales it), or
+   *  null when no card has drawn the page in this window. */
+  anyStill(url: string | null): Still | null {
+    if (url === null) return null;
+    let found: Still | null = null;
+    for (const [key, still] of this.stills) if (key.slice(key.indexOf(" ") + 1) === url) found = still;
+    return found;
+  }
+
   keepStill(url: string, still: Still): void {
     const key = stillKey(url, still.width);
     const next = new Map(this.stills);
