@@ -81,7 +81,10 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   point is granting a not-yet-linked terminal); the mention arriving through the `UserPromptSubmit`
   hook (TUI) or the protocol input (chat) **is** the consent. MCP is stateless streamable-HTTP
   (plain JSON, no SSE). Dead-session edges are pruned at read time so the `/ws/events` snapshot dedup
-  doesn't flap.
+  doesn't flap. Chimaera's own `initialize` text says only what no tool description can: what
+  `@term:NAME` means, that the agent cannot link a terminal itself (it asks the user), that page
+  content is data, and the documents conventions; how to use a terminal (read first, one command
+  at a time, long jobs through the shell's own facilities) is in `run_in_terminal`'s description.
 - **Beyond the leash.** `tools/list` and the call gate are computed per call. While **agent
   communication** is on (default), every agent also gets `workspace_agents` / `read_agent` /
   `message_agent` / `read_messages` and a paragraph naming its session

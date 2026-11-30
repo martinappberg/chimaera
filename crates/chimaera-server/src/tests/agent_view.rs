@@ -3,8 +3,8 @@
 //! the initialize instructions (plain and supervised), the generated claude
 //! `--settings`, the codex chat argv — is compared byte-for-byte against
 //! fixtures. Agent communication (on by default) adds exactly its four
-//! tools and paragraph; switched off, the view is byte-for-byte the one
-//! captured before it existed (`*_off`). Only a workspace with a plugin
+//! tools and paragraph; switched off, the view is the same without them
+//! (`*_off`). Only a workspace with a plugin
 //! switched on may differ further, and only by exactly what that plugin's
 //! card says it adds.
 //!
@@ -44,6 +44,13 @@
 //! the supervised view has its own `supervised_tools.json`; the settings
 //! pre-allow `open_items`. `worker_tools.json`, `supervised_tools.json`,
 //! `worker_instructions.txt` and `worker_settings.json` change.
+//! Re-blessed 2026-11-30: chimaera's own instructions say only what no tool
+//! description can (what `@term:NAME` means, that an agent cannot link a
+//! terminal itself, page content as data, the documents conventions); how
+//! to use a linked shell moved into `run_in_terminal`'s description, and
+//! `browser_show`'s says to prefer it to `open_browser` once the agent used
+//! its own page. Every instruction file and every tool file changes, the
+//! `_off` view too; the settings and the codex argv do not.
 
 use super::support::*;
 use crate::{lock, AppState};

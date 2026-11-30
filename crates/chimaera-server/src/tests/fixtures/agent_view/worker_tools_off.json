@@ -13,7 +13,7 @@
       "name": "list_terminals"
     },
     {
-      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms).",
+      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms). The user watches this shell and shares it with you: read it first (read_terminal), run one thing at a time, keep commands short, and start long jobs with the shell's own facilities (sbatch, nohup ... &) or a larger timeout_ms.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -557,7 +557,7 @@
       "name": "browser_eval"
     },
     {
-      "description": "Hand your own page to the user: it opens as a browser pane beside you. On the app engine it is the same live page (nothing reloads) and becomes a shared pane you can keep using; on Chromium the pane loads the same URL afresh in the user's window.",
+      "description": "Hand your own page to the user: it opens as a browser pane beside you. On the app engine it is the same live page (nothing reloads) and becomes a shared pane you can keep using; on Chromium the pane loads the same URL afresh in the user's window. Once you have used your own page, prefer this to open_browser.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

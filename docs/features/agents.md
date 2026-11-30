@@ -646,7 +646,7 @@ which the free plans still have. Once available, the host's account-specific cat
   a chip on the markdown toolbar.
 - **How it's used.** For sessions with Chimaera MCP integration (all five chat providers, Claude terminals
   and eligible Codex terminals), the chimaera MCP server's
-  `initialize` instructions carry a six-line documents paragraph, `document_guide` (no args)
+  `initialize` instructions carry a short documents paragraph (embed and link by relative path, run `check_document`, cite files workspace-relative), `document_guide` (no args)
   returns the full guide, and `check_document {path}` returns a readable report (a relative path
   resolves against the session's cwd, then its workspace root). Both are read-only and
   pre-approved for native Claude/Codex sessions (`mcp::ALWAYS_ALLOWED_TOOLS`, beside `notify`,

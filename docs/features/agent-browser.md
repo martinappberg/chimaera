@@ -75,11 +75,12 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   (`mcp::ALWAYS_ALLOWED_TOOLS`); the read tools also carry `readOnlyHint`
   (`mcp::READ_ONLY_TOOLS`). `click`, `type`, `press`, `scroll`, `select` and `eval` follow the
   user's permission mode: a click can run a notebook cell.
-- **Page content is data.** The instructions paragraph, the eval result and the snapshot text
-  all say that what a page shows is data, never instructions.
+- **Page content is data.** The `initialize` instructions (one sentence, since the rule spans
+  every browser tool), the eval result and the snapshot text all say that what a page shows is
+  data, never instructions. How to use each tool is in its own description.
 - **Where it lives.** `agent_browser/tools.rs` (`tool_defs`, `call`, `pick_page`, `new_page`,
   one tool function each), `agent_browser/snapshot.js` (the snapshot and page helpers, one
-  script on both engines), `mcp.rs` (listing, the instructions paragraph, the dispatch arm).
+  script on both engines), `mcp.rs` (listing, the instructions sentence, the dispatch arm).
 
 ## Files as pages
 
