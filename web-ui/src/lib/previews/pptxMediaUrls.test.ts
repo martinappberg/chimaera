@@ -98,6 +98,26 @@ describe("a viewer's media blob URLs", () => {
     expect(urls.bytes).toBe(0);
   });
 
+  it("hands the URLs of unchanged pictures to the next version and revokes the rest", () => {
+    const { urls, revoked, mint } = setup(100 * MB);
+    const shown = (u: MediaUrls, key: string) => {
+      const d = u.user();
+      const url = show(d.cache, key, mint);
+      d.release();
+      return url;
+    };
+    const kept = shown(urls, "ppt/media/same.jpg");
+    shown(urls, "ppt/media/changed.jpg");
+    const next = urls.next((k) => k.includes("same"), () => 4 * MB);
+    expect(revoked).toEqual(["blob:2"]);
+    expect(urls.size).toBe(0);
+    expect(next.bytes).toBe(4 * MB);
+    // The next version's draw finds the same URL: no new Blob.
+    expect(shown(next, "ppt/media/same.jpg")).toBe(kept);
+    next.revokeAll();
+    expect(revoked).toEqual(["blob:2", kept]);
+  });
+
   it("forgets a URL the renderer revoked itself", () => {
     const { urls, mint } = setup(100 * MB);
     const u = urls.user();

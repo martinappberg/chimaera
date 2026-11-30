@@ -135,9 +135,9 @@ function notesPath(slidePath: string, rels: Map<string, { type: string; target: 
 
 const LIMITS = RECOMMENDED_ZIP_LIMITS;
 /** Media bytes a deck keeps in memory once read (the renderer's media
- *  limit). Past it a media part is still handed to the renderer but not
- *  kept here: asked for again, it is read again. The blob URLs the
- *  renderer makes of them have their own budget (`pptxMediaUrls.ts`). */
+ *  limit). Past it the pictures used longest ago are let go: asked for
+ *  again, they are read again. The blob URLs the renderer makes of them
+ *  have their own budget (`pptxMediaUrls.ts`). */
 export const MEDIA_HELD_MAX = LIMITS.maxMediaBytes;
 
 type TextPart = "contentTypes" | "presentation" | "presentationRels" | "tableStyles";
@@ -181,11 +181,9 @@ const TEXT_MAPS: [RegExp, TextMap][] = [
   [/^ppt\/diagrams\/[^/]+\.xml$/, "diagramDrawings"],
 ];
 
-/** A percent-encoded name also stands under its decoded form (the
- *  renderer's `Fe`: relationship targets are URI references). */
-function setPart<T>(map: Map<string, T>, key: string, value: T): void {
-  map.set(key, value);
-  const decoded = key
+/** A part's name decoded: a percent-encoded name also stands under it. */
+function decodedName(key: string): string {
+  return key
     .split("/")
     .map((s) => {
       try {
@@ -195,6 +193,13 @@ function setPart<T>(map: Map<string, T>, key: string, value: T): void {
       }
     })
     .join("/");
+}
+
+/** A percent-encoded name also stands under its decoded form (the
+ *  renderer's `Fe`: relationship targets are URI references). */
+function setPart<T>(map: Map<string, T>, key: string, value: T): void {
+  map.set(key, value);
+  const decoded = decodedName(key);
   if (decoded !== key && !map.has(decoded)) map.set(decoded, value);
 }
 
@@ -229,6 +234,27 @@ interface MediaRef {
   entry: ZipEntry;
 }
 
+/** The renderer's `presentation.media`: the media bytes a deck holds, by
+ *  name. Every look-up (the renderer's, while it draws) marks the picture
+ *  used, so what `RangeMedia` lets go past `MEDIA_HELD_MAX` is what was
+ *  shown longest ago, never the stage's. */
+export class MediaStore extends Map<string, Uint8Array> {
+  onGet: ((name: string) => void) | null = null;
+
+  override get(name: string): Uint8Array | undefined {
+    const v = super.get(name);
+    if (v !== undefined) this.onGet?.(name);
+    return v;
+  }
+}
+
+/** The same bytes by their directory records: name, CRC-32, both sizes
+ *  and method all equal. What lets a picture read from one version of a
+ *  file stand for the same part of the next. */
+export function sameContent(a: ZipEntry, b: ZipEntry): boolean {
+  return a.name === b.name && a.crc === b.crc && a.size === b.size && a.compressedSize === b.compressedSize && a.method === b.method;
+}
+
 /** A media read waiting for its task's flush. */
 interface Queued {
   ref: MediaRef;
@@ -248,7 +274,9 @@ interface Queued {
  * ask for a picture a background read is still waiting on promotes it,
  * and only the request it rides in: each picture has its own priority.
  * Each is bounded by the renderer's per-part limit, and at most
- * `MEDIA_HELD_MAX` bytes are kept. A file rewritten since the deck was
+ * `MEDIA_HELD_MAX` bytes are kept, the pictures used longest ago let go
+ * first. A new version of the file takes what this one holds of every
+ * picture it left unchanged (`adopt`). A file rewritten since the deck was
  * read (this window's own save included) is opened again, and a part whose
  * name, size and CRC are unchanged is read from the new version; a changed
  * one isn't this deck's any more and isn't shown.
@@ -259,18 +287,25 @@ export class RangeMedia implements MediaResolver {
   readonly #entries: Map<string, MediaRef>;
   readonly #media: Map<string, Uint8Array>;
   readonly #life: AbortSignal | undefined;
+  readonly #heldMax: number;
   #zip: RangeZip;
   #reopening: Promise<RangeZip> | null = null;
   #held = 0;
+  /** Bytes kept by part path, the least recently used first. */
+  readonly #kept = new Map<string, Uint8Array>();
+  /** Each name in `#media` to the part path it stands for. */
+  readonly #names = new Map<string, string>();
   readonly #loaded = new Set<string>();
   readonly #inflight = new Map<string, { data: Promise<Uint8Array>; prio: Priority }>();
   #queue: Queued[] = [];
   #inBackground = 0;
 
-  constructor(zip: RangeZip, entries: Map<string, MediaRef>, media: Map<string, Uint8Array>, life?: AbortSignal) {
+  constructor(zip: RangeZip, entries: Map<string, MediaRef>, media: Map<string, Uint8Array>, life?: AbortSignal, heldMax = MEDIA_HELD_MAX) {
     this.#zip = zip;
+    this.#heldMax = heldMax;
     this.#entries = entries;
     this.#media = media;
+    if (media instanceof MediaStore) media.onGet = (name) => this.#touch(name);
     this.#life = life;
     const paths = new Map<string, number>();
     for (const r of entries.values()) paths.set(r.path, r.entry.size);
@@ -289,6 +324,69 @@ export class RangeMedia implements MediaResolver {
   /** The bytes media part `name` inflates to, when the deck has it. */
   sizeOf(name: string): number | undefined {
     return this.#entries.get(name)?.entry.size;
+  }
+
+  /** Media part `name`'s directory record, when the deck has it. */
+  entry(name: string): ZipEntry | undefined {
+    return this.#entries.get(name)?.entry;
+  }
+
+  /**
+   * Hold what `from` (this file's version before) holds of every picture
+   * this version left unchanged (`sameContent`), so a rewrite that changed
+   * only slides reads no picture again. Nothing else of `from` is used:
+   * a changed or new picture is read from this version. Returns how many
+   * were taken.
+   */
+  adopt(from: RangeMedia): number {
+    let n = 0;
+    for (const [path, bytes] of from.#kept) {
+      const was = from.entry(path);
+      const now = this.entry(path);
+      if (was === undefined || now === undefined || !sameContent(was, now) || bytes.byteLength !== now.size) continue;
+      this.#hold(path, bytes);
+      this.#loaded.add(path);
+      n += 1;
+    }
+    return n;
+  }
+
+  #hold(path: string, bytes: Uint8Array): void {
+    if (this.#kept.has(path)) {
+      this.#touchPath(path);
+      return;
+    }
+    this.#kept.set(path, bytes);
+    this.#held += bytes.byteLength;
+    this.#media.set(path, bytes);
+    this.#names.set(path, path);
+    const decoded = decodedName(path);
+    if (decoded !== path && !this.#media.has(decoded)) {
+      this.#media.set(decoded, bytes);
+      this.#names.set(decoded, path);
+    }
+    for (const [old, b] of this.#kept) {
+      if (this.#held <= this.#heldMax || old === path) break;
+      this.#kept.delete(old);
+      this.#held -= b.byteLength;
+      for (const [name, of] of this.#names) {
+        if (of !== old) continue;
+        this.#names.delete(name);
+        this.#media.delete(name);
+      }
+    }
+  }
+
+  #touch(name: string): void {
+    const path = this.#names.get(name);
+    if (path !== undefined) this.#touchPath(path);
+  }
+
+  #touchPath(path: string): void {
+    const b = this.#kept.get(path);
+    if (b === undefined) return;
+    this.#kept.delete(path);
+    this.#kept.set(path, b);
   }
 
   /** Run `draw` with the media it asks for read as background: the
@@ -330,10 +428,7 @@ export class RangeMedia implements MediaResolver {
       if (this.#queue.length === 0) queueMicrotask(() => void this.#flush());
       this.#queue.push({ ref, prio, done, fail });
     }).then((bytes) => {
-      if (this.#held + bytes.byteLength <= MEDIA_HELD_MAX && !this.#loaded.has(ref.path)) {
-        setPart(this.#media, ref.path, bytes);
-        this.#held += bytes.byteLength;
-      }
+      this.#hold(ref.path, bytes);
       this.#loaded.add(ref.path);
       return bytes;
     });
@@ -442,7 +537,7 @@ export async function readPptxFiles(zip: RangeZip, signal?: AbortSignal, life: A
     slideMasterRels: new Map(),
     themes: new Map(),
     themeOverrides: new Map(),
-    media: new Map(),
+    media: new MediaStore(),
     fonts: new Map(),
     charts: new Map(),
     chartRels: new Map(),
@@ -518,6 +613,31 @@ export function mediaBytes(deck: Deck, key: string, fallback: number): number {
   if (own !== undefined) return own;
   const colon = key.lastIndexOf(":");
   return (colon > 0 ? sizeOf(key.slice(0, colon)) : undefined) ?? fallback;
+}
+
+/** `to` (the next version of `from`'s file) takes the pictures `from`
+ *  holds that it left unchanged (`RangeMedia.adopt`). */
+export function carryMedia(from: Deck, to: Deck): number {
+  const a = from.presentation.mediaResolver;
+  const b = to.presentation.mediaResolver;
+  return a instanceof RangeMedia && b instanceof RangeMedia && a !== b ? b.adopt(a) : 0;
+}
+
+/** Whether the renderer's media URL `key` (a media part's name, or a key
+ *  derived from one: `<part>:emf-pdf`) stands for the same bytes in `to`
+ *  as in `from`, its next version: the part is in both, `sameContent`. */
+export function mediaUnchanged(from: Deck, to: Deck, key: string): boolean {
+  const a = from.presentation.mediaResolver;
+  const b = to.presentation.mediaResolver;
+  if (!(a instanceof RangeMedia && b instanceof RangeMedia)) return false;
+  const colon = key.lastIndexOf(":");
+  for (const name of colon > 0 ? [key, key.slice(0, colon)] : [key]) {
+    const was = a.entry(name);
+    if (was === undefined) continue;
+    const now = b.entry(name);
+    return now !== undefined && sameContent(was, now);
+  }
+  return false;
 }
 
 /** Draw with the media it asks for read behind the stage's (a thumbnail). */

@@ -1108,7 +1108,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   a model past the renderer's limits (4,000 parts, a 32 MB part, 256 MB of XML) is refused, saying
   what was too large. A picture's directory sizes are checked before it is read (no more is fetched
   than its declared size can take), and the pictures' blob URLs are bounded (192 MB past what the
-  drawn slides hold, the least recently used let go). Edit mode reads the whole file once (up to
+  drawn slides hold, the least recently used let go). A new version on disk reads only the pictures
+  it changed or added: one whose directory record (name, CRC-32, sizes, method) is unchanged keeps
+  the bytes and picture already loaded, so an agent rewriting a deck's slides costs only its XML.
+  Edit mode reads the whole file once (up to
   512 MB) for the save's hash; a later version on disk is read whole again only while editing or
   while unsaved edits must follow it, otherwise at the next press of edit. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.

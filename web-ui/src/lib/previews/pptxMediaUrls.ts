@@ -126,6 +126,26 @@ export class MediaUrls {
     this.#bytes = 0;
   }
 
+  /**
+   * The URLs for the next version of the deck: those `keep` says stand for
+   * the same bytes there move to a fresh set weighed by `sizeOf`, in the
+   * order they were used; the rest are revoked, and this set is left empty.
+   * Call once no draw of this version is live (each draw's hold is this
+   * set's, and ends with it).
+   */
+  next(keep: (key: string) => boolean, sizeOf: (key: string) => number): MediaUrls {
+    const out = new MediaUrls(sizeOf, this.budget, this.#revoke);
+    for (const [key, u] of this.#urls) {
+      if (keep(key)) out.put(key, u.url);
+      else this.#revoke(u.url);
+    }
+    for (const url of this.#orphans.splice(0)) this.#revoke(url);
+    this.#urls.clear();
+    this.#bytes = 0;
+    out.trim();
+    return out;
+  }
+
   /** `key`'s entry, marked most recently used. */
   touch(key: string): Url | undefined {
     const u = this.#urls.get(key);

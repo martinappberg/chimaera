@@ -52,7 +52,7 @@
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { FileChangedError, RawReadError, TooLargeError } from "./rawBytes";
-  import { inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { carryMedia, inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, mediaUnchanged, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
   import { MediaUrls } from "./pptxMediaUrls";
   import { ZipLimitError } from "./rangeZip";
   import { showPosition, showReach } from "./slideShow";
@@ -251,9 +251,19 @@
   /** What a URL with nothing of the package behind it is counted as. */
   const MEDIA_URL_GUESS = 1024 * 1024;
 
-  function revokeMedia(d: Deck): void {
-    mediaUrls.revokeAll();
-    mediaUrls = new MediaUrls((key) => mediaBytes(d, key, MEDIA_URL_GUESS));
+  /** The media of `d`, the version replacing `was`: the pictures it left
+   *  unchanged keep their bytes and URLs (`carryMedia`, `mediaUnchanged`:
+   *  same name, CRC-32, sizes and method), every other URL is revoked.
+   *  After `disposeAll`, so no draw of `was` still holds a URL. */
+  function nextMedia(was: Deck | null, d: Deck): void {
+    const sizeOf = (key: string) => mediaBytes(d, key, MEDIA_URL_GUESS);
+    if (was === null) {
+      mediaUrls.revokeAll();
+      mediaUrls = new MediaUrls(sizeOf);
+      return;
+    }
+    carryMedia(was, d);
+    mediaUrls = mediaUrls.next((key) => mediaUnchanged(was, d, key), sizeOf);
   }
 
   /** A version read: the deck and what ends its reads (`life`: aborted when
@@ -354,7 +364,7 @@
       // them go draws no keeper only for the presentation effect to drop it.
       releaseFonts?.();
       disposeAll();
-      revokeMedia(d);
+      nextMedia(deck, d);
       clearMasks();
       clearPick();
       deckLife?.abort();

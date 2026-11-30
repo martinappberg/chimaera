@@ -4,9 +4,12 @@ import { parseZipLazyMedia, RECOMMENDED_ZIP_LIMITS, type PptxFiles } from "@aide
 import { COALESCE_GAP, crc32, deflateBound, GATE_MAX, MemorySource, RangeZip, RequestGate, ZipFormatError, ZipLimitError, type ByteSource } from "./rangeZip";
 import { FileChangedError, RawRanges, RawReadError } from "./rawBytes";
 import {
+  carryMedia,
   deckHeldBytes,
   mediaBytes,
   mediaCandidates,
+  MediaStore,
+  mediaUnchanged,
   openPackageAt,
   RangeMedia,
   readNotesParts,
@@ -736,6 +739,69 @@ describe("the stage's pictures go first", () => {
     const again = await zip.reopen();
     expect(again).not.toBeNull();
     expect(again!.gate).toBe(zip.gate);
+  });
+
+  it("lets the pictures used longest ago go past its budget, never the ones just drawn", async () => {
+    const raw = new FakeRaw(await interleavedDeck(4, 256 * 1024));
+    const zip = await raw.open();
+    const store = new MediaStore();
+    const entries = new Map([...zip.entries.values()].filter((e) => e.name.startsWith("ppt/media/")).map((e) => [e.name, { path: e.name, entry: e }]));
+    const media = new RangeMedia(zip, entries, store, undefined, 600 * 1024);
+    await media.resolve("../media/image1.png");
+    await media.resolve("../media/image2.png");
+    // The renderer draws image1 again from what is held.
+    expect(store.get("ppt/media/image1.png")?.[0]).toBe(1);
+    await media.resolve("../media/image3.png");
+    expect(media.loadedBytes).toBeLessThanOrEqual(600 * 1024);
+    expect([...store.keys()].sort()).toEqual(["ppt/media/image1.png", "ppt/media/image3.png"]);
+    // Let go, it is read again when asked.
+    const before = raw.requests.length;
+    expect((await media.resolve("../media/image2.png"))?.data[0]).toBe(2);
+    expect(raw.requests.length - before).toBe(1);
+  });
+
+  it("a new version takes the pictures it left unchanged, and reads only the rest", async () => {
+    const src = await JSZip.loadAsync(await interleavedDeck(4, 256 * 1024));
+    const pack = async (edit: (name: string, data: Uint8Array) => { data: Uint8Array; store: boolean }) => {
+      const z = new JSZip();
+      for (const n of Object.keys(src.files)) {
+        if (src.files[n].dir) continue;
+        const r = edit(n, await src.files[n].async("uint8array"));
+        z.file(n, r.data, { compression: r.store ? "STORE" : "DEFLATE" });
+      }
+      return z.generateAsync({ type: "uint8array" });
+    };
+    const v1 = await pack((n, d) => ({ data: d, store: n.startsWith("ppt/media/") }));
+    // An agent's write: slide 1's XML grew (every offset after it moved),
+    // image2 changed, image3 is the same bytes deflated instead of stored.
+    const v2 = await pack((n, d) => {
+      if (n === "ppt/slides/slide1.xml") return { data: new Uint8Array([...d, ...text("<!-- edited -->".repeat(200))]), store: false };
+      if (n === "ppt/media/image2.png") return { data: d.map((x) => x ^ 0xff), store: true };
+      return { data: d, store: n.startsWith("ppt/media/") && n !== "ppt/media/image3.png" };
+    });
+    const raw = new FakeRaw(v1);
+    const zipA = await raw.open();
+    const filesA = await readPptxFiles(zipA);
+    for (const k of [1, 2, 3, 4]) await filesA.mediaResolver!.resolve(`../media/image${k}.png`);
+    raw.rewrite(v2);
+    const zipB = await raw.open();
+    const filesB = await readPptxFiles(zipB);
+    expect(zipB.get("ppt/media/image1.png")!.offset).not.toBe(zipA.get("ppt/media/image1.png")!.offset);
+    const deckOf = (f: typeof filesA) => ({ presentation: { mediaResolver: f.mediaResolver, media: f.media } }) as unknown as Deck;
+    const [a, b] = [deckOf(filesA), deckOf(filesB)];
+    expect(carryMedia(a, b)).toBe(2);
+    expect(mediaUnchanged(a, b, "ppt/media/image1.png")).toBe(true);
+    expect(mediaUnchanged(a, b, "ppt/media/image4.png:emf-bitmap")).toBe(true);
+    expect(mediaUnchanged(a, b, "ppt/media/image2.png")).toBe(false);
+    expect(mediaUnchanged(a, b, "ppt/media/image3.png")).toBe(false);
+    expect(mediaUnchanged(a, b, "shape3d-lighting:1|ppt/media/image1.png")).toBe(false);
+    const before = raw.requests.length;
+    for (const k of [1, 4]) expect((await filesB.mediaResolver!.resolve(`../media/image${k}.png`))?.data[0]).toBe(k);
+    expect(raw.requests.length).toBe(before);
+    // Changed or written another way: read from the new version.
+    expect((await filesB.mediaResolver!.resolve("../media/image2.png"))?.data[0]).toBe(2 ^ 0xff);
+    expect((await filesB.mediaResolver!.resolve("../media/image3.png"))?.data[0]).toBe(3);
+    expect(raw.requests.length).toBe(before + 2);
   });
 
   it("counts what a deck holds, not its file's size", async () => {
