@@ -56,17 +56,17 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   settings; Activity reads session records. Documents offers opt-in writes of the documents dialect into the workspace's `AGENTS.md` or a
   Claude Code skill over `/api/v1/agent-docs`
   ([agents.md](agents.md#documents-the-portable-dialect-check_document-and-the-issues-chip)).
-- **Interface typography applies app-wide.** `appearance.interfaceFontSize` (13.5 px by default;
-  11.5/12.5/13.5/15.5 px for xs/sm/md/lg)
+- **Interface typography applies app-wide.** `appearance.interfaceFontSize` (14 px by default;
+  12/13/14/16 px for xs/sm/md/lg)
   rebuilds the shared `--text-xs`/`--text-sm`/`--text-md`/`--text-lg` scale live, so the rail,
   file tree, pane tabs, dashboard, settings, dialogs, Git, and preview chrome move together.
   `appearance.interfaceFontFamily` supplies the shared UI font stack. Small chrome uses those
   tokens rather than fixed rem/px sizes.
-- **Content surfaces stay independently legible.** Chat defaults to a 14 px base at line height
+- **Content surfaces stay independently legible.** Chat defaults to a 14.5 px base at line height
   1.6 and overrides the shared scale within each `ChatView` (panes, the subagent read-only view,
   and the Mastermind panel) and exposes font size/family and line height. Terminal
   keeps its xterm-specific font controls. Editor typography
-  covers code, diffs, and the JSON editor; rendered Markdown defaults to the same 14 px as Chat, so
+  covers code, diffs, and the JSON editor; rendered Markdown defaults to 14 px (half a pixel under Chat's 14.5), so
   an agent's reply and the document it wrote read alike,
   but has its own font-size and line-height settings rather than borrowing `terminal.fontSize`.
   CodeMirror views reconfigure while mounted. Word Wrap (`editor.wordWrap`, on by default) applies
