@@ -2518,13 +2518,14 @@
   // An out-of-band deletion has no trustworthy rename destination, but it does
   // have exact absence. Close file/diff tabs under it and retarget Finders just
   // like an in-app delete; recreation can be opened as a fresh view later.
+  // A store subscription, not an `$effect`: see "Never write `layout` from an
+  // `$effect`" in lib/layout/AGENTS.md.
   let lastDiskChangeSeq = 0;
-  $effect(() => {
-    const change = $lastDiskChange;
-    const dirty = $dirtyFiles;
-    untrack(() => {
+  onMount(() =>
+    lastDiskChange.subscribe((change) => {
       if (change === null || change.seq === lastDiskChangeSeq) return;
       lastDiskChangeSeq = change.seq;
+      const dirty = get(dirtyFiles);
       for (const path of [...change.removed, ...change.removedDirs]) {
         // Unlike a confirmed in-app delete, an external delete must not throw
         // away an editor buffer the user has not saved. Clean tabs still close
@@ -2532,8 +2533,8 @@
         // file as a conflict and can recreate it with overwrite.
         layout = pruneDeletedPath(layout, path, dirty);
       }
-    });
-  });
+    }),
+  );
 
   /** Every open Finder instance's id, in tree order. */
   function allFinderIds(): string[] {
@@ -3965,17 +3966,17 @@
 
   // Keep open tabs coherent with fs mutations from ANY surface (tree, Finder,
   // tab rename): a rename rewrites file/diff/finder tab paths, a delete
-  // closes tabs under the path (finders retarget to the parent).
+  // closes tabs under the path (finders retarget to the parent). A store
+  // subscription for the same reason as the disk-change one above.
   let lastFsMutationSeq = 0;
-  $effect(() => {
-    const m = $lastFsMutation;
-    untrack(() => {
+  onMount(() =>
+    lastFsMutation.subscribe((m) => {
       if (m === null || m.seq === lastFsMutationSeq) return;
       lastFsMutationSeq = m.seq;
       if (m.kind === "rename") layout = rewriteTabPaths(layout, m.from, m.to);
       else if (m.kind === "delete") layout = pruneDeletedPath(layout, m.path);
-    });
-  });
+    }),
+  );
 
   /** The × on a rail row: only a session doing ACTIVE work (a running command
    *  or an agent mid-turn) gets an inline confirm — an idle/empty shell or a

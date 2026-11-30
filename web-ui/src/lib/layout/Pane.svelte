@@ -368,13 +368,16 @@
   let contentEl = $state<HTMLDivElement | null>(null);
   let tabbarEl = $state<HTMLElement | null>(null);
 
-  // Register this pane's geometry with the dnd hit-tester.
+  // Register this pane's geometry with the dnd hit-tester. The teardown
+  // removes the id it registered: by then `node` may be another pane (this
+  // instance reused for a different split child) or none at all.
   $effect(() => {
+    const id = node.id;
     const root = rootEl;
     const content = contentEl;
     if (root === null || content === null) return;
-    registerPane(node.id, { root, content, tabbar: tabbarEl });
-    return () => unregisterPane(node.id, root);
+    registerPane(id, { root, content, tabbar: tabbarEl });
+    return () => unregisterPane(id, root);
   });
 </script>
 
