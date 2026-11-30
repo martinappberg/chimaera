@@ -24,3 +24,15 @@ export function composerHeightForContent(
   }
   return Math.max(minHeight, Math.min(maxHeight, height));
 }
+
+/** Whether `after` is `before` with characters inserted at one place and
+ *  nothing removed: the only edit that can never shrink the text's height,
+ *  so autosize may skip measuring it. */
+export function isPureInsertion(before: string, after: string): boolean {
+  if (after.length <= before.length) return false;
+  let p = 0;
+  while (p < before.length && before.charCodeAt(p) === after.charCodeAt(p)) p++;
+  let s = 0;
+  while (s < before.length - p && before.charCodeAt(before.length - 1 - s) === after.charCodeAt(after.length - 1 - s)) s++;
+  return p + s === before.length;
+}

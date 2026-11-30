@@ -19,7 +19,7 @@ import { get } from "svelte/store";
 import { registerReferenceSource, type RefSite, type RefTarget } from "../shared/references";
 import { sessionGlyph } from "../shared/SessionGlyph.svelte";
 import { agentReference, mentionableAgents, openAgentFrom, type AgentOption } from "./agentRoster";
-import { tokenSpans, type UploadTokens } from "./uploadTokens";
+import { tokenSpansOnce, type UploadTokens } from "./uploadTokens";
 
 export { agentReference, agentStatus, mentionableAgents, openAgent, setAgentOpener, type AgentOption } from "./agentRoster";
 
@@ -103,7 +103,7 @@ export function collapseAgentMentions(
       let suffix = 0;
       while (
         (tokens.has(short) && tokens.get(short) !== whole) ||
-        tokenSpans(`${context}\n${text}`, new Map([[short, whole]])).length > 0
+        tokenSpansOnce(`${context}\n${text}`, new Map([[short, whole]])).length > 0
       ) {
         short = `@agent:“${name} · ${agent.id}${suffix++ ? ` ${suffix}` : ""}”`;
       }

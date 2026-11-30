@@ -7,6 +7,7 @@
   import { composeAgentPathReference } from "../shared/reference";
   import {
     composerHeightForContent,
+    isPureInsertion,
     type ManualComposerHeight,
   } from "./composerHeight";
   import AttachmentStrip from "./AttachmentStrip.svelte";
@@ -406,15 +407,16 @@
   // grow the box too. A manual resize reserves (or contracts) space without
   // locking the box: further content growth still expands it to the pane cap.
   //
-  // Per keystroke this is one layout and no style write: text added to a
-  // non-empty draft can only grow it, so while it still fits the box keeps
-  // its height, and once it overflows the live field's own scrollHeight is
-  // the content height. The twin measures only what can shrink the content
-  // or change the fit — a deletion, a replacement, a new width, cap or grip
-  // height — and the placeholder's height (an empty draft).
-  let sizedFor: { length: number; chosen: ManualComposerHeight | null; max: number; width: number } | null = null;
+  // Per keystroke this is one layout and no style write: text inserted into
+  // a non-empty draft, with nothing removed, can only grow it, so while it
+  // still fits the box keeps its height, and once it overflows the live
+  // field's own scrollHeight is the content height. The twin measures only
+  // what can shrink the content or change the fit — a deletion, a
+  // replacement (even a longer one: pasting one line over four), a new
+  // width, cap or grip height — and the placeholder's height (an empty draft).
+  let sizedFor: { text: string; chosen: ManualComposerHeight | null; max: number; width: number } | null = null;
   $effect(() => {
-    const length = draft.length;
+    const text = draft;
     const t = el;
     if (t === null) {
       sizedFor = null;
@@ -426,12 +428,12 @@
     const last = sizedFor;
     const grew =
       last !== null &&
-      last.length > 0 &&
-      length > last.length &&
+      last.text.length > 0 &&
       last.chosen === chosen &&
       last.max === max &&
-      last.width === width;
-    sizedFor = { length, chosen, max, width };
+      last.width === width &&
+      isPureInsertion(last.text, text);
+    sizedFor = { text, chosen, max, width };
     let contentHeight: number;
     if (grew) {
       if (t.scrollHeight <= t.clientHeight) return;

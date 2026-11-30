@@ -82,6 +82,13 @@ export function tokenSpans(text: string, tokens: UploadTokens): readonly TokenSp
   return spans;
 }
 
+/** `tokenSpans` for a one-off map (a single short form checked once): left
+ *  out of the cache, where it could only push the draft's own scans out. */
+export function tokenSpansOnce(text: string, tokens: UploadTokens): readonly TokenSpan[] {
+  if (tokens.size === 0 || !mayHoldTokens(text)) return [];
+  return scanSpans(text, tokens);
+}
+
 function scanSpans(text: string, tokens: UploadTokens): TokenSpan[] {
   let hit = compiled.get(tokens);
   if (hit === undefined || hit.size !== tokens.size) {
