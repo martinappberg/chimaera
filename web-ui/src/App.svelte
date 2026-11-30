@@ -344,6 +344,7 @@
   import {
     agentBrowser,
     attachAgentBrowser,
+    agentBrowserEventsUp,
     browserLinks,
     setBrowserLinkLocally,
     setBrowserLinks,
@@ -1502,6 +1503,7 @@
       // every agent page this window served (the daemon failed them).
       onStatus: (up) => {
         if (!up) agentBrowser.socketDown();
+        else agentBrowserEventsUp();
         conn.noteEventsStatus(up);
       },
       onFatal: (message) => {

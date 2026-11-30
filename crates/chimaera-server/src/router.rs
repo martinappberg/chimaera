@@ -540,12 +540,29 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/proxy/{id}/{*path}", axum::routing::any(proxy::data_plane))
         .with_state(state.clone());
 
-    Router::new()
+    let daemon = Router::new()
         .nest("/api/v1", api)
         .merge(ws)
         // The fallback serves embedded UI assets, rescues absolute-path
         // requests from proxied apps (cookie/Referer), and applies the SPA
         // index.html rules — see proxy::fallback.
-        .fallback_service(axum::routing::any(proxy::fallback).with_state(state))
-        .layer(TraceLayer::new_for_http())
+        .fallback_service(axum::routing::any(proxy::fallback).with_state(state.clone()));
+
+    // App origins come first: a request whose Host is `<label>.localhost`
+    // goes to that proxied app and never reaches a daemon route, asset or
+    // rescue (proxy::app_origin). The daemon router is this router's only
+    // service, so the layer sees every request, unmatched methods included.
+    Router::new()
+        .fallback_service(daemon)
+        .layer(middleware::from_fn_with_state(
+            state,
+            proxy::app_origin::route,
+        ))
+        // Spans name the path, never the query: an app origin's enter URL
+        // carries its ticket there.
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+            }),
+        )
 }

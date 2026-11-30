@@ -9,6 +9,8 @@
 import { get, writable, type Readable } from "svelte/store";
 import { nativeViewClose, nativeViewDrive, nativeViewNav, nativeViewPlace, nativeViewShow } from "../net/native";
 import { paneViewsPossible, routeNativeView } from "../shared/paneViewRoute";
+import { appOriginFor, onLoopbackName } from "./appOrigin";
+import { appOriginsKnownToReach, appOriginsReach, forgetAppOriginsReach, shellTakesAppOrigins } from "./appOriginRuntime";
 import type { BrowserClientMessage } from "../net/browserWire";
 import { agentHue } from "../workspace/agentLinks";
 import { dispatch as dispatchWebCall, onWebViewsChanged, webViews } from "../plugins/ui/webCalls";
@@ -105,9 +107,18 @@ function probeDrive(): Promise<void> {
 let helloTimer: ReturnType<typeof setTimeout> | null = null;
 
 function currentHello(): BrowserHello {
+  const appEngine = canDrive && paneViewsPossible();
+  // Pane views on app origins on the same terms as the user's panes: the
+  // shell takes them, this window is on a loopback name, and the view ping
+  // passed (`*.localhost` reaches this daemon, not another process).
+  const appPort =
+    appEngine && shellTakesAppOrigins() && onLoopbackName(location) && appOriginsKnownToReach("view")
+      ? Number(location.port || "80")
+      : undefined;
   return {
     type: "browser_hello",
-    app_engine: canDrive && paneViewsPossible(),
+    app_engine: appEngine,
+    ...(appPort !== undefined ? { app_port: appPort } : {}),
     visible: document.visibilityState === "visible",
     focused: document.hasFocus(),
     width: Math.round(window.innerWidth),
@@ -125,6 +136,29 @@ function reportHello(): void {
   if (sameHello(lastHello, hello)) return;
   lastHello = hello;
   socket?.setHello(hello);
+}
+
+/** Ask whether this window's pane views reach app origins, then say so in
+ *  the hello. The ping answers on any label-shaped name, before any label
+ *  lookup. */
+function probeAppOrigins(): void {
+  const s = socket;
+  const probeOrigin = shellTakesAppOrigins() ? appOriginFor(`a${"0".repeat(24)}`, location) : null;
+  if (probeOrigin === null) return;
+  void appOriginsReach("view", probeOrigin).then(() => {
+    if (s !== null && socket === s) reportHello();
+  });
+}
+
+/**
+ * The events socket is back: the daemon may have restarted, and one that
+ * came back without both loopbacks hands out no app origins. Ask again
+ * before any page (a pane's or an agent's) goes to one.
+ */
+export function agentBrowserEventsUp(): void {
+  forgetAppOriginsReach();
+  reportHello();
+  probeAppOrigins();
 }
 
 function scheduleHello(): void {
@@ -147,6 +181,7 @@ export function attachAgentBrowser(s: AgentBrowserSocket, handover: (h: Handover
   void probeDrive().then(() => {
     if (socket === s) reportHello();
   });
+  probeAppOrigins();
   const onResize = (): void => {
     agentBrowser.relayout();
     scheduleHello();

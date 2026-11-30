@@ -38,7 +38,10 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
 - **What & when.** Connect to (and stand up a daemon on) a remote host, then open a tunnelled
   window onto it.
 - **How it's used (CLI).** `chimaera connect <host> [--local-port N] [--binary PATH] [--no-open]
-  [--update-daemon]`. Progress phases (probing / updating / downloading / installing /
+  [--update-daemon]`. The tunnel's local end is the remote port when it is free locally on both
+  `127.0.0.1` and `[::1]`, else a free one; a `--local-port` another process holds on `[::1]` is
+  refused, since the window's browser panes look there first for their app origins
+  ([browser pane](browser-pane.md#app-origins-each-app-on-an-origin-of-its-own)). Progress phases (probing / updating / downloading / installing /
   starting / tunneling) stream to the UI. In the native app, **Add machine** on the home screen does
   the same and lists that host's workspaces inline.
 - **Where it lives.** `chimaera-remote/src/lib.rs` (`connect`, `resolve_daemon`, `Tunnel`,

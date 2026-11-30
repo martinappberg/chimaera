@@ -285,6 +285,7 @@
       "page": "docs/features/browser-pane.md",
       "paths": [
         "crates/chimaera-server/src/proxy.rs",
+        "crates/chimaera-server/src/proxy/**",
         "crates/chimaera-server/src/browser_open.rs",
         "web-ui/src/lib/browser/**",
         "web-ui/src/lib/terminal/urlLinks.ts"

@@ -678,6 +678,40 @@ pub(super) fn daemon_navigation_allowed(app: &AppHandle, label: &str, url: &taur
     daemon_origin_matches(port, url)
 }
 
+/// Whether `url` is an app origin of window `label`'s daemon: a proxied
+/// app on `http://<label>.localhost:<that daemon's port>` (the daemon's
+/// `proxy::app_origin`). Pane views and the browser pane's frame load these;
+/// the window's own page never does, and no IPC is ever granted to one
+/// (`authorize_daemon_origin` names `127.0.0.1` only).
+pub(super) fn app_navigation_allowed(app: &AppHandle, label: &str, url: &tauri::Url) -> bool {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return false;
+    };
+    let port = lock(&shell.allowed_daemon_ports).get(label).copied();
+    app_origin_matches(port, url)
+}
+
+/// `http://a<24 hex>.localhost:<port>/…`, nothing else: no userinfo, no other
+/// scheme or port, no deeper or shallower name.
+pub(super) fn app_origin_matches(port: Option<u16>, url: &tauri::Url) -> bool {
+    let label_ok = |label: &str| {
+        label.len() == 25
+            && label.starts_with('a')
+            && label[1..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && port.is_some()
+        && url.port() == port
+        && url
+            .host_str()
+            .and_then(|h| h.strip_suffix(".localhost"))
+            .is_some_and(label_ok)
+}
+
 fn daemon_origin_matches(port: Option<u16>, url: &tauri::Url) -> bool {
     url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
@@ -1628,7 +1662,50 @@ pub fn run() {
 mod origin_tests {
     use std::collections::HashMap;
 
-    use super::{daemon_origin_matches, is_srcdoc_frame, legacy_host_detail_label, WindowScope};
+    use super::{
+        app_origin_matches, daemon_origin_matches, is_srcdoc_frame, legacy_host_detail_label,
+        WindowScope,
+    };
+
+    #[test]
+    fn app_origins_are_exactly_a_label_on_the_window_port() {
+        let label = "a0123456789abcdef01234567";
+        for allowed in [
+            format!("http://{label}.localhost:43123/"),
+            format!("http://{label}.localhost:43123/.chimaera/enter?t=p-x&to=%2F"),
+            format!("http://{}.LOCALHOST:43123/lab", label.to_uppercase()),
+        ] {
+            assert!(
+                app_origin_matches(Some(43123), &allowed.parse().unwrap()),
+                "{allowed}"
+            );
+        }
+        for rejected in [
+            format!("http://{label}.localhost:43124/"),
+            format!("http://{label}.localhost/"),
+            format!("https://{label}.localhost:43123/"),
+            format!("http://user@{label}.localhost:43123/"),
+            format!("http://x.{label}.localhost:43123/"),
+            format!("http://{label}.localhost.example.com:43123/"),
+            "http://a0123.localhost:43123/".to_string(),
+            "http://localhost:43123/".to_string(),
+            "http://127.0.0.1:43123/".to_string(),
+        ] {
+            assert!(
+                !app_origin_matches(Some(43123), &rejected.parse().unwrap()),
+                "{rejected}"
+            );
+        }
+        let allowed: tauri::Url = format!("http://{label}.localhost:43123/").parse().unwrap();
+        assert!(
+            !app_origin_matches(None, &allowed),
+            "a window with no daemon port"
+        );
+        assert!(
+            !daemon_origin_matches(Some(43123), &allowed),
+            "an app origin is never the window's own"
+        );
+    }
 
     #[test]
     fn srcdoc_frames_pass_and_nothing_else_under_about() {

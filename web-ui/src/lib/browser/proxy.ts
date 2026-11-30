@@ -13,8 +13,13 @@ import { proxyableUrl } from "../shared/urlOpen";
 
 export interface ProxySession {
   id: string;
-  /** Iframe base: `/proxy/{id}` (append the app-internal path). */
+  /** Path mode's base: `/proxy/{id}` (append the app-internal path). */
   base: string;
+  /** The target's app-origin label (`appOrigin.ts`), when the daemon gave one. */
+  label?: string;
+  /** The app's own origin when this pane uses it (`withAppOrigin`), else
+   *  null: path mode. */
+  origin: string | null;
 }
 
 /** Thrown when the daemon wants an explicit user confirmation for a target
@@ -29,14 +34,34 @@ export class ConfirmRequired extends Error {
 /** The target a proxy session forwards to (`GET /api/v1/proxy` lists every
  *  live one), or null when it is unknown (expired, another daemon). */
 export async function proxyTarget(id: string): Promise<{ host: string; port: number } | null> {
+  const found = await findProxy((p) => p.id === id);
+  return found === null ? null : { host: found.host, port: found.port };
+}
+
+/** The live proxy session an app-origin label names, and its target. */
+export async function proxyByLabel(
+  label: string,
+): Promise<{ id: string; host: string; port: number } | null> {
+  return findProxy((p) => p.label === label);
+}
+
+async function findProxy(
+  match: (p: Record<string, unknown>) => boolean,
+): Promise<{ id: string; host: string; port: number } | null> {
   try {
     const res = await api("/proxy", { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
     const body = (await res.json()) as { proxies?: unknown };
     if (!Array.isArray(body.proxies)) return null;
     for (const p of body.proxies as Record<string, unknown>[]) {
-      if (p?.id === id && typeof p.host === "string" && typeof p.port === "number") {
-        return { host: p.host, port: p.port };
+      if (
+        p !== null &&
+        match(p) &&
+        typeof p.id === "string" &&
+        typeof p.host === "string" &&
+        typeof p.port === "number"
+      ) {
+        return { id: p.id, host: p.host, port: p.port };
       }
     }
     return null;
@@ -72,7 +97,12 @@ export async function mintProxy(
       typeof record.error === "string" ? record.error : `proxy mint failed (${res.status})`,
     );
   }
-  return { id: record.id, base: `/proxy/${record.id}` };
+  return {
+    id: record.id,
+    base: `/proxy/${record.id}`,
+    ...(typeof record.label === "string" ? { label: record.label } : {}),
+    origin: null,
+  };
 }
 
 export interface ProxyHealth {
@@ -82,6 +112,9 @@ export interface ProxyHealth {
   /** "expired" | "unreachable" when not. */
   error?: string;
   detail?: string;
+  /** The path (+ query) of the last page the app's own origin served: where
+   *  a frame there is, which the pane can't read across origins. */
+  document?: string | null;
 }
 
 /** Dial the target through the daemon and report — doubles as the mounted

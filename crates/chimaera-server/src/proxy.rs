@@ -5,7 +5,18 @@
 //! Why it exists: the daemon already runs on the host that owns the work, so a
 //! proxy route on the daemon makes `localhost:8888` on a login node reachable
 //! through the existing tunnel with zero extra plumbing — remote-transparent
-//! by construction. The web UI's browser pane iframes `/proxy/{id}/…`.
+//! by construction.
+//!
+//! Two ways a page reaches its app:
+//! - **App origins** (`app_origin`): each target has an origin of its own on
+//!   the daemon's port, `http://<label>.localhost:<port>`, routed by the Host
+//!   header before any daemon route. The app owns every path there (its own
+//!   `/api/v1` and `/ws/` included), and its page is cross-origin to the
+//!   workbench, so it can't reach the workbench's DOM or token.
+//! - **Path mode**: `/proxy/{id}/…` on the workbench's own origin, with the
+//!   absolute-path rescue in [`fallback`]. The fallback for clients where
+//!   `*.localhost` doesn't reach the daemon (a workbench reached by another
+//!   name, an app build without app origins).
 //!
 //! Security model (never an open relay):
 //! - Minting a proxy session requires the bearer token; the data plane is
@@ -44,6 +55,8 @@ use tokio::net::TcpStream;
 
 use crate::{assets, AppState};
 
+pub(crate) mod app_origin;
+
 /// Hard cap on live proxy sessions (each is one target the user opened).
 const MAX_PROXIES: usize = 32;
 /// A session unused this long is swept (mounted panes ping /health, so this
@@ -69,6 +82,16 @@ const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// prefix and still be routed: the SPA fallback rescues unknown paths that
 /// carry it. HttpOnly — the workbench JS never needs it.
 const RESCUE_COOKIE: &str = "chimaera_proxy";
+/// The cookie that carries an app origin's ticket (set by its enter
+/// redirect, `app_origin`). Never forwarded upstream.
+const APP_COOKIE: &str = "chimaera_app";
+/// The cookie an app origin's ping sets to learn whether this client keeps a
+/// partitioned cookie in a frame. Never forwarded upstream.
+const PROBE_COOKIE: &str = "chimaera_probe";
+/// The file under the data dir holding the key app labels are derived from.
+const LABEL_KEY_FILE: &str = "proxy-label-key";
+/// The longest remembered document path an app origin reports to its pane.
+const DOCUMENT_MAX: usize = 2048;
 /// Recursion guard: a request that already went through this proxy once is
 /// never proxied again (a target that loops back to the daemon).
 const LOOP_GUARD: &str = "x-chimaera-proxied";
@@ -87,6 +110,12 @@ enum Route {
 struct ProxyEntry {
     host: String,
     port: u16,
+    /// The target's app-origin label ([`label_for`]): stable for this
+    /// target on this daemon, not a secret.
+    label: String,
+    /// The path (+ query) of the last document an app origin served, so a
+    /// pane that can't read its cross-origin frame still knows where it is.
+    last_document: Option<String>,
     last_used: Instant,
     /// Where the target sits relative to the daemon, snapshotted at mint. Drives
     /// both the relay gate (only compute nodes ssh-hop) and revalidation.
@@ -108,9 +137,37 @@ struct ProxyEntry {
 pub(crate) struct ProxyStore {
     entries: HashMap<String, ProxyEntry>,
     tunnels: Arc<AtomicUsize>,
+    /// What app labels are derived from: the data dir's key mixed with this
+    /// host's name, so a target's origin (and with it the app's own cookies
+    /// and storage) survives a restart, and two daemons never share one, not
+    /// even two hosts over one shared home.
+    label_key: [u8; 32],
+    /// Whether this daemon hands out app origins: it holds its port on both
+    /// loopbacks (or the host has no IPv6 one), so no other process can
+    /// answer `<label>.localhost:<port>`. Off until `lifecycle` binds.
+    app_origins: bool,
 }
 
 impl ProxyStore {
+    /// The store for a daemon on `hostname` whose state lives in `data_dir`
+    /// (reads, or creates, the label key there).
+    pub(crate) fn new(data_dir: &std::path::Path, hostname: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut input = load_label_key(data_dir).to_vec();
+        input.extend_from_slice(hostname.as_bytes());
+        ProxyStore {
+            label_key: Sha256::digest(&input).into(),
+            ..ProxyStore::default()
+        }
+    }
+
+    /// Turn app origins on (`lifecycle`, once both loopback listeners are
+    /// held) or off. Off, no label leaves the daemon and the ping refuses,
+    /// so every window stays in path mode.
+    pub(crate) fn set_app_origins(&mut self, on: bool) {
+        self.app_origins = on;
+    }
+
     /// Purge idle entries, returning their relay children for the caller to
     /// kill OUTSIDE the store lock.
     fn purge(&mut self) -> Vec<tokio::process::Child> {
@@ -131,6 +188,67 @@ impl ProxyStore {
         }
         children
     }
+}
+
+/// The label key in `data_dir`, created (0600, atomically) on first use. A
+/// key that can't be saved still serves this run; labels then change at the
+/// next start, which costs the apps their stored state, nothing more.
+fn load_label_key(data_dir: &std::path::Path) -> [u8; 32] {
+    let path = data_dir.join(LABEL_KEY_FILE);
+    if let Some(key) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| parse_key(text.trim()))
+    {
+        return key;
+    }
+    let hex = chimaera_core::generate_token();
+    let key = parse_key(&hex).unwrap_or([0u8; 32]);
+    let saved = std::fs::create_dir_all(data_dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| chimaera_core::atomic_write_private(&path, hex.as_bytes()));
+    if let Err(err) = saved {
+        tracing::warn!(%err, "could not save the proxy label key; app origins change at the next start");
+    }
+    key
+}
+
+/// 64 hex characters as 32 bytes.
+fn parse_key(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+/// A target's app-origin label: `a` + 24 lowercase hex characters of a
+/// keyed hash of `host:port`. One DNS label, stable for the target on this
+/// daemon. Not a secret: the ticket is what authorizes (`app_origin`).
+fn label_for(key: &[u8; 32], host: &str, port: u16) -> String {
+    use sha2::{Digest, Sha256};
+    let mut input = Vec::with_capacity(32 + host.len() + 6);
+    input.extend_from_slice(key);
+    input.extend_from_slice(host.as_bytes());
+    input.extend_from_slice(format!(":{port}").as_bytes());
+    let digest = Sha256::digest(&input);
+    let mut label = String::with_capacity(25);
+    label.push('a');
+    for byte in &digest[..12] {
+        label.push_str(&format!("{byte:02x}"));
+    }
+    label
+}
+
+/// Whether `s` has the shape [`label_for`] produces.
+pub(crate) fn is_app_label(s: &str) -> bool {
+    s.len() == 25
+        && s.starts_with('a')
+        && s[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// SIGKILL + reap a relay child off the caller's path.
@@ -420,8 +538,51 @@ pub(crate) async fn create_proxy(
 
     let id = mint_entry(&state, &host, req.port, class);
     tracing::info!(%id, %host, port = req.port, "proxy session minted");
-    Json(json!({"id": id, "host": host, "port": req.port, "url": format!("/proxy/{id}/")}))
-        .into_response()
+    // `url` is path mode's; `label`, when app origins are on, names the app's
+    // own origin, `http://<label>.localhost:<the port this window reaches the
+    // daemon on>`.
+    let mut body = json!({
+        "id": id,
+        "host": host,
+        "port": req.port,
+        "url": format!("/proxy/{id}/"),
+    });
+    if let Some(label) = label_of(&state, &id) {
+        body["label"] = json!(label);
+    }
+    Json(body).into_response()
+}
+
+/// The app-origin label of a live proxy id, when app origins are on.
+pub(crate) fn label_of(state: &AppState, id: &str) -> Option<String> {
+    let store = crate::lock(&state.proxies);
+    if !store.app_origins {
+        return None;
+    }
+    store.entries.get(id).map(|e| e.label.clone())
+}
+
+/// Whether this daemon hands out app origins ([`ProxyStore::set_app_origins`]).
+pub(crate) fn app_origins_on(state: &AppState) -> bool {
+    crate::lock(&state.proxies).app_origins
+}
+
+/// The live proxy id an app-origin label names, and its target.
+pub(crate) fn by_label(state: &AppState, label: &str) -> Option<(String, String, u16)> {
+    crate::lock(&state.proxies)
+        .entries
+        .iter()
+        .find(|(_, e)| e.label == label)
+        .map(|(id, e)| (id.clone(), e.host.clone(), e.port))
+}
+
+/// Remember the document an app origin is about to serve (bounded; a longer
+/// one is forgotten rather than cut).
+fn note_document(state: &AppState, id: &str, path_and_query: &str) {
+    if let Some(e) = crate::lock(&state.proxies).entries.get_mut(id) {
+        e.last_document =
+            (path_and_query.len() <= DOCUMENT_MAX).then(|| path_and_query.to_string());
+    }
 }
 
 /// Mint (or refresh) the entry for an allowlisted target, without the HTTP
@@ -491,11 +652,14 @@ fn mint_entry(state: &AppState, host: &str, port: u16, class: HostClass) -> Stri
                 }
             }
             let id = format!("p-{}", &chimaera_core::generate_token()[..32]);
+            let label = label_for(&store.label_key, host, port);
             store.entries.insert(
                 id.clone(),
                 ProxyEntry {
                     host: host.to_string(),
                     port,
+                    label,
+                    last_document: None,
                     last_used: Instant::now(),
                     class,
                     revalidated_at: Instant::now(),
@@ -524,6 +688,7 @@ pub(crate) async fn list_proxies(State(state): State<Arc<AppState>>) -> Response
                 "id": id,
                 "host": e.host,
                 "port": e.port,
+                "label": e.label,
                 "idle_secs": e.last_used.elapsed().as_secs(),
                 "via": e.route.map(|r| match r { Route::Direct => "direct", Route::Relay(_) => "relay" }),
             })
@@ -556,9 +721,16 @@ pub(crate) async fn proxy_health(
     match dial(&state, &id).await {
         Ok((stream, route)) => {
             drop(stream);
+            // Where the app's page is, for a pane whose frame is on the app's
+            // own origin (cross-origin: it can't read the location itself).
+            let document = crate::lock(&state.proxies)
+                .entries
+                .get(&id)
+                .and_then(|e| e.last_document.clone());
             Json(json!({
                 "ok": true,
                 "via": match route { Route::Direct => "direct", Route::Relay(_) => "relay" },
+                "document": document,
             }))
             .into_response()
         }
@@ -972,9 +1144,10 @@ fn referer_rescue_id(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Strip our own rescue cookie from what goes upstream; every other cookie
-/// (the app's _xsrf, session cookies) passes through.
-fn strip_rescue_cookie(headers: &mut HeaderMap) {
+/// Strip our own cookies (the rescue cookie, an app origin's ticket and its
+/// probe) from what goes upstream; every other cookie (the app's _xsrf,
+/// session cookies) passes through.
+fn strip_own_cookies(headers: &mut HeaderMap) {
     let kept: Vec<HeaderValue> = headers
         .get_all(header::COOKIE)
         .iter()
@@ -984,8 +1157,9 @@ fn strip_rescue_cookie(headers: &mut HeaderMap) {
                 .split(';')
                 .map(str::trim)
                 .filter(|p| {
-                    p.split_once('=')
-                        .is_none_or(|(k, _)| k.trim() != RESCUE_COOKIE)
+                    p.split_once('=').is_none_or(|(k, _)| {
+                        !matches!(k.trim(), RESCUE_COOKIE | APP_COOKIE | PROBE_COOKIE)
+                    })
                 })
                 .collect();
             if kept.is_empty() {
@@ -1136,7 +1310,27 @@ pub(crate) async fn data_plane(State(state): State<Arc<AppState>>, req: Request)
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    forward(state, id, format!("{upstream_path}{query}"), true, req).await
+    forward(
+        state,
+        id,
+        format!("{upstream_path}{query}"),
+        Mode::Path,
+        req,
+    )
+    .await
+}
+
+/// How a request reached the forwarder, which decides the response fixups.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mode {
+    /// `/proxy/{id}/…`: redirects re-prefixed, documents claim the rescue
+    /// cookie.
+    Path,
+    /// A root-form path rescued by [`fallback`]: forwarded as is.
+    Rescue,
+    /// The app's own origin (`app_origin`). `frame_port` is the port the
+    /// browser reached the daemon on (the workbench's, which may frame it).
+    Origin { frame_port: Option<u16> },
 }
 
 /// The router fallback: embedded UI assets first, then the proxy rescue for
@@ -1204,7 +1398,7 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
                 .path_and_query()
                 .map(|pq| pq.to_string())
                 .unwrap_or(path.clone());
-            return forward(state, id, pq, false, req).await;
+            return forward(state, id, pq, Mode::Rescue, req).await;
         }
     }
 
@@ -1229,14 +1423,14 @@ pub(crate) async fn fallback(State(state): State<Arc<AppState>>, req: Request) -
 /// app's, its redirects and errors, and the proxy's own failure pages — leaves
 /// through the referrer floor; a 101 is relayed verbatim (nothing navigates
 /// from it).
-async fn forward(
+pub(crate) async fn forward(
     state: Arc<AppState>,
     id: String,
     upstream_pq: String,
-    prefixed: bool,
+    mode: Mode,
     req: Request,
 ) -> Response {
-    let mut resp = forward_inner(state, id, upstream_pq, prefixed, req).await;
+    let mut resp = forward_inner(state, id, upstream_pq, mode, req).await;
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         floor_referrer_policy(resp.headers_mut());
     }
@@ -1247,7 +1441,7 @@ async fn forward_inner(
     state: Arc<AppState>,
     id: String,
     upstream_pq: String,
-    prefixed: bool,
+    mode: Mode,
     req: Request,
 ) -> Response {
     if req.method() == Method::CONNECT {
@@ -1317,7 +1511,7 @@ async fn forward_inner(
     let client_upgrade = parts.extensions.remove::<OnUpgrade>();
     let upgrading = wants_upgrade(&parts.headers);
     let upgrade_proto = strip_hop_by_hop(&mut parts.headers);
-    strip_rescue_cookie(&mut parts.headers);
+    strip_own_cookies(&mut parts.headers);
 
     let up_host = upstream_host(&host, route);
     let authority = format!("{up_host}:{port}");
@@ -1456,7 +1650,10 @@ async fn forward_inner(
     // Plain response: stream it back, with header-level fixups only.
     let (mut rparts, rbody) = resp.into_parts();
     strip_hop_by_hop(&mut rparts.headers);
-    if prefixed {
+    if let Mode::Origin { frame_port } = mode {
+        app_origin::fix_response_headers(&mut rparts.headers, &up_host, port, frame_port);
+    }
+    if mode == Mode::Path {
         if let Some(loc) = rparts
             .headers
             .get(header::LOCATION)
@@ -1473,7 +1670,7 @@ async fn forward_inner(
     }
     // Documents claim the rescue cookie: from here on, this app owns the
     // origin's unknown-path fallback (until another pane navigates).
-    if prefixed && is_doc_navigation(&parts.headers) {
+    if mode == Mode::Path && is_doc_navigation(&parts.headers) {
         if let Ok(v) = HeaderValue::from_str(&format!(
             "{RESCUE_COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict"
         )) {
@@ -1675,13 +1872,15 @@ mod tests {
     }
 
     #[test]
-    fn rescue_cookie_stripped_others_kept() {
+    fn own_cookies_stripped_others_kept() {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("chimaera_proxy=p-abc; _xsrf=tok; theme=dark"),
+            HeaderValue::from_static(
+                "chimaera_proxy=p-abc; _xsrf=tok; chimaera_app=p-x; theme=dark; chimaera_probe=1",
+            ),
         );
-        strip_rescue_cookie(&mut h);
+        strip_own_cookies(&mut h);
         assert_eq!(
             h.get(header::COOKIE).and_then(|v| v.to_str().ok()),
             Some("_xsrf=tok; theme=dark")
@@ -1691,7 +1890,7 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("chimaera_proxy=p-abc"),
         );
-        strip_rescue_cookie(&mut h);
+        strip_own_cookies(&mut h);
         assert!(h.get(header::COOKIE).is_none());
     }
 

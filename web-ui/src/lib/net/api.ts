@@ -18,6 +18,9 @@ const CWS_KEY = "chimaera.cws";
 const DETACHED_KEY = "chimaera.dt";
 /** A terminal-only window's session (`term=`): the page shows just it. */
 const TERM_KEY = "chimaera.term";
+/** Set (`ao=1` in the hash) by a native shell whose pane views and frame
+ *  guard take app origins (`browser/appOrigin.ts`). */
+const APP_ORIGINS_KEY = "chimaera.appOrigins";
 
 /**
  * Read the access token, workspace id, host label, and window id from the
@@ -43,6 +46,7 @@ function initFromHash(): string | null {
   const nodeFromHash = params.get("node");
   const cwsFromHash = params.get("cws");
   const termFromHash = params.get("term");
+  if (params.get("ao") === "1") sessionStorage.setItem(APP_ORIGINS_KEY, "1");
   // A file the shell asks this window to show once (a cluster file peek).
   // Held in memory only, never sessionStorage: a reload must not reopen it.
   const openFromHash = params.get("open");
@@ -124,6 +128,12 @@ function initFromHash(): string | null {
     history.replaceState(null, "", location.pathname + location.search);
   }
   return tokenFromHash ?? sessionStorage.getItem(TOKEN_KEY);
+}
+
+/** Whether the native shell this window runs in said it takes app origins
+ *  (`ao=1`). Meaningless in a plain browser, where nothing guards frames. */
+export function shellSaidAppOrigins(): boolean {
+  return sessionStorage.getItem(APP_ORIGINS_KEY) === "1";
 }
 
 /** Set by `initFromHash` before `token` (declared first so the hoisted
