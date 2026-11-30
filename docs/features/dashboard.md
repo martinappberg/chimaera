@@ -91,8 +91,10 @@ The landing surface of a workspace. It gathers what the workspace already record
 - **What & when.** The results agents put in front of the user, as a grid of up to nine tiles
   (`outputs.ts` `OUTPUTS_GRID_MAX`): the files a turn's answer embedded inline, with their captions
   (`evidence.shown` on each Timeline episode; [timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)),
-  whenever the file was written (a figure a command made, or one from an earlier turn) — still only
-  a viewable file under the workspace or the chat's folder, outside hidden folders and `node_modules`,
+  whenever a file under the workspace root was written (a figure a command made, or one from an
+  earlier turn; one reached only through the chat's folder outside the root must have been written
+  that turn) — still only a viewable file under the workspace or the chat's folder, outside hidden
+  folders and `node_modules`, confirmed on disk (an embed no edit tool wrote waits for that check),
   and the one an agent may highlight (`highlight_result`, below). A file a turn merely wrote or
   edited (`evidence.outputs` without being shown) is not a tile: a chat that edits the project's
   docs or code puts nothing here. Nobody has to choose a tile.

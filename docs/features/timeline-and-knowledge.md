@@ -104,13 +104,14 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     two bases that holds it, so a worktree's own `figs/a.png` counts and its `.venv/x.png` does
     not, while the root's own `.claude/…` stays out for a chat at the root. The plugin output cache
     and an agent CLI's `tool-results` never count. A mention must also have been modified inside
-    the turn (± 3 s, the "Written this turn" rule), unless the final answer embedded it: embedding
-    is the agent's choice to show a file, whenever it was written. A path under the root is stored
+    the turn (± 3 s, the "Written this turn" rule), unless the final answer embedded it under the
+    workspace root: embedding is the agent's choice to show a file, whenever it was written (an
+    embed reached only through the chat's folder outside the root keeps the rule). A path under the root is stored
     workspace-relative, any other path absolute, as `evidence.files` is; the client makes both
     absolute with `evidencePath` (`workspace/timeline.svelte.ts`). The check is one stat batch per
     workspace at a time on the blocking pool, within 5 s; without a batch (catching up, no start
-    stamp, past the budget, or the previous batch still out) only the answer's embeds and the edit
-    files count, checked by path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
+    stamp, past the budget, or the previous batch still out) only the edit files count (an embed
+    only when an edit tool wrote it), checked by path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
     absent when empty.
   - **Shown** (`evidence.shown`, `[{path, caption?}]`; `episodes.rs` `prose_embeds`, `shown_of`):
     the outputs the turn's final answer embedded inline, in embed order, each `path` one of
