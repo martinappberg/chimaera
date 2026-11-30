@@ -2649,7 +2649,7 @@ pub(crate) async fn install_requirement(
     // Keep completion out of the untrusted PTY stream. The runtime directory
     // is private and the random, exclusively created marker is one byte at most.
     let (completion, prelude) = match tokio::task::spawn_blocking(move || {
-        let path = chimaera_core::runtime_dir().join(format!(
+        let path = prepare_state.runtime_dir().join(format!(
             "plugin-install-{}",
             chimaera_core::generate_token()
         ));

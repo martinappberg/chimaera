@@ -407,7 +407,7 @@ pub(crate) fn materialize_prelude(
     let text = crate::lock(&state.env_preludes)
         .data
         .effective(startup, workspace_id, launch);
-    write_prelude(&format!("{session_id}.sh"), &text)
+    write_prelude(&state.runtime_dir(), &format!("{session_id}.sh"), &text)
 }
 
 /// [`materialize_prelude`] for an agent probe (`agent_probe`): the startup
@@ -422,7 +422,7 @@ pub(crate) fn materialize_probe_prelude(
 ) -> Option<PathBuf> {
     let text = probe_prelude_text(state, workspace_id);
     let name = format!("probe-{}.sh", chimaera_core::generate_token());
-    write_prelude(&name, &text)
+    write_prelude(&state.runtime_dir(), &name, &text)
 }
 
 /// The text [`materialize_probe_prelude`] would write: what a probe's
@@ -435,11 +435,11 @@ pub(crate) fn probe_prelude_text(state: &AppState, workspace_id: Option<&str>) -
         .compose(startup.as_deref(), workspace_id, None)
 }
 
-fn write_prelude(file_name: &str, text: &str) -> Option<PathBuf> {
+fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }
-    let dir = chimaera_core::runtime_dir().join("preludes");
+    let dir = runtime.join("preludes");
     if let Err(err) = std::fs::create_dir_all(&dir) {
         tracing::warn!(%err, "cannot create prelude dir; spawning without the prelude");
         return None;
@@ -455,10 +455,8 @@ fn write_prelude(file_name: &str, text: &str) -> Option<PathBuf> {
 }
 
 /// Best-effort removal of a session's prelude file (session teardown).
-pub(crate) fn remove_prelude_file(session_id: &str) {
-    let path = chimaera_core::runtime_dir()
-        .join("preludes")
-        .join(format!("{session_id}.sh"));
+pub(crate) fn remove_prelude_file(runtime: &Path, session_id: &str) {
+    let path = runtime.join("preludes").join(format!("{session_id}.sh"));
     remove_prelude_path(&path);
 }
 

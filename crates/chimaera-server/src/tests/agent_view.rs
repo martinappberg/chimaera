@@ -164,7 +164,9 @@ async fn worker_mcp_view_is_unchanged() {
 
 #[test]
 fn worker_generated_settings_and_codex_argv_are_unchanged() {
+    let runtime = test_dir("run");
     let path = crate::agents::write_settings(
+        &runtime,
         "s-agentview",
         "KEY",
         4242,
@@ -177,7 +179,6 @@ fn worker_generated_settings_and_codex_argv_are_unchanged() {
     .expect("write settings");
     let body = std::fs::read_to_string(&path).unwrap();
     // Normalize the per-host bits (the runtime dir) so the fixture is portable.
-    let runtime = chimaera_core::runtime_dir();
     let body = body.replace(&runtime.to_string_lossy().to_string(), "<RUNTIME>");
     check("worker_settings.json", &body);
     let _ = std::fs::remove_file(path);

@@ -144,7 +144,9 @@ pane and no HPC access; a SessionStart hook installs the web-UI deps and builds
   `std::env::temp_dir().join(…)`: the path is removed when the test ends, pass
   or panic. `CHIMAERA_TEST_KEEP_TMP=1` keeps them to inspect a failure. A test
   that points a process-wide variable (`HOME`, `CHIMAERA_HOME`) at such a path
-  puts it back before the test ends.
+  puts it back before the test ends. Nor in the developer's runtime dir: daemon
+  code reaches it through `state.runtime_dir()`, which a test's state keeps
+  under its own data dir.
 - **Comments state constraints and *why*, not narration.** `cargo +1.99.1 fmt` and
   `clippy -D warnings` must pass clean.
 - Area-specific constraints live in `.claude/rules/*.md`; read every rule whose
