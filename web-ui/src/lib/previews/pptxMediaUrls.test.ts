@@ -118,6 +118,35 @@ describe("a viewer's media blob URLs", () => {
     expect(revoked).toEqual(["blob:2", kept]);
   });
 
+  it("hands another version in use the URLs of shared pictures, keeping its own", () => {
+    const { urls, revoked, mint } = setup(100 * MB);
+    const to = new MediaUrls(() => 4 * MB, 100 * MB, (u) => revoked.push(u));
+    const shown = (u: MediaUrls, key: string) => {
+      const d = u.user();
+      const url = show(d.cache, key, mint);
+      d.release();
+      return url;
+    };
+    const same = shown(urls, "ppt/media/same.jpg");
+    shown(urls, "ppt/media/changed.jpg");
+    shown(urls, "ppt/media/both.jpg");
+    // The other version drew one of the shared pictures already, and holds it.
+    const drawing = to.user();
+    const own = show(drawing.cache, "ppt/media/both.jpg", mint);
+    urls.handTo(to, (k) => !k.includes("changed"));
+    expect(revoked).toEqual(["blob:2", "blob:3"]);
+    expect(urls.size).toBe(0);
+    expect(urls.bytes).toBe(0);
+    expect(to.size).toBe(2);
+    expect(to.bytes).toBe(8 * MB);
+    // A draw there finds the handed URL; the one it had stays its own.
+    expect(shown(to, "ppt/media/same.jpg")).toBe(same);
+    expect(shown(to, "ppt/media/both.jpg")).toBe(own);
+    drawing.release();
+    to.revokeAll();
+    expect(revoked.slice(2).sort()).toEqual([same, own].sort());
+  });
+
   it("forgets a URL the renderer revoked itself", () => {
     const { urls, mint } = setup(100 * MB);
     const u = urls.user();

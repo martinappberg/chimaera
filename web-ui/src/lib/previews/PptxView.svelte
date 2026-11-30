@@ -52,7 +52,7 @@
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { FileChangedError, RawReadError, TooLargeError } from "./rawBytes";
-  import { carryMedia, inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, mediaUnchanged, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { carryMedia, fastLink, inBackground, isOwnerFile, loadNotes, materializeSlide, mediaBytes, mediaUnchanged, readDeckAt, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
   import { MediaUrls } from "./pptxMediaUrls";
   import { ZipLimitError } from "./rangeZip";
   import { showPosition, showReach } from "./slideShow";
@@ -279,11 +279,23 @@
     return new Error("this file couldn't be read as a PowerPoint deck (legacy .ppt files aren't supported)");
   }
 
+  /** How long an open waits for the file store's own size probe, already
+   *  in flight: on a fast link it answers in a few ms, and the size makes a
+   *  small deck one read instead of two (`openPackageAt`). */
+  const SIZE_WAIT_MS = 100;
+
+  /** The file's size, when it can save a read: only a fast link uses it. */
+  async function sizeHint(): Promise<number | null> {
+    const entry = untrack(() => file.current);
+    if (entry === null || !fastLink()) return null;
+    return entry.knownSize(SIZE_WAIT_MS);
+  }
+
   async function readDeck(signal: AbortSignal): Promise<Version> {
     const life = new AbortController();
     let d: Deck;
     try {
-      d = await readDeckAt(path, signal, life.signal);
+      d = await readDeckAt(path, signal, life.signal, { sizeHint: await sizeHint() });
     } catch (e) {
       life.abort();
       if (signal.aborted) throw e;

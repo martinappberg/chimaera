@@ -146,6 +146,24 @@ export class MediaUrls {
     return out;
   }
 
+  /**
+   * Hand the URLs `keep` says stand for the same bytes in `to` (another
+   * version of the deck, its own set, which may be in use) over to it, in
+   * the order they were used; a key `to` already has keeps `to`'s URL. The
+   * rest are revoked, and this set is left empty. Call once no draw of this
+   * version is live.
+   */
+  handTo(to: MediaUrls, keep: (key: string) => boolean): void {
+    for (const [key, u] of this.#urls) {
+      if (keep(key) && to.touch(key) === undefined) to.put(key, u.url);
+      else this.#revoke(u.url);
+    }
+    for (const url of this.#orphans.splice(0)) this.#revoke(url);
+    this.#urls.clear();
+    this.#bytes = 0;
+    to.trim();
+  }
+
   /** `key`'s entry, marked most recently used. */
   touch(key: string): Url | undefined {
     const u = this.#urls.get(key);

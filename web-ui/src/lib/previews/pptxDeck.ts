@@ -718,11 +718,17 @@ export interface ReadDeckOptions {
   rttMs?: number | null;
 }
 
+/** Whether the link reads small decks whole (`WHOLE_READ_RTT_MS`), so a
+ *  size hint saves the second read: unknown (`null`) is not fast. */
+export function fastLink(rtt: number | null = linkRttNow()): boolean {
+  return rtt !== null && rtt <= WHOLE_READ_RTT_MS;
+}
+
 /** The package at `path` on the daemon, opened by range (`RawRanges`); a
  *  small one on a fast link read whole (`WHOLE_READ_MAX`). */
 export async function openPackageAt(path: string, signal: AbortSignal, opts: ReadDeckOptions = {}): Promise<RangeZip> {
   const rtt = opts.rttMs === undefined ? linkRttNow() : opts.rttMs;
-  const fast = rtt !== null && rtt <= WHOLE_READ_RTT_MS;
+  const fast = fastLink(rtt);
   const hint = opts.sizeHint ?? null;
   const tailBytes = fast && hint !== null && hint <= WHOLE_READ_MAX ? Math.max(ZIP_TAIL, hint) : ZIP_TAIL;
   // No measure of the link yet (the first seconds after launch, when restored

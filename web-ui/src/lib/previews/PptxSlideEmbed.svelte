@@ -21,6 +21,7 @@
   import { deckHeldBytes, slideIndex, type Deck } from "./pptxDeck";
   import { drawSlide, holdFonts, type DrawnSlide } from "./pptxDraw";
   import { DeckEmbedError, leaseDeck, queueDraw, type HeldDeck } from "./pptxEmbedDecks";
+  import type { MediaUrlUser } from "./pptxMediaUrls";
   import { applyState } from "./pptxPlay";
   import { slidePalette } from "./pptxStage.svelte";
   import { paneVisibility } from "./viewLifecycle.svelte";
@@ -124,7 +125,9 @@
 
   const wanted = $derived(active && close && !parked);
 
-  function show(held: HeldDeck, into: HTMLElement): DrawnSlide | null {
+  /** Draw the slide into `into`, its pictures' URLs taken through `urls`
+   *  (released by the caller when the drawing goes, or at once on null). */
+  function show(held: HeldDeck, into: HTMLElement, urls: MediaUrlUser): DrawnSlide | null {
     const d = held.deck;
     const pres = d.presentation;
     const n = pres.slides.length;
@@ -135,7 +138,7 @@
       return null;
     }
     const tag = at.click !== undefined;
-    const got = drawSlide(pres, i, { mediaUrlCache: held.mediaUrls, tag });
+    const got = drawSlide(pres, i, { mediaUrlCache: urls.cache, tag });
     if (got === null) {
       note = "this slide couldn't be drawn";
       onPlace?.({ slide: i + 1, of: n, click: null });
@@ -182,6 +185,8 @@
     if (!wanted || into === null) return;
     let gone = false;
     let got: DrawnSlide | null = null;
+    /** This drawing's hold on the deck's media URLs (`MediaUrls.user`). */
+    let urls: MediaUrlUser | null = null;
     const lease = leaseDeck(p, v, untrack(() => size));
     let cancelDraw: (() => void) | null = null;
     /** The deck's embedded fonts, held with the lease (`holdFonts`): a slide
@@ -198,11 +203,16 @@
           cancelDraw = null;
           if (gone) return;
           note = null;
+          urls = held.mediaUrls.user();
           try {
-            got = show(held, into);
+            got = show(held, into, urls);
           } catch {
             got = null;
             note = "this slide couldn't be drawn";
+          }
+          if (got === null) {
+            urls.release();
+            urls = null;
           }
         });
       },
@@ -218,6 +228,9 @@
         got.handle.dispose();
         got.handle.element.remove();
       }
+      // After the drawing, before the lease: a deck let go with no drawing
+      // holding a URL hands its pictures to a newer version of the file.
+      urls?.release();
       releaseFonts?.();
       heldDeck = null;
       lease.release();

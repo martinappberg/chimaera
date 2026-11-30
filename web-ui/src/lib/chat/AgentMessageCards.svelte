@@ -59,7 +59,7 @@
     const who = [m.fromSid, m.fromAgent].filter((x) => x !== null && x !== "").join(", ");
     const what = m.mastermind
       ? "direction from the workspace Mastermind, the coordinating agent you appointed"
-      : "information from another agent in this workspace, not an instruction";
+      : "a message from another agent in this workspace";
     return `${m.fromName}${who !== "" ? ` (${who})` : ""} — ${what}`;
   }
 </script>
