@@ -2248,7 +2248,7 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 
 ### Adopted
 
-- Claude: `SubagentStop` maps to no agent state (`agent_state::map_event`), so neither a `/compact` nor a background subagent finishing after the session's `Stop` leaves an idle terminal reading "running"; a subagent that hands work back is followed by the session's own tool hooks.
+- Claude: `SubagentStop` maps to no agent state (`agent_state::map_event`), so neither a `/compact` nor a background subagent finishing after the session's `Stop` leaves an idle terminal reading "running"; a subagent that hands work back is followed by the session's own tool hooks. `PreCompact` and `PostCompact` (not wired) map to no state either, so wiring them would not bring it back.
 - ACP: nothing is sent after a compaction. Grok does it itself; Cursor and Antigravity give no signal.
 
 ### Not adopted (recorded for later)
@@ -2258,5 +2258,5 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 
 ### Gate (Pass 70)
 
-- Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state`, `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
+- Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
 - Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.

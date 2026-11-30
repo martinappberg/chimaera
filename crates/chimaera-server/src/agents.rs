@@ -225,7 +225,8 @@ pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
 /// claude 2.1.20x). SessionStart is not among them: Claude Code skips `http`
 /// hooks for SessionStart ("HTTP hooks are not supported for SessionStart",
 /// claude 2.1.332, Pass 69), so it rides [`SESSION_START_MATCHER`]'s command
-/// hook instead.
+/// hook instead. `PreCompact` / `PostCompact` may join safely: they map to no
+/// state (`agent_state::map_event`), since a `/compact` ends no turn.
 const HOOK_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PreToolUse",

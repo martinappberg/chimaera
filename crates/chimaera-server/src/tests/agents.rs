@@ -587,6 +587,131 @@ async fn ended_session_removes_its_runtime_files() {
     assert!(!lock(&state.agents).contains_key(&id));
 }
 
+/// Wait until every path is gone (removal runs on the blocking pool).
+async fn gone_eventually(paths: &[PathBuf]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while paths.iter().any(|p| p.exists()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left behind: {:?}",
+            paths.iter().filter(|p| p.exists()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A chat switched to the terminal and back keeps its identity, so its
+/// runtime files stay; closing it then removes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_switch_keeps_the_runtime_files() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("switch-files-fake")),
+        Some("9.9.9-fake"),
+    );
+    let ws = make_workspace(&state, "switch-files").await;
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap().to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !state.chat.get(&id).is_some_and(|c| c.alive) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fake handshakes");
+    let runtime = state.runtime_dir();
+    let kept = [
+        agents::settings_path(&runtime, &id),
+        agents::mcp_config_path(&runtime, &id),
+        agents::hook_script_path(&runtime, &id),
+        agents::statusline_header_path(&runtime, &id),
+    ];
+    assert!(kept.iter().all(|p| p.exists()), "written at spawn");
+
+    for ui in ["term", "chat"] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            &format!("/api/v1/sessions/{id}/view"),
+            Some(serde_json::json!({"ui": ui})),
+        )
+        .await;
+        assert!(status.is_success(), "switch to {ui}: {status} {body}");
+        // Past the watcher's polls and the old process's reap.
+        tokio::time::sleep(agents::poll_interval() * 4).await;
+        assert!(
+            lock(&state.agents).contains_key(&id),
+            "still the same session"
+        );
+        assert!(
+            kept.iter().all(|p| p.exists()),
+            "after the switch to {ui}: {:?}",
+            kept.iter().filter(|p| !p.exists()).collect::<Vec<_>>()
+        );
+    }
+
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    gone_eventually(&kept).await;
+}
+
+/// A terminal whose process never starts leaves no runtime files behind:
+/// here its id is already taken (a resurrection reuses ids), so the PTY
+/// spawn fails after the files were written.
+#[tokio::test]
+async fn a_failed_spawn_removes_its_runtime_files() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(sleeping_agent("failed-spawn-bin")),
+        None,
+    );
+    let ws_id = make_workspace(&state, "failed-spawn").await;
+    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
+    let taken = inject_silent_agent(&state, "k");
+    let spec = crate::spawn::SpawnSpec {
+        workspace,
+        id: Some(taken.clone()),
+        name: None,
+        cwd: None,
+        cols: None,
+        rows: None,
+        theme: "dark".to_string(),
+        title_hint: None,
+        prelude: None,
+        kind: crate::spawn::SpawnKind::Agent {
+            kind: agents::AgentKind::Claude,
+            model: None,
+            resume: None,
+        },
+        started_by: crate::history::StartedBy::You,
+    };
+    let failed = crate::spawn::spawn_session(&state, spec).await;
+    assert!(
+        matches!(failed, Err(crate::spawn::SpawnFailure::Internal(_))),
+        "the id is taken"
+    );
+    let runtime = state.runtime_dir();
+    gone_eventually(&agents::session_file_paths(&runtime, &taken)).await;
+    state.sessions.kill(&taken).ok();
+}
+
 #[tokio::test]
 async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     let state = test_state();

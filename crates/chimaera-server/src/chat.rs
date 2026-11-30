@@ -3716,6 +3716,8 @@ pub(crate) async fn spawn_fresh_chat_at(
         Err(err) => {
             crate::lock(&state.agents).remove(&id);
             crate::lock(&state.session_workspaces).remove(&id);
+            // A chat that never started takes its files too.
+            crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
             Err(ChatSpawnFailure::Internal(err))
         }
     }

@@ -784,13 +784,14 @@ pub(crate) fn statusline_usage(payload: &serde_json::Value) -> AgentUsage {
 /// `SubagentStart`) and no `Stop` follows, and a background subagent's may
 /// come after the session's `Stop` (Pass 70), so either would leave an idle
 /// session reading "running". A subagent's stop that hands the session
-/// work back is followed by the session's own tool hooks.
+/// work back is followed by the session's own tool hooks. Nor do
+/// `PreCompact` / `PostCompact`: a `/compact` on an idle session fires both
+/// and no `Stop` (neither is wired in `agents::HOOK_EVENTS` today; this keeps
+/// wiring them from bringing the stuck "running" back).
 pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<AgentState> {
     match event {
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-        | "PostToolBatch" | "SubagentStart" | "PreCompact" | "PostCompact" => {
-            Some(AgentState::Running)
-        }
+        | "PostToolBatch" | "SubagentStart" => Some(AgentState::Running),
         "Notification" => {
             let kind = payload
                 .get("notification_type")
@@ -962,6 +963,12 @@ mod tests {
         });
         assert_eq!(map_event("SubagentStop", &compaction), None);
         assert_eq!(map_event("SubagentStop", &json!({})), None);
+        // `/compact` on an idle session fires both, and no Stop.
+        assert_eq!(map_event("PreCompact", &json!({"trigger": "manual"})), None);
+        assert_eq!(
+            map_event("PostCompact", &json!({"trigger": "manual"})),
+            None
+        );
     }
 
     #[test]
