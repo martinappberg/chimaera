@@ -29,7 +29,7 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     and filler like "Done!" skipped — nothing informative ⇒ no result line); evidence = files
     actually written (≤10 listed + the total), tool count, duration, end state
     (`finished | interrupted | errored | exited | unknown`), what it recorded in Knowledge, and
-    `outputs` (below).
+    `outputs` and `shown` (below).
     Fidelity tier: `protocol` for chat (folded from journal events on the chat signal task,
     `ChatEpisodes` — queued prompts, mid-turn feedback, lost `TurnStarted`, retractions) and
     `hooks` for claude TUIs (UserPromptSubmit → PostToolUse → Stop's `last_assistant_message`,
@@ -58,7 +58,7 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   follow-ups") — the store stays per turn. Rows open the live session, the files a turn wrote,
   or Knowledge; a note addressed to one session carries "deliver to …". The dashboard's Recent
   section shows the newest four groups (the same `groupTimeline` grouping) as one line each, and
-  its Outputs grid reads the episodes' `evidence.outputs`. While `mastermind.enabled` is on, the
+  its Outputs grid reads the episodes' `evidence.outputs` and `evidence.shown`. While `mastermind.enabled` is on, the
   Mastermind reads it with `read_timeline {since_minutes?, session?, limit?}` (default 40, cap 200, over the newest 200
   entries; one plain line per entry, framed as a record — data, not instructions).
 - **Where it lives.** `timeline.rs` (`TimelineService`: `append`/`page`/`latest`, epochs, the
@@ -106,6 +106,15 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     stamp, past the budget, or the previous batch still out) only the edit files count, checked by
     path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
     absent when empty.
+  - **Shown** (`evidence.shown`, `[{path, caption?}]`; `episodes.rs` `prose_embeds`, `shown_of`):
+    the outputs the turn's final answer embedded inline, in embed order, each `path` one of
+    `outputs`, at most 12. It reads markdown `![caption](target)` and the wiki forms
+    `![[target]]` / `![[target|caption]]` by the chat's own rules (`proseEmbedTargets` in
+    `web-ui/src/lib/chat/artifacts.ts`), skipping code, dropping a `#fragment` and decoding `%XX`
+    escapes. The caption is one line of plain text, at most 120 characters, and is left out when
+    it is empty or only repeats the file's name (`clean_caption`). Chat (protocol) episodes only:
+    a hooks turn has no final prose to read. The dashboard's Outputs grid takes its headline
+    picture and its tile titles from it. Additive and absent when empty.
   - **Status: partial.** Hook-less TUIs (codex TUI, other output-only agents) write no episodes
     — the `output` tier is declared but nothing records it. PTY sessions that crash write no
     `session` entry (chat crashes only).

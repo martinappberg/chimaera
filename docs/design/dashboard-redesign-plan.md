@@ -30,8 +30,8 @@ from. One thing is new: agents can leave **open items**.
 3. **No project task list in core.** Running work is each chat's own task list.
    A project-wide list is the knowledge plugin's to-dos, read as written, shown
    only while a knowledge plugin is on.
-4. **Open items are notes, not questions.** One agent tool. The agent keeps
-   working with its pick; agreeing needs no action; disagreeing is a reply in
+4. **Open items are notes, not questions.** One agent tool. An open item waits
+   on the user and carries the agent's recommendation; answering is a reply in
    the chat. No settle buttons: "this is not a control board", "we don't want
    too many moving parts". The list ends with its chat. Permissions and direct
    questions keep today's cards and behavior.
@@ -55,6 +55,33 @@ from. One thing is new: agents can leave **open items**.
     projects in the Pro workflow and a phone app.
 11. **Opt-out, not ask-and-allow.** `agents.openItems.enabled` (default on)
     removes the tool.
+12. **Open items show at the end of the agent's answer.** That is where agents
+    put them anyway, "so we don't interfere with how normal agent interactions
+    work too much". The pinned card stays so that an earlier item is not
+    forgotten while one of them is being discussed.
+13. **A recommendation is not a decision, and nothing pushes agents to
+    settle.** An open item says "Recommended". Items leave the list the way
+    tasks leave a task list: the agent sends the list without one once it is
+    answered (in the user's own words, however they put it) or no longer
+    applies, for instance after a new direction. Such an item simply
+    disappears; the answer that raised it stays in the transcript as the
+    trace. Only a choice the agent says it made itself (`state: "decided"`,
+    never asked for) is shown, once, as a quiet "went with" line. "I don't
+    want to steer the agent into settling things that are open … just so
+    that things are working like normal chat transcripts work today."
+17. **The chat's own type, no small boxes.** Open items read like the answer:
+    the same size, colour and line height as the agent's prose, one
+    paragraph per question. The unfolded Open card grows with its items
+    instead of scrolling inside a small box (Martin: the small scrollable
+    card "is the bad one").
+14. **Open is one line per chat on the dashboard.** A chat's items unfold in
+    place. With twelve items across five chats the section is five lines.
+15. **Replies are editable tags.** Reply and Reply to all put one tag per item
+    into the composer, each followed by the user's own words; selecting text in
+    an answer offers the same as a quote tag. The tags are ordinary text in the
+    draft, drawn as pills, as mentions are.
+16. **One output can lead.** A picture an agent embedded in its answer may take
+    a larger tile. Nobody has to choose it.
 
 Model for all of it: the chat's task list (`update_plan`), which works because
 the agent restates the whole list as part of its work and it dies with the chat.
@@ -74,8 +101,9 @@ chip.
 | Recent | The newest Timeline groups, one line each, a dot on the unseen ones | Timeline store |
 | Outputs | Recently produced previewable files as tiles | Timeline (`evidence.outputs`) |
 
-Limits that keep it from swamping: Open shows every blocking row and four
-notes, then "N more" in place. Running shows cards for up to three agents and
+Limits that keep it from swamping: Open shows every blocking row, then one
+line per chat with open items (its first question and a count), which unfolds
+in place. Running shows cards for up to three agents and
 rows above that (`dashboard.cardDensity` can pin either), ten rows then "N
 more". To do shows three then a link. Recent shows four. Outputs shows nine.
 A fold never hides a single row. Running keeps the order the agents started
@@ -83,7 +111,9 @@ in: a first build folded at six rows and hid the one agent that was working,
 so a row now carries the step in progress and the fold moved to ten.
 
 A row is one line, hover or not. An open item expands in place to its
-explanation, a Reply action and the links into the chat.
+explanation, a reply field and the links into the chat. Reply to all opens a
+small reply box on the dashboard with a tag per item; it sends to that chat or
+continues in it.
 
 ## Open items
 
@@ -111,11 +141,21 @@ the whole list; `[]` clears it.
   call is the same item.
 - The daemon stamps `raised_ms` when an `id` first appears and `updated_ms`
   when its text changes. A call that changes nothing journals nothing.
+- `pick` is a recommendation. An `id` the next call leaves out closes: the
+  item was answered or no longer applies. The tool says so and nothing more;
+  it never tells an agent to decide on the user's behalf. An item an agent
+  sends with the optional `"state": "decided"` is a choice it says it made
+  itself: recorded once and not kept in the list.
 
 ### The wire
 
 - Chat journal event, daemon-authored through `annotate`:
   `{"type":"open_items","items":[{id, question, why, pick, because, otherwise?, raised_ms, updated_ms}]}`.
+  The event also carries `closed` when the call closed anything:
+  `[{id, question, pick, because?, otherwise?, decided, raised_ms}]`.
+  `decided` is true when the agent said what it went with and false when it
+  only left the item out, in which case `pick` is the last recommendation and
+  the UI does not present it as the outcome.
 - Roster: a chat row gains `open_items` (the same objects; `null` when empty)
   and `plan` (`{done, total, current?, next?}`; `null` without a plan). Both fold from
   journal events into `ChatInfo`, are seeded again when a chat resumes (a
@@ -123,20 +163,35 @@ the whole list; `[]` clears it.
   fresh conversation start with neither.
 - Timeline: an episode's `evidence` gains `outputs`, at most 12 paths
   (below), workspace-relative under the workspace root and absolute outside
-  it, as `files` already is.
+  it, as `files` already is, and `shown`, `[{path, caption?}]`: the outputs
+  the turn embedded in its answer, with the caption it gave.
 
-All three are additive. The wire fixtures change in the same PR.
+All of these are additive. The wire fixtures change in the same PR.
 
 ### In the chat
 
 - A pinned **Open** card above the composer, built like the Tasks card. One
-  line per item: the question and the pick. It joins the folded work strip as
-  its own kind.
-- The transcript gets a quiet line where an item is raised ("Left open ·
-  …") and where its text changes ("Updated · …"). The tool call itself draws no
-  row.
-- **Reply** quotes the question into the composer. The links scroll the
-  transcript to those lines; when the line has been trimmed from a very long
+  line per item in the chat's body type: the question and "Recommended:" with
+  the pick. It joins the folded work strip as its own kind. Unfolded, it
+  grows with its items (at most about half the chat pane, then the card
+  scrolls as a whole); a click opens one item's reasons as a paragraph, with
+  quiet "Reply · asked at …" links. A first build unfolded into a small box
+  that scrolled inside itself, in smaller text, with a chevron per row.
+- When a turn ends, the answer closes with a **Left open for you** block in
+  the answer's own type: one paragraph per item the turn raised or changed
+  (the question in bold, "Recommended: …", why, and what the alternative
+  means, then a quiet Reply), the label noting "N more from earlier" when
+  others are still open. An item the agent says it decided gets one muted
+  "went with" line with a tick; an item that was answered or no longer
+  applies gets nothing. A first build drew a quiet line at the moment of the
+  tool call instead; that put the items above the answer they belong to. The
+  tool call itself draws no row.
+- **Reply** and **Reply to all** put a tag per item into the composer. A sent
+  reply keeps the tag as a pill in the user's bubble; the agent receives the
+  quoted question and its recommendation. Selecting text in an answer shows
+  only a small comment icon at the end of the selection; a click opens the
+  reply box there, so nothing covers the text uninvited. The links scroll the transcript to
+  the block that lists the item; when it has been trimmed from a very long
   chat, the link says so.
 
 ## Outputs
@@ -151,6 +206,11 @@ worktree may sit outside the root), and never when it is in a hidden folder,
 `node_modules` or a folder machinery keeps its own copies in. The grid lists
 the newest distinct paths. Keep and remove are per browser profile, like the
 last-look mark; a removed file returns when a later turn produces it again.
+
+One picture leads with a tile four times the size: the picture the user kept
+most recently, else the newest one an agent embedded in its answer (its
+caption becomes the tile's title), else the newest picture. Without a picture
+every tile is the same size.
 
 ## The Mastermind
 

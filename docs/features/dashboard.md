@@ -22,17 +22,51 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 ## Open
 
-- **What & when.** Everything that waits on the user, and the notes agents left open. Label: a hollow diamond, "Open", the count. Absent when empty.
+- **What & when.** Everything that waits on the user, and the items agents left open for them.
+  Label: a hollow diamond, "Open", the count of every blocking row and item. Absent when empty.
 - **How it's used.** One list (`OpenSection.svelte`), every collapsed row one line, 36 px tall:
-  - **Blocking rows first.** An `AttentionCard` for each live agent that `needsAttention` (`needs_permission`, `idle_prompt`, `errored`), in creation order. For a **chat** the pending permission is the real `PermissionCard` (the component the chat uses), answered in place over the session's own `/ws/chat/{id}` socket (`{type:"permission"}`): answering here is answering there. A send that finds the socket closed leaves the card answerable and says so. Structured questions keep their door into the chat. A **TUI** session says what is known ("needs permission — answer in the terminal") and offers the door.
-  - **Wake requests** ([agent-communication.md](agent-communication.md#wakes-and-wake-requests)) as `WakeRequestCard`s: "⟨from⟩ wants to wake ⟨to⟩" with the message on one clamped line, **Wake** (its chevron wakes it "from now on") and **Leave in inbox**; past a conversation's wake limit, "… have been going back and forth — let them continue?" with **Continue**. A refused answer stays as a card in the daemon's words with **Dismiss**.
-  - **Open items** from every live chat of the workspace except the Mastermind (`open.ts` `openNotes`, through `chat/openItems.ts` `parseOpenItems`), newest `updated_ms` first. Each is a `chat/OpenItemRow.svelte`: a diamond, the question, the chat's name (muted, on the collapsed line itself; squeezed, it gives way first, from about 14 characters down to about 6), "→ pick". It opens in place to the why, the pick and its reason, "Otherwise …", **Reply** and the links "raised 40m ago" / "updated 12m ago". One row is open at a time. **Reply** quotes the question into that chat's composer (`composerBus`) and opens the chat. A link asks the chat to scroll to the item's transcript line (`chat/chatReveal.ts` `requestChatReveal`) and opens the chat. The chat side is in [chat-mode.md](chat-mode.md#open-items).
-  - **The knowledge plugin's asks** (`knowledge/overview.ts` `waitingOnYou`), only while a knowledge provider is active. A row opens its Knowledge entry.
-- **Key behaviors.** Every blocking row shows. The non-blocking rows fold after four (`OPEN_NOTES_MAX`) into "N more", which expands in place; a single extra row is never hidden behind "1 more". Open-item rows key by session and id, because ids repeat across chats. Agent text is plain text.
+  - **Blocking rows first**, one each. An `AttentionCard` for each live agent that
+    `needsAttention` (`needs_permission`, `idle_prompt`, `errored`), in creation order. For a
+    **chat** the pending permission is the real `PermissionCard` (the component the chat uses),
+    answered in place over the session's own `/ws/chat/{id}` socket (`{type:"permission"}`):
+    answering here is answering there. A send that finds the socket closed leaves the card
+    answerable and says so. Structured questions keep their door into the chat. A **TUI** session
+    says what is known ("needs permission — answer in the terminal") and offers the door.
+  - **Wake requests** ([agent-communication.md](agent-communication.md#wakes-and-wake-requests))
+    as `WakeRequestCard`s: "⟨from⟩ wants to wake ⟨to⟩" with the message on one clamped line,
+    **Wake** (its chevron wakes it "from now on") and **Leave in inbox**; past a conversation's
+    wake limit, "… have been going back and forth — let them continue?" with **Continue**. A
+    refused answer stays as a card in the daemon's words with **Dismiss**.
+  - **One line per chat with open items** (`open.ts` `openChats`, through `chat/openItems.ts`
+    `parseOpenItems`; every live chat of the workspace except the Mastermind), newest activity
+    first: a chevron, the chat's name, its first question muted, the count in mono. With twelve
+    items across five chats the section is five lines. A click unfolds the chat's items in place
+    on a tinted ground, with a quiet **Reply to all** beside the line. Each item is a
+    `chat/OpenItemRow.svelte` in body type: the question, then "Recommended:" (muted) and the
+    pick. A click opens one item at a time as a paragraph — why, the reason, "Otherwise …" — with
+    quiet links: **Reply** · "asked at 5:46 PM" (· "changed at …"). A link asks the chat to scroll
+    to the "Left open for you" block that lists the item (`chat/chatReveal.ts`
+    `requestChatReveal`) and opens the chat. The chat side is in
+    [chat-mode.md](chat-mode.md#open-items).
+  - **The knowledge plugin's asks** (`knowledge/overview.ts` `waitingOnYou`) as one more such
+    line, named by the provider's source, only while a knowledge provider is active. Each ask
+    opens its Knowledge entry.
+- **The reply box.** An item's **Reply** or a chat's **Reply to all** opens a small reply box
+  right under that chat's line (`chat/ReplyBox.svelte`, loaded on first use), with one tag per
+  item and room for the user's words, as in the chat's composer. There is one box on the page;
+  **Reply** on another item of the same chat adds its tag to it. Sending sends one message to that
+  chat over its own socket, as the composer's Enter does; a refused send keeps the draft and says
+  so. **continue in the chat** moves the draft, tags and all, into the chat's composer and opens
+  the chat.
+- **Key behaviors.** Every blocking row shows. More than six chat lines (`OPEN_GROUPS_MAX`) fold
+  into "N more", which expands in place; a single extra line is never hidden behind "1 more".
+  Which lines are unfolded lasts for the page's life only. Item rows key by session and id,
+  because ids repeat across chats. Agent text is plain text.
 
 ## Running
 
-- **What & when.** Who is working now. No label: the section reads as itself. Absent when nothing runs.
+- **What & when.** Who is working now, under the small label "In progress" (the task list's
+  step-in-hand ring as its mark). Absent when nothing runs.
 - **How it's used.** Live agent sessions in creation order (`running.ts` `runningAgents`), never re-ranked by activity, never the Mastermind. A click opens the live session.
   - **Cards** for three agents or fewer (`CARDS_MAX`), or always with `dashboard.cardDensity: "comfortable"`. A card is a header (the state dot from the rail's `dotState`, the name — bold while unread — and `done/total` from the row's `plan`), the goal line when the chat has one (`GoalGlyph`, the objective, `goalStatusWord`), then a mini task list drawn with the Tasks card's marks (`running.ts` `cardSteps`): "N done", the step in progress with what the agent is doing beside it when that says more than the step, the next step (`plan.next`), and "N more". Without a plan, the phrase stands on its own line. A footer reads "N files changed · branch" (`cardFooter`); the branch shows beside changed files, or alone when it differs from the workspace's checkout. A chat with nothing to say is one line, and an idle chat shows no status line. A card also carries the same-file notice ([session-history.md](session-history.md#two-sessions-one-file)).
   - **Rows** for more agents, or always with `dashboard.cardDensity: "compact"`: dot, name, the same phrase muted, the goal glyph, `done/total`, in creation order. Only agents with no phrase (idle or finished) fold: every agent with something to say always shows, idle ones fill the places left up to ten (`ROWS_MAX`), and the rest fold into one row, "N more idle" (`running.ts` `foldRunning`, `foldLabel`), never a single agent behind it.
@@ -53,11 +87,47 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 ## Outputs
 
-- **What & when.** The files recent turns produced that a person looks at or opens — figures, HTML reports, PDFs, tables, notebooks, documents — as a grid of up to nine tiles (`outputs.ts` `OUTPUTS_GRID_MAX`). The daemon records them on each Timeline episode as `evidence.outputs` ([timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)); no agent tool places anything here.
-- **How it's used.** Kept tiles first, then the rest newest first, each path once. A tile is a preview (`EmbedCard` with `compact`, `thumbnail` and no chrome) flush with the card's top and sides at one 4:3 shape, then the file name and one meta line (the producing chat, the age, the new dot, a pin when kept). A click opens the file in a pane (`ctrl.openFileFrom`). **Keep** and **Remove** sit on a backing at the preview's top-right, shown on hover or focus by `visibility` (always on touch). The lead tile spans two by two only when it is a picture or a PDF and the grid has three columns. Until the file resolves, the preview is a quiet skeleton in the card's tone.
-- **Previews by kind.** A picture is contained and flush. A PDF shows its first page at the tile's width (`PdfBody`'s `thumbnail` mode). A table fills the tile with no caption. Markdown, code and notebooks are laid out at twice the tile's width and drawn at half scale. Clipped document previews (those, HTML, PDF and tables) end in a short fade to the card's tone.
-- **HTML tiles.** In the browser an HTML page shows as a scaled thumbnail of the whole page. In the native app no live view is mounted for a tile (a native view lies over the card, where CSS can neither scale it nor make it inert): the tile shows that page's still from another card in this window, scaled (`liveViews.anyStill`), else the file's icon.
-- **Key behaviors.** A path is stored workspace-relative when the file is under the root and absolute otherwise (a chat in a worktree outside the root; [what counts](timeline-and-knowledge.md#the-timeline)); the tile keys on it as stored and opens, resolves and checks the absolute form (`workspace/timeline.svelte.ts` `evidencePath`). Each path is resolved (`shared/embed/embed.ts` `resolveFile`, asked again on a disk change) and left out when missing. Keep and Remove are per browser profile and per workspace in localStorage (`chimaera.dashboard.outputs.<wsId>`, each list at most 50, every access wrapped). A kept path stays after its episode rotates out of the Timeline window. Remove hides the version that was showing; a newer episode that produces the path again brings it back. Nothing is stored on the daemon, so nothing can go stale against the files.
+- **What & when.** The files recent turns produced that a person looks at or opens — figures, HTML
+  reports, PDFs, tables, notebooks, documents — as a grid of up to nine tiles (`outputs.ts`
+  `OUTPUTS_GRID_MAX`). The daemon records them on each Timeline episode as `evidence.outputs`, and
+  the ones the turn embedded in its answer, with their captions, as `evidence.shown`
+  ([timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)). No agent tool places
+  anything here, and nobody has to choose a tile.
+- **How it's used.** Kept tiles first, then the rest newest first, each path once
+  (`deriveOutputs`). A tile is a preview (`EmbedCard` with `compact`, `thumbnail` and no chrome)
+  flush with the card's top and sides at one 4:3 shape, then a caption. A click opens the file in
+  a pane (`ctrl.openFileFrom`). **Keep** and **Remove** sit on a backing at the preview's
+  top-right, shown on hover or focus by `visibility` (always on touch). Until the file resolves,
+  the preview is a quiet skeleton in the card's tone.
+- **The headline tile.** One picture leads (`pickHeadline`, placed first by `arrangeOutputs`): the
+  picture kept most recently, else the newest picture an agent embedded in its answer
+  (`evidence.shown`), else the newest picture. Only a picture can lead. It spans two by two when
+  the grid has three columns; every other tile keeps one size and its order. Without a picture
+  every tile is the same size.
+- **Captions.** A tile the agent embedded with a caption takes that caption as its title
+  (semibold; larger on the headline), over a muted line with the path in the file face, the
+  producing chat and the age. Otherwise the title is the file name, over the chat and the age. The
+  line also carries the new dot and a pin when kept.
+- **Previews by kind.** A picture is contained, flush and centred on a white ground in either
+  theme (a dark ground put dark bars around a white plot). A PDF shows its first page at the
+  tile's width from its top (`PdfBody`'s `thumbnail` mode). A table fills the tile with no
+  caption. Markdown, code and notebooks are laid out at twice the tile's width and drawn at half
+  scale. Clipped document previews end in a short fade; a PDF page and an HTML report are paper
+  and fade into white.
+- **HTML tiles.** In the browser an HTML page shows as a scaled thumbnail of the whole page. In
+  the native app no live view is mounted for a tile (a native view lies over the card, where CSS
+  can neither scale it nor make it inert): the tile shows that page's still from another card in
+  this window, scaled (`liveViews.anyStill`), else the file's icon.
+- **Key behaviors.** The grid's columns are `repeat(auto-fill, minmax(160px, 1fr))`. A path is
+  stored workspace-relative when the file is under the root and absolute otherwise (a chat in a
+  worktree outside the root; [what counts](timeline-and-knowledge.md#the-timeline)); the tile keys
+  on it as stored and opens, resolves and checks the absolute form (`workspace/timeline.svelte.ts`
+  `evidencePath`). Each path is resolved (`shared/embed/embed.ts` `resolveFile`, asked again on a
+  disk change) and left out when missing. Keep and Remove are per browser profile and per
+  workspace in localStorage (`chimaera.dashboard.outputs.<wsId>`, each list at most 50, every
+  access wrapped). A kept path stays after its episode rotates out of the Timeline window. Remove
+  hides the version that was showing; a newer episode that produces the path again brings it back.
+  Nothing is stored on the daemon, so nothing can go stale against the files.
 
 ## The Mastermind panel
 
@@ -159,7 +229,7 @@ The landing surface of a workspace. It gathers what the workspace already record
 - **Shows work, never starts it.** The only turns the dashboard causes are the user's own Allow / Deny / Wake / Continue clicks. Nothing on the dashboard or the Mastermind panel starts an agent turn on its own (Brief me, the suggestion chips and the inbox chip are each one click, one turn).
 - **Status must be honest** (design spine): Running derives from the same `agent_state`/`dotState` vocabulary as the rail (`running.ts` reuses `scheduledWake` and `isBusy`), and a dot never shows confident green from a liveness-only signal. A to-do's status and a goal's status show as written.
 - **Composes, never owns, state.** The sections read the client stores; a daemon without the Timeline or Knowledge route leaves those sections out rather than showing a spinner. The stores refetch off their `/ws/events` epoch nudges (`timeline`, `comms`) and stay quiet while hidden; the minute clock for ages ticks only while the page is visible.
-- **Bounded.** Open shows every blocking row and four notes; Running cards up to three agents and ten rows (only idle agents fold); To do three; Recent four; Outputs nine. The warm chat stores are capped at `RICH_LANE_MAX` and released on unmount (`releaseChat`, never `disposeChat`).
+- **Bounded.** Open shows every blocking row and one line per chat, six lines before "N more"; Running cards up to three agents and ten rows (only idle agents fold); To do three; Recent four; Outputs nine. The warm chat stores are capped at `RICH_LANE_MAX` and released on unmount (`releaseChat`, never `disposeChat`).
 - **Hover never shifts layout.** Outputs' Keep/Remove swap by `visibility`; an open item's row is one line tall, hover or not.
 
 ## How to extend it
@@ -171,11 +241,11 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 - `npm --prefix web-ui run check` and `npm --prefix web-ui run test` (the section suites `open.test.ts`, `running.test.ts`, `todo.test.ts`, `recent.test.ts`, `outputs.test.ts`; `chat/openItems.test.ts`; `settings/gates.test.ts`; `net/wireFixtures.test.ts` for the row and episode fields).
 - `cargo test -p chimaera-server` for `evidence.outputs` (`episodes.rs` tests) and the Mastermind switch (`tests/mastermind.rs`).
-- Live, with **verify-app**: an empty workspace lands on the blank state; a chat that asks a permission shows in Open and is answered there; a chat that calls `open_items` shows its item in Open, and its links open the chat at the item's line; a turn that writes a figure adds an Outputs tile; Keep and Remove survive a reload; `mastermind.enabled` off hides every Mastermind entry point, on brings a bound one back.
+- Live, with **verify-app**: an empty workspace lands on the blank state; a chat that asks a permission shows in Open and is answered there; a chat that calls `open_items` shows one line in Open that unfolds to its items, a reply from the reply box reaches the chat, and the links open the chat at the item's block; a turn that writes a figure adds an Outputs tile; Keep and Remove survive a reload; `mastermind.enabled` off hides every Mastermind entry point, on brings a bound one back.
 
 **Verified live (2026-11-29, a throwaway daemon and stand-in agents, nothing billed):** the blank state, a three-chat day and a seventeen-chat day in light and dark, down to a 420 px pane with no horizontal scroll; Allow and Deny on a real permission request answered from the Open section (the turn continued and wrote its file; denied wrote none); Keep, Remove, a removed file returning after a later turn rewrote it and a deleted file dropping out; To do rows and asks from Mycelium 0.2.1 installed from the locked build; two columns at 900 px; the Mastermind's entry points gone with the setting off and back with it on, a bound Mastermind not respawned across four restarts while off, stopped when switched off while live and restored when switched on. The page was then polished against the approved sketch on realistic demo workspaces (three chats, twelve chats, a new project) and re-shot in light and dark after a daemon restart that restored every chat's task list, goal and open items.
 
-**Verified live (2026-11-29, the same run):** `open_items` through a chat's MCP endpoint: a first call, a reworded item ("Updated · …" for that item only), an identical call (nothing journaled), `[]`, and every refusal (a sixth item, a missing field, over-long text, a duplicate id, line breaks and control characters, a terminal session, the setting off); no tool row for the stand-in claude's own `mcp__chimaera__open_items` calls; the folded card, one row open at a time, rows 26 px with and without hover; "raised" and "updated" links landing on their lines, also from the dashboard into a long chat that was not open yet; Reply quoting the question; after a daemon restart with a real resume the card and the roster kept the same items and stamps and a reworded item drew exactly one "Updated" line; a fork and a fresh conversation started with none; a symlink out of the workspace and files under `.venv` and `node_modules` stayed out of an episode's outputs. Not exercised live: Slurm job rows (no scheduler on the test machine), the native app's HTML tile, and real agent CLIs calling the tool (covered by the smoke suite).
+**Verified live (2026-11-29, the same run):** `open_items` through a chat's MCP endpoint: a first call, a reworded item ("Updated · …" for that item only), an identical call (nothing journaled), `[]`, and every refusal (a sixth item, a missing field, over-long text, a duplicate id, line breaks and control characters, a terminal session, the setting off); no tool row for the stand-in claude's own `mcp__chimaera__open_items` calls; the folded card, one row open at a time, rows 26 px with and without hover; "raised" and "updated" links landing on their lines, also from the dashboard into a long chat that was not open yet; Reply quoting the question; after a daemon restart with a real resume the card and the roster kept the same items and stamps and a reworded item drew exactly one "Updated" line; a fork and a fresh conversation started with none; a symlink out of the workspace and files under `.venv` and `node_modules` stayed out of an episode's outputs. Not exercised live: Slurm job rows (no scheduler on the test machine), the native app's HTML tile, and real agent CLIs calling the tool (covered by the smoke suite). That run exercised the first build, which marked items with transcript lines ("Left open · …", "Updated · …") and showed every item as its own Open row; the turn-end block and one line per chat replaced them.
 
 The notes below are history: they verified the surface this page described before the 2026-11-29 rebuild (the attention lane, the roster cards, the Mastermind end to end).
 
