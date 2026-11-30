@@ -76,8 +76,11 @@ chip.
 
 Limits that keep it from swamping: Open shows every blocking row and four
 notes, then "N more" in place. Running shows cards for up to three agents and
-rows above that (`dashboard.cardDensity` can pin either), six rows then "N
+rows above that (`dashboard.cardDensity` can pin either), ten rows then "N
 more". To do shows three then a link. Recent shows four. Outputs shows nine.
+A fold never hides a single row. Running keeps the order the agents started
+in: a first build folded at six rows and hid the one agent that was working,
+so a row now carries the step in progress and the fold moved to ten.
 
 A row is one line, hover or not. An open item expands in place to its
 explanation, a Reply action and the links into the chat.
@@ -118,8 +121,9 @@ the whole list; `[]` clears it.
   journal events into `ChatInfo`, are seeded again when a chat resumes (a
   daemon restart, a relaunch), and clear when the chat exits. A fork and a
   fresh conversation start with neither.
-- Timeline: an episode's `evidence` gains `outputs`, at most 12
-  workspace-relative paths (below).
+- Timeline: an episode's `evidence` gains `outputs`, at most 12 paths
+  (below), workspace-relative under the workspace root and absolute outside
+  it, as `files` already is.
 
 All three are additive. The wire fixtures change in the same PR.
 
@@ -141,17 +145,24 @@ An episode records the files its turn produced that a person looks at or opens:
 figures, HTML reports, PDFs, tables, notebooks, documents. It takes them from
 the turn's edit tools and from paths the turn's commands and prose mention,
 kept only when the file exists and was modified inside the turn (the rule the
-chat's "Written this turn" block already uses). The grid lists the newest
-distinct paths. Keep and remove are per browser profile, like the last-look
-mark.
+chat's "Written this turn" block already uses). A file counts when its real
+path is under the workspace root or under the folder the chat works in (a
+worktree may sit outside the root), and never when it is in a hidden folder,
+`node_modules` or a folder machinery keeps its own copies in. The grid lists
+the newest distinct paths. Keep and remove are per browser profile, like the
+last-look mark; a removed file returns when a later turn produces it again.
 
 ## The Mastermind
 
 `mastermind.enabled` (daemon scope, default off). Off means: no panel, corner
-icon, shortcut, Quick Open entry or dashboard pill; no Mastermind tier in the
-MCP; workers are not offered a Mastermind to message; a bound Mastermind is
-never woken. Bindings, routes, wire fields and the session filters are
-untouched, so turning it on restores it.
+icon, shortcut or Quick Open entry; no Mastermind tier in the MCP; workers are
+not offered a Mastermind to message; a bound Mastermind is never woken, is not
+restarted with the daemon, and is stopped if it was running when the setting
+went off (a hidden session could otherwise keep running billed turns).
+Bindings, routes, wire fields and the session filters are untouched, so
+turning it on brings it back. The dashboard's own "Ask the Mastermind" pill is
+gone either way; while the setting is on, the ways in are the corner icon, the
+shortcut, Quick Open and the blank state's spawner.
 
 ## Not built here
 

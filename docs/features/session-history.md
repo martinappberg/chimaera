@@ -3,8 +3,7 @@
 A lasting record of every agent session in a workspace: who started it, what it wrote, what it
 used, and where its transcript is — with or without git. **All sessions** lists every past session
 (Recents keeps only the last 20, and can archive rows out of the rail); **Activity** in Settings
-totals sessions, tokens and time across every workspace, and the dashboard carries one quiet line
-of it. Design: [docs/design/git-and-session-history-plan.md](../design/git-and-session-history-plan.md) Part 2
+totals sessions, tokens and time across every workspace. Design: [docs/design/git-and-session-history-plan.md](../design/git-and-session-history-plan.md) Part 2
 (§7–§10).
 
 **Where it lives (shared):** daemon `crates/chimaera-server/src/history/` (`mod.rs` the record and
@@ -12,7 +11,7 @@ its file, `routes.rs`, `edits.rs`, `usage.rs`) and `crates/chimaera-server/src/r
 UI `web-ui/src/lib/workspace/` (`SessionsView.svelte`, `SessionEdits.svelte`,
 `SameFileNotice.svelte` + `sameFile.svelte.ts`, `history.ts`), the `sessions` singleton tab kind in
 `web-ui/src/lib/layout/layout.ts` (`{v:"sessions"}`, lazy-loaded via `lazyViews.ts`),
-`web-ui/src/lib/settings/ActivitySettings.svelte`, `web-ui/src/lib/dashboard/ActivityLine.svelte`,
+`web-ui/src/lib/settings/ActivitySettings.svelte`,
 and the rail's Recents in `web-ui/src/App.svelte`. Wire (all bearer-authed):
 `GET /api/v1/workspaces/{id}/history`, `GET /api/v1/sessions/{id}/edits`,
 `GET /api/v1/workspaces/{id}/same-file`, `GET /api/v1/activity`, `GET /api/v1/activity/csv`,
@@ -121,8 +120,8 @@ reads an ended session's record; the same-file line rides the claude hook answer
 - Only for two LIVE agent sessions in one workspace, and only while the other session's write is
   news: it wrote the file in the last 15 minutes, or in the turn it is running now. Both sessions
   merely staying open is not news, so the notice ages out on its own (no reload, no poll) and
-  returns when the other session writes the file again. A small notice on the dashboard
-  card and on the chat's line just above the input (right side) — "qc.py also edited by 'fix
+  returns when the other session writes the file again. A small notice on the agent's card in
+  the dashboard's Running section and on the chat's line just above the input (right side) — "qc.py also edited by 'fix
   normalization' · 3 min ago" — warn-toned while the write is fresh (the writer's running turn,
   or the first 3 minutes, `SAME_FILE_LOUD_MS`), then fading to the quiet tone until it ages out.
   Clicking it opens that session. Never on the rail. The
@@ -145,8 +144,6 @@ reads an ended session's record; the same-file line rides the claude hook answer
   headline, with the time agents spent working (the sum of session durations); one bar chart of
   sessions per day for the last 14 days; a table by agent and model and one by workspace (sessions
   and tokens); **Export CSV**. No dollar figures anywhere in the UI.
-- **Dashboard line**: "This week: 38 sessions · 1.2M tokens" (tokens left out when unknown),
-  opening Activity.
 - **The CSV** has one row per session (then the folded months' totals) and is the one place cost
   shows: an `estimated_cost_usd` column (the agent's own estimate at API prices). Formula-like
   cells are quoted as text.

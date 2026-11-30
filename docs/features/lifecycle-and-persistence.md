@@ -77,6 +77,12 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   live nowhere, yet its journal is what it replays and resumes from. After that the budget evicts
   history oldest-first but never a live session's journal — an idle resurrected chat is routinely the
   oldest file in the dir.
+- **A retired Mastermind waits.** While `mastermind.enabled` is off, restore does not respawn a
+  workspace's bound Mastermind chat: the ledger keeps its entry dormant (`ledger.rs` `park`), every
+  ledger write carries it, and its journal stays out of the prune (`dormant_ids`). Switching the
+  setting off stops a live bound Mastermind the same way, without retiring it to Recents or
+  unbinding it (`take_parking` in the chat exit path); switching it on respawns each dormant entry
+  that is still bound (`mastermind_switched`). See [dashboard.md](dashboard.md#the-mastermind-panel).
 - **A stop during restore loses nothing.** Restore is sequential, and the boot entries it has not
   settled (respawned, retired or dropped) stay *pending*. A stop that lands meanwhile ends restore at
   the next entry (`resurrect_chat` and the PTY respawn also check `stopping` before they spawn, and no

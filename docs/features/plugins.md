@@ -94,7 +94,7 @@ installation or hook trust and on reconnect; it carries no plugin payload.
 
 - **What & when.** Opt-in capabilities that change what the UI or the agents get, off by
   default. The first-party ones are WASM plugins in their own repositories at the releases
-  `plugins/plugins.lock` pins: **Mycelium** (fills Knowledge and "Where things stand"; adds
+  `plugins/plugins.lock` pins: **Mycelium** (fills Knowledge and the dashboard's To do rows and Open asks; adds
   `knowledge_search` · `knowledge_get` for every agent here), **LaTeX** and **Typst**
   ([below](#programs-and-tools-the-privileged-tier)), and **PowerPoint** (`render_slides` shows
   agents their slides, `deck_read` gives every slide and shape a stable id with its animation
