@@ -306,8 +306,8 @@ just to clear the list.";
 /// the rules.
 const OPEN_ITEMS_INSTRUCTIONS: &str = "\n\n\
 Open items: when your reply leaves the user choices to make, put each in the \
-open_items TOOL from the chimaera MCP server, with your recommendation and \
-why, instead of listing them in your text, and carry on with what does not \
+open_items TOOL from the chimaera MCP server, with your recommendation, \
+instead of listing them in your text, and carry on with what does not \
 depend on them; send the list without one once it is answered or no longer \
 applies.";
 
@@ -1221,7 +1221,8 @@ pub(crate) fn open_items_enabled(state: &AppState) -> bool {
 /// The `open_items` tool def (every chat session while the setting is on).
 fn open_items_tool_def() -> Value {
     use chimaera_agent::model::{
-        OPEN_ITEMS_CAP, OPEN_ITEMS_DECIDED_CAP, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX,
+        OPEN_ITEMS_CAP, OPEN_ITEMS_DECIDED_CAP, OPEN_ITEM_ID_MAX, OPEN_ITEM_OPTIONS_CAP,
+        OPEN_ITEM_OPTION_NAME_MAX, OPEN_ITEM_OPTION_NOTE_MAX, OPEN_ITEM_PICK_MAX,
         OPEN_ITEM_QUESTION_MAX, OPEN_ITEM_TEXT_MAX,
     };
     let text =
@@ -1229,22 +1230,23 @@ fn open_items_tool_def() -> Value {
     json!({
         "name": "open_items",
         "description": "List what waits on the user: a choice you would otherwise have asked \
-                        about, with your recommendation as `pick`. It shows beside the chat, at \
-                        the end of your reply and on the workspace dashboard, so you do not \
-                        need to list it again in your text. Do not stop for it: carry on with \
-                        what does not depend on the choice. Send `items`, the WHOLE \
-                        list each time (it replaces the last one); reuse an item's `id` when \
-                        you update it; [] clears it. Once an item is answered (the user's \
-                        words count, however they put it) or no longer applies, send the list \
-                        without it. If you made the choice yourself, you may send it once with \
-                        state \"decided\" and the `pick` you went with, so it reads as settled. \
-                        Only for choices you \
-                        would otherwise have asked about, not every small one; not for things \
-                        you can check yourself, progress, or anything that blocks you (ask the \
-                        user directly for that). Write each field in plain words for a reader \
-                        who was not following: `why` what depends on the choice, `pick` what \
-                        you recommend, `because` why, `otherwise` what the alternative would \
-                        mean.",
+                        about. It shows beside the chat, at the end of your reply and on the \
+                        workspace dashboard, so you do not need to list it again in your text. \
+                        Do not stop for it: carry on with what does not depend on the choice. \
+                        Each item is the question and your recommendation (`pick`). Add, only \
+                        when it helps, what depends on it (`why`), why you recommend it \
+                        (`because`) and the other options (`options`, each a name and an \
+                        optional short note: as many as are real, none when there are none); \
+                        keep it short when the choice is simple. Write in plain words for a \
+                        reader who was not following. Send `items`, the WHOLE list each time \
+                        (it replaces the last one); reuse an item's `id` when you update it; \
+                        [] clears it. Once an item is answered (the user's words count, however \
+                        they put it) or no longer applies, send the list without it. If you \
+                        made the choice yourself, you may send it once with state \"decided\" \
+                        and the `pick` you went with, so it reads as settled. Only for choices \
+                        you would otherwise have asked about, not every small one; not for \
+                        things you can check yourself, progress, or anything that blocks you \
+                        (ask the user directly for that).",
         "inputSchema": {
             "type": "object",
             "required": ["items"],
@@ -1261,10 +1263,31 @@ fn open_items_tool_def() -> Value {
                         "properties": {
                             "id": text(OPEN_ITEM_ID_MAX, "Your own stable name for the item, e.g. \"batch-correction\"."),
                             "question": text(OPEN_ITEM_QUESTION_MAX, "The choice, as a short question."),
-                            "why": text(OPEN_ITEM_TEXT_MAX, "What depends on the choice (needed for an open item)."),
-                            "pick": text(OPEN_ITEM_PICK_MAX, "What you recommend."),
-                            "because": text(OPEN_ITEM_TEXT_MAX, "Why you recommend it (needed for an open item)."),
-                            "otherwise": text(OPEN_ITEM_TEXT_MAX, "What the alternative would mean (optional)."),
+                            "pick": text(OPEN_ITEM_PICK_MAX, "What you recommend, in a few words."),
+                            "why": text(OPEN_ITEM_TEXT_MAX, "What depends on the choice (optional)."),
+                            "because": text(OPEN_ITEM_TEXT_MAX, "Why you recommend it (optional)."),
+                            "options": {
+                                "type": "array",
+                                "maxItems": OPEN_ITEM_OPTIONS_CAP,
+                                "description": "The other choices, not the pick (optional; leave it out when there are none).",
+                                // `anyOf`, not `oneOf`: the branches are disjoint, and
+                                // `anyOf` is the combinator the model vendors' schema
+                                // subsets (OpenAI's, Gemini's) accept.
+                                "items": {
+                                    "anyOf": [
+                                        text(OPEN_ITEM_OPTION_NAME_MAX, "The option's name."),
+                                        {
+                                            "type": "object",
+                                            "required": ["name"],
+                                            "properties": {
+                                                "name": text(OPEN_ITEM_OPTION_NAME_MAX, "The option's name."),
+                                                "note": text(OPEN_ITEM_OPTION_NOTE_MAX, "What choosing it would mean, briefly (optional)."),
+                                            },
+                                            "additionalProperties": false,
+                                        },
+                                    ],
+                                },
+                            },
                             "state": {
                                 "type": "string",
                                 "enum": ["decided"],
@@ -1326,11 +1349,63 @@ pub(crate) fn is_invisible_format(c: char) -> bool {
         | '\u{FEFF}')
 }
 
-/// One item from the call, checked: every required field present and
-/// non-empty after trimming, each within its cap (an error names the field,
-/// so the agent rewrites it rather than losing the end of a sentence).
-/// An item sent with `state: "decided"` (the agent went with `pick`
-/// itself) needs no `why` or `because`; an open one needs both.
+/// One string field of an open item, cleaned; `what` names it in an error
+/// ("item 2: `pick`"). A one-line field (`id`, `question`, `pick`, an
+/// option's `name`) is trimmed and refuses a control character (a newline
+/// included) or invisible formatting. Prose (`why`, `because`, an option's
+/// `note`) has invisible formatting stripped and its whitespace runs,
+/// newlines included, folded to one space; any other control character is
+/// refused. Empty after cleaning is `None`; over `max` characters is refused
+/// (an error, so the agent rewrites it rather than losing the end of a
+/// sentence).
+fn open_item_text(
+    what: &str,
+    value: Option<&Value>,
+    max: usize,
+    one_line: bool,
+) -> Result<Option<String>, String> {
+    let s = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err(format!("{what} must be a string")),
+    };
+    let text = if one_line {
+        s.trim().to_string()
+    } else {
+        s.chars()
+            .filter(|c| !is_invisible_format(*c))
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if text
+        .chars()
+        .any(|c| c.is_control() || (one_line && is_invisible_format(c)))
+    {
+        return Err(if one_line {
+            format!(
+                "{what} is one line of plain text: drop the line breaks, control and \
+                 invisible formatting characters"
+            )
+        } else {
+            format!("{what} holds a control character: write plain text")
+        });
+    }
+    let count = text.chars().count();
+    if count > max {
+        return Err(format!(
+            "{what} is {count} characters, over its {max}; rewrite it shorter"
+        ));
+    }
+    Ok(Some(text).filter(|s| !s.is_empty()))
+}
+
+/// One item from the call, checked. Only `id`, `question` and `pick` are
+/// required; `why`, `because` and `options` are what the agent adds when it
+/// helps. `options` is at most `OPEN_ITEM_OPTIONS_CAP` entries, each a bare
+/// name or `{name, note?}`, none of them the pick. The bool is whether the
+/// item was sent with `state: "decided"` (the agent went with `pick`).
 fn parse_open_item(
     n: usize,
     item: &Value,
@@ -1338,24 +1413,16 @@ fn parse_open_item(
     use chimaera_agent::model::{
         OpenItem, OPEN_ITEM_ID_MAX, OPEN_ITEM_PICK_MAX, OPEN_ITEM_QUESTION_MAX, OPEN_ITEM_TEXT_MAX,
     };
-    const FIELDS: [(&str, usize, bool); 6] = [
-        ("id", OPEN_ITEM_ID_MAX, true),
-        ("question", OPEN_ITEM_QUESTION_MAX, true),
-        ("why", OPEN_ITEM_TEXT_MAX, true),
-        ("pick", OPEN_ITEM_PICK_MAX, true),
-        ("because", OPEN_ITEM_TEXT_MAX, true),
-        ("otherwise", OPEN_ITEM_TEXT_MAX, false),
+    const FIELDS: [&str; 7] = [
+        "id", "question", "pick", "why", "because", "options", "state",
     ];
     let Some(object) = item.as_object() else {
         return Err(format!("item {n} is not an object"));
     };
-    if let Some(extra) = object
-        .keys()
-        .find(|k| *k != "state" && !FIELDS.iter().any(|(f, _, _)| f == k))
-    {
+    if let Some(extra) = object.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!(
-            "item {n} has an unknown field `{extra}`; an item has id, question, why, pick, \
-             because and, optionally, otherwise and state"
+            "item {n} has an unknown field `{extra}`; an item has id, question and pick, and \
+             optionally why, because, options and state"
         ));
     }
     let decided = match object.get("state") {
@@ -1368,74 +1435,118 @@ fn parse_open_item(
             ))
         }
     };
-    let mut values: [Option<String>; 6] = Default::default();
-    for (slot, (field, max, required)) in values.iter_mut().zip(FIELDS) {
-        // `id`, `question` and `pick` are one line: a control character
-        // (a newline included) is refused. The prose fields have their
-        // whitespace runs, newlines included, folded to one space; any other
-        // control character is refused.
-        let one_line = matches!(field, "id" | "question" | "pick");
-        let value = match object.get(field) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => {
-                let text = if one_line {
-                    s.trim().to_string()
-                } else {
-                    s.chars()
-                        .filter(|c| !is_invisible_format(*c))
-                        .collect::<String>()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                if text
-                    .chars()
-                    .any(|c| c.is_control() || (one_line && is_invisible_format(c)))
-                {
-                    return Err(if one_line {
-                        format!(
-                            "item {n}: `{field}` is one line of plain text: drop the line \
-                             breaks, control and invisible formatting characters"
-                        )
-                    } else {
-                        format!("item {n}: `{field}` holds a control character: write plain text")
-                    });
-                }
-                Some(text).filter(|s| !s.is_empty())
-            }
-            Some(_) => return Err(format!("item {n}: `{field}` must be a string")),
-        };
-        let required = required && !(decided && matches!(field, "why" | "because"));
-        match value {
-            None if required => {
-                return Err(format!(
-                    "item {n} needs `{field}`: an open item must say what depends on the \
-                     choice (why), what you are going with (pick) and why (because)"
-                ))
-            }
-            Some(v) if v.chars().count() > max => {
-                return Err(format!(
-                    "item {n}: `{field}` is {} characters, over its {max}; rewrite it shorter",
-                    v.chars().count()
-                ))
-            }
-            v => *slot = v,
-        }
-    }
-    let [id, question, why, pick, because, otherwise] = values;
+    let field = |name: &str, max: usize, one_line: bool| {
+        open_item_text(
+            &format!("item {n}: `{name}`"),
+            object.get(name),
+            max,
+            one_line,
+        )
+    };
+    let required = |name: &str, max: usize| {
+        field(name, max, true)?.ok_or_else(|| {
+            format!(
+                "item {n} needs `{name}`: every item has its id, the question and your \
+                 recommendation (pick)"
+            )
+        })
+    };
+    let id = required("id", OPEN_ITEM_ID_MAX)?;
+    let question = required("question", OPEN_ITEM_QUESTION_MAX)?;
+    let pick = required("pick", OPEN_ITEM_PICK_MAX)?;
+    let why = field("why", OPEN_ITEM_TEXT_MAX, false)?.unwrap_or_default();
+    let because = field("because", OPEN_ITEM_TEXT_MAX, false)?.unwrap_or_default();
+    let options = parse_open_options(n, object.get("options"), &pick)?;
     Ok((
         OpenItem {
-            id: id.unwrap_or_default(),
-            question: question.unwrap_or_default(),
-            why: why.unwrap_or_default(),
-            pick: pick.unwrap_or_default(),
-            because: because.unwrap_or_default(),
-            otherwise,
+            id,
+            question,
+            why,
+            pick,
+            because,
+            options,
             raised_ms: 0,
             updated_ms: 0,
         },
         decided,
     ))
+}
+
+/// An item's `options`: absent or a list of at most `OPEN_ITEM_OPTIONS_CAP`,
+/// each a bare string (the name) or `{name, note?}`. A name is one line and
+/// never the pick (compared case-insensitively): `options` lists the other
+/// choices.
+fn parse_open_options(
+    n: usize,
+    value: Option<&Value>,
+    pick: &str,
+) -> Result<Vec<chimaera_agent::model::OpenOption>, String> {
+    use chimaera_agent::model::{
+        OpenOption, OPEN_ITEM_OPTIONS_CAP, OPEN_ITEM_OPTION_NAME_MAX, OPEN_ITEM_OPTION_NOTE_MAX,
+    };
+    let list = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => {
+            return Err(format!(
+                "item {n}: `options` is a list of the other choices, each a name or \
+                 {{name, note}}"
+            ))
+        }
+    };
+    if list.len() > OPEN_ITEM_OPTIONS_CAP {
+        return Err(format!(
+            "item {n} has {} options, over its {OPEN_ITEM_OPTIONS_CAP}: keep the ones that \
+             are real choices",
+            list.len()
+        ));
+    }
+    let pick = pick.to_lowercase();
+    let mut options = Vec::with_capacity(list.len());
+    for (j, entry) in list.iter().enumerate() {
+        let at = format!("item {n}, option {}", j + 1);
+        let (name, note) = match entry {
+            Value::String(_) => (Some(entry), None),
+            Value::Object(o) => {
+                if let Some(extra) = o.keys().find(|k| *k != "name" && *k != "note") {
+                    return Err(format!(
+                        "{at} has an unknown field `{extra}`; an option has a name and, \
+                         optionally, a note"
+                    ));
+                }
+                (o.get("name"), o.get("note"))
+            }
+            _ => return Err(format!("{at} is a name, or {{name, note}}")),
+        };
+        let name = open_item_text(
+            &format!("{at}: `name`"),
+            name,
+            OPEN_ITEM_OPTION_NAME_MAX,
+            true,
+        )?
+        .ok_or_else(|| format!("{at} needs a `name`"))?;
+        if name.to_lowercase() == pick {
+            return Err(format!(
+                "{at} (`{name}`) is the pick itself: `options` lists only the other choices"
+            ));
+        }
+        if options
+            .iter()
+            .any(|o: &OpenOption| o.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(format!(
+                "{at} (`{name}`) repeats an earlier option: name each choice once"
+            ));
+        }
+        let note = open_item_text(
+            &format!("{at}: `note`"),
+            note,
+            OPEN_ITEM_OPTION_NOTE_MAX,
+            false,
+        )?;
+        options.push(OpenOption { name, note });
+    }
+    Ok(options)
 }
 
 /// What one `open_items` call does to the standing list: `next` stamped
@@ -1473,7 +1584,7 @@ fn settle_open_items(
         .iter()
         .map(|d| {
             // A standing item settled with only its choice keeps the
-            // explanation the user saw on the card.
+            // explanation and the options the user saw on the card.
             let standing = previous.iter().find(|p| p.id == d.id);
             ClosedItem {
                 id: d.id.clone(),
@@ -1481,10 +1592,11 @@ fn settle_open_items(
                 pick: d.pick.clone(),
                 because: nonempty(&d.because)
                     .or_else(|| standing.and_then(|p| nonempty(&p.because))),
-                otherwise: d
-                    .otherwise
-                    .clone()
-                    .or_else(|| standing.and_then(|p| p.otherwise.clone())),
+                options: if d.options.is_empty() {
+                    standing.map(|p| p.options.clone()).unwrap_or_default()
+                } else {
+                    d.options.clone()
+                },
                 decided: true,
                 raised_ms: standing.map_or(now, |p| p.raised_ms),
             }
@@ -1499,7 +1611,7 @@ fn settle_open_items(
                 question: p.question.clone(),
                 pick: p.pick.clone(),
                 because: nonempty(&p.because),
-                otherwise: p.otherwise.clone(),
+                options: p.options.clone(),
                 decided: false,
                 raised_ms: p.raised_ms,
             }),
@@ -3441,7 +3553,10 @@ mod tests {
             why: "w".into(),
             pick: pick.into(),
             because: "b".into(),
-            otherwise: None,
+            options: vec![chimaera_agent::model::OpenOption {
+                name: format!("not {pick}"),
+                note: None,
+            }],
             raised_ms: raised,
             updated_ms: raised,
         }
@@ -3481,6 +3596,18 @@ mod tests {
             ]
         );
         assert_eq!(closed[2].pick, "yes");
+        // The settled records keep the options the card showed: `a` was sent
+        // without any and keeps its standing ones; `c` left with its own.
+        assert_eq!(closed[0].options, previous[0].options);
+        assert_eq!(closed[2].options, previous[2].options);
+        // A decided standing item sent with options of its own records those.
+        let mut decided_a = open("a", "Harmony", 0);
+        decided_a.options = vec![chimaera_agent::model::OpenOption {
+            name: "scVI".into(),
+            note: Some("needs a GPU".into()),
+        }];
+        let (_, closed) = settle_open_items(&previous, previous[1..].to_vec(), &[decided_a], 99);
+        assert_eq!(closed[0].options[0].name, "scVI");
         // Clearing closes every standing item, undecided.
         let (next, closed) = settle_open_items(&previous, Vec::new(), &[], 99);
         assert!(next.is_empty());
@@ -3498,19 +3625,40 @@ mod tests {
         assert!(closed[..5].iter().all(|c| c.decided));
     }
 
-    /// `state` takes only "decided"; a decided item needs no `why` or
-    /// `because`, an open one still does.
+    /// An item needs only its id, question and pick, open or decided, and
+    /// serialises without the parts it left out; `state` takes only
+    /// "decided".
     #[test]
-    fn a_decided_item_needs_only_its_choice() {
+    fn an_item_needs_only_its_question_and_pick() {
         let (item, decided) = parse_open_item(
             1,
             &json!({"id": "a", "question": "Which?", "pick": "Harmony", "state": "decided"}),
         )
         .unwrap();
         assert!(decided && item.why.is_empty() && item.because.is_empty());
-        let err =
-            parse_open_item(1, &json!({"id": "a", "question": "Which?", "pick": "p"})).unwrap_err();
-        assert!(err.contains("needs `why`"), "{err}");
+        let (item, decided) =
+            parse_open_item(1, &json!({"id": "a", "question": "Which?", "pick": "p"})).unwrap();
+        assert!(!decided && item.options.is_empty());
+        assert_eq!(
+            serde_json::to_value(&item).unwrap(),
+            json!({"id": "a", "question": "Which?", "pick": "p", "raised_ms": 0,
+                "updated_ms": 0})
+        );
+        for missing in ["id", "question", "pick"] {
+            let mut v = json!({"id": "a", "question": "Which?", "pick": "p"});
+            v.as_object_mut().unwrap().remove(missing);
+            let err = parse_open_item(1, &v).unwrap_err();
+            assert!(err.contains(&format!("needs `{missing}`")), "{err}");
+        }
+        let err = parse_open_item(
+            1,
+            &json!({"id": "a", "question": "Which?", "pick": "p", "otherwise": "o"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unknown field `otherwise`") && err.contains("why, because, options"),
+            "{err}"
+        );
         let err = parse_open_item(
             1,
             &json!({"id": "a", "question": "Which?", "pick": "p", "why": "w", "because": "b",
@@ -3545,9 +3693,7 @@ mod tests {
         }
         let ok = item("why", "  It decides\n\nthe   figures\t shown.  ").unwrap();
         assert_eq!(ok.why, "It decides the figures shown.");
-        let ok = item("otherwise", "a\r\nb").unwrap();
-        assert_eq!(ok.otherwise.as_deref(), Some("a b"));
-        for field in ["why", "because", "otherwise"] {
+        for field in ["why", "because"] {
             let err = item(field, "escape \u{1b}[31m").unwrap_err();
             assert!(err.contains("control character"), "{field}: {err}");
         }
@@ -3577,6 +3723,86 @@ mod tests {
         // 120 characters of a two-byte letter fit the question's cap.
         assert!(item("question", &"é".repeat(120)).is_ok());
         assert!(item("question", &"é".repeat(121)).is_err());
+    }
+
+    /// `options` takes bare names and `{name, note?}` alike; a name is one
+    /// line and a note folded prose, each within its cap; at most five,
+    /// none of them empty, unknown fields refused, never the pick itself.
+    #[test]
+    fn open_item_options_are_names_or_named_notes() {
+        let with = |options: Value| {
+            parse_open_item(
+                2,
+                &json!({"id": "a", "question": "Which?", "pick": "Harmony", "options": options}),
+            )
+            .map(|(item, _)| item.options)
+        };
+        let options = with(json!([
+            "  scVI ",
+            {"name": "ComBat", "note": " Faster,\n but  flattens real biology. "},
+            {"name": "none"},
+        ]))
+        .unwrap();
+        let pairs: Vec<_> = options
+            .iter()
+            .map(|o| (o.name.as_str(), o.note.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("scVI", None),
+                ("ComBat", Some("Faster, but flattens real biology.")),
+                ("none", None),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&options[0]).unwrap(),
+            json!({"name": "scVI"})
+        );
+        assert!(with(json!([])).unwrap().is_empty());
+        assert!(with(json!(["a", "b", "c", "d", "e"])).is_ok());
+        for (options, hint) in [
+            (
+                json!(["a", "b", "c", "d", "e", "f"]),
+                "item 2 has 6 options, over its 5",
+            ),
+            (json!(["ok", "  "]), "item 2, option 2 needs a `name`"),
+            (json!([{"note": "n"}]), "item 2, option 1 needs a `name`"),
+            (
+                json!([{"name": "x", "why": "w"}]),
+                "item 2, option 1 has an unknown field `why`",
+            ),
+            (
+                json!([" harmony "]),
+                "item 2, option 1 (`harmony`) is the pick itself",
+            ),
+            (json!([{"name": "HARMONY"}]), "is the pick itself"),
+            (
+                json!(["scVI", {"name": "scvi"}]),
+                "item 2, option 2 (`scvi`) repeats an earlier option",
+            ),
+            (
+                json!(["two\nlines"]),
+                "item 2, option 1: `name` is one line",
+            ),
+            (
+                json!([{"name": "x", "note": "esc \u{1b}"}]),
+                "`note` holds a control character",
+            ),
+            (
+                json!(["x".repeat(81)]),
+                "`name` is 81 characters, over its 80",
+            ),
+            (
+                json!([{"name": "x", "note": "y".repeat(161)}]),
+                "`note` is 161 characters",
+            ),
+            (json!([7]), "item 2, option 1 is a name, or {name, note}"),
+            (json!("scVI"), "`options` is a list"),
+        ] {
+            let err = with(options).unwrap_err();
+            assert!(err.contains(hint), "{hint}: {err}");
+        }
     }
 
     /// `advance` steps the stored plan; the reply names where the agent is.

@@ -1845,7 +1845,7 @@ mod tests {
             why: "w".into(),
             pick: "p".into(),
             because: "b".into(),
-            otherwise: None,
+            options: Vec::new(),
             raised_ms: 1,
             updated_ms: 1,
         };

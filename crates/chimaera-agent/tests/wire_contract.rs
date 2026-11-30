@@ -1765,7 +1765,7 @@ fn chat_events_fixture() {
         ),
         (
             "open_items",
-            "the agent's open items (daemon-journaled from its open_items tool)",
+            "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick",
             AgentEvent::OpenItems {
                 items: vec![
                     chimaera_agent::model::OpenItem {
@@ -1774,19 +1774,30 @@ fn chat_events_fixture() {
                         why: "Batches 1 and 2 still separate by donor, so clusters would follow donors.".into(),
                         pick: "Harmony".into(),
                         because: "It keeps the rare populations apart and runs on CPU in minutes.".into(),
-                        otherwise: Some("scVI mixes better, but needs a GPU job of about two hours.".into()),
+                        options: vec![
+                            chimaera_agent::model::OpenOption {
+                                name: "scVI".into(),
+                                note: Some("Mixes better, but needs a GPU job of about two hours.".into()),
+                            },
+                            chimaera_agent::model::OpenOption {
+                                name: "ComBat".into(),
+                                note: Some("Fast, but flattens real differences between conditions.".into()),
+                            },
+                            chimaera_agent::model::OpenOption {
+                                name: "Leave uncorrected".into(),
+                                note: None,
+                            },
+                        ],
                         raised_ms: 1_700_000_000_000,
                         updated_ms: 1_700_000_060_000,
                     },
                     chimaera_agent::model::OpenItem {
                         id: "min-genes".into(),
                         question: "Minimum genes per cell?".into(),
-                        why: "It sets how many low-quality cells stay in.".into(),
                         pick: "200".into(),
-                        because: "The usual floor for this chemistry.".into(),
-                        otherwise: None,
                         raised_ms: 1_700_000_030_000,
                         updated_ms: 1_700_000_030_000,
+                        ..Default::default()
                     },
                 ],
                 closed: Vec::new(),
@@ -1799,12 +1810,10 @@ fn chat_events_fixture() {
                 items: vec![chimaera_agent::model::OpenItem {
                     id: "min-genes".into(),
                     question: "Minimum genes per cell?".into(),
-                    why: "It sets how many low-quality cells stay in.".into(),
                     pick: "200".into(),
-                    because: "The usual floor for this chemistry.".into(),
-                    otherwise: None,
                     raised_ms: 1_700_000_030_000,
                     updated_ms: 1_700_000_030_000,
+                    ..Default::default()
                 }],
                 closed: vec![
                     chimaera_agent::model::ClosedItem {
@@ -1812,7 +1821,20 @@ fn chat_events_fixture() {
                         question: "Which batch correction?".into(),
                         pick: "Harmony".into(),
                         because: Some("It keeps the rare populations apart and runs on CPU in minutes.".into()),
-                        otherwise: Some("scVI mixes better, but needs a GPU job of about two hours.".into()),
+                        options: vec![
+                            chimaera_agent::model::OpenOption {
+                                name: "scVI".into(),
+                                note: Some("Mixes better, but needs a GPU job of about two hours.".into()),
+                            },
+                            chimaera_agent::model::OpenOption {
+                                name: "ComBat".into(),
+                                note: Some("Fast, but flattens real differences between conditions.".into()),
+                            },
+                            chimaera_agent::model::OpenOption {
+                                name: "Leave uncorrected".into(),
+                                note: None,
+                            },
+                        ],
                         decided: true,
                         raised_ms: 1_700_000_000_000,
                     },
@@ -1821,7 +1843,7 @@ fn chat_events_fixture() {
                         question: "Remove doublets first?".into(),
                         pick: "Yes, with scDblFinder".into(),
                         because: None,
-                        otherwise: None,
+                        options: Vec::new(),
                         decided: false,
                         raised_ms: 1_700_000_010_000,
                     },

@@ -13,16 +13,30 @@
 
 import { formatMessageTimestamp } from "../shared/time";
 
+/** An alternative the agent weighed against its pick: a name and an
+ *  optional short note. */
+export interface OpenOption {
+  name: string;
+  note: string | null;
+}
+
 export interface OpenItem {
   id: string;
   question: string;
+  /** Context for the question ("" when the agent gave none). */
   why: string;
   pick: string;
+  /** Why the pick ("" when the agent gave none). */
   because: string;
-  otherwise: string | null;
+  /** The other options (0–5). An old journal's single `otherwise` sentence
+   *  reads as one option named by its text. */
+  options: OpenOption[];
   raisedMs: number;
   updatedMs: number;
 }
+
+/** At most this many options per item (the daemon's own bound). */
+export const OPEN_OPTIONS_MAX = 5;
 
 /** The daemon's own bound (`OPEN_ITEMS_CAP`); a longer list is refused there. */
 export const OPEN_ITEMS_MAX = 5;
@@ -61,7 +75,6 @@ export function parseOpenItems(raw: unknown): OpenItem[] {
     const question = text(e.question, LINE_MAX);
     if (id === "" || question === "" || seen.has(id)) continue;
     seen.add(id);
-    const otherwise = text(e.otherwise, TEXT_MAX);
     const raisedMs = stamp(e.raised_ms ?? e.raisedMs);
     const updatedMs = Math.max(raisedMs, stamp(e.updated_ms ?? e.updatedMs));
     out.push({
@@ -70,10 +83,33 @@ export function parseOpenItems(raw: unknown): OpenItem[] {
       why: text(e.why, TEXT_MAX),
       pick: text(e.pick, LINE_MAX),
       because: text(e.because, TEXT_MAX),
-      otherwise: otherwise === "" ? null : otherwise,
+      options: parseOptions(e),
       raisedMs,
       updatedMs,
     });
+  }
+  return out;
+}
+
+/** An item's options from the wire: `options: [{name, note?}]`, tolerant
+ *  (a bare string is a name; junk and repeated names dropped; bounded); an
+ *  old journal's `otherwise` sentence is one option named by its text. */
+function parseOptions(e: Record<string, unknown>): OpenOption[] {
+  const out: OpenOption[] = [];
+  if (Array.isArray(e.options)) {
+    for (const raw of e.options) {
+      if (out.length >= OPEN_OPTIONS_MAX) break;
+      const o = typeof raw === "string" ? { name: raw } : raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      if (o === null) continue;
+      const name = text(o.name, LINE_MAX);
+      if (name === "" || out.some((x) => x.name === name)) continue;
+      const note = text(o.note, TEXT_MAX);
+      out.push({ name, note: note === "" ? null : note });
+    }
+  }
+  if (out.length === 0) {
+    const otherwise = text(e.otherwise, TEXT_MAX);
+    if (otherwise !== "") out.push({ name: otherwise, note: null });
   }
   return out;
 }
@@ -85,7 +121,7 @@ export function openItemKey(item: OpenItem): string {
 
 /** An item's words, stamps aside: what "its text changed" compares. */
 function wording(item: OpenItem): string {
-  return JSON.stringify([item.question, item.why, item.pick, item.because, item.otherwise]);
+  return JSON.stringify([item.question, item.why, item.pick, item.because, item.options]);
 }
 
 export type OpenMarkerLabel = "Left open" | "Updated";
@@ -118,7 +154,7 @@ export interface ClosedOpenItem {
   question: string;
   pick: string;
   because: string;
-  otherwise: string | null;
+  options: OpenOption[];
   /** The agent said it went with its pick; false: it only dropped the
    *  item, so nothing is claimed about the outcome. */
   decided: boolean;
@@ -139,13 +175,12 @@ export function parseClosedItems(raw: unknown): ClosedOpenItem[] {
     const question = text(e.question, LINE_MAX);
     if (id === "" || question === "" || seen.has(id)) continue;
     seen.add(id);
-    const otherwise = text(e.otherwise, TEXT_MAX);
     out.push({
       id,
       question,
       pick: text(e.pick, LINE_MAX),
       because: text(e.because, TEXT_MAX),
-      otherwise: otherwise === "" ? null : otherwise,
+      options: parseOptions(e),
       decided: e.decided === true,
       raisedMs: stamp(e.raised_ms ?? e.raisedMs),
     });
@@ -242,17 +277,14 @@ export function openMarkerUids(
 
 // --- prose ---------------------------------------------------------------------
 
-/** The end-of-answer paragraph after an item's bold question:
- *  "Recommended: <pick>." then the reason, the why and the alternative. */
-export function turnParagraph(item: { why?: string; pick: string; because: string; otherwise: string | null }): string {
-  return [
-    item.pick.trim() !== "" ? `Recommended: ${asSentence(item.pick)}` : "",
-    asSentence(item.because),
-    asSentence(item.why ?? ""),
-    otherwiseSentence(item.otherwise) ?? "",
-  ]
-    .filter((s) => s !== "")
-    .join(" ");
+/** A phrase that follows a label or a colon. Only a pronoun or article
+ *  that starts it is lowered ("It keeps…" → "it keeps…", "A full cabin" →
+ *  "a full cabin"); any other capital is the agent's own, often a name
+ *  ("Harmony keeps…", "Seurat", "GPU", "I …"), and stays as written. */
+const LOWERED_LEADS = /^(It|Its|This|That|These|Those|They|There|The|A|An)\b/;
+export function afterColon(text: string): string {
+  const t = text.trim();
+  return LOWERED_LEADS.test(t) ? t[0].toLowerCase() + t.slice(1) : t;
 }
 
 /** A settled item's one quiet line: "<question> Went with <pick>." */
@@ -274,28 +306,15 @@ export function pickJoiner(pick: string): string {
   return /[.!?…:;]["”’)\]]*$/.test(pick.trim()) ? " " : ". ";
 }
 
-/** The alternative as one sentence: "Otherwise " + the agent's text (its
- *  own leading "Otherwise" not doubled, a sentence-initial capital lowered
- *  unless it starts an acronym or a name like "scVI"), ending in a mark.
- *  Null when there is none. */
-export function otherwiseSentence(text: string | null): string | null {
-  const t = (text ?? "").trim();
-  if (t === "") return null;
-  if (/^otherwise\b/i.test(t)) return asSentence(`O${t.slice(1)}`);
-  // "Keep…" and the article "A …" are lowered; "I …", "GPU…" and "scVI"
-  // keep theirs.
-  const lowered = /^([A-Z][a-z]|A\s)/.test(t) ? t[0].toLowerCase() + t.slice(1) : t;
-  return asSentence(`Otherwise ${lowered}`);
+/** An item's reasons as one paragraph for a place that names the pick
+ *  already (the Open card's row): the reason, then the context. */
+export function explanation(item: { why?: string; because: string }): string {
+  return [asSentence(item.because), asSentence(item.why ?? "")].filter((s) => s !== "").join(" ");
 }
 
-/** An item's explanation as one paragraph — the reason, then the why, then
- *  the alternative, the order the end-of-answer paragraph uses, so the
- *  reason sits right after the pick it explains ("It keeps…") — for a place
- *  that names the pick already (the Open card's row line). */
-export function explanation(item: { why?: string; because: string; otherwise: string | null }): string {
-  return [asSentence(item.because), asSentence(item.why ?? ""), otherwiseSentence(item.otherwise) ?? ""]
-    .filter((s) => s !== "")
-    .join(" ");
+/** "Other options: a, b, c" — the options by name, for one line. */
+export function optionNames(options: readonly OpenOption[]): string {
+  return options.map((o) => o.name).join(", ");
 }
 
 export type OpenJump = "first" | "latest";

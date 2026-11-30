@@ -1182,7 +1182,10 @@ mod tests {
             why: "w".into(),
             pick: "p".into(),
             because: "b".into(),
-            otherwise: Some("o".into()),
+            options: vec![crate::model::OpenOption {
+                name: "o".into(),
+                note: Some("n".into()),
+            }],
             raised_ms: 5,
             updated_ms: 7,
         };

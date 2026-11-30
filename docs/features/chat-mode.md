@@ -912,8 +912,10 @@ unused week reads 0%); an
 ## Open items
 
 - **What & when.** What waits on the user while the agent keeps working: a choice it would
-  otherwise have asked about, with its recommendation. Each item says what depends on the choice,
-  what the agent recommends and why, and optionally what the alternative would mean. A
+  otherwise have asked about, with its recommendation. Only the question and the recommended pick
+  are required; the agent adds, when it helps, what depends on the choice, why it recommends the
+  pick, and the other options (up to five, each a name and an optional note). Nothing forces a
+  shape: a simple choice stays one line. A
   recommendation is not a decision: the agent carries on with what does not depend on the choice,
   and answering is an ordinary reply. Permissions and direct questions keep their own cards.
   Design record:
@@ -926,16 +928,20 @@ unused week reads 0%); an
     count, **Reply to all** and the fold control, and the card grows with its items: there is no
     inner scroll box. Past half the chat pane the card scrolls as a whole. Each item is one line
     in the chat's body type (`OpenItemRow.svelte`): the question, then "Recommended:" (muted) and
-    the pick. A click opens that item in place as one paragraph — why, the reason, "Otherwise …" —
-    with quiet links after it: **Reply** · "asked at 5:46 PM" (· "changed at …" once its text
-    changed). One item is open at a time. With three or more kinds of pinned work, the card folds
+    the pick in the accent text colour. A click opens that item in place: the reason and why as
+    one paragraph cut at two lines, the other options by name on one muted line, then quiet links:
+    **Reply** · **more** · "asked at 5:46 PM" (· "changed at …" once its text changed). **more**
+    shows only when the row hides something and jumps to the block where the agent laid it all
+    out. One item is open at a time. With three or more kinds of pinned work, the card folds
     into the [work strip](loops-and-goals.md#the-folded-work-strip) as its own kind ("Open", after
     the goal and Tasks).
   - **"Left open for you" at the end of the answer** (`OpenTurnBlock.svelte`). When a turn ends,
     its answer closes with a block in the answer's own type, after the "Written this turn" line:
-    the label "Left open for you", then one paragraph per item the turn raised or reworded — the
-    question in bold, "Recommended: ⟨pick⟩.", the reason, why, "Otherwise …" — each ending in a
-    quiet **Reply**. When older items still wait, the label adds "N more from earlier", which
+    the label "Left open for you", then each item the turn raised or reworded: the question in
+    bold with why it matters, then the recommendation standing out (a thin accent rule, a small
+    "Recommended", the pick in bold, ": " and the reason), then "Other options" as a short list
+    (each name, ": " and its note) when the agent named any, and a quiet **Reply**. A short item
+    is just the question and the recommendation. When older items still wait, the label adds "N more from earlier", which
     unfolds the pinned card. Nothing is drawn mid-turn, and the tool call itself draws no row.
   - **A decided item** — a choice the agent says it made itself — is one muted line with a tick in
     that block: "⟨question⟩ Went with ⟨pick⟩." It does not join the list.
@@ -976,23 +982,25 @@ unused week reads 0%); an
   `OpenCard.svelte`, `OpenItemRow.svelte`, `OpenTurnBlock.svelte`, `OpenGlyph.svelte`,
   `replyTags.ts`, `SelectionReply.svelte`, `ReplyBox.svelte`, `UserText.svelte`,
   `openReveal.svelte.ts`, `chatReveal.ts`, the reducer in `store.svelte.ts`, `workStrip.ts`).
-  Wire: the chat event `{"type":"open_items","items":[{id, question, why, pick, because,
-  otherwise?, raised_ms, updated_ms}], "closed"?:[{id, question, pick, because?, otherwise?,
-  decided, raised_ms}]}` and the session row's `open_items` (the standing items, `null` when
+  Wire: the chat event `{"type":"open_items","items":[{id, question, pick, why?, because?,
+  options?: [{name, note?}], raised_ms, updated_ms}], "closed"?:[{id, question, pick, because?,
+  options?, decided, raised_ms}]}` and the session row's `open_items` (the standing items, `null` when
   empty).
 - **Key behaviors.**
   - **Nothing steers agents to settle items.** The tool and the instructions ask for a
     recommendation and say to send the list without an item once it is answered (in the user's
     words, however they put it) or no longer applies; they never tell an agent to decide on the
-    user's behalf. Items leave the list the way tasks leave a task list. The instructions read: "a
-    choice you would otherwise ask the user about goes in open_items with your recommendation, and
-    you carry on with what does not depend on it; send the list without an item once it is
-    answered or no longer applies. The app shows them after your reply."
+    user's behalf. Items leave the list the way tasks leave a task list. The instructions, which
+    sit right after the chat's plan paragraph (the opening every runtime reads; Codex shows little
+    else), read: "when your reply leaves the user choices to make, put each in the open_items TOOL
+    from the chimaera MCP server, with your recommendation, instead of listing them in your text,
+    and carry on with what does not depend on them; send the list without one once it is answered
+    or no longer applies."
   - **One tool, the whole list.** `open_items {items}` replaces the last list; `[]` clears it. At
     most 5 open items, plus at most 5 sent with `"state": "decided"` in the same call. `id` ≤ 40
-    characters, `question` ≤ 120, `pick` ≤ 80, `why` / `because` / `otherwise` ≤ 240 each. `id`,
-    `question` and `pick` are always required; an open item also needs `why` and `because`;
-    `otherwise` is optional. `id`, `question` and `pick` are one line of plain text: a line break,
+    characters, `question` ≤ 120, `pick` ≤ 80, `why` / `because` ≤ 240 each; `options` at most 5,
+    each a bare name or `{name, note?}` (name ≤ 80 on one line, note ≤ 160), never the pick itself.
+    Only `id`, `question` and `pick` are required. `id`, `question` and `pick` are one line of plain text: a line break,
     a control character or an invisible formatting character (bidi embeddings, overrides and
     isolates, U+061C, the zero-width space, the left-to-right and right-to-left marks,
     U+2060–U+2064, the BOM; `mcp.rs` `is_invisible_format`) is refused. The zero-width joiner and

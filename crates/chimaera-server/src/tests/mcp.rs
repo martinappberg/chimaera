@@ -540,14 +540,17 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     let a0 = first[0]["ev"]["items"][0].clone();
     assert_eq!(first[0]["ev"]["type"], "open_items");
     assert_eq!(a0["why"], "It decides what the figures show.");
-    assert!(a0.get("otherwise").is_none(), "{a0}");
+    assert!(a0.get("options").is_none(), "{a0}");
     assert_eq!(a0["raised_ms"], a0["updated_ms"]);
     let a_raised = a0["raised_ms"].as_u64().unwrap();
 
     // Second call: `a` unchanged keeps both stamps, `b` is new.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let mut b = item("b", "200");
-    b["otherwise"] = serde_json::json!("A higher floor drops more cells.");
+    b["options"] = serde_json::json!([
+        "100",
+        {"name": "500", "note": "A higher floor drops more cells."},
+    ]);
     let (is_error, text) = mcp_tool_call(
         &state,
         &sid,
@@ -562,7 +565,13 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     assert_eq!(items[0], a0, "an unchanged item keeps its stamps");
     let b_raised = items[1]["raised_ms"].as_u64().unwrap();
     assert!(b_raised > a_raised);
-    assert_eq!(items[1]["otherwise"], "A higher floor drops more cells.");
+    assert_eq!(
+        items[1]["options"],
+        serde_json::json!([
+            {"name": "100"},
+            {"name": "500", "note": "A higher floor drops more cells."},
+        ])
+    );
 
     // Third call: `a`'s pick changes, so only its `updated_ms` moves.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -596,18 +605,24 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     // Refused with the reason, nothing journaled.
     let long = "x".repeat(121);
     let mut missing = item("c", "p");
-    missing.as_object_mut().unwrap().remove("because");
+    missing.as_object_mut().unwrap().remove("pick");
     let mut too_long = item("c", "p");
     too_long["question"] = serde_json::json!(long);
     let mut blank = item("c", "p");
-    blank["why"] = serde_json::json!("   ");
+    blank["question"] = serde_json::json!("   ");
+    let mut the_pick = item("c", "p");
+    the_pick["options"] = serde_json::json!(["P"]);
     let mut extra = item("c", "p");
     extra["note"] = serde_json::json!("x");
     let six: Vec<_> = (0..6).map(|i| item(&format!("i{i}"), "p")).collect();
     for (args, hint) in [
         (serde_json::json!({}), "needs `items`"),
-        (serde_json::json!({"items": [missing]}), "needs `because`"),
-        (serde_json::json!({"items": [blank]}), "needs `why`"),
+        (serde_json::json!({"items": [missing]}), "needs `pick`"),
+        (serde_json::json!({"items": [blank]}), "needs `question`"),
+        (
+            serde_json::json!({"items": [the_pick]}),
+            "item 1, option 1 (`P`) is the pick itself",
+        ),
         (
             serde_json::json!({"items": [too_long]}),
             "`question` is 121 characters",
@@ -734,6 +749,7 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     assert_eq!(cleared[4]["ev"]["items"], serde_json::json!([]));
     assert_eq!(cleared[4]["ev"]["closed"][0]["id"], "b");
     assert_eq!(cleared[4]["ev"]["closed"][0]["decided"], false);
+    assert_eq!(cleared[4]["ev"]["closed"][0]["options"][1]["name"], "500");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !state.chat.get(&sid).unwrap().open_items.is_empty() {
         assert!(tokio::time::Instant::now() < deadline);

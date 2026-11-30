@@ -21,7 +21,7 @@
   import { messageTimestampRefreshIn } from "../shared/time";
   import OpenGlyph from "./OpenGlyph.svelte";
   import { fold } from "./motion";
-  import { explanation, openJumpLinks, type OpenItem, type OpenJump } from "./openItems";
+  import { explanation, openJumpLinks, optionNames, type OpenItem, type OpenJump } from "./openItems";
 
   /**
    * One open item: one line in the host's body type — the question, then
@@ -48,14 +48,47 @@
      *  A host listing several chats' items passes one unique across them:
      *  two agents may pick the same id. */
     groupKey?: string | null;
+    /** Whether the item's end-of-answer block exists, where "more" jumps
+     *  (its latest one): true, false (no "more"), or null when the host
+     *  cannot tell (the dashboard: the chat itself answers the jump). */
+    moreTarget?: boolean | null;
   }
-  let { item, sourceLabel = null, onReply = null, onJump, jumpDisabledReason = null, groupKey = null }: Props = $props();
+  let {
+    item,
+    sourceLabel = null,
+    onReply = null,
+    onJump,
+    jumpDisabledReason = null,
+    groupKey = null,
+    moreTarget = null,
+  }: Props = $props();
 
   const group = getContext<RowGroup | undefined>(GROUP);
   /** In a group (the chat's Open card, a dashboard chat's items) the
    *  heading carries the diamond: the rows are plain. */
   const grouped = $derived(group !== undefined || groupKey !== null);
   const said = $derived(explanation(item));
+  /** The reasons paragraph is cut at two lines: whether it hides any. */
+  let saidEl = $state<HTMLElement | null>(null);
+  let clamped = $state(false);
+  $effect(() => {
+    const el = saidEl;
+    // Re-measured when the text changes too: a reworded reason can grow
+    // past two lines without the clamped box changing size.
+    void said;
+    if (el === null) {
+      clamped = false;
+      return;
+    }
+    const measure = () => (clamped = el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  });
+  /** "more" (the item's end-of-answer block, where it is laid out in full)
+   *  when this row hides something of it and there is a block to go to. */
+  const more = $derived(moreTarget !== false && (clamped || item.options.some((o) => o.note !== null)));
   let ownOpen = $state(false);
   const key = $derived(groupKey ?? item.id);
   const expanded = $derived(group !== undefined ? group.open === key : ownOpen);
@@ -118,19 +151,34 @@
           >{sourceLabel}</span
         >{/if}
       {#if item.pick !== ""}
-        <span class="pick"><span class="rec">Recommended:</span> {item.pick}</span>
+        <span class="pick"><span class="rec">Recommended:</span> <span class="picked">{item.pick}</span></span>
       {/if}
     </span>
   </button>
   {#if expanded}
     <div class="body" transition:fold>
-      {#if said !== ""}<p>{said}</p>{/if}
+      {#if said !== ""}<p class="said" bind:this={saidEl}>{said}</p>{/if}
+      {#if item.options.length > 0}
+        <p class="others" title={optionNames(item.options)}>
+          {item.options.length === 1 ? "Other option" : "Other options"}: {optionNames(item.options)}
+        </p>
+      {/if}
       <div class="links">
         {#if onReply}
-          <button type="button" class="link" onclick={() => onReply?.()}>Reply</button>
+          <button type="button" class="link" aria-label="Reply: {item.question}" onclick={() => onReply?.()}>Reply</button>
+        {/if}
+        {#if more}
+          {#if onReply}<span class="dot" aria-hidden="true">·</span>{/if}
+          <button
+            type="button"
+            class="link"
+            title="The whole item, where the agent laid it out"
+            aria-label="More: {item.question}"
+            onclick={() => onJump("latest")}>more</button
+          >
         {/if}
         {#each links as link, i (link.which)}
-          {#if onReply || i > 0}<span class="dot" aria-hidden="true">·</span>{/if}
+          {#if onReply || more || i > 0}<span class="dot" aria-hidden="true">·</span>{/if}
           <button
             type="button"
             class="link jump"
@@ -249,6 +297,12 @@
   .rec {
     color: var(--muted);
   }
+  /* The pick stands out: the accent's text tone (contrast holds in both
+     themes), a touch heavier. */
+  .picked {
+    color: var(--accent-text);
+    font-weight: 500;
+  }
   .body {
     padding: 0 0 8px;
   }
@@ -259,6 +313,21 @@
   p {
     margin: 0;
     overflow-wrap: anywhere;
+  }
+  /* Two lines at most, never a scroll box; "more" goes to the rest. */
+  .said {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+  }
+  .others {
+    margin-top: 2px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--muted);
   }
   .links {
     display: flex;

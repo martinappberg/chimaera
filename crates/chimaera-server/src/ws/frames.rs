@@ -375,9 +375,25 @@ pub(crate) mod samples {
                     pick: "Harmony".to_string(),
                     because: "It keeps the rare populations apart and runs on CPU in minutes."
                         .to_string(),
-                    otherwise: Some(
-                        "scVI mixes better, but needs a GPU job of about two hours.".to_string(),
-                    ),
+                    options: vec![
+                        chimaera_agent::model::OpenOption {
+                            name: "scVI".to_string(),
+                            note: Some(
+                                "Mixes better, but needs a GPU job of about two hours.".to_string(),
+                            ),
+                        },
+                        chimaera_agent::model::OpenOption {
+                            name: "ComBat".to_string(),
+                            note: Some(
+                                "Fast, but flattens real differences between conditions."
+                                    .to_string(),
+                            ),
+                        },
+                        chimaera_agent::model::OpenOption {
+                            name: "Leave uncorrected".to_string(),
+                            note: None,
+                        },
+                    ],
                     raised_ms: 1_700_000_000_000,
                     updated_ms: 1_700_000_300_000,
                 }]

@@ -43,8 +43,9 @@ The landing surface of a workspace. It gathers what the workspace already record
     items across five chats the section is five lines. A click unfolds the chat's items in place
     on a tinted ground, with a quiet **Reply to all** beside the line. Each item is a
     `chat/OpenItemRow.svelte` in body type: the question, then "Recommended:" (muted) and the
-    pick. A click opens one item at a time as a paragraph — why, the reason, "Otherwise …" — with
-    quiet links: **Reply** · "asked at 5:46 PM" (· "changed at …"). A link asks the chat to scroll
+    pick in the accent text colour. A click opens one item at a time: the reason and why cut at two
+    lines, the other options by name, then quiet links: **Reply** · **more** · "asked at 5:46 PM"
+    (· "changed at …"); **more** opens the chat at the block where the agent laid it all out. A link asks the chat to scroll
     to the "Left open for you" block that lists the item (`chat/chatReveal.ts`
     `requestChatReveal`) and opens the chat. The chat side is in
     [chat-mode.md](chat-mode.md#open-items).

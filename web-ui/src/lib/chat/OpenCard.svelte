@@ -26,11 +26,13 @@
     onReplyAll?: (items: OpenItem[]) => void;
     onJump: (item: OpenItem, which: "first" | "latest") => void;
     jumpDisabledReason?: (item: OpenItem, which: "first" | "latest") => string | null;
+    /** Whether an item's end-of-answer block exists (the row's "more"). */
+    hasBlock?: (item: OpenItem) => boolean;
     /** Bumped to unfold the card (a turn's "N more still open from
      *  earlier"); a value it mounts with does nothing. */
     showRequest?: number;
   }
-  let { items, visible = true, embedded = false, readOnly = false, onReply, onReplyAll, onJump, jumpDisabledReason, showRequest = 0 }: Props =
+  let { items, visible = true, embedded = false, readOnly = false, onReply, onReplyAll, onJump, jumpDisabledReason, hasBlock, showRequest = 0 }: Props =
     $props();
 
   openRowGroup();
@@ -95,6 +97,7 @@
           onReply={readOnly ? null : () => onReply(item)}
           onJump={(which) => onJump(item, which)}
           jumpDisabledReason={(which) => jumpDisabledReason?.(item, which) ?? null}
+          moreTarget={hasBlock ? hasBlock(item) : null}
         />
       {/each}
       {#if embedded && !readOnly && onReplyAll && items.length > 1}

@@ -3991,6 +3991,7 @@
       onReplyAll={replyToOpen}
       onJump={(item, which) => openReveal.jump({ openItem: item.id, which })}
       jumpDisabledReason={openJumpReason}
+      hasBlock={(item) => openMarkers.get(item.id)?.latest !== undefined}
       showRequest={openShowRequest}
     />
   {/snippet}

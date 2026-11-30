@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   OPEN_ITEMS_MAX,
   settledLine,
-  turnParagraph,
+  afterColon,
+  optionNames,
   asSentence,
   explanation,
   openItemChanges,
@@ -10,7 +11,6 @@ import {
   openMarkerUids,
   openSummary,
   openTurnSummary,
-  otherwiseSentence,
   parseClosedItems,
   parseOpenItems,
   pickJoiner,
@@ -23,7 +23,11 @@ const wire = {
   why: "Batches 1 and 2 still separate by donor, so clusters would follow donors.",
   pick: "Harmony",
   because: "It keeps the rare populations apart and runs on CPU in minutes.",
-  otherwise: "scVI mixes better, but needs a GPU job of about two hours.",
+  options: [
+    { name: "scVI", note: "mixes better, but needs a GPU job of about two hours." },
+    { name: "ComBat", note: "fast, but tends to flatten rare populations." },
+    { name: "no correction" },
+  ],
   raised_ms: 1_795_990_000_000,
   updated_ms: 1_795_990_000_000,
 };
@@ -42,21 +46,46 @@ describe("parseOpenItems", () => {
         why: wire.why,
         pick: "Harmony",
         because: wire.because,
-        otherwise: wire.otherwise,
+        options: [
+          { name: "scVI", note: "mixes better, but needs a GPU job of about two hours." },
+          { name: "ComBat", note: "fast, but tends to flatten rare populations." },
+          { name: "no correction", note: null },
+        ],
         raisedMs: 1_795_990_000_000,
         updatedMs: 1_795_990_000_000,
       },
     ]);
   });
 
-  it("is tolerant: junk entries, unknown fields, a missing otherwise, a wrapper object", () => {
-    const { otherwise: _drop, ...plain } = wire;
-    const out = parseOpenItems({ items: [null, 3, "x", { ...plain, zz_later: { n: 1 } }] });
+  it("is tolerant: junk entries, unknown fields, missing why/because/options, a wrapper object", () => {
+    const short = { id: "s", question: "Keep it?", pick: "yes" };
+    const out = parseOpenItems({ items: [null, 3, "x", { ...short, zz_later: { n: 1 } }] });
     expect(out).toHaveLength(1);
-    expect(out[0].otherwise).toBeNull();
+    expect(out[0]).toMatchObject({ why: "", because: "", options: [] });
     expect(parseOpenItems(undefined)).toEqual([]);
     expect(parseOpenItems("nope")).toEqual([]);
     expect(parseOpenItems({ items: "nope" })).toEqual([]);
+  });
+
+  it("reads options tolerantly: names required, notes optional, bounded, repeats dropped", () => {
+    const [a] = parseOpenItems([
+      { ...wire, options: [{ name: "A", note: "" }, "B", { note: "no name" }, { name: "A" }, 7, ...["C", "D", "E", "F", "G"].map((name) => ({ name }))] },
+    ]);
+    expect(a.options.map((o) => [o.name, o.note])).toEqual([
+      ["A", null],
+      ["B", null],
+      ["C", null],
+      ["D", null],
+      ["E", null],
+    ]);
+  });
+
+  it("reads an old journal's otherwise as one option named by its text", () => {
+    const { options: _drop, ...old } = wire;
+    const [a] = parseOpenItems([{ ...old, otherwise: "scVI mixes better." }]);
+    expect(a.options).toEqual([{ name: "scVI mixes better.", note: null }]);
+    const [b] = parseClosedItems([{ id: "c", question: "Q?", pick: "p", otherwise: "keep them", decided: true }]);
+    expect(b.options).toEqual([{ name: "keep them", note: null }]);
   });
 
   it("drops items without an id or a question, keeps the first of a repeated id, caps the list", () => {
@@ -135,9 +164,9 @@ describe("parseClosedItems", () => {
       null,
       { id: "cells", question: "again" },
     ]);
-    expect(out.map((c) => [c.id, c.decided, c.otherwise, c.raisedMs])).toEqual([
-      ["cells", true, null, 5],
-      ["genes", false, null, 0],
+    expect(out.map((c) => [c.id, c.decided, c.options.length, c.raisedMs])).toEqual([
+      ["cells", true, 0, 5],
+      ["genes", false, 0, 0],
     ]);
     expect(parseClosedItems(undefined)).toEqual([]);
   });
@@ -216,38 +245,30 @@ describe("prose", () => {
     expect(pickJoiner("Recompute.")).toBe(" ");
   });
 
-  it("words the alternative once, as a sentence", () => {
-    expect(otherwiseSentence("scVI mixes better, but needs a GPU")).toBe("Otherwise scVI mixes better, but needs a GPU.");
-    expect(otherwiseSentence("Keep and flag them.")).toBe("Otherwise keep and flag them.");
-    expect(otherwiseSentence("A full cabin offers more shelter")).toBe("Otherwise a full cabin offers more shelter.");
-    expect(otherwiseSentence("I would keep them")).toBe("Otherwise I would keep them.");
-    expect(otherwiseSentence("Otherwise keep them")).toBe("Otherwise keep them.");
-    expect(otherwiseSentence("otherwise: keep them!")).toBe("Otherwise: keep them!");
-    expect(otherwiseSentence("GPU job of two hours")).toBe("Otherwise GPU job of two hours.");
-    expect(otherwiseSentence("")).toBeNull();
-    expect(otherwiseSentence(null)).toBeNull();
+  it("lowers a phrase after a colon; names and acronyms keep their case", () => {
+    expect(afterColon("It keeps rare populations apart")).toBe("it keeps rare populations apart");
+    expect(afterColon("A full cabin")).toBe("a full cabin");
+    expect(afterColon("I would keep them")).toBe("I would keep them");
+    expect(afterColon("GPU job of two hours")).toBe("GPU job of two hours");
+    expect(afterColon("Harmony keeps rare cells apart")).toBe("Harmony keeps rare cells apart");
+    expect(afterColon("Python is faster")).toBe("Python is faster");
+    expect(afterColon("The journal prefers primary sources")).toBe("the journal prefers primary sources");
+    expect(afterColon("Anything goes")).toBe("Anything goes");
   });
 
-  it("writes the end-of-answer paragraph and the settled line", () => {
-    expect(
-      turnParagraph({ pick: "recompute", because: "It takes ten minutes", why: "Mixing methods would skew batch 3", otherwise: "the rerun is saved" }),
-    ).toBe("Recommended: recompute. It takes ten minutes. Mixing methods would skew batch 3. Otherwise the rerun is saved.");
-    expect(turnParagraph({ pick: "", because: "", otherwise: null })).toBe("");
+  it("writes the settled line and the options by name", () => {
     expect(settledLine({ question: "Drop the 212 low-quality cells?", pick: "dropping them" })).toBe(
       "Drop the 212 low-quality cells? Went with dropping them.",
     );
+    expect(optionNames(item().options)).toBe("scVI, ComBat, no correction");
   });
 
-  it("writes an explanation as one paragraph, never a run-on", () => {
+  it("writes the reasons as one paragraph: the reason, then the context", () => {
     expect(asSentence("It runs on CPU")).toBe("It runs on CPU.");
     expect(asSentence("Really?")).toBe("Really?");
-    expect(
-      explanation({
-        why: "Batches still separate by donor",
-        because: "It keeps rare populations apart.",
-        otherwise: "scVI mixes better",
-      }),
-    ).toBe("It keeps rare populations apart. Batches still separate by donor. Otherwise scVI mixes better.");
-    expect(explanation({ because: "", otherwise: null })).toBe("");
+    expect(explanation({ why: "Batches still separate by donor", because: "It keeps rare populations apart." })).toBe(
+      "It keeps rare populations apart. Batches still separate by donor.",
+    );
+    expect(explanation({ because: "" })).toBe("");
   });
 });

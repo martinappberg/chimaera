@@ -861,7 +861,7 @@ async fn a_fresh_conversation_ends_the_old_open_items_and_plan() {
         why: "w".into(),
         pick: "p".into(),
         because: "b".into(),
-        otherwise: None,
+        options: Vec::new(),
         raised_ms: 1,
         updated_ms: 1,
     };

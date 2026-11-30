@@ -134,9 +134,24 @@ export function blockWeight(
       }
       return textLines(block.text, charsPerLine) + 0.5;
     case "open_turn":
-      // The label, a paragraph of about three lines an item, one quiet
-      // line per settled item.
-      return (block.open.length > 0 ? 1 + 3 * block.open.length : 0) + block.settled.length;
+      // The label; per item its question and why, the recommendation and
+      // its reason, the options' label and each option with its note, all
+      // weighed by length, and Reply; one quiet line per settled item.
+      return (
+        (block.open.length > 0 ? 1 : 0) +
+        block.open.reduce(
+          (n, { item }) =>
+            n +
+            textLines(`${item.question} ${item.why}`, charsPerLine) +
+            textLines(`Recommended ${item.pick}: ${item.because}`, charsPerLine) +
+            1 +
+            (item.options.length > 0
+              ? 1 + item.options.reduce((m, o) => m + textLines(`${o.name}: ${o.note ?? ""}`, charsPerLine), 0)
+              : 0),
+          0,
+        ) +
+        block.settled.length
+      );
     case "wake":
     case "goal":
     case "finished":

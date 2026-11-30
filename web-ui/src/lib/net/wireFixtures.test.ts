@@ -128,6 +128,31 @@ describe("wire fixtures are what the Rust tests wrote", () => {
   });
 });
 
+/** The fixtures' full item's options, as every surface reads them. */
+const BATCH_OPTIONS = [
+  { name: "scVI", note: "Mixes better, but needs a GPU job of about two hours." },
+  { name: "ComBat", note: "Fast, but flattens real differences between conditions." },
+  { name: "Leave uncorrected", note: null },
+];
+
+describe("open items on session rows: the chat socket's ready, the events bus, the roster", () => {
+  it("every row that carries open_items reads to the same items through parseOpenItems", () => {
+    const rows: unknown[] = [
+      (chatSocket.cases.find((c) => c.name === "ready")?.frame as { session?: { open_items?: unknown } } | undefined)?.session
+        ?.open_items,
+      ...(eventsBus.cases.find((c) => c.name === "sessions")?.frame as { sessions?: { open_items?: unknown }[] }).sessions!.map(
+        (s) => s.open_items,
+      ),
+      ...(sessionRows.cases as { frame: { open_items?: unknown } }[]).map((c) => c.frame.open_items),
+    ].filter((v) => Array.isArray(v));
+    expect(rows.length, "the ready frame, the sessions frame and a roster row carry open_items").toBeGreaterThanOrEqual(3);
+    for (const raw of rows) {
+      const [batch] = parseOpenItems(raw);
+      expect(batch).toMatchObject({ id: "batch-correction", pick: "Harmony", options: BATCH_OPTIONS });
+    }
+  });
+});
+
 describe("chat-events: every AgentEvent variant through the chat socket and the reducer", () => {
   const cases = chatEvents.cases as { name: string; frame: { seq: number; ts: number; ev: { type: string } } }[];
 
@@ -203,6 +228,7 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     if (block?.kind !== "open_turn") return;
     // Raised and closed in one turn: only under Settled.
     expect(block.open.map((o) => o.item.id)).toEqual(["min-genes"]);
+    expect(block.settled[0].options).toEqual(BATCH_OPTIONS);
     // Only the decided one; "doublets" was dropped and is not mentioned.
     expect(block.settled.map((c) => [c.id, c.decided])).toEqual([["batch-correction", true]]);
   });
@@ -215,9 +241,11 @@ describe("chat-events: every AgentEvent variant through the chat socket and the 
     store.apply(frame as unknown as SeqEvent, true);
     const [batch, genes] = store.openItems;
     expect(batch).toEqual(expect.objectContaining({ id: "batch-correction", question: "Which batch correction?", pick: "Harmony" }));
-    expect(batch.otherwise).not.toBeNull();
+    expect(batch.options).toEqual(BATCH_OPTIONS);
+    expect(batch.why).not.toBe("");
     expect(batch.updatedMs).toBeGreaterThan(batch.raisedMs);
-    expect(genes.otherwise).toBeNull();
+    // The short item: an id, a question and a pick, nothing else.
+    expect(genes).toMatchObject({ pick: "200", why: "", because: "", options: [] });
     // Nothing is drawn mid-turn: the turn's close writes its block.
     expect(store.blocks.some((b) => b.kind === "open_turn")).toBe(false);
     store.apply({ seq: frame!.seq + 1, ts: frame!.ts + 1, ev: { type: "turn_completed", turn_id: "t", usage: {} } } as SeqEvent);

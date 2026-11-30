@@ -1258,7 +1258,19 @@
             {
               "because": "It keeps the rare populations apart and runs on CPU in minutes.",
               "id": "batch-correction",
-              "otherwise": "scVI mixes better, but needs a GPU job of about two hours.",
+              "options": [
+                {
+                  "name": "scVI",
+                  "note": "Mixes better, but needs a GPU job of about two hours."
+                },
+                {
+                  "name": "ComBat",
+                  "note": "Fast, but flattens real differences between conditions."
+                },
+                {
+                  "name": "Leave uncorrected"
+                }
+              ],
               "pick": "Harmony",
               "question": "Which batch correction?",
               "raised_ms": 1700000000000,
@@ -1266,13 +1278,11 @@
               "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors."
             },
             {
-              "because": "The usual floor for this chemistry.",
               "id": "min-genes",
               "pick": "200",
               "question": "Minimum genes per cell?",
               "raised_ms": 1700000030000,
-              "updated_ms": 1700000030000,
-              "why": "It sets how many low-quality cells stay in."
+              "updated_ms": 1700000030000
             }
           ],
           "type": "open_items"
@@ -1281,7 +1291,7 @@
         "ts": 1700000000070
       },
       "name": "open_items",
-      "note": "the agent's open items (daemon-journaled from its open_items tool)"
+      "note": "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick"
     },
     {
       "frame": {
@@ -1291,7 +1301,19 @@
               "because": "It keeps the rare populations apart and runs on CPU in minutes.",
               "decided": true,
               "id": "batch-correction",
-              "otherwise": "scVI mixes better, but needs a GPU job of about two hours.",
+              "options": [
+                {
+                  "name": "scVI",
+                  "note": "Mixes better, but needs a GPU job of about two hours."
+                },
+                {
+                  "name": "ComBat",
+                  "note": "Fast, but flattens real differences between conditions."
+                },
+                {
+                  "name": "Leave uncorrected"
+                }
+              ],
               "pick": "Harmony",
               "question": "Which batch correction?",
               "raised_ms": 1700000000000
@@ -1306,13 +1328,11 @@
           ],
           "items": [
             {
-              "because": "The usual floor for this chemistry.",
               "id": "min-genes",
               "pick": "200",
               "question": "Minimum genes per cell?",
               "raised_ms": 1700000030000,
-              "updated_ms": 1700000030000,
-              "why": "It sets how many low-quality cells stay in."
+              "updated_ms": 1700000030000
             }
           ],
           "type": "open_items"

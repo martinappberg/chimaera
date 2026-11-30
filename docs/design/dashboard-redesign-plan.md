@@ -69,11 +69,6 @@ from. One thing is new: agents can leave **open items**.
     never asked for) is shown, once, as a quiet "went with" line. "I don't
     want to steer the agent into settling things that are open … just so
     that things are working like normal chat transcripts work today."
-17. **The chat's own type, no small boxes.** Open items read like the answer:
-    the same size, colour and line height as the agent's prose, one
-    paragraph per question. The unfolded Open card grows with its items
-    instead of scrolling inside a small box (Martin: the small scrollable
-    card "is the bad one").
 14. **Open is one line per chat on the dashboard.** A chat's items unfold in
     place. With twelve items across five chats the section is five lines.
 15. **Replies are editable tags.** Reply and Reply to all put one tag per item
@@ -82,6 +77,22 @@ from. One thing is new: agents can leave **open items**.
     draft, drawn as pills, as mentions are.
 16. **One output can lead.** A picture an agent embedded in its answer may take
     a larger tile. Nobody has to choose it.
+17. **The chat's own type, no small boxes.** Open items read like the answer:
+    the same size, colour and line height as the agent's prose, one
+    paragraph per question. The unfolded Open card grows with its items
+    instead of scrolling inside a small box (Martin: the small scrollable
+    card "is the bad one").
+18. **The recommendation stands out; options are a free list; nothing is
+    forced.** A choice need not be binary: an item may name up to five
+    other options, each with a short note. At the end of the answer the
+    recommendation gets a quiet accent rule and "Recommended", the pick in
+    bold with its reason; the card and dashboard keep it short with a
+    "more" link to where the agent laid it out. Only the question and the
+    pick are required: "let's not force it … It could also just mention it
+    shorter." Replies stay free text. (A Codex test chat first listed its
+    choices as a table in its reply and called the tool only when asked:
+    the instruction sentence was where Codex does not read, and now opens
+    the instructions with the plan paragraph.)
 
 Model for all of it: the chat's task list (`update_plan`), which works because
 the agent restates the whole list as part of its work and it dies with the chat.
@@ -130,13 +141,19 @@ the whole list; `[]` clears it.
   "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors.",
   "pick": "Harmony",
   "because": "It keeps the rare populations apart and runs on CPU in minutes.",
-  "otherwise": "scVI mixes better, but needs a GPU job of about two hours."
+  "options": [
+    {"name": "scVI", "note": "Mixes better, but needs a GPU job of about two hours."},
+    {"name": "ComBat", "note": "Fast, but flattens real differences between conditions."},
+    "Leave uncorrected"
+  ]
 }]}
 ```
 
-- At most 5 items. `id` up to 40 characters; `question` 120; `pick` 80; `why`,
-  `because`, `otherwise` 240 each. `otherwise` is optional; the rest are
-  required and non-empty.
+- At most 5 items. Only `id` (up to 40 characters), `question` (120) and
+  `pick` (80) are required. `why` and `because` (240 each) and `options` (at
+  most 5, each a bare name or `{name, note?}`: name 80, note 160, never the
+  pick and never repeated) are added only when they help; a simple choice is
+  the question and the pick.
 - `id` is the agent's own stable name for the item. The same `id` in the next
   call is the same item.
 - The daemon stamps `raised_ms` when an `id` first appears and `updated_ms`
@@ -150,9 +167,10 @@ the whole list; `[]` clears it.
 ### The wire
 
 - Chat journal event, daemon-authored through `annotate`:
-  `{"type":"open_items","items":[{id, question, why, pick, because, otherwise?, raised_ms, updated_ms}]}`.
+  `{"type":"open_items","items":[{id, question, pick, why?, because?, options?, raised_ms, updated_ms}]}`
+  (`options`: `[{name, note?}]`; absent fields are left off the wire).
   The event also carries `closed` when the call closed anything:
-  `[{id, question, pick, because?, otherwise?, decided, raised_ms}]`.
+  `[{id, question, pick, because?, options?, decided, raised_ms}]`.
   `decided` is true when the agent said what it went with and false when it
   only left the item out, in which case `pick` is the last recommendation and
   the UI does not present it as the outcome.

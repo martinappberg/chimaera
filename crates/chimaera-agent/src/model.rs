@@ -101,8 +101,15 @@ pub const OPEN_ITEM_ID_MAX: usize = 40;
 pub const OPEN_ITEM_QUESTION_MAX: usize = 120;
 /// An open item's `pick`: what the agent is going with.
 pub const OPEN_ITEM_PICK_MAX: usize = 80;
-/// An open item's `why`, `because` and `otherwise`, a sentence or two each.
+/// An open item's `why` and `because`, a sentence or two each.
 pub const OPEN_ITEM_TEXT_MAX: usize = 240;
+/// Bound on an open item's `options`: the alternatives to `pick` the agent
+/// names, none when there are none.
+pub const OPEN_ITEM_OPTIONS_CAP: usize = 5;
+/// An option's `name`, one line, like `pick`.
+pub const OPEN_ITEM_OPTION_NAME_MAX: usize = 80;
+/// An option's `note`: what choosing it would mean, a short sentence.
+pub const OPEN_ITEM_OPTION_NOTE_MAX: usize = 160;
 /// Items one `open_items` call may settle with `state: "decided"`.
 pub const OPEN_ITEMS_DECIDED_CAP: usize = 5;
 /// Bound on [`AgentEvent::OpenItems`]'s `closed` record.
@@ -1901,21 +1908,37 @@ pub enum PlanStatus {
     Done,
 }
 
-/// One entry of [`AgentEvent::OpenItems`]. `raised_ms` is when the daemon
-/// first saw this `id` in the chat's list; `updated_ms` when any of its text
-/// last changed (equal to `raised_ms` until then). Both are daemon stamps
-/// (epoch ms), never the agent's.
+/// One entry of [`AgentEvent::OpenItems`]: a `question` and the agent's
+/// recommendation (`pick`), each one line. The rest is what the agent chose
+/// to add, each omitted when empty: `why` what depends on the choice,
+/// `because` why it recommends `pick`, `options` the other choices (at most
+/// [`OPEN_ITEM_OPTIONS_CAP`], never `pick` itself). `raised_ms` is when the
+/// daemon first saw this `id` in the chat's list; `updated_ms` when any of
+/// its text last changed (equal to `raised_ms` until then). Both are daemon
+/// stamps (epoch ms), never the agent's.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenItem {
     pub id: String,
     pub question: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
     pub pick: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub because: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub otherwise: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<OpenOption>,
     pub raised_ms: u64,
     pub updated_ms: u64,
+}
+
+/// One alternative to an open item's `pick`: its `name` (one line, at most
+/// [`OPEN_ITEM_OPTION_NAME_MAX`]) and, when the agent gave one, a `note` on
+/// what choosing it would mean (at most [`OPEN_ITEM_OPTION_NOTE_MAX`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenOption {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One entry of [`AgentEvent::OpenItems`]'s `closed`: an item this event
@@ -1930,8 +1953,9 @@ pub struct ClosedItem {
     pub pick: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub because: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub otherwise: Option<String>,
+    /// The item's other choices, as the card showed them; omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<OpenOption>,
     pub decided: bool,
     pub raised_ms: u64,
 }
@@ -1944,7 +1968,7 @@ impl OpenItem {
             && self.why == other.why
             && self.pick == other.pick
             && self.because == other.because
-            && self.otherwise == other.otherwise
+            && self.options == other.options
     }
 }
 

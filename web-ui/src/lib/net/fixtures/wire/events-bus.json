@@ -91,7 +91,19 @@
               {
                 "because": "It keeps the rare populations apart and runs on CPU in minutes.",
                 "id": "batch-correction",
-                "otherwise": "scVI mixes better, but needs a GPU job of about two hours.",
+                "options": [
+                  {
+                    "name": "scVI",
+                    "note": "Mixes better, but needs a GPU job of about two hours."
+                  },
+                  {
+                    "name": "ComBat",
+                    "note": "Fast, but flattens real differences between conditions."
+                  },
+                  {
+                    "name": "Leave uncorrected"
+                  }
+                ],
                 "pick": "Harmony",
                 "question": "Which batch correction?",
                 "raised_ms": 1700000000000,
