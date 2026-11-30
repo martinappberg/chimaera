@@ -82,11 +82,11 @@ passage, cell, region or shape; five agent runtimes under the person's own
 accounts; SSH hosts; agents that message each other; switching a conversation
 between chat and the agent's own terminal interface.
 
-**Off the story:** the dashboard and Mastermind. The maintainer expects to
-retire them; do not feature or mention them on the homepage or in the README's
-story text. The docs page keeps their usage section while they ship. The agent
-browser gets one line in the README and nothing on the homepage, because agents
-driving a browser is common.
+**Off the story:** the dashboard and the Mastermind. Do not feature or mention
+them on the homepage or in the README's story text. The docs page keeps a usage
+section for the dashboard; the Mastermind, off by default since 2026-11-30, is on
+no public page. The agent browser gets one line in the README and nothing on the
+homepage, because agents driving a browser is common.
 
 ## Fact sheet
 
@@ -226,8 +226,9 @@ Decisions the maintainer made while it was built, so the next pass keeps them:
 - Captures and the scripted workspace use one fictional sample project, never
   anyone's real work.
 
-The dashboard and Mastermind are documented on the docs page while they ship,
-and appear nowhere in the story text of the homepage or the README.
+The docs page describes the dashboard in a usage section; the dashboard appears
+nowhere in the story text of the homepage or the README. The Mastermind was retired behind
+a setting on 2026-11-30 (#447) and is not described on any public page.
 
 Short clips for social posts are a separate piece of work once the PowerPoint
 program has landed: one feature and one audience each (the cluster workspace, the
