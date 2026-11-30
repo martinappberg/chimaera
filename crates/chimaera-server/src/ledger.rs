@@ -211,6 +211,16 @@ pub(crate) struct LedgerStore {
     /// The boot entries restore has not settled yet, and the boot links.
     /// Every write while it is set carries them (see `merge_pending`).
     pending: Option<BootLedger>,
+    /// Bound Mastermind chats held back while `mastermind.enabled` is off:
+    /// never respawned, but carried by every write (and their journals kept,
+    /// `dormant_ids`) so turning the Mastermind on brings them back
+    /// (`mastermind_switched`). Unlike `pending`, they never hold back the
+    /// journal budget.
+    dormant: Vec<LedgerEntry>,
+    /// Sessions being parked: their driver is stopping on purpose, and the
+    /// chat exit path must neither retire them into Recents nor unbind them
+    /// (`chat::handle_chat_exit` asks [`take_parking`]).
+    parking: std::collections::HashSet<String>,
     /// Runs after each boot entry's restore outcome (tests).
     restore_step: Option<crate::persist::Hook>,
 }
@@ -223,6 +233,8 @@ impl LedgerStore {
             hold: crate::persist::Hold::new(true),
             booted: false,
             pending: None,
+            dormant: Vec::new(),
+            parking: std::collections::HashSet::new(),
             restore_step: None,
         }
     }
@@ -672,8 +684,32 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
 /// `snapshot`, plus the boot entries restore has not settled. Pending is
 /// read first: an entry is live before it settles, so it can be in both
 /// (deduped by id) but never in neither.
+/// What the next ledger write would hold (the Unix-only Mastermind boot
+/// tests).
+#[cfg(all(test, unix))]
+pub(crate) fn snapshot_for_tests(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
+    snapshot_with_pending(state)
+}
+
 fn snapshot_with_pending(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
-    let pending = crate::lock(&state.ledger).pending.clone();
+    forget_unbound_dormant(state, None);
+    let (pending, dormant) = {
+        let ledger = crate::lock(&state.ledger);
+        (ledger.pending.clone(), ledger.dormant.clone())
+    };
+    let (mut entries, links) = snapshot_pending_only(state, pending);
+    for entry in dormant {
+        if !entries.iter().any(|e| e.id == entry.id) {
+            entries.push(entry);
+        }
+    }
+    (entries, links)
+}
+
+fn snapshot_pending_only(
+    state: &AppState,
+    pending: Option<BootLedger>,
+) -> (Vec<LedgerEntry>, HashMap<String, String>) {
     let (entries, links) = snapshot(state);
     merge_pending(entries, links, pending.as_ref())
 }
@@ -815,7 +851,33 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
         }
         let workspace = crate::lock(&state.workspaces).get(&entry.workspace_id);
         let plan = plan_restore(entry, restore, workspace.is_some());
+        // A workspace's bound Mastermind, while the Mastermind is off: kept
+        // dormant (its entry, its binding, its journal), never respawned —
+        // hidden, it could still run its loops and goal where nobody sees
+        // or stops them.
+        // A bound Mastermind's respawn runs under the switch lock, deciding
+        // on the setting as it reads then; a switch landing meanwhile waits
+        // and then sees the session (`mastermind_switched`).
+        let bound_mastermind = matches!(plan, RestorePlan::Respawn)
+            && workspace
+                .as_ref()
+                .is_some_and(|w| bound_as_mastermind(w, &entry.id));
+        let _switching = if bound_mastermind {
+            Some(SWITCHING.lock().await)
+        } else {
+            None
+        };
+        let dormant = bound_mastermind
+            && workspace
+                .as_ref()
+                .is_some_and(|w| is_dormant_mastermind(state, w, entry));
         let settled = match plan {
+            RestorePlan::Respawn if dormant => {
+                tracing::info!(session = %entry.id,
+                    "the Mastermind is off (mastermind.enabled); its session waits, unspawned");
+                park(state, entry.clone());
+                true
+            }
             RestorePlan::Respawn => {
                 let workspace = workspace.expect("plan requires a workspace");
                 if entry.agent.is_some() {
@@ -838,6 +900,10 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
                     // stop's write keeps what its process owes (`merge_pending`).
                     Ok(()) => {
                         respawned += 1;
+                        // Switched off while it was spawning: park it now.
+                        if bound_mastermind && !crate::workspaces::mastermind_enabled(state) {
+                            park_one(state, &entry.id, Some(entry));
+                        }
                         !stopping(state)
                     }
                     Err(err) if err.is::<RestoreStopped>() => false,
@@ -892,6 +958,227 @@ pub(crate) async fn restore(state: &Arc<AppState>, boot: BootLedger) {
         );
         state.changes.notify_waiters();
     }
+}
+
+/// Whether `entry` is `workspace`'s bound Mastermind chat while the
+/// Mastermind is off.
+fn is_dormant_mastermind(
+    state: &AppState,
+    workspace: &crate::workspaces::Workspace,
+    entry: &LedgerEntry,
+) -> bool {
+    !crate::workspaces::mastermind_enabled(state)
+        && entry
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.ui == SessionUi::Chat)
+        && workspace
+            .mastermind
+            .as_ref()
+            .is_some_and(|m| m.session_id == entry.id)
+}
+
+/// Hold `entry` dormant (one row per id).
+fn park(state: &AppState, entry: LedgerEntry) {
+    let mut ledger = crate::lock(&state.ledger);
+    ledger.dormant.retain(|e| e.id != entry.id);
+    ledger.dormant.push(entry);
+}
+
+/// The ids held dormant: their journals stay out of the prune.
+pub(crate) fn dormant_ids(state: &AppState) -> Vec<String> {
+    crate::lock(&state.ledger)
+        .dormant
+        .iter()
+        .map(|e| e.id.clone())
+        .collect()
+}
+
+/// Release `id`'s parking mark: its exit is handled.
+pub(crate) fn take_parking(state: &AppState, id: &str) {
+    crate::lock(&state.ledger).parking.remove(id);
+}
+
+/// Whether `id` is being parked (its exit not handled yet).
+pub(crate) fn is_parking(state: &AppState, id: &str) -> bool {
+    parking(state, id)
+}
+
+fn parking(state: &AppState, id: &str) -> bool {
+    crate::lock(&state.ledger).parking.contains(id)
+}
+
+/// Every change of the Mastermind's running state — a switch's park or
+/// wake, a boot restore's respawn of a bound Mastermind — runs under this
+/// one lock, so a quick off/on/off converges on the setting as it ends up.
+static SWITCHING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How long a wake waits for a parked session's exit to be handled.
+const PARKED_EXIT_WAIT: Duration = Duration::from_secs(15);
+
+/// Forget every parking mark: the daemon is stopping, so no parked exit
+/// will be handled (`handle_chat_exit` returns early), and a mark must not
+/// outlive the process it was about. The dormant entries themselves are
+/// carried by the stop's ledger write.
+pub(crate) fn clear_parking(state: &AppState) {
+    crate::lock(&state.ledger).parking.clear();
+}
+
+/// `mastermind.enabled` changed (a settings PUT or a hand-edit). Runs on
+/// the runtime, off the settings path that noticed it, under
+/// [`SWITCHING`], acting on the setting as it reads THEN: off parks every
+/// live bound Mastermind chat (its ledger entry dormant, its binding kept,
+/// its driver stopped); on respawns every dormant entry still bound.
+pub(crate) fn mastermind_switched(state: &Arc<AppState>, before: bool, after: bool) {
+    if before == after {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let state = state.clone();
+    rt.spawn(async move {
+        let _switching = SWITCHING.lock().await;
+        if crate::workspaces::mastermind_enabled(&state) {
+            wake_dormant(&state).await;
+        } else {
+            park_live(&state);
+        }
+    });
+}
+
+/// The workspaces' bound Mastermind ids.
+fn bound_masterminds(state: &AppState) -> Vec<(String, String)> {
+    crate::lock(&state.workspaces)
+        .mastermind_bindings()
+        .into_iter()
+        .collect()
+}
+
+/// Park the live session `sid`: its ledger entry (from the live snapshot,
+/// else `known`) goes dormant, then its driver stops. Without an entry to
+/// keep it is left running (a stop would lose it). Caller holds
+/// [`SWITCHING`].
+fn park_one(state: &AppState, sid: &str, known: Option<&LedgerEntry>) {
+    if parking(state, sid) {
+        return;
+    }
+    let entry = snapshot(state)
+        .0
+        .into_iter()
+        .find(|e| e.id == sid)
+        .or_else(|| known.cloned());
+    let Some(entry) = entry else {
+        tracing::warn!(session = %sid, "a Mastermind to park has no ledger entry; left running");
+        return;
+    };
+    park(state, entry);
+    crate::lock(&state.ledger).parking.insert(sid.to_string());
+    if state.chat.kill(sid) {
+        tracing::info!(session = %sid,
+            "the Mastermind is off; its session stopped and waits, unspawned");
+    } else {
+        crate::lock(&state.ledger).parking.remove(sid);
+    }
+    state.changes.notify_waiters();
+}
+
+/// Park every live bound Mastermind. Caller holds [`SWITCHING`].
+fn park_live(state: &Arc<AppState>) {
+    if stopping(state) {
+        return;
+    }
+    for (_, sid) in bound_masterminds(state) {
+        if state.chat.get(&sid).is_some_and(|c| c.alive) {
+            park_one(state, &sid, None);
+        }
+    }
+}
+
+/// Respawn every dormant entry still bound. An entry leaves the dormant
+/// list only once its session is back (never in between: the ledger would
+/// drop it), a parked session's pending exit is waited out first, and a
+/// setting that went off meanwhile parks it again. Caller holds
+/// [`SWITCHING`].
+async fn wake_dormant(state: &Arc<AppState>) {
+    forget_unbound_dormant(state, None);
+    let dormant = crate::lock(&state.ledger).dormant.clone();
+    for entry in dormant {
+        if stopping(state) || !crate::workspaces::mastermind_enabled(state) {
+            break;
+        }
+        let workspace = crate::lock(&state.workspaces).get(&entry.workspace_id);
+        let Some(workspace) = workspace.filter(|w| bound_as_mastermind(w, &entry.id)) else {
+            continue;
+        };
+        // Parked a moment ago: its exit removes the old identity, so the
+        // respawn must come after it.
+        let deadline = tokio::time::Instant::now() + PARKED_EXIT_WAIT;
+        while parking(state, &entry.id) || state.chat.contains(&entry.id) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if parking(state, &entry.id) || state.chat.contains(&entry.id) {
+            tracing::warn!(session = %entry.id,
+                "the Mastermind's previous process has not exited; it waits for the next switch");
+            continue;
+        }
+        match respawn(state, &entry, workspace).await {
+            Ok(()) => {
+                crate::lock(&state.ledger)
+                    .dormant
+                    .retain(|e| e.id != entry.id);
+                if !crate::workspaces::mastermind_enabled(state) {
+                    park_one(state, &entry.id, Some(&entry));
+                }
+            }
+            Err(err) => tracing::warn!(session = %entry.id, %err,
+                "the Mastermind was switched on but its session did not come back; it waits for the next boot"),
+        }
+    }
+    state.changes.notify_waiters();
+}
+
+/// Whether `workspace` binds `sid` as its Mastermind.
+fn bound_as_mastermind(workspace: &crate::workspaces::Workspace, sid: &str) -> bool {
+    workspace
+        .mastermind
+        .as_ref()
+        .is_some_and(|m| m.session_id == sid)
+}
+
+/// Drop every dormant entry whose workspace no longer binds it (re-bound,
+/// unbound or removed): at the next boot it would otherwise respawn as an
+/// ordinary visible chat. Called on every ledger write, by the binding
+/// routes and by workspace removal. A workspace with a binding change in
+/// flight (`mastermind_switching`: a PUT spawning its successor, which may
+/// still roll back) keeps its entry, unless it is `settled`, the workspace
+/// whose change the caller itself has just completed.
+pub(crate) fn forget_unbound_dormant(state: &AppState, settled: Option<&str>) {
+    let dormant = crate::lock(&state.ledger).dormant.clone();
+    if dormant.is_empty() {
+        return;
+    }
+    let in_flight = crate::lock(&state.mastermind_switching).clone();
+    let keep: std::collections::HashSet<String> = {
+        let workspaces = crate::lock(&state.workspaces);
+        dormant
+            .iter()
+            .filter(|e| {
+                (in_flight.contains(&e.workspace_id) && settled != Some(e.workspace_id.as_str()))
+                    || workspaces
+                        .get(&e.workspace_id)
+                        .is_some_and(|w| bound_as_mastermind(&w, &e.id))
+            })
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    crate::lock(&state.ledger)
+        .dormant
+        .retain(|e| keep.contains(&e.id));
 }
 
 #[derive(Debug, PartialEq)]

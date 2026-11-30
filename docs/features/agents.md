@@ -189,7 +189,7 @@ which the free plans still have. Once available, the host's account-specific cat
   gets an accent one-click update; your own install gets quiet information (chimaera never
   touches an install it doesn't own). The menu paints instantly from the window's last-known
   catalog and re-detects in the background; only a window that has never seen a catalog shows
-  the pulse. The Mastermind dock still offers Claude Code and Codex and starts on whichever of
+  the pulse. The Mastermind dock (while `mastermind.enabled` is on) still offers Claude Code and Codex and starts on whichever of
   them is the launcher default. Home has no agent list of its own.
 
 ## Managed runtimes — install / update / theming shims
@@ -525,7 +525,7 @@ which the free plans still have. Once available, the host's account-specific cat
   (needs_permission only: a permission, plan approval, or question blocking the agent), alive-gated
   because a crashed chat driver stays registered (alive:false, errored) until deleted. Finished and
   waiting-for-input sessions are news, not a number: they wear the unread mark (bold name + accent
-  dot, see [notifications.md](notifications.md)). The dashboard's attention lane stays the broader
+  dot, see [notifications.md](notifications.md)). The dashboard's Open section blocks on the broader
   `needsAttention` (needs_permission | idle_prompt | errored). Chimaera owns renaming for **all** session kinds (only claude has an
   in-TUI `/rename`); the pin outranks every derived name on every surface. Kill drops the row locally
   even if the DELETE fails (already-gone/unreachable), and **tombstones** the id until a daemon
@@ -656,7 +656,7 @@ which the free plans still have. Once available, the host's account-specific cat
   returns the full guide, and `check_document {path}` returns a readable report (a relative path
   resolves against the session's cwd, then its workspace root). Both are read-only and
   pre-approved for native Claude/Codex sessions (`mcp::ALWAYS_ALLOWED_TOOLS`, beside `notify`,
-  `open_browser` and `update_plan`); ACP providers retain their native approval behavior. In the preview, a quiet
+  `open_browser`, `update_plan` and `open_items`); ACP providers retain their native approval behavior. In the preview, a quiet
   **"N issues"** chip appears on the markdown toolbar when the document has errors or warnings
   (red with any error, amber otherwise; notes only appear in its popover); clicking an issue
   reveals its line in reading, live or source. For agents launched **outside** Chimaera,

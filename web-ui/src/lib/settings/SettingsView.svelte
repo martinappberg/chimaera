@@ -7,8 +7,10 @@
    * spec-pinned chords render read-only at the end of the Keyboard section.
    */
   import { CATEGORIES, SETTINGS, type SettingDef } from "./schema";
+  import { settingRowHidden } from "./gates";
   import {
     flushSettings,
+    getSetting,
     isModified,
     settingsLoaded,
     settingsSaveRejection,
@@ -79,7 +81,8 @@
     );
   }
 
-  const visible = $derived(SETTINGS.filter(matches));
+  const mastermindOn = $derived(getSetting("mastermind.enabled"));
+  const visible = $derived(SETTINGS.filter((d) => !settingRowHidden(d.id, mastermindOn) && matches(d)));
 
   /** The unsaved indicator's tooltip, by why the write did not land. */
   const unsavedTitle = $derived.by(() => {
@@ -158,8 +161,10 @@
   }
 
   /** The Agents section's own schema rows: agent communication, a titled
-   *  block under the bespoke binaries panel. */
-  const isCommsDef = (d: SettingDef) => d.id.startsWith("agents.communication.");
+   *  block under the bespoke binaries panel. Open items and the Mastermind
+   *  ride on the same tools, so they sit in that block. */
+  const isCommsDef = (d: SettingDef) =>
+    d.id.startsWith("agents.communication.") || d.id === "agents.openItems.enabled" || d.id === "mastermind.enabled";
   /** Agent-wide session behavior: a titled block of its own. */
   const isContextDef = (d: SettingDef) => d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt";
   /** The agent browser's own block. */

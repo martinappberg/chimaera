@@ -356,19 +356,22 @@ fn refresh_job(state: &Arc<AppState>) -> bool {
     if !matches!(disk, Disk::Loaded(..)) {
         return false;
     }
-    let (changed, ignore_changed, wakes_before, wakes_after) = {
+    let (changed, ignore_changed, wakes_before, wakes_after, mastermind_before, mastermind_after) = {
         let mut store = crate::lock(&state.settings);
         if store.mtime != recorded {
             return false;
         }
         let ignore_before = store.map.get("quickOpen.ignoreDirs").cloned();
         let wakes_before = crate::comms::policy_in(&store.map);
+        let mastermind_before = crate::workspaces::mastermind_in(&store.map);
         let changed = store.install(disk);
         (
             changed,
             ignore_before != store.map.get("quickOpen.ignoreDirs").cloned(),
             wakes_before,
             crate::comms::policy_in(&store.map),
+            mastermind_before,
+            crate::workspaces::mastermind_in(&store.map),
         )
     };
     if ignore_changed {
@@ -378,6 +381,8 @@ fn refresh_job(state: &Arc<AppState>) -> bool {
     }
     // A hand-edit that loosens the wake policy lets go of requests too.
     crate::comms::policy_changed(state, wakes_before, wakes_after);
+    // And one that switches the Mastermind parks or wakes it.
+    crate::ledger::mastermind_switched(state, mastermind_before, mastermind_after);
     if changed {
         state.changes.notify_waiters();
     }
@@ -449,13 +454,14 @@ pub(crate) async fn get_settings(State(state): State<Arc<AppState>>) -> Response
 fn put_job(state: &Arc<AppState>, map: Map) -> Result<(), WriteError> {
     refresh_job(state);
     let body = encode(&map)?;
-    let (path, before, ignore_before, wakes_before, after_write) = {
+    let (path, before, ignore_before, wakes_before, mastermind_before, after_write) = {
         let store = crate::lock(&state.settings);
         (
             store.path.clone(),
             agent_path_snapshot(&store.map),
             store.map.get("quickOpen.ignoreDirs").cloned(),
             crate::comms::policy_in(&store.map),
+            crate::workspaces::mastermind_in(&store.map),
             store.after_write.clone(),
         )
     };
@@ -465,6 +471,7 @@ fn put_job(state: &Arc<AppState>, map: Map) -> Result<(), WriteError> {
     let agent_paths_changed = before != agent_path_snapshot(&map);
     let ignore_dirs_changed = ignore_before.as_ref() != map.get("quickOpen.ignoreDirs");
     let wakes_after = crate::comms::policy_in(&map);
+    let mastermind_after = crate::workspaces::mastermind_in(&map);
     crate::lock(&state.settings).install(Disk::Loaded(map, mtime));
     // The settings mutex is released: regenerate_shims re-locks it.
     if agent_paths_changed {
@@ -481,6 +488,9 @@ fn put_job(state: &Arc<AppState>, map: Map) -> Result<(), WriteError> {
     }
     // A looser wake policy lets go of the requests it no longer asks about.
     crate::comms::policy_changed(state, wakes_before, wakes_after);
+    // Switching the Mastermind parks its live session or wakes the dormant
+    // one (`ledger::mastermind_switched`).
+    crate::ledger::mastermind_switched(state, mastermind_before, mastermind_after);
     // Wake /ws/events subscribers so every window converges live.
     state.changes.notify_waiters();
     Ok(())

@@ -37,6 +37,13 @@
 //! pages in an answer: `#inline`, the `--ch-*` theme variables, a chart
 //! library's own light or dark theme, and `chimaera.send` / `draft`. Only
 //! `codex_argv.json` changes.
+//! Re-blessed 2026-11-29 (dashboard redesign): the Mastermind is off unless
+//! `mastermind.enabled`, and a worker is told of one only where its
+//! workspace has an enabled, bound Mastermind — the comms paragraph's
+//! `"mastermind"` addressee and the comms tool descriptions follow that, so
+//! the supervised view has its own `supervised_tools.json`; the settings
+//! pre-allow `open_items`. `worker_tools.json`, `supervised_tools.json`,
+//! `worker_instructions.txt` and `worker_settings.json` change.
 
 use super::support::*;
 use crate::{lock, AppState};
@@ -85,7 +92,10 @@ async fn set_comms(state: &Arc<AppState>, on: bool) {
         state,
         Method::PUT,
         "/api/v1/settings",
-        Some(serde_json::json!({"agents.communication.enabled": on})),
+        Some(serde_json::json!({
+            "agents.communication.enabled": on,
+            "mastermind.enabled": true,
+        })),
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
@@ -94,6 +104,8 @@ async fn set_comms(state: &Arc<AppState>, on: bool) {
 #[tokio::test]
 async fn worker_mcp_view_is_unchanged() {
     let state = test_state();
+    // The supervised view below needs the Mastermind on (default off).
+    set_comms(&state, true).await;
     let ws = make_workspace(&state, "agent-view").await;
     let worker = inject_agent(&state, "wk");
     lock(&state.session_workspaces).insert(worker.clone(), ws.clone());
@@ -106,7 +118,7 @@ async fn worker_mcp_view_is_unchanged() {
     check("worker_instructions.txt", &instructions_of(&init, &worker));
 
     // Supervised: the same worker once its workspace has a Mastermind —
-    // the same tools, one more clause in the paragraph.
+    // the same tools, whose descriptions (and the paragraph) now name it.
     let mm = inject_agent(&state, "mmk");
     lock(&state.session_workspaces).insert(mm.clone(), ws.clone());
     lock(&state.workspaces)
@@ -120,7 +132,7 @@ async fn worker_mcp_view_is_unchanged() {
         )
         .unwrap();
     check(
-        "worker_tools.json",
+        "supervised_tools.json",
         &pretty(&rpc(&state, &worker, "wk", "tools/list").await),
     );
     let init = rpc(&state, &worker, "wk", "initialize").await;
@@ -136,7 +148,7 @@ async fn worker_mcp_view_is_unchanged() {
         .set_plugin_on(&ws, "mycelium", true)
         .unwrap();
     check(
-        "worker_tools.json",
+        "supervised_tools.json",
         &pretty(&rpc(&state, &worker, "wk", "tools/list").await),
     );
 

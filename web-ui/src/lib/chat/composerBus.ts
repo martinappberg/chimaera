@@ -8,21 +8,36 @@
 import type { ImageAttachment } from "./images";
 
 /** Where inserted text goes in the draft: `inline` joins the draft's last
- *  line after a space (a mention, a provenance tag); `block` starts its own
- *  paragraph (a quoted passage, which must begin a line to read as one). */
-export type InsertPlacement = "inline" | "block";
+ *  line after a space (a mention, a provenance tag); `line` starts a new line
+ *  (a reply tag, `replyTags.ts`); `block` starts its own paragraph (a quoted
+ *  passage, which must begin a line to read as one). */
+export type InsertPlacement = "inline" | "line" | "block";
+
+/** What rides with an insert besides its text: reply tags it holds, short
+ *  form and whole text (the composer takes them into its short forms
+ *  before it reads the text), and where the caret goes — the draft's end,
+ *  or the end of the inserted text's first line. */
+export interface InsertExtra {
+  tags?: { short: string; whole: string }[];
+  /** Build the inserted text from the tags themselves, one per line with
+   *  `trailing` after the first, using the short forms this composer gives
+   *  them (the inserted text is then only the fallback). */
+  build?: { trailing: string };
+  caret?: "end" | "firstLine";
+}
 
 /** One delivery into a composer: text for the draft ("" for none) and, with
  *  it, an image for the attachment strip. Text and image travel together so a
  *  region reference's locator and its pixels always land in the SAME composer
  *  — split across two mounted views of a chat, the image would leave later
  *  as a message of its own, with no words. */
-type InsertFn = (text: string, placement: InsertPlacement, image?: ImageAttachment) => void;
+type InsertFn = (text: string, placement: InsertPlacement, image?: ImageAttachment, extra?: InsertExtra) => void;
 
 interface Pending {
   text: string;
   placement: InsertPlacement;
   image?: ImageAttachment;
+  extra?: InsertExtra;
 }
 
 const registry = new Map<string, InsertFn>();
@@ -44,7 +59,7 @@ export function registerComposer(sessionId: string, insert: InsertFn, view?: obj
   const queued = pending.get(sessionId);
   if (queued !== undefined) {
     pending.delete(sessionId);
-    for (const item of queued) insert(item.text, item.placement, item.image);
+    for (const item of queued) insert(item.text, item.placement, item.image, item.extra);
   }
   return () => {
     if (registry.get(sessionId) === insert) registry.delete(sessionId);
@@ -63,14 +78,18 @@ export function insertIntoComposer(
   placement: InsertPlacement = "inline",
   view?: object,
   image?: ImageAttachment,
+  extra?: InsertExtra,
 ): boolean {
   const insert = (view !== undefined ? byView.get(view) : undefined) ?? registry.get(sessionId);
   if (insert !== undefined) {
-    insert(text, placement, image);
+    insert(text, placement, image, extra);
     return true;
   }
   const queued = pending.get(sessionId) ?? [];
-  queued.push(image !== undefined ? { text, placement, image } : { text, placement });
+  const item: Pending = { text, placement };
+  if (image !== undefined) item.image = image;
+  if (extra !== undefined) item.extra = extra;
+  queued.push(item);
   while (queued.length > MAX_PENDING) queued.shift();
   pending.set(sessionId, queued);
   return true;

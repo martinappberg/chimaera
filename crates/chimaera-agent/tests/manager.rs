@@ -843,6 +843,126 @@ async fn a_resumed_respawn_keeps_its_jobs_and_a_fresh_one_does_not() {
     }
 }
 
+/// A resumed respawn's row starts with the open items and plan brief its
+/// journal last held; a respawn that starts a NEW conversation in the same
+/// journal (no resume) journals their end, so a later resume does not bring
+/// the old conversation's notes back.
+#[tokio::test]
+async fn a_fresh_conversation_ends_the_old_open_items_and_plan() {
+    use chimaera_agent::model::{OpenItem, PlanEntry, PlanStatus};
+    let fx = fixture();
+    let id = "s-notes";
+    fx.manager
+        .spawn(&ClaudeAdapter, spec(id, &fx.cwd, "normal"))
+        .expect("spawn");
+    let item = OpenItem {
+        id: "a".into(),
+        question: "Which?".into(),
+        why: "w".into(),
+        pick: "p".into(),
+        because: "b".into(),
+        options: Vec::new(),
+        raised_ms: 1,
+        updated_ms: 1,
+    };
+    fx.manager
+        .annotate(
+            id,
+            AgentEvent::OpenItems {
+                items: vec![item.clone()],
+                closed: Vec::new(),
+            },
+        )
+        .unwrap();
+    fx.manager
+        .annotate(
+            id,
+            AgentEvent::Plan {
+                entries: vec![PlanEntry {
+                    content: "Fit".into(),
+                    status: PlanStatus::InProgress,
+                    ..PlanEntry::default()
+                }],
+            },
+        )
+        .unwrap();
+    let until = |what: &'static str, done: Box<dyn Fn(&chimaera_agent::ChatInfo) -> bool>| {
+        let manager = Arc::clone(&fx.manager);
+        async move {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                if manager.get(id).is_some_and(|i| done(&i)) {
+                    return;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    until(
+        "folded",
+        Box::new(|i| !i.open_items.is_empty() && i.plan.is_some()),
+    )
+    .await;
+    let respawn = |resumes: bool| {
+        let manager = Arc::clone(&fx.manager);
+        let cwd = fx.cwd.clone();
+        async move {
+            assert!(manager.kill(id));
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while manager.get(id).is_some_and(|i| i.alive) {
+                assert!(tokio::time::Instant::now() < deadline, "exit");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            manager.remove(id);
+            let mut again = spec(id, &cwd, "normal");
+            again.resumes = resumes;
+            manager.spawn(&ClaudeAdapter, again).expect("respawn")
+        }
+    };
+    // A resume is seeded with both.
+    let info = respawn(true).await;
+    assert_eq!(info.open_items, vec![item]);
+    assert!(info.plan.is_some());
+    // A fresh conversation starts with neither and journals their end...
+    let info = respawn(false).await;
+    assert!(info.open_items.is_empty() && info.plan.is_none());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let replay = {
+            let manager = Arc::clone(&fx.manager);
+            tokio::task::spawn_blocking(move || manager.attach(id, 0))
+                .await
+                .expect("attach task")
+                .expect("attach")
+                .replay
+        };
+        let last_items = replay.iter().rev().find_map(|e| match &e.ev {
+            AgentEvent::OpenItems { items, .. } => Some(items.len()),
+            _ => None,
+        });
+        let last_plan = replay.iter().rev().find_map(|e| match &e.ev {
+            AgentEvent::Plan { entries } => Some(entries.len()),
+            _ => None,
+        });
+        if last_items == Some(0) && last_plan == Some(0) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{last_items:?} {last_plan:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // ...so the next resume does not bring the old ones back.
+    let info = respawn(true).await;
+    assert!(
+        info.open_items.is_empty() && info.plan.is_none(),
+        "{info:?}"
+    );
+    fx.manager.kill(id);
+}
+
 /// The 2.1.281 transcript surfaces end to end (fake-claude `showcase`):
 /// narration journals as PROSE, tool batches get their labels, a subagent
 /// closes with exactly one finished line (report + footprint) and a clean

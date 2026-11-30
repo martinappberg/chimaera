@@ -131,6 +131,7 @@ Recorded at codex 0.159.3 (2026-10-03).
 
 ## MCP tool calls and elicitation
 
+- A `mcpToolCall` item with `server: "chimaera"` and `tool: "open_items"` draws no row, at `item/started` and `item/completed` alike: the daemon journals the open items itself ([Pass 66](passes.md#pass-66--2026-11-29-chimaeras-open_items-tool-draws-no-row-no-cli-probed)).
 - Every codex chat spawn injects `-c mcp_servers.chimaera.url` with a secret-free URL and `-c mcp_servers.chimaera.bearer_token_env_var`; codex reads the env var and sends `Authorization: Bearer <key>`. The env is owner-only, unlike argv in `/proc` (Pass 19 addendum, codex 0.144.2).
 - A codex MCP tool call does not raise `item/permissions/requestApproval`. With approvals on, it raises the server request `mcpServer/elicitation/request` (Pass 18, codex 0.144.2):
 

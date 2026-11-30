@@ -14,6 +14,7 @@
  * quota errors must never break the surface).
  */
 import { api, ApiError } from "../net/api";
+import { isAbsolute, joinPath } from "../shared/paths";
 
 export type TimelineKind = "episode" | "command" | "job" | "session" | "knowledge" | "note";
 export type EpisodeEnd = "finished" | "interrupted" | "errored" | "exited" | "unknown";
@@ -31,6 +32,30 @@ export interface TimelineEvidence {
   files_n: number;
   tools: number;
   recorded?: TimelineRecorded;
+  /** Files the turn produced that a person looks at (figures, reports,
+   *  tables…): workspace-relative, at most 12 (`OUTPUTS_MAX`). Absent on
+   *  older rows. */
+  outputs?: string[];
+  /** The produced files the agent embedded inline in its answer, with its
+   *  caption when it gave one (same path convention as `outputs`), at most
+   *  12. Absent on older rows. */
+  shown?: TimelineShown[];
+}
+
+export interface TimelineShown {
+  path: string;
+  caption?: string;
+}
+
+/** The daemon's cap on an episode's `evidence.outputs`. */
+export const OUTPUTS_MAX = 12;
+
+/** An evidence path (`evidence.files`, `evidence.outputs`) as an absolute
+ *  one: the daemon writes a path workspace-relative when the file is under
+ *  the workspace root and absolute otherwise (a chat in a managed worktree
+ *  outside it). The rule `TimelineRow`'s own `abs` applies. */
+export function evidencePath(wsRoot: string | null, p: string): string {
+  return isAbsolute(p) || wsRoot === null ? p : joinPath(wsRoot, p);
 }
 
 export interface TimelineCommand {
@@ -134,6 +159,27 @@ async function json<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** `evidence.shown`, tolerantly: `{path, caption?}` objects with string
+ *  fields (a bare path string is read as one without a caption), at most
+ *  `OUTPUTS_MAX`; anything else is dropped. */
+export function parseShown(raw: unknown): TimelineShown[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TimelineShown[] = [];
+  for (const x of raw) {
+    if (out.length >= OUTPUTS_MAX) break;
+    if (typeof x === "string") {
+      if (x !== "") out.push({ path: x });
+      continue;
+    }
+    if (x === null || typeof x !== "object") continue;
+    const { path, caption } = x as { path?: unknown; caption?: unknown };
+    if (typeof path !== "string" || path === "") continue;
+    const c = typeof caption === "string" ? caption.trim().slice(0, 200) : "";
+    out.push(c !== "" ? { path, caption: c } : { path });
+  }
+  return out;
+}
+
 /** Defensive entry parse (the compute.ts idiom): a malformed row is dropped,
  *  never allowed to blank the whole list. Optional sub-objects pass through
  *  typed — every consumer treats their fields as possibly absent. */
@@ -142,6 +188,20 @@ export function parseEntry(raw: unknown): TimelineEntry | null {
   const r = raw as Record<string, unknown>;
   if (typeof r.seq !== "number" || typeof r.ts !== "number" || typeof r.kind !== "string") {
     return null;
+  }
+  const ev = r.evidence as Record<string, unknown> | undefined;
+  if (typeof ev === "object" && ev !== null && ("outputs" in ev || "shown" in ev)) {
+    // Paths render as tiles and become file opens, captions as text: only
+    // strings, bounded.
+    const evidence = { ...(ev as unknown as TimelineEvidence) };
+    if ("outputs" in ev) {
+      const raw = ev.outputs;
+      evidence.outputs = Array.isArray(raw)
+        ? raw.filter((p): p is string => typeof p === "string" && p !== "").slice(0, OUTPUTS_MAX)
+        : [];
+    }
+    if ("shown" in ev) evidence.shown = parseShown(ev.shown);
+    return { ...(r as unknown as TimelineEntry), evidence };
   }
   return r as unknown as TimelineEntry;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { SeqEvent } from "./chatWs";
+import type { ChatSessionInfo, SeqEvent } from "./chatWs";
 import { ChatStore, compactionNotice } from "./store.svelte";
 import { toolSpanMs } from "./toolLabels";
 
@@ -2650,5 +2650,202 @@ describe("tool timing and prose honesty", () => {
       "tool",
       ["message", "Done."],
     ]);
+  });
+});
+
+describe("ChatStore open items", () => {
+  const T = 1_795_990_000_000;
+  const batch = {
+    id: "batch-correction",
+    question: "Which batch correction?",
+    why: "Batches 1 and 2 still separate by donor.",
+    pick: "Harmony",
+    because: "It keeps the rare populations apart.",
+    otherwise: "scVI mixes better, but needs a GPU.",
+    raised_ms: T + 2_000,
+    updated_ms: T + 2_000,
+  };
+  const genes = {
+    id: "min-genes",
+    question: "Minimum genes per cell?",
+    why: "It sets how many low-quality cells stay in.",
+    pick: "200",
+    because: "The usual floor for this chemistry.",
+    raised_ms: T + 4_000,
+    updated_ms: T + 4_000,
+  };
+  const reworded = { ...batch, pick: "scVI", updated_ms: T + 20_000 };
+  function foldAt(events: [number, Record<string, unknown>][]): ChatStore {
+    const store = new ChatStore();
+    events.forEach(([ts, ev], i) => store.apply({ seq: i + 1, ts, ev } as SeqEvent));
+    return store;
+  }
+  const turnBlocks = (store: ChatStore) =>
+    store.blocks.flatMap((b) =>
+      b.kind === "open_turn"
+        ? [{ open: b.open.map((o) => [o.item.id, o.raised ? "raised" : "changed"]), earlier: b.earlier, settled: b.settled.map((c) => [c.id, c.decided]), seq: b.seq }]
+        : [],
+    );
+  const turn = (t: number, ...events: Record<string, unknown>[]): [number, Record<string, unknown>][] => [
+    [t, { type: "turn_started", turn_id: `t${t}` }],
+    ...events.map((ev, i): [number, Record<string, unknown>] => [t + 1 + i, ev]),
+    [t + 900, { type: "turn_completed", turn_id: `t${t}`, usage: { output_tokens: 1 } }],
+  ];
+  const STREAM: [number, Record<string, unknown>][] = [
+    [T, { type: "init", native_session_id: "s" }],
+    ...turn(T + 1_000, { type: "open_items", items: [batch] }, { type: "open_items", items: [batch, genes] }),
+    // Restated as it was: the turn did nothing to them.
+    ...turn(T + 10_000, { type: "open_items", items: [batch, genes] }),
+    // Reworded one; the other untouched.
+    ...turn(T + 20_000, { type: "open_items", items: [reworded, genes] }),
+  ];
+
+  it("writes one block at the turn's close: raised and reworded items, the untouched counted", () => {
+    const store = foldAt(STREAM);
+    expect(store.openItems.map((i) => [i.id, i.pick])).toEqual([
+      ["batch-correction", "scVI"],
+      ["min-genes", "200"],
+    ]);
+    expect(turnBlocks(store).map(({ seq: _seq, ...b }) => b)).toEqual([
+      { open: [["batch-correction", "raised"], ["min-genes", "raised"]], earlier: 0, settled: [] },
+      { open: [["batch-correction", "changed"]], earlier: 1, settled: [] },
+    ]);
+    // After the turn's own end line, never inside the turn.
+    const kinds = store.blocks.map((b) => b.kind);
+    expect(kinds.indexOf("open_turn")).toBe(kinds.indexOf("turn_end") + 1);
+    expect([...store.unhandledEventTypes]).toEqual([]);
+  });
+
+  it("draws nothing mid-turn: the block lands at the close", () => {
+    const store = foldAt(STREAM.slice(0, 3));
+    expect(store.openItems).toHaveLength(1);
+    expect(turnBlocks(store)).toEqual([]);
+  });
+
+  it("settles decided items; a dropped one leaves without a line", () => {
+    const store = foldAt([
+      ...STREAM.slice(0, 5),
+      ...turn(
+        T + 30_000,
+        { type: "open_items", items: [batch, genes, { ...batch, id: "tmp", question: "Temp?", raised_ms: T + 30_001, updated_ms: T + 30_001 }] },
+        {
+          type: "open_items",
+          items: [genes],
+          closed: [
+            { id: "batch-correction", question: batch.question, pick: "Harmony", because: batch.because, decided: true, raised_ms: batch.raised_ms },
+            { id: "tmp", question: "Temp?", pick: "x", decided: false, raised_ms: T + 30_001 },
+          ],
+        },
+      ),
+    ]);
+    // The dropped one (tmp, raised and dropped in the turn) is not mentioned.
+    expect(turnBlocks(store).at(-1)).toMatchObject({
+      open: [],
+      earlier: 1,
+      settled: [["batch-correction", true]],
+    });
+    expect(store.openItems.map((i) => i.id)).toEqual(["min-genes"]);
+  });
+
+  it("a turn that only dropped an item writes no block", () => {
+    const store = foldAt([
+      ...STREAM.slice(0, 5),
+      ...turn(T + 30_000, {
+        type: "open_items",
+        items: [genes],
+        closed: [{ id: "batch-correction", question: batch.question, pick: "Harmony", decided: false, raised_ms: batch.raised_ms }],
+      }),
+    ]);
+    expect(turnBlocks(store)).toHaveLength(1);
+    expect(store.openItems.map((i) => i.id)).toEqual(["min-genes"]);
+  });
+
+  it("an interrupted turn closes the same way, before its Stopped mark", () => {
+    const store = foldAt([
+      [T, { type: "init", native_session_id: "s" }],
+      [T + 1, { type: "turn_started", turn_id: "t" }],
+      [T + 2, { type: "open_items", items: [batch] }],
+      [T + 3, { type: "turn_aborted", turn_id: "t", reason: "interrupted", interrupted: true }],
+    ]);
+    expect(turnBlocks(store)).toHaveLength(1);
+    const kinds = store.blocks.map((b) => b.kind);
+    expect(kinds.slice(-2)).toEqual(["open_turn", "notice"]);
+  });
+
+  it("an exit closes the running turn, and keeps the list (the view hides it)", () => {
+    const store = foldAt([
+      [T, { type: "init", native_session_id: "s" }],
+      [T + 1, { type: "turn_started", turn_id: "t" }],
+      [T + 2, { type: "open_items", items: [batch] }],
+      [T + 3, { type: "exited", status: 0 }],
+    ]);
+    expect(turnBlocks(store)).toHaveLength(1);
+    expect(store.openItems).toHaveLength(1);
+    expect(foldAt([...STREAM, [T + 50_000, { type: "forked", native: true, source_agent: "claude" }]]).openItems).toEqual([]);
+  });
+
+  it("a list carried over a restart, restated, writes nothing; one rewording writes one block", () => {
+    const head: [number, Record<string, unknown>][] = [
+      ...STREAM.slice(0, 5),
+      [T + 40_000, { type: "exited", status: 0 }],
+      [T + 600_000, { type: "init", native_session_id: "s" }],
+    ];
+    const restated = foldAt([...head, ...turn(T + 601_000, { type: "open_items", items: [batch, genes] })]);
+    expect(turnBlocks(restated)).toHaveLength(1);
+    const changed = foldAt([...head, ...turn(T + 601_000, { type: "open_items", items: [reworded, genes] })]);
+    expect(turnBlocks(changed).at(-1)).toMatchObject({ open: [["batch-correction", "changed"]], earlier: 1 });
+  });
+
+  it("an old journal (no `closed`, an event outside a turn) still writes its Left open block", () => {
+    const store = foldAt([
+      [T, { type: "init", native_session_id: "s" }],
+      [T + 1, { type: "open_items", items: [batch] }],
+      ...turn(T + 10, { type: "message_chunk", turn_id: `t${T + 10}`, text: "ok" }),
+    ]);
+    expect(turnBlocks(store).map((b) => b.open)).toEqual([[["batch-correction", "raised"]]]);
+  });
+
+  it("a journal compacted at a later turn's start gives that turn the same block as live", () => {
+    const live = foldAt(STREAM);
+    // Journal::compact cuts at a turn_started and journals no standing list:
+    // the kept tail starts at the third turn.
+    const cut = STREAM.findIndex(([, ev]) => ev.type === "turn_started" && ev.turn_id === `t${T + 20_000}`);
+    const truncated = new ChatStore();
+    STREAM.slice(cut).forEach(([ts, ev], i) => truncated.apply({ seq: cut + i + 1, ts, ev } as SeqEvent));
+    expect(turnBlocks(truncated)).toEqual(turnBlocks(live).slice(-1));
+    expect(truncated.openItems).toEqual(live.openItems);
+    // Long-standing items are not raised in the first kept turn.
+    const quiet = new ChatStore();
+    const restated = STREAM.findIndex(([, ev]) => ev.type === "turn_started" && ev.turn_id === `t${T + 10_000}`);
+    STREAM.slice(restated, restated + 3).forEach(([ts, ev], i) => quiet.apply({ seq: restated + i + 1, ts, ev } as SeqEvent));
+    expect(turnBlocks(quiet)).toEqual([]);
+  });
+
+  it("a journal that starts at its first entry trusts its baseline; a `truncated` marker does not", () => {
+    // From the start: an item absent at the turn's start was raised in it,
+    // whatever its stamp says (a clock that stepped back).
+    const early = { ...batch, raised_ms: T - 60_000, updated_ms: T - 60_000 };
+    const known = foldAt([
+      [T, { type: "init", native_session_id: "s" }],
+      ...turn(T + 10_000, { type: "open_items", items: [early] }),
+    ]);
+    expect(turnBlocks(known).map((b) => b.open)).toEqual([[["batch-correction", "raised"]]]);
+    // After a truncation marker the same old stamp is not this turn's raise.
+    const cut = foldAt([
+      [T, { type: "init", native_session_id: "s" }],
+      [T + 1, { type: "truncated" }],
+      ...turn(T + 10_000, { type: "open_items", items: [early] }),
+    ]);
+    expect(turnBlocks(cut)).toEqual([]);
+  });
+
+  it("replay rebuilds the same blocks after a journal reset", () => {
+    const live = foldAt(STREAM);
+    const replayed = foldAt(STREAM);
+    replayed.onReady({ alive: true, exit_status: null, model: null, current_mode: null } as unknown as ChatSessionInfo, 0, 0);
+    expect(replayed.openItems).toEqual([]);
+    STREAM.forEach(([ts, ev], i) => replayed.apply({ seq: i + 1, ts, ev } as SeqEvent));
+    expect(turnBlocks(replayed)).toEqual(turnBlocks(live));
+    expect(replayed.openItems).toEqual(live.openItems);
   });
 });

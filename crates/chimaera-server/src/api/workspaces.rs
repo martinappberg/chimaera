@@ -183,6 +183,16 @@ pub(crate) async fn put_mastermind(
                 .to_string(),
         );
     }
+    // Retired unless switched on: a session spawned now would hold the
+    // Mastermind's role while nothing agent-facing knows of it, hidden and
+    // never parked. Refused before anything is touched; DELETE stays open.
+    if !crate::workspaces::mastermind_enabled(&state) {
+        return err(
+            StatusCode::CONFLICT,
+            "the Mastermind is switched off (mastermind.enabled) — turn it on in Settings first"
+                .to_string(),
+        );
+    }
     let Some(_guard) = MastermindSwitchGuard::acquire(&state, &id) else {
         return err(
             StatusCode::CONFLICT,
@@ -313,6 +323,10 @@ pub(crate) async fn put_mastermind(
             if let Some(old) = &old {
                 retire_mastermind_session(&state, &old.session_id).await;
             }
+            // Only now, with the successor bound for good, may a dormant
+            // record of the previous binding go: a failed spawn rolls the
+            // binding back to it, and its record must still be there.
+            crate::ledger::forget_unbound_dormant(&state, Some(&id));
             Json(row).into_response()
         }
         Err(failure) => {
@@ -374,6 +388,7 @@ pub(crate) async fn delete_mastermind(
         )
             .into_response();
     }
+    crate::ledger::forget_unbound_dormant(&state, Some(&id));
     retire_mastermind_session(&state, &cfg.session_id).await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -459,6 +474,7 @@ pub(crate) async fn delete_workspace(
     let removed = crate::lock(&state.workspaces).remove(&id);
     match removed {
         Ok(true) => {
+            crate::ledger::forget_unbound_dormant(&state, Some(&id));
             if let Some(cfg) = mastermind {
                 retire_mastermind_session(&state, &cfg.session_id).await;
             }

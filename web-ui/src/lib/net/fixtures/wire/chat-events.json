@@ -1250,6 +1250,98 @@
       },
       "name": "mode_switch_sign_in",
       "note": "the chat's process started again for a new sign-in"
+    },
+    {
+      "frame": {
+        "ev": {
+          "items": [
+            {
+              "because": "It keeps the rare populations apart and runs on CPU in minutes.",
+              "id": "batch-correction",
+              "options": [
+                {
+                  "name": "scVI",
+                  "note": "Mixes better, but needs a GPU job of about two hours."
+                },
+                {
+                  "name": "ComBat",
+                  "note": "Fast, but flattens real differences between conditions."
+                },
+                {
+                  "name": "Leave uncorrected"
+                }
+              ],
+              "pick": "Harmony",
+              "question": "Which batch correction?",
+              "raised_ms": 1700000000000,
+              "updated_ms": 1700000060000,
+              "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors."
+            },
+            {
+              "id": "min-genes",
+              "pick": "200",
+              "question": "Minimum genes per cell?",
+              "raised_ms": 1700000030000,
+              "updated_ms": 1700000030000
+            }
+          ],
+          "type": "open_items"
+        },
+        "seq": 71,
+        "ts": 1700000000070
+      },
+      "name": "open_items",
+      "note": "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick"
+    },
+    {
+      "frame": {
+        "ev": {
+          "closed": [
+            {
+              "because": "It keeps the rare populations apart and runs on CPU in minutes.",
+              "decided": true,
+              "id": "batch-correction",
+              "options": [
+                {
+                  "name": "scVI",
+                  "note": "Mixes better, but needs a GPU job of about two hours."
+                },
+                {
+                  "name": "ComBat",
+                  "note": "Fast, but flattens real differences between conditions."
+                },
+                {
+                  "name": "Leave uncorrected"
+                }
+              ],
+              "pick": "Harmony",
+              "question": "Which batch correction?",
+              "raised_ms": 1700000000000
+            },
+            {
+              "decided": false,
+              "id": "doublets",
+              "pick": "Yes, with scDblFinder",
+              "question": "Remove doublets first?",
+              "raised_ms": 1700000010000
+            }
+          ],
+          "items": [
+            {
+              "id": "min-genes",
+              "pick": "200",
+              "question": "Minimum genes per cell?",
+              "raised_ms": 1700000030000,
+              "updated_ms": 1700000030000
+            }
+          ],
+          "type": "open_items"
+        },
+        "seq": 72,
+        "ts": 1700000000071
+      },
+      "name": "open_items_closed",
+      "note": "a call that settled items: one the agent decided itself, one it dropped"
     }
   ],
   "family": "chat-events",

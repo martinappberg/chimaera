@@ -16,7 +16,8 @@
   import { mentionableAgents } from "./agentMentions";
   import FileIcon from "../shared/FileIcon.svelte";
   import { extractFileRefs } from "../shared/fileRef";
-  import { tokenSpans, type UploadTokens } from "./uploadTokens";
+  import { mayHoldTokens, tokenSpans, type UploadTokens } from "./uploadTokens";
+  import { replyTagKind, type ReplyTagKind } from "./replyTags";
 
   interface Props {
     text: string;
@@ -39,6 +40,8 @@
     /** For a mention: the whole mention an upload's short form stands for,
      *  or "" for any other mention. Null for plain text. */
     upload: string | null;
+    /** A reply tag's kind (`replyTags.ts`): its own pill. */
+    tag?: ReplyTagKind;
   }
 
   /** The draft cut at its mentions; empty when it has none, so a draft
@@ -46,7 +49,7 @@
   const runs = $derived.by((): Run[] => {
     const out: Run[] = [];
     let last = 0;
-    if (text.length > MAX_SCANNED || !text.includes("@")) return out;
+    if (text.length > MAX_SCANNED || !mayHoldTokens(text)) return out;
     // Dropped files' short forms by the composer's own rule (one may sit
     // against a word), then the typed mentions around them.
     const uploads = tokenSpans(text, tokens);
@@ -54,11 +57,21 @@
       .filter((f) => text.startsWith("@", f.start))
       .filter((f) => !uploads.some((u) => u.start < f.end && f.start < u.end))
       .map((f) => ({ start: f.start, end: f.end, upload: "" }));
-    const marks = [...uploads.map((u) => ({ start: u.start, end: u.end, upload: tokens.get(u.token) ?? "" })), ...typed];
+    const marks: { start: number; end: number; upload: string; tag?: ReplyTagKind }[] = [
+      ...uploads.map((u) => ({
+        start: u.start,
+        end: u.end,
+        upload: tokens.get(u.token) ?? "",
+        tag: replyTagKind(u.token) ?? undefined,
+      })),
+      ...typed,
+    ];
     marks.sort((a, b) => a.start - b.start);
     for (const mark of marks) {
       if (mark.start > last) out.push({ text: text.slice(last, mark.start), upload: null });
-      out.push({ text: text.slice(mark.start, mark.end), upload: mark.upload });
+      // An open item's tag needs no tip: it shows what it answers.
+      const upload = mark.tag === "open" ? "" : mark.upload;
+      out.push({ text: text.slice(mark.start, mark.end), upload, tag: mark.tag });
       last = mark.end;
     }
     if (out.length === 0) return out;
@@ -130,6 +143,8 @@
     /** Anchored under the pill's left edge, or — for a pill in the field's
      *  right half — its right edge, so the tip never runs off the pane. */
     side: "left" | "right";
+    /** A quote tag's whole passage, shown as prose instead of a path. */
+    quote: string | null;
     x: number;
     bottom: number;
   }
@@ -171,6 +186,7 @@
           const right = r.left - row.left > row.width / 2;
           hovered = {
             index,
+            quote: run.tag === "quote" ? run.upload.replace(/^> ?/gm, "") : null,
             name: pathOf(run.text).replace(/^(?:term|agent):/, "").replace(/^["\u201c](.*)["\u201d]$/, "$1"),
             path: pathOf(run.upload),
             side: right ? "right" : "left",
@@ -206,19 +222,26 @@
 <div class="mirror" aria-hidden="true" bind:this={mirror}
   >{#each runs as run, i (i)}{#if run.upload === null}{run.text}{:else}<mark
         class:upload={run.upload !== ""}
+        class:tag-open={run.tag === "open"}
+        class:tag-quote={run.tag === "quote"}
         data-upload={run.upload !== "" ? "" : undefined}
         data-index={i}>{run.text}</mark>{/if}{/each}</div>
 {#if hovered !== null && !quiet}
   {#key hovered.index}
     <div
       class="tip"
+      class:quote={hovered.quote !== null}
       aria-hidden="true"
       style:left={hovered.side === "left" ? `${hovered.x}px` : undefined}
       style:right={hovered.side === "right" ? `${hovered.x}px` : undefined}
       style:bottom="{hovered.bottom}px"
     >
+      {#if hovered.quote !== null}
+      <span class="tip-quote">{hovered.quote}</span>
+      {:else}
       <span class="tip-name">{#if hovered.path.startsWith("term:")}<TerminalIcon size={12} />{:else if hovered.path.startsWith("agent:")}<SessionGlyph kind="agent" agentKind={agentKindOf(hovered.path)} size={12} />{:else}<FileIcon path={hovered.name} size={12} />{/if}{hovered.name}</span>
       <span class="tip-path">{hovered.path}</span>
+      {/if}
     </div>
   {/key}
 {/if}
@@ -250,6 +273,35 @@
     box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 13%, transparent);
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
+  }
+  /* A reply tag (`replyTags.ts`): a pill wide enough to read as one, its
+     ink the field's own (the textarea draws it). An open item in the
+     accent tint, a quoted passage neutral. The extra room is shadow, so no
+     glyph moves. */
+  mark.tag-open,
+  mark.tag-quote {
+    border-radius: 5px;
+    --tag-tint: color-mix(in srgb, var(--accent) 15%, transparent);
+    background: var(--tag-tint);
+    /* Sideways only: lines of tags keep their gap, as the sketch has it.
+       The two shadows meet only under the pill itself, never doubling. */
+    /* More room before than after: the space after a tag stays visible,
+       so words typed there never read as glued to it. */
+    box-shadow:
+      -4px 0 0 0 var(--tag-tint),
+      1px 0 0 0 var(--tag-tint);
+  }
+  mark.tag-quote {
+    --tag-tint: color-mix(in srgb, var(--fg) 8%, transparent);
+  }
+  .tip-quote {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 8;
+    line-clamp: 8;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   /* Inverted ink reads as chrome in both themes; it waits a beat so a
      pointer passing over the text shows nothing. */

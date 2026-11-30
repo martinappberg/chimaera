@@ -3,7 +3,8 @@
 Claude, Codex, Antigravity, Grok and Cursor chats, plus Claude/Codex terminals, can see which other agents
 are running and what they're doing, read one's recent work, and send them messages that
 actually arrive. The workspace **Mastermind** is part of it: the one coordinator the user
-appoints, whose messages carry direction. Built into Chimaera (it replaced the Agent notes
+appoints, whose messages carry direction. It is off by default (`mastermind.enabled`;
+[below](#the-mastermind-inside-it)). Built into Chimaera (it replaced the Agent notes
 plugin), **on by default**, switchable off in Settings → Agents. Plan and wire contract:
 [docs/design/agent-communication-plan.md](../design/agent-communication-plan.md) (§12).
 
@@ -17,7 +18,7 @@ the `agent` / `mastermind` origins, `comms_title_suffix`, `BackgroundTool.for_me
 (the background-for-a-message notice); `agent_state.rs` (`note_main_call`, a claude
 terminal's open calls). UI `web-ui/src/lib/workspace/comms.svelte.ts` (the store),
 `web-ui/src/lib/chat/agentMessages.ts` + `AgentMessageCards.svelte` (message cards),
-`web-ui/src/lib/dashboard/WakeRequestCard.svelte`, `AgentCard.svelte`, `MastermindDock.svelte`,
+`web-ui/src/lib/dashboard/WakeRequestCard.svelte`, `MastermindDock.svelte`,
 `web-ui/src/lib/settings/schema.ts`, the Timeline rows. Wire (bearer-authed):
 `GET /api/v1/workspaces/{id}/comms`, `POST …/comms/wakes/{wid}`, `POST …/comms/deliver`,
 `POST …/timeline/{seq}/deliver`; the `/ws/events` frame `{"type":"comms","epochs":{…}}`; tools
@@ -27,11 +28,12 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 
 - **What & when.** Four tools on the chimaera MCP server for every agent while the feature is
   on: `workspace_agents {include_exited?}` (who is here: id, name, vendor, chat or terminal,
-  working / idle / waiting on the user, its now-line, branch and worktree, recent files, the
-  Mastermind flag, and how a message reaches it), `read_agent {agent, lines?}` (a chat's
+  working / idle / waiting on the user, its now-line, branch and worktree, recent files, whether it
+  is the Mastermind (while one is on), and how a message reaches it), `read_agent {agent, lines?}` (a chat's
   transcript tail, a terminal's screen, an ended session's record — costs the other agent
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
-  `"mastermind"` or `"everyone"`), `read_messages {all?}` (the inbox).
+  `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),
+  `read_messages {all?}` (the inbox).
 - **How it's used.** Agents use them on their own; the MCP instructions give each agent its
   own session id and say when to message (a finding another needs, a blocker, a heads-up, a
   question) and when not (progress chatter). The UI names the calls in words — "Message to
@@ -173,7 +175,7 @@ is not moved to the background: its result may be what the next step needs.
   the other held agents wake too)
   — an attention-colored glyph on its rail row, tab and focus-strip chip ("analyst sent a
   message — wake it?"), a "Message waiting" notification (`notifications.needsYou`; a click
-  opens the agent), and a card in the dashboard's Needs you ("analyst wants to wake reviewer:
+  opens the agent), and a card in the dashboard's Open section ("analyst wants to wake reviewer:
   '…'", **Wake** / **Leave in inbox**). **Wake** delivers every unread message as one send
   (`POST /comms/wakes/{wid} {wake}`). A reply to a question the reader asked (`expect_reply`,
   then `reply_to` it) wakes the asker without asking — the question-and-answer that works
@@ -214,6 +216,20 @@ is not moved to the background: its result may be what the next step needs.
   gated by the Mastermind's own ask-first/auto mode, not the wake policy; to a claude
   terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode Mastermind
   within the caps and wait in the panel's inbox in ask-first mode.
+- **Off by default.** All of the above holds only while `mastermind.enabled` is on (Settings →
+  Agents → **Mastermind**, daemon scope, default off). Every agent-facing use reads the binding
+  through one predicate, `crates/chimaera-server/src/workspaces.rs` `agent_mastermind`, which
+  answers "none" while the setting is off. What a worker sees then: the comms paragraph and the
+  `workspace_agents` / `message_agent` descriptions do not name a Mastermind; `to: "mastermind"`
+  is refused with `this workspace has no Mastermind: message an agent by its id, or
+  "everyone"`; a bound Mastermind is not listed and is never delivered to or woken; the
+  Mastermind tier's tools are unknown tools. A bound Mastermind is not running while the setting is
+  off: it is not respawned at boot, switching the setting off stops a live one, and appointing
+  one is refused (409, "turn it on in Settings first"). The binding,
+  the routes and the wire fields stay, so switching it on restores the Mastermind: the dormant
+  session respawns, and a switch landing during boot or a spawn still ends as the setting says
+  ([dashboard.md](dashboard.md#the-mastermind-panel)). The Mastermind needs this feature on as
+  well; its setting says so.
 
 ## The switch
 

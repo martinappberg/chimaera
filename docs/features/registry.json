@@ -415,7 +415,8 @@
       "name": "The workspace dashboard",
       "page": "docs/features/dashboard.md",
       "paths": [
-        "web-ui/src/lib/dashboard/**"
+        "web-ui/src/lib/dashboard/**",
+        "web-ui/src/lib/chat/ReplyBox.svelte"
       ],
       "maps": [
         "web-ui/src/lib/dashboard/AGENTS.md"

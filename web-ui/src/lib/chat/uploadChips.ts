@@ -32,6 +32,7 @@ import {
   keepsTokens,
   settleEdit,
   snapRange,
+  tagTypingTarget,
   tokenSpans,
   type UploadTokens,
 } from "./uploadTokens";
@@ -172,6 +173,24 @@ export function uploadChips(
       if (e.inputType !== "insertText" || e.isComposing || e.data === null || tokens.size === 0) return;
       const start = el.selectionStart;
       const end = el.selectionEnd;
+      // Typing inside or at the front of a reply tag goes after it — here,
+      // at the keystroke, not after the async selectionchange snap, which a
+      // fast typist (or a script) outruns.
+      if (start === end) {
+        const target = tagTypingTarget(el.value, start, tokens);
+        if (target !== null) {
+          e.preventDefault();
+          settling = true;
+          try {
+            replaceRange(el, target.at, target.at, target.space ? ` ${e.data}` : e.data);
+          } finally {
+            settling = false;
+          }
+          base = null;
+          moved();
+          return;
+        }
+      }
       if (keepsTokens(el.value, start, end, e.data, tokens)) return;
       if (!keepsTokens(el.value, start, end, ` ${e.data}`, tokens)) return;
       e.preventDefault();

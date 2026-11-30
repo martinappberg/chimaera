@@ -25,9 +25,11 @@
     /** Each side's vendor, when the roster knows it (always say which agent). */
     agentOf: (sid: string) => string | null;
     onOpenSession: (sid: string) => void;
+    /** A row of the dashboard's Open list: the list draws the box. */
+    flat?: boolean;
   }
 
-  let { request, failure = null, names, agentOf, onOpenSession }: Props = $props();
+  let { request, failure = null, names, agentOf, onOpenSession, flat = false }: Props = $props();
 
   const from = $derived(names.get(request.from_sid) ?? request.from_name);
   const to = $derived(names.get(request.to_sid) ?? request.to_name);
@@ -62,7 +64,7 @@
   </button>
 {/snippet}
 
-<div class="wcard" class:hop>
+<div class="wcard" class:hop class:flat>
   <div class="ask">
     {#if hop}
       {@render who(request.from_sid, from)}
@@ -128,6 +130,13 @@
     .wcard {
       animation: none;
     }
+  }
+  .wcard.flat {
+    /* The Open list's gutter (8px in, a 12px mark, an 8px gap). */
+    padding: 9px 8px;
+    background: none;
+    border: none;
+    border-radius: 0;
   }
   .ask {
     display: flex;
