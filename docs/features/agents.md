@@ -545,6 +545,13 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Key behaviors.** Settings/mcp files are written 0600 (they embed the secret). Attention state
   is **Claude-only for TUIs**. In chat mode protocol events provide the richer state; Claude
   chat still receives hooks for context, agent-message delivery and transcript integration.
+  `SessionStart` is a **command** hook (matcher `startup|resume|compact`): Claude Code never runs
+  an `http` SessionStart hook, so the generated `<id>-hook.sh` posts the hook input with `curl`
+  (the key read from a 0600 header file, never argv or the URL) and prints the daemon's answer;
+  it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster context at
+  start and resume and again after a compaction, active plugins' SessionStart lines and waiting
+  agent messages, and after a chat's compaction its unfinished plan (PROTOCOL.md Pass 69).
+  SessionStart sets no attention state: it fires for idle sessions.
 - **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
   statusLine command receives JSON that names the conversation (`conversation_id`, empty until
   the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`

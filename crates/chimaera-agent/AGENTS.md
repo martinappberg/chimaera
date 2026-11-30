@@ -49,11 +49,11 @@ in the [reference](REFERENCE.md#file-map-in-full).
 |---|---|
 | `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`. |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
-| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, and every size cap. |
+| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
 | `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron. |
 | `claude.rs` | The Claude Code driver: `stream-json` + `control_response`. Pinned to `TESTED_CLAUDE_VERSION`. |
-| `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0. Pinned to `TESTED_CODEX_VERSION`. |
+| `codex.rs` | The Codex driver: `codex app-server` JSON-RPC 2.0; re-injects the developer note and plan after a compaction. Pinned to `TESTED_CODEX_VERSION`. |
 | `acp.rs` | The shared ACP v1 adapter for Grok Build, Google Antigravity and Cursor CLI. |
 | `elicitation.rs` | Bounded MCP form schemas and typed reply validation (Claude/Codex); distinct from tool approvals. |
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |

@@ -518,7 +518,7 @@ async fn create_agent_spawns_command_with_generated_settings() {
         .get(&id)
         .map(|r| r.key.clone())
         .expect("agent record registered");
-    let url = settings["hooks"]["SessionStart"][0]["hooks"][0]["url"]
+    let url = settings["hooks"]["Stop"][0]["hooks"][0]["url"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1089,7 +1089,7 @@ async fn claude_theme_fills_gap_in_generated_settings() {
     let value = generated_settings(&session);
     assert_eq!(value["theme"], "light");
     assert_eq!(
-        value["hooks"]["SessionStart"][0]["hooks"][0]["type"], "http",
+        value["hooks"]["Stop"][0]["hooks"][0]["type"], "http",
         "the theme merges into the SAME file the hooks ride"
     );
 
@@ -2192,9 +2192,10 @@ async fn agent_events_state_transitions() {
     let id = inject_agent(&state, "k");
 
     let cases = [
+        // A start is not a turn: the session stays as it was.
         (
             serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
-            "running",
+            "unknown",
         ),
         (
             serde_json::json!({

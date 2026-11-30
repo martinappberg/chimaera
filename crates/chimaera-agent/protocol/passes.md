@@ -2204,3 +2204,30 @@ Six Sonnet chats on an isolated daemon with the PowerPoint plugin on (the plugin
 
 - Chimaera's own instructions carry only rules needed before a tool is picked; a rule for choosing between two tools sits on the description of the one chosen wrongly (`open_browser` → `browser_show`). The agent-communication paragraph leads with the session id, how to take another agent's message (coordination within the user's workspace: act on a reasonable request, ask the user before something destructive) and the harness disambiguation, and sits before the documents paragraph (`mcp::initialize_result`; `chimaeras_own_text_fits_claude_codes_window`).
 
+## Pass 69 — 2026-11-30: the plan card after a compaction (claude 2.1.332, codex 0.164.0)
+
+Probed in a temp folder with throwaway settings and MCP configs (`--setting-sources project`, `--strict-mcp-config`): Claude with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=40000` under `-p --input-format stream-json` (4 haiku runs), Codex app-server with `model_auto_compact_token_limit=21000` (4 runs, model `gpt-6.1-sol`).
+
+### Observed
+
+- **Claude, auto compaction:** `status:"compacting"`, then `hook_started` / `hook_response` for `SessionStart:compact`, then `status:null, compact_result:"success"`, then `compact_boundary {trigger:"auto", …, pre_compact_discovered_tools:[…]}`, the synthetic summary frame and the reply. `PreCompact {trigger:"auto"}` and `PostCompact {trigger:"auto", compact_summary}` fire too. The hook's `additionalContext` reached the model (it quoted a nonce). Manual `/compact` runs the same hook between the compacting and success statuses.
+- **Claude, HTTP SessionStart hooks never run:** an `http` hook for `SessionStart` received nothing at startup, auto or manual compaction, while `PostToolUse` arrived. The binary filters `http` hooks out for `SessionStart` and `Setup` ("Skipping HTTP hook — HTTP hooks are not supported for SessionStart"). Chimaera's generated `SessionStart` entry had been `http`, so it never fired, in chats or terminals: a Claude chat in a cluster job never received its cluster context, and plugins' and agent communication's SessionStart lines never ran.
+- **Claude:** MCP server instructions survive compaction. A deferred tool loaded before it stays callable without ToolSearch (`pre_compact_discovered_tools` names it), but the model said it would need ToolSearch first.
+- **Codex:** native `update_plan` needs `tools.update_plan.enabled` (the driver sets it). Auto compaction ran mid-turn as a `contextCompaction` item pair; the plan survived this short run's remote compaction. A developer item injected at thread start was gone after compaction (twice). One injected right after `contextCompaction` completed was followed mid-turn; one injected between turns, in the next turn.
+
+### Adopted
+
+- Claude: the generated `--settings` `SessionStart` entry is a command hook, matcher `startup|resume|compact`, running `<id>-hook.sh` (`agents::write_hook_script`): `curl -sf` posts the hook input to `/agent-events/{id}` with the key from the 0600 header file, prints the answer, and exits 0 printing nothing when the daemon is away. `SessionStart` no longer maps to an agent state (`agent_state::map_event`): it fires for idle sessions at start and resume.
+- Claude: on `SessionStart` `compact` (the session's own, not a subagent's) the ingest answers the cluster context again and, in a chat whose plan has a step not completed, the plan note: each step with its tool status word (cut to 80 bytes), the oldest completed steps folded past 1500 bytes, then how to keep it current, including `ToolSearch select:mcp__chimaera__update_plan`.
+- Codex: when a compaction completes, one `thread/inject_items` developer item carries the spawn's `developer_note` and the plan note of the last `turn/plan/updated` list (Codex's own rule line).
+- The plan paragraph asks for steps of a few words and the whole list revised when the work changes; the finish rule is shorter (Claude's plan text, paragraph plus finish rule, 1044 → 754 characters).
+
+### Not adopted (recorded for later)
+
+- ACP (Antigravity, Grok, Cursor): no compaction frame reaches the driver, so nothing is re-injected; a probe of `usage_update.used` around an auto compaction comes first.
+- A PostToolUse fallback carrier for the plan note, should the command hook prove unreliable.
+- The plan is held in memory (`mcp::PLANS`, the Codex driver's last plan): a daemon restart forgets it.
+
+### Gate (Pass 69)
+
+- Hermetic: `model::plan_note_tests`, `codex::tests::a_completed_compaction_injects_the_developer_note_and_the_plan_again`, `agents::tests::settings_file_embeds_hook_url`, `tests::mcp::update_plan_journals_a_plan_level_set_for_chats_only` (the compaction hook answers), `tests::agents::agent_events_state_transitions`. Live runs: see the PR.

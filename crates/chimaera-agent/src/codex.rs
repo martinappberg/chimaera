@@ -320,6 +320,7 @@ impl Driver for CodexDriver {
             spec.mcp_auto_approve.clone(),
             hs.next_id,
         );
+        mapper.developer_note = spec.developer_note.clone().filter(|n| !n.trim().is_empty());
         if spec.initial_model.is_some() {
             mapper.effort_requires_catalog = true;
             mapper.pending_effort = mapper.pending_effort.take().filter(|effort| {
@@ -936,6 +937,11 @@ impl RpcFailure {
 /// One handshake RPC under the 5 s bound every optional handshake step uses
 /// (a binary that silently drops an unknown method must not wedge the
 /// handshake until the watchdog fires).
+/// How a Codex chat keeps its plan card, closing the plan note a compaction
+/// re-injects (the server's plan paragraph asks for the same).
+const CODEX_PLAN_RULE: &str = "Keep it current with your update_plan tool at each step \
+boundary; revise the whole list when the work changes.";
+
 /// `thread/inject_items` params appending one developer-role message — a
 /// raw Responses API item, model-visible but outside any turn, so it never
 /// shows in the transcript (`thread/turns/list`) and starts no turn.
@@ -1052,6 +1058,9 @@ enum PendingRpc {
     /// thread/compact/start ack; the compaction itself runs as its own turn
     /// whose contextCompaction item lands the "context compacted" notice.
     Compact,
+    /// `thread/inject_items` after a compaction ([`CodexMapper::reanchor`]);
+    /// a refusal only logs.
+    Reanchor,
     /// `thread/read` of a collab child thread's metadata — the only place
     /// its model and role are named (no child `thread/started` reaches this
     /// connection). An error leaves them unknown, silently.
@@ -1833,6 +1842,13 @@ struct CodexMapper {
     /// and one completion event per turn.
     compaction_active: bool,
     compaction_completed: bool,
+    /// The spawn's developer note (`SpawnSpec::developer_note`), injected
+    /// again after every compaction: compaction drops an injected developer
+    /// item (live 0.164.0, Pass 69).
+    developer_note: Option<String>,
+    /// The last `turn/plan/updated` list, for the plan note a compaction
+    /// re-injects ([`crate::model::plan_reanchor_note`]).
+    last_plan: Vec<crate::model::PlanEntry>,
     /// One auto-decline notice per turn: full-access maps to approvalPolicy
     /// "never" (the official extension's table), so a genuinely blocked
     /// action is DECLINED by codex itself with no approval card possible —
@@ -1977,6 +1993,8 @@ impl CodexMapper {
             rate_limit_sent: None,
             compaction_active: false,
             compaction_completed: false,
+            developer_note: None,
+            last_plan: Vec::new(),
             decline_notified: false,
             pending_rpcs: HashMap::new(),
             noticed_deprecations: HashSet::new(),
@@ -2136,6 +2154,29 @@ impl CodexMapper {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// After a compaction: the spawn's developer note and, with a step left
+    /// to do, the plan note, as one developer item. Compaction drops a
+    /// developer item injected earlier, and one injected now is followed in
+    /// the same turn (live 0.164.0, Pass 69); it starts no turn.
+    fn reanchor(&mut self, step: &mut DriverStep) {
+        let note = [
+            self.developer_note.clone(),
+            crate::model::plan_reanchor_note(&self.last_plan, CODEX_PLAN_RULE),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        if note.is_empty() {
+            return;
+        }
+        let id = self.rpc_id();
+        self.pending_rpcs.insert(id, PendingRpc::Reanchor);
+        let mut frame = json!({ "id": id, "method": "thread/inject_items" });
+        frame["params"] = developer_note_params(&self.thread_id, &note);
+        step.outbound.push(frame);
     }
 
     /// `thread/goal/get` for the open thread (see [`PendingRpc::GoalGet`]).
@@ -2566,7 +2607,8 @@ impl CodexMapper {
                             })
                         })
                         .take(crate::model::PLAN_TASKS_CAP)
-                        .collect();
+                        .collect::<Vec<_>>();
+                    self.last_plan.clone_from(&entries);
                     step.events.push(AgentEvent::Plan { entries });
                 }
             }
@@ -2824,6 +2866,7 @@ impl CodexMapper {
                         pre_tokens: None,
                         trigger: Some(self.compaction_trigger()),
                     });
+                    self.reanchor(&mut step);
                 }
             }
             // Mined shape: {threadId, turnId, fromModel, toModel, reason} —
@@ -3488,7 +3531,12 @@ impl CodexMapper {
             }
             // Compact's ack is an empty result; the compaction turn's
             // contextCompaction item carries the visible notice.
-            (PendingRpc::Interrupt | PendingRpc::Compact, None) => {}
+            (PendingRpc::Interrupt | PendingRpc::Compact | PendingRpc::Reanchor, None) => {}
+            (PendingRpc::Reanchor, Some(err)) => tracing::warn!(
+                "thread/inject_items after a compaction failed: {}; the agent goes on without \
+                 its developer note and plan",
+                err["message"]
+            ),
             (PendingRpc::SubagentMeta { thread }, None) => {
                 self.on_subagent_meta(&thread, &frame["result"]["thread"], step);
             }
@@ -4094,6 +4142,7 @@ impl CodexMapper {
                             pre_tokens: None,
                             trigger: Some(self.compaction_trigger()),
                         });
+                        self.reanchor(step);
                     }
                 } else if !self.compaction_active {
                     self.compaction_active = true;
@@ -12026,6 +12075,94 @@ mod tests {
             "params": { "threadId": "thr-1" },
         }));
         assert!(deprecated.events.is_empty());
+    }
+
+    /// A compaction drops the developer items injected before it (live
+    /// 0.164.0): once it completes, the spawn's developer note and the plan
+    /// note go back in as one `thread/inject_items`, once per compaction.
+    #[test]
+    fn a_completed_compaction_injects_the_developer_note_and_the_plan_again() {
+        let compaction = |m: &mut CodexMapper, method: &str| {
+            m.on_frame(&json!({
+                "method": method,
+                "params": { "threadId": "thr-1",
+                    "item": { "type": "contextCompaction", "id": "c" } },
+            }))
+        };
+        let turn = |m: &mut CodexMapper, id: &str| {
+            m.on_frame(&json!({
+                "method": "turn/started",
+                "params": { "threadId": "thr-1", "turn": { "id": id } },
+            }));
+        };
+        let injected = |step: &DriverStep| -> Vec<String> {
+            step.outbound
+                .iter()
+                .filter(|f| f["method"] == "thread/inject_items")
+                .map(|f| {
+                    assert_eq!(f["params"]["threadId"], "thr-1");
+                    assert_eq!(f["params"]["items"][0]["role"], "developer");
+                    f["params"]["items"][0]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // No note and no plan: nothing to inject.
+        let mut m = mapper();
+        turn(&mut m, "t1");
+        compaction(&mut m, "item/started");
+        assert!(injected(&compaction(&mut m, "item/completed")).is_empty());
+
+        let mut m = mapper();
+        m.developer_note = Some("You are inside Slurm job 7.".into());
+        turn(&mut m, "t1");
+        m.on_frame(&json!({
+            "method": "turn/plan/updated",
+            "params": { "threadId": "thr-1", "turnId": "t1", "plan": [
+                { "step": "Read the driver", "status": "completed" },
+                { "step": "Wire the hook", "status": "inProgress" },
+                { "step": "Verify live", "status": "pending" },
+            ] },
+        }));
+        assert!(injected(&compaction(&mut m, "item/started")).is_empty());
+        let done = compaction(&mut m, "item/completed");
+        let notes = injected(&done);
+        assert_eq!(notes.len(), 1, "{:?}", done.outbound);
+        let note = &notes[0];
+        assert!(
+            note.starts_with("You are inside Slurm job 7.\n\nPlan card"),
+            "{note}"
+        );
+        assert!(note.contains("2. in_progress: Wire the hook"), "{note}");
+        assert!(note.contains("revise the whole list"), "{note}");
+        assert!(
+            !note.contains("chimaera") && !note.contains("ToolSearch"),
+            "{note}"
+        );
+        // The deprecated twin of the same compaction injects nothing more.
+        assert!(injected(&m.on_frame(&json!({
+            "method": "thread/compacted", "params": { "threadId": "thr-1" },
+        })))
+        .is_empty());
+        // A refused inject only logs.
+        let id = done.outbound[0]["id"].as_u64().unwrap();
+        let refused = m.on_frame(&json!({ "id": id, "error": { "message": "no" } }));
+        assert!(refused.events.is_empty() && refused.outbound.is_empty());
+
+        // A finished plan: the developer note alone.
+        turn(&mut m, "t2");
+        m.on_frame(&json!({
+            "method": "turn/plan/updated",
+            "params": { "threadId": "thr-1", "turnId": "t2", "plan": [
+                { "step": "Read the driver", "status": "completed" },
+            ] },
+        }));
+        compaction(&mut m, "item/started");
+        let notes = injected(&compaction(&mut m, "item/completed"));
+        assert_eq!(notes, vec!["You are inside Slurm job 7.".to_string()]);
     }
 
     /// The item carries no trigger: the turn our thread/compact/start opened

@@ -106,12 +106,15 @@ pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
     }
 }
 
-/// Hook events wired into the generated settings file. Everything the state
-/// machine consumes, plus PostToolUse so long tool-free stretches still
-/// refresh "running", plus SubagentStart/Stop for the live-subagent roster
-/// (payloads carry `agent_id`/`agent_type` — verified claude 2.1.20x).
-const HOOK_EVENTS: [&str; 10] = [
-    "SessionStart",
+/// Hook events wired into the generated settings file as `http` hooks.
+/// Everything the state machine consumes, plus PostToolUse so long tool-free
+/// stretches still refresh "running", plus SubagentStart/Stop for the
+/// live-subagent roster (payloads carry `agent_id`/`agent_type` — verified
+/// claude 2.1.20x). SessionStart is not among them: Claude Code skips `http`
+/// hooks for SessionStart ("HTTP hooks are not supported for SessionStart",
+/// claude 2.1.332, Pass 69), so it rides [`SESSION_START_MATCHER`]'s command
+/// hook instead.
+const HOOK_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
@@ -130,11 +133,23 @@ pub(crate) fn statusline_script_path(runtime: &std::path::Path, session_id: &str
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.sh"))
 }
 
-/// Path to a session's statusline auth-header file (mode 0600): it holds the
-/// `Authorization: Bearer <key>` line the wrapper's curl reads via `-H @file`.
+/// The SessionStart sources the command hook answers: the start and resume
+/// carry the cluster context, plugin lines and waiting messages; `compact`
+/// also the plan note, since a compaction loses them all. `clear` is left as
+/// it was.
+const SESSION_START_MATCHER: &str = "startup|resume|compact";
+
+/// Path to a session's SessionStart hook script ([`write_hook_script`]).
+pub(crate) fn hook_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-hook.sh"))
+}
+
+/// Path to a session's auth-header file (mode 0600): it holds the
+/// `Authorization: Bearer <key>` line the statusline wrapper's and the
+/// SessionStart hook's curl read via `-H @file`.
 /// The key rides this file, NOT the curl argv — `/proc/<pid>/cmdline` is
 /// world-readable on shared login nodes, so the live curl must never carry
-/// the secret as an argument. Same runtime dir / lifecycle as the script.
+/// the secret as an argument. Same runtime dir / lifecycle as the scripts.
 pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
 }
@@ -193,6 +208,16 @@ pub(crate) fn write_settings(
     for event in HOOK_EVENTS {
         hooks.insert(event.to_string(), json!([{ "hooks": [hook] }]));
     }
+    // The flag layer's hooks run beside the user's and the project's, never
+    // instead of them.
+    let script = write_hook_script(runtime, session_id, key, port)?;
+    hooks.insert(
+        "SessionStart".into(),
+        json!([{
+            "matcher": SESSION_START_MATCHER,
+            "hooks": [{ "type": "command", "command": sh_quote(&script), "timeout": 10 }],
+        }]),
+    );
     let mut settings = json!({ "hooks": hooks });
     if let Some(theme) = theme {
         settings["theme"] = json!(theme);
@@ -448,6 +473,62 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Write the Bearer-header file (0600) the generated scripts' curl
+/// authenticates with ([`statusline_header_path`]); regenerated on every
+/// spawn.
+fn write_header_file(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hdr_path = statusline_header_path(runtime, session_id);
+    if let Some(dir) = hdr_path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    std::fs::write(&hdr_path, format!("Authorization: Bearer {key}\n"))
+        .with_context(|| format!("failed to write {}", hdr_path.display()))?;
+    std::fs::set_permissions(&hdr_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod {}", hdr_path.display()))?;
+    Ok(hdr_path)
+}
+
+/// Write the SessionStart command hook (mode 0700): post the hook input to
+/// the ingest route and print its answer, which Claude reads as the hook's
+/// output. The key rides the 0600 header file, never argv or the URL. A
+/// daemon that is away or refuses costs nothing: curl gives up within
+/// seconds, prints nothing (`-f`), and the hook exits 0. The daemon runs on
+/// the workspace host, so the loopback URL is local to claude there too.
+fn write_hook_script(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+    port: u16,
+) -> anyhow::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hdr_q = sh_quote(&write_header_file(runtime, session_id, key)?.to_string_lossy());
+    let url_q = sh_quote(&format!(
+        "http://127.0.0.1:{port}/api/v1/agent-events/{session_id}"
+    ));
+    let script = format!(
+        "#!/bin/sh\n\
+         # generated by chimaera — do not edit (rewritten on session spawn)\n\
+         # Hands this Claude Code SessionStart hook to the chimaera daemon and\n\
+         # prints the context it adds; prints nothing when the daemon is away.\n\
+         curl -sf --connect-timeout 2 -m 8 -H @{hdr_q} -H 'Content-Type: application/json' \
+         --data-binary @- {url_q} 2>/dev/null || :\n\
+         exit 0\n"
+    );
+    let path = hook_script_path(runtime, session_id);
+    std::fs::write(&path, script).with_context(|| format!("failed to write {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Returns the script path as the string the settings `command` carries.
 fn write_statusline_script(
     runtime: &std::path::Path,
@@ -464,17 +545,7 @@ fn write_statusline_script(
     // MCP endpoint (for a Mastermind, its act tools). Instead the key lives in
     // a 0600 header file curl reads via `-H @file` (below), off argv entirely.
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?event=statusline");
-    // Write the Bearer-header file (0600) the wrapper's curl authenticates
-    // with. Same runtime dir as the script; regenerated on every spawn.
-    let hdr_path = statusline_header_path(runtime, session_id);
-    if let Some(dir) = hdr_path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&hdr_path, format!("Authorization: Bearer {key}\n"))
-        .with_context(|| format!("failed to write {}", hdr_path.display()))?;
-    std::fs::set_permissions(&hdr_path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", hdr_path.display()))?;
+    let hdr_path = write_header_file(runtime, session_id, key)?;
     let stamp = statusline_script_path(runtime, session_id).with_extension("stamp");
     let conv_stamp = statusline_script_path(runtime, session_id).with_extension("conv");
     // The runtime dir usually has a safe charset, but a user-set
@@ -646,10 +717,11 @@ fn note_for_notices(record: &mut AgentRecord, event: &str, payload: &serde_json:
 ///
 /// Not behind bearer auth (claude's hook cannot know the daemon token); the
 /// per-session random key authorizes it. The hooks (`type:http`, made in
-/// claude's own process) pass it as `?key=`; the statusline wrapper, which
-/// shells out to `curl`, passes it as `Authorization: Bearer` instead so the
-/// secret never rides a world-readable curl argv — both channels carry the
-/// same per-session key and either satisfies the check.
+/// claude's own process) pass it as `?key=`; the statusline wrapper and the
+/// SessionStart command hook, which shell out to `curl`, pass it as
+/// `Authorization: Bearer` instead so the secret never rides a
+/// world-readable curl argv — both channels carry the same per-session key
+/// and either satisfies the check.
 pub(crate) async fn ingest(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -719,6 +791,17 @@ pub(crate) async fn ingest(
         .get("hook_event_name")
         .and_then(|e| e.as_str())
         .unwrap_or("");
+    // A hook fired inside a subagent (`agent_id` set — verified claude
+    // 2.1.289) speaks for the subagent, not the session: its `cwd` is the
+    // subagent's folder, and what this answers lands in the subagent's
+    // context.
+    let own_hook = subagent_identity(&payload).is_none();
+    // The session's context was just compacted (auto or `/compact`; claude
+    // 2.1.332 runs SessionStart `compact` before the boundary, Pass 69): what
+    // the context carried goes back in.
+    let compacted = event == "SessionStart"
+        && own_hook
+        && payload.get("source").and_then(|s| s.as_str()) == Some("compact");
 
     let mut changed = false;
     let mut touched_path: Option<String> = None;
@@ -741,8 +824,8 @@ pub(crate) async fn ingest(
         }
 
         // Every hook payload carries the current transcript_path (verified against
-        // claude 2.1.196), so capture it from any event — SessionStart does not
-        // reliably fire for hooks injected via --settings.
+        // claude 2.1.196), so capture it from any event — SessionStart answers
+        // only some of its sources (`SESSION_START_MATCHER`).
         if let Some(path) = payload.get("transcript_path").and_then(|p| p.as_str()) {
             let path = PathBuf::from(path);
             if record.transcript_path.as_ref() != Some(&path) {
@@ -824,16 +907,13 @@ pub(crate) async fn ingest(
         note_for_notices(record, event, &payload);
 
         // Compute-session context wants delivering on whichever carrier
-        // fires first (see below); the record's flag is only SET once the
-        // context actually exists — checked outside this lock.
-        matches!(event, "SessionStart" | "UserPromptSubmit") && !record.compute_ctx_delivered
+        // fires first (see below), and again after a compaction; the
+        // record's flag is only SET once the context actually exists —
+        // checked outside this lock.
+        compacted
+            || (matches!(event, "SessionStart" | "UserPromptSubmit")
+                && !record.compute_ctx_delivered)
     };
-
-    // A hook fired inside a subagent (`agent_id` set — verified claude
-    // 2.1.289) speaks for the subagent, not the session: its `cwd` is the
-    // subagent's folder, and what this answers lands in the subagent's
-    // context.
-    let own_hook = subagent_identity(&payload).is_none();
 
     // Every hook payload carries claude's current `cwd`: an agent that
     // enters a worktree mid-session is shown there (git session tracker).
@@ -918,11 +998,11 @@ pub(crate) async fn ingest(
     // hooks) without touching any user-owned file ($HOME is a shared
     // filesystem, so a CLAUDE.md edit would leak into every node's
     // sessions). Delivered once per record, on whichever carrier fires
-    // first: SessionStart covers chat mode (hooks fire normally under
-    // stream-json EXCEPT UserPromptSubmit — PROTOCOL.md), the first
-    // UserPromptSubmit covers TUIs where SessionStart has been unreliable
-    // (see the transcript_path note above). Off-cluster `agent_context` is
-    // None after one Option check and one atomic load — response unchanged.
+    // first: the SessionStart command hook at startup or resume (chat mode
+    // has no other: UserPromptSubmit does not fire for stdin messages —
+    // PROTOCOL.md), else the first UserPromptSubmit; and again at every
+    // compaction, which loses it. Off-cluster `agent_context` is None after
+    // one Option check and one atomic load — response unchanged.
     let mut context: Vec<String> = Vec::new();
     if compute_ctx_pending {
         if let Some(ctx) = state.compute.agent_context().await {
@@ -930,12 +1010,19 @@ pub(crate) async fn ingest(
             // Re-check under the lock: a concurrent hook may have delivered
             // it between the block above and here.
             if let Some(record) = agents.get_mut(&id) {
-                if !record.compute_ctx_delivered {
+                if compacted || !record.compute_ctx_delivered {
                     record.compute_ctx_delivered = true;
                     context.push(ctx);
                 }
             }
         }
+    }
+
+    // A chat's plan card: a compaction's summary keeps no MCP tool state,
+    // and an agent that lost its plan stopped updating the card. Nothing
+    // when no step is left to do.
+    if compacted {
+        context.extend(crate::mcp::plan_reanchor_note(&id));
     }
 
     // `@term:` mentions in the user's prompt auto-link those terminals to
@@ -1322,6 +1409,42 @@ mod tests {
             );
             assert_eq!(value["hooks"][event][0]["hooks"][0]["url"], json!(url));
         }
+        // SessionStart is a command hook (Claude Code runs no http hook for
+        // it): the generated script posts with the key from the 0600 header
+        // file, never on its command line or in its URL.
+        let start = &value["hooks"]["SessionStart"][0];
+        assert_eq!(start["matcher"], "startup|resume|compact");
+        assert_eq!(start["hooks"][0]["type"], "command");
+        let script_path = hook_script_path(&rt, &sid);
+        assert_eq!(
+            start["hooks"][0]["command"],
+            json!(sh_quote(&script_path.to_string_lossy()))
+        );
+        let script = std::fs::read_to_string(&script_path).unwrap();
+        assert!(!script.contains(&key) && !contents.contains(&format!("{key}'")));
+        assert!(
+            script.contains(&format!(
+                "'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
+            )),
+            "{script}"
+        );
+        let hdr_path = statusline_header_path(&rt, &sid);
+        assert!(
+            script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
+            "{script}"
+        );
+        assert!(
+            script.contains("|| :") && script.ends_with("exit 0\n"),
+            "{script}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&hdr_path).unwrap(),
+            format!("Authorization: Bearer {key}\n")
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&hdr_path), 0o600);
+        assert_eq!(mode(&script_path), 0o700);
         // No theme requested: the settings stay hooks-only (a user with an
         // explicit theme choice is never overridden).
         assert!(value.get("theme").is_none());
@@ -1352,11 +1475,7 @@ mod tests {
                 "mcp__chimaera__browser_pages",
             ])
         );
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        assert_eq!(mode(&path), 0o600);
     }
 
     /// The scheme-matched theme merges into the SAME settings file the hooks
@@ -1383,10 +1502,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["theme"], "light");
         // The hooks still ride along untouched.
-        assert_eq!(
-            value["hooks"]["SessionStart"][0]["hooks"][0]["type"],
-            "http"
-        );
+        assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
@@ -1475,10 +1591,7 @@ mod tests {
             "{allow:?}"
         );
         // The hooks still ride along untouched.
-        assert_eq!(
-            value["hooks"]["SessionStart"][0]["hooks"][0]["type"],
-            "http"
-        );
+        assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
 

@@ -48,11 +48,12 @@
       {
         "hooks": [
           {
+            "command": "'<RUNTIME>/agents/s-agentview-hook.sh'",
             "timeout": 10,
-            "type": "http",
-            "url": "http://127.0.0.1:4242/api/v1/agent-events/s-agentview?key=KEY"
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "startup|resume|compact"
       }
     ],
     "Stop": [

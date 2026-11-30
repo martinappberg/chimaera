@@ -2100,6 +2100,74 @@ pub fn truncate_label(text: &str, max: usize) -> String {
     format!("{}…", &text[..floor_char_boundary(text, max)])
 }
 
+/// A step's text in [`plan_reanchor_note`].
+pub const PLAN_NOTE_STEP_MAX: usize = 80;
+/// The whole note: the oldest completed steps fold into one line, then the
+/// last steps, until it fits.
+pub const PLAN_NOTE_MAX: usize = 1500;
+
+/// What an agent is told of its plan card right after its context was
+/// compacted: a long chat's summary keeps no MCP tool state, and an agent
+/// that lost its plan stopped updating the card. Each step with its tool
+/// status word, so the agent can resend the list as it is, then `rule`, the
+/// runtime's words for keeping it. `None` when no step is left to do.
+pub fn plan_reanchor_note(entries: &[PlanEntry], rule: &str) -> Option<String> {
+    if !entries.iter().any(|e| e.status != PlanStatus::Done) {
+        return None;
+    }
+    let lines: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let status = match e.status {
+                PlanStatus::Done => "completed",
+                PlanStatus::InProgress => "in_progress",
+                PlanStatus::Todo => "pending",
+            };
+            let content = e.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!(
+                "{}. {status}: {}",
+                i + 1,
+                truncate_label(&content, PLAN_NOTE_STEP_MAX)
+            )
+        })
+        .collect();
+    let mut shown: Vec<usize> = (0..entries.len()).collect();
+    let (mut folded, mut cut) = (0usize, 0usize);
+    loop {
+        let mut note = String::from(
+            "Plan card (your context was just compacted; this is the card the user sees):\n",
+        );
+        if folded > 0 {
+            note.push_str(&format!("({folded} earlier steps completed)\n"));
+        }
+        for &i in &shown {
+            note.push_str(&lines[i]);
+            note.push('\n');
+        }
+        if cut > 0 {
+            note.push_str(&format!("({cut} more steps)\n"));
+        }
+        note.push_str(rule);
+        if note.len() <= PLAN_NOTE_MAX || shown.len() <= 1 {
+            return Some(note);
+        }
+        match shown
+            .iter()
+            .position(|&i| entries[i].status == PlanStatus::Done)
+        {
+            Some(at) => {
+                shown.remove(at);
+                folded += 1;
+            }
+            None => {
+                shown.pop();
+                cut += 1;
+            }
+        }
+    }
+}
+
 /// Cap every string leaf of a permission/approval input preview so a giant
 /// payload can't bloat the journaled/replayed event, THEN backstop the whole
 /// value's serialized size ([`PREVIEW_TOTAL_BUDGET`]): leaf-capping bounds
@@ -2884,5 +2952,73 @@ mod slash_catalog_tests {
         );
         assert!(serde_json::to_string(&escaped).unwrap().len() <= SLASH_CATALOG_BUDGET);
         assert!(escaped.len() < SLASH_COMMANDS_CAP);
+    }
+}
+
+#[cfg(test)]
+mod plan_note_tests {
+    use super::{plan_reanchor_note, PlanEntry, PlanStatus, PLAN_NOTE_MAX, PLAN_NOTE_STEP_MAX};
+
+    fn step(content: &str, status: PlanStatus) -> PlanEntry {
+        PlanEntry {
+            content: content.into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_plan_or_a_finished_one_says_nothing() {
+        assert_eq!(plan_reanchor_note(&[], "rule"), None);
+        let done = [step("a", PlanStatus::Done), step("b", PlanStatus::Done)];
+        assert_eq!(plan_reanchor_note(&done, "rule"), None);
+    }
+
+    #[test]
+    fn every_step_is_listed_with_its_tool_status_then_the_rule() {
+        let plan = [
+            step("Read the driver", PlanStatus::Done),
+            step("Wire the  compact\nhook", PlanStatus::InProgress),
+            step("Add ingest tests", PlanStatus::Todo),
+        ];
+        let note = plan_reanchor_note(&plan, "Keep it current.").unwrap();
+        assert_eq!(
+            note,
+            "Plan card (your context was just compacted; this is the card the user sees):\n\
+             1. completed: Read the driver\n\
+             2. in_progress: Wire the compact hook\n\
+             3. pending: Add ingest tests\n\
+             Keep it current."
+        );
+    }
+
+    #[test]
+    fn a_long_step_is_cut_and_a_long_plan_folds_its_oldest_completed_steps() {
+        let long = "x".repeat(200);
+        let one = plan_reanchor_note(&[step(&long, PlanStatus::Todo)], "r").unwrap();
+        assert!(one.contains(&format!("1. pending: {}…", "x".repeat(PLAN_NOTE_STEP_MAX))));
+
+        let mut plan: Vec<PlanEntry> = (0..20)
+            .map(|i| step(&format!("{i:02}{long}"), PlanStatus::Done))
+            .collect();
+        plan.extend((20..32).map(|i| step(&format!("{i:02}{long}"), PlanStatus::Todo)));
+        plan[20].status = PlanStatus::InProgress;
+        let note = plan_reanchor_note(&plan, &"r".repeat(230)).unwrap();
+        assert!(note.len() <= PLAN_NOTE_MAX, "{}", note.len());
+        assert!(note.contains("earlier steps completed"), "{note}");
+        // The newest completed steps and the one in progress stay.
+        assert!(note.contains("21. in_progress: 20x"), "{note}");
+        assert!(!note.contains("1. completed: 00x"), "{note}");
+
+        // All pending and still too long: the last steps are cut instead.
+        let pending: Vec<PlanEntry> = (0..32)
+            .map(|i| step(&format!("{i:02}{long}"), PlanStatus::Todo))
+            .collect();
+        let note = plan_reanchor_note(&pending, "r").unwrap();
+        assert!(note.len() <= PLAN_NOTE_MAX, "{}", note.len());
+        assert!(
+            note.contains("1. pending: 00x") && note.contains("more steps)"),
+            "{note}"
+        );
     }
 }
