@@ -576,6 +576,18 @@ pub(crate) fn compiled_for_tests(m: &Manifest) -> bool {
     })
 }
 
+/// Tests only: whether `m`'s build is compiling, or compiled already.
+#[cfg(test)]
+pub(crate) fn compile_begun_for_tests(m: &Manifest) -> bool {
+    shared().is_ok_and(|shared| {
+        let mut compiled = crate::lock(&shared.compiled);
+        compiled.hit(&m.id, &m.wasm.sha256).is_some()
+            || compiled
+                .inflight
+                .contains_key(&(m.id.clone(), m.wasm.sha256.clone()))
+    })
+}
+
 /// Tests only: instances made of `m`'s build, by any path.
 #[cfg(test)]
 pub(crate) fn instances_for_tests(m: &Manifest) -> usize {
@@ -2060,8 +2072,14 @@ impl PluginRuntime {
     fn ask(&self, state: &Arc<AppState>, m: &Manifest) -> Asking {
         let key = offer_key(m);
         let mut asking = crate::lock(&self.asking);
+        // The task answers before `AskDone` releases its entry, so an entry
+        // that already holds an answer (or whose task is gone) is a finished
+        // ask: the caller after that answer asks again, as one after the
+        // release does. Joining it would hand back the last trap uncounted.
         if let Some(rx) = asking.get(&key) {
-            return rx.clone();
+            if rx.borrow().is_none() && rx.has_changed().is_ok() {
+                return rx.clone();
+            }
         }
         let (tx, rx) = tokio::sync::watch::channel(None);
         asking.insert(key.clone(), rx.clone());

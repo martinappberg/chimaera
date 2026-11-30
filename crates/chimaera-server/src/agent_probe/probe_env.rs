@@ -328,6 +328,7 @@ impl Launch {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "chimaera-probe-env-{tag}-{}-{}",
@@ -364,6 +365,8 @@ mod tests {
     /// The capture is the prelude's environment, and the command built from
     /// it hands that to the CLI with no shell in between; a new prelude is
     /// read again, a failure is remembered as a failure.
+    // A POSIX prelude read through `/bin/sh`: the login-shell capture, Unix-only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_cli_sees_the_preludes_environment() {
         let dir = temp_dir("capture");
@@ -428,6 +431,7 @@ mod tests {
 
     /// A shell that never prints the end marker is no capture, within the
     /// budget's bound — never a hang.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_shell_that_never_answers_is_no_capture() {
         let dir = temp_dir("silent");
