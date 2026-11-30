@@ -54,14 +54,18 @@ function storedKeys(): string[] {
   return keys;
 }
 
+/** The store's current set, mirrored: every keystroke saves, and handing a
+ *  store back even the same Set notifies every subscriber (App, each tab
+ *  strip), so an unchanged answer never reaches it. */
+let volatileNow = new Set<string>();
+volatileChatDrafts.subscribe((current) => (volatileNow = current));
+
 function setVolatile(sessionId: string, volatile: boolean): void {
-  volatileChatDrafts.update((current) => {
-    if (volatile === current.has(sessionId)) return current;
-    const next = new Set(current);
-    if (volatile) next.add(sessionId);
-    else next.delete(sessionId);
-    return next;
-  });
+  if (volatile === volatileNow.has(sessionId)) return;
+  const next = new Set(volatileNow);
+  if (volatile) next.add(sessionId);
+  else next.delete(sessionId);
+  volatileChatDrafts.set(next);
 }
 
 function storeText(sessionId: string, text: string): boolean {
@@ -79,7 +83,8 @@ function storeText(sessionId: string, text: string): boolean {
       sessionStorage.removeItem(key);
       return false;
     }
-    const keys = storedKeys();
+    // A draft already stored keeps its slot: only a new one counts the keys.
+    const keys = sessionStorage.getItem(key) === null ? storedKeys() : [];
     if (keys.length >= MAX_STORED_KEYS && !keys.includes(key)) {
       // Over budget: sessionStorage keeps no age order, so shed arbitrary
       // other drafts — the active one is the one that matters.
@@ -105,8 +110,12 @@ function storeText(sessionId: string, text: string): boolean {
 
 function storeTags(sessionId: string, tags: { short: string; whole: string }[]): void {
   try {
-    if (tags.length === 0) sessionStorage.removeItem(TAGS_PREFIX + sessionId);
-    else sessionStorage.setItem(TAGS_PREFIX + sessionId, JSON.stringify(tags.slice(0, MAX_TAGS)));
+    const key = TAGS_PREFIX + sessionId;
+    const value = tags.length === 0 ? null : JSON.stringify(tags.slice(0, MAX_TAGS));
+    // Saved per keystroke, the pairs rarely change: write only when they do.
+    if (sessionStorage.getItem(key) === value) return;
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
   } catch {
     // A tag whose pair is lost reads as the text it shows; nothing else.
   }

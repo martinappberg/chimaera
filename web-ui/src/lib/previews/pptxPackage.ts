@@ -15,6 +15,10 @@ import type { PartReader } from "./pptxEdits";
 
 /** Most bytes one edited part may inflate to (a slide is tens of KB). */
 export const PART_MAX = 4 * 1024 * 1024;
+/** Largest deck edited here. Viewing reads a deck by range whatever its
+ *  size; editing holds the whole file (its SHA-256 is a save's
+ *  precondition, and parts are read from those exact bytes). */
+export const PACKAGE_EDIT_MAX = 512 * 1024 * 1024;
 
 export class PartUnreadableError extends Error {}
 

@@ -31,7 +31,7 @@
  */
 
 import type { MorphPairs } from "./pptxMorphPairs";
-import { decodeEntities, scan, type XmlEl } from "./pptxXml";
+import { decodeEntities, scan, scanTop, type XmlEl } from "./pptxXml";
 
 const XML_NAMED: ReadonlySet<string> = new Set(["amp", "lt", "gt", "quot", "apos"]);
 
@@ -1106,7 +1106,9 @@ export function extractTiming(slideXml: string): TimingExtract {
   }
   let root: XmlEl;
   try {
-    root = scan(slideXml);
+    // Only the root's children are read here: the shapes below them are
+    // checked as `scan` checks them, never built.
+    root = scanTop(slideXml);
   } catch {
     return { source: null, timeline: plain(null, "unreadable"), hidden: false };
   }

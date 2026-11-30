@@ -16,7 +16,7 @@ work for local, remote and cluster workspaces.
 `docLinks.ts` / `mdLive.ts` / `mdBlocks.ts` and the markdown engine in `doc/` (`parser.ts`,
 `model.ts`, `render.ts`, `reader.ts`, `live.ts`, `embeds.ts`), `TableView`, `PdfView`, `ImageView`, `MediaView`, `HtmlView`, `BinaryView`,
 `NotebookView` + `notebook.ts`, `LogView` + `logText.ts`, `SlidesView` + `marp.ts`,
-`MermaidView`, `DocxView`, `PptxView` + `pptxDeck.ts`, `BoardView` + `boards/`,
+`MermaidView`, `DocxView`, `PptxView` + `pptxDeck.ts` + `rangeZip.ts`, `BoardView` + `boards/`,
 `ParquetView` + `parquet.ts`, `rawBytes.ts`, `RawTextView`, `ansi.ts`, `FinderView`, `cm.ts`) +
 `web-ui/src/lib/workspace/FileTree.svelte` + glyphs in `web-ui/src/lib/shared/`
 (`FileIcon`, `FolderIcon`, `icons.ts`). Daemon: **the preview endpoints are in
@@ -1101,7 +1101,19 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   value rides on Web Animations that are cancelled at the landing, and anything added to the
   stage is removed). Checked in Chrome and in WKWebView.
   Missing fonts fall back to the system's;
-  the ⓘ in the bar says so, and counts shapes that couldn't be drawn. Refused past 100 MB. A reveal's
+  the ⓘ in the bar says so, and counts shapes that couldn't be drawn. A deck opens whatever its
+  file size: it is read by byte range (`rangeZip.ts`: the zip's directory and the slides' XML at
+  open, each picture or video when a slide first shows it, the stage's before the thumbnails', the
+  file pinned to one version; a deck of up to 24 MB on a fast local link is read whole in one go), and only
+  a model past the renderer's limits (4,000 parts, a 32 MB part, 256 MB of XML) is refused, saying
+  what was too large. A picture's directory sizes are checked before it is read (no more is fetched
+  than its declared size can take), and the pictures' blob URLs are bounded (192 MB past what the
+  drawn slides hold, the least recently used let go). A new version on disk reads only the pictures
+  it changed or added: one whose directory record (name, CRC-32, sizes, method) is unchanged keeps
+  the bytes and picture already loaded, so an agent rewriting a deck's slides costs only its XML.
+  Edit mode reads the whole file once (up to
+  512 MB) for the save's hash; a later version on disk is read whole again only while editing or
+  while unsaved edits must follow it, otherwise at the next press of edit. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.
   A click in the show advances one build, as the clicker would, except on a link in the slide (a
   web link opens through the app, a slide link jumps) and when the press dragged or selected text.
@@ -1340,7 +1352,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
   loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
   and sanitizing, one read per deck, the click's landed state, nothing played, released when it
-  scrolls away or its chat has been parked 5 minutes (30 s for a deck over 16 MB); a deck version a newer write replaced is let
+  scrolls away or its chat has been parked 5 minutes (30 s for a deck holding over 16 MB of parts and pictures); a deck version a newer write replaced is let
   go as soon as no slide shows it); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);
@@ -1558,7 +1570,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   load carries the signal of its generation and is aborted when a newer one starts or the view
   unmounts, and a disk change that lands while the view is parked is read and parsed off screen,
   then applied in the reveal's own update, before it paints (Word, notebooks, boards, tables).
-  A `.pptx` (up to 100 MB fetched, unzipped and modelled per read, rewritten many times a turn by
+  A `.pptx` (its directory and XML read by range and modelled per read, rewritten many times a turn by
   an agent editing through the PowerPoint plugin) instead reads nothing while parked and reads the
   last version on reveal, the previous one showing until it lands; on screen, versions arriving
   within 600 ms of each other become one read of the last (a deck rewritten without pause still
@@ -1641,8 +1653,8 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   workspace, and its slow directory hash caps at the same 1000 entries as `fs/list`. New-directory
   baselines are limited to four per two-second poll, so registration churn cannot turn those caps
   into a continuous shared-filesystem scan.
-- Preview work is **bounded**: raw responses stream; table and PDF pages and Parquet ranges load
-  on demand; whole-file viewers and editing enforce their per-format caps. Neither daemon nor
+- Preview work is **bounded**: raw responses stream; table and PDF pages, Parquet ranges and a
+  `.pptx`'s parts load on demand; whole-file viewers and editing enforce their per-format caps. Neither daemon nor
   browser should materialize an unbounded file (see
   [rules/daemon.md](../../.claude/rules/daemon.md)).
 - Capability tickets expire after 10 minutes and the in-memory store is capped at 4096; expiry-first

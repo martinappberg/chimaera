@@ -16,14 +16,18 @@ export interface AgentOption {
   agentKind: string | null;
   workspaceId: string;
   alive: boolean;
-  /** What it is doing, in the rail's words ("agent working", "finished"). */
-  status?: string;
   cwd?: string;
 }
 
 /** The agent sessions of this window's workspace, ended ones included (a
  *  sent message keeps its chip's name after the agent it names has ended). */
 export const mentionableAgents = writable<AgentOption[]>([]);
+
+/** What each of them is doing, in the rail's words ("agent working",
+ *  "finished"), by session id. Apart from the roster: it changes with every
+ *  turn (and a scheduled wake's countdown), and only the open agent picker
+ *  shows it, while every mounted composer derives from the roster. */
+export const agentStatus = writable<ReadonlyMap<string, string>>(new Map());
 
 /**
  * The panes a dragged session is referenced in, as `@agent:`: each one

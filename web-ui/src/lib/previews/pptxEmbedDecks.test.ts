@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OwnedUrls } from "./blobUrls";
-import { DeckEmbedError, DeckPool, EMBED_DECK_MAX_BYTES, type HeldDeck } from "./pptxEmbedDecks";
+import { DeckEmbedError, DeckPool, type HeldDeck } from "./pptxEmbedDecks";
 
 /** A loader that records what it was asked and resolves on demand. */
 function fakeLoader() {
@@ -187,14 +187,13 @@ describe("DeckPool", () => {
     expect(pool.size).toBe(1);
   });
 
-  it("refuses a deck past the cap without reading it", async () => {
+  it("reads a deck whatever its file size (it is read by range)", () => {
     const { calls, load } = fakeLoader();
     const pool = new DeckPool(load, 1000, 2);
-    const a = pool.lease("/w/huge.pptx", "v1", EMBED_DECK_MAX_BYTES + 1);
-    await expect(a.ready).rejects.toThrow("too large to draw here");
-    expect(calls).toHaveLength(0);
-    const b = pool.lease("/w/fine.pptx", "v1", EMBED_DECK_MAX_BYTES);
+    const a = pool.lease("/w/huge.pptx", "v1", 300 * 1024 * 1024);
     expect(calls).toHaveLength(1);
-    b.release();
+    a.release();
+    // Handed back before it was read: stopped, its media reads with it.
+    expect(calls[0].signal.aborted).toBe(true);
   });
 });

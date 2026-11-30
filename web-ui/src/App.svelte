@@ -201,6 +201,7 @@
   import {
     agentRefPanes,
     agentReference,
+    agentStatus,
     mentionableAgents,
     setAgentOpener,
     type AgentOption,
@@ -1200,22 +1201,29 @@
   // Who a chat can mention as `@agent:` (chat/agentMentions.ts): this
   // window's workspace's agent sessions, under the names their tabs wear.
   // Written only when something a chip or the picker shows changed, so a
-  // sessions frame that moved nothing here re-renders no composer. A pre
-  // effect: a composer mounted by the same update reads the roster while it
-  // initializes (its saved draft's ids become chips then, once).
+  // sessions frame that moved nothing here re-renders no composer. What each
+  // is doing changes every turn, so it rides its own store (`agentStatus`),
+  // which only the open picker reads. A pre effect: a composer mounted by
+  // the same update reads the roster while it initializes (its saved
+  // draft's ids become chips then, once).
   let mentionableKey = "";
+  let agentStatusKey = "";
   $effect.pre(() => {
-    const list: AgentOption[] = sessions
-      .filter((s) => s.kind === "agent" && s.workspace_id === activeWsId)
-      .map((s) => ({
-        id: s.id,
-        name: displayNames.get(s.id) ?? displayName(s),
-        agentKind: agentKind(s),
-        workspaceId: s.workspace_id,
-        alive: s.alive,
-        status: dotTitle(s),
-        cwd: s.cwd_current ?? s.cwd,
-      }));
+    const here = sessions.filter((s) => s.kind === "agent" && s.workspace_id === activeWsId);
+    const list: AgentOption[] = here.map((s) => ({
+      id: s.id,
+      name: displayNames.get(s.id) ?? displayName(s),
+      agentKind: agentKind(s),
+      workspaceId: s.workspace_id,
+      alive: s.alive,
+      cwd: s.cwd_current ?? s.cwd,
+    }));
+    const statuses = here.map((s) => [s.id, dotTitle(s)] as const);
+    const statusKey = JSON.stringify(statuses);
+    if (statusKey !== agentStatusKey) {
+      agentStatusKey = statusKey;
+      agentStatus.set(new Map(statuses));
+    }
     const key = JSON.stringify(list);
     if (key === mentionableKey) return;
     mentionableKey = key;

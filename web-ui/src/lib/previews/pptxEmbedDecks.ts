@@ -12,24 +12,23 @@
  *   reply about the same deck, costs nothing), then dropped with its media
  *   URLs revoked; at most `IDLE_MAX` such decks wait at once;
  * - a read still running when its last lease is handed back is stopped at
- *   once (a 40 MB deck scrolled past is not fetched to the end);
+ *   once, and a dropped deck's media reads stop with it;
  * - a version a newer one of the same file replaced is dropped as soon as
  *   nobody shows it, not kept idle (an agent rewriting a deck would
  *   otherwise hold a parsed copy per write).
  *
  * A deck is hostile input here as in the viewer, and goes through the same
- * loader (`loadDeck`: zip limits, external relationships stripped) under a
- * smaller size cap, since a chat is not the place a 100 MB deck is opened.
+ * loader (`readDeckAt`: read by range, zip limits, external relationships
+ * stripped). Its file size doesn't matter: a card reads the package's
+ * directory and XML, and only the media of the slides it draws.
  */
 
 import { OwnedUrls } from "./blobUrls";
-import { loadDeck, type Deck } from "./pptxDeck";
+import { readDeckAt, type Deck } from "./pptxDeck";
 import type { Palette } from "./pptxPlay";
 import { SlideTimings } from "./pptxStage.svelte";
-import { fetchRawBytes, TooLargeError } from "./rawBytes";
-
-/** Largest deck drawn in a card; a larger one says so and opens in a pane. */
-export const EMBED_DECK_MAX_BYTES = 48 * 1024 * 1024;
+import { RawReadError } from "./rawBytes";
+import { ZipLimitError } from "./rangeZip";
 /** How long a deck nobody shows is kept. */
 export const IDLE_MS = 20_000;
 /** Decks kept with nobody showing them. */
@@ -77,21 +76,18 @@ interface Entry {
   loaded: boolean;
 }
 
-export type DeckLoader = (path: string, signal: AbortSignal, urls: OwnedUrls) => Promise<HeldDeck>;
+export type DeckLoader = (path: string, signal: AbortSignal, urls: OwnedUrls, size: number | null) => Promise<HeldDeck>;
 
-async function readDeck(path: string, signal: AbortSignal, urls: OwnedUrls): Promise<HeldDeck> {
-  let bytes: ArrayBuffer;
-  try {
-    bytes = await fetchRawBytes(path, EMBED_DECK_MAX_BYTES, signal);
-  } catch (e) {
-    if (e instanceof TooLargeError) throw new DeckEmbedError("too large to draw here");
-    throw new DeckEmbedError(e instanceof Error && e.message !== "" ? e.message : "the deck could not be read");
-  }
+/** `signal` is the entry's: it ends the read and, once the deck is held,
+ *  its media reads (the entry is dropped). */
+async function readDeck(path: string, signal: AbortSignal, urls: OwnedUrls, size: number | null): Promise<HeldDeck> {
   let deck: Deck;
   try {
-    deck = await loadDeck(bytes, signal);
+    deck = await readDeckAt(path, signal, signal, { sizeHint: size });
   } catch (e) {
     if (signal.aborted) throw e;
+    if (e instanceof ZipLimitError) throw new DeckEmbedError("too large to draw here");
+    if (e instanceof RawReadError) throw new DeckEmbedError(e.message !== "" ? e.message : "the deck could not be read");
     const msg = e instanceof Error ? e.message : "";
     throw new DeckEmbedError(/limit exceeded/i.test(msg) ? "past the viewer's safety limits" : "not a readable PowerPoint deck");
   }
@@ -127,8 +123,9 @@ export class DeckPool {
 
   /**
    * The deck at `path` in its `version` (the resolve answer's token: a
-   * rewritten file is another deck). `size` is the file's size when known:
-   * one past the cap is refused without a request.
+   * rewritten file is another deck). `size`, the file's size when known,
+   * lets a small deck on a fast link be read in one request; a deck of any
+   * size is drawn.
    */
   lease(path: string, version: string, size: number | null = null): DeckLease {
     const key = `${path}\u0000${version}`;
@@ -136,10 +133,7 @@ export class DeckPool {
     if (e === undefined) {
       const abort = new AbortController();
       const urls = new OwnedUrls();
-      const ready =
-        size !== null && size > EMBED_DECK_MAX_BYTES
-          ? Promise.reject<HeldDeck>(new DeckEmbedError("too large to draw here"))
-          : this.#load(path, abort.signal, urls);
+      const ready = this.#load(path, abort.signal, urls, size);
       const made: Entry = { key, path, born: this.#bornOf(key), uses: 0, ready, abort, urls, idle: null, idleSince: 0, loaded: false };
       // A deck that failed is not kept: the next ask tries again (the file
       // may have been half-written). Whoever leased it has the rejection.

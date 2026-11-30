@@ -91,6 +91,18 @@ describe("a short form is one unit", () => {
     ]);
   });
 
+  it("answers a repeated scan from the last ones, and a grown map afresh", () => {
+    const own: UploadTokens = new Map([["@plot.png", `@${PAD}/plot.png`]]);
+    const text = "see @plot.png and @new.csv";
+    const first = tokenSpans(text, own);
+    expect(tokenSpans(text, own)).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    own.set("@new.csv", `@${PAD}/new.csv`);
+    expect(tokenSpans(text, own).map((s) => s.token)).toEqual(["@plot.png", "@new.csv"]);
+    // Another map holding the same short forms is its own question.
+    expect(tokenSpans(text, new Map([["@new.csv", "x"]])).map((s) => s.token)).toEqual(["@new.csv"]);
+  });
+
   it("keeps the caret out of it and a selection from cutting it", () => {
     const spans = tokenSpans("see @plot.png now", tokens); // 4..13
     expect(snapRange(spans, 6, 6)).toEqual([4, 4]);
