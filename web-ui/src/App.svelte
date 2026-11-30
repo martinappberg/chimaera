@@ -2518,7 +2518,7 @@
   // An out-of-band deletion has no trustworthy rename destination, but it does
   // have exact absence. Close file/diff tabs under it and retarget Finders just
   // like an in-app delete; recreation can be opened as a fresh view later.
-  // A store subscription, not an `$effect`: see "Never write `layout` from an
+  // A store subscription, not an `$effect`: see "Never close a tab or pane from an
   // `$effect`" in lib/layout/AGENTS.md.
   let lastDiskChangeSeq = 0;
   onMount(() =>
