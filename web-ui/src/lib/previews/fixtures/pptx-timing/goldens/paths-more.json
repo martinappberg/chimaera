@@ -1,0 +1,399 @@
+{
+  "deck": "paths-more.pptx",
+  "slides": [
+    {
+      "part": "ppt/slides/slide1.xml",
+      "id": 256,
+      "transition": null,
+      "steps": [
+        [],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 35,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "2",
+            "sets": null,
+            "path": "M 0 0 L -0.25 0 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 64,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "3",
+            "sets": null,
+            "path": "M 0 0 L 0 -0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 56,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "4",
+            "sets": null,
+            "path": "M 0 0 L 0.25 -0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 37,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "5",
+            "sets": null,
+            "path": "M 0 0 L 0.067 0.04 C 0.081 0.049 0.102 0.054 0.124 0.054 C 0.149 0.054 0.169 0.049 0.183 0.04 L 0.25 0 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 51,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "6",
+            "sets": null,
+            "path": "M 0 0 L -0.04 0.067 C -0.049 0.081 -0.054 0.102 -0.054 0.124 C -0.054 0.149 -0.049 0.169 -0.04 0.183 L 0 0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 58,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "7",
+            "sets": null,
+            "path": "M 0 0 L 0.04 0.067 C 0.049 0.081 0.054 0.102 0.054 0.124 C 0.054 0.149 0.049 0.169 0.04 0.183 L 0 0.25 E"
+          }
+        ]
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ],
+            "3": [
+              0,
+              -0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ],
+            "3": [
+              0,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              -0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ],
+            "3": [
+              0,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              -0.25
+            ],
+            "5": [
+              0.25,
+              0
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ],
+            "3": [
+              0,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              -0.25
+            ],
+            "5": [
+              0.25,
+              0
+            ],
+            "6": [
+              0,
+              0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              -0.25,
+              0
+            ],
+            "3": [
+              0,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              -0.25
+            ],
+            "5": [
+              0.25,
+              0
+            ],
+            "6": [
+              0,
+              0.25
+            ],
+            "7": [
+              0,
+              0.25
+            ]
+          }
+        }
+      ],
+      "interactive": 0
+    },
+    {
+      "part": "ppt/slides/slide2.xml",
+      "id": 257,
+      "transition": null,
+      "steps": [
+        [],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 36,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "2",
+            "sets": null,
+            "path": "M 0 0 L 0 0.125 C 0 0.181 0.069 0.25 0.125 0.25 L 0.25 0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 43,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "3",
+            "sets": null,
+            "path": "M 0 0 L 0.125 0 C 0.181 0 0.25 -0.069 0.25 -0.125 L 0.25 -0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 50,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "4",
+            "sets": null,
+            "path": "M 0 0 L 0.125 0 C 0.181 0 0.25 0.069 0.25 0.125 L 0.25 0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 57,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "5",
+            "sets": null,
+            "path": "M 0 0 L 0 -0.125 C 0 -0.181 0.069 -0.25 0.125 -0.25 L 0.25 -0.25 E"
+          }
+        ],
+        [
+          {
+            "trigger": "click",
+            "start": 0,
+            "dur": 2000,
+            "class": "path",
+            "preset": 24,
+            "subtype": 0,
+            "effect": "path",
+            "dir": null,
+            "target": "6",
+            "sets": null,
+            "path": "M 0 0 C 0.023 0.001 0.042 0.009 0.052 0.021 L 0.075 0.049 C 0.08 0.055 0.088 0.058 0.098 0.058 C 0.112 0.058 0.124 0.05 0.125 0.038 C 0.124 0.028 0.112 0.019 0.098 0.019 C 0.088 0.019 0.08 0.023 0.075 0.028 L 0.052 0.056 C 0.042 0.068 0.023 0.076 0 0.077 C -0.023 0.076 -0.042 0.068 -0.052 0.056 L -0.075 0.028 C -0.08 0.023 -0.088 0.019 -0.098 0.019 C -0.112 0.019 -0.124 0.028 -0.125 0.038 C -0.124 0.05 -0.112 0.058 -0.098 0.058 C -0.088 0.058 -0.08 0.055 -0.075 0.049 L -0.052 0.021 C -0.042 0.009 -0.023 0.001 0 0 Z"
+          }
+        ]
+      ],
+      "states": [
+        {
+          "hidden": [],
+          "moved": {}
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              0.25,
+              0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              0.25,
+              0.25
+            ],
+            "3": [
+              0.25,
+              -0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              0.25,
+              0.25
+            ],
+            "3": [
+              0.25,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              0.25,
+              0.25
+            ],
+            "3": [
+              0.25,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              0.25
+            ],
+            "5": [
+              0.25,
+              -0.25
+            ]
+          }
+        },
+        {
+          "hidden": [],
+          "moved": {
+            "2": [
+              0.25,
+              0.25
+            ],
+            "3": [
+              0.25,
+              -0.25
+            ],
+            "4": [
+              0.25,
+              0.25
+            ],
+            "5": [
+              0.25,
+              -0.25
+            ],
+            "6": [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "interactive": 0
+    }
+  ]
+}

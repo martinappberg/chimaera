@@ -18,10 +18,23 @@
 #       plugins/test-fixture (a 0.1 plugin, on the frozen plugins/api-0.1)
 #       and its `v2` build (the "next release" the update tests serve).
 #   plugins/dist-test/test-platform/{plugin.wasm,plugin.toml}
-#       plugins/test-platform, the 0.2 platform fixture.
+#       plugins/test-platform, the platform fixture (screens, surfaces, …).
+#   plugins/dist-test/test-web/{plugin.wasm,plugin.toml}
+#       plugins/test-web, the web views fixture (API 0.6: its own page, a
+#       library for agents' pages, a declared host).
+#   plugins/dist-test/test-package/{plugin.wasm,plugin.toml}
+#       plugins/test-package, the package fixture (API 0.6, its 0.5 calls:
+#       package-read, package-write, held, watch-hold, a status/1 surface).
+#   plugins/dist-test/test-api-03/{plugin.wasm,plugin.toml}
+#       plugins/test-api-0.3, a 0.3 component on the frozen plugins/api-0.3.
+#   plugins/dist-test/test-api-04/{plugin.wasm,plugin.toml}
+#       plugins/test-api-0.4, a 0.4 component on the frozen plugins/api-0.4.
+#   plugins/dist-test/test-api-05/{plugin.wasm,plugin.toml}
+#       plugins/test-api-0.5, a 0.5 component on the frozen plugins/api-0.5.
 #   plugins/dist-test/test-privileged/{plugin.wasm,plugin.toml}
 #       plugins/test-privileged, the programs-and-tools fixture (its tool's
-#       archive stays in its crate; the tests serve it from a fake host).
+#       archive and its data pack stay in its crate; the tests serve them
+#       from a fake host).
 #
 # Run before `cargo test` / `cargo clippy --all-targets` of chimaera-server
 # (its test build embeds plugins/dist-test; CI and `just check` do).
@@ -224,7 +237,9 @@ done 3<<<"$LOCKED"
 # injected: `version` equals the crate's (resolved) package version, and
 # `api` is the MAJOR.MINOR of a WIT package the host serves — the current
 # one (wit/, what chimaera-plugin-api publishes) or a frozen one it still
-# serves beside it (wit-0.1/, what plugins/api-0.1 publishes).
+# serves beside it (wit-0.1/, wit-0.3/, wit-0.4/ and wit-0.5/, what
+# plugins/api-0.1, plugins/api-0.3, plugins/api-0.4 and plugins/api-0.5
+# publish).
 APIS=" "
 for WIT in "$ROOT"/crates/chimaera-plugin-api/wit/chimaera.wit "$ROOT"/crates/chimaera-plugin-api/wit-*/chimaera.wit; do
   [ -f "$WIT" ] || continue

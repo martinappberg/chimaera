@@ -36,7 +36,7 @@
   --overlay-bg: #ffffff;
   --rail-bg: #f3f3f5;
   --fg: #1d1d20;
-  --muted: #6c6c74;
+  --muted: #65656d;
   --faint: #8a8a93;
   --accent: #2e9e6b;
   --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
@@ -64,19 +64,19 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #131316;
-  --overlay-bg: #1b1b20;
-  --rail-bg: #18181c;
-  --fg: #e7e7ea;
-  --muted: #92929c;
+  --bg: #17171c;
+  --overlay-bg: #202028;
+  --rail-bg: #1c1c23;
+  --fg: #dcdce0;
+  --muted: #9a9aa6;
   --faint: #74747e;
   --accent: #3fbf85;
   --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
-  --edge: #2b2b32;
-  --row-hover: #1f1f24;
+  --edge: #31313b;
+  --row-hover: #25252d;
   --warn: #d0a355;
   --rate: #a58fd6;
-  --term-bg: #0f0f13;
+  --term-bg: #121218;
 
   --bm-1: #b4b4ba;
 
@@ -1479,4 +1479,30 @@ kbd {
   .project-context { grid-template-columns: minmax(0, 1fr); }
   .project-context .showcase__body { grid-row: 1; }
   .context-view__timeline, .context-view__knowledge { padding: 20px; }
+}
+
+/* --- Top bar actions, shared by every page ---------------------------------- */
+/* The filled button: the first thing to do here. */
+.btn--solid {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0d1a14;
+  font-weight: 600;
+}
+.btn--solid:hover {
+  background: color-mix(in srgb, var(--accent) 88%, #fff);
+  border-color: color-mix(in srgb, var(--accent) 88%, #fff);
+  color: #0d1a14;
+}
+.nav__get {
+  margin-left: 6px;
+}
+@media (max-width: 760px) {
+  .nav__get {
+    display: none;
+  }
+  /* Room for both: the star keeps its icon, GitHub its name. */
+  .nav__star span {
+    display: none;
+  }
 }

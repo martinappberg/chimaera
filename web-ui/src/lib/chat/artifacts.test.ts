@@ -4,6 +4,8 @@ import {
   artifactShape,
   chipLabels,
   embedsAsChip,
+  embedsAsSlide,
+  keptByMachinery,
   fileStateAfter,
   foldedChips,
   isArtifactPath,
@@ -54,8 +56,83 @@ describe("embedsAsChip", () => {
       "run.py#L10-L30",
       // A deck's slide is a picture of the deck.
       "talk.md#slide=3",
+      "talks/deck.pptx#slide=6",
+      "talks/deck.pptx#slide=id:257&click=2",
+      "talks/deck.pptx#click=1&slide=6",
     ]) {
       expect(embedsAsChip(t), t).toBe(false);
+    }
+    // A deck with no slide named, or with something that names none, stays a chip.
+    for (const t of [
+      "deck.pptx#click=2",
+      "deck.pptx#slide=",
+      "deck.pptx#slide=id:",
+      "deck.pptx#slides=3",
+      "deck.pptx#notes",
+      // What the references' grammar reads as no slide is no slide here.
+      "deck.pptx#slide=0",
+      "deck.pptx#slide=id:0",
+      "deck.pptx#slide=abc",
+      "deck.pptx#slide=2x",
+      "deck.pptx#myslide=2",
+    ]) {
+      expect(embedsAsChip(t), t).toBe(true);
+    }
+  });
+
+  it("knows a PowerPoint slide embed from every other card", () => {
+    for (const t of ["deck.pptx#slide=6", "my%20deck.PPTX#slide=id:257&click=0", "a/b.pptx#click=1&slide=2"]) {
+      expect(embedsAsSlide(t), t).toBe(true);
+    }
+    for (const t of ["deck.pptx", "deck.pptx#click=2", "deck.pptx#slide=0", "talk.md#slide=3", "figs/slide=3.png", "deck.pptx.png#slide=3"]) {
+      expect(embedsAsSlide(t), t).toBe(false);
+    }
+  });
+});
+
+describe("keptByMachinery", () => {
+  it("knows a plugin's output folder and the agent CLI's tool results by where they are", () => {
+    for (const p of [
+      "/Users/me/.cache/chimaera/plugins/pptx/w-1a2b3c4d/renders/9f8e7d.png",
+      "/scratch/xdg/chimaera/plugins/latex/w-1a2b3c4d/build/paper.pdf",
+      "/data/chimaera-home/cache/plugins/pptx/w-1a2b3c4d/x.png",
+      "/Users/me/.claude/projects/-Users-me-proj/0b0e7c9a-1111-4222-8333-444455556666/tool-results/mcp-chimaera-blob-17.png",
+      "/opt/claude-config/projects/p/0B0E7C9A-1111-4222-8333-444455556666/tool-results/toolu_01.txt",
+      "/Users/me/.claude/projects/p/0b0e7c9a-1111-4222-8333-444455556666/tool-results/deep/er/x.png",
+      // A plugin's folder for no workspace (an empty id is `_` on disk).
+      "/Users/me/.cache/chimaera/plugins/pptx/_/renders/9f8e7d.png",
+      // A Windows host's separators.
+      "C:\\Users\\me\\.cache\\chimaera\\plugins\\pptx\\w-1a2b3c4d\\renders\\9f8e7d.png",
+      "C:\\Users\\me\\.claude\\projects\\p\\0b0e7c9a-1111-4222-8333-444455556666\\tool-results\\blob.png",
+    ]) {
+      expect(keptByMachinery(p), p).toBe(true);
+    }
+  });
+
+  it("leaves the agent's own files alone, whatever they are called", () => {
+    for (const p of [
+      // The same names, saved where work goes.
+      "/Users/me/proj/figs/9f8e7d.png",
+      "/Users/me/proj/mcp-chimaera-blob-17.png",
+      "/tmp/mcp-chimaera-blob-17.png",
+      // A repository that happens to have such folders: this one does.
+      "/Users/me/dev/chimaera/plugins/dist-test/fixture/shot.png",
+      "/Users/me/dev/chimaera/plugins/pptx/docs/w-shot.png",
+      "/Users/me/proj/cache/plugins/a/b/c.png",
+      // A workspace folder is `w-` and eight hex digits, nothing looser.
+      "/Users/me/proj/cache/plugins/slides/w-notes/c.png",
+      "/Users/me/dev/chimaera/plugins/pptx/w-1a2b3c4d5/shot.png",
+      "/Users/me/.cache/chimaera/plugins/pptx/W-1A2B3C4D/shot.png",
+      "/Users/me/proj/tool-results/plot.png",
+      "/Users/me/proj/projects/x/run-1/tool-results/plot.png",
+      // The folders themselves, and a file beside them.
+      "/Users/me/.cache/chimaera/plugins/pptx/w-1a2b3c4d",
+      "/Users/me/.cache/chimaera/plugins/pptx/notes.png",
+      "/Users/me/.claude/projects/p/0b0e7c9a-1111-4222-8333-444455556666/shot.png",
+      "figs/plot.png",
+      "",
+    ]) {
+      expect(keptByMachinery(p), p).toBe(false);
     }
   });
 });

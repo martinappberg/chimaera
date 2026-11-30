@@ -989,8 +989,10 @@ mod tests {
     /// workspace-relative files that exist.
     #[test]
     fn provider_guidance_lists_only_real_files_inside() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-guidance-test-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-guidance-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("PROTOCOL.md"), "x").unwrap();
         let k = json!({"guidance": [

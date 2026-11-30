@@ -605,9 +605,13 @@ async fn managed_worktrees_are_locked_while_an_agent_runs_inside() {
     .await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
+        // git creates the file, then writes the reason: an empty read
+        // caught it in between.
         if let Ok(reason) = std::fs::read_to_string(lock_path()) {
-            assert_eq!(reason.trim(), format!("chimaera: {id}"));
-            break;
+            if !reason.trim().is_empty() {
+                assert_eq!(reason.trim(), format!("chimaera: {id}"));
+                break;
+            }
         }
         assert!(tokio::time::Instant::now() < deadline, "never locked");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

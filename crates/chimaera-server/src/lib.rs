@@ -74,9 +74,15 @@ pub struct ServerConfig {
 
 pub use job_host::run as run_job_host;
 pub use lifecycle::run;
+/// `chimaera plugin caps <release.toml> --against <pinned.toml>`: everything
+/// the plugin-lock workflow decides a bump with, by this daemon's own reading.
+pub use plugins::capabilities::describe_bump as plugin_bump;
 /// `chimaera plugin caps <plugin.toml>`: a manifest's tier, capability
 /// digest and Can list, as the lock and the card record them.
 pub use plugins::capabilities::describe_manifest as plugin_capabilities;
+/// `chimaera plugin caps <plugin.toml>` beside a built component: what an
+/// agent is handed of the plugin's guidance, and the lines that say it.
+pub use plugins::lead::{measure as plugin_guidance, report_lines as plugin_guidance_lines};
 pub(crate) use router::app;
 pub(crate) use state::{lock, AppState};
 

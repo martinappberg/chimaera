@@ -22,3 +22,9 @@ nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[features]
+# `test_support` (temp paths that remove themselves when a test ends) for the
+# other crates' tests: their dev-dependencies turn this on. Nothing that ships
+# does, and the app workspace never needs it.
+test-support = []

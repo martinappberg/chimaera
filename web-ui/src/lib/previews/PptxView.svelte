@@ -10,7 +10,12 @@
    * span. The package is loaded with the renderer's zip limits for untrusted
    * input and every external load target stripped first (`pptxDeck.ts`), so
    * a deck never fetches anything; web links in it open through the app.
-   * Animations and transitions aren't played — the bar says so quietly.
+   * Builds play click by click in the show: each click ends on the state
+   * PowerPoint's show reaches after it (`pptxTiming.ts` parses the slide's
+   * timing, `pptxTag.ts` finds its shapes in the drawn slide, `pptxPlay.ts`
+   * hides and offsets them), and a forward click plays its effects as
+   * motion on the way there (`pptxPlay.ts` `playStep`, from `pptxMotion.ts`). Browsing shows each slide
+   * as drawn until a click dot in the bar is used; thumbnails always do.
    *
    * Context bridge: the slide's @ sends the slide (its title and text); the
    * area tool (or Shift-drag) sends a box on it in points, a plain click in
@@ -25,19 +30,48 @@
    * edit touched is redrawn from its patched XML, so the stage and strip
    * always show the renderer's real output. "PowerPoint" opens the deck in
    * the real app through the native shell (a round trip for a remote host).
+   *
+   * The show, the presenter's view and paging run on the show controller
+   * (`show/showController.svelte.ts`): **presenter** puts the stage (this slide at its build) beside the
+   * next click, drawn live by a second render of that slide with its state
+   * on it, over the speaker notes, a timer and the strip of every slide;
+   * **show in window** opens this tab again in a new window that starts its
+   * own show and follows this one (and this one it) by slide part and build.
+   * A click in the show advances, except on a link the slide made
+   * navigable or while text is being selected.
+   *
+   * The timeline rail (`PptxTimeline.svelte`, the bar's timeline switch,
+   * offered when the deck has any animation or transition; browsing and
+   * editing only): the slide's transition and each click's effects,
+   * read-only. A row outlines its target on the stage and, clicked, shows
+   * the slide after its click (in edit mode it selects the shape). Each
+   * thumbnail is marked for a transition and for builds (`PptxSlideMarks`).
    */
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import type { SlideData, SlideHandle } from "@aiden0z/pptx-renderer";
-  import { materializeSlideNodes, renderSlide } from "@aiden0z/pptx-renderer";
   import { basename, dirname, fsDownload, fsList } from "./files";
   import { onDiskVersion, ownedObjectUrls, paneVisibility, useFileEntry } from "./viewLifecycle.svelte";
   import { fetchRawBytes, TooLargeError } from "./rawBytes";
-  import { loadDeck, loadNotes, type Deck } from "./pptxDeck";
-  import { showEdge, showPosition, showStep } from "./slideShow";
-  import { sanitizeRendered } from "./officeSafety";
+  import { isOwnerFile, loadDeck, loadNotes, materializeSlide, reindexLayouts, slideIndex, type Deck } from "./pptxDeck";
+  import { showPosition, showReach } from "./slideShow";
+  import { SlideShow } from "./show/showController.svelte";
+  import { syncName } from "./show/showSync";
+  import PresenterView from "./show/PresenterView.svelte";
+  import ClickDots from "./show/ClickDots.svelte";
+  import { copyTabToWindow } from "../plugins/platform";
+  import type { TaggedSlide } from "./pptxTag";
+  import { drawSlide } from "./pptxDraw";
+  import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
+  import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
+  import { motionNotes } from "./pptxMotion";
+  import PptxTimeline from "./PptxTimeline.svelte";
+  import PptxSlideMarks from "./PptxSlideMarks.svelte";
+  import { DeckMarks, marksTitle, shapeIndex, type RailShape } from "./pptxTimelineRows";
+  import { markBox, targetElements, type MarkBox } from "./pptxTimelineMark";
+  import type { Target } from "./pptxTiming";
   import { revealRequest, takeReveal } from "../shared/reveal";
   import { activateUrl } from "../shared/urlOpen";
-  import { isRemoteHost } from "../net/api";
+  import { getActiveWorkspaceId, isRemoteHost } from "../net/api";
   import Spinner from "./Spinner.svelte";
   import ReferenceButton from "../shared/ReferenceButton.svelte";
   import ReferenceChip from "../shared/ReferenceChip.svelte";
@@ -81,15 +115,124 @@
   let deck = $state.raw<Deck | null>(null);
   let error = $state<string | null>(null);
   let tooLarge = $state(false);
-  let current = $state(0);
   let showThumbs = $state(true);
   let showNotes = $state(true);
   let hasNotes = $state(false);
-  let presenting = $state(false);
   let nodeErrors = $state(0);
-  let pendingSlide: number | null = null;
+  /** Where a reference lands: a slide by place (0-based) or by the deck's
+   *  own id, the click it stands at, the box it outlines. */
+  interface Landing {
+    slide?: number;
+    slideId?: number;
+    click?: number;
+    region?: Region & { percent?: boolean };
+  }
+  /** A landing that arrived before the deck was read (or, with only a
+   *  place, the slide a re-read keeps). */
+  let pendingLanding: Landing | null = null;
   /** Bumped when a new deck lands, so the mount effects start over. */
   let deckGen = $state(0);
+  /** The view's root: what a show window copies (its pane's tab). */
+  let viewEl = $state<HTMLDivElement | null>(null);
+  let viewW = $state(0);
+
+  /** Two windows on this file keep step on this channel. */
+  const wsId = getActiveWorkspaceId() ?? "";
+  const syncKey = $derived(syncName(wsId, "file", path));
+
+  // --- a click's motion ------------------------------------------------------------
+  // A forward click in the show plays its effects (`playStep`) between two
+  // build states; everything else lands on its state at once. A new move,
+  // a redraw, edit mode, leaving the show, hiding and unmounting all finish
+  // a click that is playing (it lands on its state, never pauses).
+
+  /** The click's motion: what plays, what is playing, the next click
+   *  planned ahead (`pptxStage.svelte.ts`). */
+  const motion = new StageMotion();
+  const palettes = new Map<string, Palette>();
+  const paletteOf = (i: number): Palette | null => slidePalette(deck?.presentation, i, palettes);
+  const stopPlaying = (): void => motion.stop();
+
+  function warmNext(gen: string): void {
+    motion.warm(
+      gen,
+      {
+        live: () => !disposed && show.mode === "present",
+        next: () => show.next(),
+        tagged: (slide) => {
+          const handle = stageHandles.get(slide);
+          return handle === undefined ? undefined : stageTags.get(handle.element);
+        },
+        timeline: (slide) => timelineOf(slide),
+        options: (slide) => ({ w, h, palette: paletteOf(slide) }),
+      },
+      show.mode === "present" && !reducedMotion(),
+    );
+  }
+  $effect(() => () => motion.dispose());
+
+  function reducedMotion(): boolean {
+    return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  const show = new SlideShow({
+    deck: {
+      count: () => deck?.presentation.slides.length ?? 0,
+      hidden: () => hiddenFlags,
+      builds: (need) => {
+        for (const j of need) timelineOf(j);
+        return buildCounts();
+      },
+      // The slide part: a reorder or an edit elsewhere doesn't change it.
+      key: (i) => deck?.presentation.slides[i]?.slidePath ?? String(i),
+      find: (key) => {
+        const slides = deck?.presentation.slides ?? [];
+        const i = slides.findIndex((sl) => sl.slidePath === key);
+        if (i >= 0) return i;
+        const n = /^[0-9]{1,6}$/.test(key) ? Number(key) : -1;
+        // A slide with no part path is named by its position.
+        return n >= 0 && n < slides.length ? n : null;
+      },
+    },
+    sync: () => syncKey,
+    visible: () => onScreen.shown,
+    showEl: () => stageEl,
+    openWindow: () => (viewEl === null ? Promise.resolve(false) : copyTabToWindow(viewEl)),
+    browseBySlide: true,
+    endOnLastBuild: false,
+    // The show opens a slide before its first click, as PowerPoint's does;
+    // the presenter's view keeps a build a click dot chose.
+    opening: (mode, at) => ({ slide: at.slide, build: mode === "presenter" && !asDrawn ? at.build : 0 }),
+    arrive: (from, to, how) => {
+      // Another window naming the place we stand on must not cut a click
+      // off; a click of our own there (the end of the show) lands it.
+      if (to.slide === from.slide && to.build === from.build) {
+        if (!how.heard) stopPlaying();
+        return;
+      }
+      motion.moved(from, to, how, show.mode === "present", reducedMotion(), performance.now());
+      if (to.slide === from.slide) return;
+      clearPick();
+      if (show.mode === "browse") asDrawn = true;
+    },
+    left: () => {
+      asDrawn = true;
+      // The stage was re-created out of the presenter's cell (or the show
+      // ended): the keys go back to it unless focus went elsewhere.
+      void tick().then(() => {
+        if (disposed || !onScreen.pane) return;
+        const a = document.activeElement;
+        if (a === null || a === document.body || (viewEl?.contains(a) === true && !stageEl?.contains(a))) {
+          stageEl?.focus({ preventScroll: true });
+        }
+      });
+    },
+  });
+  const current = $derived(show.at.slide);
+  /** The show has the screen (or covers the window). */
+  const presenting = $derived(show.mode === "present");
+  /** The show or the presenter's view: builds step, hidden slides skip. */
+  const inShow = $derived(show.mode !== "browse");
 
   /** Blob URLs for the deck's media, shared by every slide render; revoked
    *  when the next deck lands and when the view goes. */
@@ -160,11 +303,16 @@
   });
 
   function applyVersion({ d, bytes }: { d: Deck; bytes: ArrayBuffer }, still: () => boolean): void {
+      // A click or transition playing on the slides about to go lands first.
+      stopPlaying();
       disposeAll();
       revokeMedia();
+      clearMasks();
       clearPick();
       lastBytes = bytes;
       drawn.clear();
+      resetTimelines(d);
+      palettes.clear();
       relTargets = null;
       deck = d;
       deckGen += 1;
@@ -172,9 +320,11 @@
       tooLarge = false;
       nodeErrors = 0;
       hasNotes = false;
-      const want = pendingSlide ?? current;
-      pendingSlide = null;
-      current = Math.min(Math.max(0, want), d.presentation.slides.length - 1);
+      // A re-read mid-show stays on the same slide part (both windows do),
+      // the build held to the slide's clicks.
+      const want = pendingLanding;
+      pendingLanding = null;
+      if (want === null || !land(want)) show.relocate();
       void loadNotes(bytes, d).then(
         (any) => {
           if (still()) hasNotes = any;
@@ -193,7 +343,12 @@
         });
   }
 
-  $effect(() => () => disposeAll());
+  // What is playing lands before its slides go (a landing on disposed
+  // slides is safe, but this order needs no such luck).
+  $effect(() => () => {
+    stopPlaying();
+    disposeAll();
+  });
 
   const count = $derived(deck?.presentation.slides.length ?? 0);
   const w = $derived(deck?.presentation.width ?? 960);
@@ -201,42 +356,44 @@
 
   // --- rendering ------------------------------------------------------------------
 
-  function render(i: number): SlideHandle | null {
+  /** Draw slide `i` (`pptxDraw.ts`: the one pipeline, sanitized). `tag`: a
+   *  stage slide, whose shapes builds act on. */
+  function render(i: number, tag = false): SlideHandle | null {
     const d = deck;
     if (d === null) return null;
-    const slide = d.presentation.slides[i];
-    if (slide === undefined) return null;
-    try {
-      const handle = renderSlide(d.presentation, slide, {
-        mediaUrlCache: mediaUrls,
-        pdfjs: false,
-        onNodeError: () => (nodeErrors += 1),
-        onNavigate: (t) => {
-          if (t.slideIndex !== undefined) go(t.slideIndex);
-          else if (t.url !== undefined) activateUrl(t.url);
-        },
-      });
-      // Defense in depth: the package was stripped of remote targets, and
-      // this makes sure nothing in the laid-out slide still points out.
-      sanitizeRendered([handle.element]);
-      return handle;
-    } catch {
+    if (d.presentation.slides[i] === undefined) return null;
+    const got = drawSlide(d.presentation, i, {
+      mediaUrlCache: mediaUrls,
+      tag,
+      onNodeError: () => (nodeErrors += 1),
+      onNavigate: (t) => {
+        navigatedAt = performance.now();
+        if (t.slideIndex !== undefined) go(t.slideIndex);
+        else if (t.url !== undefined) activateUrl(t.url);
+      },
+    });
+    if (got === null) {
       nodeErrors += 1;
       return null;
     }
+    if (got.tagged !== null) stageTags.set(got.handle.element, got.tagged);
+    return got.handle;
   }
 
   /** Stage handles by slide index, most recently used last. */
   const stageHandles = new Map<number, SlideHandle>();
   const thumbHandles = new Map<number, SlideHandle>();
+  /** Each stage slide's shapes by id, tagged as it was drawn. */
+  const stageTags = new WeakMap<HTMLElement, TaggedSlide>();
 
   function disposeAll(): void {
-    for (const h of [...stageHandles.values(), ...thumbHandles.values()]) {
+    for (const h of [...stageHandles.values(), ...thumbHandles.values(), ...nextHandles.values()]) {
       h.dispose();
       h.element.remove();
     }
     stageHandles.clear();
     thumbHandles.clear();
+    nextHandles.clear();
   }
 
   /** A slide for the stage, rendered into the slot (hidden) if it isn't
@@ -250,7 +407,7 @@
       stageHandles.set(i, hit);
       return hit;
     }
-    const made = render(i);
+    const made = render(i, true);
     if (made === null) return null;
     made.element.classList.add("stage-slide");
     made.element.style.visibility = "hidden";
@@ -274,6 +431,9 @@
     const i = current;
     void deckGen;
     if (el === null || untrack(() => deck) === null) return;
+    // The stage moves between the browsing layout and the presenter's: the
+    // kept slides follow it into the new slot, laid out as they were.
+    for (const h of stageHandles.values()) if (h.element.parentElement !== el) el.appendChild(h.element);
     const handle = untrack(() => stageHandle(i, el));
     for (const [j, h] of stageHandles) h.element.style.visibility = j === i ? "visible" : "hidden";
     if (handle === null) return;
@@ -283,41 +443,372 @@
     return () => clearTimeout(warm);
   });
 
-  // `#slide=N`: on mount and whenever a reveal for this deck arrives.
+  // `#slide=N`, `#slide=id:257`, `&click=K`: on mount and whenever a
+  // reveal for this deck arrives.
   $effect(() => {
     void $revealRequest;
     const req = takeReveal(path);
+    if (req === null) return;
     // A plain line (a check's problem on "slide N", `deck.pptx:3`) is a slide.
-    const slideNo = req?.slide ?? req?.line;
-    if (req === null || slideNo === undefined || !(slideNo >= 1)) return;
-    const i = slideNo - 1;
+    const slideNo = req.slide ?? req.line;
+    if (req.slideId === undefined && !(slideNo >= 1)) return;
+    const to: Landing = req.slideId !== undefined ? { slideId: req.slideId } : { slide: slideNo - 1 };
+    if (req.click !== undefined) to.click = req.click;
+    if (req.region !== undefined) to.region = req.region;
     untrack(() => {
-      revealed = req.region === undefined ? null : { slide: i, region: req.region };
-      // The followed box replaces a pick, even on the slide already shown.
-      if (revealed !== null) clearPick();
-      if (deck === null) pendingSlide = i;
-      else go(i);
+      if (deck === null) pendingLanding = to;
+      else land(to);
     });
   });
 
-  function go(i: number): void {
-    if (deck === null) return;
-    const next = Math.min(Math.max(0, i), count - 1);
-    if (next !== current) clearPick();
-    current = next;
+  /** Land where a reference points: its slide (by id, wherever it stands
+   *  now), at the click it names (without one, as drawn), its box outlined.
+   *  False when the deck has no such slide: the view stays where it is. */
+  function land(to: Landing): boolean {
+    const d = deck;
+    if (d === null) return false;
+    const i = to.slideId !== undefined ? slideIndex(d, { slideId: to.slideId }) : Math.min(Math.max(0, to.slide ?? 0), count - 1);
+    if (i === null) return false;
+    revealed = to.region === undefined ? null : { slide: i, region: to.region };
+    // The followed box replaces a pick, even on the slide already shown.
+    if (revealed !== null) clearPick();
+    // A click is a state of the slide, shown at once and never played
+    // (the controller holds it to the slide's own clicks); an edit acts on
+    // the slide as drawn.
+    if (to.click !== undefined && !editMode) {
+      show.go({ slide: i, build: to.click });
+      // After the move: arriving on another slide while browsing shows it
+      // as drawn (`arrive`), and this reference asks for a click.
+      asDrawn = false;
+    } else go(i);
+    return true;
   }
 
-  /** Which slides the deck marks hidden (`show="0"`). */
-  const hiddenFlags = $derived(deck?.presentation.slides.map((sl) => sl.hidden === true) ?? []);
+  /** Land on slide `i`: in the show at its first state (a jump, as
+   *  PowerPoint's), browsing as drawn. */
+  function go(i: number): void {
+    if (deck === null) return;
+    asDrawn = true;
+    show.go({ slide: Math.min(Math.max(0, i), count - 1), build: 0 });
+  }
+
+  /** Which slides the deck marks hidden (`show="0"`): read with each slide's
+   *  timing at load, since the renderer knows only once it lays one out. */
+  const hiddenFlags = $derived(
+    deck?.presentation.slides.map((sl) => sl.hidden === true || timings.hidden(sl.slidePath)) ?? [],
+  );
   /** Where the show stands among the slides it shows. */
   const showAt = $derived(showPosition(hiddenFlags, current));
 
-  /** One slide on or back. A show skips hidden slides, as PowerPoint's
-   *  does; browsing the deck walks every slide. */
-  function page(delta: 1 | -1): void {
-    go(presenting ? showStep(hiddenFlags, current, delta) : current + delta);
+  /** One click on or back. The show walks the slide's builds, then the
+   *  next slide from its first state (back: the previous one at its last),
+   *  skipping hidden slides as PowerPoint's does; browsing the deck walks
+   *  every slide, each as drawn. */
+  function page(delta: 1 | -1, auto = false): void {
+    if (deck === null) return;
+    if (!inShow) {
+      go(current + delta);
+      return;
+    }
+    // The controller parses the slides this click can land on first (a
+    // slide not parsed yet counts as one build).
+    show.step(delta, auto);
   }
 
+  // --- builds ------------------------------------------------------------------------
+
+  /** Every slide's timing for the version on screen (`pptxStage.svelte.ts`). */
+  const timings = new SlideTimings();
+  /** Bumped when a timeline is parsed, so what counts builds re-reads. */
+  let timelineGen = $state(0);
+  /** Browsing shows the slide as drawn until a click dot is used. */
+  let asDrawn = $state(true);
+  /** The stage's build: the state after that many clicks; null is the slide
+   *  as drawn. In the show and the presenter's view, the controller's. */
+  const build = $derived(show.mode === "browse" && asDrawn ? null : show.at.build);
+
+  /** Show build `k` of the current slide; null: the slide as drawn. */
+  function setBuild(k: number | null): void {
+    if (k === null) {
+      asDrawn = true;
+      return;
+    }
+    asDrawn = false;
+    show.go({ slide: current, build: k });
+  }
+  /** Something on the current slide's builds could only be approximated. */
+  let playApprox = $state(false);
+
+  function resetTimelines(d: Deck): void {
+    timings.reset(d.presentation.slides);
+    deckMarks.reset();
+  }
+
+  /** Slide `i`'s timing, parsed on first ask. */
+  function timelineOf(i: number): Timed | null {
+    const sl = deck?.presentation.slides[i];
+    return timings.of(sl, () => (sl === undefined ? null : untrack(() => edits.partText(sl.slidePath)) ?? null));
+  }
+
+  /** Build counts per slide for `deckStep` (one where not parsed yet). */
+  function buildCounts(): number[] {
+    return timings.counts(deck?.presentation.slides ?? []);
+  }
+
+  // The current slide is always parsed (its click dots); in the show, the
+  // slides a click can land on too, so a step back lands on the last build.
+  $effect(() => {
+    const i = current;
+    const showing = inShow;
+    const flags = hiddenFlags;
+    void deckGen;
+    void slideGen;
+    untrack(() => {
+      let fresh = false;
+      for (const j of showing ? [i, ...showReach(flags, i, true)] : [i]) {
+        const sl = deck?.presentation.slides[j];
+        if (sl === undefined || timings.has(sl.slidePath)) continue;
+        if (timelineOf(j) !== null) fresh = true;
+      }
+      if (fresh) timelineGen += 1;
+    });
+  });
+
+  /** The current slide's timing (parsed on first read: the controller may
+   *  count a slide's builds before the parse effect gets to it). */
+  const timed = $derived.by(() => {
+    void timelineGen;
+    void deckGen;
+    void slideGen;
+    void deck;
+    return timelineOf(current);
+  });
+  /** The build on screen, held to the timeline (a re-read deck may have fewer). */
+  const buildAt = $derived(build === null ? null : Math.min(build, Math.max(0, (timed?.states.length ?? 1) - 1)));
+  /** How the current slide's transition plays other than PowerPoint's (the bar's note). */
+  const trNote = $derived(transitionNote(timed?.timeline.transition ?? null));
+  /** Clicks on the current slide. */
+  const clicks = $derived(Math.max(0, (timed?.states.length ?? 1) - 1));
+
+  // Put the build on the stage slide: each redraw is re-tagged, and the
+  // state goes back on it at once, so a deck re-read mid-show keeps its
+  // place. A forward click in the show plays its way there instead
+  // (`toPlay`); any other pass finishes a click still playing. Kept
+  // neighbours and edit mode show the slide as drawn.
+  $effect(() => {
+    const i = current;
+    const b = buildAt;
+    const t = timed;
+    const editing = editMode;
+    const gen = `${deckGen}:${slideGen}`;
+    // Only the show plays; the presenter's own view always lands.
+    const showing = show.mode === "present";
+    // Not `scale`: a click is planned in slide px inside the `zoom` fit, so
+    // a window resized while it plays keeps playing at the new size, as
+    // PowerPoint's does; re-reading the fit here would land it.
+    void slot;
+    untrack(() => {
+      // A click plays only on the pass that brought its place: a re-read
+      // deck, a redraw or any later pass at the same place lands.
+      const want = motion.pass(i, b, showing);
+      const tagNow = stageHandles.get(i);
+      if (!motion.owns(i, b, showing, editing, gen, tagNow === undefined ? undefined : stageTags.get(tagNow.element))) stopPlaying();
+      // A click onto another slide plays this slide's transition from the
+      // slide it left, which keeps its state until the transition lands.
+      const here = tagNow === undefined ? undefined : stageTags.get(tagNow.element);
+      const plays = t !== null && b === 0 && want?.slide === i && want.build === 0 && want.from.slide !== i && onScreen.shown && here !== undefined && t.states[0] !== undefined && transitionPlays(t.timeline.transition);
+      const left = plays ? stageHandles.get(want.from.slide) : undefined;
+      const leftTagged = left === undefined ? undefined : stageTags.get(left.element);
+      const leaving = motion.playing?.leaving ?? leftTagged;
+      let approx = false;
+      for (const [j, handle] of stageHandles) {
+        const tagged = stageTags.get(handle.element);
+        if (tagged === undefined) continue;
+        const state = j === i && b !== null && !editing ? t?.states[b] : undefined;
+        if (state === undefined) {
+          if (tagged !== leaving) clearState(tagged);
+          continue;
+        }
+        if (motion.playing !== null && motion.playing.tagged === tagged) {
+          approx = motion.playing.p.approximate;
+          continue;
+        }
+        if (t !== null && b !== null && want?.slide === i && want.build === b && onScreen.shown) {
+          const ready = motion.prepared(i, b, gen);
+          const opts = { w, h, states: t.states, palette: paletteOf(i), reduced: reducedMotion(), prepared: ready };
+          const slides = deck?.presentation.slides ?? [];
+          const p =
+            left !== undefined && leftTagged !== undefined
+              ? playArrival({ el: left.element, tagged: leftTagged }, { el: handle.element, tagged }, t, t.timeline.transition?.kind === "morph" ? timings.morph(slides[want.from.slide], slides[i]) : null, opts)
+              : playStep(tagged, t.timeline, b, opts);
+          approx = p.approximate;
+          motion.started({ p, slide: i, build: b, tagged, gen, leaving: left === undefined ? undefined : leftTagged }, () => {
+            if (!disposed) {
+              motion.animating = false;
+              playApprox = p.approximate;
+              warmNext(gen);
+            }
+          });
+          continue;
+        }
+        approx = applyState(tagged, state, w, h, paletteOf(j)) || tagged.fellBack;
+      }
+      playApprox = approx;
+      // Plan the next click once this pass stands still (a playing click
+      // plans it when it lands).
+      if (motion.playing === null) warmNext(gen);
+      else if (motion.warmed !== null) motion.warmed = null;
+    });
+  });
+
+  // A hidden pane or page lands the click that is playing; so does unmounting.
+  $effect(() => {
+    if (!onScreen.shown) untrack(stopPlaying);
+  });
+  $effect(() => () => stopPlaying());
+
+  /** Effects on a slide that play other than PowerPoint would, by its
+   *  parsed timeline: worked out the first time the dots' tooltip asks
+   *  (walking every effect and each path's points), not on every slide
+   *  browsed. */
+  const motionNoteOf = new WeakMap<object, string>();
+  function motionNote(t: NonNullable<typeof timed>): string {
+    let n = motionNoteOf.get(t.timeline);
+    if (n === undefined) motionNoteOf.set(t.timeline, (n = motionNotes(t.timeline.steps).join("; ")));
+    return n;
+  }
+
+  /** Why the current slide's builds are approximate, for the dots' tooltip
+   *  (asked when it is about to show). */
+  function approxNote(): string {
+    const t = timed;
+    const code = t?.timeline.approximate ?? null;
+    if (code !== null) return `this slide's animation couldn't be read (${code}): it shows as a plain slide`;
+    const parts = [
+      playApprox ? "some builds on this slide are approximate: a shape or paragraph couldn't be matched to what was drawn" : "",
+      t === null ? "" : motionNote(t),
+      t === null ? "" : (transitionNote(t.timeline.transition) ?? ""),
+    ];
+    return parts.filter((p) => p !== "").join(" · ");
+  }
+
+  /** Show build `k` (a click dot); the build already shown goes back to the
+   *  slide as drawn. */
+  function showBuild(k: number): void {
+    if (editMode) return;
+    setBuild(!inShow && buildAt === k ? null : k);
+  }
+
+  // The show moves on by itself where the slide says (`advTm`), once its
+  // last build is up and has played; only while someone can see it, and
+  // any move restarts it.
+  $effect(() => {
+    if (!inShow || editMode || !onScreen.shown || motion.animating) return;
+    const b = buildAt;
+    const t = timed;
+    const after = t?.timeline.transition?.advanceAfter ?? null;
+    if (t === null || after === null || b === null || b < t.states.length - 1) return;
+    const timer = setTimeout(() => {
+      if (!disposed) page(1, true);
+    }, after);
+    return () => clearTimeout(timer);
+  });
+
+  // --- the timeline rail and the thumbnails' marks -----------------------------------
+  // Read-only, both: what the deck's timing says (`pptxTimelineRows.ts`).
+
+  /** The rail's switch: kept while the view lives, as the notes' and the
+   *  thumbnails' are. */
+  let showTimeline = $state(false);
+  /** Each slide's marks, read a few slides at a time after a deck lands. */
+  const deckMarks = new DeckMarks();
+  let marksGen = $state(0);
+  const MARKS_BUDGET_MS = 6;
+  $effect(() => {
+    void deckGen;
+    void slideGen;
+    if (deck === null || !onScreen.shown) return;
+    let t = setTimeout(function pump() {
+      if (disposed) return;
+      const slides = deck?.presentation.slides ?? [];
+      const more = deckMarks.read(slides, show.at.slide, (i) => timings.peek(slides[i]), MARKS_BUDGET_MS);
+      marksGen += 1;
+      if (more) t = setTimeout(pump, 30);
+    }, 90);
+    return () => clearTimeout(t);
+  });
+  /** Some slide has an animation or a transition: the rail is offered. */
+  const deckAnimated = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deckMarks.animated;
+  });
+  const thumbMarks = $derived.by(() => {
+    void marksGen;
+    void deckGen;
+    void slideGen;
+    return deck?.presentation.slides.map((sl) => deckMarks.of(sl.slidePath)) ?? [];
+  });
+  /** The rail is on screen: never in the show, the presenter's view or a show window. */
+  const railOpen = $derived(showTimeline && deckAnimated && deck !== null && show.mode === "browse" && !show.isShowWindow);
+  /** A pane too narrow for the rail beside the stage has it underneath. */
+  const railStacked = $derived(viewW > 0 && viewW < 620);
+
+  const NO_SHAPES: ReadonlyMap<string, RailShape> = new Map();
+  /** The current slide's shapes by id, for the rail's names (only while it is open). */
+  const railShapes = $derived.by(() => {
+    void slideGen;
+    void deckGen;
+    const d = deck;
+    const sl = railOpen ? d?.presentation.slides[current] : undefined;
+    if (d === null || sl === undefined) return NO_SHAPES;
+    try {
+      materializeSlide(d.presentation, sl);
+    } catch {
+      // Named as far as it parsed.
+    }
+    return shapeIndex(sl.nodes);
+  });
+
+  /** The target a rail row points at, and its outline on the stage: an
+   *  overlay of the view's own, measured after the build is on the slide. */
+  let railHover = $state.raw<Target | null>(null);
+  let railMark = $state.raw<(MarkBox & { tight: boolean }) | null>(null);
+  /** A target is measured once more a moment after it is first pointed at:
+   *  the renderer finishes a slide's text layout late (fonts, autofit). */
+  let railAgain = $state(0);
+  let railMeasured: Target | null = null;
+  $effect(() => {
+    const t = railOpen ? railHover : null;
+    void railAgain;
+    // Whatever moves the target moves its outline: a build, a redraw, the fit.
+    void buildAt;
+    void timed;
+    void scale;
+    void slideGen;
+    void deckGen;
+    void editMode;
+    void holding;
+    void edits.version;
+    const box = boxEl;
+    const i = current;
+    const got =
+      t === null || box === null
+        ? null
+        : untrack(() => {
+            const handle = stageHandles.get(i);
+            return handle === undefined ? null : markBox(targetElements(stageTags.get(handle.element), railShapes.get(t.spid), t), box);
+          });
+    // A paragraph sits between its neighbours: its outline hugs it.
+    railMark = got === null || t === null ? null : { ...got, tight: t.para !== null && !t.bg };
+    if (t === null || t === railMeasured) return;
+    railMeasured = t;
+    const again = setTimeout(() => {
+      if (!disposed) railAgain += 1;
+    }, 300);
+    return () => clearTimeout(again);
+  });
 
   // --- editing ---------------------------------------------------------------------
 
@@ -356,7 +847,15 @@
   /** PowerPoint has this deck open here (its `~$` owner file sits beside it). */
   let lockedBy = $state(false);
   let disposed = false;
-  $effect(() => () => (disposed = true));
+  $effect(() => () => {
+    disposed = true;
+    // Pattern pictures no playing click holds (the cache is shared by views).
+    clearMasks();
+  });
+  // Leaving the show lets its pattern pictures go.
+  $effect(() => {
+    if (!inShow) untrack(clearMasks);
+  });
 
   async function attachEdits(bytes: ArrayBuffer, still: () => boolean): Promise<void> {
     const hash = await sha256Hex(bytes);
@@ -430,18 +929,20 @@
     const now = d.presentation.slides.map((sl) => sl.slidePath);
     if (order.length !== now.length || order.every((p, k) => p === now[k])) return;
     if (new Set(order).size !== order.length || order.some((p) => !now.includes(p))) return;
-    const keep = now[current];
     const perm = order.map((p) => now.indexOf(p));
     const slides = perm.map((k) => d.presentation.slides[k]!);
     slides.forEach((sl, k) => (sl.index = k));
     d.presentation.slides.splice(0, slides.length, ...slides);
+    // The renderer finds a slide's layout by its place in the deck.
+    reindexLayouts(d.presentation);
     const notesSkipped = new Set<number>();
     for (const k of d.notesSkipped) notesSkipped.add(perm.indexOf(k));
     disposeAll();
     itemsMemo = null;
     deck = { ...d, notes: perm.map((k) => d.notes[k] ?? ""), notesSkipped };
     deckGen += 1;
-    current = Math.max(0, keep === undefined ? current : order.indexOf(keep));
+    // The controller stands on the slide by its part: it follows the move.
+    show.relocate();
   }
 
   /** Draw slide `i` from `xml`: a fresh lazy slide in the presentation, its
@@ -462,12 +963,21 @@
       nodesMaterialized: false,
     };
     d.presentation.slides[i] = fresh;
+    timings.replace(fresh, xml);
+    deckMarks.put(fresh.slidePath, timings.peek(fresh));
     try {
-      materializeSlideNodes(d.presentation, fresh);
+      materializeSlide(d.presentation, fresh);
     } catch {
       nodeErrors += 1;
     }
     itemsMemo = null;
+    // The next click's picture of this slide is drawn again from the edit.
+    const nx = nextHandles.get(i);
+    if (nx !== undefined) {
+      nx.dispose();
+      nx.element.remove();
+      nextHandles.delete(i);
+    }
     const th = thumbHandles.get(i);
     if (th !== undefined) {
       // The old picture stays until the new one replaces it (syncThumbs'
@@ -508,7 +1018,7 @@
     if (d === null || slide === undefined) return;
     untrack(() => (selectedShape = null));
     try {
-      materializeSlideNodes(d.presentation, slide);
+      materializeSlide(d.presentation, slide);
     } catch {
       // Drawn as far as it goes; the layer shows what parsed.
     }
@@ -524,9 +1034,14 @@
       stageEl?.focus({ preventScroll: true });
       return;
     }
+    // The show window never edits; the presenter's view ends first, as the
+    // show does (the slide as drawn is what an edit acts on).
+    if (show.isShowWindow) return;
+    if (show.mode === "presenter") show.presenter();
     if (areaMode) toggleArea();
     clearPick();
     revealed = null;
+    asDrawn = true;
     editMode = true;
     stageEl?.focus({ preventScroll: true });
     void checkLock();
@@ -537,7 +1052,7 @@
   async function checkLock(): Promise<void> {
     try {
       const listing = await fsList(dirname(path), true);
-      lockedBy = listing.entries.some((e) => e.name === `~$${basename(path)}`);
+      lockedBy = listing.entries.some((e) => isOwnerFile(e.name, basename(path)));
     } catch {
       lockedBy = false;
     }
@@ -766,7 +1281,7 @@
 
   let stageW = $state(0);
   let stageH = $state(0);
-  const pad = $derived(presenting ? 0 : 20);
+  const pad = $derived(inShow ? 0 : 20);
   const scale = $derived(
     stageW > 0 && stageH > 0 ? Math.max(0.05, Math.min((stageW - pad * 2) / w, (stageH - pad * 2) / h)) : 0,
   );
@@ -817,7 +1332,7 @@
   }
 
   function onBoxPointerDown(e: PointerEvent): void {
-    if (e.button !== 0 || deck === null || presenting || editMode || !(areaMode || e.shiftKey)) return;
+    if (e.button !== 0 || deck === null || inShow || editMode || !(areaMode || e.shiftKey)) return;
     const at = slidePoint(e);
     if (at === null) return;
     e.preventDefault();
@@ -875,7 +1390,7 @@
    *  shape's jump or web link (the renderer's listeners, on the target)
    *  must not run. The slide's @ is a button of its own. */
   function onBoxClickCapture(e: MouseEvent): void {
-    if (!(areaMode || e.shiftKey || editMode)) return;
+    if (inShow || !(areaMode || e.shiftKey || editMode)) return;
     if ((e.target as Element | null)?.closest?.(".slide-ref") != null) return;
     e.preventDefault();
     e.stopPropagation();
@@ -928,7 +1443,7 @@
   /** The chip sits under the box's bottom-right corner, inside the stage. */
   const chipPos = $derived.by(() => {
     const p = pick;
-    if (p === null || !pickReady || presenting) return null;
+    if (p === null || !pickReady || inShow) return null;
     const left0 = (stageW - w * scale) / 2;
     const top0 = (stageH - h * scale) / 2;
     const clamp = (n: number, lo: number, hi: number) => Math.min(Math.max(n, lo), Math.max(lo, hi));
@@ -984,12 +1499,32 @@
     void thumbRange;
     void deckGen;
     void slideGen;
-    if (!showThumbs || stripEl === null) return;
+    if (stripEl === null) return;
     // After the stage: thumbnails never hold up the slide being read.
     let t = setTimeout(function pump() {
       if (untrack(syncThumbs)) t = setTimeout(pump, 16);
     }, 60);
     return () => clearTimeout(t);
+  });
+
+  // The strip moves between the browsing layout and the presenter's: the
+  // thumbnails already drawn go into the new strip's boxes.
+  $effect(() => {
+    const strip = stripEl;
+    if (strip === null) return;
+    untrack(() => {
+      stripLeft = strip.scrollLeft;
+      for (const [i, handle] of thumbHandles) {
+        if (strip.contains(handle.element)) continue;
+        const box = strip.querySelector<HTMLElement>(`[data-thumb="${i}"] .thumb-slide`);
+        if (box !== null) box.replaceChildren(handle.element);
+        else {
+          handle.dispose();
+          handle.element.remove();
+          thumbHandles.delete(i);
+        }
+      }
+    });
   });
 
   $effect(() => {
@@ -1002,7 +1537,7 @@
   });
 
   $effect(() => {
-    if (!showThumbs) {
+    if (!showThumbs && show.mode !== "presenter") {
       for (const handle of thumbHandles.values()) handle.dispose();
       thumbHandles.clear();
     }
@@ -1012,13 +1547,92 @@
   $effect(() => {
     const strip = stripEl;
     const i = current;
-    if (strip === null || !showThumbs) return;
+    if (strip === null) return;
     const left = i * (thumbW + THUMB_GAP);
     const right = left + thumbW;
     if (left < strip.scrollLeft + 8) strip.scrollTo({ left: Math.max(0, left - 24), behavior: "smooth" });
     else if (right > strip.scrollLeft + strip.clientWidth - 8) {
       strip.scrollTo({ left: right - strip.clientWidth + 24, behavior: "smooth" });
     }
+  });
+
+  // --- the presenter's next click ------------------------------------------------
+
+  /** What the next click shows: the same slide one build on, or the next
+   *  shown slide before its first click; null at the end of the show. */
+  const nextPlace = $derived.by(() => {
+    void timelineGen;
+    void deckGen;
+    void slideGen;
+    if (show.mode !== "presenter" || deck === null) return null;
+    return show.next();
+  });
+
+  /** The next click drawn live: a second render of that slide, tagged and
+   *  at that build. Two at most (this slide's next build and the next
+   *  slide's start are often both wanted, back and forth). */
+  const nextHandles = new Map<number, SlideHandle>();
+  const NEXT_KEEP = 2;
+  let nextSlot = $state<HTMLDivElement | null>(null);
+  let nextW = $state(0);
+  const nextScale = $derived(nextW > 0 ? nextW / w : 0);
+
+  function disposeNext(): void {
+    for (const h of nextHandles.values()) {
+      h.dispose();
+      h.element.remove();
+    }
+    nextHandles.clear();
+  }
+
+  $effect(() => {
+    const el = nextSlot;
+    const p = nextPlace;
+    void deckGen;
+    void slideGen;
+    if (el === null || p === null) return;
+    untrack(() => {
+      let hd = nextHandles.get(p.slide);
+      if (hd !== undefined && hd.element.parentElement !== el) {
+        // Drawn into a slot that went (the view left and came back).
+        hd.dispose();
+        hd.element.remove();
+        nextHandles.delete(p.slide);
+        hd = undefined;
+      }
+      if (hd === undefined) {
+        const made = render(p.slide, true);
+        if (made === null) return;
+        made.element.classList.add("stage-slide");
+        // Never a link or a jump: the next click is only a picture.
+        made.element.setAttribute("inert", "");
+        el.appendChild(made.element);
+        nextHandles.set(p.slide, made);
+        hd = made;
+        while (nextHandles.size > NEXT_KEEP) {
+          const [old, h] = nextHandles.entries().next().value as [number, SlideHandle];
+          h.dispose();
+          h.element.remove();
+          nextHandles.delete(old);
+        }
+      } else {
+        nextHandles.delete(p.slide);
+        nextHandles.set(p.slide, hd);
+      }
+      for (const [j, h] of nextHandles) h.element.style.visibility = j === p.slide ? "visible" : "hidden";
+      const tagged = stageTags.get(hd.element);
+      const state = timelineOf(p.slide)?.states[p.build];
+      if (tagged !== undefined) {
+        if (state === undefined) clearState(tagged);
+        else applyState(tagged, state, w, h, paletteOf(p.slide));
+      }
+    });
+  });
+
+  // Out of the presenter's view (or at the end of the show) the next
+  // click's renders go, charts and listeners with them.
+  $effect(() => {
+    if (nextSlot === null) untrack(disposeNext);
   });
 
   // --- keys, present -------------------------------------------------------------
@@ -1066,20 +1680,25 @@
         page(-1);
         break;
       case "Home":
-        go(presenting ? showEdge(hiddenFlags, "first") : 0);
-        break;
       case "End":
-        go(presenting ? showEdge(hiddenFlags, "last") : count - 1);
+        // In the show, its first or last shown slide at its first state.
+        if (inShow) show.edge(e.key === "Home" ? "first" : "last");
+        else go(e.key === "Home" ? 0 : count - 1);
         break;
       case "f":
       case "F5":
         void togglePresent();
         break;
+      case "p":
+        if (presenting || editMode) return;
+        void togglePresenter();
+        break;
       case "Escape":
-        if (presenting) void togglePresent();
+        if (inShow) void show.leave();
         else if (pick !== null) clearPick();
         else if (revealBox !== null) revealed = null;
         else if (areaMode) areaMode = false;
+        else if (build !== null) setBuild(null);
         else return;
         break;
       default:
@@ -1092,6 +1711,13 @@
    *  a drag, the bar's buttons), not only on the stage. A text field keeps
    *  its own undo. */
   function onViewKey(e: KeyboardEvent): void {
+    // The presenter's view pages from anywhere in it (the strip, the timer),
+    // not only from the stage, which handles its own keys first.
+    // Modified keys go on to save and undo, as the bar's controls do.
+    if (show.mode === "presenter" && !e.defaultPrevented && !(e.metaKey || e.ctrlKey || e.altKey)) {
+      onKey(e);
+      return;
+    }
     if (!(e.metaKey || e.ctrlKey) || e.altKey || deck === null || presenting || texting) return;
     if (!(editMode || edits.dirty)) return;
     const t = e.target as HTMLElement | null;
@@ -1108,38 +1734,60 @@
   }
 
   async function togglePresent(): Promise<void> {
-    const el = stageEl;
-    if (el === null) return;
     if (presenting) {
-      if (document.fullscreenElement !== null) await document.exitFullscreen().catch(() => {});
-      presenting = false;
+      await show.leave();
       return;
     }
-    presenting = true;
-    el.focus();
-    try {
-      await el.requestFullscreen?.();
-    } catch {
-      // Not allowed here (some webviews): the window-covering stage stands in.
-    }
+    // The show is never an editor: edit mode ends first, as its own button
+    // or Esc would end it (unsaved edits stay where they are).
+    if (editMode) await toggleEdit();
+    await show.present();
   }
 
-  $effect(() => {
-    const onChange = () => {
-      if (document.fullscreenElement === null && presenting && stageEl !== null) presenting = false;
-    };
-    document.addEventListener("fullscreenchange", onChange);
-    return () => document.removeEventListener("fullscreenchange", onChange);
-  });
+  async function togglePresenter(): Promise<void> {
+    if (editMode) await toggleEdit();
+    show.presenter();
+    await tick();
+    if (!disposed) stageEl?.focus({ preventScroll: true });
+  }
+
+  /** The show in a new window; this view, now the presenter's, keeps the
+   *  keys (the controller ignores a second press while the window opens). */
+  async function openShowWindow(): Promise<void> {
+    await show.showInWindow();
+    await tick();
+    if (!disposed && show.mode === "presenter") stageEl?.focus({ preventScroll: true });
+  }
+
+  /** When a slide's own link last ran (the renderer's `onNavigate`): that
+   *  click is the link's, never the show's. */
+  let navigatedAt = -Infinity;
+  /** Where a press on the show started: a drag is not a click. */
+  let pressAt: { x: number; y: number } | null = null;
+
+  /** A click in the show is the presenter's clicker: one build on. Not on
+   *  a link, not when the press dragged or selected text. */
+  function showClick(e: MouseEvent): void {
+    const from = pressAt;
+    pressAt = null;
+    if (e.button !== 0 || performance.now() - navigatedAt < 400) return;
+    if (from !== null && Math.hypot(e.clientX - from.x, e.clientY - from.y) > 4) return;
+    const sel = window.getSelection();
+    if (sel !== null && !sel.isCollapsed && stageEl?.contains(sel.anchorNode) === true) return;
+    page(1);
+  }
 
   /** Web links inside a slide open through the app, never in this page. */
   function onStageClick(e: MouseEvent): void {
-    if (areaMode || e.shiftKey || editMode) {
+    if (!inShow && (areaMode || e.shiftKey || editMode)) {
       e.preventDefault();
       return;
     }
     const a = (e.target as Element | null)?.closest?.("a[href]");
-    if (a === null || a === undefined) return;
+    if (a === null || a === undefined) {
+      if (presenting) showClick(e);
+      return;
+    }
     e.preventDefault();
     const href = a.getAttribute("href") ?? "";
     if (/^https?:/i.test(href)) activateUrl(href, e.metaKey || e.ctrlKey);
@@ -1163,7 +1811,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="pptx-view" onkeydown={onViewKey}>
+<div class="pptx-view" bind:this={viewEl} bind:clientWidth={viewW} onkeydown={onViewKey}>
   <div class="slides-bar">
     {#if deck !== null}
       <button class="bbtn icon" onclick={() => go(current - 1)} disabled={current === 0} title="previous slide (←)" aria-label="previous slide">
@@ -1176,7 +1824,7 @@
       {#if hiddenSlide}<span class="tag" title="this slide is hidden in the slide show">hidden</span>{/if}
       <span
         class="limits"
-        title="drawn in the browser: no animations or transitions, and fonts the deck doesn't embed fall back to this system's{deck.blocked > 0
+        title="drawn in the browser: a click plays its effects and a slide its transition (rare ones as a fade), and fonts the deck doesn't embed fall back to this system's{trNote === null ? '' : `; ${trNote}`}{deck.blocked > 0
           ? `; ${deck.blocked} linked outside ${deck.blocked === 1 ? 'resource was' : 'resources were'} not loaded`
           : ''}{nodeErrors > 0 ? `; ${nodeErrors} ${nodeErrors === 1 ? 'shape' : 'shapes'} couldn't be drawn` : ''}"
         aria-label="rendering limits"
@@ -1186,12 +1834,20 @@
         >
         {#if nodeErrors > 0 || deck.blocked > 0}<span>approximate</span>{/if}
       </span>
+      <!-- One dot a click, last in the bar's left cluster so a row that
+           grows or goes shifts nothing; the dot of the build on screen,
+           clicked again (or Escape), is the slide as drawn. The presenter's
+           view has them in its footer. -->
+      {#if !editMode && clicks > 0 && show.mode !== "presenter"}
+        <span class="bar-dots">{@render clickDots()}</span>
+      {/if}
     {/if}
     {#if downloadError !== null}<span class="bar-err">{downloadError}</span>{/if}
     {#if officeError !== null}<span class="bar-err">{officeError}</span>{/if}
     {#if officeNote !== null}<span class="status" role="status">{officeNote}</span>{/if}
+    {#if show.windowError !== null}<span class="bar-err" role="status">{show.windowError}</span>{/if}
     <span class="spacer"></span>
-    {#if deck !== null && (editMode || edits.dirty || edits.saving)}
+    {#if deck !== null && !show.isShowWindow && (editMode || edits.dirty || edits.saving)}
       <span class="edit-tools" role="group" aria-label="editing">
         {#if edits.blocked !== null}
           <span class="bar-err" title={edits.blocked}>can't edit: {edits.blocked}</span>
@@ -1224,38 +1880,76 @@
       </span>
     {/if}
     {#if deck !== null}
-      {#if hasNotes}
-        <button class="bbtn" class:on={showNotes} onclick={() => (showNotes = !showNotes)} title="show or hide the speaker notes">notes</button>
-      {/if}
-      <button class="bbtn" class:on={showThumbs} onclick={() => (showThumbs = !showThumbs)} title="show or hide the thumbnail strip">thumbnails</button>
-      <button
-        class="bbtn icon area-btn"
-        class:on={areaMode}
-        onclick={toggleArea}
-        aria-label="select an area"
-        aria-pressed={areaMode}
-        title={areaMode
-          ? "drag a box on the slide, or click a shape, to reference it in an agent — click to stop (Esc)"
-          : "select an area or a shape to reference in an agent (or Shift-drag)"}
-      >
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
-          ><path
-            d="M2.5 5V3.5a1 1 0 0 1 1-1H5M11 2.5h1.5a1 1 0 0 1 1 1V5M13.5 11v1.5a1 1 0 0 1-1 1H11M5 13.5H3.5a1 1 0 0 1-1-1V11M7.2 2.5h1.6M7.2 13.5h1.6M2.5 7.2v1.6M13.5 7.2v1.6"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.3"
-            stroke-linecap="round"
-          /></svg
+      <!-- The presenter's view has its own notes and strip: their switches
+           belong to browsing. -->
+      {#if show.mode !== "presenter"}
+        {#if hasNotes}
+          <button class="bbtn" class:on={showNotes} onclick={() => (showNotes = !showNotes)} title="show or hide the speaker notes">notes</button>
+        {/if}
+        <button class="bbtn" class:on={showThumbs} onclick={() => (showThumbs = !showThumbs)} title="show or hide the thumbnail strip">thumbnails</button>
+        {#if deckAnimated && !show.isShowWindow}
+          <button
+            class="bbtn icon rail-btn"
+            class:on={showTimeline}
+            onclick={() => (showTimeline = !showTimeline)}
+            aria-label="animation timeline"
+            aria-pressed={showTimeline}
+            title="show or hide the animation timeline: each click's effects and the slide's transition"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+              ><path d="M2.6 2.5v11" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /><path d="M5.4 4.4h4.2M7.6 8h5.8M5.4 11.6h3.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg
+            >
+          </button>
+        {/if}
+        <button
+          class="bbtn icon area-btn"
+          class:on={areaMode}
+          onclick={toggleArea}
+          aria-label="select an area"
+          aria-pressed={areaMode}
+          title={areaMode
+            ? "drag a box on the slide, or click a shape, to reference it in an agent — click to stop (Esc)"
+            : "select an area or a shape to reference in an agent (or Shift-drag)"}
         >
-      </button>
-      <button class="bbtn" onclick={() => void togglePresent()} title="present full screen (F)">present</button>
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+            ><path
+              d="M2.5 5V3.5a1 1 0 0 1 1-1H5M11 2.5h1.5a1 1 0 0 1 1 1V5M13.5 11v1.5a1 1 0 0 1-1 1H11M5 13.5H3.5a1 1 0 0 1-1-1V11M7.2 2.5h1.6M7.2 13.5h1.6M2.5 7.2v1.6M13.5 7.2v1.6"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.3"
+              stroke-linecap="round"
+            /></svg
+          >
+        </button>
+      {/if}
+      {#if !show.isShowWindow}
+        <!-- On while a show window answers: it is there and following. -->
+        <button
+          class="bbtn"
+          class:mode-on={show.followed}
+          aria-busy={show.opening}
+          onclick={() => void openShowWindow()}
+          title="the show in a new window (drag it to the projector); this one shows your notes, the next click and every slide"
+          >show in window</button
+        >
+      {/if}
       <button
         class="bbtn"
-        class:on={editMode}
-        onclick={() => void toggleEdit()}
-        aria-pressed={editMode}
-        title={editMode ? "stop editing (Esc)" : "edit: move, resize and retype shapes, drag thumbnails to reorder"}>edit</button
+        class:mode-on={show.mode === "presenter"}
+        onclick={() => void togglePresenter()}
+        aria-pressed={show.mode === "presenter"}
+        title="presenter view: this slide, the next click, your notes, a timer (P)">presenter</button
       >
+      <button class="bbtn" onclick={() => void togglePresent()} title="present full screen (F)">present</button>
+      {#if !show.isShowWindow}
+        <button
+          class="bbtn"
+          class:on={editMode}
+          onclick={() => void toggleEdit()}
+          aria-pressed={editMode}
+          title={editMode ? "stop editing (Esc)" : "edit: move, resize and retype shapes, drag thumbnails to reorder"}>edit</button
+        >
+      {/if}
     {/if}
     {#if officeOk}
       {#if tripLabel !== null}<span class="status" title="saves in PowerPoint are uploaded to {basename(path)} on this host">{tripLabel}</span>{/if}
@@ -1308,11 +2002,13 @@
     <div class="banner" role="alert"><span>{trip.message}</span></div>
   {/if}
 
+{#snippet stageView()}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="stage"
     class:presenting
+    class:in-presenter={show.mode === "presenter"}
     bind:this={stageEl}
     bind:clientWidth={stageW}
     bind:clientHeight={stageH}
@@ -1322,6 +2018,7 @@
     onkeydown={onKey}
     onclick={onStageClick}
     onpointerdown={(e) => {
+      if (presenting) pressAt = { x: e.clientX, y: e.clientY };
       // The grey around the slide is "nothing": a press there deselects.
       if (editMode && e.target === e.currentTarget && !texting) selectedShape = null;
     }}
@@ -1345,8 +2042,24 @@
         onpointercancel={onBoxPointerCancel}
         onclickcapture={onBoxClickCapture}
       >
-        <div class="slide-scale" style:width="{w}px" style:height="{h}px" style:transform="scale({scale})" bind:this={slot}></div>
-        {#if !presenting}
+        <!-- The show fits the slide with `zoom`, so it is laid out and painted
+             at its real size. Under `transform: scale()` WebKit composites
+             the scaled ancestor whenever a shape animates (a bitmap of the
+             unscaled slide, stretched), so every label on the slide thins and
+             shifts for the length of each click and snaps back when it lands,
+             and above a fit of 1 it blurs. Keep it `zoom`: one rendering path.
+             Browsing and editing never animate and keep `transform`, which the
+             edit layer's pointer mapping is written for; text is laid out the
+             same under both (`fit-text` below, the wrap probe). -->
+        <div
+          class="slide-scale"
+          style:width="{w}px"
+          style:height="{h}px"
+          style:transform={inShow ? null : `scale(${scale})`}
+          style:zoom={inShow ? String(scale) : null}
+          bind:this={slot}
+        ></div>
+        {#if show.mode === "browse"}
           {#if editMode && edits.ready && edits.blocked === null && editSlide !== undefined}
             <PptxEditLayer
               bind:this={editLayer}
@@ -1387,6 +2100,19 @@
               style:height="{pick.h * ptScale}px"
             ></div>
           {/if}
+          {#if railMark !== null}
+            {@const pad = railMark.tight ? 1 : 3}
+            <div
+              class="rail-mark"
+              class:tight={railMark.tight}
+              aria-hidden="true"
+              style:left="{railMark.cx - railMark.w / 2 - pad}px"
+              style:top="{railMark.cy - railMark.h / 2 - pad}px"
+              style:width="{railMark.w + 2 * pad}px"
+              style:height="{railMark.h + 2 * pad}px"
+              style:transform={railMark.deg === 0 ? null : `rotate(${railMark.deg}deg)`}
+            ></div>
+          {/if}
           <span class="slide-ref" hidden={editMode}>
             <ReferenceButton pick={slidePick} label="slide {current + 1}" text="slide {current + 1}" />
           </span>
@@ -1410,52 +2136,125 @@
       <div class="stale-note" role="status">{error} — showing the last good render</div>
     {/if}
   </div>
+{/snippet}
 
-  {#if deck !== null && showNotes && (note !== "" || noteSkipped) && !presenting}
-    {#if noteSkipped}
-      <div class="notes skipped" role="note" aria-label="speaker notes">this slide's notes are too large to show here</div>
-    {:else}
-      <div class="notes" role="note" aria-label="speaker notes">{note}</div>
-    {/if}
-  {/if}
-
-  {#if deck !== null && showThumbs && count > 1}
-    <div class="strip" bind:this={stripEl} onscroll={() => stripEl !== null && (stripLeft = stripEl.scrollLeft)}>
-      <div class="strip-inner" style:width="{count * (thumbW + THUMB_GAP) - THUMB_GAP}px" style:height="{THUMB_H}px">
-        {#each { length: count } as _, i (i)}
-          <button
-            class="thumb"
-            class:on={i === current}
-            class:dim={deck.presentation.slides[i]?.hidden === true}
-            class:dragging={thumbDrag?.moved === true && thumbDrag.from === i}
-            class:reorder={editMode}
-            data-thumb={i}
-            style:left="{i * (thumbW + THUMB_GAP)}px"
-            style:width="{thumbW}px"
-            style:transform={thumbDrag?.moved === true && thumbDrag.from === i ? `translateX(${thumbDrag.dx}px)` : undefined}
-            onpointerdown={(e) => onThumbDown(e, i)}
-            onpointermove={onThumbMove}
-            onpointerup={onThumbUp}
-            onpointercancel={onThumbCancel}
-            ondragstart={(e) => e.preventDefault()}
-            onclick={() => {
-              if (swallowClick) {
-                swallowClick = false;
-                return;
-              }
-              go(i);
-              stageEl?.focus();
-            }}
-            aria-label="slide {i + 1}"
-            aria-current={i === current ? "true" : undefined}
-          >
-            <span class="thumb-slide" style:width="{w}px" style:height="{h}px" style:transform="scale({thumbScale})"></span>
-            <span class="num">{i + 1}</span>
-          </button>
-        {/each}
-        {#if dropMarkX !== null}<span class="drop-mark" aria-hidden="true" style:left="{dropMarkX}px"></span>{/if}
-      </div>
+<!-- Every slide, hidden ones dimmed: browsing opens one as drawn; the
+     presenter's view jumps the show to its first state, and a show window
+     follows. -->
+{#snippet stripView()}
+  <div class="strip" class:flush={show.mode === "presenter"} bind:this={stripEl} onscroll={() => stripEl !== null && (stripLeft = stripEl.scrollLeft)}>
+    <div class="strip-inner" style:width="{count * (thumbW + THUMB_GAP) - THUMB_GAP}px" style:height="{THUMB_H}px">
+      {#each { length: count } as _, i (i)}
+        {@const marks = thumbMarks[i] ?? null}
+        {@const marked = marks === null ? "" : marksTitle(marks)}
+        {@const markedAloud = marks === null ? "" : marksTitle(marks, ", ")}
+        <button
+          class="thumb"
+          class:on={i === current}
+          class:dim={deck?.presentation.slides[i]?.hidden === true}
+          class:dragging={thumbDrag?.moved === true && thumbDrag.from === i}
+          class:reorder={editMode}
+          data-thumb={i}
+          style:left="{i * (thumbW + THUMB_GAP)}px"
+          style:width="{thumbW}px"
+          style:transform={thumbDrag?.moved === true && thumbDrag.from === i ? `translateX(${thumbDrag.dx}px)` : undefined}
+          onpointerdown={(e) => onThumbDown(e, i)}
+          onpointermove={onThumbMove}
+          onpointerup={onThumbUp}
+          onpointercancel={onThumbCancel}
+          ondragstart={(e) => e.preventDefault()}
+          onclick={() => {
+            if (swallowClick) {
+              swallowClick = false;
+              return;
+            }
+            go(i);
+            stageEl?.focus();
+          }}
+          aria-label="slide {i + 1}{markedAloud === '' ? '' : `, ${markedAloud}`}"
+          title={marked === "" ? undefined : marked}
+          aria-current={i === current ? "true" : undefined}
+        >
+          <span class="thumb-slide" style:width="{w}px" style:height="{h}px" style:transform="scale({thumbScale})"></span>
+          {#if marks !== null}<PptxSlideMarks {marks} />{/if}
+          <span class="num">{i + 1}</span>
+        </button>
+      {/each}
+      {#if dropMarkX !== null}<span class="drop-mark" aria-hidden="true" style:left="{dropMarkX}px"></span>{/if}
     </div>
+  </div>
+{/snippet}
+
+<!-- The next click, drawn live at its build (`nextPlace`). -->
+{#snippet clickDots()}
+  <ClickDots
+    {clicks}
+    at={buildAt}
+    canClear={!inShow}
+    note={approxNote}
+    onpick={showBuild}
+    onset={setBuild}
+  />
+{/snippet}
+
+{#snippet nextView()}
+  <div class="next-frame" bind:clientWidth={nextW}>
+    {#if nextScale > 0}
+      <!-- `zoom`, as the show's stage: see there. -->
+      <div class="slide-scale" style:width="{w}px" style:height="{h}px" style:zoom={String(nextScale)} bind:this={nextSlot}></div>
+    {/if}
+  </div>
+{/snippet}
+
+  {#if show.mode === "presenter" && deck !== null}
+    <PresenterView
+      now={stageView}
+      next={nextPlace === null ? null : nextView}
+      strip={count > 1 ? stripView : undefined}
+      ratio={w / h}
+      notes={noteSkipped ? "" : note}
+      noNotes={noteSkipped ? "This slide's notes are too large to show here." : undefined}
+      dots={clicks > 0 ? clickDots : undefined}
+      elapsed={show.elapsed}
+      onResetTimer={() => show.resetTimer()}
+      place="{showAt.n} / {showAt.of}"
+      wallClock={show.wallClock}
+    />
+  {:else}
+    <!-- The stage, and the timeline rail beside it (under it in a narrow pane). -->
+    <div class="main" class:stacked={railStacked}>
+      {@render stageView()}
+      {#if railOpen}
+        <PptxTimeline
+          timeline={timed?.timeline ?? null}
+          shapes={railShapes}
+          at={buildAt}
+          editing={editMode}
+          selected={selectedShape}
+          slideNo={current + 1}
+          stacked={railStacked}
+          onpick={(k) => setBuild(k)}
+          onclear={() => setBuild(null)}
+          onselect={(id) => {
+            // Typing in a shape or mid-drag, the slide is the edit layer's.
+            if (!texting && !holding) selectedShape = id;
+          }}
+          onpoint={(t) => (railHover = t)}
+        />
+      {/if}
+    </div>
+
+    {#if deck !== null && showNotes && (note !== "" || noteSkipped) && !presenting}
+      {#if noteSkipped}
+        <div class="notes skipped" role="note" aria-label="speaker notes">this slide's notes are too large to show here</div>
+      {:else}
+        <div class="notes" role="note" aria-label="speaker notes">{note}</div>
+      {/if}
+    {/if}
+
+    {#if deck !== null && showThumbs && count > 1}
+      {@render stripView()}
+    {/if}
   {/if}
 </div>
 
@@ -1467,12 +2266,18 @@
     flex-direction: column;
   }
 
+  /* A pane too narrow for one row takes a second: nothing is squeezed (a
+     counter that wrapped mid-number, a button that broke its words) and
+     nothing is cut off. The spacer fills the first row, so what wraps lines
+     up on the right like the row above it. */
   .slides-bar {
     flex: none;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.35rem;
-    height: 26px;
+    justify-content: flex-end;
+    gap: 0 0.35rem;
+    min-height: 26px;
     padding: 0 0.5rem 0 0.4rem;
     border-bottom: 1px solid var(--edge);
     font-size: var(--text-xs);
@@ -1481,11 +2286,19 @@
   }
 
   .count {
+    flex: none;
     min-width: 4.5ch;
+    white-space: nowrap;
     text-align: center;
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
     color: var(--fg);
+  }
+
+  .bar-dots {
+    flex: none;
+    display: inline-flex;
+    margin-left: 0.25rem;
   }
 
   .tag {
@@ -1497,6 +2310,7 @@
   }
 
   .limits {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 0.3rem;
@@ -1592,6 +2406,7 @@
     padding: 0.1rem 0.45rem;
     border-radius: 4px;
     white-space: nowrap;
+    flex: none;
     transition:
       background-color 0.12s ease,
       color 0.12s ease;
@@ -1618,14 +2433,34 @@
     color: var(--fg);
   }
 
+  /* A mode that is on (the presenter's view, a connected show window):
+     a fill that stays under hover, so on never reads as hovered. */
+  .bbtn.mode-on,
+  .bbtn.mode-on:hover:not(:disabled) {
+    color: var(--fg);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
   .bbtn:disabled {
     opacity: 0.4;
     cursor: default;
   }
 
+  .main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  .main.stacked {
+    flex-direction: column;
+  }
+
   .stage {
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     align-items: center;
@@ -1641,6 +2476,33 @@
 
   .stage.presenting {
     background: #000;
+  }
+
+  /* In the presenter's view the stage is the "now" picture: it fills its
+     cell, on the view's own background. */
+  .stage.in-presenter {
+    align-self: stretch;
+    align-items: flex-start;
+    background: none;
+  }
+
+  /* The stage holds the keys for the whole view: it is focused all the
+     time, so it wears no ring there (the controls around it do). */
+  .stage.in-presenter:focus-visible {
+    box-shadow: none;
+  }
+
+  /* The next click: the slide scaled to its frame, white like the stage's. */
+  .next-frame {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: #fff;
+  }
+
+  /* The show is the slide and nothing else: no focus frame on the projector. */
+  .stage.presenting:focus-visible {
+    box-shadow: none;
   }
 
   .stage.presenting:not(:fullscreen) {
@@ -1691,6 +2553,30 @@
   .slide-scale {
     position: relative;
     transform-origin: 0 0;
+  }
+
+  /* A slide's text must lay out the same at every fit (the show is fitted
+     with `zoom`, so its text is set at the real size; browsing is fitted
+     with a transform at the slide's own size). WebKit picks the optical
+     size and Apple's size-dependent tracking from the used font size, so
+     a line's width changed with the window (up to 1.9% of the slide at
+     a fit of 0.4): with optical sizing off, widths are exactly
+     proportional at every fit. Chrome already keeps them proportional and
+     gets wider at small sizes with it off, so this is WebKit's alone
+     (`-apple-system-body` is a font only WebKit knows). Measured by the
+     wrap probe across fits 0.4–3 in both engines. It reaches every slide
+     WebKit draws here: browse, edit, the show, the presenter's frames and
+     the thumbnails, on purpose, so browse and the show lay a paragraph out
+     alike. Against `origin/main` (optical sizing on in browse) the corpus's
+     181 paragraphs keep every line count at 960×600 and 1600×1000; line
+     widths change by up to 3.2% (72 pt text), the same at both sizes.
+     Browse against the show: 0 line counts, widths within 0.01% (WebKit)
+     and 2.2% at 960×600, 0.14% at 1600×1000 (Chrome, untouched by this). */
+  @supports (font: -apple-system-body) {
+    .slide-scale,
+    .thumb-slide {
+      font-optical-sizing: none;
+    }
   }
 
   /* Kept slides stack in the slot; only the current one is visible. */
@@ -1747,6 +2633,34 @@
 
   .bbtn.on.area-btn {
     color: var(--accent);
+  }
+
+  /* The timeline's switch is a picture: on, it is filled as well as lit. */
+  .bbtn.on.rail-btn,
+  .bbtn.on.rail-btn:hover {
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
+  }
+
+  /* What a timeline row points at: an outline over the slide, never a
+     style on the slide's own shapes. */
+  .rail-mark {
+    position: absolute;
+    z-index: 3;
+    box-sizing: border-box;
+    pointer-events: none;
+    border: 1.5px solid var(--accent);
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, #fff 70%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+
+  /* A paragraph's: no halo over the lines above and below it. */
+  .rail-mark.tight {
+    border-width: 1px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    box-shadow: none;
   }
 
   .present-count {
@@ -1810,6 +2724,12 @@
 
   .strip {
     flex: none;
+    /* Its own layout island. The renderer fits each text box by writing a
+       style and reading the box's size, once per box, two frames after a
+       slide is drawn. Without this, in WebKit every such read on the stage
+       laid out every thumbnail again: about 3.6 ms a text box on a deck of
+       native shapes, half a second a slide. */
+    contain: layout;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: thin;
@@ -1824,6 +2744,17 @@
     margin: 0 auto;
   }
 
+  /* In the presenter's view the strip starts at the console's edge, on its
+     surface. */
+  .strip.flush {
+    padding: 8px 12px 10px;
+    background: none;
+  }
+
+  .strip.flush .strip-inner {
+    margin: 0;
+  }
+
   .thumb {
     position: absolute;
     top: 0;
@@ -1833,6 +2764,12 @@
     border: 0;
     border-radius: 3px;
     overflow: hidden;
+    /* Each thumbnail lays out alone, for the same reason: a text box fitted
+       in one thumbnail otherwise laid out all the others. The button takes
+       its size from top, bottom and an inline width, so the size containment
+       a skipped thumbnail gets cannot collapse it. WebKit before 18 ignores
+       this declaration and keeps only the strip's boundary. */
+    content-visibility: auto;
     background: #fff;
     cursor: pointer;
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 12%, transparent);
@@ -1897,8 +2834,9 @@
     bottom: 2px;
     padding: 0 3px;
     border-radius: 3px;
-    background: color-mix(in srgb, var(--term-bg) 80%, transparent);
-    color: var(--muted);
+    /* On the slide's own white in every theme, so one style for both. */
+    background: color-mix(in srgb, #000 8%, transparent);
+    color: color-mix(in srgb, #000 60%, transparent);
     font-family: var(--mono);
     font-size: 9px;
     line-height: 1.4;
@@ -1906,7 +2844,8 @@
   }
 
   .thumb.on .num {
-    color: var(--accent);
+    background: var(--accent);
+    color: #fff;
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -81,12 +81,6 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         }
     }
 
-    // Past the one-daemon refusal, no live daemon's sessions own the agents
-    // runtime files; Windows clears the stale ones here, since its OS never
-    // does. Before the ledger restores anything: a restored session then
-    // writes its files anew instead of losing them mid-sweep.
-    crate::agents::sweep_runtime_files_at_start().await;
-
     // A predecessor left a fresh handoff (its graceful stop, or the record it
     // kept current until it crashed): rebind its port with its token so ssh
     // forwards stay valid and every client heals with a plain reconnect — the
@@ -164,6 +158,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         state.legacy_managed_root = Some(std::mem::replace(&mut state.managed_root, managed_root));
     }
     let state = Arc::new(state);
+
+    // Past the one-daemon refusal, no live daemon's sessions own the agents
+    // runtime files; Windows clears the stale ones here, since its OS never
+    // does. Before the ledger restores anything: a restored session then
+    // writes its files anew instead of losing them mid-sweep.
+    crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
 
     // A cluster workspace job registers the workspace it was started for
     // (under the cluster's id) before anything — the ledger's resurrection
@@ -1250,8 +1250,10 @@ mod tests {
     }
 
     fn lease_dir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-lease-{label}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-lease-{label}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1658,8 +1660,10 @@ mod tests {
     /// dropped, and the successor mints a fresh token.
     #[tokio::test]
     async fn crash_restart_reuses_the_kept_fresh_handoff() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-crash-handoff-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-crash-handoff-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("handoff.json");
 
@@ -1701,7 +1705,7 @@ mod tests {
     }
 
     fn test_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-lifecycle-{label}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

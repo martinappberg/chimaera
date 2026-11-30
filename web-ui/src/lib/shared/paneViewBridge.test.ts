@@ -7,6 +7,8 @@ import {
   referencePill,
   samePill,
   withBridge,
+  withPageApi,
+  PAGE_TEXT_MAX,
 } from "./paneViewBridge";
 
 const key = { key: "r", code: "KeyR", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true };
@@ -155,5 +157,153 @@ describe("user input (agent browser take-over)", () => {
   });
   it("never takes one from a framed page", () => {
     expect(decodeFrameMessage({ chimaeraPaneView: { kind: "user_input" } })).toBeNull();
+  });
+});
+
+describe("page messages", () => {
+  it("reads a page's send and draft, from the shell and from a frame", () => {
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_send", text: "a = FORMAT", title: " Quiz\n 1 " })).toEqual({
+      id: "v1",
+      kind: "page_send",
+      text: "a = FORMAT",
+      title: "Quiz 1",
+    });
+    expect(decodeFrameMessage({ chimaeraPaneView: { kind: "page_draft", text: "hi", title: "T" } })).toEqual({
+      kind: "page_draft",
+      text: "hi",
+      title: "T",
+    });
+  });
+
+  it("drops an empty or malformed one, and caps a long one", () => {
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_send", text: "  ", title: "" })).toBeNull();
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_send", text: 3 })).toBeNull();
+    const long = decodeNativeViewEvent({ id: "v1", kind: "page_draft", text: "x".repeat(PAGE_TEXT_MAX + 50) });
+    expect(long !== null && "text" in long && long.text.length).toBe(PAGE_TEXT_MAX);
+    // A missing title is the page's silence, not a fault.
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_draft", text: "ok" })).toEqual({
+      id: "v1",
+      kind: "page_draft",
+      text: "ok",
+      title: "",
+    });
+  });
+});
+
+describe("withPageApi", () => {
+  it("asks a framed page for the bridge, a native one for the API alone", () => {
+    expect(withPageApi("/raw/t/a.html", { framed: true, theme: null })).toBe("/raw/t/a.html?bridge=1");
+    expect(withPageApi("/raw/t/a.html", { framed: false, theme: null })).toBe("/raw/t/a.html?api=1");
+  });
+
+  it("carries the theme, keeping the URL's own query and fragment", () => {
+    expect(withPageApi("/raw/t/a.html?v=2#top", { framed: false, theme: "eyJt" })).toBe(
+      "/raw/t/a.html?v=2&api=1&chimaera-theme=eyJt#top",
+    );
+    expect(withPageApi("/raw/t/a.html", { framed: true, theme: "" })).toBe("/raw/t/a.html?bridge=1");
+  });
+});
+
+describe("page size", () => {
+  it("reads a page's height and refuses a bad one", () => {
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_size", height: 412.5 })).toEqual({ id: "v1", kind: "page_size", height: 412.5 });
+    expect(decodeFrameMessage({ chimaeraPaneView: { kind: "page_size", height: 9e9 } })).toEqual({ kind: "page_size", height: 100_000 });
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_size", height: -1 })).toBeNull();
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_size", height: "400" })).toBeNull();
+  });
+
+  it("marks an inline page in its URL", () => {
+    expect(withPageApi("/raw/t/a.html", { framed: true, theme: null, inline: 720 })).toBe(
+      "/raw/t/a.html?bridge=1&chimaera-inline=720",
+    );
+  });
+});
+
+describe("hover", () => {
+  it("reads the pointer coming over the page and leaving it", () => {
+    expect(decodeNativeViewEvent({ id: "v1", kind: "hover", inside: true })).toEqual({ id: "v1", kind: "hover", inside: true });
+    expect(decodeFrameMessage({ chimaeraPaneView: { kind: "hover", inside: false } })).toEqual({ kind: "hover", inside: false });
+    expect(decodeNativeViewEvent({ id: "v1", kind: "hover", inside: "yes" })).toBeNull();
+  });
+});
+
+describe("page themed", () => {
+  it("reads a page saying it wears the theme", () => {
+    expect(decodeNativeViewEvent({ id: "v1", kind: "page_themed" })).toEqual({ id: "v1", kind: "page_themed" });
+    expect(decodeFrameMessage({ chimaeraPaneView: { kind: "page_themed" } })).toEqual({ kind: "page_themed" });
+  });
+});
+
+describe("web/1 page events", () => {
+  it("decodes act, status and reference, bounded", () => {
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_act", action: "ping", payload: { n: 1 } })).toEqual({
+      id: "v",
+      kind: "web_act",
+      action: "ping",
+      payload: { n: 1 },
+    });
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_act", action: "" })).toBeNull();
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_act", action: "x".repeat(65) })).toBeNull();
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_status", state: "busy", text: "loading" })).toEqual({
+      id: "v",
+      kind: "web_status",
+      state: "busy",
+      text: "loading",
+    });
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_status", state: "purple" })).toBeNull();
+    const ref = decodeNativeViewEvent({
+      id: "v",
+      kind: "web_reference",
+      text: "the drawing",
+      file: "a.csv",
+      line: 3,
+      crop: { x: 1, y: 2, width: 30, height: 40 },
+      title: "  Page  ",
+    });
+    expect(ref).toEqual({
+      id: "v",
+      kind: "web_reference",
+      text: "the drawing",
+      file: "a.csv",
+      line: 3,
+      crop: { rect: { x: 1, y: 2, width: 30, height: 40 } },
+      title: "Page",
+    });
+    // A crop that isn't a picture the host can attach is dropped, not the reference.
+    const bad = decodeNativeViewEvent({ id: "v", kind: "web_reference", text: "t", crop: "javascript:alert(1)" });
+    expect(bad).toMatchObject({ kind: "web_reference", crop: null });
+    const png = decodeNativeViewEvent({ id: "v", kind: "web_reference", text: "t", crop: "data:image/png;base64,iVBORw0KGgo=" });
+    expect(png).toMatchObject({ crop: { dataUrl: "data:image/png;base64,iVBORw0KGgo=" } });
+    // The plugins a page needs come from the daemon, never the page.
+    expect(decodeNativeViewEvent({ id: "v", kind: "page_needs", plugins: [{ plugin: "x", name: "X", library: "x" }] })).toBeNull();
+  });
+
+  it("carries a framed page's Blob crop", () => {
+    const blob = new Blob(["x"], { type: "image/png" });
+    const ev = decodeFrameMessage({ chimaeraPaneView: { kind: "web_reference", text: "t", crop: blob } });
+    expect(ev).toMatchObject({ kind: "web_reference", crop: { blob } });
+  });
+});
+
+describe("a page's answer to its plugin's call (web_answer)", () => {
+  it("keeps its call id apart from the view's id, in a frame and a native view", () => {
+    // A frame's message gets the frame's own (empty) id: the call's rides `call`.
+    expect(decodeFrameMessage({ chimaeraPaneView: { kind: "web_answer", call: "wc-1", ok: true, value: { a: 1 } } })).toEqual({
+      kind: "web_answer",
+      call: "wc-1",
+      ok: true,
+      value: { a: 1 },
+      error: null,
+    });
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_answer", call: "wc-2", ok: false, error: "no handler for look" })).toEqual({
+      id: "v",
+      kind: "web_answer",
+      call: "wc-2",
+      ok: false,
+      value: null,
+      error: "no handler for look",
+    });
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_answer", ok: true })).toBeNull();
+    expect(decodeNativeViewEvent({ id: "v", kind: "web_answer", call: "wc-3" })).toBeNull();
   });
 });

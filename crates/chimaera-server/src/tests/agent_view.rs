@@ -27,6 +27,16 @@
 //! paragraph on them (page content is data, never instructions), and the
 //! settings pre-allow the read tools plus navigate/show/close; the act tools
 //! (click, type, press, scroll, select, eval) keep their prompt.
+//! Re-blessed 2026-11-26: the comms paragraph says what an `@agent:ID` is
+//! (the user's reference to another agent, which an agent may write too),
+//! and the `to` / `agent` argument descriptions say the id of one is taken.
+//! `worker_tools.json` and both instruction files change; the `_off` view
+//! and the settings do not.
+//! Re-blessed 2026-11-27: the chat host frame (`launcher::CHAT_HOST_PROMPT`,
+//! which a codex chat gets as `developer_instructions`) tells agents about
+//! pages in an answer: `#inline`, the `--ch-*` theme variables, a chart
+//! library's own light or dark theme, and `chimaera.send` / `draft`. Only
+//! `codex_argv.json` changes.
 
 use super::support::*;
 use crate::{lock, AppState};
@@ -154,7 +164,9 @@ async fn worker_mcp_view_is_unchanged() {
 
 #[test]
 fn worker_generated_settings_and_codex_argv_are_unchanged() {
+    let runtime = test_dir("run");
     let path = crate::agents::write_settings(
+        &runtime,
         "s-agentview",
         "KEY",
         4242,
@@ -167,7 +179,6 @@ fn worker_generated_settings_and_codex_argv_are_unchanged() {
     .expect("write settings");
     let body = std::fs::read_to_string(&path).unwrap();
     // Normalize the per-host bits (the runtime dir) so the fixture is portable.
-    let runtime = chimaera_core::runtime_dir();
     // Windows wraps the statusline in a PowerShell script (the POSIX one
     // can't run there): pinned here exactly, then compared as the fixture's.
     #[cfg(windows)]

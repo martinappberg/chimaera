@@ -423,8 +423,8 @@ fn retire_inner(
     crate::upload::prune_session_uploads(state, session_id);
     // And its prelude file (runtime tmp — night-scrub would get leftovers,
     // but tidy is tidy).
-    crate::environment::remove_prelude_file(session_id);
-    crate::agents::remove_fork_context(session_id);
+    crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
+    crate::agents::remove_fork_context(&state.runtime_dir(), session_id);
 
     // A dead Mastermind must not stay bound (the dock would show a ghost),
     // and it never lands in Recents: it is the observer, not a roster
@@ -446,8 +446,8 @@ fn retire_inner(
         || was_mastermind
         || (record.kind == AgentKind::Claude && title == record.kind.as_str());
     if let Some(workspace_id) = workspace_id.filter(|_| !skip) {
-        // Non-Claude chat agents own their durable store and resume by id;
-        // there is no Claude-style transcript path to validate. ChatInfo is
+        // Non-Claude agents own their durable store and resume by id; there
+        // is no Claude-style transcript path to validate. ChatInfo is
         // therefore the authority, with resumed_from as the fallback for a
         // resumed process that died before initialization completed.
         //
@@ -459,10 +459,12 @@ fn retire_inner(
         let workspace_root = crate::lock(&state.workspaces)
             .get(&workspace_id)
             .map(|w| w.root);
-        let resume = if record.kind == AgentKind::Codex
-            || (ui == SessionUi::Chat && record.kind != AgentKind::Claude)
-        {
-            resume_hint.or_else(|| record.resumed_from.clone())
+        // An agy terminal names its conversation itself (statusLine,
+        // `AgentRecord::native_id`), ahead of the one it was resumed from.
+        let resume = if record.kind != AgentKind::Claude {
+            resume_hint
+                .or_else(|| record.native_id.clone())
+                .or_else(|| record.resumed_from.clone())
         } else {
             // The shared lookup: the hook-reported transcript, the session's
             // own folder (a worktree it started in), then the root.
@@ -652,7 +654,10 @@ mod tests {
     /// one per resume) still finds where it ran, like its transcripts do.
     #[test]
     fn cwd_of_follows_the_resume_lineage() {
-        let dir = std::env::temp_dir().join(format!("chimaera-recents-cwd-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-recents-cwd-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = RecentsStore::load(dir.join("recents.json"));
         store.push("w", entry("old", Some("/wt/a")), None);
@@ -666,7 +671,10 @@ mod tests {
 
     #[test]
     fn worktree_top_walks_up_only_inside_the_managed_root() {
-        let dir = std::env::temp_dir().join(format!("chimaera-recents-top-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-recents-top-{}",
+            std::process::id()
+        ));
         let managed = dir.join("worktrees");
         let top = managed
             .join("repo-1")

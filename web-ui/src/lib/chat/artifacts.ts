@@ -17,6 +17,7 @@
 import { viewKindFor } from "../previews/files";
 import { isMissing, splitTarget, type TargetResult } from "../shared/embed/embed";
 import { isAbsolute } from "../shared/paths";
+import { parseLocator } from "../shared/locator";
 
 /** What a turn's file is FOR: a `visual` is looked at (a figure, a
  *  rendered report, a PDF, a clip), a `document` is opened (a markdown
@@ -48,25 +49,95 @@ export function artifactShape(path: string): ArtifactShape | null {
   }
 }
 
+/** Whether a fragment names a slide of the deck at `path`: by place
+ *  (`slide=3`) or by the deck's own id (`slide=id:257`), alone or with other
+ *  keys (`click=2&slide=3`). The references' own grammar decides
+ *  (`shared/locator.ts`), so what draws as a slide is exactly what the card
+ *  and the viewer can find: `slide=0` and `slide=abc` name none. */
+function namesSlide(fragment: string | null, path: string): boolean {
+  if (fragment === null || fragment === "") return false;
+  const at = parseLocator(fragment, path);
+  return at?.slide !== undefined || at?.slideId !== undefined;
+}
+
 /**
  * Whether a prose embed (`![alt](target)`) draws as a document chip rather
  * than a card. A document is read whole or not at all — the opening of a
  * plan is rarely the part that matters — so the prose names it on a chip
  * (a hover previews it, a click opens it), as the turn's gallery shows its
  * documents. Results keep their cards: figures, reports, PDF pages, table
- * slices, notebook outputs, and a deck's slide (`#slide=N`).
+ * slices, notebook outputs, and a deck's slide (`#slide=N`): a Marp deck's,
+ * and a PowerPoint deck's at the click the reference names.
  */
 export function embedsAsChip(target: string): boolean {
   const { path, fragment } = splitTarget(target);
   switch (viewKindFor(path)) {
     case "markdown":
       return !/^slide=/i.test(fragment ?? "");
-    case "docx":
     case "pptx":
+      return !namesSlide(fragment, path);
+    case "docx":
       return true;
     default:
       return false;
   }
+}
+
+/** Whether a prose embed draws one slide of a PowerPoint deck: a tile of
+ *  fixed shape, several of which share a line (Markdown.svelte). */
+export function embedsAsSlide(target: string): boolean {
+  const { path, fragment } = splitTarget(target);
+  return viewKindFor(path) === "pptx" && namesSlide(fragment, path);
+}
+
+// --- files a turn touched that are not its work ----------------------------------------
+
+/** A workspace's folder under a plugin's: its id as the daemon mints it
+ *  (`workspaces.rs`: `w-` and eight hex digits), or `_`, what an empty id
+ *  becomes (`timeline::sanitize`). Exactly those: a looser match would
+ *  take a person's own `…/plugins/<x>/w-notes/` for the daemon's. */
+const WORKSPACE_DIR_RE = /^(?:w-[0-9a-f]{8}|_)$/;
+/** A session folder of the agent CLI: named by the session's UUID. */
+const SESSION_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether `path` (absolute) lives where machinery keeps files for itself,
+ * so a picture there is not something the turn wrote for the person even
+ * when a tool touched it during the turn. Decided by the folder alone,
+ * never by the file's name or kind:
+ *
+ * - a plugin's output folder — the daemon's `<cache>/plugins/<plugin>/
+ *   <workspace>/` (`plugins/output.rs` `root_for` + `folder`; the cache is
+ *   `~/.cache/chimaera`, `$XDG_CACHE_HOME/chimaera` or `$CHIMAERA_HOME/
+ *   cache`): what a plugin rendered so the agent could look at a slide or a
+ *   page, made again on demand;
+ * - the agent CLI's own copy of a tool's result — claude's
+ *   `<config>/projects/<project>/<session>/tool-results/`, where it saves
+ *   an image a tool returned before the model reads it.
+ *
+ * A file the agent saves into the workspace, or anywhere else, is its work
+ * wherever a tool first made it.
+ */
+export function keptByMachinery(path: string): boolean {
+  // Either separator: a Windows host's paths come with backslashes.
+  const parts = path.split(/[\\/]/);
+  // The file itself is the last part: a folder rule needs one after it.
+  for (let i = 0; i + 1 < parts.length; i++) {
+    if (
+      parts[i] === "plugins" &&
+      i >= 1 &&
+      (parts[i - 1] === "chimaera" || parts[i - 1] === "cache") &&
+      i + 3 < parts.length &&
+      parts[i + 1] !== "" &&
+      WORKSPACE_DIR_RE.test(parts[i + 2])
+    ) {
+      return true;
+    }
+    if (parts[i] === "tool-results" && i >= 3 && SESSION_DIR_RE.test(parts[i - 1]) && parts[i - 3] === "projects") {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Whether a path is the kind of file a turn's gallery shows. */

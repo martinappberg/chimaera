@@ -2309,6 +2309,32 @@ describe("ChatStore turn artifacts (the made-this-turn gallery)", () => {
     expect(end?.kind === "turn_end" ? end.covered : []).toHaveLength(n);
   });
 
+  it("leaves out a plugin's rendered pictures and the agent CLI's copies of them", () => {
+    // The shape of a turn that looks at slides: the plugin's tool names the
+    // pictures it rendered, the CLI saves its own copy of each and the model
+    // reads that; one real figure is saved to the workspace.
+    const cache = "/Users/me/.cache/chimaera/plugins/pptx/w-1a2b3c4d/renders/9f8e7d6c.png";
+    const blob = "/Users/me/.claude/projects/-Users-me-proj/0b0e7c9a-1111-4222-8333-444455556666/tool-results/mcp-chimaera-blob-17.png";
+    const store = foldAt([
+      [1000, { type: "user_message", text: "show me the clicks", attachments: 0 }],
+      [1010, { type: "turn_started", turn_id: "t1" }],
+      [1020, { type: "tool_call", id: "m1", kind: "other", title: "render_slides", status: "in_progress" }],
+      [1030, { type: "tool_call_update", id: "m1", status: "completed", content: { kind: "output", text: `rendered ${cache}\n` } }],
+      [1040, { type: "tool_call", id: "r1", kind: "read", title: "Read", locations: [blob], status: "in_progress" }],
+      [1050, { type: "tool_call_update", id: "r1", status: "completed" }],
+      [1060, { type: "tool_call", id: "r2", kind: "read", title: "Read", locations: [cache], status: "in_progress" }],
+      [1070, { type: "tool_call_update", id: "r2", status: "completed" }],
+      [1080, { type: "tool_call", id: "r3", kind: "read", title: "Read", locations: ["/Users/me/proj/figs/9f8e7d6c.png"], status: "in_progress" }],
+      [1090, { type: "tool_call_update", id: "r3", status: "completed" }],
+      [1100, { type: "message_chunk", turn_id: "t1", text: "Three clicks, described below." }],
+      [2000, { type: "turn_completed", turn_id: "t1", usage: {} }],
+    ]);
+    const end = store.blocks.find((b) => b.kind === "turn_end");
+    // Only the picture in the workspace: decided by the folder, so the
+    // same file name saved there is the turn's work.
+    expect(end).toMatchObject({ artifacts: ["/Users/me/proj/figs/9f8e7d6c.png"], mentioned: [] });
+  });
+
   it("scans the whole command, not the truncated title", () => {
     const store = foldAt([
       [1000, { type: "user_message", text: "make me a table", attachments: 0 }],

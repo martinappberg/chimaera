@@ -344,7 +344,7 @@ GitHub still shows images and meaningful alt text. Size hints use Obsidian's for
 | `.csv/.tsv#row=1-20`, `.xlsx#sheet=S&range=A1:F20` | a table slice |
 | `.html` | the report in a sandboxed frame, fixed height, expand |
 | `.mp4/.webm/.mp3/.wav#t=30,45` | native player, starting at the moment |
-| `.ipynb#cell=7`, `.pptx#slide=3`, Marp `#slide=3` | that cell or slide |
+| `.ipynb#cell=7`, `.pptx#slide=3` (`#slide=id:257`, `&click=2`), Marp `#slide=3` | that cell or slide (a PowerPoint slide at that click) |
 | anything else | a file card: icon, size, open, download (remote) |
 
 ### How it behaves
@@ -400,7 +400,7 @@ standards wherever one exists, so any LLM can read and write it.
 | CSV, TSV | `#row=5-9`, `#col=2`, `#cell=5,2-9,4` | RFC 7111 |
 | spreadsheet | `#sheet=Summary&range=B2:F9` | A1 notation |
 | JSON, YAML | `#/path/to/key` | JSON Pointer (RFC 6901) |
-| notebook, slides | `#cell=7`, `#slide=3` | Chimaera convention |
+| notebook, slides | `#cell=7`, `#slide=3`, `#slide=id:257`, `#slide=3&click=2` | Chimaera convention |
 
 ### Selecting
 

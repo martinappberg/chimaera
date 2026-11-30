@@ -241,6 +241,26 @@ pub(crate) fn claude_catalog_in_workspace(
     sessions.iter().find_map(|sid| catalogs.get(sid).cloned())
 }
 
+/// Catalog entries kept per claude session for the Skills view.
+const CATALOG_KEPT: usize = 200;
+
+/// The catalog an event carries for the Skills view: `Init`'s list, or a
+/// later `Catalog`'s whole list again. None for any other event, or an empty
+/// list (which never replaces what a session reported).
+fn claude_catalog_update(ev: &AgentEvent) -> Option<Vec<(String, String)>> {
+    let (AgentEvent::Init { slash_commands, .. } | AgentEvent::Catalog { slash_commands, .. }) = ev
+    else {
+        return None;
+    };
+    (!slash_commands.is_empty()).then(|| {
+        slash_commands
+            .iter()
+            .take(CATALOG_KEPT)
+            .map(|c| (c.name.clone(), c.description.clone()))
+            .collect()
+    })
+}
+
 /// Consume chat signals for the daemon's lifetime. Called once from `app()`;
 /// the receiver is stashed in AppState so construction stays sync.
 pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
@@ -290,17 +310,13 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     nudge_on_edit(&state, &mut pending_edits, &id, &entry.ev).await;
                     // A claude session's catalog (skills + commands, built-ins
                     // included) for the Skills view — the only source for
-                    // skills that have no file.
-                    if let AgentEvent::Init { slash_commands, .. } = &entry.ev {
+                    // skills that have no file. A later `Catalog` is the whole
+                    // list again (MCP servers that connected, synced skills).
+                    if let Some(catalog) = claude_catalog_update(&entry.ev) {
                         let is_claude = crate::lock(&state.agents)
                             .get(&id)
                             .is_some_and(|r| r.kind == crate::agents::AgentKind::Claude);
-                        if is_claude && !slash_commands.is_empty() {
-                            let catalog = slash_commands
-                                .iter()
-                                .take(200)
-                                .map(|c| (c.name.clone(), c.description.clone()))
-                                .collect();
+                        if is_claude {
                             crate::lock(&state.chat_catalogs).insert(id.clone(), catalog);
                         }
                     }
@@ -895,30 +911,47 @@ async fn switch_to_pty(
     .then(|| crate::runtimes::codex_theme_name(&recipe.theme));
     let fork_context_file = if recipe.kind == AgentKind::Claude {
         match recipe.portable_context.as_deref() {
-            Some(context) => match crate::agents::write_fork_context(id, context) {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    tracing::error!(%id, %error, "terminal switch could not materialize fork context");
-                    crate::recents::retire_with_resume(
-                        state,
-                        id,
-                        None,
-                        None,
-                        chimaera_agent::model::SessionUi::Chat,
-                        resume_hint,
-                    );
-                    return false;
+            Some(context) => {
+                match crate::agents::write_fork_context(&state.runtime_dir(), id, context) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        tracing::error!(%id, %error, "terminal switch could not materialize fork context");
+                        crate::recents::retire_with_resume(
+                            state,
+                            id,
+                            None,
+                            None,
+                            chimaera_agent::model::SessionUi::Chat,
+                            resume_hint,
+                        );
+                        return false;
+                    }
                 }
-            },
+            }
             None => None,
         }
     } else {
         None
     };
+    // An agy terminal reports its conversation id through its session
+    // settings' statusLine (`agents::write_agy_settings`); its chat had none.
+    let settings = match (&recipe.settings, recipe.kind) {
+        (None, AgentKind::Antigravity) => {
+            let key = crate::lock(&state.agents).get(id).map(|r| r.key.clone());
+            match key {
+                Some(key) => {
+                    crate::agents::agy_session_settings(state, id, &key, recipe.version.as_deref())
+                        .await
+                }
+                None => None,
+            }
+        }
+        (settings, _) => settings.clone(),
+    };
     let mut argv = crate::launcher::build_agent_resume_command(
         recipe.kind,
         &bin,
-        recipe.settings.as_deref(),
+        settings.as_deref(),
         recipe.model.as_deref(),
         recipe.resume.as_deref(),
         recipe.fork_at.as_deref(),
@@ -941,6 +974,13 @@ async fn switch_to_pty(
         startup.as_deref(),
     );
     let mut env = crate::api::session_env(state, id, &recipe.theme, prelude.as_deref());
+    // The same managed-binary environment as a fresh terminal (agy's updater
+    // off for Chimaera's own install), before the overlay so the user's rc
+    // cannot turn it back on. `recipe.bin` is the detected activation path.
+    env.extend(crate::runtimes::managed_agent_env(
+        recipe.kind,
+        crate::runtimes::owns_binary(state, &recipe.bin),
+    ));
     crate::shell_env::overlay(&mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let opts = chimaera_pty::SpawnOpts {
@@ -963,6 +1003,17 @@ async fn switch_to_pty(
     match state.sessions.spawn(opts) {
         Ok(_) => {
             crate::runtime_retention::watch(state.clone(), id.to_string(), usage);
+            // The terminal resumed this conversation: its durable handle for
+            // the next switch back and the restart ledger, until the agent
+            // reports a newer one (hooks, agy's statusLine).
+            // An id the agent reported earlier names an older surface's
+            // conversation; drop it so this handle is the one a resume reads.
+            if let Some(native) = &successor_recipe.resume {
+                if let Some(record) = crate::lock(&state.agents).get_mut(id) {
+                    record.resumed_from = Some(native.clone());
+                    record.native_id = None;
+                }
+            }
             crate::lock(&state.chat_recipes).insert(id.to_string(), successor_recipe);
             tracing::info!(%id, "chat session switched to PTY TUI");
             true
@@ -1069,7 +1120,7 @@ pub(crate) fn chat_session_json(
         "display_name": display_name,
         "ui": "chat",
         "chat_capable": true,
-        "view_switchable": agent.is_some_and(|a| a.kind.native_chat_controls()),
+        "view_switchable": agent.is_some_and(|a| a.view_switchable(true)),
         "chat_model": info.model,
         "chat_mode": info.current_mode,
         "pending_permission": info.pending_permission,
@@ -1215,8 +1266,8 @@ async fn resolve_respawn_inputs(
     resume: Option<&str>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, PathBuf, Option<String>), String> {
     let (settings, mcp_config) = if kind == AgentKind::Claude {
-        let settings_path = crate::agents::settings_path(id);
-        let mcp_path = crate::agents::mcp_config_path(id);
+        let settings_path = crate::agents::settings_path(&state.runtime_dir(), id);
+        let mcp_path = crate::agents::mcp_config_path(&state.runtime_dir(), id);
         // A reused file is the one this session started with; a toggle in
         // the chat since then lives only in the conversation's record, and
         // the threshold is read as it is now.
@@ -1263,6 +1314,7 @@ async fn resolve_respawn_inputs(
             let settings_theme = (!theme_set).then_some(theme);
             let plugin_tools = crate::plugins::spawn_allow(state, workspace_id).await;
             let settings = crate::agents::write_settings(
+                &state.runtime_dir(),
                 id,
                 &key,
                 state.port,
@@ -1273,7 +1325,7 @@ async fn resolve_respawn_inputs(
                 claude_compaction(state, resume),
             )
             .map_err(|err| err.to_string())?;
-            let mcp = crate::agents::write_mcp_config(id, &key, state.port)
+            let mcp = crate::agents::write_mcp_config(&state.runtime_dir(), id, &key, state.port)
                 .map_err(|err| err.to_string())?;
             tracing::info!(%id, "regenerated scrubbed chat runtime files");
             (Some(settings), Some(mcp))
@@ -1560,14 +1612,55 @@ pub(crate) async fn switch_view(
             "only agent sessions can switch views".to_string(),
         );
     };
-    if !record.kind.native_chat_controls() && !relaunch {
+    // Serialize before the first await below (judging a terminal's switch
+    // may detect the agent). Acquiring later allowed a fast competing
+    // switch/rewind to complete while this request still held a stale
+    // snapshot of the old surface.
+    let Some(_switch_guard) = ChatSwitchGuard::acquire(&state, &id, &body.ui) else {
         return err(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Switching this conversation between chat and terminal is not supported for {}",
-                record.kind.product_name()
-            ),
+            StatusCode::CONFLICT,
+            "a view switch or rewind is already in progress for this session".to_string(),
         );
+    };
+    if !relaunch {
+        // A live chat is judged by the server it runs; a terminal by the
+        // chat a switch would start now (settings or the agent may have
+        // changed since it spawned). A missing binary is the spawn's error.
+        let shares = if currently_chat {
+            record.shares_conversations
+        } else {
+            let detection = crate::launcher::detect(&state, record.kind, false).await;
+            match &detection.path {
+                Ok(bin) => {
+                    crate::launcher::chat_shares_conversations(
+                        &state,
+                        record.kind,
+                        bin,
+                        detection.version.as_deref(),
+                    )
+                    .await
+                }
+                Err(_) => record.shares_conversations,
+            }
+        };
+        if !shares {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Switching this conversation between chat and terminal is not supported for {}",
+                    record.kind.product_name()
+                ),
+            );
+        }
+        if !record.switchable_with(shares, currently_chat) {
+            return err(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} hasn't reported this conversation's id yet; send a prompt first",
+                    record.kind.product_name()
+                ),
+            );
+        }
     }
     // Busy guard: interrupting a mid-task agent is a user decision.
     if record.state == AgentState::Running && !body.force {
@@ -1596,16 +1689,6 @@ pub(crate) async fn switch_view(
     // A session started in a worktree respawns there, where its transcript is.
     let workspace_root = session_root(&state, &id).unwrap_or_else(|| ws_root.clone());
 
-    // Serialize before the first await below. Acquiring after transcript
-    // validation allowed a fast competing switch/rewind to complete while
-    // this request still held a stale snapshot of the old surface.
-    let Some(_switch_guard) = ChatSwitchGuard::acquire(&state, &id, &body.ui) else {
-        return err(
-            StatusCode::CONFLICT,
-            "a view switch or rewind is already in progress for this session".to_string(),
-        );
-    };
-
     // The resume handle: chat side knows its native id from Init; TUI side
     // prefers the transcript path hooks report, then falls back to the durable
     // handle it was itself resumed from. The fallback matters immediately
@@ -1632,8 +1715,9 @@ pub(crate) async fn switch_view(
             // A relaunch of a conversation that never had a prompt starts
             // fresh under the same id: Cursor's `session/load` of an empty
             // session answers "Invalid params" (seen live), and there is
-            // nothing to resume anyway.
-            .filter(|_| !relaunch || record.first_prompt.is_some())
+            // nothing to resume anyway. A conversation an agy terminal
+            // reported has had one there, with no prompt hook to say so.
+            .filter(|_| !relaunch || record.first_prompt.is_some() || record.native_id.is_some())
     } else {
         terminal_resume_handle(&record)
     };
@@ -3388,17 +3472,19 @@ pub(crate) enum ChatSpawnFailure {
 /// removal keeps file I/O off the reactor. The journal writer's partial-file
 /// guard independently rolls back an incomplete JSONL seed.
 async fn cleanup_failed_fork_seed(
+    runtime: PathBuf,
     id: &str,
     settings: Option<PathBuf>,
     mcp_config: Option<PathBuf>,
 ) {
-    let mut paths = vec![crate::agents::fork_context_path(id)];
+    let mut paths = vec![crate::agents::fork_context_path(&runtime, id)];
     if let Some(path) = settings {
         paths.push(path);
-        let script = crate::agents::statusline_script_path(id);
+        let script = crate::agents::statusline_script_path(&runtime, id);
         paths.push(script.with_extension("stamp"));
+        paths.push(script.with_extension("conv"));
         paths.push(script);
-        paths.push(crate::agents::statusline_header_path(id));
+        paths.push(crate::agents::statusline_header_path(&runtime, id));
     }
     if let Some(path) = mcp_config {
         paths.push(path);
@@ -3469,6 +3555,7 @@ pub(crate) async fn spawn_fresh_chat_at(
         );
         compaction.enabled = inherited_auto_compact.or(compaction.enabled);
         let s = crate::agents::write_settings(
+            &state.runtime_dir(),
             &id,
             &key,
             state.port,
@@ -3479,7 +3566,7 @@ pub(crate) async fn spawn_fresh_chat_at(
             compaction,
         )
         .map_err(ChatSpawnFailure::Internal)?;
-        let m = crate::agents::write_mcp_config(&id, &key, state.port)
+        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port)
             .map_err(ChatSpawnFailure::Internal)?;
         (Some(s), Some(m))
     } else {
@@ -3559,7 +3646,13 @@ pub(crate) async fn spawn_fresh_chat_at(
             Err(error) => Some(anyhow::anyhow!(error)),
         };
         if let Some(error) = error {
-            cleanup_failed_fork_seed(&id, cleanup_settings, cleanup_mcp_config).await;
+            cleanup_failed_fork_seed(
+                state.runtime_dir(),
+                &id,
+                cleanup_settings,
+                cleanup_mcp_config,
+            )
+            .await;
             return Err(ChatSpawnFailure::Internal(error));
         }
     }
@@ -3571,6 +3664,12 @@ pub(crate) async fn spawn_fresh_chat_at(
         Ok(info) => {
             crate::agents::spawn_agent_watch(state.clone(), id.clone(), spec.started_by);
             state.changes.notify_waiters();
+            // The spawn judged the record (`shares_conversations`): answer
+            // with it as it is now.
+            let record = crate::lock(&state.agents)
+                .get(&id)
+                .cloned()
+                .unwrap_or(record);
             Ok(chat_session_json(
                 &info,
                 Some(workspace.id),
@@ -3684,9 +3783,11 @@ pub(crate) async fn spawn_chat_session(
         && !chimaera_agent::acp::is_agy_standalone_server(&chat_bin);
     // Where it runs, on the record: the exit path retires it into Recents
     // after the chat registry has let go, and a worktree's conversation
-    // must reopen in that worktree.
+    // must reopen in that worktree. And whether that server keeps the
+    // terminal's conversations (the view switch).
     if let Some(record) = crate::lock(&state.agents).get_mut(&id) {
         record.spawn_cwd = Some(recipe.workspace_root.clone());
+        record.shares_conversations = recipe.kind.shares_conversations(&chat_bin);
     }
     let (usage, binaries) = crate::runtime_retention::acquire(
         state,
@@ -3748,9 +3849,13 @@ pub(crate) async fn spawn_chat_session(
     // runtime files are explicitly scrub-safe.
     let fork_context_file = if recipe.kind == AgentKind::Claude {
         match recipe.portable_context.as_deref() {
-            Some(context) => Some(crate::agents::write_fork_context(&id, context)?),
+            Some(context) => Some(crate::agents::write_fork_context(
+                &state.runtime_dir(),
+                &id,
+                context,
+            )?),
             None => {
-                crate::agents::remove_fork_context(&id);
+                crate::agents::remove_fork_context(&state.runtime_dir(), &id);
                 None
             }
         }
@@ -4113,6 +4218,7 @@ pub(crate) async fn resurrect_chat(
         let settings_theme = (!theme_set).then_some(entry.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let s = crate::agents::write_settings(
+            &state.runtime_dir(),
             &entry.id,
             &key,
             state.port,
@@ -4122,7 +4228,7 @@ pub(crate) async fn resurrect_chat(
             &plugin_tools,
             claude_compaction(state, agent.resume.as_deref()),
         )?;
-        let m = crate::agents::write_mcp_config(&entry.id, &key, state.port)?;
+        let m = crate::agents::write_mcp_config(&state.runtime_dir(), &entry.id, &key, state.port)?;
         (Some(s), Some(m))
     } else {
         (None, None)
@@ -4516,6 +4622,47 @@ fn restart_message(carry: &chimaera_agent::Carryover, now_ms: u64) -> Option<Str
 mod tests {
     use super::*;
 
+    /// claude sends the whole list again after `initialize` (an MCP prompt
+    /// once its server connects, live 2.1.332): the Skills view's copy must
+    /// follow it, not stay at the handshake's.
+    #[test]
+    fn a_later_catalog_replaces_the_handshake_one() {
+        use chimaera_agent::model::SlashCommand;
+        let cmd = |name: &str| SlashCommand {
+            name: name.into(),
+            description: format!("{name} does it"),
+            skill_path: None,
+        };
+        let later = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: vec![cmd("docx"), cmd("claude.ai Docs:find (MCP)")],
+        };
+        assert_eq!(
+            claude_catalog_update(&later).unwrap(),
+            vec![
+                ("docx".to_string(), "docx does it".to_string()),
+                (
+                    "claude.ai Docs:find (MCP)".to_string(),
+                    "claude.ai Docs:find (MCP) does it".to_string()
+                ),
+            ]
+        );
+        let empty = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: vec![],
+        };
+        assert!(claude_catalog_update(&empty).is_none());
+        let many = AgentEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            slash_commands: (0..300).map(|i| cmd(&format!("c{i}"))).collect(),
+        };
+        assert_eq!(claude_catalog_update(&many).unwrap().len(), CATALOG_KEPT);
+        assert!(claude_catalog_update(&AgentEvent::Exited { status: None }).is_none());
+    }
+
     /// A chat driver that never speaks: alive until killed, then one Exited.
     struct IdleAdapter;
     impl chimaera_agent::driver::AgentAdapter for IdleAdapter {
@@ -4611,6 +4758,7 @@ mod tests {
             next_wake: None,
             goal: None,
             conversation_auto_compact: None,
+            steers_running: false,
         }
     }
 
@@ -5223,8 +5371,10 @@ mod tests {
     /// TurnStarted shape mirrors what the drivers emit.
     #[test]
     fn truncate_journal_drops_selected_message_and_counts_turns() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-fork-truncate-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-fork-truncate-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         let lines = [
@@ -5340,7 +5490,7 @@ mod tests {
     /// queued bubble, and still roll back the promoted turn exactly once.
     #[test]
     fn truncate_journal_neutralizes_early_queued_echo_at_late_checkpoint() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-queued-truncate-{}",
             std::process::id()
         ));
@@ -5460,7 +5610,7 @@ mod tests {
     #[test]
     fn truncate_journal_neutralizes_every_undelivered_queued_echo() {
         use chimaera_agent::model::UserMessageState::{Cancelled, Sent};
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-fork-batch-truncate-{}",
             std::process::id()
         ));
@@ -5712,7 +5862,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-mcp-attention-{}-{nonce}",
             std::process::id()
         ));
@@ -5806,7 +5956,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-init-after-hook-{}-{nonce}",
             std::process::id()
         ));
@@ -5894,7 +6044,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-view-switch-seed-{}-{nonce}",
             std::process::id()
         ));
@@ -6034,6 +6184,30 @@ mod tests {
 
         drop(state);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The row's switch: Claude and Codex either way; Antigravity only
+    /// where chat shares the terminal's store, and its terminal only once
+    /// the conversation id is known (statusLine report or resumed handle).
+    #[test]
+    fn view_switch_follows_the_shared_store_and_a_known_id() {
+        use crate::agent_state::AgentRecord;
+        let codex = AgentRecord::new("k".into(), AgentKind::Codex);
+        assert!(codex.view_switchable(true) && codex.view_switchable(false));
+
+        let mut agy = AgentRecord::new("k".into(), AgentKind::Antigravity);
+        assert!(!agy.view_switchable(true), "unjudged: no switch");
+        agy.shares_conversations = true;
+        assert!(agy.view_switchable(true));
+        assert!(!agy.view_switchable(false), "a terminal with no id yet");
+        agy.native_id = Some("conv-1".into());
+        assert!(agy.view_switchable(false));
+        assert_eq!(terminal_resume_handle(&agy).as_deref(), Some("conv-1"));
+        agy.native_id = None;
+        agy.resumed_from = Some("conv-0".into());
+        assert!(agy.view_switchable(false));
+        // The standalone server's chat never switches, id or not.
+        assert!(!agy.switchable_with(false, true));
     }
 
     #[test]
@@ -6223,7 +6397,14 @@ mod tests {
         assert!(AgentKind::Antigravity.chat_capable());
         assert!(AgentKind::Grok.chat_capable());
         assert!(AgentKind::Cursor.chat_capable());
-        assert!(AgentKind::Cursor.is_acp() && !AgentKind::Cursor.native_chat_controls());
+        assert!(
+            AgentKind::Cursor.is_acp()
+                && !AgentKind::Cursor.shares_conversations(std::path::Path::new("/x/cursor-agent"))
+        );
+        // Antigravity shares the terminal's store only through `agy acp`.
+        assert!(AgentKind::Antigravity.shares_conversations(std::path::Path::new("/x/bin/agy")));
+        assert!(!AgentKind::Antigravity
+            .shares_conversations(std::path::Path::new("/x/chat/1.4.5/agy_acp_server.par")));
         assert_eq!(
             crate::launcher::build_acp_chat_command(
                 AgentKind::Cursor,

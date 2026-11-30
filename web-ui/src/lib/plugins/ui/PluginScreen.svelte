@@ -11,7 +11,7 @@
    * draw, says so in one line (its problems are in the daemon's log and a
    * disclosure), never a blank box.
    */
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import UiNode from "./UiNode.svelte";
   import Spinner from "../../previews/Spinner.svelte";
   import { copyText } from "../../shared/clipboard";
@@ -30,6 +30,8 @@
     postViewAction,
     resolvePlace,
     saveOutput,
+    viewArgs,
+    viewArgsKey,
     type RenderResult,
   } from "../platform";
   import { BUILTIN_ACTIONS, provideScreen, str, type ScreenCtx } from "./screen";
@@ -50,6 +52,8 @@
 
   let { ws, wsRoot, plugin, view, file = undefined, compact = false, fill = false }: Props = $props();
 
+  /** What a reveal or a reference chip last opened this view with. */
+  const args = $derived($viewArgs.get(viewArgsKey(ws, plugin, view, file ?? null)));
   let result = $state<RenderResult | null>(null);
   /** A file view always fills; any other view when its tree asks (`fill`). */
   const fills = $derived(fill || (result?.ok === true && result.tree.fill === true && !compact));
@@ -75,7 +79,7 @@
     loading = true;
     const mine = ++seq;
     try {
-      const r = await fetchView(ws, plugin, view, { file, width });
+      const r = await fetchView(ws, plugin, view, { file, width, args: untrack(() => args) });
       if (mine === seq) {
         result = r;
         loadError = null;
@@ -130,18 +134,22 @@
         // again at once (it may say it is installing) and when it is done.
         const tool = str(payload.tool);
         if (tool === "") return;
-        const known = (await fetchTools(plugin).catch(() => [])).find((t) => t.tool === tool);
-        const name = known?.name ?? tool;
+        // `pack` (0.6) names one data pack of a data tool; a program tool
+        // has none, and its row carries `pack: null`.
+        const pack = str(payload.pack) === "" ? null : str(payload.pack);
+        const mine = (t: { tool: string; pack: string | null }) => t.tool === tool && t.pack === pack;
+        const known = (await fetchTools(plugin).catch(() => [])).find(mine);
+        const name = known?.name ?? pack ?? tool;
         const title = `Installing ${name}`;
         task = { title, text: "Starting", fraction: null };
-        const running = installTool(plugin, tool);
+        const running = installTool(plugin, tool, pack);
         void load();
         taskPoll = setInterval(() => {
           // Only while the page can be seen; the install's answer ends it.
           if (document.visibilityState !== "visible") return;
           void fetchTools(plugin)
             .then((all) => {
-              const t = all.find((x) => x.tool === tool);
+              const t = all.find(mine);
               if (t?.installing && task !== null) task = { title, ...progressWords(t.progress) };
             })
             .catch(() => {});
@@ -222,6 +230,9 @@
     get view() {
       return view;
     },
+    get file() {
+      return file ?? null;
+    },
     get busy() {
       return busy;
     },
@@ -231,13 +242,14 @@
   };
   provideScreen(ctx);
 
-  // Render again when the view, file or width class changes.
+  // Render again when the view, file, width class or args change.
   $effect(() => {
     void ws;
     void plugin;
     void view;
     void file;
     void width;
+    void args;
     void load();
   });
 
@@ -397,6 +409,21 @@
     box-sizing: border-box;
     min-height: 100%;
   }
+  /* A split body pins the screen to the pane's height: with only a minimum
+     it grew to its tallest side (a 44-slide list), and a viewer beside it
+     centred its picture in a box taller than the window. Any other body
+     keeps growing with its content (the tab scrolls), so a long list never
+     overflows a pinned box. A pane too short for the split's floor still
+     scrolls (the tab's overflow). */
+  .screen.fill:has(> :global(.stack > .split:last-child)) {
+    height: 100%;
+  }
+  /* Stacked (a narrow pane), the split scrolls inside the pinned screen,
+     so nothing after it (the Replace note) is painted over. */
+  .screen.fill > :global(.stack > .split:last-child) {
+    overflow: auto;
+    scrollbar-width: thin;
+  }
   .screen.fill > :global(.stack) {
     flex: 1;
     min-height: 0;
@@ -406,6 +433,18 @@
   .screen.fill > :global(.stack > :last-child) {
     flex: 1;
     min-height: 0;
+  }
+  /* A body split side by side is one row the body's height, and each side
+     scrolls on its own: the long side (a list) never sets the row. */
+  @container plugin-screen (min-width: 561px) {
+    .screen.fill > :global(.stack > .split:last-child) {
+      grid-template-rows: minmax(0, 1fr);
+      min-height: 320px;
+    }
+    .screen.fill > :global(.stack > .split:last-child > .pane) {
+      overflow: auto;
+      scrollbar-width: thin;
+    }
   }
   .screen.fill > :global(.stack > .rich.tall:last-child) {
     height: auto;

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { AgentHook, AgentPlugin, AgentPlugins, PluginRequirement } from "./store";
+import type { AgentHook, AgentPlugin, AgentPlugins, AgentPluginsEntry, PluginRequirement } from "./store";
 import {
   CHECKING,
+  versionBehind,
   agentSideBlocks,
   agentsForSetup,
+  agentProblem,
+  showsAgentGroup,
   hooksAwaitingTrust,
-  installationDetected,
   marketplaceUrl,
   requirementsModel,
   sheetText,
@@ -13,7 +15,7 @@ import {
   type RequirementsInput,
 } from "./requirementsModel";
 
-const myc = (agent: string): PluginRequirement => ({ agent, id: "mycelium@mycelium", marketplace: "mycelium" });
+const myc = (agent: string): PluginRequirement => ({ agent, id: "mycelium@mycelium", marketplace: "mycelium", version: null });
 
 function report(agents: { agent: string; available?: boolean; plugins?: AgentPlugin[]; hooks?: AgentHook[] }[]): AgentPlugins {
   return {
@@ -23,12 +25,16 @@ function report(agents: { agent: string; available?: boolean; plugins?: AgentPlu
   };
 }
 
+/** The agent reports the requested add-on (enabled or not) on that row. */
+const present = (rows: { agent: string; id: string; status: string }[], agent: string, id: string): boolean =>
+  rows.some((r) => r.agent === agent && r.id === id && (r.status === "installed" || r.status === "disabled"));
+
 const mycelium = (enabled = true, id = "mycelium@mycelium"): AgentPlugin => ({ id, version: "0.7.2", scope: "user", enabled });
 
 describe("installation completion", () => {
   it("does not attribute an ambiguous short name or hook to either marketplace", () => {
-    const required = { agent: "codex", id: "foo@market-a", marketplace: "owner/a" };
-    const recommended = { agent: "codex", id: "foo@market-b", marketplace: "owner/b" };
+    const required = { agent: "codex", id: "foo@market-a", marketplace: "owner/a", version: null };
+    const recommended = { agent: "codex", id: "foo@market-b", marketplace: "owner/b", version: null };
     const short = mycelium(true, "foo");
     const model = (plugins: AgentPlugin[]) => requirementsModel(input({
       requires: [required], recommends: [recommended],
@@ -38,41 +44,41 @@ describe("installation completion", () => {
     expect(ambiguous.rows.map((r) => r.status)).toEqual(["unknown", "unknown"]);
     expect(agentsForSetup(ambiguous, ["codex"])).toEqual([]);
     expect(sheetText(ambiguous.rows[1], null)).toContain("marketplace unclear");
-    expect(installationDetected(ambiguous.rows, "codex", recommended.id)).toBe(false);
+    expect(present(ambiguous.rows, "codex", recommended.id)).toBe(false);
     // Qualified evidence wins even if an unqualified report appears first.
     const exact = model([short, mycelium(false, recommended.id)]);
     expect(exact.rows.map((r) => r.status)).toEqual(["unknown", "disabled"]);
-    expect(installationDetected(exact.rows, "codex", recommended.id)).toBe(true);
+    expect(present(exact.rows, "codex", recommended.id)).toBe(true);
     expect(hooksAwaitingTrust(exact)).toEqual([]);
     const otherReportedMarketplace = requirementsModel(input({
       recommends: [recommended],
       report: report([{agent: "codex", plugins: [short, mycelium(true, required.id)]}]),
     }));
-    expect(installationDetected(otherReportedMarketplace.rows, "codex", recommended.id)).toBe(false);
+    expect(present(otherReportedMarketplace.rows, "codex", recommended.id)).toBe(false);
     const unqualified = requirementsModel(input({
       recommends: [{...recommended, id: "foo"}],
       report: report([{agent: "codex", plugins: [short, mycelium(true, required.id)]}]),
     }));
     expect(unqualified.rows[0]).toMatchObject({ status: "unknown", identityAmbiguous: true });
-    expect(installationDetected(unqualified.rows, "codex", "foo")).toBe(false);
+    expect(present(unqualified.rows, "codex", "foo")).toBe(false);
   });
 
   it.each([true, false])("matches the requested add-on independently of enablement (%s)", (enabled) => {
-    const needed = { agent: "codex", id: "need@market", marketplace: "owner/needed" };
+    const needed = { agent: "codex", id: "need@market", marketplace: "owner/needed", version: null };
     const installed = mycelium(enabled, needed.id);
     const before = requirementsModel(input({
       requires: [needed], recommends: [myc("codex")],
       report: report([{ agent: "codex", plugins: [installed] }]),
     }));
-    expect(installationDetected(before.rows, "codex", needed.id)).toBe(true);
-    expect(installationDetected(before.rows, "codex", myc("codex").id)).toBe(false);
-    expect(installationDetected(before.rows, "claude", needed.id)).toBe(false);
+    expect(present(before.rows, "codex", needed.id)).toBe(true);
+    expect(present(before.rows, "codex", myc("codex").id)).toBe(false);
+    expect(present(before.rows, "claude", needed.id)).toBe(false);
 
     const after = requirementsModel(input({
       requires: [needed], recommends: [myc("codex")],
       report: report([{ agent: "codex", plugins: [installed, mycelium(enabled)] }]),
     }));
-    expect(installationDetected(after.rows, "codex", myc("codex").id)).toBe(true);
+    expect(present(after.rows, "codex", myc("codex").id)).toBe(true);
   });
 });
 
@@ -183,7 +189,7 @@ describe("requirementsModel · requires", () => {
   it("names three agents with none of them installed", () => {
     const m = requirementsModel(
       input({
-        requires: [myc("claude"), { agent: "codex", id: "notes", marketplace: "x" }, myc("gemini")],
+        requires: [myc("claude"), { agent: "codex", id: "notes", marketplace: "x", version: null }, myc("gemini")],
         report: report([]),
       }),
     );
@@ -304,7 +310,7 @@ describe("requirementsModel · recommends", () => {
   it("requirements come first, recommendations after", () => {
     const m = requirementsModel(
       input({
-        requires: [{ agent: "codex", id: "notes", marketplace: "x" }],
+        requires: [{ agent: "codex", id: "notes", marketplace: "x", version: null }],
         recommends: [myc("claude")],
         report: report([{ agent: "claude" }, { agent: "codex" }]),
       }),
@@ -360,6 +366,7 @@ describe("agentSideBlocks", () => {
     agent,
     id: "mycelium@mycelium",
     marketplace: "arjunrajlaboratory/mycelium",
+    version: null,
   });
   const p = (over: Partial<BlockInput> = {}): BlockInput => ({
     name: "Mycelium",
@@ -447,8 +454,94 @@ it("does not turn a failed native inventory into a missing plugin or installatio
 
 it("keeps unknown Antigravity enablement separate from a confirmed loaded project copy", () => {
   const inventory = report([{agent:"agy", plugins:[{id:"kit",scope:"user",enabled:null}]}]);
-  const make = () => requirementsModel(input({requires:[{agent:"agy",id:"kit",marketplace:"",installable:true}], report:inventory}));
+  const make = () => requirementsModel(input({requires:[{agent:"agy",id:"kit",marketplace:"",installable:true,version:null}], report:inventory}));
   expect(make().rows[0].status).toBe("unknown");
   inventory.agents[0].plugins.push({id:"kit",scope:"project",enabled:true});
   expect(make().rows[0].status).toBe("installed");
+});
+
+describe("the agent's update", () => {
+  const decks = (version: string | null, agent = "claude"): PluginRequirement => ({
+    agent,
+    id: "decks@chimaera-plugin-pptx",
+    marketplace: "martinappberg/chimaera-plugin-pptx",
+    version,
+  });
+  const copy = (version: string | undefined, enabled = true): AgentPlugin => ({
+    id: "decks@chimaera-plugin-pptx",
+    version,
+    scope: "user",
+    enabled,
+  });
+  const row = (wanted: string | null, installed: AgentPlugin, hooks?: AgentHook[]) =>
+    requirementsModel(input({ recommends: [decks(wanted)], report: report([{ agent: "claude", plugins: [installed], hooks }]) }))
+      .rows[0];
+
+  it("compares dotted numbers only", () => {
+    expect(versionBehind("0.1.0", "0.2.1")).toBe(true);
+    expect(versionBehind("0.9.0", "0.10.0")).toBe(true);
+    expect(versionBehind("1.2", "1.2.1")).toBe(true);
+    expect(versionBehind("1.2.0", "1.2")).toBe(false);
+    expect(versionBehind("0.2.1", "0.2.1")).toBe(false);
+    expect(versionBehind("0.3.0", "0.2.1")).toBe(false);
+    for (const [a, b] of [["v0.1.0", "0.2.0"], ["0.1.0", "0.2.0-beta.1"], ["unknown", "0.2.0"], ["0.1.0", ""], ["0.1.0+abc", "0.2.0"]]) {
+      expect(versionBehind(a, b), `${a} < ${b}`).toBe(false);
+    }
+  });
+
+  it("offers Update when the installed copy is behind the version the plugin names", () => {
+    const r = row("0.2.1", copy("0.1.0"));
+    expect(r).toMatchObject({
+      status: "installed",
+      version: "0.1.0",
+      wanted: "0.2.1",
+      state: "installed 0.1.0 · 0.2.1 available",
+      tone: "neutral",
+      action: "update",
+      offerInstall: false,
+    });
+    expect(sheetText(r, null)).toBe("claude has decks 0.1.0 (0.2.1 available)");
+    expect(present([r], "claude", r.id)).toBe(true);
+  });
+
+  it("offers nothing when current, newer, unnamed or unreadable", () => {
+    for (const [wanted, installed] of [["0.2.1", "0.2.1"], ["0.2.1", "0.3.0"], [null, "0.1.0"], ["0.2.1", undefined], ["0.2.1", "dev"]] as const) {
+      const r = row(wanted, copy(installed));
+      expect(r.action, `${wanted} / ${installed}`).toBeNull();
+      expect(r.tone).toBe("good");
+    }
+  });
+
+  it("untrusted hooks come first, and a disabled copy offers nothing", () => {
+    const hooks: AgentHook[] = [{ key: "a", event: "Stop", plugin_id: "decks@chimaera-plugin-pptx", trust: "untrusted", hash: "h" }];
+    expect(row("0.2.1", copy("0.1.0"), hooks)).toMatchObject({ action: "review", state: "1 hook not trusted" });
+    expect(row("0.2.1", copy("0.1.0", false))).toMatchObject({ action: null, state: "installed, disabled" });
+  });
+});
+
+describe("Agent plugins groups", () => {
+  const entry = (a: Partial<AgentPluginsEntry>): AgentPluginsEntry => ({ agent: "claude", available: true, plugins: [], ...a });
+
+  it("never lists an agent that isn't installed here, whatever its error", () => {
+    const missing = entry({ agent: "gemini", available: false, error: "gemini: command not found" });
+    expect(showsAgentGroup(missing)).toBe(false);
+    expect(agentProblem(missing)).toBeNull();
+    expect(showsAgentGroup(entry({ available: false, pending: true }))).toBe(false);
+  });
+
+  it("reads a null or empty error as no problem", () => {
+    const codex = entry({ agent: "codex", error: null as unknown as string, actions: [] });
+    expect(agentProblem(codex)).toBeNull();
+    expect(showsAgentGroup(codex)).toBe(false);
+    expect(agentProblem(entry({ error: "  " }))).toBeNull();
+  });
+
+  it("shows an installed agent's failure, its plugins, or one still answering", () => {
+    expect(agentProblem(entry({ error: "timed out" }))).toBe("timed out");
+    expect(showsAgentGroup(entry({ error: "timed out", actions: [] }))).toBe(true);
+    expect(showsAgentGroup(entry({ plugins: [mycelium()] , actions: [] }))).toBe(true);
+    expect(showsAgentGroup(entry({ pending: true }))).toBe(true);
+    expect(showsAgentGroup(entry({ agent: "cursor", pending: true }))).toBe(false);
+    expect(showsAgentGroup(entry({ agent: "cursor", actions: [] }))).toBe(false);
+  });
 });

@@ -72,7 +72,10 @@ pub const GROK: AcpAdapter = AcpAdapter {
     elicitation: false,
     steers: false,
 };
-/// Google's standalone `agy-acp-server` (`agy_acp_server.par`).
+/// Google's standalone `agy-acp-server` (`agy_acp_server.par`). Deprecated: it serves a chat
+/// only when the installed agy predates `agy acp` (`AGY_CLI_CHAT_MIN`) or
+/// `agents.agy.chatPath` names it. It keeps working, but new Antigravity
+/// features are built for [`ANTIGRAVITY_CLI`] alone.
 pub const ANTIGRAVITY: AcpAdapter = AcpAdapter {
     kind: "agy",
     tested_version: TESTED_AGY_VERSION,
@@ -489,6 +492,24 @@ pub struct AcpMapper {
     /// Open non-question forms (`agy acp`): request id → (wire id, form).
     forms: HashMap<String, (Value, crate::elicitation::Elicitation)>,
 }
+/// A prompt response's `usage` (ACP's unstable `PromptResponse.usage`):
+/// the turn's own tokens, which `agy acp` (1.5.18, Pass 65) and agy-acp
+/// 1.4.5 send. `inputTokens` leaves out the cached reads and writes and
+/// `outputTokens` already holds the thought tokens (live: total = input +
+/// cached read + cached write + output), so the input is the sum, as
+/// claude's turn result is read. None when the response carries none.
+fn turn_usage(usage: &Value) -> Option<Usage> {
+    let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let input = tokens("inputTokens") + tokens("cachedReadTokens") + tokens("cachedWriteTokens");
+    let output = tokens("outputTokens");
+    (input > 0 || output > 0).then(|| Usage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: tokens("totalTokens"),
+        ..Usage::default()
+    })
+}
+
 /// A context-window reading from `used` of `size` tokens.
 fn context_usage(used: &Value, size: &Value) -> Option<AgentEvent> {
     let (used, size) = (used.as_u64()?, size.as_u64()?);
@@ -1609,7 +1630,7 @@ impl AcpMapper {
             self.accept_context(step);
             step.events.push(AgentEvent::TurnCompleted {
                 turn_id,
-                usage: Usage::default(),
+                usage: turn_usage(&frame["result"]["usage"]).unwrap_or_default(),
             });
             // Free reads (no model call), live 1.0.46. Never
             // stacked: a Grok that leaves them unanswered must
@@ -2341,8 +2362,22 @@ impl Mapper for AcpMapper {
         }
         let update = &params["update"];
         match update["sessionUpdate"].as_str().unwrap_or_default() {
+            // The agent named the conversation (ACP `session_info_update`;
+            // `agy acp` after the first prompt, Grok and Cursor too, Pass 59
+            // and 65): the workbench naming chain, as codex's thread name.
+            "session_info_update" => {
+                if let Some(title) = update["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    step.events.push(AgentEvent::SessionTitle {
+                        title: truncate_label(title, 200),
+                    });
+                }
+            }
             // ACP's own context report (`{used, size, cost?}`, stable since
-            // schema 1.25.0); none of the three agents sends it yet.
+            // schema 1.25.0; agy-acp 1.4.5 and `agy acp` send it).
             "usage_update" => {
                 if let Some(event) = context_usage(&update["used"], &update["size"]) {
                     step.events.push(event);
@@ -2850,6 +2885,53 @@ mod tests {
         let step = m.on_frame(
             &json!({"method":"session/update","params":{"sessionId":"session","update":{
             "sessionUpdate":"usage_update","used":53000}}}),
+        );
+        assert!(step.events.is_empty());
+    }
+    /// `agy acp` 1.5.18 (Pass 65): the prompt response carries the turn's
+    /// tokens, cached reads apart from `inputTokens`.
+    #[test]
+    fn a_prompt_response_usage_is_the_turns_tokens() {
+        let mut m = AcpMapper::new(
+            "session".into(),
+            &json!({}),
+            &json!({}),
+            ANTIGRAVITY_CLI.kind,
+        );
+        let turn = send(&mut m, "hi");
+        let done = m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn",
+            "usage":{"inputTokens":15600,"outputTokens":420,"cachedReadTokens":15632,"cachedWriteTokens":0,"thoughtTokens":327,"totalTokens":31652}}}));
+        assert!(
+            done.events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { usage, .. }
+                if usage.input_tokens == 31232 && usage.output_tokens == 420 && usage.total_tokens == 31652)),
+            "{:?}",
+            done.events
+        );
+        // A response without usage (Grok, Cursor) reports nothing.
+        let turn = send(&mut m, "again");
+        let done =
+            m.on_frame(&json!({"id":turn.outbound[0]["id"],"result":{"stopReason":"end_turn"}}));
+        assert!(done
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { usage, .. }
+            if *usage == Usage::default())));
+    }
+    /// ACP `session_info_update {title}` names the conversation (`agy acp`
+    /// after its first prompt; Grok and Cursor send it too).
+    #[test]
+    fn session_info_title_names_the_conversation() {
+        let mut m = mapper();
+        let step = m.on_frame(
+            &json!({"method":"session/update","params":{"sessionId":"session","update":{
+            "sessionUpdate":"session_info_update","title":"  Request To Reply Pong "}}}),
+        );
+        assert!(
+            matches!(&step.events[..], [AgentEvent::SessionTitle { title }] if title == "Request To Reply Pong")
+        );
+        let step = m.on_frame(
+            &json!({"method":"session/update","params":{"sessionId":"session","update":{
+            "sessionUpdate":"session_info_update","title":""}}}),
         );
         assert!(step.events.is_empty());
     }

@@ -314,6 +314,24 @@ pub(crate) async fn detect_for_catalog(
     detect_inner(state, kind, refresh, true, SHELL_PROBE_TIMEOUT).await
 }
 
+/// Find the agents a restart is about to bring back, once, with the restore
+/// budget, so each session's own detection is a cache hit. All kinds share
+/// one login shell (the probe flight), started beside the first sessions
+/// rather than ahead of them. Returns the kinds the shell could not be asked
+/// about even so: their sessions are not worth another shell each.
+pub(crate) async fn warm_for_restore(state: &AppState, kinds: Vec<AgentKind>) -> Vec<AgentKind> {
+    let found = futures::future::join_all(kinds.iter().map(|kind| async move {
+        detect_inner(state, *kind, true, false, SHELL_PROBE_RESTORE).await
+    }))
+    .await;
+    kinds
+        .into_iter()
+        .zip(found)
+        .filter(|(_, detection)| detection.unchecked.is_some())
+        .map(|(kind, _)| kind)
+        .collect()
+}
+
 /// A refresh someone is waiting on — the check after an install, a Retry —
 /// with the patient login-shell budget: on a loaded host a shell that needs
 /// more than the spawn budget still answers instead of failing the check.
@@ -654,6 +672,13 @@ const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 /// The budget for a check someone is waiting on ([`verify`]): a loaded host
 /// can take longer than a spawn's budget to start an interactive zsh.
 const SHELL_PROBE_PATIENT: Duration = Duration::from_secs(30);
+/// The budget a restart's session restore asks with. Nobody is watching a
+/// spinner, and giving up early is costly: every chat whose agent could not
+/// be found is retired. Longer than the minute a version manager's own lock
+/// wait takes (pyenv rehash: 60 s), so a shell that is merely stuck behind
+/// one answers within it; no longer than that, because the roster is held
+/// back while a restore runs.
+const SHELL_PROBE_RESTORE: Duration = Duration::from_secs(75);
 #[cfg(unix)]
 const SHELL_PROBE_OUTPUT_CAP: u64 = 64 * 1024;
 
@@ -684,16 +709,84 @@ impl From<&str> for ShellProbeError {
     }
 }
 
-/// Kill rc children as well as the shell on timeout or cancellation. The
-/// guard drops before the child is reaped, while its process-group id is owned.
+/// How long a login shell we stopped waiting for gets to clean up before it
+/// is killed.
+#[cfg(unix)]
+const SHELL_END_GRACE: Duration = Duration::from_millis(1000);
+
+/// Hang up on the rc's children as well as the shell when the wait for it is
+/// cancelled (a daemon stopping with a check in flight, most of all). The
+/// guard drops before the child is reaped, while its process-group id is
+/// owned. HUP and nothing after it: there is no one left to hold the child
+/// through a grace, and an outright SIGKILL here is how an rc tool's lock
+/// was left behind for the next start to wait on. A shell that ran out of
+/// time goes through [`end_shell_group`], which does follow up.
 #[cfg(unix)]
 pub(crate) struct ShellProbeGroup(pub(crate) Option<nix::unistd::Pid>);
+
+/// Start a login shell with the signals that end it at their defaults. A
+/// daemon started detached ignores SIGHUP (`serve --daemonize`, a WSL daemon
+/// under `nohup`), an ignored signal stays ignored across fork and exec, and
+/// a shell or script that starts with one ignored can neither die of it nor
+/// trap it: the hang-up in [`end_shell_group`] would do nothing on exactly
+/// the remote hosts whose rc files are slowest.
+#[cfg(unix)]
+pub(crate) fn default_signals(cmd: &mut tokio::process::Command) {
+    // SAFETY: the closure runs between fork and exec and makes only
+    // async-signal-safe calls (sigaction through `signal`).
+    unsafe {
+        cmd.pre_exec(|| {
+            use nix::sys::signal::{signal, SigHandler, Signal};
+            for sig in [
+                Signal::SIGHUP,
+                Signal::SIGTERM,
+                Signal::SIGINT,
+                Signal::SIGQUIT,
+            ] {
+                let _ = signal(sig, SigHandler::SigDfl);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// End a login shell we stopped waiting for, rc children included, without
+/// leaving their locks behind. An rc file runs version managers that guard
+/// their work with a lock file and remove it on exit (`pyenv init` runs
+/// `pyenv rehash`, which holds `~/.pyenv/shims/.pyenv-shim`). SIGKILL skips
+/// that cleanup, and every later shell start then waits out the tool's own
+/// lock timeout (pyenv: 60 s): one slow start became a minute in which no
+/// check could succeed and a restart's chats were retired. So the group is
+/// hung up on first, given [`SHELL_END_GRACE`], and only then killed. HUP
+/// alone, once: it ends an interactive shell and anything with the default
+/// disposition, and a script's exit trap runs on it; a second signal sent
+/// straight after (TERM, say) can land inside that trap and cut the cleanup
+/// short (seen with bash 3.2, macOS's `/bin/bash`).
+///
+/// `child` is held unreaped for the grace: its zombie keeps the group id
+/// ours, so the late SIGKILL can never land on a recycled id.
+#[cfg(unix)]
+pub(crate) fn end_shell_group(mut group: ShellProbeGroup, child: tokio::process::Child) {
+    use nix::sys::signal::{killpg, Signal};
+    let Some(pgid) = group.0.take() else {
+        return; // Already reaped: nothing left that is ours to signal.
+    };
+    let _ = killpg(pgid, Signal::SIGHUP);
+    tokio::spawn(async move {
+        let mut child = child;
+        tokio::time::sleep(SHELL_END_GRACE).await;
+        let _ = killpg(pgid, Signal::SIGKILL);
+        // Do not extend anyone's deadline on a process stuck in
+        // uninterruptible filesystem IO: this task waits, no caller does.
+        let _ = child.wait().await;
+    });
+}
 
 #[cfg(unix)]
 impl Drop for ShellProbeGroup {
     fn drop(&mut self) {
         if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGHUP);
         }
     }
 }
@@ -771,21 +864,22 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             " command -v {bin} || true; printf '\\n{after}\\n';"
         ));
     }
-    let mut child = tokio::process::Command::new(shell)
+    let mut command = tokio::process::Command::new(shell);
+    command
         .arg("-ilc")
         .arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            ShellProbeError::new(
-                format!("could not start login shell `{shell}`: {e}"),
-                format!("Your login shell ({shell}) couldn't start: {e}."),
-            )
-        })?;
+        .kill_on_drop(true);
+    default_signals(&mut command);
+    let mut child = command.spawn().map_err(|e| {
+        ShellProbeError::new(
+            format!("could not start login shell `{shell}`: {e}"),
+            format!("Your login shell ({shell}) couldn't start: {e}."),
+        )
+    })?;
     let mut group = ShellProbeGroup(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
     let stdout = child.stdout.take().expect("piped stdout");
     let work = async {
@@ -867,9 +961,9 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             ))
         });
     if group.0.is_some() {
-        drop(group);
-        // Tokio reaps a dropped kill_on_drop child. Do not extend the probe's
-        // deadline waiting for a process stuck in uninterruptible filesystem IO.
+        // Out of time, or its output was unusable: end it without leaving an
+        // rc tool's lock behind. Nobody waits for that (see the function).
+        end_shell_group(group, child);
     }
     result
 }
@@ -1153,13 +1247,13 @@ pub(crate) async fn list_agents(
         let state = state.clone();
         async move {
             let detection = detect_for_catalog(&state, kind, query.refresh).await;
-            let chat_ready = match &detection.path {
+            let chat_bin = match &detection.path {
                 Ok(bin) if kind.chat_capable() => {
                     chat_executable(&state, kind, bin, detection.version.as_deref())
                         .await
-                        .is_ok()
+                        .ok()
                 }
-                _ => false,
+                _ => None,
             };
             // Whether the CLI says it is signed in here: the cached verdict
             // at once (a missing one probes in the background and refetches
@@ -1169,7 +1263,7 @@ pub(crate) async fn list_agents(
                 Ok(bin) => crate::agent_auth::status(&state, kind, bin, query.check).await,
                 Err(_) => None,
             };
-            (kind, detection, chat_ready, signed_in)
+            (kind, detection, chat_bin, signed_in)
         }
     }));
     let detections = if query.check {
@@ -1182,7 +1276,8 @@ pub(crate) async fn list_agents(
 
     let rows = detections
         .into_iter()
-        .map(|(kind, detection, chat_ready, signed_in)| {
+        .map(|(kind, detection, chat_bin, signed_in)| {
+            let chat_ready = chat_bin.is_some();
             let mut row = serde_json::Map::new();
             row.insert("id".into(), json!(kind.as_str()));
             row.insert("name".into(), json!(kind.product_name()));
@@ -1261,7 +1356,16 @@ pub(crate) async fn list_agents(
                 "chat_setup_required".into(),
                 json!(kind.chat_capable() && detection.path.is_ok() && !chat_ready),
             );
-            row.insert("view_switchable".into(), json!(kind.native_chat_controls()));
+            // Antigravity's answer depends on which server chat runs; the
+            // others' is the agent's own, chat set up or not.
+            let view_switchable = match &chat_bin {
+                Some(chat) => kind.shares_conversations(chat),
+                None => {
+                    kind != AgentKind::Antigravity
+                        && kind.shares_conversations(Path::new(kind.path_bin()))
+                }
+            };
+            row.insert("view_switchable".into(), json!(view_switchable));
             // Whether this agent can spawn as a structured chat session
             // (claude stream-json / codex app-server drivers).
             row.insert(
@@ -1339,10 +1443,13 @@ pub(crate) fn safe_model_arg(s: &str) -> bool {
 
 /// Argv for an agent session. Claude gets the hook-injecting `--settings`
 /// (which also carries the scheme theme) plus `--model`/`--resume` when
-/// given; codex gets `-c tui.theme=<name>` when a theme should be injected
-/// (verified against codex 0.142.5 — see `runtimes`); gemini/agy spawn
-/// their TUIs plain. This flag-shaped builder accepts `resume` only for
-/// Claude; Codex's `resume` subcommand uses [`build_agent_resume_command`].
+/// given; agy gets its own session `--settings` (the statusLine that reports
+/// its conversation id, `agents::write_agy_settings`) and resumes with
+/// `--conversation <id>` (present from 1.2.16; `-r`/`--resume` are 1.5
+/// aliases); codex gets `-c tui.theme=<name>` when a theme should be
+/// injected (verified against codex 0.142.5 — see `runtimes`); gemini and
+/// the other TUIs spawn plain. Codex's `resume` subcommand uses
+/// [`build_agent_resume_command`].
 pub(crate) fn build_agent_command(
     kind: AgentKind,
     bin: &Path,
@@ -1352,12 +1459,12 @@ pub(crate) fn build_agent_command(
     codex_theme: Option<&str>,
 ) -> Vec<String> {
     debug_assert!(
-        resume.is_none() || kind == AgentKind::Claude,
-        "this builder accepts resume only for claude"
+        resume.is_none() || matches!(kind, AgentKind::Claude | AgentKind::Antigravity),
+        "this builder resumes only claude and agy"
     );
     debug_assert!(
-        settings.is_none() || kind == AgentKind::Claude,
-        "hook settings are claude-only"
+        settings.is_none() || matches!(kind, AgentKind::Claude | AgentKind::Antigravity),
+        "session settings are claude's and agy's"
     );
     debug_assert!(
         codex_theme.is_none() || kind == AgentKind::Codex,
@@ -1377,7 +1484,14 @@ pub(crate) fn build_agent_command(
         cmd.push(model.to_string());
     }
     if let Some(resume) = resume {
-        cmd.push("--resume".to_string());
+        cmd.push(
+            if kind == AgentKind::Antigravity {
+                "--conversation"
+            } else {
+                "--resume"
+            }
+            .to_string(),
+        );
         cmd.push(resume.to_string());
     }
     cmd
@@ -1473,7 +1587,11 @@ pub(crate) fn build_agent_resume_command(
 /// `--append-system-prompt`, codex through `developer_instructions`; a
 /// forked branch carries it at the head of its portable context instead
 /// (`chat::portable_context_prompt`), since that context rides the same
-/// channel. Short and cached with the system prompt: under 200 tokens.
+/// channel. Short and cached with the system prompt: about 400 tokens, held
+/// under 1,900 characters by `chat_host_prompt_stays_short`. Its last
+/// sentences are the page API (`chimaera_core::PAGE_API_JS`): the `--ch-*`
+/// names are the web UI's `shared/pageTheme.ts` contract, and an HTML card
+/// in this chat's answer is the one place `send` sends.
 pub(crate) const CHAT_HOST_PROMPT: &str = "\
 You are running in chimaera's chat, which renders your replies as markdown in a \
 workbench beside the user's files. A markdown image link to a local file renders \
@@ -1487,7 +1605,16 @@ to read, such as a markdown note, plan or report, with an ordinary link like \
 [the plan](analysis/PLAN.md), not an image link: the user can preview it on \
 hover or open it. When a few numbers carry the point, put a small markdown table \
 in the reply itself. Files you write during a turn are listed under your reply \
-automatically.";
+automatically. An HTML page you embed may use any script. Add #inline for one \
+that is part of the answer (a quiz, an interactive plot), as in \
+![quiz](learn/quiz.html#inline), and give its plot a height; without it a page \
+is a file card, right for a report. Style pages with --ch-bg, --ch-fg, \
+--ch-muted, --ch-accent, --ch-edge, --ch-font and --ch-mono (with fallbacks): \
+they follow the user's light or dark theme. Give a chart library its own light \
+or dark theme from chimaera.theme.mode and redraw in chimaera.onTheme(fn). In a \
+page you wrote, chimaera.send(text) on the user's click sends it to you as \
+their message; chimaera.draft(text) fills their input. Use window.chimaera \
+after DOMContentLoaded.";
 
 /// The workspace Mastermind's role frame, appended to its claude chat spawn
 /// via `--append-system-prompt`. Short by design: the MCP server's own
@@ -2121,24 +2248,8 @@ pub(crate) async fn chat_executable(
     if kind != AgentKind::Antigravity {
         return Ok(terminal.to_path_buf());
     }
-    let explicit = crate::lock(&state.settings)
-        .map_cached()
-        .get("agents.agy.chatPath")
-        .and_then(|v| v.as_str())
-        .filter(|p| !p.trim().is_empty())
-        .map(str::to_owned);
-    if let Some(path) = explicit.map(PathBuf::from) {
-        anyhow::ensure!(
-            is_executable(&path),
-            "Antigravity chat executable is not runnable"
-        );
-        return canonical(path).await;
-    }
-    if version.is_some_and(|v| {
-        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
-    }) && is_executable(terminal)
-    {
-        return Ok(tokio::fs::canonicalize(terminal).await?);
+    if let Some(path) = agy_chat_choice(state, terminal, version).await? {
+        return Ok(path);
     }
     if let Some(path) = managed_fallback(
         "agy-acp",
@@ -2160,6 +2271,56 @@ pub(crate) async fn chat_executable(
 /// prefix, which some programs read back from their own argv[0].
 async fn canonical(path: PathBuf) -> anyhow::Result<PathBuf> {
     Ok(tokio::task::spawn_blocking(move || chimaera_core::paths::canonicalize(&path)).await??)
+}
+
+/// The Antigravity chat executable chosen without a fallback search: an
+/// explicit `agents.agy.chatPath`, else the terminal agy from
+/// `AGY_CLI_CHAT_MIN`. `None` leaves [`chat_executable`] to the standalone
+/// server's fallbacks (which may start a login shell).
+async fn agy_chat_choice(
+    state: &AppState,
+    terminal: &Path,
+    version: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let explicit = crate::lock(&state.settings)
+        .map_cached()
+        .get("agents.agy.chatPath")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .map(str::to_owned);
+    if let Some(path) = explicit.map(PathBuf::from) {
+        anyhow::ensure!(
+            is_executable(&path),
+            "Antigravity chat executable is not runnable"
+        );
+        return Ok(Some(canonical(path).await?));
+    }
+    if version.is_some_and(|v| {
+        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
+    }) && is_executable(terminal)
+    {
+        return Ok(Some(canonical(terminal.to_path_buf()).await?));
+    }
+    Ok(None)
+}
+
+/// Whether a chat of `kind` started now would share the terminal's
+/// conversation store (`AgentKind::shares_conversations`), judged without
+/// the fallback search: every fallback is the standalone Antigravity
+/// server, which never does. What a terminal session's row offers.
+pub(crate) async fn chat_shares_conversations(
+    state: &AppState,
+    kind: AgentKind,
+    terminal: &Path,
+    version: Option<&str>,
+) -> bool {
+    if kind != AgentKind::Antigravity {
+        return kind.shares_conversations(terminal);
+    }
+    matches!(
+        agy_chat_choice(state, terminal, version).await,
+        Ok(Some(chat)) if kind.shares_conversations(&chat)
+    )
 }
 
 pub(crate) fn build_acp_chat_command(kind: AgentKind, bin: &Path) -> Vec<String> {
@@ -2192,6 +2353,17 @@ mod detection_tests;
 
 #[cfg(test)]
 mod tests {
+    /// The chat host frame rides every chat spawn's system prompt (and a
+    /// fork's portable context): it must stay short.
+    #[test]
+    fn chat_host_prompt_stays_short() {
+        assert!(
+            CHAT_HOST_PROMPT.len() < 1_900,
+            "CHAT_HOST_PROMPT grew to {} characters",
+            CHAT_HOST_PROMPT.len()
+        );
+    }
+
     use super::*;
 
     /// A Codex TUI gets the threshold as a launch-scoped `-c`, and nothing
@@ -2242,7 +2414,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agy_shim_detection_spans_platforms() {
-        let dir = std::env::temp_dir().join(format!("chimaera-agy-shim-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agy-shim-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(dir.join("Antigravity.app/Contents/bin")).unwrap();
         std::fs::create_dir_all(dir.join("plain")).unwrap();
 
@@ -2553,6 +2728,44 @@ mod tests {
         );
     }
 
+    /// agy resumes a terminal with `--conversation <id>` (in agy since
+    /// 1.2.16) and takes its session settings like claude, by `--settings`;
+    /// the switch-to-terminal path reuses the same builder.
+    #[cfg(not(windows))]
+    #[test]
+    fn agy_terminal_resumes_by_conversation_id() {
+        let fresh = build_agent_command(
+            AgentKind::Antigravity,
+            Path::new("/m/bin/agy"),
+            Some(Path::new("/run/s.json")),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(fresh, ["/m/bin/agy", "--settings", "/run/s.json"]);
+        let resumed = build_agent_resume_command(
+            AgentKind::Antigravity,
+            Path::new("/m/bin/agy"),
+            Some(Path::new("/run/s.json")),
+            None,
+            Some("1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            resumed,
+            [
+                "/m/bin/agy",
+                "--settings",
+                "/run/s.json",
+                "--conversation",
+                "1f0c2a9e-77b1-4c39-9a37-0d2b8e8f5a10",
+            ]
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn wrap_login_shell_passes_argv_untouched() {
@@ -2631,7 +2844,7 @@ mod tests {
     #[cfg(unix)] // runs /bin/sh
     #[tokio::test]
     async fn the_wrap_restores_the_interactive_path_after_the_profile() {
-        let home = std::env::temp_dir().join(format!(
+        let home = chimaera_core::test_support::temp_path(format!(
             "chimaera-wrap-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -2916,7 +3129,7 @@ mod tests {
     fn cache_hits_are_validated_against_the_binary_on_disk() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-cache-validate-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -2982,7 +3195,7 @@ mod tests {
     fn is_executable_follows_symlinks_and_checks_mode() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-isexec-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -3069,7 +3282,7 @@ mod tests {
 
     #[test]
     fn summarize_transcript_resolves_title_chain_and_counts() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-launcher-test-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

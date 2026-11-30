@@ -35,6 +35,8 @@
     displayName,
     sessionLabel,
     dotState,
+    dotTitle,
+    agentKind,
     isBusy,
     listSessions,
     listWorkspaces,
@@ -86,7 +88,7 @@
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
   import { terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
-  import { insertIntoComposer } from "./lib/chat/composerBus";
+  import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
@@ -195,6 +197,14 @@
   import type { LinkContext } from "./lib/shared/fileRef";
   import { openPath, setPathOpener, type OpenPathOptions, type PathKind } from "./lib/shared/openPath";
   import { setFileHandleHost } from "./lib/shared/fileHandleHost";
+  import { setDeckSlideLoader } from "./lib/shared/embed/deckSlide";
+  import {
+    agentRefPanes,
+    agentReference,
+    mentionableAgents,
+    setAgentOpener,
+    type AgentOption,
+  } from "./lib/chat/agentRoster";
   import type { Reveal } from "./lib/shared/reveal";
   import { setChatLinkContext } from "./lib/chat/linkContext";
   import type { UrlTarget } from "./lib/terminal/urlLinks";
@@ -250,16 +260,26 @@
   import "./lib/knowledge/references";
   import "./lib/plugins/references";
   import { registerAskAgent } from "./lib/shared/askAgent";
+  // From the start: a page's activation is told from the app's own input
+  // (`shared/paneFrame.ts`), including input before the page mounted.
+  import "./lib/shared/ownInput";
+  import { registerPageMessages, pageMessageText, writtenDuringChat, type PageMessage } from "./lib/shared/pageMessage";
   import { flash, showFlash } from "./lib/shared/flash.svelte";
   import {
     activatePluginsWorkspace,
     attachRequest,
     closeAttachSheet,
     knowledgeProviderActive,
+    knownAgentReport,
     onAgentPluginsChanged,
+    onPluginsChanged,
+    setWorkspacePluginOn,
+    watchPluginLists,
     workspacePlugins,
   } from "./lib/plugins/store";
-  import { platformFrame, pluginViewTitle, setViewOpener } from "./lib/plugins/platform";
+  import { registerPluginOffers } from "./lib/shared/pageNeeds";
+  import { platformFrame, pluginViewTitle, railViews, setViewArgs, setViewOpener, setWindowCopier } from "./lib/plugins/platform";
+  import type { PluginReveal } from "./lib/net/browserWire";
   import ExtensionsGlyph from "./lib/plugins/ExtensionsGlyph.svelte";
   import ComputeStrip from "./lib/workspace/ComputeStrip.svelte";
   import type JobWindowNotices from "./lib/workspace/JobWindowNotices.svelte";
@@ -317,6 +337,7 @@
     agentOpenShare,
     placeAgentBrowserTab,
     placeHandover,
+    placeReveal,
     shouldActOnAgentBrowserOpen,
     type AgentBrowserOpen,
   } from "./lib/browser/agentOpen";
@@ -640,6 +661,8 @@
     linkBrowser: (tabId, agentId) => linkBrowserTo(tabId, agentId),
     referenceFileDrop: (paneId, path, kind) => referenceFileDrop(paneId, path, kind),
     referenceCommitDrop: (paneId, tab) => referenceCommitDrop(paneId, tab),
+    agentRefTargetsFor: (tab) => agentRefTargetsFor(tab),
+    referenceAgentDrop: (paneId, agentId) => referenceAgentDrop(paneId, agentId),
     linkByDrop: (terminalId, agentPaneId) => linkByDrop(terminalId, agentPaneId),
     linkBySession: (terminalId, agentId) => linkBySession(terminalId, agentId),
     focusTerminal: (sid) => pool.focusTerminal(sid),
@@ -789,9 +812,19 @@
       openKnowledgeFromPane(from.paneId ?? layout.focusedPaneId, ekey, from.newSplit),
     );
     const offAsk = registerAskAgent((text) => askAgentFrom(layout.focusedPaneId, text));
+    const offPage = registerPageMessages(onPageMessage);
+    // A page's "This page uses <plugin>. Turn it on here": only a plugin
+    // installed and off in this workspace, by its own name.
+    const offOffers = registerPluginOffers((pid) => {
+      const p = get(workspacePlugins)?.plugins.find((x) => x.id === pid && x.installed);
+      if (p === undefined || p.on) return null;
+      return { name: p.name, turnOn: () => setWorkspacePluginOn(pid, true) };
+    });
     return () => {
       offOpen();
       offAsk();
+      offPage();
+      offOffers();
     };
   });
 
@@ -1010,6 +1043,30 @@
     const p = findPane(layout.root, layout.focusedPaneId);
     return p?.tabs[p.active]?.surface === "plugins";
   });
+  /** Sidebar rows active plugins ask for (`[[views]] rail`), and which one
+   *  the focused pane shows. */
+  const pluginRail = $derived(railViews($workspacePlugins?.plugins));
+  /** The update counter, loaded after the first paint: it carries the
+   *  agent-side requirement rules, which stay out of the entry bundle. */
+  let updateCounter = $state<typeof import("./lib/plugins/extensionUpdates") | null>(null);
+  $effect(() => {
+    let live = true;
+    void import("./lib/plugins/extensionUpdates").then((m) => {
+      if (live) updateCounter = m;
+    });
+    return () => {
+      live = false;
+    };
+  });
+  /** Updates the user could take here: the Extensions row's faint dot,
+   *  the count only in its title. */
+  const extUpdates = $derived(updateCounter?.extensionUpdates($workspacePlugins?.plugins, $knownAgentReport) ?? 0);
+  const extTitle = (base: string): string => updateCounter?.updatesTitle(base, extUpdates) ?? base;
+  const pluginTabOpen = $derived.by(() => {
+    const p = findPane(layout.root, layout.focusedPaneId);
+    const t = p?.tabs[p.active];
+    return t?.surface === "plugin" ? `${t.plugin}\n${t.view}` : null;
+  });
 
   // --- context bridge: reference target resolution ---------------------------
 
@@ -1121,6 +1178,31 @@
     return names;
   });
 
+  // Who a chat can mention as `@agent:` (chat/agentMentions.ts): this
+  // window's workspace's agent sessions, under the names their tabs wear.
+  // Written only when something a chip or the picker shows changed, so a
+  // sessions frame that moved nothing here re-renders no composer. A pre
+  // effect: a composer mounted by the same update reads the roster while it
+  // initializes (its saved draft's ids become chips then, once).
+  let mentionableKey = "";
+  $effect.pre(() => {
+    const list: AgentOption[] = sessions
+      .filter((s) => s.kind === "agent" && s.workspace_id === activeWsId)
+      .map((s) => ({
+        id: s.id,
+        name: displayNames.get(s.id) ?? displayName(s),
+        agentKind: agentKind(s),
+        workspaceId: s.workspace_id,
+        alive: s.alive,
+        status: dotTitle(s),
+        cwd: s.cwd_current ?? s.cwd,
+      }));
+    const key = JSON.stringify(list);
+    if (key === mentionableKey) return;
+    mentionableKey = key;
+    mentionableAgents.set(list);
+  });
+
   // The health poll, then its kick on every events up/down transition (the
   // kick reads the handle the poll effect assigns; net/connection.svelte.ts).
   conn.trackHealth();
@@ -1143,6 +1225,8 @@
   // Slurm strip: one probe at boot; the store keeps its own 60s poll gated on
   // "scheduler is slurm" + a visible window (see workspace/compute.ts).
   $effect(() => initCompute());
+  // A plugin-list change that landed while hidden is read on return.
+  $effect(() => watchPluginLists());
 
   // Daemon/app build skew (native) for the update toast.
   conn.trackBuildSkew((skew) => {
@@ -1303,8 +1387,26 @@
       },
     });
     setViewOpener(openPluginViewSurface);
+    // A PowerPoint slide in an embed card (a chat's prose, a hover preview)
+    // is drawn by the viewer's own renderer, loaded when one is first shown.
+    setDeckSlideLoader(() => import("./lib/previews/PptxSlideEmbed.svelte").then((m) => m.default));
+    setWindowCopier((paneId) => {
+      const p = findPane(layout.root, paneId);
+      if (p === null || p.tabs[p.active] === undefined) return Promise.resolve(false);
+      return xw.copyTabToWindow(paneId, p.active);
+    });
     setSameFileOpener(openSess);
     setChatLinkContext(linkContext);
+    // An agent named in a message: shown where it is already open, else
+    // beside the chat that names it (the one open-beside rule), so the
+    // message being read stays on screen.
+    setAgentOpener((id, fromPane) => {
+      // A chip pressed in a pane focused that pane: with no pane named, it
+      // is the one to open beside.
+      const from = fromPane ?? layout.focusedPaneId;
+      if (sessionPaneId(layout, id) === null) layout = focusBeside(layout, from);
+      openSess(id);
+    });
     setReferenceHandler(referenceSelection);
     setCommitReferenceHandler(referenceCommitNow);
     setGitOpener((tab) => openGitFromPane(layout.focusedPaneId, tab, false));
@@ -1326,6 +1428,7 @@
       onTimeline: onTimelineNudge,
       onComms: onCommsNudge,
       onAgentPlugins: onAgentPluginsChanged,
+      onPlugins: onPluginsChanged,
       onUpdate: (status) => {
         updateState.daemon = status;
       },
@@ -1352,6 +1455,7 @@
         });
       },
       onBrowserOpen: onAgentBrowserOpen,
+      onPluginReveal,
       onBrowserRequest: (req) => void agentBrowser.handle(req),
       // RTT reset + comms refetch on recovery, then eventsUp, then the
       // dead-link save retry (net/connection.svelte.ts). A drop also ends
@@ -1462,10 +1566,13 @@
       setUploadPathInserter(null);
       setPathOpener(null);
       setFileHandleHost(null);
+      setDeckSlideLoader(null);
       setViewOpener(null);
+      setWindowCopier(null);
       setSameFileOpener(null);
       recentsRail.dispose();
       setChatLinkContext(null);
+      setAgentOpener(null);
       detachAgentBrowser();
       events.close();
       pool.disposePool();
@@ -1629,6 +1736,28 @@
         ? composeAgentPathReference(kind === "dir" ? `${rel}/` : rel)
         : composeShellPathReference(path, s.cwd_current ?? s.cwd);
     typeIntoSession(sessionId, text, image);
+  }
+
+  /** Panes a drag of the agent `tab` is referenced in (`agentRefPanes`):
+   *  undefined for any other payload. */
+  function agentRefTargetsFor(tab: Tab): ReadonlySet<string> | undefined {
+    if (tab.surface !== "terminal") return undefined;
+    const shown = panes(layout.root).flatMap((p) => {
+      const active = p.tabs[p.active];
+      return active !== undefined && active.surface === "terminal" ? [{ paneId: p.id, sessionId: active.sessionId }] : [];
+    });
+    return agentRefPanes(tab.sessionId, shown, get(mentionableAgents));
+  }
+
+  /** An agent dropped on another agent's reference band: its `@agent:` id is
+   *  typed there, never sent. Neither pane is rearranged. */
+  function referenceAgentDrop(paneId: string, agentId: string): void {
+    const p = findPane(layout.root, paneId);
+    const active = p?.tabs[p.active];
+    if (active === undefined || active.surface !== "terminal" || active.sessionId === agentId) return;
+    const target = sessionsById.get(active.sessionId);
+    if (target === undefined || target.kind !== "agent" || !target.alive) return;
+    typeIntoSession(target.id, `${agentReference(agentId)} `);
   }
 
   /** Where a file shown on a surface is referenced from its right-click
@@ -1912,6 +2041,26 @@
   }
 
   /**
+   * A plugin opens one of its views (or a file it claims) beside an agent
+   * session (`reveal`): placed like an agent-opened browser pane, focus —
+   * layout and DOM — untouched, and only by a window on the plugin's
+   * workspace. Its args reach the view's `render` (a locus to show).
+   */
+  function onPluginReveal(r: PluginReveal): void {
+    if (!layoutReady || activeWsId !== r.workspaceId) return;
+    const view = { layout, workspaceId: activeWsId, visible: document.visibilityState === "visible" };
+    if (!shouldActOnAgentBrowserOpen(r, view)) return;
+    const root = workspace?.root ?? null;
+    if (r.file !== null && root === null) return;
+    setViewArgs(r.workspaceId, r.plugin, r.view, r.file, r.args);
+    const tab: Tab =
+      r.file !== null
+        ? { surface: "file", path: `${root!.replace(/\/+$/, "")}/${r.file}` }
+        : { surface: "plugin", plugin: r.plugin, view: r.view };
+    layout = placeReveal(layout, r.sessionId, tab);
+  }
+
+  /**
    * The agent browser's hand-over (`browser_show`): the agent's own page,
    * live in this window off-screen, opens as a tab that adopts its view —
    * placed like an agent-opened pane, focus untouched — and is shared with
@@ -2112,7 +2261,47 @@
   /** Knowledge's "Ask an agent": the drafted request lands in the agent the
    *  user works with, surfaced beside Knowledge when it isn't open. Never
    *  sends — the user reads the draft first. */
-  function askAgentFrom(paneId: string, text: string): string | null {
+  /**
+   * A page's message for an agent (`shared/pageMessage.ts`); `send` only
+   * when its host saw the person's fresh press in it. A page in a chat's own
+   * answer, written while that chat ran, sends to that chat over its live
+   * socket (the composer's path; a closed socket turns it into a draft
+   * there, never a lost click); an older file there only drafts. Any other
+   * page drafts into the agent the person works with.
+   */
+  function onPageMessage(m: PageMessage): "sent" | "drafted" | "none" {
+    const text = pageMessageText(m);
+    // A picture (a page's `reference`): always a draft, with the picture.
+    if (m.image !== undefined && m.image !== null) {
+      const target = m.chat ?? refTargetSession?.id ?? null;
+      if (target === null) return "none";
+      void imageToAttachment(m.image).then((image) => {
+        const attachment = image === null ? undefined : { ...image, label: m.title || "page" };
+        if (m.chat !== null) insertIntoComposer(m.chat, text, "block", undefined, attachment);
+        else askAgentFrom(layout.focusedPaneId, text, attachment);
+      });
+      return "drafted";
+    }
+    if (m.chat !== null) {
+      const entry = chatPool.pool.get(m.chat);
+      const started = sessionsById.get(m.chat)?.created_at;
+      const own = started !== undefined && writtenDuringChat(m.writtenAtMs, started * 1000);
+      if (m.send && own && entry !== undefined) {
+        // `origin: "page"`: the daemon journals it as a page's send, which
+        // the transcript shows as the user's words with the page as a tag.
+        if (entry.socket.send({ type: "send", blocks: [{ type: "text", text }], origin: "page" })) {
+          followToBottom(m.chat);
+          return "sent";
+        }
+        entry.store.notice("not connected — the page's message is in the input instead", "error");
+      }
+      insertIntoComposer(m.chat, text, "block");
+      return "drafted";
+    }
+    return askAgentFrom(layout.focusedPaneId, text) !== null ? "drafted" : "none";
+  }
+
+  function askAgentFrom(paneId: string, text: string, image?: ImageAttachment): string | null {
     const target = refTargetSession;
     if (target === null) return null;
     if (sessionPaneId(layout, target.id) === null) {
@@ -2122,7 +2311,7 @@
     if (target.ui === "chat") {
       const loc = paneForTab(layout.root, { surface: "terminal", sessionId: target.id });
       if (loc !== null) layout = activateTab(layout, loc.paneId, loc.index);
-      insertIntoComposer(target.id, text, "block");
+      insertIntoComposer(target.id, text, "block", undefined, image);
     } else {
       // A terminal input submits on a newline: the draft goes in as one line.
       typeIntoSession(target.id, text.replace(/\s*\n\s*/g, " "));
@@ -4592,17 +4781,54 @@
           </button>
         {/if}
 
+        <!-- A plugin's own row (`[[views]] rail`): only while it is on here,
+             in its icon, opening or focusing its tab. -->
+        {#each pluginRail as r (`${r.plugin}\n${r.view}`)}
+          <button
+            class="row dash-row"
+            class:dash-active={pluginTabOpen === `${r.plugin}\n${r.view}`}
+            title={r.title}
+            onclick={() => openPluginViewSurface(r.plugin, r.view)}
+          >
+            {#if r.icon !== null}
+              <svg
+                class="dash-glyph"
+                viewBox="0 0 24 24"
+                width="12"
+                height="12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                {#each r.icon as d, n (n)}<path {d} />{/each}
+              </svg>
+            {:else}
+              <ExtensionsGlyph class="dash-glyph" />
+            {/if}
+            <span class="dash-label">{r.title}</span>
+          </button>
+        {/each}
+
         <!-- Extensions (Plugins · Skills): always a row — it is where a
              plugin gets installed in the first place. -->
         <button
           class="row dash-row"
           class:dash-active={pluginsOpen}
-          title="extensions — install plugins, and see every skill your agents can use"
+          title={extTitle("extensions — install plugins, and see every skill your agents can use")}
+          aria-label={extTitle("extensions")}
           onclick={openPluginsSurface}
         >
           <!-- The Extensions tab's own glyph (plugins/glyph.ts): one glyph per surface. -->
           <ExtensionsGlyph class="dash-glyph" />
           <span class="dash-label">extensions</span>
+          {#if extUpdates > 0}
+            <!-- An update could be taken: a faint dot, quieter than unread,
+                 never a count (that is in the title). -->
+            <span class="update-dot" aria-hidden="true"></span>
+          {/if}
         </button>
 
         <!-- Terminals first (there are few), agents below (there are many);
@@ -5954,7 +6180,7 @@
   .row.agent-row {
     box-sizing: border-box;
     flex-shrink: 0;
-    height: calc(var(--text-sm) * 1.3 + 12px);
+    height: calc(var(--text-md) * 1.3 + 13px);
   }
 
   /* The dashboard home row: fixed above the session sections, quiet until
@@ -5981,11 +6207,10 @@
     display: block;
   }
   .dash-label {
-    /* Match the session rows' name type (mono, text-sm) — the dashboard row
-       sits in the same list and must read as one of them, not a stray
-       proportional label. */
-    font-family: var(--mono);
-    font-size: var(--text-sm);
+    /* Match the session rows' name type — the dashboard row sits in the
+       same list and must read as one of them. */
+    font-family: var(--name-font);
+    font-size: var(--text-md);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -6067,8 +6292,8 @@
     border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
     border-radius: 4px;
     background: var(--overlay-bg);
-    font-family: var(--mono);
-    font-size: var(--text-sm);
+    font-family: var(--name-font);
+    font-size: var(--text-md);
     color: var(--fg);
     outline: none;
   }
@@ -6079,8 +6304,8 @@
     white-space: nowrap;
     flex: 1;
     min-width: 0;
-    font-family: var(--mono);
-    font-size: var(--text-sm);
+    font-family: var(--name-font);
+    font-size: var(--text-md);
   }
   /* A branch shares the name's line without taking its full width. */
   .wt-mark {
@@ -6204,6 +6429,22 @@
     opacity: 0;
   }
 
+  /* The Extensions row's "an update could be taken": the unread dot's slot,
+     smaller and in a muted tone — a mark, never a tick or a count. It stays
+     on hover (the row has no close button to yield to). */
+  .update-dot {
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--muted) 55%, transparent);
+    pointer-events: none;
+    animation: unread-in 0.28s ease-out;
+  }
+
   .chip-unread {
     flex: none;
     width: 5px;
@@ -6282,7 +6523,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: var(--mono);
+    font-family: var(--name-font);
     font-size: var(--text-xs);
     color: var(--muted);
   }
@@ -6414,14 +6655,15 @@
     color: var(--err);
   }
 
-  /* Rail section headers: terminals above, agents below. */
+  /* Rail section headers: terminals above, agents below. Quiet lowercase
+     labels in the rail's own voice (dashboard, + terminal, local) — a
+     tracked capital would be the loudest type in the column. */
   .rail-sec {
     flex: none;
-    padding: 4px 8px 3px;
+    padding: 4px 8px 4px;
     font-size: var(--text-xs);
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    font-weight: 500;
+    letter-spacing: 0.01em;
     color: var(--muted);
     user-select: none;
   }
@@ -6460,9 +6702,8 @@
     justify-content: space-between;
     padding: 4px 8px;
     font-size: var(--text-xs);
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    font-weight: 500;
+    letter-spacing: 0.01em;
     color: var(--muted);
     user-select: none;
   }
@@ -6518,8 +6759,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: var(--mono);
-    font-size: var(--text-sm);
+    font-family: var(--name-font);
+    font-size: var(--text-md);
     color: var(--muted);
     transition: color 0.12s ease;
   }
@@ -6681,9 +6922,8 @@
     padding: 4px 16px;
     font: inherit;
     font-size: var(--text-xs);
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    font-weight: 500;
+    letter-spacing: 0.01em;
     color: var(--muted);
     cursor: pointer;
     user-select: none;

@@ -983,6 +983,14 @@ pub(crate) fn claude_user_statusline(settings_path: &Path) -> Option<serde_json:
         .cloned()
 }
 
+/// The user's own agy `statusLine`, from agy's settings file
+/// (`~/.gemini/antigravity-cli/settings.json`, where agy keeps its
+/// `trustedWorkspaces`). A session's `--settings` statusLine replaces it,
+/// so the wrapper runs it in turn (`agents::write_agy_settings`). Blocking.
+pub(crate) fn agy_user_statusline(settings: &Path) -> Option<serde_json::Value> {
+    claude_user_statusline(settings)
+}
+
 /// The statusLine claude itself would resolve for a session at
 /// `workspace_root` — highest-precedence first across the levels our
 /// injected `--settings` outranks: project-local, project, then user. The
@@ -1430,7 +1438,7 @@ mod tests {
     }
 
     fn test_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-runtimes-{label}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

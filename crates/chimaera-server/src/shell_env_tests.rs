@@ -281,7 +281,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-shell-env-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()

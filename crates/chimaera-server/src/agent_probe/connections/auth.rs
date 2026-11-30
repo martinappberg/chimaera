@@ -270,7 +270,8 @@ fn authorization_url(text: &str) -> Option<String> {
 
 async fn verify(state: &Arc<AppState>, attempt: &Attempt, root: &Path) -> bool {
     state.probes.invalidate();
-    let report = probe(state, &attempt.workspace, root, attempt.kind).await;
+    let land = crate::agent_probe::answers::Lander::unkept(state);
+    let report = probe(state, &attempt.workspace, root, attempt.kind, &land).await;
     let name = attempt.snapshot().name;
     report["connections"].as_array().is_some_and(|rows| {
         rows.iter().any(|r| {
@@ -290,7 +291,8 @@ async fn run(
 ) {
     let work = async {
         state.probes.invalidate();
-        let report = probe(&state, &attempt.workspace, &root, attempt.kind).await;
+        let land = crate::agent_probe::answers::Lander::unkept(&state);
+        let report = probe(&state, &attempt.workspace, &root, attempt.kind, &land).await;
         let name = attempt.snapshot().name;
         let matches: Vec<&Value> = report["connections"]
             .as_array()

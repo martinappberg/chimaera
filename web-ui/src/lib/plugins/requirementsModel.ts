@@ -13,9 +13,14 @@
  *    (a recommendation, being optional, says nothing);
  *  - each agent's row is its state in words and at most one action:
  *    "installed 0.7.2" · "not installed" [Install] · "2 hooks not trusted"
- *    [Review] · "installed, disabled".
+ *    [Review] · "installed, disabled" · "installed 0.1.0 · 0.2.1 available"
+ *    [Update];
+ *  - Update is offered only when the agent's own version and the version the
+ *    plugin names (`wanted`) both read as dotted numbers and the agent's is
+ *    lower (`versionBehind`): anything unreadable offers nothing. Untrusted
+ *    hooks come first (Review); a disabled copy offers nothing.
  */
-import type { AgentHook, AgentPlugins, PluginRequirement } from "./store";
+import type { AgentHook, AgentPlugins, AgentPluginsEntry, PluginRequirement } from "./store";
 
 /** The agents report's fetch state, as PluginsView tracks it. */
 export type AgentsState = "idle" | "loading" | "ok" | "unavailable" | "error";
@@ -27,9 +32,9 @@ export type RowStatus = "installed" | "disabled" | "missing" | "unknown";
 
 export type Tone = "good" | "warn" | "neutral";
 
-/** The one thing a row offers: the agent's own install, or reviewing the
- *  codex hooks that wait for the user's trust. */
-export type RowAction = "install" | "review" | null;
+/** The one thing a row offers: the agent's own install or update, or
+ *  reviewing the codex hooks that wait for the user's trust. */
+export type RowAction = "install" | "update" | "review" | null;
 
 export interface RequirementRow {
   kind: RowKind;
@@ -45,6 +50,8 @@ export interface RequirementRow {
   /** What the agent reports for its installed copy. */
   version: string | null;
   scope: string | null;
+  /** The version the plugin names for this agent's plugin (null: none). */
+  wanted: string | null;
   /** The card's words for this agent's state ("installed 0.7.2"). */
   state: string;
   tone: Tone;
@@ -64,12 +71,6 @@ export interface RequirementsModel {
    *  the requirement no agent on this host can meet. */
   notice: string | null;
   rows: RequirementRow[];
-}
-
-/** Installation presence is independent of enablement, and belongs to the
- *  requested add-on: a different plugin for the same agent cannot complete it. */
-export function installationDetected(rows: RequirementRow[], agent: string, id: string): boolean {
-  return rows.some((r) => r.agent === agent && r.id === id && (r.status === "installed" || r.status === "disabled"));
 }
 
 /** Setup needs an enabled add-on and all mandatory add-ons for that agent.
@@ -95,6 +96,45 @@ export interface RequirementsInput {
 }
 
 export const CHECKING = "asking the agents…";
+
+/** `1.2.3` → [1, 2, 3]; a leading `v` and a `-pre` / `+build` tail are
+ *  not read (null), nor is anything else that isn't dotted numbers. */
+function dotted(v: string): number[] | null {
+  if (!/^\d+(\.\d+){0,3}$/.test(v.trim())) return null;
+  const parts = v.trim().split(".").map(Number);
+  return parts.every(Number.isSafeInteger) ? parts : null;
+}
+
+/** Whether the agent's `installed` version is lower than `wanted`. The one
+ *  version comparison the client makes, over two values the daemon reported:
+ *  anything it can't read is "not behind", so nothing is offered on a guess. */
+export function versionBehind(installed: string, wanted: string): boolean {
+  const a = dotted(installed);
+  const b = dotted(wanted);
+  if (a === null || b === null) return false;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
+/** What went wrong asking an agent installed here, or null. An agent that
+ *  isn't on this host answers `{available: false, error: …}` (and codex's
+ *  section can carry `error: null`): neither is a problem to show. */
+export function agentProblem(a: AgentPluginsEntry): string | null {
+  return a.available && typeof a.error === "string" && a.error.trim() !== "" ? a.error : null;
+}
+
+/** Whether Agent plugins lists a group for this agent: installed here, and
+ *  with something to list, manage or report. An agent still answering holds
+ *  its place — not Cursor, whose CLI lists no plugins. */
+export function showsAgentGroup(a: AgentPluginsEntry): boolean {
+  if (!a.available) return false;
+  if (a.pending) return a.agent !== "cursor";
+  return agentProblem(a) !== null || a.plugins.length > 0 || a.actions === undefined || a.actions.length > 0;
+}
 
 /** The id's part before `@` (how the agents list a marketplace plugin). */
 export function baseId(id: string): string {
@@ -130,6 +170,7 @@ function blankRow(kind: RowKind, r: PluginRequirement): RequirementRow {
     status: "unknown",
     version: null,
     scope: null,
+    wanted: r.version ?? null,
     state: "",
     tone: "neutral",
     action: null,
@@ -166,7 +207,10 @@ export function requirementsModel(input: RequirementsInput): RequirementsModel {
   function row(kind: RowKind, r: PluginRequirement): RequirementRow | null {
     const entry = here(r.agent);
     if (entry === null) return null;
-    if (entry.error) return { ...blankRow(kind, r), state: "Couldn't check this agent", tone: "warn" };
+    // Still answering (a partial report): neither installed nor missing yet,
+    // so nothing is offered until its answer lands.
+    if (entry.pending) return { ...blankRow(kind, r), state: `asking ${r.agent}…` };
+    if (agentProblem(entry) !== null) return { ...blankRow(kind, r), state: "Couldn't check this agent", tone: "warn" };
 
     const base = baseId(r.id);
     const candidateIds = new Set([
@@ -218,6 +262,9 @@ export function requirementsModel(input: RequirementsInput): RequirementsModel {
       out.state = `${n} hook${n === 1 ? "" : "s"} not trusted`;
       out.tone = "warn";
       out.action = "review";
+    } else if (out.version !== null && out.wanted !== null && versionBehind(out.version, out.wanted)) {
+      out.state = `installed ${out.version} · ${out.wanted} available`;
+      out.action = "update";
     } else {
       out.state = out.version !== null ? `installed ${out.version}` : "installed";
       out.tone = "good";
@@ -320,6 +367,9 @@ function fallbackSummary(kind: RowKind, p: BlockInput): string {
 export function sheetText(row: RequirementRow, knowledge: string | null | undefined): string {
   const v = row.version !== null ? ` ${row.version}` : "";
   if (row.identityAmbiguous) return `${row.agent}'s ${row.id}: ${row.state}`;
+  if (row.status === "installed" && row.action === "update") {
+    return `${row.agent} has ${row.name}${v} (${row.wanted} available)`;
+  }
   if (row.status === "installed") return `${row.agent} has ${row.name}${v} ✓`;
   if (row.status === "disabled") return `${row.agent} has ${row.name}${v}, but it is disabled`;
   if (row.kind === "requires") {

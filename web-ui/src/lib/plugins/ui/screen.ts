@@ -20,7 +20,7 @@ export const KNOWN_NODES: ReadonlySet<string> = new Set([
   "text", "heading", "markdown", "code", "keyvalue", "badge", "status", "icon", "progress", "empty", "callout",
   "list", "table", "file", "link", "image", "slides",
   "button", "toggle", "select", "segmented", "textfield", "form",
-  "editor", "pdf", "diagnostics", "diff", "log",
+  "editor", "pdf", "diagnostics", "diff", "log", "web",
 ]);
 
 /** Actions the client carries out itself; a plugin names them on a button. */
@@ -34,6 +34,8 @@ export interface ScreenCtx {
   wsRoot: string | null;
   plugin: string;
   view: string;
+  /** A file view's file (workspace-relative); null for any other view. */
+  file: string | null;
   /** Run a node's action (the plugin's, or a built-in one). */
   act(action: string, payload: unknown, extra?: { form?: Record<string, unknown>; value?: unknown }): Promise<void>;
   /** A workspace path or `output:<path>`, made absolute. */

@@ -15,9 +15,12 @@
 //!   (`BackgroundTool {for_message}`, the CLI's Ctrl-B): the Agent call
 //!   returns, PostToolUse fires on the main thread, and the message rides it
 //!   (PROTOCOL.md Pass 44).
-//! - codex chat: `SendIfRunning` — steered into the running turn, settled
-//!   `Dropped` (back in the inbox) when it misses. A steer ends the parent's
-//!   collab `wait` at once (Pass 44); a running command keeps it until then.
+//! - a chat whose driver takes `SendIfRunning` (codex; Antigravity's
+//!   `agy acp`, PROTOCOL.md Pass 62): steered into the running turn, settled
+//!   `Dropped` (back in the inbox) when it misses. A codex steer ends the
+//!   parent's collab `wait` at once (Pass 44); a running command keeps it
+//!   until then. agy refuses a steer while an approval or question is open,
+//!   which settles it `Dropped` too.
 //! - codex (and other hook-less) terminals: the inbox only (`read_messages`).
 //!
 //! An idle chat reader is woken — a real, billed turn — only as the user's
@@ -693,6 +696,9 @@ pub(crate) struct Reader {
     /// `agents.communication.freeSubagents`: a message may move this claude
     /// chat's foreground subagent to the background.
     pub(crate) free_subagents: bool,
+    /// A chat whose driver takes `SendIfRunning` into its running turn
+    /// (`ChatInfo::steers_running`): a message is steered in mid-turn.
+    pub(crate) steers: bool,
 }
 
 /// What a busy reader's next step waits on, as the message's fate turns on it.
@@ -789,7 +795,7 @@ impl Reader {
 
     /// Where a message to it goes while it works / while idle, in words.
     fn reach(&self, policy: WakePolicy, mastermind_auto: bool) -> &'static str {
-        if self.busy && (self.claude() || (self.chat && self.agent == "codex")) {
+        if self.busy && (self.claude() || (self.chat && self.steers)) {
             return match self.blocked() {
                 Blocked::SubagentPassable if self.claude() => {
                     "a message moves its subagent to the background and reaches it now"
@@ -803,7 +809,7 @@ impl Reader {
         }
         match (self.chat, self.claude(), self.busy) {
             (_, true, true) => "reads messages at its next step",
-            (true, false, true) if self.agent == "codex" => "reads messages at its next step",
+            (true, false, true) if self.steers => "reads messages at its next step",
             (true, false, true) => "messages wait until its current turn finishes",
             (false, true, false) => "sees messages with the user's next prompt there",
             (false, false, _) if self.agent == "codex" => {
@@ -869,6 +875,7 @@ pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
                 None
             },
             free_subagents: free_subagents(state),
+            steers: info.steers_running,
         });
     }
     let info = state.sessions.get(sid)?;
@@ -890,6 +897,7 @@ pub(crate) fn reader(state: &AppState, sid: &str) -> Option<Reader> {
         created_ms: info.created_at.saturating_mul(1000),
         wait: hook_wait.filter(|_| busy),
         free_subagents: false,
+        steers: false,
     })
 }
 
@@ -1105,6 +1113,16 @@ pub(crate) fn naming_text(text: &str, origin: Option<&str>) -> Option<String> {
             let body = body.trim();
             (!body.is_empty()).then(|| body.to_string())
         }
+        // A page's send: the user's words, without the page's lead
+        // (`[from the page “…”] `, the web UI's `pageMessageText`).
+        Some(chimaera_agent::model::ORIGIN_PAGE) => {
+            let body = text
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once("] ").map(|(_, body)| body))
+                .unwrap_or(text)
+                .trim();
+            (!body.is_empty()).then(|| body.to_string())
+        }
         _ => Some(text.to_string()),
     }
 }
@@ -1116,9 +1134,28 @@ enum Addressee {
     Everyone,
 }
 
+/// The id (or name) inside an `@agent:` mention, or `raw` when it is not
+/// one. The user references another agent in a message as `@agent:<id>`
+/// (the chat composer writes it from a pick or a drop), and a model handed
+/// that text passes it to a tool as it stands, so `to` and `agent` take the
+/// mention form too: the prefix, and quotes around a name, come off here.
+pub(crate) fn mention_target(raw: &str) -> &str {
+    let raw = raw.trim();
+    let Some(rest) = raw.strip_prefix("@agent:") else {
+        return raw;
+    };
+    let rest = rest.trim();
+    for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\'', '\'')] {
+        if let Some(inner) = rest.strip_prefix(open).and_then(|r| r.strip_suffix(close)) {
+            return inner.trim();
+        }
+    }
+    rest
+}
+
 /// `to` → who, within the sender's workspace. Model-facing errors.
 fn resolve(state: &AppState, from: &Reader, to: &str) -> Result<Addressee, String> {
-    let to = to.trim();
+    let to = mention_target(to);
     if to.eq_ignore_ascii_case("everyone") || to == "*" {
         return Ok(Addressee::Everyone);
     }
@@ -1257,7 +1294,7 @@ fn plan_for(
             }
         }
         (_, true, true) => Plan::Carrier,
-        (true, false, true) if reader.agent == "codex" => Plan::Steer,
+        (true, false, true) if reader.steers => Plan::Steer,
         (true, false, true) => Plan::Inbox("its current turn is still running"),
         (false, true, false) => Plan::Carrier,
         (false, false, _) => Plan::Inbox("a terminal without hooks"),
@@ -2221,6 +2258,7 @@ fn reader_or_ghost(state: &AppState, sid: &str, ws: &str, note: &timeline::Note)
         created_ms: 0,
         wait: None,
         free_subagents: false,
+        steers: false,
     })
 }
 
@@ -2261,7 +2299,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "description": "The agent's id (from workspace_agents)",
+                        "description": "The agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote)",
                     },
                     "lines": {
                         "type": "integer",
@@ -2285,7 +2323,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "An agent's id (from workspace_agents), \"mastermind\", or \"everyone\"",
+                        "description": "An agent's id (from workspace_agents, or the ID of an @agent:ID the user wrote), \"mastermind\", or \"everyone\"",
                     },
                     "text": {
                         "type": "string",
@@ -2327,7 +2365,9 @@ pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool
     let mut out = format!(
         "\n\nAgent communication: other agents may be working in this workspace — the agent \
          sessions the user started (Claude, Codex, Antigravity, Grok, Cursor; chat or \
-         terminal){}. You are session {sid}. workspace_agents shows who is \
+         terminal){}. You are session {sid}. @agent:ID names an agent by its id: the \
+         user may write it, and you may when you name one to the user (it shows as that \
+         agent). workspace_agents shows who is \
          here and what each is doing; read_agent reads one's recent work (it costs them \
          nothing, so try it before asking). message_agent sends one of them (by id, \
          \"mastermind\", or \"everyone\") a short message: a finding it needs, a blocker, a \
@@ -3010,6 +3050,22 @@ pub(crate) async fn append_plugin_note(
 mod tests {
     use super::*;
 
+    /// A tool takes the user's `@agent:` mention as it was written.
+    #[test]
+    fn a_mention_names_its_target() {
+        assert_eq!(mention_target("s-1234abcd"), "s-1234abcd");
+        assert_eq!(mention_target(" @agent:s-1234abcd "), "s-1234abcd");
+        assert_eq!(mention_target("@agent:\"data loader\""), "data loader");
+        assert_eq!(
+            mention_target("@agent:\u{201c}data loader\u{201d}"),
+            "data loader"
+        );
+        assert_eq!(mention_target("@agent:'analyst'"), "analyst");
+        // Not a mention: the other addressees and names are left alone.
+        assert_eq!(mention_target("mastermind"), "mastermind");
+        assert_eq!(mention_target("@term:zsh"), "@term:zsh");
+    }
+
     fn reader(sid: &str) -> Reader {
         Reader {
             sid: sid.into(),
@@ -3023,6 +3079,7 @@ mod tests {
             created_ms: 0,
             wait: None,
             free_subagents: true,
+            steers: false,
         }
     }
 
@@ -3288,6 +3345,36 @@ mod tests {
         }
     }
 
+    /// `agy acp` takes a prompt into its running turn and says so with
+    /// `send_if_running` (PROTOCOL.md Pass 62): a busy chat that steers gets
+    /// the message mid-turn, whatever the agent is called.
+    #[test]
+    fn a_busy_chat_that_steers_reads_messages_at_its_next_step() {
+        let mut st = CommsState::default();
+        let from = reader("s-from");
+        let mut to = reader("s-to");
+        to.agent = "agy".into();
+        to.busy = true;
+        to.steers = true;
+        assert_eq!(
+            plan_for(
+                &mut st,
+                WakePolicy::Never,
+                &from,
+                &to,
+                false,
+                false,
+                false,
+                None
+            ),
+            Plan::Steer
+        );
+        assert_eq!(
+            to.reach(WakePolicy::Never, false),
+            "reads messages at its next step"
+        );
+    }
+
     #[test]
     fn plans_follow_surface_state_and_policy() {
         let mut st = CommsState::default();
@@ -3299,6 +3386,7 @@ mod tests {
         to.busy = true;
         assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Carrier);
         to.agent = "codex".into();
+        to.steers = true;
         assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Steer);
         to.chat = false;
         assert!(matches!(
@@ -3450,6 +3538,7 @@ mod tests {
         // A codex chat's steer ends its collab wait; a command keeps it.
         let mut codex = to.clone();
         codex.agent = "codex".into();
+        codex.steers = true;
         assert_eq!(plan(&mut st, &codex, false), Plan::Steer);
         assert_eq!(codex.blocked(), Blocked::SubagentPassable);
         codex.wait = Some(waiting(WaitKind::Command, "cmd"));
@@ -3481,5 +3570,15 @@ mod tests {
             Some("Write the tests first.")
         );
         assert_eq!(naming_text("fix it", None).as_deref(), Some("fix it"));
+        // A page's send names the chat by the user's words, not the lead.
+        assert_eq!(
+            naming_text(
+                "[from the page “TP53 variants”] Tell me about chr17:7671909",
+                Some("page")
+            )
+            .as_deref(),
+            Some("Tell me about chr17:7671909")
+        );
+        assert_eq!(naming_text("[from a page] ", Some("page")), None);
     }
 }

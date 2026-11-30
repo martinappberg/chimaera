@@ -2,6 +2,8 @@
 
 > **Dated design record.** The platform shipped in PR #225. Use [extensions](../features/plugins.md) and the [extension guide](../agent-guides/plugins.md) for the current interface; the phase statuses and code map below preserve earlier implementation snapshots.
 
+> **Later (2026-11-29, API 0.6).** §8's tools grew a second kind the plan did not have: a data tool (`kind = "data"`) whose `[[tools.packs]]` are platform-independent archives the plugin only reads, through `tool-read`, never runs. Each pack is its own capability atom (`data`, carrying its sha256) and, like every download, makes the plugin privileged; what would have to hold for a data download to be sandboxed instead is written above `PRIVILEGED_KINDS` in `capabilities.rs`. See [the feature page](../features/plugins.md) and [the guide](../agent-guides/plugins.md#data-packs-files-your-plugin-only-reads-api-06).
+
 Snapshot status (2026-09-29): **P6 (trust) was built**
 ([the feature page](../features/plugins.md#trust-what-a-plugin-can-do-and-who-approved-it));
 P7 onward was still planned at that snapshot. The design grows the WASM
@@ -23,6 +25,11 @@ artifact attestations and Sigstore handle the same problems ([prior art](#prior-
 2. **Plugins draw screens in the Chimaera format.** A screen is data that core renders
    with Chimaera's own components and styles, so plugins look like Chimaera. There is
    no plugin HTML, script or stylesheet anywhere.
+   *Amended 2026-11-26 (maintainer):* screens stay data, but one node, `web`, may
+   be a page from the plugin's own bundle, sandboxed and bridged, for drawing
+   areas such as genome tracks, molecules and maps that existing JavaScript
+   libraries draw. Shipped 2026-11-27 (API 0.3, [web views](../features/web-views.md)); why and how:
+   [plugin web views](rich-views-plan.md#the-amendment-to-platform-decision-2).
 3. **Plugins may run programs, and install the side programs they need**, through
    the host, declared in the manifest, bounded by the host.
 4. **Verified plugins install freely. Anything else needs the user's explicit trust**
@@ -106,12 +113,15 @@ asked for the platform to be built, starting with the trust phase (P6).
 | File kinds and file actions | `[[files]]`, `[[actions]]` | how a file opens; its toolbar and menu | sandboxed |
 | Data surfaces | `provides.surfaces` | editor marks, problems lists, a file's output, jumps | sandboxed |
 | Settings | `[[settings]]` | Settings → Plugins, and the card | sandboxed |
+| Changing documents (0.5) | `[access] writes = ["*.pptx"]` | the card's Changes line; each write in the activity log; an optional status line above the file (`status/1`) | sandboxed |
 | An output folder | implied by `[[programs]]` or `[[files]]` | build output outside the repository | sandboxed |
 | Programs | `[[programs]]` | the card's Runs line; the activity log | **privileged** |
 | Side programs | `[[tools]]` | the card's Downloads line; the Tools section | **privileged** |
 
 What stays out: network access from the component itself, writes into the workspace
-without a user's click, reads outside the workspace (other than the plugin's own
+without a user's click (apart from `package-write` on the document patterns a 0.5 manifest
+declares in `[access] writes`: macro-free Office packages only, hash-checked against the
+version the plugin read, logged, and a line on the card), reads outside the workspace (other than the plugin's own
 output and tools), and plugin code in the UI. Each is a
 [non-goal](#out-of-scope) or a later plan.
 
@@ -128,6 +138,7 @@ api = "0.2"
 files = "read"                    # "read" | "none"   (workspace files)
 timeline = "notes"                # "none" | "read" | "notes" (read + post notes)
 sessions = "read"                 # "none" | "read"
+# writes = ["*.pptx"]             # 0.5: the documents it may change through package-write (closed list: the PowerPoint kinds)
 
 [[programs]]                      # privileged: the only programs it can run
 name = "latexmk"
@@ -213,18 +224,67 @@ The platform's rule:
 - **A sandboxed plugin** keeps today's behaviour: verified at the pinned version, and
   an update from its own repository keeps the badge **when its capability digest is
   unchanged**. A digest that grows asks the user ([below](#an-update-that-asks-for-more)).
-- **A privileged plugin** is verified only at a version the lock pins. Its updates
+- **A privileged plugin** is verified only at a version the lock pins or has pinned
+  (below), byte for byte. Its updates
   reach users through the lock: the plugin's release, then a lock bump, then a
   chimaera release. A user can still install a newer release early, through the trust
   prompt, as an unverified version.
-- **Lock bumps** (the `plugin-lock` workflow): auto-merge only when the tier is
-  sandboxed and the digest is unchanged. Any privileged bump, and any digest change,
-  opens the pull request without auto-merge and with a label asking for review.
-- **Provenance** for privileged plugins: the plugin repository's release workflow
-  attests that `plugin.wasm` was built from the tagged source (`actions/attest`, which
-  takes the release's existing `SHA256SUMS` as its subjects), and the lock check runs
-  `gh attestation verify` pinned to that repository and its release workflow before it
-  proposes the bump. Review then covers the code that actually ships. The daemon does
+- **"Verified" means the release the lock pins or has pinned, byte for byte.**
+  `plugins/plugins.history`, embedded like the lock, lists every release the lock pinned
+  before its current pins (id, version, both sha256s); the `plugin-lock` workflow appends
+  the pin each bump replaces, in the bump's own PR, and `scripts/plugin-history.mjs`
+  rebuilds it from the lock's history on main. A first-party copy whose version and both
+  files are one of these, from the lock's repository, intact, stays verified when a newer
+  chimaera pins a later version: the plugin keeps running, the card offers the pinned
+  version (no network check: the lock is embedded) and Update installs it, verified; Use
+  previous back to it, or installing it again, asks nothing. It never covers another
+  release with the same digest. The evidence is in the binary, not on the host: nothing a
+  host writes, loses or rewrites (a withdrawn trust, a corrupt `trust.json`, an older
+  daemon's rewrite) can make a build verified, and a past pin missing from the list only
+  costs the user one click on the trust prompt. Two rules for people who edit these files
+  by hand: a pin replaced by hand needs its `[[pinned]]` entry added in the same change
+  (the workflow only appends for its own bumps), and **taking a release out of the lock
+  does not un-verify it**. A release that was pinned and should no longer run needs an
+  entry in the revocation list ([the kill switch](#the-kill-switch)); deleting its history
+  entry only helps hosts that update chimaera, and a rebuild of the history from git puts
+  it back.
+- **Lock bumps** (the `plugin-lock` workflow): the bump writes the release's own tier
+  and digest, read by the daemon's own code (the `chimaera` CLI built from the checkout,
+  `chimaera plugin caps --against`; no second reader), and auto-merges only when the
+  pinned release reads as the lock records, the two `plugin.toml`s are identical except
+  for words (`plugins::same_behaviour`: version, name, summary, description, category,
+  `[adds]` and the two summaries are words; every other field is behaviour, `homepage`
+  included (a link on a verified card) — `Manifest`, `Requires` and `Recommends` by an
+  exhaustive destructure, the nested declarations compared whole through their derived
+  `Debug`, so a field added to one is compared automatically; unknown keys are refused), and, for a
+  privileged plugin, provenance verifies (below). Anything else opens the pull request without auto-merge, saying which
+  condition failed; CI checking the lock against the release is not an approval, so
+  such a PR still needs a person to read the code. A sandboxed plugin needs no
+  provenance: the sandbox bounds what its new code can do.
+- **Provenance** for privileged plugins (built): the plugin repository's release
+  workflow (`.github/workflows/release.yml`, a convention fixed in the chimaera
+  repository, never read from the release) signs one attestation whose subjects are
+  `plugin.wasm` and `plugin.toml`, the exact files it uploads and lists in `SHA256SUMS`
+  (`actions/attest`, in a publish job that checks them against the read-only build
+  job's hashes), and the lock bump requires both files in one attestation by the plugin
+  repository's release workflow, at the release's tag or on main, from the commit the
+  tag points to, which is on main: it resolves the tag to its commit through the GitHub
+  API, checks the commit is on main (the compare API), runs `gh attestation verify` on
+  the release's wasm pinned to that repository, that workflow at exactly one of the two
+  refs (`--cert-identity`, `--source-ref`) and that commit (`--source-digest`), then
+  checks gh's result again, the toml's digest included. Binding to the commit, not a
+  ref name, is what lets a release run by hand on main (how these plugins are released)
+  count. Its manifest must also be the pinned release's but for its words (every field,
+  not only the digest's atoms). A privileged release that meets
+  all this merges by itself. What the attestation proves is that the files were built by
+  the repository's release workflow from a commit on main; it does not prove anyone
+  reviewed that commit. With this rule, whoever can merge to a privileged plugin's main
+  and release it ships to users without a second look at the lock PR: the maintainer's
+  chosen trade. The repositories' rulesets keep a `v*` tag from being moved or deleted
+  and `main` from being force-pushed or deleted; creating a tag is not restricted, so the
+  script's checks are what stop a tag on a side commit. One that doesn't verify (no
+  attestation, the toml not in it, another workflow, ref or commit, a commit off main,
+  an unresolvable tag, a network error, gh missing) waits for a person. The daemon does
   not verify attestations itself: it trusts the lock, which pins the hashes, so the
   check runs once, in CI, where people can see it.
 - **Rebuildable.** A plugin repository's CI builds its component twice, in different
@@ -239,7 +299,12 @@ The platform's rule:
 - **Unverified** plugins (any other repository, a version past a privileged pin, a
   local build without a matching lock entry) install only through a **trust prompt**:
   the source, the version and its sha256, the tier, and the full **Can** list. For a
-  privileged plugin the user types the plugin's name to confirm. The record lands in
+  privileged plugin the user types the plugin's name to confirm — unless the release comes
+  from a curated plugin's own repository (the lock's id and repository, a version the lock
+  doesn't pin): the lock is the maintainers' approval of that plugin, so the prompt says it is
+  newer (or other) than the checked version and a click confirms. The normal flows — Install,
+  Update, Use previous, the workspace switch — never ask for a curated plugin at all; only a
+  release the user seeks out ahead of the pin does. The record lands in
   `~/.chimaera/plugins/trust.json` (small, capped, rewritten atomically):
   `{id, repo, version, caps, granted_ms}`.
 - **The CLI** asks the same question (`chimaera plugin add owner/repo` prints the list
@@ -249,7 +314,8 @@ The platform's rule:
 - **Admin policy.** A host setting, `plugins.allowUnverified` (default `true`), turns
   unverified installs off: the trust prompt is replaced by "This host only allows
   verified plugins". A machine-wide file, `/etc/chimaera/policy.json`, can set the
-  same key plus `allowPrivileged` (`all`, `verified` or `none`) and `blocked` (plugin
+  same key plus `allowPrivileged` (`all`, `verified` or `none`; `verified` therefore
+  admits a privileged build the lock pinned in the past, never one it didn't) and `blocked` (plugin
   ids), and wins over the user's settings. It can only tighten. A file that does not
   parse **fails closed**: unverified and privileged plugins are refused, and Settings
   says why (VS Code's extension policy is ignored when it has a syntax error; this one
@@ -267,7 +333,9 @@ would also: run `git`". **Allow** records the new trust and switches; **Skip thi
 version** keeps the previous build until a later release. Nothing stops working while
 the user decides. This is Firefox's model; Chrome installs such an update and disables
 the extension until the user agrees, which leaves them with nothing
-([prior art](#prior-art)). A digest that only shrinks is covered. When the running
+([prior art](#prior-art)). A digest that only shrinks is covered. A curated plugin is
+never offered such an update: its update is the pinned release, and a release ahead of the pin
+is offered only when it would install without asking. When the running
 build is itself blocked ([below](#the-kill-switch)), there is nothing to keep: the
 plugin stays off until the user allows the update or removes the plugin.
 
@@ -569,7 +637,9 @@ follow:
   64 KiB.
 - The UI reads output files through `/raw` tickets. **Save to workspace** is a host
   action the user clicks (a `button` with the built-in `save-to-workspace` action);
-  a plugin cannot write into the workspace on its own.
+  a plugin cannot write into the workspace on its own, except through 0.5's
+  `package-write` on the patterns its manifest declares in `[access] writes`
+  ([guide](../agent-guides/plugins.md#changing-a-document-package-reads-and-writes-api-05)).
 
 ## 8. Tools: side programs a plugin installs
 
@@ -945,7 +1015,8 @@ the redesign should build so that the two fit, decided here for both:
    snapshot out, 30 s, 4 MiB). A provider may stay on `api = "0.1"`. One that
    moves to `api = "0.2"` must declare `[access] files = "read"` (0.2 grants
    nothing unsaid), which changes its capability digest: its lock bump then
-   waits for a maintainer, who sets `caps` from `chimaera plugin caps`.
+   waits for a maintainer, who reviews the `tier` and `caps` the bump wrote (what
+   `chimaera plugin caps` prints) and the Can lines it adds.
 3. **Spans are one shape everywhere:** `{path, line, end_line}`,
    workspace-relative, 1-based, inclusive (as `diagnostics/1`). Core reads the
    slice through the ordinary file routes; bodies never ride a surface.

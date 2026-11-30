@@ -2,14 +2,17 @@
   /**
    * A plugin's activity log (the card's "…" → Activity): installs, updates,
    * trust given and withdrawn, blocks, the programs it ran and the tools it
-   * downloaded — newest first, in words
+   * downloaded, the Office files it changed (`package-write`, with the
+   * plugin's note and the file's old → new hash as a tooltip) — newest first, in words
    * (`activityWords`), fetched when opened. Kept by the daemon after a
    * Remove, so a removed plugin's history is still there.
    */
   import { focusOnMount } from "../shared/focusOnMount";
   import { modalFocus } from "../shared/modalFocus";
+  import { packageWriteWords } from "./activityPackage";
   import { activityTime, activityWords } from "./installCopy";
-  import { fetchPluginActivity, isMissingRoute, type ActivityEntry } from "./store";
+  import { isMissingRoute } from "./store";
+  import { fetchPluginActivity, type ActivityEntry } from "./pluginActions";
 
   interface Props {
     pluginId: string;
@@ -70,7 +73,15 @@
         {#each entries as e, i (i)}
           <li>
             <span class="when">{activityTime(e.ts)}</span>
-            <span class="what">{activityWords(e)}</span>
+            {#if e.kind === "package-write"}
+              {@const w = packageWriteWords(e)}
+              <!-- The hashes are a tooltip: the dialog's lines stay words. -->
+              <span class="what" title={w.hashes ?? undefined}
+                >{w.text}{#if w.note !== null}<span class="sub">{w.note}</span>{/if}</span
+              >
+            {:else}
+              <span class="what">{activityWords(e)}</span>
+            {/if}
           </li>
         {/each}
       </ol>
@@ -145,6 +156,10 @@
   .what {
     color: var(--fg);
     overflow-wrap: anywhere;
+  }
+  .sub {
+    display: block;
+    color: var(--muted);
   }
   .actions {
     display: flex;

@@ -24,6 +24,25 @@
 //!   can't be swapped atomically); two versions kept. `setup` steps run
 //!   once after unpacking, as jobs of the tool's own programs, before
 //!   `current` moves.
+//! - **Data packs** (0.6, `kind = "data"`): each pack installs into its own
+//!   slot `<plugin>/<tool>+<pack>/` (`+` is never in a tool id, so a slot
+//!   can't be a program tool's folder) through the same download, check and
+//!   swap, with no platform gate, no setup and no `bin`. Its unpacker is
+//!   stricter (`unpack_data`): every link refused, plain files and folders
+//!   only, execute bits stripped, and `PACK_UNPACKED_MAX`,
+//!   `PACK_ENTRIES_MAX`, `PACK_FILE_MAX` and `PACK_DEPTH_MAX` enforced
+//!   while it unpacks.
+//!   Nothing in a pack runs: no job resolves it (`jobs` and `browser` look
+//!   for tools by their programs, and a data tool has none), no route or
+//!   ticket serves its folder, and the plugin reads it only through
+//!   `packs::read`. A pack's slot keeps one version, not two: the install
+//!   that makes a new version current removes every other (a pack is up to
+//!   512 MiB, and nothing reads the old copy), in an order that leaves the
+//!   old one current and readable when anything fails (`place_pack`), and
+//!   never under a read (`packs`' gate). Remove renames the whole slot out
+//!   of the way in one step and removes it after (`remove_pack`). What an
+//!   earlier daemon or a stop in between left is taken at the next install
+//!   and at daemon start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -40,17 +59,27 @@ use rustix::fs::{FileType, Mode, OFlags};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
-use super::platform::{ArtifactDecl, ToolDecl};
+use super::platform::{PackDecl, SetupStep, ToolDecl};
 use super::Manifest;
 use crate::AppState;
 
 /// An unpacked tool's ceiling: bytes and entries.
 pub(crate) const UNPACKED_MAX: u64 = 4 << 30;
 pub(crate) const ENTRIES_MAX: usize = 200_000;
+/// An unpacked data pack's ceilings: bytes, entries, and any one file.
+pub(crate) const PACK_UNPACKED_MAX: u64 = 512 << 20;
+pub(crate) const PACK_ENTRIES_MAX: usize = 65_536;
+pub(crate) const PACK_FILE_MAX: u64 = 16 << 20;
+/// Names in a path inside a data pack, its folders and the file: what
+/// `packs` can always remove again (its removal goes `TREE_DEPTH_MAX`
+/// deep, a descriptor a level).
+pub(crate) const PACK_DEPTH_MAX: usize = 32;
 const VERSIONS_KEPT: usize = 2;
 const DOWNLOAD_TIMEOUT_S: u64 = 3600;
 /// The small record beside an unpacked tool.
-const RECORD: &str = ".chimaera-tool.json";
+pub(super) const RECORD: &str = ".chimaera-tool.json";
+/// The record's ceiling, in bytes.
+pub(super) const RECORD_MAX: u64 = 64 << 10;
 
 /// (plugin, tool) pairs installing now: one at a time each, and how far
 /// each has got (the card and a screen show it while it runs).
@@ -60,8 +89,10 @@ pub(crate) struct Installs {
     progress: Mutex<HashMap<(String, String), Progress>>,
 }
 
-/// An install's stage (`downloading`, `unpacking`, `setting up`) and, while
-/// downloading, the bytes so far of the declared size.
+/// An install's stage (`downloading`, `unpacking`, `setting up`; for a
+/// pack also `replacing`, while it waits for reads to end, and `removing`,
+/// while a removal does) and, while downloading, the bytes so far of the
+/// declared size.
 #[derive(Clone, Copy)]
 struct Progress {
     stage: &'static str,
@@ -75,19 +106,23 @@ impl Installs {
     }
 }
 
-/// Tests only: `https://example.invalid/…` downloads go to a local server.
+/// Tests only: downloads under a prefix (`https://example.invalid`) go to
+/// a local server. One server per prefix, so test modules that use their
+/// own prefix never fetch from another's server.
 #[cfg(test)]
-static DOWNLOAD_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static DOWNLOAD_OVERRIDE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 #[cfg(all(test, unix))]
 pub(crate) fn set_downloads_for_tests(from: &str, to: &str) {
-    *crate::lock(&DOWNLOAD_OVERRIDE) = Some((from.to_string(), to.to_string()));
+    let mut overrides = crate::lock(&DOWNLOAD_OVERRIDE);
+    overrides.retain(|(f, _)| f != from);
+    overrides.push((from.to_string(), to.to_string()));
 }
 
 fn download_url(url: &str) -> (String, bool) {
     #[cfg(test)]
-    if let Some((from, to)) = crate::lock(&DOWNLOAD_OVERRIDE).clone() {
-        if let Some(rest) = url.strip_prefix(&from) {
+    for (from, to) in crate::lock(&DOWNLOAD_OVERRIDE).iter() {
+        if let Some(rest) = url.strip_prefix(from.as_str()) {
             return (format!("{to}{rest}"), true);
         }
     }
@@ -208,15 +243,40 @@ fn tool_dir(state: &AppState, plugin: &str, tool: &str) -> PathBuf {
     tools_root(state).join(plugin).join(tool)
 }
 
+/// The folder a data pack installs into, beside its plugin's tools: `+` is
+/// never in a tool id, so it can't be a program tool's.
+pub(crate) fn pack_slot(tool: &str, pack: &str) -> String {
+    format!("{tool}+{pack}")
+}
+
 /// What the record beside an unpacked version says.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
-struct Record {
-    version: String,
-    platform: String,
-    sha256: String,
-    bytes: u64,
-    bin: Option<String>,
-    installed_ms: u64,
+pub(super) struct Record {
+    pub(super) version: String,
+    /// The artifact's platform; `"any"` for a data pack.
+    pub(super) platform: String,
+    pub(super) sha256: String,
+    pub(super) bytes: u64,
+    pub(super) bin: Option<String>,
+    pub(super) installed_ms: u64,
+}
+
+/// A record's bytes, read at most `RECORD_MAX`: one that names a `bin`
+/// outside its folder isn't one this host wrote.
+pub(super) fn parse_record(text: &[u8]) -> Option<Record> {
+    if text.len() as u64 > RECORD_MAX {
+        return None;
+    }
+    let record: Record = serde_json::from_slice(text).ok()?;
+    if let Some(bin) = &record.bin {
+        if !Path::new(bin)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return None;
+        }
+    }
+    Some(record)
 }
 
 fn read_record(version_dir: &Path) -> Option<Record> {
@@ -230,22 +290,10 @@ fn read_record(version_dir: &Path) -> Option<Record> {
     let mut text = Vec::new();
     File::open(&path)
         .ok()?
-        .take((64 << 10) + 1)
+        .take(RECORD_MAX + 1)
         .read_to_end(&mut text)
         .ok()?;
-    if text.len() > 64 << 10 {
-        return None;
-    }
-    let record: Record = serde_json::from_slice(&text).ok()?;
-    if let Some(bin) = &record.bin {
-        if !Path::new(bin)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return None;
-        }
-    }
-    Some(record)
+    parse_record(&text)
 }
 
 /// The version `current` names: the link's target (Unix), or the small
@@ -301,33 +349,92 @@ pub(crate) async fn installed_bin(state: &AppState, plugin: &str, tool: &str) ->
     .flatten()
 }
 
-/// `tool-state` and the card's Tools section: declared, installed (which
-/// version, how big, when), and what this host could download.
-pub(crate) async fn tool_json(state: &AppState, m: &Manifest, tool: &ToolDecl) -> Value {
-    let dir = tool_dir(state, &m.id, &tool.id);
+/// A slot's install state: whether it is installing, how far, and its
+/// installed record (blocking work off the reactor).
+async fn slot_state(
+    state: &AppState,
+    plugin: &str,
+    slot: &str,
+) -> (bool, Option<Value>, Option<Record>) {
+    let dir = tool_dir(state, plugin, slot);
     let installed = tokio::task::spawn_blocking(move || current(&dir))
         .await
         .ok()
-        .flatten();
-    let key = (m.id.clone(), tool.id.clone());
+        .flatten()
+        .map(|(_, r)| r);
+    let key = (plugin.to_string(), slot.to_string());
     let busy = crate::lock(&state.plugin_platform.installs.busy).contains(&key);
     let progress = crate::lock(&state.plugin_platform.installs.progress)
         .get(&key)
-        .copied();
+        .copied()
+        .map(|p| json!({"stage": p.stage, "done": p.done, "total": p.total}));
+    (busy, progress, installed)
+}
+
+fn installed_json(r: &Record) -> Value {
+    json!({
+        "version": r.version,
+        "bytes": r.bytes,
+        "installed_ms": r.installed_ms,
+    })
+}
+
+/// One pack's state: `tool-state`'s `packs[]` and, with the tool's words, a
+/// row of the card's Tools section. `current`: the installed copy is the
+/// file this manifest declares (its sha256), the only copy `packs::read`
+/// serves.
+async fn pack_json(state: &AppState, m: &Manifest, tool: &ToolDecl, pack: &PackDecl) -> Value {
+    // No gate needed: `current` only ever moves in one step from one whole
+    // version to another (`packs::place`), or goes with its slot.
+    let (busy, progress, installed) =
+        slot_state(state, &m.id, &pack_slot(&tool.id, &pack.id)).await;
+    json!({
+        "pack": pack.id,
+        "name": pack.name,
+        "version": pack.version,
+        "installing": busy,
+        "progress": progress,
+        "installed": installed.as_ref().map(installed_json),
+        "current": installed
+            .as_ref()
+            .is_some_and(|r| r.sha256.eq_ignore_ascii_case(&pack.sha256)),
+        "download": {
+            "host": super::platform::https_host(&pack.url),
+            "size": pack.size,
+        },
+    })
+}
+
+/// `tool-state` and the card's Tools section: declared, installed (which
+/// version, how big, when), and what this host could download. A data
+/// tool answers its packs, each with its own state.
+pub(crate) async fn tool_json(state: &AppState, m: &Manifest, tool: &ToolDecl) -> Value {
+    if tool.is_data() {
+        let mut packs = Vec::new();
+        for p in &tool.packs {
+            packs.push(pack_json(state, m, tool, p).await);
+        }
+        return json!({
+            "tool": tool.id,
+            "declared": true,
+            "kind": tool.kind.as_str(),
+            "name": tool.name,
+            "home": tool.home,
+            "packs": packs,
+        });
+    }
+    let (busy, progress, installed) = slot_state(state, &m.id, &tool.id).await;
     json!({
         "tool": tool.id,
         "declared": true,
+        "kind": tool.kind.as_str(),
         "name": tool.name,
         "version": tool.version,
         "programs": tool.programs,
         "installing": busy,
-        "progress": progress.map(|p| json!({"stage": p.stage, "done": p.done, "total": p.total})),
-        "installed": installed.as_ref().map(|(_, r)| json!({
-            "version": r.version,
-            "bytes": r.bytes,
-            "installed_ms": r.installed_ms,
-        })),
-        "current": installed.as_ref().is_some_and(|(_, r)| r.version == tool.version),
+        "progress": progress,
+        "installed": installed.as_ref().map(installed_json),
+        "current": installed.as_ref().is_some_and(|r| r.version == tool.version),
         "download": tool.artifact().map(|a| json!({
             "host": super::platform::https_host(&a.url),
             "size": a.size,
@@ -474,9 +581,25 @@ struct Budget {
     max_entries: usize,
     /// Every link made, checked once the whole tree is there.
     links: Vec<PathBuf>,
+    /// A data pack: no link of any kind, no execute bit, no file over
+    /// `max_file`, and no path over `PACK_DEPTH_MAX` components.
+    data: bool,
+    max_file: u64,
 }
 
 impl Budget {
+    fn new(max_bytes: u64, max_entries: usize) -> Budget {
+        Budget {
+            bytes: 0,
+            entries: 0,
+            max_bytes,
+            max_entries,
+            links: Vec::new(),
+            data: false,
+            max_file: u64::MAX,
+        }
+    }
+
     fn entry(&mut self) -> Result<(), String> {
         self.entries += 1;
         if self.entries > self.max_entries {
@@ -484,10 +607,21 @@ impl Budget {
         }
         Ok(())
     }
+
+    /// An entry's path, checked before anything of it is written.
+    fn path(&self, rel: &Path) -> Result<(), String> {
+        if self.data && rel.components().count() > PACK_DEPTH_MAX {
+            return Err(format!(
+                "{}: a path of more than {PACK_DEPTH_MAX} names (folders and the file)",
+                rel.display()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Write one regular file (never over an entry already there, never
-/// through a link) with `mode`'s execute bits.
+/// through a link) with `mode`'s execute bits (none in a data pack).
 fn write_entry(
     root: &File,
     rel: &Path,
@@ -496,16 +630,29 @@ fn write_entry(
     budget: &mut Budget,
 ) -> Result<(), String> {
     let (parent, name) = parent_beneath(root, rel)?;
-    let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+    let perms = if mode & 0o111 != 0 && !budget.data {
+        0o755
+    } else {
+        0o644
+    };
     let mut file = create_new_file(&parent, name.as_os_str(), perms)
         .map_err(|e| format!("{}: {e}", rel.display()))?;
     let mut buf = vec![0u8; 64 << 10];
+    let mut written: u64 = 0;
     loop {
         let n = from
             .read(&mut buf)
             .map_err(|e| format!("{}: {e}", rel.display()))?;
         if n == 0 {
             break;
+        }
+        written += n as u64;
+        if written > budget.max_file {
+            return Err(format!(
+                "{}: a file over {} MiB",
+                rel.display(),
+                budget.max_file >> 20
+            ));
         }
         budget.bytes += n as u64;
         if budget.bytes > budget.max_bytes {
@@ -518,6 +665,12 @@ fn write_entry(
 }
 
 fn link_entry(root: &File, rel: &Path, target: &str, budget: &mut Budget) -> Result<(), String> {
+    if budget.data {
+        return Err(format!(
+            "{}: a link (a data pack holds plain files and folders only)",
+            rel.display()
+        ));
+    }
     if !link_stays_inside(rel, target) {
         return Err(format!(
             "{}: a link to {target:?}, which leaves the folder",
@@ -597,6 +750,7 @@ fn unpack_tar(reader: impl Read, root: &File, budget: &mut Budget) -> Result<(),
         let mut entry = entry.map_err(|e| format!("a broken entry: {e}"))?;
         budget.entry()?;
         let rel = entry_path(&entry.path_bytes())?;
+        budget.path(&rel)?;
         let kind = entry.header().entry_type();
         match kind {
             tar::EntryType::Directory => {
@@ -643,6 +797,7 @@ fn unpack_zip(file: File, root: &File, budget: &mut Budget) -> Result<(), String
         budget.entry()?;
         let name = entry.name_raw().to_vec();
         let rel = entry_path(&name)?;
+        budget.path(&rel)?;
         let mode = entry.unix_mode().unwrap_or(0o644);
         let (is_link, is_regular) = zip_kind(mode);
         if entry.is_dir() {
@@ -688,6 +843,33 @@ fn zip_kind(mode: u32) -> (bool, bool) {
     )
 }
 
+/// Unpack a plain tar held in memory into `dest`, which must not exist yet
+/// (blocking): a plugin's web bundle (`plugins::web`). Files and folders
+/// only — a link anywhere refuses the whole bundle. Its bytes unpacked.
+pub(crate) fn unpack_tar_bytes(
+    bytes: &[u8],
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<u64, String> {
+    std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let root = crate::download::open_dir_path(dest).map_err(|e| e.to_string())?;
+    let mut budget = Budget::new(max_bytes, max_entries);
+    let unpacked = unpack_tar(std::io::Cursor::new(bytes), &root, &mut budget).and_then(|()| {
+        match budget.links.first() {
+            Some(link) => Err(format!(
+                "{}: a link (a web bundle holds files and folders only)",
+                link.display()
+            )),
+            None => Ok(budget.bytes),
+        }
+    });
+    if unpacked.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    unpacked
+}
+
 /// Unpack `archive` (`kind`: tar, tar.gz, tar.xz, zip, none) into `dest`,
 /// which must not exist yet (blocking). Its bytes unpacked.
 pub(crate) fn unpack(
@@ -698,15 +880,58 @@ pub(crate) fn unpack(
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<u64, String> {
+    unpack_with(
+        archive,
+        kind,
+        dest,
+        name,
+        Budget::new(max_bytes, max_entries),
+    )
+}
+
+/// Unpack a data pack's `archive` (`kind`: tar, tar.gz, tar.xz, zip) into
+/// `dest`, which must not exist yet (blocking): plain files and folders
+/// only (any link, hard link, device or FIFO refuses the whole pack), files
+/// 0644 and folders 0755 whatever the archive says, and `max_bytes`,
+/// `max_entries` and `max_file` enforced as it goes. A refusal leaves
+/// nothing at `dest`. Its bytes unpacked.
+pub(crate) fn unpack_data(
+    archive: &Path,
+    kind: &str,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    max_file: u64,
+) -> Result<u64, String> {
+    if kind == "none" {
+        return Err("a data pack is an archive (tar, tar.gz, tar.xz or zip)".into());
+    }
+    // Only what this call makes is removed on a refusal.
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Err(format!("{}: already there", dest.display()));
+    }
+    let budget = Budget {
+        data: true,
+        max_file,
+        ..Budget::new(max_bytes, max_entries)
+    };
+    let unpacked = unpack_with(archive, kind, dest, "", budget);
+    if unpacked.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    unpacked
+}
+
+fn unpack_with(
+    archive: &Path,
+    kind: &str,
+    dest: &Path,
+    name: &str,
+    mut budget: Budget,
+) -> Result<u64, String> {
+    let max_bytes = budget.max_bytes;
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let root = crate::download::open_dir_path(dest).map_err(|e| e.to_string())?;
-    let mut budget = Budget {
-        bytes: 0,
-        entries: 0,
-        max_bytes,
-        max_entries,
-        links: Vec::new(),
-    };
     let file = File::open(archive).map_err(|e| e.to_string())?;
     match kind {
         "tar" => unpack_tar(BufReader::new(file), &root, &mut budget)?,
@@ -842,17 +1067,22 @@ impl<W: Write> Write for CappedWriter<W> {
 
 // --- the download -------------------------------------------------------------
 
-/// Fetch `a` into `dest`, hashing as it streams; refuse a size or sha256
-/// that isn't the declared one.
+/// Fetch `t`'s download into `dest`, hashing as it streams; refuse a size
+/// or sha256 that isn't the declared one.
 async fn download(
-    a: &ArtifactDecl,
+    t: &Target<'_>,
     dest: &Path,
     on_bytes: &(dyn Fn(u64) -> Result<(), String> + Send + Sync),
 ) -> Result<u64, String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
-    let (url, local) = download_url(&a.url);
-    let cap = a.size.min(super::platform::DOWNLOAD_MAX);
+    let (url, local) = download_url(t.url);
+    let ceiling = if t.is_data() {
+        super::platform::PACK_DOWNLOAD_MAX
+    } else {
+        super::platform::DOWNLOAD_MAX
+    };
+    let cap = t.size.min(ceiling);
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-fsSL", "-S", "-m", &DOWNLOAD_TIMEOUT_S.to_string()])
         .args(["--max-filesize", &cap.to_string()]);
@@ -889,7 +1119,7 @@ async fn download(
         if total > cap {
             return Err(format!(
                 "the download is larger than the {} bytes its plugin declared",
-                a.size
+                t.size
             ));
         }
         hasher.update(&buf[..n]);
@@ -909,8 +1139,8 @@ async fn download(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if !got.eq_ignore_ascii_case(&a.sha256) {
-        tracing::warn!(url = %a.url, expected = %a.sha256, %got, "plugin tool download refused: sha256 mismatch");
+    if !got.eq_ignore_ascii_case(t.sha256) {
+        tracing::warn!(url = %t.url, expected = %t.sha256, %got, "plugin tool download refused: sha256 mismatch");
         return Err(
             "the download is not the file its plugin names (its checksum differs), so it wasn't \
              installed"
@@ -952,12 +1182,44 @@ fn activate(dir: &Path, version: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One install: a program tool's artifact for this host, or a data pack.
+struct Target<'a> {
+    /// The folder under the plugin's tools: the tool's id, or `pack_slot`.
+    slot: String,
+    /// What messages call it.
+    name: &'a str,
+    tool: &'a str,
+    pack: Option<&'a str>,
+    version: &'a str,
+    /// The artifact's platform, `"any"` for a pack.
+    platform: &'a str,
+    url: &'a str,
+    sha256: &'a str,
+    size: u64,
+    unpack: &'a str,
+    bin: Option<&'a str>,
+    setup: &'a [SetupStep],
+    /// `unpack = "none"`: the file is the program, so it takes the
+    /// program's name (a release names it `jq-linux-amd64`; jobs ask for
+    /// `jq`).
+    single: String,
+}
+
+impl Target<'_> {
+    fn is_data(&self) -> bool {
+        self.pack.is_some()
+    }
+}
+
 /// Install `tool` of `m`: download, check, unpack, set up, activate.
 pub(crate) async fn install(
     state: &Arc<AppState>,
     m: &Arc<Manifest>,
     tool: &ToolDecl,
 ) -> Result<Value, String> {
+    if tool.is_data() {
+        return Err(data_tool_refusal(tool));
+    }
     let Some(artifact) = tool.artifact() else {
         return Err(format!(
             "{} has no download for this host ({})",
@@ -965,22 +1227,93 @@ pub(crate) async fn install(
             super::platform::this_platform().unwrap_or("an unknown platform")
         ));
     };
-    let key = (m.id.clone(), tool.id.clone());
-    if !crate::lock(&state.plugin_platform.installs.busy).insert(key.clone()) {
-        return Err(format!("{} is already installing", tool.name));
+    let target = Target {
+        slot: tool.id.clone(),
+        name: &tool.name,
+        tool: &tool.id,
+        pack: None,
+        version: &tool.version,
+        platform: &artifact.platform,
+        url: &artifact.url,
+        sha256: &artifact.sha256,
+        size: artifact.size,
+        unpack: &artifact.unpack,
+        bin: artifact.bin.as_deref(),
+        setup: &tool.setup,
+        single: {
+            let name = tool.programs.first().unwrap_or(&tool.id).clone();
+            // Windows runs a file only by its extension.
+            #[cfg(windows)]
+            let name = format!("{name}.exe");
+            name
+        },
+    };
+    run_install(state, m, target).await
+}
+
+/// Install `pack` of `m`'s data tool `tool` into its own slot: download,
+/// check, unpack as data, activate. Every platform: no platform gate, no
+/// setup, no `bin`.
+pub(crate) async fn install_pack(
+    state: &Arc<AppState>,
+    m: &Arc<Manifest>,
+    tool: &ToolDecl,
+    pack: &PackDecl,
+) -> Result<Value, String> {
+    if !tool.is_data() {
+        return Err(format!("{} has no data packs", tool.name));
     }
-    let result = install_inner(state, m, tool, artifact).await;
+    let target = Target {
+        slot: pack_slot(&tool.id, &pack.id),
+        name: &pack.name,
+        tool: &tool.id,
+        pack: Some(&pack.id),
+        version: &pack.version,
+        platform: super::platform::PLATFORM_ANY,
+        url: &pack.url,
+        sha256: &pack.sha256,
+        size: pack.size,
+        unpack: &pack.unpack,
+        bin: None,
+        setup: &[],
+        single: String::new(),
+    };
+    run_install(state, m, target).await
+}
+
+/// What the program-tool routes answer for a data tool.
+fn data_tool_refusal(tool: &ToolDecl) -> String {
+    format!(
+        "{} is a set of data packs: install or remove one by name",
+        tool.name
+    )
+}
+
+/// One install at a time per slot, then its activity entry: what was
+/// fetched, from where, and the digest it was held to.
+async fn run_install(
+    state: &Arc<AppState>,
+    m: &Arc<Manifest>,
+    target: Target<'_>,
+) -> Result<Value, String> {
+    let key = (m.id.clone(), target.slot.clone());
+    if !crate::lock(&state.plugin_platform.installs.busy).insert(key.clone()) {
+        return Err(format!("{} is already installing", target.name));
+    }
+    let result = install_inner(state, m, &target).await;
     crate::lock(&state.plugin_platform.installs.busy).remove(&key);
     crate::lock(&state.plugin_platform.installs.progress).remove(&key);
-    // What was fetched, from where, and the digest it was held to.
     let mut entry = json!({
         "kind": "tool-install",
-        "tool": tool.id,
-        "version": tool.version,
-        "url": artifact.url,
-        "sha256": artifact.sha256,
-        "size": artifact.size,
+        "tool": target.tool,
+        "version": target.version,
+        "url": target.url,
+        "sha256": target.sha256,
+        "size": target.size,
     });
+    if let Some(pack) = target.pack {
+        entry["pack"] = json!(pack);
+    }
     if let Err(err) = &result {
         entry["kind"] = json!("tool-install-failed");
         entry["error"] = json!(err);
@@ -992,24 +1325,28 @@ pub(crate) async fn install(
 async fn install_inner(
     state: &Arc<AppState>,
     m: &Arc<Manifest>,
-    tool: &ToolDecl,
-    artifact: &ArtifactDecl,
+    target: &Target<'_>,
 ) -> Result<Value, String> {
     if let Some(Err(why)) = tools_dir_setting(state) {
         return Err(format!(
             "the Plugin Tools Folder setting ({TOOLS_DIR_SETTING}): {why}"
         ));
     }
-    let dir = tool_dir(state, &m.id, &tool.id);
+    let dir = tool_dir(state, &m.id, &target.slot);
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
+    // A pack's old versions and removed packs' files go before room is
+    // measured: on a small quota they are what the new one needs.
+    if target.is_data() {
+        sweep_stale_pack(state, &m.id, &target.slot).await;
+    }
     // Room for the download and what it unpacks to (an archive is some
     // times its size), with a margin left: a small home quota fills before
     // the install ends, and a full home breaks everything else too.
-    let need = artifact
+    let need = target
         .size
-        .saturating_mul(if artifact.unpack == "none" { 1 } else { 4 });
+        .saturating_mul(if target.unpack == "none" { 1 } else { 4 });
     let free = {
         let dir = dir.clone();
         tokio::task::spawn_blocking(move || free_bytes(&dir))
@@ -1024,7 +1361,7 @@ async fn install_inner(
                 "{} needs about {} MB where plugin tools go ({}), with 1 GB to spare, and \
                  {} MB is free there. Choose a folder with room in Settings → Extensions → \
                  Plugin Tools Folder (on a cluster, $SCRATCH or a group folder).",
-                tool.name,
+                target.name,
                 need >> 20,
                 tools_root(state).display(),
                 free >> 20
@@ -1039,24 +1376,25 @@ async fn install_inner(
     }
     let nonce = &chimaera_core::generate_token()[..10];
     let archive = dir.join(format!(".download-{nonce}"));
-    let staging = dir.join(format!(".unpack-{nonce}"));
+    let staging_name = format!(".unpack-{nonce}");
+    let staging = dir.join(&staging_name);
     let cleanup = |paths: Vec<PathBuf>| async move {
         for p in paths {
             let _ = tokio::fs::remove_dir_all(&p).await;
             let _ = tokio::fs::remove_file(&p).await;
         }
     };
-    tracing::info!(plugin = %m.id, tool = %tool.id, url = %artifact.url, "plugin tool download started");
-    let key = (m.id.clone(), tool.id.clone());
+    tracing::info!(plugin = %m.id, slot = %target.slot, url = %target.url, "plugin tool download started");
+    let key = (m.id.clone(), target.slot.clone());
     let installs = &state.plugin_platform.installs;
-    installs.set(&key, "downloading", 0, artifact.size);
+    installs.set(&key, "downloading", 0, target.size);
     // A removal, an update or a block mid-download stops it at the next
     // chunk, not an hour later.
     let on_bytes = |done: u64| {
-        installs.set(&key, "downloading", done, artifact.size);
+        installs.set(&key, "downloading", done, target.size);
         super::still_current(state, m, None)
     };
-    let bytes = match download(artifact, &archive, &on_bytes).await {
+    let bytes = match download(target, &archive, &on_bytes).await {
         Ok(b) => b,
         Err(err) => {
             cleanup(vec![archive]).await;
@@ -1067,21 +1405,27 @@ async fn install_inner(
         cleanup(vec![archive]).await;
         return Err(err);
     }
-    // `unpack = "none"`: the file is the program, so it takes the program's
-    // name (a release names it `jq-linux-amd64`; jobs ask for `jq`). Windows
-    // runs a file only by its extension.
-    let name = tool.programs.first().unwrap_or(&tool.id).clone();
-    #[cfg(windows)]
-    let name = format!("{name}.exe");
     installs.set(&key, "unpacking", 0, 0);
     let unpacked = {
-        let (archive, staging, kind) = (archive.clone(), staging.clone(), artifact.unpack.clone());
-        let dir = dir.clone();
+        let (archive, staging, kind) =
+            (archive.clone(), staging.clone(), target.unpack.to_string());
+        let (dir, name, data) = (dir.clone(), target.single.clone(), target.is_data());
         tokio::task::spawn_blocking(move || {
             // Measured now, with the download on disk: an archive that
             // unpacks to many times its size stops while the margin holds.
             let max = unpack_limit(free_bytes(&dir));
-            unpack(&archive, &kind, &staging, &name, max, ENTRIES_MAX)
+            if data {
+                unpack_data(
+                    &archive,
+                    &kind,
+                    &staging,
+                    max.min(PACK_UNPACKED_MAX),
+                    PACK_ENTRIES_MAX,
+                    PACK_FILE_MAX,
+                )
+            } else {
+                unpack(&archive, &kind, &staging, &name, max, ENTRIES_MAX)
+            }
         })
         .await
         .map_err(|e| e.to_string())
@@ -1092,10 +1436,33 @@ async fn install_inner(
         Ok(n) => n,
         Err(err) => {
             cleanup(vec![staging]).await;
-            return Err(format!("{} could not be unpacked: {err}", tool.name));
+            return Err(format!("{} could not be unpacked: {err}", target.name));
         }
     };
-    let version_dir = dir.join(&tool.version);
+    if target.is_data() {
+        let staged = Staged {
+            dir: &staging,
+            name: staging_name,
+            nonce,
+        };
+        return match place_pack(state, m, target, staged, unpacked).await {
+            Ok(()) => {
+                tracing::info!(plugin = %m.id, slot = %target.slot, version = %target.version, bytes, unpacked, "plugin data pack installed");
+                Ok(json!({
+                    "tool": target.tool,
+                    "pack": target.pack,
+                    "version": target.version,
+                    "downloaded": bytes,
+                    "bytes": unpacked,
+                }))
+            }
+            Err(err) => {
+                cleanup(vec![staging]).await;
+                Err(err)
+            }
+        };
+    }
+    let version_dir = dir.join(target.version);
     // A version there already (a reinstall) is set aside, then replaced.
     let aside = dir.join(format!(".old-{nonce}"));
     let _ = tokio::fs::rename(&version_dir, &aside).await;
@@ -1105,11 +1472,11 @@ async fn install_inner(
         return Err(err.to_string());
     }
     let record = Record {
-        version: tool.version.clone(),
-        platform: artifact.platform.clone(),
-        sha256: artifact.sha256.clone(),
+        version: target.version.to_string(),
+        platform: target.platform.to_string(),
+        sha256: target.sha256.to_string(),
         bytes: unpacked,
-        bin: artifact.bin.clone(),
+        bin: target.bin.map(str::to_string),
         installed_ms: crate::timeline::now_ms(),
     };
     let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
@@ -1131,23 +1498,23 @@ async fn install_inner(
     };
     if let Err(err) = written {
         restore(&version_dir, &aside).await;
-        return Err(format!("{}: {err}", tool.name));
+        return Err(format!("{}: {err}", target.name));
     }
-    let bin = match &artifact.bin {
+    let bin = match target.bin {
         Some(b) => version_dir.join(b),
         None => version_dir.clone(),
     };
-    if !tool.setup.is_empty() {
+    if !target.setup.is_empty() {
         installs.set(&key, "setting up", 0, 0);
     }
-    for step in &tool.setup {
+    for step in target.setup {
         if let Err(err) =
             super::jobs::run_setup(state, m, &bin, &version_dir, &step.program, &step.args).await
         {
             restore(&version_dir, &aside).await;
             return Err(format!(
                 "{} was unpacked but its setup failed: {err}",
-                tool.name
+                target.name
             ));
         }
     }
@@ -1157,13 +1524,155 @@ async fn install_inner(
     }
     cleanup(vec![aside]).await;
     {
-        let (dir, version) = (dir.clone(), tool.version.clone());
+        let (dir, version) = (dir.clone(), target.version.to_string());
         tokio::task::spawn_blocking(move || activate(&dir, &version))
             .await
             .map_err(|e| e.to_string())??;
     }
-    tracing::info!(plugin = %m.id, tool = %tool.id, version = %tool.version, bytes, unpacked, "plugin tool installed");
-    Ok(json!({"tool": tool.id, "version": tool.version, "downloaded": bytes, "bytes": unpacked}))
+    tracing::info!(plugin = %m.id, slot = %target.slot, version = %target.version, bytes, unpacked, "plugin tool installed");
+    Ok(json!({
+        "tool": target.tool,
+        "version": target.version,
+        "downloaded": bytes,
+        "bytes": unpacked,
+    }))
+}
+
+/// An unpacked pack, not yet in place: its folder, that folder's name in
+/// the slot, and the install's nonce.
+struct Staged<'a> {
+    dir: &'a Path,
+    name: String,
+    nonce: &'a str,
+}
+
+/// An unpacked pack becomes the slot's one version. The order is what
+/// keeps a failure harmless: the record is written into the unpacked
+/// folder while nothing can read it; then, with the pack to itself (every
+/// read inside has ended, later ones wait), `packs::place` renames it to a
+/// name no folder has, moves `current` to it in one step and sets every
+/// other version aside; only after the pack is let go are the old copies
+/// removed, off the reactor. Any failure before `current` moves leaves the
+/// old version current and readable, and the caller removes the unpacked
+/// folder; a daemon stopped at any point leaves `current` on a whole
+/// version.
+async fn place_pack(
+    state: &Arc<AppState>,
+    m: &Arc<Manifest>,
+    target: &Target<'_>,
+    staged: Staged<'_>,
+    unpacked: u64,
+) -> Result<(), String> {
+    let record = Record {
+        version: target.version.to_string(),
+        platform: target.platform.to_string(),
+        sha256: target.sha256.to_string(),
+        bytes: unpacked,
+        bin: None,
+        installed_ms: crate::timeline::now_ms(),
+    };
+    let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    // An archive entry of the record's name is replaced, never written
+    // through.
+    let record_path = staged.dir.join(RECORD);
+    let _ = tokio::fs::remove_file(&record_path).await;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&record_path)
+        .await
+        .map_err(|e| format!("{}: {e}", target.name))?;
+    {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&text)
+            .await
+            .map_err(|e| format!("{}: {e}", target.name))?;
+        file.flush()
+            .await
+            .map_err(|e| format!("{}: {e}", target.name))?;
+    }
+    drop(file);
+    super::still_current(state, m, None)?;
+    // Unpacked and checked; what is left waits for the reads inside.
+    state
+        .plugin_platform
+        .installs
+        .set(&(m.id.clone(), target.slot.clone()), "replacing", 0, 0);
+    let alone = state
+        .plugin_platform
+        .packs
+        .alone(&m.id, &target.slot)
+        .await
+        .ok_or_else(|| {
+            format!(
+                "{} is being read and could not be replaced; the installed copy is unchanged, \
+                 try again shortly",
+                target.name
+            )
+        })?;
+    // The wait may have been long: a plugin removed, updated or blocked
+    // meanwhile installs nothing (the gate goes with the error).
+    super::still_current(state, m, None)?;
+    let root = tools_root(state);
+    let (plugin, slot) = (m.id.clone(), target.slot.clone());
+    let (staging, version, nonce) = (
+        staged.name,
+        target.version.to_string(),
+        staged.nonce.to_string(),
+    );
+    let aside = {
+        let (root, plugin, slot) = (root.clone(), plugin.clone(), slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let _alone = alone;
+            super::packs::place(&root, &plugin, &slot, &staging, &version, &nonce)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{}: {e}", target.name))?
+    };
+    // The new version is current. The old ones are out of every read's
+    // reach; a large pack takes a while to remove.
+    if !aside.is_empty() {
+        tracing::info!(plugin = %m.id, slot = %target.slot, old = aside.len(), "old data pack versions being removed");
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        super::packs::remove_aside(&root, &plugin, &slot, &aside)
+    })
+    .await;
+    Ok(())
+}
+
+/// Before a pack installs, what earlier work left: a removed pack's files
+/// (any of this plugin's), an unfinished install's files in this slot, and
+/// versions of this pack other than its current one (an update before a
+/// slot kept one version, or a daemon stopped between "made current" and
+/// "old removed"). The pack is held alone only while those versions are
+/// renamed aside, never while anything is removed; they wait when a read
+/// is inside right then (the install that follows takes them). The caller
+/// holds the install slot.
+async fn sweep_stale_pack(state: &Arc<AppState>, plugin: &str, slot: &str) {
+    let dir = tool_dir(state, plugin, slot);
+    let (root, plugin, slot) = (tools_root(state), plugin.to_string(), slot.to_string());
+    let state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        super::packs::sweep_gone(&root, &plugin);
+        sweep_leftovers(&dir);
+        let Some(alone) = state.plugin_platform.packs.alone_now(&plugin, &slot) else {
+            return;
+        };
+        let aside = super::packs::set_aside_stale(&root, &plugin, &slot);
+        drop(alone);
+        super::packs::remove_aside(&root, &plugin, &slot, &aside);
+    })
+    .await;
+}
+
+/// Whether a tools folder's entry is a data pack's slot by its name:
+/// `<tool>+<pack>`, two ids (`pack_slot`). What is removed inside one is
+/// decided by `packs`, from each version's own record.
+fn pack_slot_name(name: &str) -> bool {
+    name.split_once('+')
+        .is_some_and(|(tool, pack)| super::valid_id(tool) && super::valid_id(pack))
 }
 
 /// A failed install: the new copy goes and the one it replaced (a
@@ -1207,7 +1716,8 @@ fn sweep_leftovers(dir: &Path) {
     }
 }
 
-/// At boot: every tool folder's leftovers, each swept holding its tool's
+/// At boot: every tool folder's leftovers, every data pack's versions but
+/// its current one, and removed packs' files, each slot swept holding its
 /// install slot (one that is installing is left alone) (blocking).
 pub(crate) fn sweep_all_leftovers(state: &AppState) {
     let Ok(plugins) = std::fs::read_dir(tools_root(state)) else {
@@ -1217,6 +1727,11 @@ pub(crate) fn sweep_all_leftovers(state: &AppState) {
     for p in plugins.flatten() {
         if !p.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
+        }
+        // A removed pack's files a stop left (`packs::uninstall`'s name).
+        let plugin = p.file_name().to_string_lossy().into_owned();
+        if super::valid_id(&plugin) {
+            super::packs::sweep_gone(&tools_root(state), &plugin);
         }
         let Ok(tools) = std::fs::read_dir(p.path()) else {
             continue;
@@ -1233,6 +1748,16 @@ pub(crate) fn sweep_all_leftovers(state: &AppState) {
                 continue;
             }
             sweep_leftovers(&t.path());
+            // A pack's slot keeps one version: what an older daemon, or a
+            // stop between "made current" and "old removed", left goes.
+            if super::valid_id(&key.0) && pack_slot_name(&key.1) {
+                if let Some(alone) = state.plugin_platform.packs.alone_now(&key.0, &key.1) {
+                    let root = tools_root(state);
+                    let aside = super::packs::set_aside_stale(&root, &key.0, &key.1);
+                    drop(alone);
+                    super::packs::remove_aside(&root, &key.0, &key.1, &aside);
+                }
+            }
             crate::lock(&installs.busy).remove(&key);
         }
     }
@@ -1252,7 +1777,8 @@ fn find<'a>(m: &'a Manifest, tool: &str) -> Option<&'a ToolDecl> {
     m.tools.iter().find(|t| t.id == tool)
 }
 
-/// `GET /plugins/{pid}/tools`: the card's Tools section.
+/// `GET /plugins/{pid}/tools`: the card's Tools section, a row per program
+/// tool and a row per data pack.
 pub(crate) async fn list_route(
     State(state): State<Arc<AppState>>,
     AxPath(pid): AxPath<String>,
@@ -1262,37 +1788,48 @@ pub(crate) async fn list_route(
     };
     let mut tools = Vec::new();
     for t in &m.tools {
-        tools.push(tool_json(&state, &m, t).await);
+        if t.is_data() {
+            for p in &t.packs {
+                let mut row = pack_json(&state, &m, t, p).await;
+                row["tool"] = json!(t.id);
+                row["kind"] = json!(t.kind.as_str());
+                row["tool_name"] = json!(t.name);
+                row["programs"] = json!([]);
+                tools.push(row);
+            }
+            continue;
+        }
+        let mut row = tool_json(&state, &m, t).await;
+        row["pack"] = Value::Null;
+        tools.push(row);
     }
     Json(json!({"plugin": m.id, "tools": tools})).into_response()
 }
 
-/// `POST /plugins/{pid}/tools/{tool}/install`: the user's click (Install,
-/// Update): download, check, unpack, set up. Held plugins can't.
-pub(crate) async fn install_route(
-    State(state): State<Arc<AppState>>,
-    AxPath((pid, tool)): AxPath<(String, String)>,
-) -> Response {
-    let Some(m) = super::manifest(&state, &pid) else {
-        return super::not_found(&format!("plugin {pid}"));
-    };
+/// Why `m` can't install anything now: a fault, a block, a policy or no
+/// trust (a 409 with the reason).
+fn install_refused(state: &AppState, m: &Manifest) -> Option<Response> {
     if let Some(fault) = &m.origin.fault {
-        return (StatusCode::CONFLICT, Json(json!({"error": fault}))).into_response();
+        return Some((StatusCode::CONFLICT, Json(json!({"error": fault}))).into_response());
     }
-    if super::trust::hold(&state, &m).is_some() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": format!("{} can't run here until it is trusted and allowed", m.name)})),
-        )
-            .into_response();
+    if super::trust::hold(state, m).is_some() {
+        return Some(
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("{} can't run here until it is trusted and allowed", m.name)})),
+            )
+                .into_response(),
+        );
     }
-    let Some(decl) = find(&m, &tool).cloned() else {
-        return super::not_found(&format!("tool {tool} of {}", m.name));
-    };
-    // Detached: a window that goes away mid-download doesn't strand it.
-    let state2 = state.clone();
-    let handle = tokio::spawn(async move { install(&state2, &m, &decl).await });
-    match handle.await {
+    None
+}
+
+/// An install's answer: detached, so a window that goes away mid-download
+/// doesn't strand it.
+async fn answer_install(
+    work: impl std::future::Future<Output = Result<Value, String>> + Send + 'static,
+) -> Response {
+    match tokio::spawn(work).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(err)) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1303,22 +1840,72 @@ pub(crate) async fn install_route(
     }
 }
 
-/// `DELETE /plugins/{pid}/tools/{tool}`: Remove — every version of it.
-pub(crate) async fn remove_route(
+/// `POST /plugins/{pid}/tools/{tool}/install`: the user's click (Install,
+/// Update): download, check, unpack, set up. Held plugins can't; a data
+/// tool installs one pack at a time (`install_pack_route`).
+pub(crate) async fn install_route(
     State(state): State<Arc<AppState>>,
     AxPath((pid, tool)): AxPath<(String, String)>,
 ) -> Response {
-    if !super::valid_id(&pid) || !super::valid_id(&tool) {
-        return super::not_found("unknown tool");
+    let Some(m) = super::manifest(&state, &pid) else {
+        return super::not_found(&format!("plugin {pid}"));
+    };
+    if let Some(refused) = install_refused(&state, &m) {
+        return refused;
     }
-    if crate::lock(&state.plugin_platform.installs.busy).contains(&(pid.clone(), tool.clone())) {
-        return (
+    let Some(decl) = find(&m, &tool).cloned() else {
+        return super::not_found(&format!("tool {tool} of {}", m.name));
+    };
+    if decl.is_data() {
+        return super::bad_request(data_tool_refusal(&decl));
+    }
+    let state2 = state.clone();
+    answer_install(async move { install(&state2, &m, &decl).await }).await
+}
+
+/// `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install`: the user's
+/// click on one data pack (Install, Update): download, check, unpack as
+/// data. The same gates as a tool's install.
+pub(crate) async fn install_pack_route(
+    State(state): State<Arc<AppState>>,
+    AxPath((pid, tool, pack)): AxPath<(String, String, String)>,
+) -> Response {
+    let Some(m) = super::manifest(&state, &pid) else {
+        return super::not_found(&format!("plugin {pid}"));
+    };
+    if let Some(refused) = install_refused(&state, &m) {
+        return refused;
+    }
+    let Some(decl) = find(&m, &tool).cloned() else {
+        return super::not_found(&format!("tool {tool} of {}", m.name));
+    };
+    if !decl.is_data() {
+        return super::bad_request(format!(
+            "{} is a program tool: install it without naming a pack",
+            decl.name
+        ));
+    }
+    let Some(p) = decl.pack(&pack).cloned() else {
+        return super::not_found(&format!("pack {pack} of {}", decl.name));
+    };
+    let state2 = state.clone();
+    answer_install(async move { install_pack(&state2, &m, &decl, &p).await }).await
+}
+
+/// Remove a slot's folder, every version of it, unless it is installing.
+/// The error is the route's whole answer, as the upload routes return theirs.
+#[allow(clippy::result_large_err)]
+async fn remove_slot(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<bool, Response> {
+    if crate::lock(&state.plugin_platform.installs.busy)
+        .contains(&(pid.to_string(), slot.to_string()))
+    {
+        return Err((
             StatusCode::CONFLICT,
             Json(json!({"error": "it is installing now"})),
         )
-            .into_response();
+            .into_response());
     }
-    let dir = tool_dir(&state, &pid, &tool);
+    let dir = tool_dir(state, pid, slot);
     let removed = tokio::task::spawn_blocking(move || {
         if dir.exists() && !dir.is_symlink() {
             std::fs::remove_dir_all(&dir).map(|()| true)
@@ -1328,13 +1915,127 @@ pub(crate) async fn remove_route(
     })
     .await;
     match removed {
-        Ok(Ok(removed)) => {
+        Ok(Ok(removed)) => Ok(removed),
+        Ok(Err(err)) => Err(super::bad_request(err.to_string())),
+        Err(err) => Err(super::bad_request(err.to_string())),
+    }
+}
+
+/// Remove a data pack: every version of it, whatever is current. With the
+/// pack to itself (every read inside has ended) and its install slot held,
+/// the whole slot is renamed out of the way in one step, so from then on
+/// every read is told the pack is not installed and an install starts into
+/// a fresh folder; its files are removed after, off the reactor, with
+/// nothing held. Detached, so a window that goes away doesn't strand it; a
+/// stop or a failure while the files go leaves a name the next start and
+/// the next pack install take (`packs::sweep_gone`). While it waits for
+/// reads the row shows `removing`.
+#[allow(clippy::result_large_err)]
+async fn remove_pack(state: &Arc<AppState>, pid: &str, slot: &str) -> Result<bool, Response> {
+    let conflict = |why: &str| (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response();
+    let key = (pid.to_string(), slot.to_string());
+    if !crate::lock(&state.plugin_platform.installs.busy).insert(key.clone()) {
+        return Err(conflict("it is installing now"));
+    }
+    state.plugin_platform.installs.set(&key, "removing", 0, 0);
+    let work = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let root = tools_root(&state);
+            let gone = match state.plugin_platform.packs.alone(&key.0, &key.1).await {
+                None => Err(None),
+                Some(alone) => {
+                    let (root, plugin, slot) = (root.clone(), key.0.clone(), key.1.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let _alone = alone;
+                        super::packs::uninstall(&root, &plugin, &slot)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+                    .map_err(Some)
+                }
+            };
+            crate::lock(&state.plugin_platform.installs.busy).remove(&key);
+            crate::lock(&state.plugin_platform.installs.progress).remove(&key);
+            let Some(gone) = gone? else {
+                return Ok(false);
+            };
+            let plugin = key.0.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                super::packs::remove_gone(&root, &plugin, &gone)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            if let Err(err) = removed {
+                // Not installed any more either way; the next start, or
+                // this plugin's next pack install, takes what is left.
+                tracing::warn!(plugin = %key.0, slot = %key.1, %err, "removed data pack's files not all removed");
+            }
+            Ok::<bool, Option<String>>(true)
+        })
+    };
+    match work.await {
+        Ok(Ok(removed)) => Ok(removed),
+        Ok(Err(None)) => Err(conflict("it is being read now; try again shortly")),
+        Ok(Err(Some(err))) => Err(super::bad_request(err)),
+        Err(err) => Err(super::bad_request(err.to_string())),
+    }
+}
+
+/// `DELETE /plugins/{pid}/tools/{tool}`: Remove — every version of it. A
+/// data tool removes one pack at a time (`remove_pack_route`).
+pub(crate) async fn remove_route(
+    State(state): State<Arc<AppState>>,
+    AxPath((pid, tool)): AxPath<(String, String)>,
+) -> Response {
+    if !super::valid_id(&pid) || !super::valid_id(&tool) {
+        return super::not_found("unknown tool");
+    }
+    if let Some(m) = super::manifest(&state, &pid) {
+        if let Some(decl) = find(&m, &tool).filter(|t| t.is_data()) {
+            return super::bad_request(data_tool_refusal(decl));
+        }
+    }
+    match remove_slot(&state, &pid, &tool).await {
+        Ok(removed) => {
             super::activity::record(&state, &pid, json!({"kind": "tool-remove", "tool": tool}))
                 .await;
             Json(json!({"tool": tool, "removed": removed})).into_response()
         }
-        Ok(Err(err)) => super::bad_request(err.to_string()),
-        Err(err) => super::bad_request(err.to_string()),
+        Err(refused) => refused,
+    }
+}
+
+/// `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}`: Remove one data pack,
+/// every version of it.
+pub(crate) async fn remove_pack_route(
+    State(state): State<Arc<AppState>>,
+    AxPath((pid, tool, pack)): AxPath<(String, String, String)>,
+) -> Response {
+    if !super::valid_id(&pid) || !super::valid_id(&tool) || !super::valid_id(&pack) {
+        return super::not_found("unknown pack");
+    }
+    if let Some(m) = super::manifest(&state, &pid) {
+        if let Some(decl) = find(&m, &tool).filter(|t| !t.is_data()) {
+            return super::bad_request(format!(
+                "{} is a program tool: remove it without naming a pack",
+                decl.name
+            ));
+        }
+    }
+    match remove_pack(&state, &pid, &pack_slot(&tool, &pack)).await {
+        Ok(removed) => {
+            super::activity::record(
+                &state,
+                &pid,
+                json!({"kind": "tool-remove", "tool": tool, "pack": pack}),
+            )
+            .await;
+            Json(json!({"tool": tool, "pack": pack, "removed": removed})).into_response()
+        }
+        Err(refused) => refused,
     }
 }
 
@@ -1343,7 +2044,7 @@ mod tests {
     use super::*;
 
     fn temp(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-unpack-{}-{label}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1717,6 +2418,141 @@ mod tests {
         }
     }
 
+    fn unpack_data_bytes(bytes: &[u8], kind: &str, label: &str) -> Result<PathBuf, String> {
+        let dir = temp(label);
+        let archive = dir.join("a");
+        std::fs::write(&archive, bytes).unwrap();
+        let dest = dir.join("out");
+        let result = unpack_data(&archive, kind, &dest, 1 << 20, 10, 1 << 10).map(|_| dest.clone());
+        if result.is_err() {
+            assert!(!dest.exists(), "{label}: a refusal leaves nothing");
+        }
+        result
+    }
+
+    // Windows files have no execute bits.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_pack_unpacks_plain_files_without_execute_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let ok = tar_of(&[
+            ("d/", tar::EntryType::Directory, b"", ""),
+            ("d/run", tar::EntryType::Regular, b"#!/bin/sh\n", ""),
+        ]);
+        let out = unpack_data_bytes(&ok, "tar", "data-ok").unwrap();
+        let mode = std::fs::metadata(out.join("d/run"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "{mode:o}");
+        let zipped = zip_of(&[("bin/tool", b"#!/bin/sh\n", 0o100755)]);
+        let out = unpack_data_bytes(&zipped, "zip", "data-zip").unwrap();
+        let mode = std::fs::metadata(out.join("bin/tool"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "{mode:o}");
+
+        let big = vec![0u8; (1 << 10) + 1];
+        let names: Vec<String> = (0..11).map(|i| format!("f{i}")).collect();
+        let many: Vec<(&str, tar::EntryType, &[u8], &str)> = names
+            .iter()
+            .map(|n| (n.as_str(), tar::EntryType::Regular, &b"x"[..], ""))
+            .collect();
+        for (label, bytes, kind, why) in [
+            // A link that stays inside is still a link.
+            (
+                "data-link",
+                tar_of(&[
+                    ("a", tar::EntryType::Regular, b"x", ""),
+                    ("b", tar::EntryType::Symlink, b"", "a"),
+                ]),
+                "tar",
+                "a link",
+            ),
+            (
+                "data-zip-link",
+                zip_of(&[("a", b"x", 0o100644), ("b", b"a", 0o120777)]),
+                "zip",
+                "a link",
+            ),
+            (
+                "data-hard",
+                tar_of(&[
+                    ("a", tar::EntryType::Regular, b"x", ""),
+                    ("b", tar::EntryType::Link, b"", "a"),
+                ]),
+                "tar",
+                "hard link",
+            ),
+            (
+                "data-char",
+                tar_of(&[("c", tar::EntryType::Char, b"", "")]),
+                "tar",
+                "Char",
+            ),
+            (
+                "data-fifo",
+                tar_of(&[("p", tar::EntryType::Fifo, b"", "")]),
+                "tar",
+                "Fifo",
+            ),
+            (
+                "data-file",
+                tar_of(&[("big", tar::EntryType::Regular, &big, "")]),
+                "tar",
+                "a file over",
+            ),
+            ("data-many", tar_of(&many), "tar", "entries"),
+            ("data-none", b"x".to_vec(), "none", "an archive"),
+        ] {
+            let err = unpack_data_bytes(&bytes, kind, label).unwrap_err();
+            assert!(err.contains(why), "{label}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_data_pack_path_is_at_most_32_names() {
+        let path = |names: usize| format!("{}f", "d/".repeat(names - 1));
+        let (fits, deep) = (path(PACK_DEPTH_MAX), path(PACK_DEPTH_MAX + 1));
+        let folder = format!("{}/", "d/".repeat(PACK_DEPTH_MAX).trim_end_matches('/'));
+        let deep_folder = format!("{folder}d/");
+        // A file and a folder at the limit unpack; one name more is refused,
+        // in a tar and in a zip, and leaves nothing.
+        let tar = tar_of(&[
+            (fits.as_str(), tar::EntryType::Regular, b"x", ""),
+            (folder.as_str(), tar::EntryType::Directory, b"", ""),
+        ]);
+        let out = unpack_data_bytes(&tar, "tar", "depth-tar").unwrap();
+        assert_eq!(std::fs::read(out.join(&fits)).unwrap(), b"x");
+        let zip = zip_of(&[(fits.as_str(), b"x", 0o644)]);
+        let out = unpack_data_bytes(&zip, "zip", "depth-zip").unwrap();
+        assert_eq!(std::fs::read(out.join(&fits)).unwrap(), b"x");
+        for (label, kind, bytes) in [
+            (
+                "deep-tar",
+                "tar",
+                tar_of(&[(deep.as_str(), tar::EntryType::Regular, b"x", "")]),
+            ),
+            (
+                "deep-tar-folder",
+                "tar",
+                tar_of(&[(deep_folder.as_str(), tar::EntryType::Directory, b"", "")]),
+            ),
+            ("deep-zip", "zip", zip_of(&[(deep.as_str(), b"x", 0o644)])),
+        ] {
+            let err = unpack_data_bytes(&bytes, kind, label).unwrap_err();
+            assert!(
+                err.contains("a path of more than 32 names"),
+                "{label}: {err}"
+            );
+        }
+        // A program tool's archive is not limited.
+        let tar = tar_of(&[(deep.as_str(), tar::EntryType::Regular, b"x", "")]);
+        let (out, _) = unpack_bytes(&tar, "deep-program").unwrap();
+        assert!(out.join(&deep).exists());
+    }
+
     #[test]
     fn an_unpack_never_takes_the_last_free_gigabyte() {
         assert_eq!(unpack_limit(None), UNPACKED_MAX);
@@ -1807,13 +2643,7 @@ mod tests {
         let err = dir_beneath(&root_fd, Path::new("j/sub")).unwrap_err();
         assert!(err.contains("a link where a folder must be"), "{err}");
         let mut body: &[u8] = b"x";
-        let mut budget = Budget {
-            bytes: 0,
-            entries: 0,
-            max_bytes: 1 << 20,
-            max_entries: 10,
-            links: Vec::new(),
-        };
+        let mut budget = Budget::new(1 << 20, 10);
         assert!(write_entry(&root_fd, Path::new("j/f"), 0o644, &mut body, &mut budget).is_err());
         assert!(write_entry(&root_fd, Path::new("j"), 0o644, &mut body, &mut budget).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);

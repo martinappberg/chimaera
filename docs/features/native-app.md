@@ -52,20 +52,29 @@ app-build` (never the root `cargo`).
   capability names its web view's label (`authorize_daemon_origin`; for every daemon window
   the two labels are the same). Tauri hands a window-scoped capability to every web view in
   that window, so this keeps any future Tauri web view in a window from inheriting the grants.
-  Defence in depth: pane views are plain WKWebViews with no IPC.
+  Defence in depth: pane views are plain WKWebViews with no IPC. A page in a view reaches the
+  workbench only through the pane bridge (selections, references, the page API's theme, size,
+  hover and `send`/`draft` — the last only after the person's own press, never while an agent
+  drives the view; [files & previews](files-and-previews.md#embed-cards)).
 - **A deck in PowerPoint** (`shell/office.rs`): `office_open` takes the host from the calling
   window's own scope, never an argument. A local window's deck opens in Microsoft PowerPoint (or
   the default app); a remote window's deck (macro-free types only) goes on a round trip — a
   working copy under the data dir, each PowerPoint save uploaded with the host's hash as its
   precondition, a conflict held for the person, and the trip ending once PowerPoint closes the
-  deck with everything sent ([files and previews](files-and-previews.md)).
+  deck with everything sent ([files and previews](files-and-previews.md)). While PowerPoint has
+  the working copy open, the trip tells the deck's host it is held (`sync_hold`: `POST
+  /api/v1/fs/hold`, again every 30 s, released when PowerPoint closes it, the trip moves to a
+  copy or ends; a deck PowerPoint has not yet been seen to open is held for at most 2 minutes,
+  and a tick's hold calls are time-boxed to 6 s), so a plugin's write there waits or is refused
+  ([plugins](plugins.md#changing-documents-api-05)); an older host answers 404 and is not asked
+  again, and a failed call never stalls a save.
 - **Pane views** (macOS): an HTML preview or browser pane is a `WKWebView` the shell owns,
   laid over the pane — its own web process, so a heavy page can't freeze the window
   ([files and previews](files-and-previews.md#rendered-previews), [browser pane](browser-pane.md#the-pane-ui)).
   It is a plain subview, never a Tauri web view: it has no IPC, and Tauri's window lookups
   (`get_webview_window`, which `deliver_to` uses) keep finding the window — a Tauri child web
   view would make Tauri stop counting it as a webview window. It loads only its window's daemon
-  origin under `/raw/` or `/proxy/`; a clicked link elsewhere goes to the real browser
+  origin under `/raw/`, `/proxy/` or `/web/` (a plugin's own page, [web views](web-views.md)); `native_view_command` hands the page API the host's word (a web view's data, visibility, the theme) without a reload; a clicked link elsewhere goes to the real browser
   (`shell/native_view.rs`). Each sits in a clip box of its own, so an HTML embed card's view is
   cropped to its scroller ([embed cards](files-and-previews.md#embed-cards)); the wheel over a
   passive one (a card nobody clicked into) goes back to the window's page through an app-wide
@@ -302,7 +311,8 @@ app-build` (never the root `cargo`).
   PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
   snippets), the Claude MCP connector sign-in through a PTY (use `/mcp` in a Claude session), a
   per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its tools refuse and
-  say why), and code signing. `connect` has no long-lived ssh
+  say why), pasting Antigravity's sign-in code (it reads it from a terminal; sign in from one), and
+  code signing. `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job

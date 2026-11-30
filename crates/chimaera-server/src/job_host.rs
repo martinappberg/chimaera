@@ -1092,7 +1092,7 @@ mod tests {
 
     #[tokio::test]
     async fn allocation_shutdown_keeps_durable_ownership_without_endpoints() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-job-close-{}",
             chimaera_core::generate_token()
         ));
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-job-{label}-{}",
             &chimaera_core::generate_token()[..12]
         ));

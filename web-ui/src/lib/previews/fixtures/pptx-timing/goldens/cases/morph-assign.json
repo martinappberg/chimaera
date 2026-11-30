@@ -1,0 +1,128 @@
+{
+  "part": "morph-assign.xml",
+  "id": 0,
+  "transition": {
+    "kind": "morph",
+    "dir": null,
+    "dur": 1000,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": "byObject"
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0,
+  "morphPairs": {
+    "from": "before/morph-assign.xml",
+    "pairs": [
+      [
+        "2",
+        "4",
+        "look"
+      ],
+      [
+        "3",
+        "5",
+        "look"
+      ],
+      [
+        "10",
+        "110",
+        "look"
+      ],
+      [
+        "11",
+        "111",
+        "look"
+      ],
+      [
+        "12",
+        "112",
+        "look"
+      ],
+      [
+        "13",
+        "113",
+        "look"
+      ],
+      [
+        "14",
+        "114",
+        "look"
+      ],
+      [
+        "15",
+        "115",
+        "look"
+      ],
+      [
+        "21",
+        "22",
+        "look"
+      ],
+      [
+        "20",
+        "23",
+        "look"
+      ],
+      [
+        "30",
+        "130",
+        "look"
+      ],
+      [
+        "31",
+        "131",
+        "look"
+      ],
+      [
+        "32",
+        "132",
+        "look"
+      ],
+      [
+        "33",
+        "133",
+        "look"
+      ],
+      [
+        "34",
+        "134",
+        "look"
+      ],
+      [
+        "35",
+        "135",
+        "look"
+      ],
+      [
+        "36",
+        "136",
+        "look"
+      ],
+      [
+        "40",
+        "41",
+        "look"
+      ],
+      [
+        "50",
+        "52",
+        "look"
+      ]
+    ],
+    "leave": [],
+    "arrive": [
+      "42",
+      "43",
+      "51"
+    ]
+  }
+}

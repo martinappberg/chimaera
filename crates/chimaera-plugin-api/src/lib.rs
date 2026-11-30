@@ -1,10 +1,17 @@
 //! The Rust side of the `chimaera:plugin` WIT world (`wit/chimaera.wit`,
-//! package `chimaera:plugin@0.2.0`): what a Chimaera plugin implements
+//! package `chimaera:plugin@0.6.0`): what a Chimaera plugin implements
 //! ([`Plugin`]), what it may ask the host ([`host`], and the platform's
 //! [`platform`]). Design: `docs/design/plugin-system-plan.md` (the host) and
 //! `docs/design/plugin-platform-plan.md` (screens, surfaces, files, settings,
-//! output folders, programs). A 0.1 plugin moves to 0.2 by bumping this
-//! dependency and its manifest's `api`: every new export has a default.
+//! output folders, programs) and `docs/design/rich-views-plan.md` (0.3's web
+//! pages; 0.4's calls to them and reveal). 0.5 adds package reads and writes
+//! ([`platform::package_read`], [`platform::package_write`], built with
+//! [`PackageEdit`]) and holds ([`platform::held`], [`platform::watch_hold`],
+//! the `hold-ended` event). 0.6 adds reads of the plugin's installed data
+//! packs ([`platform::tool_read`], [`platform::tool_read_all`],
+//! [`platform::pack_installed`]). An older plugin moves to 0.6 by bumping
+//! this dependency and its manifest's `api`: every new export has a default,
+//! and 0.6 adds one import only.
 //!
 //! A plugin is a `cdylib` crate built for `wasm32-wasip2`:
 //!
@@ -47,11 +54,13 @@ pub use serde_json;
 use serde_json::Value;
 
 pub use chimaera::plugin::types::{
-    Context, Entry, Event, Hook, JobEnd, Level, Session, Snapshot, Stat, ToolDef, ToolResult,
+    Context, Entry, Event, HoldBy, Hook, JobEnd, Level, PackageEdit, PackageView, PartBytes,
+    PartInfo, PartSource, PartWrite, Session, Snapshot, Stat, ToolDef, ToolResult, WriteOutcome,
 };
 
 use exports::chimaera::plugin::plugin::Guest;
 use exports::chimaera::plugin::screens::Guest as ScreensGuest;
+use exports::chimaera::plugin::web::Guest as WebGuest;
 
 /// What a plugin provides. Every function has a default, so a plugin
 /// implements only what it offers; the set is the WIT world's complete
@@ -123,6 +132,13 @@ pub trait Plugin {
         let _ = (cx, job);
         ToolResult::error(format!("{name} has no answer to resume"))
     }
+
+    /// 0.3: a tar of the pages and libraries the manifest's `[web]` names,
+    /// usually `include_bytes!` of one the plugin's build made. The host asks
+    /// once per installed build. Empty: the plugin has no pages.
+    fn web_bundle() -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Wire a type implementing [`Plugin`] to the component's exports. Invoke
@@ -188,6 +204,12 @@ impl<T: Plugin> ScreensGuest for T {
     }
 }
 
+impl<T: Plugin> WebGuest for T {
+    fn web_bundle() -> Vec<u8> {
+        T::web_bundle()
+    }
+}
+
 impl ToolDef {
     /// A tool definition; `input_schema` is the tool's JSON Schema.
     pub fn new(
@@ -233,6 +255,102 @@ impl ToolResult {
             wait: Some(job.into()),
         }
     }
+
+    /// The answer waits for a call to one of the plugin's pages (one
+    /// [`platform::web_call`] returned), as [`ToolResult::wait`] does for a
+    /// job: in [`Plugin::tool_resume`] read the page's answer with
+    /// [`platform::web_call_result`]. `text` is what the agent reads if the
+    /// page outlasts the hold.
+    pub fn wait_call(call: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::wait(call, text)
+    }
+}
+
+impl PackageEdit {
+    /// An edit that changes nothing yet; add parts with the builder methods.
+    pub fn new() -> Self {
+        PackageEdit {
+            replace: Vec::new(),
+            add: Vec::new(),
+            remove: Vec::new(),
+            over_hold: false,
+            note: None,
+        }
+    }
+
+    fn part(name: impl Into<String>, source: PartSource) -> PartWrite {
+        PartWrite {
+            name: name.into(),
+            source,
+        }
+    }
+
+    /// Replace the part `name` (one the package has) with `bytes`.
+    pub fn replace(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::Bytes(bytes.into())));
+        self
+    }
+
+    /// Replace the part `name` with a workspace file, streamed by the host.
+    pub fn replace_file(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::File(path.into())));
+        self
+    }
+
+    /// Replace the part `name` with a file of the plugin's output folder.
+    pub fn replace_output(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.replace
+            .push(Self::part(name, PartSource::Output(path.into())));
+        self
+    }
+
+    /// Add the part `name` (one the package lacks) with `bytes`.
+    pub fn add(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::Bytes(bytes.into())));
+        self
+    }
+
+    /// Add the part `name` from a workspace file (`[access] files =
+    /// "read"`), streamed by the host: a picture or a film.
+    pub fn add_file(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::File(path.into())));
+        self
+    }
+
+    /// Add the part `name` from a file of the plugin's output folder.
+    pub fn add_output(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.add
+            .push(Self::part(name, PartSource::Output(path.into())));
+        self
+    }
+
+    /// Remove the part `name` (one the package has).
+    pub fn remove(mut self, name: impl Into<String>) -> Self {
+        self.remove.push(name.into());
+        self
+    }
+
+    /// Write even while a person has the file open elsewhere.
+    pub fn over_hold(mut self, yes: bool) -> Self {
+        self.over_hold = yes;
+        self
+    }
+
+    /// One line for the activity log (at most 200 characters).
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+impl Default for PackageEdit {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Snapshot {
@@ -261,6 +379,13 @@ pub mod host {
     /// `path` is workspace-relative; no component may be a symlink.
     pub fn read(cx: &Context, path: &str, cap: u32) -> Result<Vec<u8>, String> {
         raw::read(cx, path, cap)
+    }
+
+    /// [`read`] from `offset` (0.3): at most `cap` bytes (clamped to 8 MiB),
+    /// empty at or past the end. For a header past the first 8 MiB, or the
+    /// records an index points at.
+    pub fn read_at(cx: &Context, path: &str, offset: u64, cap: u32) -> Result<Vec<u8>, String> {
+        raw::read_at(cx, path, offset, cap)
     }
 
     /// Size, mtime and kind of a workspace path (never through a symlink).
@@ -331,7 +456,7 @@ pub mod host {
 /// the roots, and programs run as jobs. Bounded by the host like [`host`].
 pub mod platform {
     use super::chimaera::plugin::platform as raw;
-    use super::{Context, Entry};
+    use super::{Context, Entry, HoldBy, PackageEdit, PackageView, WriteOutcome};
     use serde_json::Value;
 
     /// Bytes of a file in the plugin's output folder for this workspace,
@@ -421,8 +546,194 @@ pub mod platform {
     }
 
     /// A declared side program: `{"installed", "version", "found_on_path", ...}`.
+    /// For a data tool (0.6, `kind = "data"`): `{"kind": "data", "packs":
+    /// [{"pack", "version", "installed", "current", ...}]}`.
     pub fn tool_state(cx: &Context, tool: &str) -> Value {
         serde_json::from_str(&raw::tool_state(cx, tool)).unwrap_or(Value::Null)
+    }
+
+    /// The most the host answers to one [`tool_read`].
+    const TOOL_READ_MAX: u32 = 8 << 20;
+
+    /// Bytes of `path` inside the installed data pack `pack` of this
+    /// plugin's data tool `tool` (0.6; `[[tools]] kind = "data"`), from
+    /// `offset`, at most `cap` (≤ 8 MiB a call). `path` is relative to the
+    /// pack's folder; `..`, absolute paths, dot-names and links are refused,
+    /// and so is a pack that is not installed at the manifest's version.
+    /// The host allows 600 reads a minute per plugin and workspace.
+    pub fn tool_read(
+        cx: &Context,
+        tool: &str,
+        pack: &str,
+        path: &str,
+        offset: u64,
+        cap: u32,
+    ) -> Result<Vec<u8>, String> {
+        raw::tool_read(cx, tool, pack, path, offset, cap)
+    }
+
+    /// The whole of `path` in a data pack (0.6), read 8 MiB at a time until
+    /// a short read. A file longer than `max` bytes is an error, and no more
+    /// than `max` + 1 bytes are ever held, so `max` bounds the memory used.
+    pub fn tool_read_all(
+        cx: &Context,
+        tool: &str,
+        pack: &str,
+        path: &str,
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let want = (max - out.len())
+                .saturating_add(1)
+                .min(TOOL_READ_MAX as usize) as u32;
+            let got = raw::tool_read(cx, tool, pack, path, out.len() as u64, want)?;
+            let short = got.len() < want as usize;
+            out.extend_from_slice(&got);
+            if out.len() > max {
+                return Err(format!("{path} is larger than {max} bytes"));
+            }
+            if short {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Whether the data pack `pack` of `tool` is installed at the version
+    /// the manifest declares (0.6), so [`tool_read`] can read it; from
+    /// [`tool_state`]. A pack installed at an older version reads as not
+    /// installed until the person updates it.
+    pub fn pack_installed(cx: &Context, tool: &str, pack: &str) -> bool {
+        pack_current(&tool_state(cx, tool), pack)
+    }
+
+    /// [`pack_installed`]'s reading of a `tool_state` answer: pure, so a
+    /// native test can check it.
+    pub(crate) fn pack_current(state: &Value, pack: &str) -> bool {
+        state
+            .get("packs")
+            .and_then(Value::as_array)
+            .and_then(|packs| {
+                packs
+                    .iter()
+                    .find(|p| p.get("pack").and_then(Value::as_str) == Some(pack))
+            })
+            .is_some_and(|p| {
+                p.get("installed").is_some_and(|i| i.is_object())
+                    && p.get("current").and_then(Value::as_bool) == Some(true)
+            })
+    }
+
+    /// A call to one of the plugin's own pages (0.4): the `web` node `id`
+    /// in view `view`, its `chimaera.handle(method, fn)`.
+    #[derive(Debug, Clone, Default, serde::Serialize)]
+    pub struct WebCall {
+        pub view: String,
+        pub id: String,
+        pub method: String,
+        pub args: Value,
+        /// A file view's file (workspace-relative): which file the page
+        /// shows, for the window's node and the headless host's render.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub file: Option<String>,
+        /// Skip any window and ask a fresh headless page.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub fresh: bool,
+    }
+
+    /// Ask the page of `web` node `id` in `view` to run `method` with
+    /// `args` (0.4). The window showing that node answers, else a headless
+    /// browser on this host. Returns the call's id at once: answer
+    /// [`super::ToolResult::wait_call`] with it and read the answer with
+    /// [`web_call_result`] in `tool_resume`.
+    pub fn web_call(
+        cx: &Context,
+        view: &str,
+        id: &str,
+        method: &str,
+        args: &Value,
+    ) -> Result<String, String> {
+        web_call_with(
+            cx,
+            &WebCall {
+                view: view.into(),
+                id: id.into(),
+                method: method.into(),
+                args: args.clone(),
+                ..WebCall::default()
+            },
+        )
+    }
+
+    /// [`web_call`] with a file or `fresh`.
+    pub fn web_call_with(cx: &Context, call: &WebCall) -> Result<String, String> {
+        let spec = serde_json::to_string(call).map_err(|e| e.to_string())?;
+        raw::web_call(cx, &spec)
+    }
+
+    /// A call's answer (0.4): `Ok(Some(value))` once the page answered,
+    /// `Ok(None)` while it still waits, `Err(why)` when it failed.
+    pub fn web_call_result(cx: &Context, call: &str) -> Result<Option<Value>, String> {
+        match raw::web_call_result(cx, call)? {
+            Some(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| format!("the page's answer is not JSON: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    /// Open one of the plugin's views beside the calling session, without
+    /// taking focus (0.4): `{"view", "args"?}` for a tab view, `{"file",
+    /// "args"?}` for a file it claims. Only from a session's own call, at
+    /// most 4 a minute per session. What happened, in words.
+    pub fn reveal(cx: &Context, spec: &Value) -> Result<String, String> {
+        raw::reveal(cx, &spec.to_string())
+    }
+
+    /// Read a zip package in the workspace (0.5; `[access] files = "read"`):
+    /// its sha256, its part list, and the named `parts` from `offset` (the
+    /// first part only when several are named), at most `cap` bytes in all
+    /// (≤ 8 MiB). No names: the list alone. One call reads one version.
+    pub fn package_read(
+        cx: &Context,
+        path: &str,
+        parts: &[&str],
+        offset: u64,
+        cap: u32,
+    ) -> Result<PackageView, String> {
+        let parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+        raw::package_read(cx, path, &parts, offset, cap)
+    }
+
+    /// Change a zip package the manifest's `[access] writes` covers (0.5).
+    /// `source: None` edits `target` in place, and `expect` must be its
+    /// sha256 as last read. `source: Some(path)` (a workspace path, or
+    /// `output:<path>`) is read, edited and written to `target`; `expect:
+    /// None` then means `target` must not exist yet. Never writes over a
+    /// version it was not told about: [`WriteOutcome::Changed`] then carries
+    /// the hash on disk, and [`WriteOutcome::Held`] says a person has the
+    /// file open and the edit did not say `over_hold`.
+    pub fn package_write(
+        cx: &Context,
+        target: &str,
+        source: Option<&str>,
+        expect: Option<&str>,
+        edit: &PackageEdit,
+    ) -> Result<WriteOutcome, String> {
+        raw::package_write(cx, target, source, expect, edit)
+    }
+
+    /// Whether a person has `path` open elsewhere (0.5): an office app on
+    /// this host, or the Chimaera app's round trip.
+    pub fn held(cx: &Context, path: &str) -> Result<Option<HoldBy>, String> {
+        raw::held(cx, path)
+    }
+
+    /// Hear `hold-ended(path)` once, when `path` stops being held (0.5;
+    /// declare `hold-ended` in `[provides] events`). A path not held now is
+    /// an error. In memory only: after a daemon restart, ask [`held`] again.
+    pub fn watch_hold(cx: &Context, path: &str) -> Result<(), String> {
+        raw::watch_hold(cx, path)
     }
 }
 
@@ -464,5 +775,26 @@ pub mod ui {
 
     pub fn callout(text: &str, tone: &str) -> Value {
         json!({"type": "callout", "text": text, "tone": tone})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform::pack_current;
+    use serde_json::json;
+
+    #[test]
+    fn a_pack_is_installed_only_at_the_declared_version() {
+        let state = json!({"tool": "icons", "kind": "data", "packs": [
+            {"pack": "a", "installed": {"version": "1"}, "current": true},
+            {"pack": "b", "installed": {"version": "0"}, "current": false},
+            {"pack": "c", "installed": null, "current": false},
+        ]});
+        assert!(pack_current(&state, "a"));
+        assert!(!pack_current(&state, "b"));
+        assert!(!pack_current(&state, "c"));
+        assert!(!pack_current(&state, "d"));
+        assert!(!pack_current(&json!(null), "a"));
+        assert!(!pack_current(&json!({"installed": true}), "a"));
     }
 }

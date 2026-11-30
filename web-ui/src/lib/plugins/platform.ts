@@ -10,6 +10,7 @@
  * `/ws/events` reach listeners through `onPlatformFrame`, so a screen
  * re-renders when its plugin says it changed.
  */
+import { writable, type Readable } from "svelte/store";
 import { api, ApiError } from "../net/api";
 import { isAbsolute, joinPath, relativeTo } from "../shared/paths";
 import type { WorkspacePlugin } from "./store";
@@ -22,6 +23,8 @@ export interface ViewDecl {
   title: string;
   slot: Slot;
   icon: string | null;
+  /** A `tab` view with a sidebar row of its own (0.3, `[[views]] rail`). */
+  rail: boolean;
 }
 
 export interface FileKindDecl {
@@ -51,15 +54,46 @@ export interface SettingDecl {
   max: number | null;
 }
 
-/** A side program the plugin can download (`[[tools]]`, §8). */
+/** What a tool kind is: side programs it runs (`programs`, one build per
+ *  platform) or data packs it only reads (`data`, API 0.6: one archive for
+ *  every computer, each pack installed on its own). An older daemon sends no
+ *  kind: programs. */
+export type ToolKind = "programs" | "data";
+
+/** One data pack a data tool offers (`[[tools.packs]]`). */
+export interface PackDecl {
+  id: string;
+  name: string;
+  version: string;
+  download: { host: string; size: number | null } | null;
+}
+
+/** A side program the plugin can download (`[[tools]]`, §8), or a set of
+ *  data packs (`kind: "data"`: `version` is empty, `programs` and
+ *  `download` empty, the packs carry their own). */
 export interface ToolDecl {
   id: string;
   name: string;
+  kind: ToolKind;
   version: string;
   programs: string[];
   home: string | null;
   /** What Install downloads on this host; null: no build for it. */
   download: { host: string; size: number | null } | null;
+  packs: PackDecl[];
+}
+
+/** The wire's tool kind: absent is a program tool (an older daemon); a
+ *  kind this client doesn't know is null and its row is dropped. */
+function toolKind(v: unknown): ToolKind | null {
+  if (v === undefined || v === null || v === "programs") return "programs";
+  return v === "data" ? "data" : null;
+}
+
+function downloadOf(v: unknown): { host: string; size: number | null } | null {
+  const d = v as Record<string, unknown> | null | undefined;
+  const host = text(d?.host);
+  return host !== null ? { host, size: num(d?.size) } : null;
 }
 
 export interface PlatformTables {
@@ -100,7 +134,9 @@ export function normalizePlatform(raw: unknown): PlatformTables {
     const id = text(o?.id);
     const title = text(o?.title);
     const slot = o?.slot as Slot;
-    if (id !== null && title !== null && SLOTS.includes(slot)) views.push({ id, title, slot, icon: text(o.icon) });
+    if (id !== null && title !== null && SLOTS.includes(slot)) {
+      views.push({ id, title, slot, icon: text(o.icon), rail: o.rail === true && slot === "tab" });
+    }
   }
   const files: FileKindDecl[] = [];
   for (const f of list(r.files)) {
@@ -144,17 +180,33 @@ export function normalizePlatform(raw: unknown): PlatformTables {
     const o = t as Record<string, unknown>;
     const id = text(o?.id);
     const name = text(o?.name);
+    const kind = toolKind(o?.kind);
+    if (id === null || name === null || kind === null) continue;
+    if (kind === "data") {
+      const packs: PackDecl[] = [];
+      for (const p of list(o.packs)) {
+        const po = p as Record<string, unknown>;
+        const pid = text(po?.id);
+        const pname = text(po?.name);
+        const pversion = text(po?.version);
+        if (pid === null || pname === null || pversion === null || packs.some((x) => x.id === pid)) continue;
+        packs.push({ id: pid, name: pname, version: pversion, download: downloadOf(po.download) });
+      }
+      if (packs.length === 0) continue;
+      tools.push({ id, name, kind, version: "", programs: [], home: text(o.home), download: null, packs });
+      continue;
+    }
     const version = text(o?.version);
-    if (id === null || name === null || version === null) continue;
-    const d = o.download as Record<string, unknown> | null | undefined;
-    const host = text(d?.host);
+    if (version === null) continue;
     tools.push({
       id,
       name,
+      kind,
       version,
       programs: strings(o.programs),
       home: text(o.home),
-      download: host !== null ? { host, size: num(d?.size) } : null,
+      download: downloadOf(o.download),
+      packs: [],
     });
   }
   return { views, files, actions, settings, programs: strings(r.programs), tools };
@@ -373,11 +425,12 @@ export async function fetchView(
   ws: string,
   pid: string,
   view: string,
-  opts: { file?: string; width?: "narrow" | "wide" } = {},
+  opts: { file?: string; width?: "narrow" | "wide"; args?: Record<string, unknown> } = {},
 ): Promise<RenderResult> {
   const q = new URLSearchParams();
   if (opts.file !== undefined) q.set("file", opts.file);
   if (opts.width !== undefined) q.set("width", opts.width);
+  if (opts.args !== undefined && Object.keys(opts.args).length > 0) q.set("args", JSON.stringify(opts.args));
   const qs = q.toString();
   const b = await body<RenderWire>(
     await api(`${base(ws, pid)}/views/${encodeURIComponent(view)}${qs ? `?${qs}` : ""}`),
@@ -387,6 +440,23 @@ export async function fetchView(
 
 /** A node's action: the view's new tree, `null` (keep what it shows), or
  *  why it failed. */
+/** A page of the plugin's own bundle for a `web` node: its URL under a
+ *  grant ticket (`/web/{grant}/{entry}`, `plugins::web`). Asked again while
+ *  the node is shown, it answers the same URL and keeps it alive. */
+export async function mintWebPage(ws: string, pid: string, entry: string, theme = ""): Promise<string> {
+  // The window's theme rides along: a headless page the daemon opens for
+  // a plugin's call (no window showing it) wears the same one.
+  const b = await body<{ url?: unknown; error?: unknown }>(
+    await api(`${base(ws, pid)}/web`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(theme !== "" ? { entry, theme } : { entry }),
+    }),
+  );
+  if (typeof b.url !== "string") throw new Error(typeof b.error === "string" ? b.error : "no page");
+  return b.url;
+}
+
 export async function postViewAction(
   ws: string,
   pid: string,
@@ -408,18 +478,23 @@ export async function postViewAction(
 
 export interface FileActionAnswer {
   message: string | null;
-  open: { view: string; file?: string } | null;
+  /** A view to open: a tab view, or a file view on `file` (workspace-relative;
+   *  null: the file the action ran on). */
+  open: { view: string; file: string | null } | null;
 }
 
 export async function postFileAction(ws: string, pid: string, action: string, file: string): Promise<FileActionAnswer> {
-  const b = await body<{ message?: string | null; open?: { view: string; file?: string } | null }>(
+  const b = await body<{ message?: string | null; open?: { view: string; file?: string | null } | null }>(
     await api(`${base(ws, pid)}/file-actions/${encodeURIComponent(action)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ file }),
     }),
   );
-  return { message: b.message ?? null, open: b.open ?? null };
+  return {
+    message: b.message ?? null,
+    open: b.open ? { view: b.open.view, file: typeof b.open.file === "string" ? b.open.file : null } : null,
+  };
 }
 
 export async function fetchQuery(ws: string, pid: string, name: string, args: unknown): Promise<unknown> {
@@ -548,15 +623,25 @@ export async function clearOutput(pid: string): Promise<OutputUse> {
 }
 
 /** A tool on this host (`GET /plugins/{pid}/tools`): the card's Tools
- *  section. `current`: the installed version is the declared one. */
+ *  section, one row per program tool and one per data pack. `current`: the
+ *  installed copy is the declared one (for a pack, the same bytes: a pack
+ *  republished under its version reads as not current). */
 export interface ToolState {
   tool: string;
+  kind: ToolKind;
+  /** A data pack's id (its row's own); null for a program tool. */
+  pack: string | null;
+  /** The row's name: the program tool's, or the pack's. */
   name: string;
+  /** The tool's name (a pack's set, "Icon packs"); a program tool's own. */
+  toolName: string;
   version: string;
   programs: string[];
   installing: boolean;
   /** While installing: the stage (`downloading`, `unpacking`, `setting
-   *  up`) and, downloading, the bytes so far of the declared size. */
+   *  up`; for a data pack also `replacing`, while it waits for reads to
+   *  end, and `removing`, while a removal does: it holds the row the same
+   *  way) and, downloading, the bytes so far of the declared size. */
   progress: { stage: string; done: number; total: number } | null;
   installed: { version: string; bytes: number; installed_ms: number } | null;
   current: boolean;
@@ -568,7 +653,11 @@ function toolState(raw: unknown): ToolState | null {
   const tool = text(o.tool);
   const name = text(o.name);
   const version = text(o.version);
-  if (tool === null || name === null || version === null) return null;
+  const kind = toolKind(o.kind);
+  if (tool === null || name === null || version === null || kind === null) return null;
+  // A pack row without its pack can't be installed or removed by name.
+  const pack = kind === "data" ? text(o.pack) : null;
+  if (kind === "data" && pack === null) return null;
   const i = o.installed as Record<string, unknown> | null | undefined;
   const iv = text(i?.version);
   const d = o.download as Record<string, unknown> | null | undefined;
@@ -577,9 +666,12 @@ function toolState(raw: unknown): ToolState | null {
   const stage = text(pr?.stage);
   return {
     tool,
+    kind,
+    pack,
     name,
+    toolName: kind === "data" ? (text(o.tool_name) ?? tool) : name,
     version,
-    programs: strings(o.programs),
+    programs: kind === "data" ? [] : strings(o.programs),
     installing: o.installing === true,
     progress: stage !== null ? { stage, done: num(pr?.done) ?? 0, total: num(pr?.total) ?? 0 } : null,
     installed: iv !== null ? { version: iv, bytes: num(i?.bytes) ?? 0, installed_ms: num(i?.installed_ms) ?? 0 } : null,
@@ -590,21 +682,45 @@ function toolState(raw: unknown): ToolState | null {
 
 const toolsBase = (pid: string): string => `/plugins/${encodeURIComponent(pid)}/tools`;
 
+/** A row's identity: its tool, and its pack for a data pack. */
+export function toolKey(t: Pick<ToolState, "tool" | "pack">): string {
+  return t.pack === null ? t.tool : `${t.tool}\u0000${t.pack}`;
+}
+
+/** The route's rows, decoded: malformed rows dropped, and a row whose tool
+ *  and pack repeat an earlier one dropped too (the card keys rows by them). */
+export function toolStates(raw: unknown): ToolState[] {
+  const seen = new Set<string>();
+  const out: ToolState[] = [];
+  for (const r of list(raw)) {
+    const t = toolState(r);
+    if (t === null || seen.has(toolKey(t))) continue;
+    seen.add(toolKey(t));
+    out.push(t);
+  }
+  return out;
+}
+
 export async function fetchTools(pid: string): Promise<ToolState[]> {
   const b = await body<{ tools?: unknown[] }>(await api(toolsBase(pid)));
-  return list(b.tools)
-    .map(toolState)
-    .filter((t): t is ToolState => t !== null);
+  return toolStates(b.tools);
 }
 
-/** Install or update: download, check, unpack, set up. Answers once it is
- *  in place (a large download takes a while); the error is the daemon's. */
-export async function installTool(pid: string, tool: string): Promise<void> {
-  await body<unknown>(await api(`${toolsBase(pid)}/${encodeURIComponent(tool)}/install`, { method: "POST" }));
+/** A tool's route, or one of its data packs'. */
+function toolPath(pid: string, tool: string, pack: string | null): string {
+  const t = `${toolsBase(pid)}/${encodeURIComponent(tool)}`;
+  return pack === null ? t : `${t}/packs/${encodeURIComponent(pack)}`;
 }
 
-export async function removeTool(pid: string, tool: string): Promise<void> {
-  await body<unknown>(await api(`${toolsBase(pid)}/${encodeURIComponent(tool)}`, { method: "DELETE" }));
+/** Install or update: download, check, unpack, set up (a data pack: download,
+ *  check, unpack; nothing in it runs). Answers once it is in place (a large
+ *  download takes a while); the error is the daemon's. */
+export async function installTool(pid: string, tool: string, pack: string | null = null): Promise<void> {
+  await body<unknown>(await api(`${toolPath(pid, tool, pack)}/install`, { method: "POST" }));
+}
+
+export async function removeTool(pid: string, tool: string, pack: string | null = null): Promise<void> {
+  await body<unknown>(await api(toolPath(pid, tool, pack), { method: "DELETE" }));
 }
 
 /** An install's progress in words: "Downloading · 84 of 152 MB",
@@ -618,12 +734,51 @@ export function progressWords(p: ToolState["progress"]): { text: string; fractio
   return { text: stage, fraction: null };
 }
 
-/** A tool's one line before install: "TeX Live 2026.09 · 152 MB from
- *  github.com", or that this host has no build of it. */
-export function downloadWords(t: ToolDecl): string {
-  if (t.download === null) return `${t.name} ${t.version} · no build for this computer`;
-  const size = t.download.size !== null ? ` · ${sizeWords(t.download.size)}` : "";
-  return `${t.name} ${t.version}${size} from ${t.download.host}`;
+/** "about 12 MB": a download's size rounded up to whole megabytes (10^6
+ *  bytes, as the daemon counts them in a data pack's Can line), at least 1. */
+export function aboutMegabytes(bytes: number): string {
+  return `about ${Math.max(1, Math.ceil(bytes / 1_000_000))}\u00a0MB`;
+}
+
+/** The Install / Update button's tooltip: what a click does. */
+export function installTitle(t: ToolState, plugin: string): string {
+  const from = t.download === null ? "" : ` from ${t.download.host}`;
+  if (t.kind === "data") {
+    const size = t.download?.size != null ? ` (${aboutMegabytes(t.download.size)})` : "";
+    return `Downloads ${t.name} ${t.version}${from}${size}, checks it and keeps it in ${plugin}'s own folder. It is only read, never run.`;
+  }
+  return `Downloads ${t.name} ${t.version}, checks it, and keeps it in ${plugin}'s own folder; nothing else on this computer changes`;
+}
+
+/** A group of the card's Tools rows: a program tool alone, or a data tool's
+ *  packs, under the tool's name (`title`) when it has more than one. */
+export interface ToolGroup {
+  key: string;
+  title: string | null;
+  rows: ToolState[];
+}
+
+/** The rows grouped in the daemon's order: a data tool's packs gather at its
+ *  first pack's place. */
+export function groupTools(rows: ToolState[]): ToolGroup[] {
+  const groups: ToolGroup[] = [];
+  const data = new Map<string, ToolGroup>();
+  for (const t of rows) {
+    if (t.kind !== "data") {
+      groups.push({ key: `p:${toolKey(t)}`, title: null, rows: [t] });
+      continue;
+    }
+    const g = data.get(t.tool);
+    if (g !== undefined) {
+      g.rows.push(t);
+      continue;
+    }
+    const fresh: ToolGroup = { key: `d:${t.tool}`, title: null, rows: [t] };
+    data.set(t.tool, fresh);
+    groups.push(fresh);
+  }
+  for (const g of data.values()) if (g.rows.length > 1) g.title = g.rows[0].toolName;
+  return groups;
 }
 
 export interface SettingValue extends SettingDecl {
@@ -700,6 +855,74 @@ export function sizeWords(bytes: number): string {
   return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${units[u]}`;
 }
 
+// --- a view's tab again in a new window ---------------------------------------
+
+type WindowCopier = (paneId: string) => Promise<boolean>;
+let windowCopier: WindowCopier | null = null;
+
+/** App-level wiring (the layout owns windows); null unregisters. */
+export function setWindowCopier(fn: WindowCopier | null): void {
+  windowCopier = fn;
+}
+
+/** Open the tab that holds `el` again in a new window, keeping it here (a
+ *  deck's show on the projector while the presenter's view stays). False
+ *  when nothing can, or the window did not open (the layer says why). */
+export function copyTabToWindow(el: Element): Promise<boolean> {
+  const paneId = el.closest("[data-pane-id]")?.getAttribute("data-pane-id");
+  if (paneId == null || windowCopier === null) return Promise.resolve(false);
+  return windowCopier(paneId);
+}
+
+// --- a file view asked for on one file --------------------------------------
+
+/** A plugin's file view, on a file it may not claim by pattern. */
+export function viewClaim(plugins: readonly WorkspacePlugin[], plugin: string, view: string): FileClaim | null {
+  const p = plugins.find((x) => x.id === plugin && x.active);
+  const v = p?.platform.views.find((x) => x.id === view && x.slot === "file");
+  return p !== undefined && v !== undefined ? { plugin: p, view: v, kind: { match: [], view: v.id, label: v.title } } : null;
+}
+
+/** A plain workspace-relative path: no empty, `.` or `..` segment, no
+ *  backslash; the daemon's `workspace_file`, checked again here because an
+ *  older daemon passed a plugin's answer through unchecked. */
+export function plainWorkspaceFile(f: string): boolean {
+  return f.length > 0 && f.length <= 1024 && !/[\\\0]/.test(f) && f.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+}
+
+/** Where a file action's `open` goes: a plugin's tab, or one of its file
+ *  views on a file of the workspace (`null`: the file the action ran on).
+ *  A file that isn't a plain workspace path opens nothing. */
+export function fileActionTarget(
+  plugins: readonly WorkspacePlugin[],
+  plugin: string,
+  open: { view: string; file: string | null },
+  from: string,
+): { kind: "tab"; view: string } | { kind: "file"; view: string; file: string } | null {
+  const v = plugins.find((x) => x.id === plugin)?.platform.views.find((x) => x.id === open.view);
+  if (v === undefined) return null;
+  if (v.slot === "file") {
+    if (open.file !== null && !plainWorkspaceFile(open.file)) return null;
+    return { kind: "file", view: v.id, file: open.file ?? from };
+  }
+  return v.slot === "tab" ? { kind: "tab", view: v.id } : null;
+}
+
+/** A file view asked for on the file at `path` (absolute), for the one
+ *  file gate that shows it, already open or about to open: the first gate
+ *  on that path takes it and clears it. `at` is when. */
+export interface FileViewRequest {
+  path: string;
+  plugin: string;
+  view: string;
+  at: number;
+}
+
+/** A request older than this is a stale one a later open must not take. */
+export const FILE_VIEW_REQUEST_MS = 10_000;
+
+export const fileViewRequest = writable<FileViewRequest | null>(null);
+
 // --- opening a plugin's tab view --------------------------------------------
 
 type ViewOpener = (plugin: string, view: string) => void;
@@ -710,11 +933,54 @@ export function setViewOpener(fn: ViewOpener | null): void {
   viewOpener = fn;
 }
 
-/** Open (or focus) a plugin's tab view. False when nothing can open it. */
-export function openPluginView(plugin: string, view: string): boolean {
+/** Open (or focus) a plugin's tab view, with `args` for its `render` in
+ *  workspace `ws` when given (a reveal, a reference chip). False when
+ *  nothing can open it. */
+export function openPluginView(plugin: string, view: string, args?: { ws: string; args: Record<string, unknown> }): boolean {
   if (viewOpener === null) return false;
+  if (args !== undefined) setViewArgs(args.ws, plugin, view, null, args.args);
   viewOpener(plugin, view);
   return true;
+}
+
+/**
+ * The args a view was last opened with (`render`'s `args`): a reveal or a
+ * reference chip says what to show ({"locus": …}); the open screen draws
+ * again with them. Kept for this page's life only, per workspace, plugin,
+ * view and file: a gesture, not layout state.
+ */
+const viewArgsStore = writable<ReadonlyMap<string, Record<string, unknown>>>(new Map());
+export const viewArgs: Readable<ReadonlyMap<string, Record<string, unknown>>> = { subscribe: viewArgsStore.subscribe };
+/** How many views' args are kept (the oldest goes first). */
+const VIEW_ARGS_MAX = 64;
+
+export function viewArgsKey(ws: string, plugin: string, view: string, file: string | null): string {
+  return `${ws}\n${plugin}\n${view}\n${file ?? ""}`;
+}
+
+export function setViewArgs(ws: string, plugin: string, view: string, file: string | null, args: Record<string, unknown>): void {
+  viewArgsStore.update((m) => {
+    const next = new Map(m);
+    const key = viewArgsKey(ws, plugin, view, file);
+    next.delete(key);
+    next.set(key, args);
+    while (next.size > VIEW_ARGS_MAX) next.delete(next.keys().next().value as string);
+    return next;
+  });
+}
+
+/** The sidebar rows active plugins ask for (`[[views]] rail`): each a tab
+ *  view of a plugin on in this workspace, in the catalog's order. */
+export function railViews(
+  plugins: readonly WorkspacePlugin[] | undefined,
+): { plugin: string; view: string; title: string; icon: string[] | null }[] {
+  return (plugins ?? []).flatMap((p) =>
+    p.active
+      ? p.platform.views
+          .filter((v) => v.rail && v.slot === "tab")
+          .map((v) => ({ plugin: p.id, view: v.id, title: v.title, icon: pluginIcon(v.icon) }))
+      : [],
+  );
 }
 
 /** A plugin tab's name: its view's title, else the view id. */

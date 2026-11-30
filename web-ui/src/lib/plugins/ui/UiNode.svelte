@@ -20,6 +20,7 @@
   import { onDestroy, onMount, untrack, type Component } from "svelte";
   import UiNode from "./UiNode.svelte";
   import DeckNode from "./DeckNode.svelte";
+  import WebNode from "./WebNode.svelte";
   import Switch from "../../shared/Switch.svelte";
   import FileIcon from "../../shared/FileIcon.svelte";
   import { pluginIcon, UNKNOWN_ICON } from "./icons";
@@ -552,6 +553,8 @@
   </div>
 {:else if kind === "slides"}
   <div class="rich tall"><DeckNode {node} /></div>
+{:else if kind === "web"}
+  <div class="rich tall web"><WebNode {node} /></div>
 {:else if kind === "button"}
   {@render actionButton(node)}
 {:else if kind === "toggle"}
@@ -1196,6 +1199,11 @@
     flex-direction: column;
     min-width: 0;
   }
+  /* A plugin's own page fills its slot: no frame of the screen's around it. */
+  .rich.web {
+    border: none;
+    border-radius: 0;
+  }
   .rich.tall {
     height: 480px;
   }
@@ -1281,9 +1289,7 @@
   }
   .problems-title {
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
+    color: color-mix(in srgb, var(--fg) 72%, var(--muted));
   }
   .problems-head .count {
     font-weight: 500;

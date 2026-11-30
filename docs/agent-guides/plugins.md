@@ -25,15 +25,19 @@ skills and connections. These are different authoring targets:
 | You want to add | Use | Start with |
 |---|---|---|
 | A workbench view, file preview/action, diagnostics, Knowledge provider, or workspace-scoped agent tool | A workbench plugin: `plugin.toml` + a WebAssembly component | The [starter below](#minimal-api-02-plugin), then the [platform reference](#the-platform-api-02) |
+| A drawing area an existing JavaScript library draws (a genome track, a molecule, a map), or a library agents' pages may import | A workbench plugin's own page: a `web` node and the `[web]` table (API 0.3); tools that ask it and open it beside the agent (0.4) | [Web views](#web-views-api-03), [calls and reveal](#asking-your-page-and-opening-views-beside-the-agent-api-04) |
 | Instructions, skills, hooks or MCP connections inside an existing agent CLI | That agent's native extension package | Its own packaging/install contract; a workbench plugin may declare it in `requires.agent_plugins` or `recommends.agent_plugins` |
 | A new agent harness or structured chat driver | Chimaera's agent integration | [Agent engine map](../../crates/chimaera-agent/AGENTS.md) and [protocol](../../crates/chimaera-agent/PROTOCOL.md); a plugin manifest cannot register a harness |
+| A tool that changes the user's Office document (add a slide, fill a template, replace a picture) | A workbench plugin with `[access] writes` (API 0.5): read the package, change parts, write it back against the hash it read | [Changing a document](#changing-a-document-package-reads-and-writes-api-05) |
 | A general workbench capability unavailable through host imports | A deliberate change to the host API | [API map](../../crates/chimaera-plugin-api/AGENTS.md), [server map](../../crates/chimaera-server/AGENTS.md), and [interface versioning](#versions-and-updates-from-the-authors-side) |
 
 Keep domain parsing, compilation orchestration and UI trees in the plugin's
 own repository. Extend the host only with a reusable capability and tests;
 the daemon and client must not branch on a new plugin's id or file format.
-Workbench plugins use the host's semantic `ui/1` trees and existing viewers,
-rather than shipping arbitrary JavaScript, HTML or a Svelte bundle.
+Workbench plugins use the host's semantic `ui/1` trees and existing viewers.
+The one exception is a drawing area that an existing JavaScript library draws:
+a 0.3 plugin may ship that page in its bundle ([web views](#web-views-api-03)).
+Everything around the drawing area stays `ui/1`.
 
 For an agent implementing a plugin, work in this order:
 
@@ -51,7 +55,10 @@ For an agent implementing a plugin, work in this order:
 5. Report commands, observed outcomes and any unverified platform or agent.
    Follow the [author checklist](#author-checklist) before releasing.
 
-The current SDK targets **API 0.2**; the host also serves the frozen 0.1 world.
+The current SDK targets **API 0.6** (0.2, plus a plugin's own web pages in
+0.3, plus calls to them and reveal in 0.4, plus package reads and writes and
+holds in 0.5, plus data packs and `tool-read` in 0.6); the host also serves
+the frozen 0.1, 0.2, 0.3, 0.4 and 0.5 worlds.
 For source questions, the authority is the
 [WIT](../../crates/chimaera-plugin-api/wit/chimaera.wit),
 [Rust SDK](../../crates/chimaera-plugin-api/src/lib.rs),
@@ -263,7 +270,7 @@ version = "0.1.1"               # the plugin's own, MAJOR.MINOR.PATCH; must equa
 summary = "Project memory your agents record as they work — findings, decisions, learnings."
 description = "Mycelium is the Arjun Raj lab's living-repository framework: …"   # optional: a few plain sentences
 homepage = "https://github.com/arjunrajlaboratory/mycelium"   # optional; the card's name links here
-category = "knowledge"          # optional; the Extensions page's group: writing | presentations | data | knowledge | agents
+category = "knowledge"          # optional; the Extensions page's group: writing | presentations | data | biology | knowledge | agents
 api = "0.1"                     # the chimaera:plugin WIT version it targets (MAJOR.MINOR): "0.1" or "0.2"
 
 [detect]                        # workspace-relative; ANY present ⇒ detected
@@ -281,6 +288,7 @@ summary = "Mycelium's own agent plugin gives claude and codex the skills that re
 [recommends.agent_plugins.claude]   # an agent-side plugin that helps, per agent; never needed
 id = "mycelium@mycelium"
 marketplace = "arjunrajlaboratory/mycelium"
+version = "0.7.2"               # optional: the agent-side plugin's version this release was written for; the card offers the agent's own update when the installed copy is older
 # [requires] summary and [requires.agent_plugins.<agent>] have the same shape, for a genuine hard requirement
 
 [setup]                         # the plugin's OWN documented setup prompt
@@ -289,7 +297,7 @@ prompt = "Set up Mycelium in this repository."
 [provides]
 knowledge = "mycelium"          # a Knowledge provider: its `knowledge` export fills the view
 mcp_tools = ["knowledge_search", "knowledge_get"]   # must equal the names `tools()` returns
-events = []                     # any of "hook", "session-ended", "switched-on", "switched-off"
+events = []                     # any of "hook", "session-ended", "switched-on", "switched-off"; 0.2: file, settings and job events; 0.5: "hold-ended"
 
 [adds]
 ui = ["Fills Knowledge and “Where things stand”"]
@@ -302,7 +310,7 @@ github = "owner/repo"
 (Real manifests: the `plugin.toml` at the root of each first-party
 repository; each names its own repository in `[release]`, which is where
 chimaera installs them from. The host records that source; a manifest alone cannot
-grant a copy the maintainer badge.
+grant a copy the maintainers' verified mark.
 `[requires] chimaera` above is an illustration; none carries it.
 Mycelium v0.1.1 moves its agent plugin from `requires` to `recommends`: the
 Knowledge reader works with no agent plugin at all; v0.1.2 adds its
@@ -312,26 +320,27 @@ What each part does, and what exists today:
 
 | Part | What it does | Where the host reads it |
 |---|---|---|
-| `category` | the group the Extensions page lists the plugin under: `writing`, `presentations`, `data`, `knowledge` or `agents`; without one, or with a name the daemon doesn't know, it is listed under Other. A first-party plugin's group is the lock's, whatever its manifest says. A daemon older than this key refuses a manifest that has it, so a plugin that sets it also sets `[requires] chimaera` | `plugins::category`, `manifest_fields` |
+| `category` | the group the Extensions page lists the plugin under: `writing`, `presentations`, `data`, `biology`, `knowledge` or `agents`; without one, or with a name the daemon doesn't know, it is listed under Other. A first-party plugin's group is the lock's, whatever its manifest says. A daemon older than this key refuses a manifest that has it, so a plugin that sets it also sets `[requires] chimaera` | `plugins::category`, `manifest_fields` |
 | `id`, `name`, `summary`, `homepage` | the card; `id` names a directory and a URL segment, so it is charset-gated (and `install` / `preview`, routes' own segments, are taken); the name links to `homepage` (an http(s) URL; opened in the system browser) | `plugins::validate`, `manifest_json` |
 | `description` | optional: a few plain sentences from the author — what the plugin is and why a person would switch it on — shown under the summary, clamped to two lines with "more"; blank is omitted (`description: null` on the wire) | `manifest_json` |
 | `version`, `api` | which build runs, and the WIT it needs; `api` is a gate | `plugins::gate`, `resolve` |
 | `detect.any` | footprint → "active here" (no path component may be a symlink); each path relative, plain components only (no `..`, `.` or absolute path: refused at parse) | `plugins::validate`, `plugins::detect_blocking` |
-| `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
-| `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer (Claude/Codex marketplace pipeline, Antigravity/Grok native source) in a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
+| `[access]` | what the plugin may read through the host: `files` (`read` / `none`), `timeline` (`none` / `read` / `notes` = read and post notes), `sessions` (`read` / `none`). A 0.1 manifest without it (or a key left out) keeps exactly what 0.1 allowed without saying: files, notes, sessions. From 0.5, `writes`: a list of glob patterns (≤ 16, each ≤ 128 bytes, ending in a literal PowerPoint extension: `pptx`, `ppsx` or `potx`) naming the documents it may change through `package-write` ([rules](#the-manifest-writes-and-hold-ended)). The card lists it; `hostfns` refuses what it doesn't allow. Narrow it to what the plugin uses — a new version that asks for more asks the user again | `plugins::capabilities`, `hostfns` |
+| `requires.agent_plugins` | a genuine hard requirement (no plugin has one today): per-agent install state (asked of the agents), "Requires the <agent> plugin <id>" on the card for agents installed here, and an install button running the agent's own installer: for Claude and Codex (the marketplace pipeline) a background job on the daemon whose output shows only if it fails, with a Stop while it runs; for Antigravity and Grok (their native source) a visible terminal; the attach sheet's step 1; codex hook trust | `agent_probe.rs`, `plugins::install_requirement` |
 | `recommends.agent_plugins` | the same shape and the same install route, attach-sheet step and hook trust, for an agent-side plugin that makes this one more useful to the agents the user runs but is never needed: the card's **Agent-side plugin** box, one row per agent installed here ("claude · installed 0.7.2", "codex · not installed [Install]") | `agent_probe.rs`, `plugins::install_requirement` |
+| `requires.agent_plugins.<agent>.version`, `recommends.agent_plugins.<agent>.version` | optional: the agent-side plugin's version this release was written for, a plain version (`1.2.0`; refused at parse otherwise). When the agent reports an older installed copy (claude's `plugin list`, codex's `plugin/installed`), that agent's row reads "installed 0.1.0 · 0.2.1 available" with **Update**, which runs the agent's own update on that click as a background job, its output shown only if it fails (claude: `plugin marketplace update` then `plugin update`; codex: `plugin marketplace upgrade` then `plugin add`). Changing it is a behaviour change, so a lock bump that moves it waits for a maintainer; it asks the user for no new trust. A daemon older than this field refuses a manifest that carries it, like any unknown key | `plugins::validate`, `agent_probe.rs`, `plugins::install_requirement` |
 | `requires.summary`, `recommends.summary` | optional: one plain sentence saying what the agent-side plugin is for; the box and the attach sheet's step 1 say it above the agents' rows (`requires_summary` / `recommends_summary` on the wire; a plain fallback when absent) | `manifest_json` |
 | `requires.chimaera` | a gate: this daemon's version must match | `plugins::gate` |
 | `setup.prompt` | a new chat session of the user's chosen agent, sent this prompt | `plugins::setup_workspace` |
 | `provides.knowledge` | the plugin is the Knowledge provider; its `knowledge` export feeds the view and `GET /workspaces/{id}/knowledge` | `knowledge.rs`, `runtime::knowledge` |
 | `provides.mcp_tools` | tools served by the chimaera MCP where active, plus the `instructions` paragraph; pre-allowed at spawn. Unique names, 1–64 ASCII letters, digits, underscores or dashes — no dots (codex pre-approves a tool by a dotted config key a dot would split); built-in names are reserved | `plugins/tools.rs`, `runtime::offer` |
 | `provides.browser` | (0.2) one of its `[[programs]]` that one of its `[[tools]]` installs: the agent browser's Chromium engine runs it for sessions where the plugin is active, when the host has no Chrome or Chromium of its own ([below](#programs-jobs-and-tools)) | `plugins/browser.rs`, `agent_browser/chromium.rs` |
-| `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
+| `provides.events` | declared events only (none by default): `hook`, `session-ended`, `switched-on`, `switched-off`; API 0.2 also supports file, settings and job events, and 0.5 `hold-ended` ([events](#events)) | `runtime`, workspace switch handler, `files.rs`, `pdata.rs`, `jobs.rs` |
 | `provides.views` | legacy string list; does not declare a platform screen. Use top-level `[[views]]` for screens | `manifest_json`; `platform::validate` for `[[views]]` |
 | `[[views]]`, `[[files]]`, `[[actions]]`, `[[settings]]` | API 0.2 screens, file kinds, file actions and declared settings; see the [platform reference](#the-platform-api-02) | `platform.rs`, `screens.rs`, `files.rs`, `pdata.rs` |
-| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged | `platform.rs`, `jobs.rs`, `toolchain.rs` |
+| `[[programs]]`, `[[tools]]` | API 0.2 native jobs and optional downloaded tools; either makes the plugin privileged. From 0.6 a tool with `kind = "data"` carries `[[tools.packs]]` instead of programs: archives the plugin only reads ([data packs](#data-packs-files-your-plugin-only-reads-api-06)); also privileged | `platform.rs`, `jobs.rs`, `toolchain.rs`, `packs.rs` |
 | `[adds]` | the card's "For you: …" (`ui`) and "For agents: …" (`agents`) sentences | the UI |
-| `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the maintainer badge additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
+| `[release] github` | where the checker and Update look for newer versions; required for release installs and must match the repository being fetched; the verified mark additionally requires a recorded official source or pinned bytes | `plugins/releases.rs`, `plugins/installed.rs`, `plugins/mod.rs` |
 
 What a manifest says is read before anything is installed, too: a card
 opened before Install, and a repository previewed from the Extensions tab's
@@ -357,12 +366,14 @@ a user's trust answer covers. Print both for your manifest, no daemon needed:
 ```sh
 chimaera plugin caps plugin.toml          # tier, digest, the Can list
 chimaera plugin caps plugin.toml --json   # the atoms too
+chimaera plugin caps new.toml --against old.toml   # what a release adds and drops, and whether only its words changed (JSON)
 ```
 
 A release whose digest isn't covered asks the user before it installs or
 updates (the running version keeps running): so a new tool, a wider
-`[access]` or a new agent-side plugin is a question for your users, and a
-release that asks for nothing new is not. A local build (`--path`) asks once
+`[access]` (a new `writes` pattern too: each is one `write` atom, sandboxed) or
+a new agent-side plugin is a question for your users, and a release that asks
+for nothing new is not. A local build (`--path`) asks once
 per id and digest, so the rebuild loop asks nothing.
 
 Antigravity and Grok agent-side packages can use `source` instead of `marketplace`:
@@ -520,6 +531,40 @@ as `knowledge`) and `mastermind`. The host ignores the `cx` a plugin passes
 back and serves the workspace and session of the call in flight, so a plugin
 cannot speak for another.
 
+## What agents read of your guidance
+
+The paragraph `instructions()` returns is the only thing that tells an agent your tools exist before it reaches for something generic, so write it for what agents really read. Measured on 2026-11-28: Claude Code (2.1.331) keeps the first 4096 characters of an MCP server's instructions and drops the rest; Codex (0.164.0) shows the instructions only as the start of each chimaera tool's description and usually prints the first 160 characters. In sixteen Claude chat runs where the PowerPoint plugin's paragraph did not reach the agent, it mostly loaded a generic skill or unpacked the deck by hand, and one run passed its task; with a paragraph that led, all sixteen passed (the plugin's `tests/evals/RESULTS.md`).
+
+The host therefore puts active plugins' paragraphs first, inside a budget that is theirs alone (`plugins/lead.rs`):
+
+- **2048 bytes for all active plugins' paragraphs together**, a blank line after each included. Chimaera's own text (a chat's plan paragraph, then the rest) follows and takes none of it.
+- **An even split, and a short paragraph gives up what it does not use.** One plugin alone may use 2046 bytes. Two are each sure of 1022, three of 680, four of 510; a 300-byte paragraph beside a long one leaves the long one 1744. Order is catalog order (by plugin id).
+- **A paragraph over its share is cut at a sentence end, never dropped.** The cut says so in place and names your guide tool: ` [Cut to fit: call deck_guide for all of PowerPoint's guidance.]`. The rest follows chimaera's own text as `PowerPoint, continued: …`, where an agent that reads the whole instructions still finds it and Claude does not. A guide tool is a tool named `guide` or ending in `_guide` (or `-guide`); without one the mark can only point to that tail. A plugin's name appears in these host-written lines without brackets or commas.
+- **With two or more plugins on, one line names them all first**: `Plugins on here: PowerPoint (deck_guide), LaTeX (latex_guide). Use their tools for their kinds of file; call a guide tool first.` It is what Codex shows of the lead, and it costs your budget nothing (at most 256 bytes on top).
+
+What to do with that:
+
+- Open with one sentence, inside the first 160 characters, that says which files or tasks are yours and names the tool to call first. That sentence is all Codex is likely to show, and it is what survives the smallest share.
+- Keep the paragraph under about 1000 bytes so it leads whole beside one other plugin, and order it most important first: a cut removes the end.
+- Offer a guide tool (`<name>_guide`) that returns everything else. Detail belongs there, not in the paragraph.
+- For Codex, the paragraph is a weak lever whatever its length. What Codex has in context from the start is its skill list, so a plugin that must steer Codex also ships an agent-side skill (`[recommends.agent_plugins.codex]`).
+
+`chimaera plugin caps plugin.toml` measures it. With the built component beside the manifest (`plugin.wasm`, or `--wasm <path>`) it runs the component's `tools` and `instructions` exports in the sandbox with nothing granted, no daemon needed, and prints the size against the budget, the opening Codex shows, and a warning for each thing that will keep an agent from reading it:
+
+```text
+pptx 0.2.2 · privileged
+caps 4fef10d5…
+  - …
+guidance: 1626 of 2046 bytes (whole while it is the only plugin with guidance on; 1022 beside one other, 680 beside two)
+  opens: PowerPoint (.pptx) work in this workspace goes through the PowerPoint plugin's tools, INSTEAD of a generic pptx skill or a deck built from scratch (pptxgenjs, b
+  warning: at 1626 bytes it leads whole only while no other plugin with guidance is on in the workspace; beside one it may be cut to 1022 bytes (beside two, 680)
+  warning: its first 160 characters name none of its tools: that opening is all Codex usually shows of it
+```
+
+`--json` carries the same under `guidance` (`bytes`, `alone`, `beside_one`, `beside_two`, `whole_with`, `guide_tool`, `opening`, `warnings`). `chimaera plugin add` and `chimaera plugin update` print the same lines for the build they installed (`GET /api/v1/plugins/{id}/guidance`; a build that is not trusted yet is not run, and says so). The first-party plugins on 2026-11-28: PowerPoint 0.2.4 949 bytes (0.2.2, the example above, was 1626), GenomeSpy 0.2.1 848, Manimble 0.1.2 629, Mycelium 0.2.1 365, Typst 0.1.0 195, LaTeX 0.1.1 178, Chromium none.
+
+An agent-side skill you ship has one rule of its own: its frontmatter must be YAML a strict loader accepts. A description with an unquoted `word: word` in it (`description: … (or a curated one: Academic, …)`) is listed by Claude Code but refused by PyYAML ("mapping values are not allowed here"), and a loader that refuses the frontmatter never offers the skill. Quote any value that holds a colon followed by a space, ` #`, or a leading `*`, `&`, `!`, `%`, `@` or `` ` ``. `node scripts/frontmatter-lint.mjs skills/*/SKILL.md` (from a chimaera checkout, any folder's files) checks it; this repository's own skills and agents are held to it by `scripts/check-agent-assets.mjs`.
+
 ## The host functions and their limits
 
 Every import in `crates/chimaera-plugin-api/wit/chimaera.wit`'s `host`
@@ -530,6 +575,7 @@ return the host's reason as a `String`). The limits are in
 | Call | What | Limit |
 |---|---|---|
 | `host::read(&cx, path, cap)` | a workspace file's bytes | workspace-relative only (`..` and absolute paths refused), `O_NOFOLLOW` on every component (no symlink anywhere in the path), at most `cap`, clamped to 8 MiB; off the reactor behind the filesystem semaphore |
+| `host::read_at(&cx, path, offset, cap)` (0.3) | the same, from `offset` | the same limits; empty at or past the end — a header past the first 8 MiB, the records an index points at |
 | `host::stat(&cx, path)` | size, `mtime_ms`, `is_dir` | the same path rules |
 | `host::list(&cx, path, cap)` | a directory's entries (`name`, `is_dir`, `is_symlink`) | the same path rules; at most `cap`, clamped to 4,096 |
 | `host::state_get` / `state_put(&cx, key, &value)` | small per-(plugin, workspace) state; `null` removes a key | 64 KiB per plugin per workspace, keys and values; in memory, so a daemon restart clears it; kept across a switch off and on and across versions |
@@ -541,7 +587,10 @@ return the host's reason as a `String`). The limits are in
 | `host::log(level, message)` | a daemon log line tagged with the plugin | 64 lines per call, 2 KiB each |
 
 And around every call (`crates/chimaera-server/src/plugins/runtime.rs`): a
-deadline of 5 s (30 s for `knowledge`), 64 MiB of linear memory across all
+deadline of 5 s (30 s for `knowledge`; a `package-read` or `package-write`
+is granted host time beyond it, 30 s and 90 s, and 120 s is the most one call
+gets in all, so hashing and splicing a large deck spends none of the guest's
+budget), 64 MiB of linear memory across all
 memories, 65,536 table elements in total, at most 16 memories, 16 tables and
 64 core instances per component, WASI with
 nothing granted (no files, env, args or network; stderr kept, 4 KiB, only to
@@ -643,8 +692,8 @@ The integration runs in the daemon's tests:
 
 What the card shows is the daemon's, never the plugin's own claim:
 
-- **The check badge** ("Verified by the Chimaera maintainers"; `first_party`
-  on the wire): the plugin's id is in `plugins/plugins.lock` — the curated
+- **"verified by Chimaera"** (the opened card's meta line; `first_party`
+  on the wire — a plugin without it wears a "not verified" tag instead): the plugin's id is in `plugins/plugins.lock` — the curated
   list the maintainers keep, whose versions follow each repository's releases
   automatically (CI-gated) — and the installed copy's `[release] github`
   matches the lock's `repo` (case-insensitive). The bytes must also match the
@@ -652,15 +701,15 @@ What the card shows is the daemon's, never the plugin's own claim:
   `source-github`. Its standing must also remain `verified`: a sandboxed
   update needs the lock's approved capability digest; a privileged build
   needs the pinned version and verified bytes. Local installs do not copy
-  that marker, so a rebuilt copy cannot assert the badge.
+  that marker, so a rebuilt copy cannot assert it.
 - **"local build"**: the copy was installed from a directory (`--path`;
   `local_path` on the wire).
 - **Can**: what it can do, in the daemon's words (`can` on the wire), for
   every plugin, verified or not — and, when it can't run on this host, why
   (`hold`: waiting for the user's trust, blocked by Chimaera, or the host's
-  policy). A sandboxed first-party update keeps the badge only while its
+  policy). A sandboxed first-party update stays verified only while its
   capability digest is the one the lock recorded (`caps`); one that asks for
-  more is the user's to trust, and loses the badge. Privileged builds require
+  more is the user's to trust, and reads "not verified". Privileged builds require
   the lock's pin even when their capability digest stays the same.
 - **Nothing about checksums.** The safety mechanism is the daemon's: it
   checks every download against the release's `SHA256SUMS` (and a
@@ -694,7 +743,7 @@ A first-party bump:
 2. Daemons that have it installed offer it: the checker asks every
    installed plugin whose manifest names `[release]`, and **Update** (or
    `chimaera plugin update <id>`) installs it. A first-party copy updated past
-   the pin keeps its check badge only when sandboxed and its capabilities
+   the pin stays verified only when sandboxed and its capabilities
    still match the lock; privileged updates require review/trust until pinned.
 3. The chimaera repository follows on its own: within the hour, the
    `plugin-lock` workflow checks the new release (`SHA256SUMS` against the
@@ -715,7 +764,9 @@ advertised tools, switch it off, watch them go).
 `plugins::tests::every_locked_release_is_what_the_lock_says` checks each
 locked release the script downloaded against the lock: both sha256s, the id,
 the version, the name, `[release] github` equal to the lock's `repo`, the
-gates, and that it says what it adds.
+gates, and that it says what it adds. The `requires.chimaera` gate is checked
+against the test's `NEWEST_RELEASED`: when a plugin's release needs a newer
+chimaera, raise that constant in the bump PR, and only to a published version.
 
 **Third-party** plugins live in their own repository and install on a daemon's
 host:
@@ -737,7 +788,7 @@ host:
   only then makes it current under `~/.chimaera/plugins/<id>/<version>/`,
   with the release's `SHA256SUMS` beside the two files (re-checked each time
   the catalog loads it). It then runs under the same host and limits as a
-  first-party plugin, off until switched on. It never gets the check badge.
+  first-party plugin, off until switched on. It always reads "not verified".
 
 ## Versions and updates, from the author's side
 
@@ -802,6 +853,7 @@ id = "document"
 title = "Document"         # required: every view has a name
 slot = "file"
 icon = "book"              # optional: a tab view's glyph, a name from the `icon` node's set
+# rail = true              # 0.3, a tab view: a sidebar row (its icon and title) while the plugin is on here
 
 [[files]]                  # files matching `match` open in `view` (Text one click away)
 match = ["*.tex", "*.ltx"] # a pattern without `/` matches the name anywhere; `**` spans folders
@@ -809,7 +861,10 @@ view = "document"          # must be a `slot = "file"` view
 label = "LaTeX"
 debounce_ms = 300          # how long a burst of changes settles (≤ 5000)
 
-[[actions]]                # a file toolbar item; its click calls on_action("", action, {"file"})
+[[actions]]                # a file toolbar item; its click calls on_action("", action, {"file"}),
+                           # which answers {"message"?, "open"?: {"view", "file"?}}: a tab view, or
+                           # a file view on `file` (workspace-relative; default: this file): one a
+                           # [[files]] kind claims, or one any of your [[actions]] match
 match = ["*.md"]
 label = "Export PDF"
 action = "export-pdf"      # never a built-in action's name (below)
@@ -829,7 +884,8 @@ view"), so a release that claims a new kind asks its users again.
 ### The exports and imports
 
 `Plugin` gains `render(cx, view, args)` (the view's tree; `args` carries
-`file` for a file view, `width` `narrow`/`wide`, `slot`), `on_action(cx, view,
+`file` for a file view, `width` `narrow`/`wide`, `slot`, and from 0.4 `args`:
+what a reveal or a reference chip opened the view with), `on_action(cx, view,
 action, payload)` (the new tree, or `None` to keep it) and `tool_resume` (a
 long agent tool's final answer, [below](#programs-jobs-and-tools)). `platform::`
 has what 0.2 adds:
@@ -879,7 +935,7 @@ daemon log).
 | `file` | **`path`** (a workspace path or `output:<path>`), `label`, `line` — a card that opens it |
 | `link` | **`text`**; `href` (http/https, opens outside) or `file` + `line` |
 | `image` | **`src`**, **`alt`** |
-| `slides` | **`slides`**: `[{title, builds: [{src, notes?, clip?}], hidden?, notes?, file?, line?, tag?}]` (a build is a picture: a workspace path or `output:<path>`; ≤ 600 slides, 40 builds each; a build's `clip` `{src, loop?, auto?, rate?}` is the video that ends on that picture: the show plays it when a click moves on to the build and holds its last frame, `loop` plays it round until the next click, `auto` moves on when it ends); `id` (names the deck: two windows on it keep step in a show), `start` (the title of the slide to open on, the first of that title when titles repeat; a new `startKey` opens on it again, for a "show this slide" action), `width` + `height` (the slides' shape, 16:9 without), `label` — a deck of pictures you rendered, in the app's slide viewer: the picture in the image viewer (zoom, the area tool that points an agent at part of a slide), a thumbnail strip, keys that walk a slide's builds and then the slides, **@** (the slide's `file` and `line` to an agent), **present** (full screen, a click a build, `hidden` slides skipped) and **presenter** (this slide, the next click, the notes, a timer). Paging is the viewer's own: no action comes back to you. It keeps its place by `title` when you draw again |
+| `slides` | **`slides`**: `[{title, builds: [{src, notes?, clip?}], hidden?, notes?, file?, line?, tag?}]` (a build is a picture: a workspace path or `output:<path>`; ≤ 600 slides, 40 builds each; a build's `clip` `{src, loop?, auto?, rate?}` is the video that ends on that picture: the show plays it when a click moves on to the build and holds its last frame, `loop` plays it round until the next click, `auto` moves on when it ends); `id` (names the deck: two windows on it keep step in a show), `start` (the title of the slide to open on, the first of that title when titles repeat; a new `startKey` opens on it again, for a "show this slide" action), `width` + `height` (the slides' shape, 16:9 without), `label` — a deck of pictures you rendered, in the app's slide viewer: the picture in the image viewer (zoom, the area tool that points an agent at part of a slide), a thumbnail strip, keys that walk a slide's builds and then the slides, **@** (the slide's `file` and `line` to an agent), **present** (full screen, a click a build, `hidden` slides skipped; each picture swaps in once decoded and a clip shows from its first frame, so a click never flashes) and **presenter** (this slide, the next click, the notes, a timer, a strip of every slide, hidden ones too, that jumps the show; **show in window** opens the show in a new window that follows it, for the projector). Paging is the viewer's own: no action comes back to you. It keeps its place by `title` when you draw again |
 | `button` | **`label`**, **`action`**, `payload`, `tone`, `icon`, `disabled`, `title` (its tooltip) |
 | `toggle` | **`label`**, **`name`**, `value`, `action` (sends `{value}` beside the payload) |
 | `select` | **`label`**, **`name`**, **`options`** (`[{value, label}]` or strings), `value`, `action` |
@@ -897,17 +953,19 @@ else a quiet "needs a newer chimaera" with its children. Actions a plugin names
 but never handles (the app carries them out): `open-file {file, line?}`,
 `open-view {view}`, `open-url {url}`, `copy {text}`, `save-to-workspace {from,
 to}` (the user's click copies an output file into the workspace; asks before
-replacing), `ask-agent {file?, line?, text}`, `install-tool {tool}` (the user's
+replacing), `ask-agent {file?, line?, text}`, `install-tool {tool, pack?}` (the user's
 click installs one of your `[[tools]]`, as the card's Install does: a progress
 bar with its stage and megabytes sits at the top of your screen meanwhile, the
 view draws again at once — `tool_state` then says `installing` — and when it is
 done).
 
-Where a view draws: `tab` (its own tab: the card's **Open**, `open-view`, a file
-action's `open`), `panel` (the dashboard, after core's sections), `file` (a
-claimed file; the view owns the pane: the root stack's last child grows to its
-height, and an `editor` or `pdf` first in a split pane, a stack or a tab fills
-it — an embedded viewer shows no path bar), `status` (a chip in a claimed file's bar), `card` (inside its
+Where a view draws: `tab` (its own tab: the card's **Open**, `open-view`, a file action's `open`, and with `rail = true` (0.3) a row in the sidebar beside Knowledge, in its icon and title, while the plugin is on in the workspace — for an app people come back to; at most two per plugin, and a view that opens from a file or an agent needs none), `panel` (the dashboard, after core's sections), `file` (a
+claimed file; the view owns the pane: the screen is at least the pane's height,
+the root stack's last child takes what is left, and an `editor` or `pdf` first
+in a split pane, a stack or a tab fills it; a root whose last child is a split
+is exactly the pane's height, the split side by side one row whose sides
+scroll on their own (stacked, the split scrolls), so a long list beside a
+viewer never stretches it — an embedded viewer shows no path bar), `status` (a chip in a claimed file's bar), `card` (inside its
 Extensions card). Any other view takes the same layout when its tree says
 `"fill": true` beside `ui` and `root` (a tab whose split puts an `image`, `slides` or `pdf`
 first in a pane: the PowerPoint plugin's Slides and Themes); otherwise a viewer
@@ -924,7 +982,8 @@ Data core draws with its own views; `publish` checks the shape:
 | `output/1` | `{source, output, state (building ok errors failed), label?, finished_ms?, changed_pages?, log?}` |
 | `sourcemap/1` | `{output, files: [path], records: [[file, line, page, x, y, width, height]]}`, ≤ 4 MiB, kept in the output folder |
 | `knowledge/1` | the Knowledge snapshot (see the [coordination section](../design/plugin-platform-plan.md#coordination-the-knowledge-redesign-2026-09-29)), ≤ 4 MiB |
-| `references/1` | ids it answers for: `{shapes: [{kind, pattern}], ids: [{id, key, kind, title, span?: {path, line, end_line}, view?}]}` — 1–16 shapes, each a regex source of ≤ 80 bytes with no groups or anchors; ≤ 5,000 ids a key; ≤ 4 MiB, kept in the output folder. Every id with a `span` or a `view` becomes a chip where its shape matches in chats and Knowledge: hover previews the span, a click opens it (or the plugin's view). `end_line` 0 means to the end of the file |
+| `status/1` | (0.5, `api = "0.5"` or later) one line above a file the plugin acts on, with up to three buttons: `{text, tone?, detail?, actions?: [{id, label, tone?}]}`; [below](#a-status-above-a-file-status1) |
+| `references/1` | ids it answers for: `{shapes: [{kind, pattern, view?: {view, args_from_match}}], ids: [{id, key, kind, title, span?: {path, line, end_line}, view?}]}` — 1–16 shapes, each a regex source of ≤ 80 bytes with no groups or anchors and at most two unbounded repeats in an alternative (bound the rest: `chr[0-9XYM]{1,2}:[0-9,]{1,13}-[0-9,]{1,13}`); ≤ 5,000 ids a key; ≤ 4 MiB, kept in the output folder. Every id with a `span` or a `view` becomes a chip where its shape matches in chats and Knowledge: hover previews the span, a click opens it (or the plugin's view). `end_line` 0 means to the end of the file. A shape with a `view` (0.4) makes **every** match a chip, with no id listed: a click opens that tab view with `args_from_match` (≤ 8 strings of ≤ 200 bytes; `"<match>"` is the matched text), so a locus in chat opens the genome view there |
 
 Paths are workspace-relative or `output:<path>`. A window asks
 `GET /workspaces/{id}/surfaces/{kind}/{version}?file=` and hears a `surface`
@@ -933,10 +992,14 @@ frame when one changes.
 ### Events
 
 `file-saved(path)` (the editor saved a file you claim), `file-changed(path)` (a
-claimed or watched file changed: an agent's write, a file operation, or the
-sweep), `settings-changed(key)`, `switched-on`, `switched-off` (on the instance
-it had, before it goes) — each only if declared in `provides.events`, and file
-events debounced per file. Declaring one of the 0.2 events needs `api = "0.2"`.
+claimed or watched file changed: an agent's write, a file operation, a
+`package-write` (yours too), or the sweep), `settings-changed(key)`,
+`switched-on`, `switched-off` (on the instance it had, before it goes) — each
+only if declared in `provides.events`, and file events debounced per file.
+Declaring one of the 0.2 events needs `api = "0.2"`. 0.5 adds
+`hold-ended(path)`: a file you asked to wait for with `watch-hold` is no
+longer open elsewhere ([holds](#holds-a-file-a-person-has-open)); it needs
+`api = "0.5"`.
 
 ### Programs, jobs and tools
 
@@ -1052,11 +1115,683 @@ first-party [Chromium plugin](https://github.com/martinappberg/chimaera-plugin-c
 is the example: a manifest, an empty component and `scripts/pin.sh`, which
 pins a Chrome for Testing version's four downloads by sha256 and size.
 
+### Web views (API 0.3)
+
+A 0.3 plugin may ship its own HTML and JavaScript page for a **drawing area**:
+a genome track, a molecule, a map, drawn by an existing JavaScript library.
+Only the drawing area is web. Lists, forms, settings and every control around
+the page stay `ui/1`. Design and reasons: [rich views, Part 2](../design/rich-views-plan.md#part-2-plugin-web-views).
+
+**The manifest.**
+
+```toml
+api = "0.3"
+
+[access]
+files = "read"            # what `chimaera.url` may read; without it, only `output:`
+
+[web]
+pages = ["genome.html"]   # pages of the bundle a `web` node may show (≤ 16)
+libraries = ["genome-spy"] # top-level bundle folders lent to agents' pages (≤ 8)
+network = ["data.genomespy.app"] # bare https hosts its pages may reach (≤ 16)
+```
+
+Each declared page, library and host is on the card's **Can** list
+("Draws its own views (web pages in a sandbox)", "Lends its genome-spy
+library to agents' pages where it is switched on", "Its pages reach
+data.genomespy.app"), so a release that adds one asks its users again.
+Web views alone keep a plugin sandboxed.
+
+**The bundle.** `Plugin::web_bundle()` returns a plain tar of the pages,
+libraries and assets: files and folders only, no links, no `..`, at most
+64 MiB and 4,096 entries unpacked. Pack it in the plugin's build and
+`include_bytes!` it (`plugins/test-web/build.rs` packs `web/` with no
+dependency). The host asks once per build and unpacks it under its cache.
+The bundle never ships in Chimaera.
+
+**The node.**
+
+```json
+{"type": "web", "entry": "genome.html", "id": "tp53", "label": "Genome view of TP53",
+ "data": {"spec": "results/tp53.genomespy.json"}, "key": 3,
+ "fallback": {"type": "callout", "text": "This chimaera cannot draw this view."}}
+```
+
+`entry` (one of `pages`) and `label` are required. `data` (≤ 64 KiB) reaches
+the page as `chimaera.data`. A new `key`, or new `data`, reaches the running
+page without a reload. The page fills its slot with no chrome of the host's
+around it: no head, no frame (the tab or screen already names it; `label` is
+its accessible name). A host that doesn't know `web` draws `fallback`.
+
+**The page.** The host appends `window.chimaera` to the page; read it from
+`DOMContentLoaded` or later. Link `chimaera:web.css` for the app's look on
+your own buttons, inputs, toolbars (`.ch-toolbar`) and tables (`.ch-table`).
+
+| Call | Does |
+|---|---|
+| `chimaera.data`, `onData(fn)` | The node's `data`; `fn` runs now (if it came) and on each change. |
+| `chimaera.theme`, `onTheme(fn)` | `{mode, vars}`; the `--ch-*` variables are already on the root. Feed your library's own theme from them and re-draw on a change; never re-colour it token by token. |
+| `chimaera.visibility`, `onVisibility(fn)` | Whether the page is shown. **Stop drawing while hidden.** |
+| `await chimaera.url(path)` | A URL your page `fetch`es, by Range too: a workspace path (needs `[access] files = "read"`; never `..` or a link) or `output:<path>`. It stays valid while the page keeps using it. |
+| `chimaera.act(action, payload)` | Your plugin's `on_action` for the view, or a built-in action. At most ten a second. |
+| `chimaera.status({state, text})` | A small line under the page, only while it says something: `warn` and `bad` at once, `busy` once it lasts past 0.6 s; `ok` and `idle` show nothing. Report a state, never narrate what the page did. |
+| `chimaera.reference({text, file?, line?, crop?})` | A draft for the agent the person works with, with a picture: `crop` is a Blob, a canvas, or a rect of the page. Honoured only right after a press in the page; never sent on its own. |
+| `await chimaera.save(name, blob)` | Writes `output:<name>` (≤ 8 MiB, within the output quota). |
+| `chimaera.handle(method, fn)` | 0.4: answers your plugin's `web_call` to `method` with `fn(args)` (a value or a Promise, ≤ 64 KiB). Returns a function that stops it. [Below](#asking-your-page-and-opening-views-beside-the-agent-api-04). |
+
+**What the page may reach.** The page has no origin. Its CSP: scripts,
+styles and fonts from the daemon (its own bundle), `'unsafe-eval'` and
+`'wasm-unsafe-eval'`, images and media from the daemon, `data:` and
+`blob:`, and requests to the daemon, `data:` URLs (the page's own bytes, such
+as a library's built-in WebAssembly) and the hosts in `network` only.
+Workers only from `blob:` (fetch a worker script from the bundle and start it from a `blob:` URL, so it keeps the page's CSP). No forms, no popups, no navigating away: a framed
+page sits inside a guard that stops its navigation, and the app's own view
+refuses it. Every file of the bundle is served with
+`Access-Control-Allow-Origin: *`, so ES modules load from it.
+
+**Limits.** At most four web views run in a window; the least recently
+shown closes first and shows its last picture. A view hidden for two
+minutes closes. A page must stop drawing while hidden.
+
+**Libraries for agents' pages.** An agent's page in a workspace where
+your plugin is on may import a declared library as
+`chimaera:lib/<name>/<file>` (a `<script src>` or an `import`). Where the
+plugin is off the import fails and the page's host offers to turn it on.
+A page that imports it may also reach your declared hosts.
+
+### Asking your page, and opening views beside the agent (API 0.4)
+
+0.4 adds three `platform` imports to 0.3's world (the host serves 0.3
+beside it, frozen in `wit-0.3/`). They let a tool look at, query and open
+the view the person sees — and look even when nobody has it open.
+`plugins/test-web` uses each one.
+
+**A call to your page.** The page answers a method with
+`chimaera.handle(method, fn)`: `fn(args)` returns a JSON value or a
+Promise of one (≤ 64 KiB; a throw is the call's error). Register handlers
+as soon as you can answer; a call that arrives first waits up to 15 s for
+its handler.
+
+```js
+chimaera.handle("look", async ({ width }) => {
+  const png = await api.exportPng(width);           // your library's own export
+  return { picture: await chimaera.save("look.png", png), region: api.region() };
+});
+```
+
+The tool names the `web` node by its view and `id` (and a file view's
+file), answers `wait_call`, and reads the answer in `tool_resume`:
+
+```rust
+fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
+    match platform::web_call(&cx, "genome", "genome", "look", &json!({"width": 1200})) {
+        Ok(call) => ToolResult::wait_call(call, "the view is still drawing"),
+        Err(e) => ToolResult::error(e),
+    }
+}
+
+fn tool_resume(cx: Context, _name: &str, call: &str) -> ToolResult {
+    match platform::web_call_result(&cx, call) {
+        Ok(Some(v)) => ToolResult::text(format!("![the view]({})\n{}", v["picture"].as_str().unwrap_or(""), v["region"])),
+        Ok(None) => ToolResult::text("the view is still drawing"),
+        Err(why) => ToolResult::error(why),
+    }
+}
+```
+
+- **Who answers.** The window that shows that node on screen (focused
+  first). When none does, or the call says `fresh: true`
+  (`platform::web_call_with`), the daemon opens the same page in its own
+  headless Chromium — your view rendered as a window would render it, its
+  node's `data` and the window's last theme — and asks it there. Its
+  `act`, `status` and `reference` go nowhere: what the person's view
+  reports stays the person's, and it can't navigate away from its page. A
+  call to a file view names its `file`. A window that can't ask its page
+  (it stopped showing it) hands the call to the headless page; what your
+  page answered, a thrown error too, is the answer.
+- **Answer `wait_call`; never poll.** Your instance is busy while your
+  tool runs, and the headless host renders your view in it, so a tool
+  that loops on `web_call_result` blocks the very render it waits for.
+  A `render` can't call a page.
+- **Where no browser may start.** On a cluster login node (or where the
+  daemon can't tell) the headless host refuses, and the call's error says
+  so plainly: no window shows the view, open it, or open the workspace as a
+  cluster job. With no Chrome or Chromium on the host, the error names the
+  Chromium plugin and `browser.path`.
+- **Limits.** A call waits at most 45 s; an answer is at most 64 KiB (a
+  picture or a table goes through `chimaera.save` and comes back as an
+  `output:` path, which `![…](output:…)` in the answer shows the agent);
+  8 calls per plugin wait at once; at most 2 headless pages run, each
+  closed after 2 idle minutes. A finished call's answer is kept 2 minutes.
+
+**Reveal: a view beside the agent.** `platform::reveal(cx, &json!({"view":
+"genome", "args": {"locus": "chr17:7,668,402-7,687,550"}}))`, or
+`{"file": "reads/tp53.bam", "args": …}` for a file you claim, opens it
+beside the session whose tool call you are answering (never from a hook,
+an event or a render), as `browser_show`
+hands a page over: in a pane beside the session (one already showing
+your view, else an empty one, else a split), never taking the person's
+focus; a view already open shows where it is. `args` (a JSON object
+≤ 4 KiB) reach your `render` as `args.args`: put the locus in the node's
+`data`, and the running page gets it without a reload. Only from a
+session's own call, at most 4 a minute per session, each in your
+activity log; with no window connected it says so (tell the agent to
+give the person the view's name).
+
+### Changing a document: package reads and writes (API 0.5)
+
+0.5 adds four `platform` imports to 0.4's world (the host serves 0.4
+beside it, frozen in `wit-0.4/`): `package-read`, `package-write`, `held`
+and `watch-hold`, one event, `hold-ended`, and a data surface, `status/1`.
+Together they let a tool change a PowerPoint file (a deck, a show or a
+template) part by part without ever writing over a version it was not told
+about. Reading works on any Office zip package (a Word document or a
+workbook too); writing is limited to PowerPoint's kinds for now, for the
+reason given under the extension list below. `plugins/test-package` uses each one; the PowerPoint plugin is the
+first author.
+
+An Office file is a zip of XML parts (`ppt/slides/slide1.xml`,
+`ppt/media/image1.png`). The host reads and writes that zip itself, so a
+plugin never unzips, never recompresses and never touches a part it does not
+name: untouched parts are copied byte for byte. Parsing the XML and
+deciding what a slide should look like stays in the plugin.
+
+#### The manifest: `writes` and `hold-ended`
+
+```toml
+api = "0.5"
+
+[access]
+files = "read"                          # package-read, held and watch-hold need this (or a covering writes pattern, for the last two)
+writes = ["*.pptx", "decks/**/*.potx"]  # the documents it may change
+
+[provides]
+events = ["hold-ended"]                 # only if it calls watch-hold
+```
+
+- **`writes`** is a list of glob patterns, matched by the same rules as a
+  file kind's `match` (a pattern without `/` matches the name anywhere;
+  `**` spans folders) against the path **as the plugin wrote it**: paths
+  are never resolved through a symlink, so there is only one spelling to
+  match. At most 16 patterns, each at most 128 bytes, no `..` or `.`
+  folder, no leading `/`, no backslash, no empty folder name, no control
+  character or text-direction character (the pattern is printed on the
+  card's Can line, where a direction override would read misleadingly: the
+  manifest is refused with "has a control or direction character"), none
+  listed twice. `writes` needs `api = "0.5"` or later; an older manifest
+  that sets it is refused when it is parsed.
+- **The last component must end in a literal document extension**: one of
+  `pptx`, `ppsx`, `potx` (so `*.pptx` and `decks/q?.potx` pass; `*.p*` and
+  `*.*` are refused). The list is closed on purpose. A `.jar`, `.whl` or
+  `.xpi` is a zip too, and a host that writes zips at a plugin's request
+  must never make a file something runs; the macro-enabled kinds (`pptm`,
+  `docm`, `xlsm`) are left out for the same reason. **Word and Excel kinds
+  (`docx`, `dotx`, `xlsx`, `xltx`) are left out for a different reason:** a
+  write must never land on a file a person has open, and the host can tell
+  that a file is open (see [holds](#holds-a-file-a-person-has-open)) only
+  for PowerPoint, whose owner file was measured. Word shortens the owner
+  file's name for longer names, and Excel's was never measured, so an open
+  `.docx` or `.xlsx` would read as not open. A pattern naming one is refused
+  with "names a Word or Excel file: those can't be written yet, because
+  chimaera can't tell when one is open (PowerPoint's .pptx, .ppsx and .potx
+  can be)". A kind joins the list once its app's owner file is measured and
+  detected; it is a host change, not a manifest choice, and `package-read`
+  still reads any zip package, a Word document or a workbook included. The
+  extension of the file actually written is checked again at the call, in
+  any case.
+- **Tier.** Sandboxed: each pattern is one `write` atom, not a privileged
+  one, because a write through the host stays inside the workspace, is limited
+  to macro-free Office packages, is hash-checked, capped and logged, and runs
+  nothing. It is still a change to the user's documents, so it has its own
+  line on the card (`Changes *.pptx files in this workspace, never over a
+  newer version on disk; it can't add macros, embedded objects, run-program
+  actions or links other than web and mail links`; several patterns are joined into one line), it is
+  part of the digest, and a release that adds or changes a pattern asks the
+  user again (a first-party update that adds one loses its verified standing
+  until the lock records it). Reordering patterns is not a change: they are
+  sorted when parsed.
+- **`hold-ended`** is a 0.5 event: declaring it needs `api = "0.5"`, and
+  `watch-hold` refuses a plugin that has not declared it.
+
+#### Read, edit, write
+
+```text
+package_read(cx, path, &[part names], offset, cap) -> PackageView
+package_write(cx, target, source, expect, &PackageEdit) -> WriteOutcome
+```
+
+`package_read` answers one consistent version of the file:
+`PackageView { sha256, size, parts, data }`. `sha256` is the whole file's
+lowercase hex hash, the same value the `X-Content-Hash` header of `fs/file`
+carries. `parts` lists every part in the package's own order with its
+uncompressed `size` and `crc32` (at most 4,096; a package with more is
+refused). `data` holds the contents of the parts you named, in the order you
+named them, at most `cap` bytes in all (the host clamps `cap` to 8 MiB); a part longer than what is left is cut there and
+`truncated` is true. `offset` applies to the **first** named part only (pass
+0 otherwise), so a long part is read in pieces. No names: the list alone,
+which is the cheap way to learn what a file holds. At most 64 names a call.
+A file that changes while it is read is read once more, then refused. A
+package with more than 4,096 parts is refused for a read and for a write,
+before its part directory is read. At most **2 package reads run at a time
+daemon-wide**, so reads cannot fill the file work every UI file route waits
+on: a third waits up to 30 s, then answers "other package reads are still
+running; try again shortly". Inside a view's `render` a read gets no extra
+host time (see below) and runs on the render's own budget.
+
+`package_write` takes the edit and the hash it is based on:
+
+```rust
+let edit = PackageEdit::new()
+    .replace("ppt/slides/slide3.xml", new_slide_xml)   // a part the package has
+    .add("ppt/slides/slide9.xml", slide9_xml)           // a part it lacks
+    .remove("ppt/slides/slide4.xml")                    // a part it has
+    .note("Added a results slide");                     // ≤ 200 characters, plain text
+let outcome = platform::package_write(&cx, "talks/a.pptx", None, Some(&view.sha256), &edit)?;
+```
+
+- **In place** (`source` is `None`): `target` is changed, and `expect` is
+  required: the `sha256` of the file as you last read it.
+- **A name appears once** across `replace`, `add` and `remove`; replacing or
+  removing a part the package lacks, adding one it has, and removing
+  `[Content_Types].xml` are refused. The edit is applied as one write: either
+  every change lands or none does, and a partial file is never left behind.
+- `note` is the one line the activity log shows for this write. Control
+  and text-direction characters become spaces, the ends are trimmed, and
+  the cleaned note is at most 200 characters. A note over 800 bytes is
+  refused before it is cleaned ("a note is at most 200 characters").
+
+**Outcomes.** `package_write` answers `Ok(WriteOutcome)`, or `Err(reason)`
+for a refusal (the [table below](#what-the-host-refuses)):
+
+| Outcome | Meaning | What a tool does |
+|---|---|---|
+| `Written(hash)` | Written. `hash` is the new file's sha256, ready to be the next `expect` | Say what changed; keep the hash if you will write again |
+| `Changed(Some(hash))` | Not written: the file on disk is not `expect`; `hash` is what it is now | Read again, re-apply the edit to the new contents, retry **once**, and if what you meant no longer fits (the slide is gone, the text moved), say what no longer fits and stop |
+| `Changed(None)` | Not written: the file is gone (in place), or a new file was asked for and one exists (see templates) | In place: tell the person it is gone. New file: read it to learn its hash, or pick another name |
+| `Held(by)` | Not written: a person has the file open (`HoldBy::Office` or `HoldBy::App`) and the edit did not say `over_hold` | Queue the edit and `watch_hold`, or say the file is open and stop. Pass `over_hold(true)` only when the person asked you to write anyway |
+
+A retry loop belongs in the tool, bounded: one retry after `Changed`, never
+a loop. Another writer that keeps changing the file is a fact to report, not
+to fight.
+
+**Creating a file from a template.** Pass a `source` package and the host
+reads it, applies the edit, and writes the result to `target`. `source` is
+a workspace path (needs `files = "read"`) or `output:<path>` in your output
+folder. `expect: None` means `target` must not exist yet: if one does, or
+appears meanwhile, the answer is `Changed(None)` and nothing is replaced (a
+new file is renamed into place so that one created meanwhile is never
+overwritten). `expect: Some(hash)` replaces an existing `target` only if it
+still has that hash. An **empty edit** (no parts at all) with a `source` is a
+plain copy of the template. The target's folder must already exist; the host
+never creates folders. The template must pass the same checks as any
+package.
+
+**Where a part's contents come from.** `replace`, `add` and `remove` build
+the edit; `replace` and `add` also have `_file` and `_output` forms:
+
+| Builder | Source | Notes |
+|---|---|---|
+| `.replace(name, bytes)` · `.add(name, bytes)` | bytes in your memory | at most 16 MiB of bytes in all per write (the daemon targets ~150 MB RSS, and a write holds your bytes and their compressed copies at once); `[Content_Types].xml` and `_rels/.rels` at most 1 MiB, because the host reads them to judge the edit |
+| `.replace_file(name, path)` · `.add_file(name, path)` | a workspace file (`files = "read"`) | streamed by the host: a large picture or a film never passes through your 64 MiB; at most 16 streamed parts in one write |
+| `.replace_output(name, path)` · `.add_output(name, path)` | a file in your output folder (`output:` prefix optional) | streamed the same way |
+
+At most 256 parts changed in one write, of which at most 16 stream from
+files. The package (a workspace file or one in your output folder, as a
+template) is at most 256 MiB, and so is the package plus every new part's
+bytes together, summed from the files' sizes before anything is compressed.
+Part names are checked as zip part names (no `..`, no absolute name). A name
+that is a `vbaProject.bin` is refused, and so is an edit whose new content
+types or root relationships would make the package macro-enabled or Strict.
+
+**How the macro and Strict checks work.** The host reads `[Content_Types].xml`
+and `_rels/.rels` (matched under any letter case of their names, as Office
+does; two spellings of one in a package are refused) as XML, in the package
+and in new bytes for them, and judges the decoded values: every
+`ContentType`, and every relationship `Type` and `Target`, compared without
+regard to case against `macroenabled`, `vbaproject`,
+`vnd.ms-excel.macrosheet`, `intlmacrosheet`, `vnd.ms-office.activex` and
+`vnd.ms-excel.addin`; a relationship `Type` under `purl.oclc.org/ooxml` is
+Strict. Character references (`&#69;nabled`) are decoded before the
+comparison, so they hide nothing. A part that is not UTF-8 (a UTF-16 byte
+order mark, NUL bytes, an `encoding=` other than UTF-8), has a DOCTYPE or an
+entity declaration, is not well-formed, or has more than 16,384 elements is
+refused as "can't be checked", not guessed at. A `vbaProject.bin` part is
+still refused by name as well.
+
+**Mapping a PowerPoint-style operation to parts.** One write, whatever the
+operation:
+
+| Operation | Parts |
+|---|---|
+| Add a slide | `add` the slide XML and its `_rels` file; `replace` `ppt/presentation.xml` (the slide id list), `ppt/_rels/presentation.xml.rels` and `[Content_Types].xml` |
+| Duplicate a slide | as an add, with the source slide's XML re-sent under the new name: the host cannot copy a part inside the package, so a duplicate carries its own copy of the XML and its relationships file, and keeps pointing at the same `ppt/media/*` parts (pictures are shared, never copied) |
+| Delete a slide | `remove` its XML and its `_rels` file (and a notes slide it owns); `replace` the three index parts above. The host removes nothing you did not name, so leave a picture another slide may use |
+| Reorder slides | `replace` `ppt/presentation.xml` only (the slide id list's order) |
+| Speaker notes | `replace` (or `add`) `ppt/notesSlides/notesSlideN.xml` and, for a new one, the slide's `_rels` file and `[Content_Types].xml` |
+| A picture | `add_file("ppt/media/image7.png", "figs/fig3.png")` and `replace` the slide XML and its `_rels` file |
+| An animation timeline | `replace` the slide XML (`p:timing`); nothing else changes |
+
+What each part should contain is the plugin's knowledge (the PowerPoint
+plugin carries it); the host only checks that the result is a package it
+will write.
+
+#### What the host refuses
+
+Every one of these comes back as the `Err` string of the call, in words that
+name what to change. Nothing is written when a call is refused.
+
+| Refused | Why |
+|---|---|
+| a path that is absolute or has `..`; a symlink anywhere on the path | paths are workspace-relative and never followed through a link; the write goes through a directory handle opened without following links, so a directory swapped for a link while the call runs cannot redirect it |
+| a target that is not a regular file, or has other hard links | a rename would split a hard link from its other names |
+| no `writes` pattern covers the path ("no `[access] writes` pattern of this plugin covers it", or "the manifest doesn't allow changing files") | the manifest is the declaration; patterns are matched as written, case-sensitively |
+| an extension outside the closed list (".pptx, .ppsx, .potx packages are written") | see above; this includes `.docx` and `.xlsx` |
+| a target whose file name starts with `.` or `~$` ("a file name starting with "." or "~$" is not written (those are hidden, temporary and office lock files)") | a plugin must not make an office owner file, which would make every reader see a deck as open, or a name another write's temporary file could use. A source may carry such a name |
+| a new file whose path holds a control or text-direction character ("a new file's path may not hold control or text-direction characters") | the name shows in file lists and the Activity dialog; an existing file with such a name is the person's own and may still be edited |
+| a read, a workspace `source` or a `file` part without `files = "read"` | reading is its own permission |
+| a file that is not a zip, or is a zip with zip64, several disks, encryption or a method other than stored and deflate | the host's splice supports plain zips only |
+| an encrypted or legacy Office file (a compound `.ppt`, `.doc`, `.xls`, or a password-protected package) | not a zip; say so to the person ("save it without a password as .pptx") |
+| a package without `[Content_Types].xml` | not an Office package |
+| a macro-enabled package (content types or relationships naming macros, ActiveX or an add-in, or a `vbaProject.bin` part), or one that would become so | never written, never read ("makes the package macro-enabled; only macro-free documents are read and written") |
+| a Strict Open XML package | not read or written |
+| content types or root relationships that can't be checked: not UTF-8, a DOCTYPE, not well-formed, too many elements, over 1 MiB, or two spellings of the part's name | the host refuses what it cannot judge ("can't be checked: …") |
+| `expect` that is not 64 lowercase hex digits; an in-place edit with no `expect`; an edit with no parts and no `source` | a plugin must say which version it based the edit on |
+| a note over 800 bytes, or over 200 characters once cleaned; more than 64 names in a read; more than 256 parts in a write, or more than 16 streamed from files; more than 16 MiB of in-memory bytes; a package, or a package plus its new parts, over 256 MiB; more than 4,096 parts in a package; a part named twice | the caps |
+| more than **600 reads or 30 writes a minute** per plugin and workspace | the rate limits; the message says to try again shortly |
+| more than **1 GiB written in 10 minutes** by one plugin to one workspace ("this plugin has written N MiB to this workspace in the last 10 minutes; at most 1024 MiB in 10 minutes; try again later") | a copied 256 MiB template, thirty times a minute, would otherwise fill the disk. Counted when a write lands, checked before the work against the size the write could reach |
+| a third package read while two run ("other package reads are still running; try again shortly") | reads are two at a time daemon-wide; a read waits up to 30 s for its turn |
+| a plugin switched off, removed, updated, blocked or untrusted while a write waited or ran | checked when the write starts and again right before the rename; nothing is written |
+| another package write still running after 30 s | writes are **one at a time daemon-wide**, so two plugin writes never interleave on a file; yours waits up to 30 s for its turn |
+| a write from a `render` | a view's render never changes files; change them from a tool or an action |
+| the workspace moved or is gone | nothing was written |
+
+A `package_read` or `package_write` is granted host time beyond the
+guest's 5 s call budget (30 s for a read, 90 s for a write, at most 120 s
+for all host work of one call), so hashing and splicing a large deck does
+not count against you. A `package_read` inside a view's `render` gets no
+such grant: it runs on the render's own budget, so a view cannot hold the
+host for minutes. A call abandoned by its caller still finishes its
+write, announces it and logs it (unless the plugin was switched off
+meanwhile, see above).
+
+#### The guarantee, and where it ends
+
+A write **never replaces a version the plugin was not told about**, and
+never leaves a partial file: the new package is written to a temporary file
+in the same folder, synced, and renamed into place. The host hashes the file
+it edits, compares it with `expect`, and checks it again just before the
+rename (its identity, size and times, re-hashing if any differ), so a file
+saved by PowerPoint or an agent between your read and your write answers
+`Changed`.
+
+One race remains, and the host cannot close it: for a file that already
+exists, a writer that replaces it in the microseconds between that last check
+and the rename loses its version. POSIX has no compare-and-rename. A **new**
+file is never replaced at all (it is renamed with a no-replace flag where the
+filesystem has one; some network filesystems do not, and fall back to the
+late check). Do not describe a write as atomic against other writers; it is
+atomic against partial files and checked against stale reads.
+
+#### Holds: a file a person has open
+
+`platform::held(&cx, path)` answers `Some(HoldBy::Office)` when an office
+app on the same computer has the file open, `Some(HoldBy::App)` when the
+Chimaera app has opened it in PowerPoint on the person's own computer (a
+remote deck's round trip), else `None`. It needs `files = "read"` or a
+`writes` pattern covering the path.
+
+- **How the host knows.** An Office app keeps an owner file `~$<name>` beside
+  an open file. On PowerPoint 16 for macOS the owner file always carries the
+  full file name, but in decomposed Unicode even for a composed name; the
+  host finds it either way. A name of 254 bytes or more has **no owner file**
+  (`~$` plus the name passes the 255-byte limit), so the hold on such a deck
+  cannot be seen. The host only checks that the owner file exists: it never
+  reads it, and the person's name inside it never reaches a plugin. `held`
+  and `watch-hold` refuse a path with a symlink at any component, in the
+  words of every other path ("<path>: <component> is a symlink — refused
+  (no component of a path may be one)"), and a path whose folder does not
+  exist is simply not held. The
+  Chimaera app tells the daemon about a remote deck it has open
+  (`POST /api/v1/fs/hold`, refreshed every 30 s, lapsing 120 s after the last
+  refresh; only `.pptx`, `.ppsx` and `.potx`). While the app waits for
+  PowerPoint to open a deck it has not yet seen open, it holds the deck for
+  at most 2 minutes, then lets go (and claims it again if the owner file
+  shows later): a deck that opened in another app, or whose name is too
+  long for an owner file, is never held for longer.
+- **In a write.** The hold is checked when the write starts and again just
+  before it lands. `Held` writes nothing. `over_hold(true)` writes anyway,
+  and the write is recorded as one made over an open file and shown that way
+  in the Activity dialog. Use it only when the person asked for it: the
+  application still has the old version open, and what it does with your
+  change on its next save is up to it.
+- **Waiting.** `platform::watch_hold(&cx, path)` asks for one
+  `Event::HoldEnded(path)` when the file stops being held. A path that is
+  not held now is an error (there is nothing to wait for; ask `held`
+  first), and so is a plugin that did not declare the event. At most 16
+  watches per plugin and workspace (256 daemon-wide). Watches are in memory:
+  after a daemon restart they are gone, so a tool that queued work asks `held`
+  again. Held files are checked every 2 s, off the reactor, only while a
+  watch exists. On `hold-ended`, read the file again (it has changed) and
+  apply what you queued against the new hash.
+- **What a hold does not see.** A deck open in LibreOffice (its lock file is
+  `.~lock.<name>#`) or in Keynote is not held, and neither is a Word or
+  Excel document, which is why only PowerPoint's kinds are writable. A stale
+  owner file, left by a PowerPoint that crashed or a disk that was
+  unplugged, keeps its deck held (a write needs `over_hold`) and its watch
+  alive until the person deletes the file or opens and closes the deck;
+  every live watch costs one folder walk and one or two `stat`s every 2 s
+  (at most 256 watches daemon-wide, on one blocking thread). The hold is a
+  courtesy, not the guard: what keeps a person's saved work from being
+  overwritten is the hash check against `expect`, which holds whether or
+  not a hold was seen.
+
+#### After a write
+
+A package write lands like a write from outside the daemon: the file shows as
+changed in git status, `file-changed` goes to plugins that claim or watch it, and a window with the file open in a
+viewer reloads it. Every write is recorded in the plugin's activity log
+(the card's **Activity…**): one `package-write` entry with the path, the
+old and new hashes, the source if any, how many parts were replaced, added
+and removed (their names, at most 16), the session that called it, the
+`note`, and whether it was made over a hold. A write that answered `Changed`
+or `Held` writes nothing and logs nothing.
+
+#### A status above a file (`status/1`)
+
+A plugin shows what it is doing to a file as one line above that file, with
+up to three buttons, by publishing `status/1` keyed by the file's
+workspace-relative path. `status/1` needs `api = "0.5"` or later: a manifest
+that declares an earlier API is refused when it publishes or removes one
+(`status/1 needs api = "0.5" or later (<name> declares api "<x>")`), and
+its buttons' route answers 400 the same way, so a status chip with buttons
+cannot arrive in a release whose capabilities did not change.
+
+```rust
+platform::publish(&cx, "status/1", "talks/a.pptx", &json!({
+    "text": "2 changes waiting until PowerPoint closes",
+    "tone": "warn",
+    "detail": "Edits to slides 3 and 5 are queued.",
+    "actions": [
+        {"id": "apply", "label": "Apply now", "tone": "primary"},
+        {"id": "discard", "label": "Discard", "tone": "danger"}
+    ]
+}))?;
+platform::unpublish(&cx, "status/1", "talks/a.pptx")?;   // or publish null
+```
+
+| Field | Rule |
+|---|---|
+| key | a plain workspace file path that one of the plugin's `[[actions]]` or `[[files]]` patterns matches (so the status always has the plugin's action or view beside it in the file's bar); anything else is refused |
+| `text` | required, 1 to 120 characters, plain text |
+| `tone` | `info` (default), `ok`, `warn` or `busy` |
+| `detail` | optional, at most 400 characters, plain text with line breaks allowed; the tooltip and what a click on the line shows |
+| `actions` | optional, at most 3 buttons: `id` matching `^[a-z0-9][a-z0-9_-]{0,31}$` and not repeated, `label` 1 to 24 characters, `tone` optional (`primary` or `danger`) |
+| text rules | plain text only: control characters (a line break excepted in `detail`) and direction-override characters are refused, so a label cannot pose as another |
+| size and unknown keys | at most 8 KiB; a key the host does not know is dropped, not refused, so a plugin written for a later host still shows its line |
+| removal | `null` (or `unpublish`) removes it |
+
+Counts in characters, not bytes. A plugin has at most one status per file;
+publishing again replaces it.
+
+A click arrives as a call to your `on_action`, with an empty view name, the
+button's `id` as the action and a payload `{"file": "<path>", "status":
+true}`; it is answered like a file action (`Ok(Some(json!({"message": "…",
+"open": {…}})))`, the same `message` and `open` forms). The host runs it only
+while the status shows that button now: a chip drawn before the plugin
+withdrew the button cannot run what it no longer offers. A `danger` button
+asks the person to confirm first. The UI route is `POST
+/api/v1/workspaces/{id}/plugins/{pid}/status-actions/{action}` with body
+`{"file": "<path>"}`; the chip shows above the file's viewer, including
+files the core viewer draws, and updates when you publish (no polling).
+
+#### What the host does not protect against
+
+State this plainly to the person when it matters; the host does not refuse
+these.
+
+- **What a write may add, and what it may not (0.6 hosts).** A write may change any text, picture, layout or slide, add web links (http and https), mail links (`mailto:`) and links between slides, repeat what the file already does (a duplicated slide keeps its links, actions and embedded objects), and give a chart its own macro-free data workbook. It cannot add macros, other embedded (OLE) objects or controls, links to files, other presentations or other programs, a web or mail address used as a picture, media or data source (a web or mail link is allowed only where a click or hover refers to it), run-program or macro actions, or DDE fields; what the file already had may stay, and Office still asks before using it. The host reads the parts a write changes as parsed and decoded XML (UTF-8 and UTF-16, entity-decoded attribute values, local names whatever the prefix, both branches of `mc:AlternateContent`) and refuses a write that holds something the starting package holds nowhere: `deck.pptx: the write adds active content Office could run or open: …`. A new part it cannot read as XML 1.0 in those encodings is refused too. What to plan for:
+  - **A repeat is not an addition.** The same relationship (type, target and target mode), the same action with the same target, or an embedded object with the same bytes (under any part name) as one the starting package already has is written; a new target, a changed action or one changed byte is refused. So `duplicate`-style edits work on slides that carry a person's links and objects.
+  - **A chart's data workbook** is the one embedded package a write may add: the relationship must come from a part the package's content types call a chart, the chart's `c:externalData` must refer to it, and the workbook is judged by its own content, not its name: a zip whose content types name the plain spreadsheet main part, with no macro project (a `vbaProject` part or a macro-enabled or binary type: an `.xlsm` renamed `.xlsx` is refused), no macro or dialog sheets, no external links, no DDE or OLE links, no embedded objects or controls, no data connections or query tables, no formulas that reach out (`WEBSERVICE`, `RTD`, `FILTERXML`, `IMAGE`, a `HYPERLINK` to anything but a web address), no macro assigned to a drawing, no web publishing, at most 16 MiB stored, 1,024 entries and 64 MiB inflated, and at most 64 workbooks a write. The refusal says which: "the workbook embedded for chart ppt/charts/chart1.xml holds a macro project".
+  - **A mail link** is added exactly where a web link is: an external `hyperlink` relationship that a click or hover refers to. A mail link is `mailto:` (any case), one or more plain `name@host.domain` addresses (letters, digits and `. _ + -`, comma-separated, at most 32 a list), then at most a `subject`, `cc`, `bcc` and `body`, each once, percent-encoded, at most 1,024 bytes in all, with nothing before or after it but the spaces XML allows around an attribute value. Refused: `attach` and every other field (mail programs have attached the file such a field names), a line break or control character in any field however it is encoded (so a body is one line), a quote mark (`'`, `"`, `` ` ``), `&`, `<`, `>`, `\`, `|`, `$` or an invisible formatting character (bidi, zero-width) in a subject or body once decoded (a mail handler that passed a body to a program was tricked with them: CVE-2020-27748; a typographic apostrophe ’ is fine), a fragment, a space or non-ASCII character that is not percent-encoded, a quoted or non-ASCII address, and a link with no address. One that is refused reads `a link to mailto:… (hyperlink relationship in …; a mail link may hold plain addresses and one subject, cc, bcc and body of one line, nothing else)`.
+  - A template in your output folder has no baseline, so anything active in it counts as added, while the same template in the workspace as `source` is the baseline for a write made from it ("can't add" means beyond what the file a write starts from already had). A part with more than 4,096 distinct links, actions or embedded objects is too many to check and is refused. Name each part once: two names Office reads as one (percent-encoded or differing in case), a content-types part naming one part twice, or two relationships sharing an Id are refused, in the file you start from and in the one you make.
+- **Still not caught.** Kinds the host does not model (Office add-ins, types Office adds later), changes inside active content the file already had (a kept object's verb, the inside of an embedded package that is not replaced), non-XML parts (a picture or font crafted for a parser), and where an allowed web link points. This refuses the known ways to add active content; it does not prove a deck is inert.
+- **A plugin that may only write learns a little about files it cannot
+  read:** a covered file's sha256 from `changed`, and part names from
+  refusals.
+- **A process killed mid-write leaves its temporary file** (a dot-name
+  beside the target); the target itself is never partial.
+- **A write stuck on a stalled network mount holds the one writer.** Every
+  other package write then answers "another package write is still
+  running" after 30 s, until the mount answers; if it does, the late checks
+  still run before the rename.
+- **The remaining race** and the **holds' limits** are stated above
+  ([the guarantee](#the-guarantee-and-where-it-ends),
+  [what a hold does not see](#holds-a-file-a-person-has-open)).
+
+#### An example
+
+An editing tool built from the real SDK names: change the text of one part,
+once through a stale read, and wait for PowerPoint when the deck is open.
+
+```rust
+use chimaera_plugin_api::serde_json::{json, Value};
+use chimaera_plugin_api::{
+    platform, Context, Event, HoldBy, PackageEdit, Plugin, ToolDef, ToolResult, WriteOutcome,
+};
+
+struct Editor;
+
+fn by(who: HoldBy) -> &'static str {
+    match who {
+        HoldBy::Office => "open in an office app on this computer",
+        HoldBy::App => "open in PowerPoint on the person's own computer",
+    }
+}
+
+/// Replace `from` with `to` in `part` of `path`, against the hash just read.
+fn retext(cx: &Context, path: &str, part: &str, from: &str, to: &str) -> Result<String, String> {
+    for attempt in 0..2 {
+        let view = platform::package_read(cx, path, &[part], 0, 4 << 20)?;
+        let Some(data) = view.data.first().filter(|d| !d.truncated) else {
+            return Err(format!("{part} is too large to edit here"));
+        };
+        let xml = String::from_utf8_lossy(&data.bytes).replace(from, to);
+        let edit = PackageEdit::new()
+            .replace(part, xml.into_bytes())
+            .note(format!("Changed {from:?} to {to:?} in {part}"));
+        match platform::package_write(cx, path, None, Some(&view.sha256), &edit)? {
+            WriteOutcome::Written(_) => return Ok(format!("changed {part}")),
+            WriteOutcome::Changed(_) if attempt == 0 => continue, // read again, once
+            WriteOutcome::Changed(_) => {
+                return Err("the file keeps changing; nothing was written".into())
+            }
+            WriteOutcome::Held(who) => {
+                // Ask to hear when it closes (needs `hold-ended` in [provides] events).
+                platform::watch_hold(cx, path)?;
+                return Err(format!("{path} is {}; try again when it closes", by(who)));
+            }
+        }
+    }
+    unreachable!()
+}
+
+impl Plugin for Editor {
+    fn tools() -> Vec<ToolDef> {
+        vec![ToolDef::new("retext", "Replace text in a deck part.", json!({"type": "object"}))]
+    }
+
+    fn call_tool(cx: Context, _name: &str, args: Value) -> ToolResult {
+        let get = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
+        match retext(&cx, get("path"), get("part"), get("from"), get("to")) {
+            Ok(done) => ToolResult::text(done),
+            Err(why) => ToolResult::error(why),
+        }
+    }
+
+    fn on_event(_cx: Context, event: Event) -> Option<String> {
+        if let Event::HoldEnded(path) = event {
+            // The deck was closed: re-read it and apply what was queued.
+            let _ = path;
+        }
+        None
+    }
+}
+
+chimaera_plugin_api::export!(Editor);
+```
+
+The manifest for it is the one at the top of this section with
+`mcp_tools = ["retext"]` under `[provides]`. For a complete tool per call
+(`pkg_read`, `pkg_write`, `pkg_held`, `pkg_status`, `pkg_log`), read
+[`plugins/test-package/src/lib.rs`](../../plugins/test-package/src/lib.rs).
+
+### Data packs: files your plugin only reads (API 0.6)
+
+Some data is too large for a component (16 MiB) and too static to compute: icon sets, templates, reference tables. A data pack is an archive the host downloads once, on the person's click, checks against the sha256 in your manifest, and keeps in your plugin's own folder. Your component reads it through one bounded import. Nothing in a pack is ever run.
+
+```toml
+api = "0.6"
+
+[[tools]]
+id = "icons"
+name = "Icon packs"
+kind = "data"               # a data tool: no programs, no artifacts, no setup, no version of its own
+home = "https://github.com/you/your-packs"
+
+[[tools.packs]]             # one or more; each its own click, its own line on the card
+id = "lucide"
+name = "Lucide"
+version = "1.83.0"
+platform = "any"            # the only platform a pack has
+url = "https://github.com/you/your-packs/releases/download/lucide-1.83.0/lucide.zip"   # https, a fixed release
+sha256 = "…"                # required; checked while it streams
+size = 786022               # bytes of the archive, ≤ 512 MiB; say the real size, the card shows it
+unpack = "zip"              # tar | tar.gz | tar.xz | zip
+```
+
+- **Limits.** At most 16 packs per plugin (across its data tools; a data tool counts as one of the 8 tools). Unpacked, a pack is at most 512 MiB, 65,536 entries and 16 MiB per file, and a path in it has at most 32 names (31 folders and the file). The unpacker refuses every link (symbolic and hard) and anything but plain files and folders, strips execute bits, and leaves nothing behind when it refuses.
+- **Reading.** `platform::tool_read(cx, "icons", "lucide", "svg/home.svg", offset, cap)` answers at most 8 MiB a call (`tool_read_all(cx, tool, pack, path, max)` loops for you); `platform::pack_installed(cx, tool, pack)` says whether the installed copy is the one this release names. Paths are plain and relative inside that one pack: `..`, absolute paths, empty components and names starting with a dot are refused, and no link is followed at any component. 600 reads a minute per plugin and workspace, two at a time daemon-wide. Put an index file in the pack (the host offers no listing).
+- **`tool_state(cx, "icons")`** for a data tool: `{tool, declared, kind: "data", name, home, packs: [{pack, name, version, installing, progress, installed: {version, bytes, installed_ms} | null, current, download: {host, size}}]}`. `current` is false when the installed copy is not the one this release names (its sha256 differs): reads are refused until the person installs it again.
+- **Installing.** Only the person installs: the card's **Tools** section has a row per pack (Install, Update, Remove), and your screen can offer it with the built-in action `install-tool {tool, pack}`. A plugin cannot fetch a pack itself and never chooses the URL at run time.
+- **Updating and removing.** A pack's folder holds one version. When the person installs the copy a new release names, the host downloads, checks and unpacks it first, makes it current, and only then removes the old version; a failed download, a checksum that does not match or an archive it refuses leaves the old version installed (though `pack_installed` is false and reads are refused once your release names another copy, as above). **Remove** takes the pack away in one step, every version of it, and deletes its files after. A read never sees a pack half changed: a `tool_read` that is under way finishes from the version it started in, and the old folder is removed after it; a read that arrives while the host is switching versions or removing the pack waits, and if that takes more than 5 s it fails with "… is being updated or removed; try again shortly", which you can show or retry. Read a pack's index again after `pack_installed` turns true: offsets and names from the old version say nothing about the new one.
+- **Trust.** Each pack is one capability: `Downloads the Lucide data pack 1.83.0 (about 1 MB from github.com) when you ask, into its own folder; it is only read, never run`. Its sha256 is part of it, so every pack update is a plugin release that asks the user again, by design: fetched content never changes without someone being asked. A data download makes a plugin privileged, like any download (the maintainers may relax this later; `capabilities.rs` lists what would have to hold).
+- **What a pack is not.** It is never a program (no `bin`, no setup, never on a job's PATH), never served to a page (no ticket or route reaches its folder; pass bytes to your own page yourself if it needs them), and never shared between plugins.
+
+`plugins/test-privileged` is the worked example (a data tool beside a program tool, `pack_read` and `pack_state`); `crates/chimaera-server/src/tests/plugin_jobs.rs` reads its pack through the component, and `tests/plugin_packs.rs` holds every refusal.
+
 ### Testing a 0.2 plugin
 
 `plugins/test-platform` uses every node, import and event once; the daemon's
 `tests/plugin_platform.rs` drives it through the routes (render, actions, file
 actions, query, settings, output, surfaces, file events, a restart).
+`plugins/test-web` covers web views (`tests/plugin_web.rs`: the manifest
+and Can list, the bundle, a page's grant and CSP, `url` by Range, `save`,
+the refusals, and an agent's page importing its library).
+`plugins/test-package` covers 0.5 (`tests/plugin_package.rs`,
+`plugin_status.rs`, `plugin_holds.rs`: every package-read and package-write
+outcome and refusal, holds and `hold-ended`, the `status/1` chip and its
+buttons, the activity entry; `plugins/test-api-0.4` is a frozen 0.4
+component that runs beside it).
 `plugins/test-privileged` does the same for programs and tools
 (`tests/plugin_jobs.rs`: a job and its event, the limits, the queue, a tool
 served by a local fake host, a wrong checksum, a waiting agent tool). Copy
@@ -1075,6 +1810,7 @@ limits; use their API shape rather than publishing a fixture unchanged.
 | Claim a file kind and add file actions | The platform fixture's `doc` view and `count-words` action | Open a matching file, use Text/Open with, save it, change it from an agent or shell and observe the declared events |
 | Publish diagnostics, output or references | The platform fixture's `publish` action; [surface validation](../../crates/chimaera-server/src/plugins/surfaces.rs) | Check editor marks and links, replace/remove a surface, switch off and confirm stale entries disappear |
 | Keep durable settings/state | The platform fixture's `keep` action and settings; [data/settings host](../../crates/chimaera-server/src/plugins/pdata.rs) | Reset defaults, switch off/on and restart the isolated daemon; migrate values written by the previous plugin version |
+| Change an Office document: read parts, write them back, wait for PowerPoint to close | [Package manifest](../../plugins/test-package/plugin.toml), [implementation](../../plugins/test-package/src/lib.rs) and [package tests](../../crates/chimaera-server/src/tests/plugin_package.rs) | A stale `expect` answers `changed`; a deck open in PowerPoint answers `held`, then `hold-ended` arrives after closing it; the file shows as changed in git and an open viewer reloads; the Activity dialog says what was written; the status chip's button runs your `on_action` |
 | Run a program, download a tool or answer a long agent call | [Privileged manifest](../../plugins/test-privileged/plugin.toml), [implementation](../../plugins/test-privileged/src/lib.rs) and [job tests](../../crates/chimaera-server/src/tests/plugin_jobs.rs) | Missing program/tool, explicit install, progress, success/error, timeout/cancel and switching off during a job; check `tool_resume` and the delayed response |
 | Read project Knowledge | [Mycelium repository](https://github.com/martinappberg/chimaera-plugin-mycelium), [Knowledge tests](../../crates/chimaera-server/src/tests/knowledge.rs) | Detection, empty/malformed input, duplicate ids and links, changed snapshot, provider update and switch-off |
 | Build documents into a preview | [LaTeX repository](https://github.com/martinappberg/chimaera-plugin-latex), [Typst repository](https://github.com/martinappberg/chimaera-plugin-typst) | Source/PDF view, errors, output links, host-program selection and downloaded-tool selection on every claimed platform |
@@ -1117,6 +1853,13 @@ runtime evidence to record when behavior changes.
 - Views use semantic nodes and core viewers; verify narrow/wide, light/dark,
   labels, focus and an understandable empty/error state. Events, watches,
   invalidation and published surfaces are used for updates.
+- A plugin that changes documents declares the narrowest `[access] writes`
+  pattern (only `pptx`, `ppsx` and `potx` can be written; a Word or Excel
+  pattern is refused, and a plugin that publishes `status/1` declares
+  `api = "0.5"`), passes the hash it read as `expect` on every write, and handles all
+  three outcomes: `changed` (read again, re-apply, retry once, say what no
+  longer fits) and `held` (queue and `watch-hold`, or tell the person). It
+  never uses `over_hold` unless the person asked for it.
 - Programs/downloads are declared and disclosed. Test missing dependencies,
   job limits/cancellation and each claimed platform. Keep reproducible URLs,
   checksums and tool setup; a native job is privileged.

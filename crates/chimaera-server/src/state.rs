@@ -233,6 +233,9 @@ pub(crate) struct AppState {
     /// Each agent's managed install or update in progress, and its last
     /// result (`agent_setup`, on `operation`).
     pub(crate) agent_setup: crate::agent_setup::Operations,
+    /// Each agent's background agent-plugin install or update, and its last
+    /// result until acknowledged (`plugins::agent_install`, on `operation`).
+    pub(crate) agent_plugin_installs: crate::plugins::agent_install::Installs,
     /// Whether each agent CLI is signed in on this host, and its sign-in in
     /// progress (`agent_auth`).
     pub(crate) agent_auth: crate::agent_auth::AuthState,
@@ -240,6 +243,11 @@ pub(crate) struct AppState {
     /// an explicit theme there suppresses chimaera's theme injection. Tests
     /// point it at a fixture.
     pub(crate) claude_settings_path: PathBuf,
+    /// The user's own Antigravity CLI settings
+    /// (`~/.gemini/antigravity-cli/settings.json`): its statusLine keeps
+    /// rendering through an agy terminal's session settings. Tests point it
+    /// at a fixture.
+    pub(crate) agy_settings_path: PathBuf,
     /// The user's codex config (`$CODEX_HOME/config.toml`, default
     /// `~/.codex`); same respect rule.
     pub(crate) codex_config_path: PathBuf,
@@ -298,6 +306,9 @@ pub(crate) struct AppState {
     /// Knowledge-provider cache, the Timeline's diff baseline, and who
     /// recorded what (see `knowledge`). Hot state; rebuilt from the files.
     pub(crate) knowledge: Mutex<knowledge::KnowledgeState>,
+    /// Where this daemon's hot per-session files go: see [`AppState::runtime_dir`].
+    /// `None` in every real daemon.
+    runtime_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -310,6 +321,8 @@ impl AppState {
         config_dir: PathBuf,
     ) -> Self {
         let home = chimaera_core::paths::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        // `cfg(test)` is this crate's own test build, never a daemon.
+        let runtime_dir = cfg!(test).then(|| data_dir.join("run"));
         let (chat, chat_signals_rx) = chat::new_manager(data_dir.join("chat"));
         let plugin_catalog = plugins::Catalog::load(data_dir.join("plugins"));
         let plugin_guard = plugins::trust::Guard::load(&plugin_catalog);
@@ -388,8 +401,10 @@ impl AppState {
             installs: Mutex::new(HashMap::new()),
             install_results: Mutex::new(HashMap::new()),
             agent_setup: Default::default(),
+            agent_plugin_installs: Default::default(),
             agent_auth: crate::agent_auth::AuthState::default(),
             claude_settings_path: home.join(".claude").join("settings.json"),
+            agy_settings_path: home.join(".gemini/antigravity-cli/settings.json"),
             codex_config_path: codex_home(&home, std::env::var_os("CODEX_HOME"))
                 .join("config.toml"),
             timeline: timeline::TimelineService::new(data_dir.join("workspace")),
@@ -408,7 +423,28 @@ impl AppState {
             chat_catalogs: Mutex::new(HashMap::new()),
             comms: comms::Comms::new(data_dir.join("workspace")),
             knowledge: Mutex::new(knowledge::KnowledgeState::default()),
+            runtime_dir,
         }
+    }
+
+    /// The runtime dir for this daemon's hot per-session files (an agent's
+    /// generated settings, a prelude, an install's completion marker). It is
+    /// `chimaera_core::runtime_dir()`, resolved at each use, so a folder a
+    /// night scrub took comes back.
+    ///
+    /// In this crate's own tests it is a folder under the state's data dir
+    /// instead: the process-wide one is the developer's real runtime dir,
+    /// shared with a running daemon, and a test run left tens of thousands
+    /// of files there that nothing removed.
+    pub(crate) fn runtime_dir(&self) -> PathBuf {
+        resolve_runtime_dir(self.runtime_dir.as_deref())
+    }
+
+    /// [`Self::runtime_dir`] for a blocking task: the folder is resolved (and
+    /// created) when the returned closure runs, so that stays off the reactor.
+    pub(crate) fn runtime_dir_later(&self) -> impl FnOnce() -> PathBuf + Send + 'static {
+        let own = self.runtime_dir.clone();
+        move || resolve_runtime_dir(own.as_deref())
     }
 
     /// Wait (bounded by `RESTORE_WAIT_CAP`) until the boot ledger has been
@@ -419,6 +455,22 @@ impl AppState {
         let mut rx = self.restored.subscribe();
         let _ = tokio::time::timeout(RESTORE_WAIT_CAP, rx.wait_for(|done| *done)).await;
     }
+}
+
+/// What [`AppState::runtime_dir`] returns. `own` is a test state's folder,
+/// made private (0700) like the real one.
+fn resolve_runtime_dir(own: Option<&std::path::Path>) -> PathBuf {
+    let Some(dir) = own else {
+        return chimaera_core::runtime_dir();
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if let Err(e) = builder.create(dir) {
+        tracing::warn!("failed to create runtime dir {}: {e}", dir.display());
+    }
+    dir.to_path_buf()
 }
 
 /// The change-notification bus: a `Notify` plus a monotonically increasing

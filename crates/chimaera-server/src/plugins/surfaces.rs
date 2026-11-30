@@ -14,6 +14,14 @@
 //! - `references/1` is ids a plugin answers for (`\label` keys, issue
 //!   numbers): the client's reference registry turns them into chips in
 //!   chats, previews and the Timeline.
+//! - `status/1` (0.5) is one short line a plugin shows above a file it
+//!   has an action or a file kind for, keyed by that file's
+//!   workspace-relative path, with up to three buttons that come back
+//!   through `screens::status_action_route`. Checked to the letter and kept
+//!   with only its known keys: the client draws it as plain text. Only a
+//!   manifest of api 0.5 or later may publish it or answer its buttons: an
+//!   older plugin's reviewed capabilities never included a chip with
+//!   buttons, and its digest does not change when it starts drawing one.
 //! - A plugin keeps at most `KEYS_MAX` keys per surface and workspace.
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +42,7 @@ pub(crate) const SURFACES: &[&str] = &[
     "sourcemap/1",
     "knowledge/1",
     "references/1",
+    "status/1",
 ];
 const KEYS_MAX: usize = 256;
 const KEY_MAX: usize = 512;
@@ -55,8 +64,20 @@ const PAGES_MAX: usize = 2000;
 /// references/1: id shapes per key, ids per key, and a shape's regex
 /// source (the client's registry refuses longer ones, and any group).
 const SHAPES_MAX: usize = 16;
+/// references/1: a shape's view args made from its match, and each one's
+/// length.
+const MATCH_ARGS_MAX: usize = 8;
+const MATCH_ARG_MAX: usize = 200;
 const REF_IDS_MAX: usize = 5000;
 const PATTERN_MAX: usize = 80;
+/// status/1: the published JSON (its shape caps bound what is kept; this
+/// bounds what is parsed), the line's and the detail's length in
+/// characters, the buttons, and a button's label.
+const STATUS_MAX: usize = 8 << 10;
+const STATUS_TEXT_MAX: usize = 120;
+const STATUS_DETAIL_MAX: usize = 400;
+const STATUS_ACTIONS_MAX: usize = 3;
+const STATUS_LABEL_MAX: usize = 24;
 /// Unbounded repeats one alternative of a shape may have: each more one
 /// next to another multiplies the backtracking a scan of a long word does
 /// (the UI's `usable` in `shared/references.ts` holds the same line).
@@ -187,6 +208,188 @@ fn place(item: &Value, key: &str, path: &str) -> Result<(), String> {
     if !plain || p.len() > 1024 {
         return Err(format!(
             "{path}.{key} must be a workspace path or output:<path>"
+        ));
+    }
+    Ok(())
+}
+
+/// Text drawn on one line: no control character, and no bidirectional
+/// override or isolate, which would let a line read differently from what
+/// it says (a label that looks like another). `newline` lets `\n` through.
+/// The one rule for plugin text a person reads: `status/1`, a `writes`
+/// pattern on the card, a package write's activity note and new file name.
+pub(super) fn plain_char(c: char, newline: bool) -> bool {
+    !(c.is_control() && !(newline && c == '\n'))
+        && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// status/1 text of `min..=max` characters (not bytes: a line of CJK is as
+/// long as one of ASCII), plain (`plain_char`).
+fn status_text(
+    v: Option<&Value>,
+    at: &str,
+    min: usize,
+    max: usize,
+    newline: bool,
+) -> Result<Option<String>, String> {
+    let s = match v {
+        None | Some(Value::Null) if min == 0 => return Ok(None),
+        Some(Value::String(s)) => s,
+        _ => return Err(format!("{at} must be text")),
+    };
+    let n = s.chars().count();
+    if n < min || n > max {
+        return Err(format!("{at} must be {min}–{max} characters"));
+    }
+    if !s.chars().all(|c| plain_char(c, newline)) {
+        return Err(format!(
+            "{at} must be plain text (no control or direction characters{})",
+            if newline { " but line breaks" } else { "" }
+        ));
+    }
+    Ok(Some(s.clone()))
+}
+
+/// An action id: `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub(crate) fn status_action_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+/// status/1 checked and rebuilt with only the keys this host draws: an
+/// unknown key (a later version's) is dropped, never refused, so a plugin
+/// written for a newer host still shows its line here.
+pub(crate) fn status_kept(data: &Value) -> Result<Value, String> {
+    if !data.is_object() {
+        return Err("status/1 is an object {text, tone?, detail?, actions?}".into());
+    }
+    let text = status_text(data.get("text"), "status/1.text", 1, STATUS_TEXT_MAX, false)?;
+    let tone = match data.get("tone") {
+        None | Some(Value::Null) => "info",
+        Some(Value::String(t)) if matches!(t.as_str(), "info" | "ok" | "warn" | "busy") => t,
+        Some(_) => return Err("status/1.tone is info, ok, warn or busy".into()),
+    };
+    let detail = status_text(
+        data.get("detail"),
+        "status/1.detail",
+        0,
+        STATUS_DETAIL_MAX,
+        true,
+    )?;
+    let actions = match data.get("actions") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= STATUS_ACTIONS_MAX => a.clone(),
+        Some(_) => {
+            return Err(format!(
+                "status/1.actions is a list of at most {STATUS_ACTIONS_MAX} buttons"
+            ))
+        }
+    };
+    let mut kept = Vec::with_capacity(actions.len());
+    for (i, a) in actions.iter().enumerate() {
+        let at = format!("status/1.actions[{i}]");
+        let id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !status_action_id(id) {
+            return Err(format!(
+                "{at}.id is 1–32 of a-z, 0-9, _ and -, starting with a letter or digit"
+            ));
+        }
+        if kept.iter().any(|k: &Value| k["id"] == id) {
+            return Err(format!("{at}.id {id:?} is already a button here"));
+        }
+        let label = status_text(
+            a.get("label"),
+            &format!("{at}.label"),
+            1,
+            STATUS_LABEL_MAX,
+            false,
+        )?;
+        let mut button = json!({"id": id, "label": label});
+        match a.get("tone") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if matches!(t.as_str(), "primary" | "danger") => {
+                button["tone"] = json!(t);
+            }
+            Some(_) => return Err(format!("{at}.tone is primary or danger")),
+        }
+        kept.push(button);
+    }
+    let mut out = json!({"text": text, "tone": tone, "actions": kept});
+    if let Some(detail) = detail {
+        out["detail"] = json!(detail);
+    }
+    Ok(out)
+}
+
+/// The ids of the buttons `plugin` shows now in `ws` above `file`: None
+/// when it shows no status there.
+pub(crate) fn status_actions(
+    state: &AppState,
+    plugin: &str,
+    ws: &str,
+    file: &str,
+) -> Option<Vec<String>> {
+    let surfaces = crate::lock(&state.plugin_platform.surfaces);
+    let held = surfaces
+        .by_pair
+        .get(&(plugin.to_string(), ws.to_string()))?
+        .get(&("status/1".to_string(), file.to_string()))?;
+    let Held::Inline(data, _) = held else {
+        return None;
+    };
+    Some(
+        data.get("actions")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|b| b.get("id").and_then(Value::as_str).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// The first API whose plugins may show `status/1`.
+const STATUS_API: (u64, u64) = (0, 5);
+
+/// `status/1` is a 0.5 surface: an older manifest is refused (compared as
+/// numbers, so 0.10 is later than 0.5), whatever the key.
+pub(crate) fn status_api_allowed(m: &super::Manifest) -> Result<(), String> {
+    if super::api_parts(&m.api).is_none_or(|v| v < STATUS_API) {
+        return Err(format!(
+            "status/1 needs api = \"0.5\" or later ({} declares api {:?})",
+            m.name, m.api
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `m` may show a status above `key`: a plain workspace file path
+/// one of its `[[actions]]` or `[[files]]` patterns matches. So a status
+/// always has its plugin's action or file view beside it in the file's bar.
+pub(crate) fn status_key_allowed(m: &super::Manifest, key: &str) -> Result<(), String> {
+    status_api_allowed(m)?;
+    if !super::screens::workspace_file(key) {
+        return Err(format!(
+            "status/1: {key:?} is not a file path in this workspace (relative, `/`-separated, \
+             no `.` or `..`)"
+        ));
+    }
+    let covered = m
+        .actions
+        .iter()
+        .flat_map(|a| a.patterns.iter())
+        .chain(m.files.iter().flat_map(|f| f.patterns.iter()))
+        .any(|p| super::platform::matches(p, key));
+    if !covered {
+        return Err(format!(
+            "status/1: {} has no file action or file kind for {key} (a status shows above a \
+             file the plugin's `[[actions]]` or `[[files]]` patterns match)",
+            m.name
         ));
     }
     Ok(())
@@ -327,6 +530,28 @@ pub(crate) fn check(surface: &str, data: &Value) -> Result<(), String> {
                          (`*`, `+`, `{{n,}}`) in one alternative"
                     ));
                 }
+                // 0.4: every match opens this view, its args made from the
+                // matched text (`"<match>"`), with no id listed for it.
+                if let Some(view) = shape.get("view").filter(|v| !v.is_null()) {
+                    let at = format!("{at}.view");
+                    short_text(view, "view", &at, 64)?;
+                    let args = view
+                        .get("args_from_match")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| format!("{at}.args_from_match must be an object"))?;
+                    if args.len() > MATCH_ARGS_MAX
+                        || args.iter().any(|(k, v)| {
+                            k.is_empty()
+                                || k.len() > 64
+                                || v.as_str().is_none_or(|v| v.len() > MATCH_ARG_MAX)
+                        })
+                    {
+                        return Err(format!(
+                            "{at}.args_from_match is at most {MATCH_ARGS_MAX} strings of at \
+                             most {MATCH_ARG_MAX} bytes (\"<match>\" is the matched text)"
+                        ));
+                    }
+                }
             }
             let ids = data
                 .get("ids")
@@ -357,6 +582,7 @@ pub(crate) fn check(surface: &str, data: &Value) -> Result<(), String> {
             }
             Ok(())
         }
+        "status/1" => status_kept(data).map(|_| ()),
         other => Err(format!(
             "no surface {other:?} (this chimaera draws {})",
             SURFACES.join(", ")
@@ -393,7 +619,17 @@ pub(crate) async fn publish(
     if key.is_empty() || key.len() > KEY_MAX {
         return Err(format!("a surface key is 1–{KEY_MAX} bytes"));
     }
-    let max = if large(surface) { LARGE_MAX } else { SMALL_MAX };
+    if surface == "status/1" {
+        let m = super::manifest(state, plugin).ok_or_else(|| format!("no plugin {plugin}"))?;
+        status_api_allowed(&m)?;
+    }
+    let max = if large(surface) {
+        LARGE_MAX
+    } else if surface == "status/1" {
+        STATUS_MAX
+    } else {
+        SMALL_MAX
+    };
     if text.len() > max {
         return Err(format!(
             "{surface} is at most {} KiB ({} KiB sent)",
@@ -406,13 +642,30 @@ pub(crate) async fn publish(
     let data = tokio::task::spawn_blocking(move || {
         let data: Value =
             serde_json::from_str(&owned).map_err(|e| format!("{surface_owned}: not JSON ({e})"))?;
-        if !data.is_null() {
-            check(&surface_owned, &data)?;
+        if data.is_null() {
+            return Ok(data);
         }
+        if surface_owned == "status/1" {
+            return status_kept(&data);
+        }
+        check(&surface_owned, &data)?;
         Ok::<_, String>(data)
     })
     .await
     .map_err(|e| format!("checking the surface failed: {e}"))??;
+    // A status names a file the plugin acts on; removing one needs no check
+    // (a key it never published removes nothing).
+    if surface == "status/1" && !data.is_null() {
+        let m = super::manifest(state, plugin).ok_or_else(|| format!("no plugin {plugin}"))?;
+        status_key_allowed(&m, key)?;
+    }
+    // What is kept is what was checked: a status rebuilt without its
+    // unknown keys is counted at its own size.
+    let kept_len = if surface == "status/1" && !data.is_null() {
+        data.to_string().len()
+    } else {
+        text.len()
+    };
     let pair = (plugin.to_string(), ws.to_string());
     let skey = (surface.to_string(), key.to_string());
     let output = super::output::folder(&state.plugin_platform.output_root, plugin, ws);
@@ -434,7 +687,7 @@ pub(crate) async fn publish(
             .map_err(|e| format!("storing the surface failed: {e}"))??;
         Some(Held::Stored(file))
     } else {
-        Some(Held::Inline(Arc::new(data), text.len()))
+        Some(Held::Inline(Arc::new(data), kept_len))
     };
     // A stored file unpublished below, removed once the lock is let go.
     let mut dropped: Option<PathBuf> = None;
@@ -532,7 +785,8 @@ async fn read_held(surface: &str, held: Held) -> Option<Value> {
 pub(crate) struct SurfaceQuery {
     #[serde(default)]
     key: Option<String>,
-    /// diagnostics/1: only this file's items; output/1: only this source's.
+    /// diagnostics/1: only this file's items; output/1: only this source's;
+    /// status/1: only the status above this file (its key).
     #[serde(default)]
     file: Option<String>,
 }
@@ -540,7 +794,7 @@ pub(crate) struct SurfaceQuery {
 /// `GET /workspaces/{id}/surfaces/{kind}/{version}?key=&file=`: every
 /// active plugin's published data of one surface in this workspace, as
 /// `{"items": [{plugin, key, data}]}` (`file` narrows diagnostics to one
-/// file and outputs to one source).
+/// file, outputs to one source, and statuses to the one above that file).
 pub(crate) async fn route(
     State(state): State<Arc<AppState>>,
     AxPath((ws, kind, version)): AxPath<(String, String, String)>,
@@ -593,6 +847,7 @@ pub(crate) async fn route(
                     }
                 }
                 "output/1" if data.get("source").and_then(Value::as_str) != Some(file) => continue,
+                "status/1" if key != *file => continue,
                 _ => {}
             }
         }
@@ -671,6 +926,15 @@ mod tests {
             ],
         });
         check("references/1", &good).unwrap();
+        // A shape whose every match opens a view: no ids needed. A locus
+        // keeps its repeats bounded (at most two unbounded ones).
+        check(
+            "references/1",
+            &json!({"shapes": [{"kind": "locus", "pattern": "chr[0-9XYM]{1,2}:[0-9,]{1,13}-[0-9,]{1,13}",
+                "view": {"view": "genome", "args_from_match": {"locus": "<match>"}}}],
+                "ids": []}),
+        )
+        .unwrap();
         // Two repeats in one alternative (Mycelium's topic ids) are fine;
         // a class keeps its brackets' `*` and `+` to itself.
         assert_eq!(unbounded_per_alternative("T-\\d*[A-Za-z][A-Za-z0-9]*"), 2);
@@ -682,6 +946,16 @@ mod tests {
         assert_eq!(unbounded_per_alternative("a{2,}b\\+c+"), 2);
         for (bad, why) in [
             (json!({"shapes": [], "ids": []}), "shapes per key"),
+            (
+                json!({"shapes": [{"kind": "locus", "pattern": "chr[0-9]+",
+                    "view": {"view": "genome"}}], "ids": []}),
+                "args_from_match must be an object",
+            ),
+            (
+                json!({"shapes": [{"kind": "locus", "pattern": "chr[0-9]+",
+                    "view": {"view": "genome", "args_from_match": {"locus": 7}}}], "ids": []}),
+                "at most 8 strings",
+            ),
             (
                 json!({"shapes": [{"kind": "x", "pattern": "(a+)+"}], "ids": []}),
                 "groups",
@@ -723,5 +997,224 @@ mod tests {
             &json!({"shapes": [{"kind": "x", "pattern": "F-\\d+"}], "ids": many})
         )
         .is_err());
+    }
+
+    fn status(extra: Value) -> Value {
+        let mut v = json!({"text": "2 changes waiting until PowerPoint closes"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn a_status_is_kept_with_only_its_known_keys() {
+        let kept = status_kept(&status(json!({
+            "tone": "warn",
+            "detail": "Slides 3 and 4.\nThey apply when the deck closes.",
+            "actions": [
+                {"id": "apply", "label": "Apply now", "tone": "primary", "icon": "play"},
+                {"id": "discard", "label": "Discard", "tone": "danger"},
+                {"id": "show_1", "label": "Show"},
+            ],
+            "colour": "#f00",
+            "html": "<b>x</b>",
+        })))
+        .unwrap();
+        assert_eq!(
+            kept,
+            json!({
+                "text": "2 changes waiting until PowerPoint closes",
+                "tone": "warn",
+                "detail": "Slides 3 and 4.\nThey apply when the deck closes.",
+                "actions": [
+                    {"id": "apply", "label": "Apply now", "tone": "primary"},
+                    {"id": "discard", "label": "Discard", "tone": "danger"},
+                    {"id": "show_1", "label": "Show"},
+                ],
+            })
+        );
+        // The defaults: info, no buttons, no detail.
+        assert_eq!(
+            status_kept(&json!({"text": "ok"})).unwrap(),
+            json!({"text": "ok", "tone": "info", "actions": []})
+        );
+        assert_eq!(
+            status_kept(&json!({"text": "ok", "tone": null, "detail": null, "actions": null}))
+                .unwrap(),
+            json!({"text": "ok", "tone": "info", "actions": []})
+        );
+        // Lengths are characters: 120 CJK characters fit, 121 do not.
+        assert!(status_kept(&json!({"text": "変".repeat(120)})).is_ok());
+        assert!(status_kept(&json!({"text": "変".repeat(121)})).is_err());
+        assert!(status_kept(&status(json!({"detail": "é".repeat(400)}))).is_ok());
+        let label = "é".repeat(24);
+        assert!(status_kept(&status(json!({"actions": [{"id": "a", "label": label}]}))).is_ok());
+        // The same check through `check`, as `read_held` uses it.
+        check("status/1", &json!({"text": "ok"})).unwrap();
+    }
+
+    #[test]
+    fn a_status_outside_its_shape_or_caps_is_refused_in_words() {
+        let long_label = "x".repeat(25);
+        for (bad, why) in [
+            (json!("text"), "is an object"),
+            (json!([]), "is an object"),
+            (json!({}), "text must be text"),
+            (json!({"text": 7}), "text must be text"),
+            (json!({"text": ""}), "1–120 characters"),
+            (json!({"text": "x".repeat(121)}), "1–120 characters"),
+            (json!({"text": "a\nb"}), "plain text"),
+            (json!({"text": "a\tb"}), "plain text"),
+            (json!({"text": "a\u{1b}[2Kb"}), "plain text"),
+            (json!({"text": "a\u{7f}"}), "plain text"),
+            (json!({"text": "evil\u{202e}txt.exe"}), "direction"),
+            (json!({"text": "a\u{2066}b"}), "direction"),
+            (
+                status(json!({"tone": "error"})),
+                "tone is info, ok, warn or busy",
+            ),
+            (status(json!({"tone": 1})), "tone is info"),
+            (status(json!({"detail": 5})), "detail must be text"),
+            (
+                status(json!({"detail": "x".repeat(401)})),
+                "0–400 characters",
+            ),
+            (status(json!({"detail": "a\u{0}b"})), "but line breaks"),
+            (status(json!({"actions": {}})), "at most 3 buttons"),
+            (
+                status(json!({"actions": [
+                    {"id": "a", "label": "A"}, {"id": "b", "label": "B"},
+                    {"id": "c", "label": "C"}, {"id": "d", "label": "D"}]})),
+                "at most 3 buttons",
+            ),
+            (
+                status(json!({"actions": [{"label": "A"}]})),
+                "actions[0].id",
+            ),
+            (
+                status(json!({"actions": [{"id": "Apply", "label": "A"}]})),
+                "actions[0].id",
+            ),
+            (
+                status(json!({"actions": [{"id": "-a", "label": "A"}]})),
+                "actions[0].id",
+            ),
+            (
+                status(json!({"actions": [{"id": "a b", "label": "A"}]})),
+                "actions[0].id",
+            ),
+            (
+                status(json!({"actions": [{"id": "x".repeat(33), "label": "A"}]})),
+                "actions[0].id",
+            ),
+            (
+                status(json!({"actions": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]})),
+                "already a button",
+            ),
+            (
+                status(json!({"actions": [{"id": "a"}]})),
+                "label must be text",
+            ),
+            (
+                status(json!({"actions": [{"id": "a", "label": ""}]})),
+                "1–24 characters",
+            ),
+            (
+                status(json!({"actions": [{"id": "a", "label": long_label}]})),
+                "1–24 characters",
+            ),
+            (
+                status(json!({"actions": [{"id": "a", "label": "A\nB"}]})),
+                "plain text",
+            ),
+            (
+                status(json!({"actions": [{"id": "a", "label": "A", "tone": "warn"}]})),
+                "tone is primary or danger",
+            ),
+        ] {
+            let err = status_kept(&bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        assert!(status_action_id("a"));
+        assert!(status_action_id("9_apply-now"));
+        assert!(status_action_id(&"x".repeat(32)));
+        assert!(!status_action_id(""));
+        assert!(!status_action_id("_a"));
+        assert!(!status_action_id("aé"));
+    }
+
+    #[test]
+    fn a_status_names_a_file_its_plugin_acts_on() {
+        let m = super::super::parse_manifest(
+            r#"id = "demo"
+name = "Demo"
+version = "0.1.0"
+summary = "x"
+api = "0.5"
+
+[[views]]
+id = "doc"
+title = "Doc"
+slot = "file"
+
+[[files]]
+match = ["*.tex"]
+view = "doc"
+label = "LaTeX"
+
+[[actions]]
+match = ["*.pptx", "decks/**/*.docx"]
+label = "Package status"
+action = "pkg-note"
+"#,
+        )
+        .unwrap();
+        for ok in [
+            "a.pptx",
+            "talks/2026/a.pptx",
+            "decks/x/y.docx",
+            "ch/one.tex",
+        ] {
+            status_key_allowed(&m, ok).unwrap();
+        }
+        for (bad, why) in [
+            ("notes.txt", "no file action or file kind"),
+            ("other/y.docx", "no file action or file kind"),
+            ("../a.pptx", "not a file path"),
+            ("/abs/a.pptx", "not a file path"),
+            ("a//b.pptx", "not a file path"),
+            ("./a.pptx", "not a file path"),
+            ("a\\b.pptx", "not a file path"),
+            ("", "not a file path"),
+        ] {
+            let err = status_key_allowed(&m, bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_a_0_5_plugin_may_show_a_status() {
+        let with_api = |api: &str| {
+            super::super::parse_manifest(&format!(
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nsummary = \"x\"\n\
+                 api = \"{api}\"\n[[actions]]\nmatch = [\"*.pptx\"]\nlabel = \"Note\"\n\
+                 action = \"note\"\n"
+            ))
+            .unwrap()
+        };
+        // An older plugin's reviewed capabilities never had a chip with
+        // buttons: refused for publish and for the button route alike.
+        for api in ["0.2", "0.3", "0.4"] {
+            let m = with_api(api);
+            let err = status_api_allowed(&m).unwrap_err();
+            assert!(err.contains("needs api = \"0.5\" or later"), "{api}: {err}");
+            let err = status_key_allowed(&m, "a.pptx").unwrap_err();
+            assert!(err.contains("needs api = \"0.5\" or later"), "{api}: {err}");
+        }
+        // Compared as numbers: 0.10 and 1.0 come after 0.5.
+        for api in ["0.5", "0.10", "1.0"] {
+            status_key_allowed(&with_api(api), "a.pptx").unwrap_or_else(|e| panic!("{api}: {e}"));
+        }
     }
 }

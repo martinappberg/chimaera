@@ -100,6 +100,12 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             post(plugins::installed::rollback_route),
         )
         .route("/plugins/{pid}/check", post(plugins::releases::check_route))
+        // What an agent is handed of the installed build's guidance
+        // (`plugins::lead`): the CLI's install and update lines.
+        .route(
+            "/plugins/{pid}/guidance",
+            get(plugins::lead::guidance_route),
+        )
         // Trust (`plugins::trust`): trust what an installed build can do, or
         // run a soft-blocked one anyway; withdraw every answer; skip an
         // update that asks for more. The activity log (`plugins::activity`).
@@ -132,6 +138,16 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/workspaces/{id}/plugins/{pid}/install",
             post(plugins::install_requirement),
         )
+        // Background agent-plugin installs (`plugins::agent_install`):
+        // stop one, or acknowledge a finished one.
+        .route(
+            "/agent-plugin-installs/{agent}/{job}",
+            delete(plugins::agent_install::cancel),
+        )
+        .route(
+            "/agent-plugin-installs/{agent}/{job}/ack",
+            post(plugins::agent_install::acknowledge),
+        )
         .route(
             "/workspaces/{id}/plugins/{pid}/setup",
             post(plugins::setup_workspace),
@@ -145,12 +161,24 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             get(plugins::screens::render_route),
         )
         .route(
+            "/workspaces/{id}/plugins/{pid}/web",
+            post(plugins::web::mint_route),
+        )
+        // An agent page's data key, for a host that shows it inside its
+        // navigation guard (`plugins::web::page_key_route`).
+        .route("/fs/page-key", post(plugins::web::page_key_route))
+        .route(
             "/workspaces/{id}/plugins/{pid}/views/{view}/actions",
             post(plugins::screens::action_route),
         )
         .route(
             "/workspaces/{id}/plugins/{pid}/file-actions/{action}",
             post(plugins::screens::file_action_route),
+        )
+        // A status chip's button (`status/1`): the plugin's `on-action`.
+        .route(
+            "/workspaces/{id}/plugins/{pid}/status-actions/{action}",
+            post(plugins::screens::status_action_route),
         )
         .route(
             "/workspaces/{id}/plugins/{pid}/query/{name}",
@@ -187,6 +215,15 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/plugins/{pid}/tools/{tool}",
             delete(plugins::toolchain::remove_route),
         )
+        // A data tool's packs (0.6): each installed and removed by name.
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}/install",
+            post(plugins::toolchain::install_pack_route),
+        )
+        .route(
+            "/plugins/{pid}/tools/{tool}/packs/{pack}",
+            delete(plugins::toolchain::remove_pack_route),
+        )
         .route(
             "/workspaces/{id}/jobs/{job}",
             get(plugins::jobs::status_route).delete(plugins::jobs::cancel_route),
@@ -195,6 +232,11 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route(
             "/workspaces/{id}/agent-plugins",
             get(agent_probe::agent_plugins),
+        )
+        // Only what the daemon already knows (never asks an agent).
+        .route(
+            "/workspaces/{id}/agent-plugins/cached",
+            get(agent_probe::agent_plugins_cached),
         )
         .route("/workspaces/{id}/skills", get(agent_probe::skills))
         .route(
@@ -360,6 +402,8 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
                 fs::MAX_PACKAGE_BODY_BYTES,
             )),
         )
+        // The native app has a remote deck open on the person's computer (`plugins::holds`).
+        .route("/fs/hold", post(plugins::holds::hold_route))
         .route("/fs/markdown", get(fs::markdown))
         .route("/fs/table", get(fs::table))
         .route("/fs/xlsx", get(fs::xlsx))
@@ -465,6 +509,31 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/raw/{ticket}", get(fs::raw))
         // An HTML report's relative assets, confined to its folder.
         .route("/raw/{ticket}/{*rest}", get(fs::raw_asset))
+        // Web views (`plugins::web`): a plugin's page under its grant (the
+        // grant is the authority: its files, `~url`, `~save`), the data a
+        // page reads, and the libraries plugins lend agents' pages. A page
+        // has no origin, so each answers CORS preflights.
+        .route(
+            "/web/{ticket}/{*rest}",
+            get(plugins::web::serve_route)
+                .post(plugins::web::save_route)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    plugins::web::SAVE_MAX + 1,
+                ))
+                .options(plugins::web::preflight),
+        )
+        .route(
+            "/webdata/{ticket}",
+            get(plugins::web::data_route).options(plugins::web::preflight),
+        )
+        .route(
+            "/webdata/{ticket}/{*rest}",
+            get(plugins::web::page_data_route).options(plugins::web::preflight),
+        )
+        .route(
+            "/lib/{ticket}/{*rest}",
+            get(plugins::web::lib_route).options(plugins::web::preflight),
+        )
         .route("/download/{ticket}", get(download::download))
         // Three spellings because `{*path}` refuses an EMPTY tail: the bare
         // form redirects to the slashed form, the slashed form IS the app's

@@ -48,6 +48,16 @@
 
   import { collapseTerminalMentions, terminalDescription, terminalLabel, type TerminalOption } from "./terminalMentions";
   import TerminalIcon from "../shared/TerminalIcon.svelte";
+  import SessionGlyph from "../shared/SessionGlyph.svelte";
+  import {
+    agentLabel,
+    agentMatches,
+    agentReference,
+    collapseAgentMentions,
+    mentionableAgents,
+    mentionChoices,
+    type AgentOption,
+  } from "./agentMentions";
   import { termReference } from "../workspace/agentLinks";
 
   interface Props {
@@ -132,7 +142,9 @@
 
   const uid = $props.id();
   const linkedTerminals = $derived(terminals.filter((t) => t.linkedAgentId === sessionId));
-  const COMPOSER_MIN_HEIGHT = 38;
+  /** One line of the default text inside the card's padding (the CSS
+   *  `min-height` of the textarea). */
+  const COMPOSER_MIN_HEIGHT = 42;
   const COMPOSER_MAX_HEIGHT = 352;
 
   // The parent keys ChatView (and so this composer) per session — one
@@ -146,8 +158,12 @@
    *  the send, a copy, and the saved draft. */
   const uploadTokens: UploadTokens = new Map();
   function collapseMentions(text: string, context = ""): string {
-    return collapseTerminalMentions(collapseUploadMentions(text, uploadTokens, context), terminals, uploadTokens, context);
+    const files = collapseUploadMentions(text, uploadTokens, context);
+    const shells = collapseTerminalMentions(files, terminals, uploadTokens, context);
+    return collapseAgentMentions(shells, $mentionableAgents, uploadTokens, context);
   }
+  /** The other live agents of this workspace: who `@agent:` can name. */
+  const agentChoices = $derived(mentionChoices($mentionableAgents, sessionId, workspaceId));
   let draft = $state(collapseMentions(savedDraft.text));
   let images = $state<ImageAttachment[]>(savedDraft.images.slice(0, IMAGE_MAX_ATTACHMENTS));
   let attachmentError = $state<string | null>(null);
@@ -496,7 +512,7 @@
       : dictationParts(dictating.before, dictating.after, dictation.finals, dictation.interim),
   );
   /** Right padding for the stop button, send button and waveform. */
-  const DICTATING_PAD = 96;
+  const DICTATING_PAD = 100;
 
   // The draft follows the words. Reads the transcript, writes only `draft`.
   $effect(() => {
@@ -723,8 +739,9 @@
       return;
     }
     fileToken = token;
-    // @term: tokens complete against workspace terminals, not files.
-    if (token.text === "@term" || token.text.startsWith("@term:")) {
+    // @term: and @agent: tokens complete against the workspace's sessions,
+    // not files.
+    if (isSessionToken(token.text, "term") || isSessionToken(token.text, "agent")) {
       fileMatches = [];
       return;
     }
@@ -748,10 +765,22 @@
     };
   });
 
+  /** `@term` / `@term:…`, `@agent` / `@agent:…`: a session picker's token. */
+  function isSessionToken(text: string, kind: "term" | "agent"): boolean {
+    return text === `@${kind}` || text.startsWith(`@${kind}:`);
+  }
+
+  /** @agent: mentions — another agent of this workspace, by id. */
+  const agentRows = $derived.by(() => {
+    const token = fileToken;
+    if (token === null || !isSessionToken(token.text, "agent")) return [];
+    return agentMatches(agentChoices, token.text.slice("@agent:".length));
+  });
+
   /** @term: mentions — Chimaera's linked-terminal grants. */
   const termMatches = $derived.by(() => {
     const token = fileToken;
-    if (token === null || !(token.text === "@term" || token.text.startsWith("@term:"))) return [];
+    if (token === null || !isSessionToken(token.text, "term")) return [];
     const q = token.text.slice(6).toLowerCase();
     return terminals.filter((t) => `${t.name} ${t.id} ${t.cwd ?? ""}`.toLowerCase().includes(q))
       .toSorted((a, b) => Number(b.linkedAgentId === sessionId) - Number(a.linkedAgentId === sessionId)).slice(0, 8);
@@ -760,9 +789,11 @@
   const popover = $derived(
     slashMatches.length > 0
       ? "slash"
-      : fileToken !== null && (fileToken.text === "@term" || fileToken.text.startsWith("@term:"))
+      : fileToken !== null && isSessionToken(fileToken.text, "term")
         ? "term"
-        : fileMatches.length > 0
+        : fileToken !== null && isSessionToken(fileToken.text, "agent")
+          ? "agent"
+          : fileMatches.length > 0
           ? "file"
           : null,
   );
@@ -773,6 +804,7 @@
     void popover;
     void slashMatches.length;
     void termMatches.length;
+    void agentRows.length;
     void fileMatches.length;
     selected = 0;
   });
@@ -780,7 +812,7 @@
   let terminalPopover = $state<HTMLDivElement | null>(null);
   $effect(() => {
     const menu = terminalPopover;
-    if (!menu || popover !== "term" || !visible) return;
+    if (!menu || (popover !== "term" && popover !== "agent") || !visible) return;
     const row = menu.querySelector<HTMLElement>(`[id="${uid}-opt-${selected}"]`);
     if (!row) return;
     if (row.offsetTop < menu.scrollTop) menu.scrollTop = row.offsetTop;
@@ -842,6 +874,12 @@
     const token = fileToken;
     const rest = token === null ? draft : draft.slice(0, token.start) + draft.slice(token.start + token.text.length);
     replaceToken(`${collapseMentions(termReference(t.id), rest)} `);
+  }
+
+  function pickAgent(a: AgentOption) {
+    const token = fileToken;
+    const rest = token === null ? draft : draft.slice(0, token.start) + draft.slice(token.start + token.text.length);
+    replaceToken(`${collapseMentions(agentReference(a.id), rest)} `);
   }
 
   function replaceToken(replacement: string) {
@@ -930,17 +968,24 @@
           ? slashMatches.length
           : popover === "term"
             ? termMatches.length
+            : popover === "agent"
+              ? agentRows.length
             : fileMatches.length;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         if (items > 0) selected = (selected + (e.key === "ArrowDown" ? 1 : items - 1)) % items;
         return;
       }
-      if (e.key === "Tab" || e.key === "Enter") {
+      // Nothing to pick from an agent picker (no other agent here, or none
+      // matching): the key is the composer's, so `@agent` typed as a word
+      // still sends.
+      const pickable = !(popover === "agent" && items === 0);
+      if (pickable && (e.key === "Tab" || e.key === "Enter")) {
         e.preventDefault();
         if (items === 0) return;
         if (popover === "slash") pickSlash(slashMatches[selected]);
         else if (popover === "term") pickTerm(termMatches[selected]);
+        else if (popover === "agent") pickAgent(agentRows[selected]);
         else pickFile(fileMatches[selected]);
         return;
       }
@@ -1076,6 +1121,29 @@
         </button>
       {/each}
     </div>
+  {:else if popover === "agent"}
+    <!-- Another agent of this workspace, named by id in what is sent (the
+         agents' own tools address each other by it). -->
+    <div class="overlay-surface pop terminal-pop quiet-scrollbar" bind:this={terminalPopover} id="{uid}-pop" role="listbox" aria-label="agents">
+      <div class="terminal-picker-heading">Reference an agent</div>
+      {#if agentRows.length === 0}<div class="terminal-empty">{agentChoices.length === 0 ? "No other agents in this workspace." : "No matching agents."}</div>{/if}
+      {#each agentRows as a, i (a.id)}
+        <button
+          class="overlay-row pop-row"
+          class:sel={i === selected}
+          id={`${uid}-opt-${i}`}
+          role="option"
+          aria-selected={i === selected}
+          onclick={() => pickAgent(a)}
+        >
+          <span class="pop-ptr" aria-hidden="true">❯</span>
+          <SessionGlyph kind="agent" agentKind={a.agentKind} size={16} />
+          <span class="terminal-choice">
+            <span class="terminal-choice-top"><span>{agentLabel(a, $mentionableAgents)}</span>{#if a.status}<span class="terminal-state">{a.status}</span>{/if}</span>
+          </span>
+        </button>
+      {/each}
+    </div>
   {:else if popover === "file"}
     <div class="overlay-surface pop" id="{uid}-pop" role="listbox" aria-label="files and folders">
       {#each fileMatches as entry, i (entry.path)}
@@ -1189,11 +1257,12 @@
         if (ghost !== null && el !== null) ghost.scrollTop = el.scrollTop;
         if (decoratedMirror !== null && el !== null) decoratedMirror.scrollTop = el.scrollTop;
       }}
+      autocomplete="off"
       role="combobox"
       aria-expanded={popover !== null}
       aria-controls="{uid}-pop"
       aria-autocomplete="list"
-      aria-activedescendant={popover !== null && (popover !== "term" || termMatches.length > 0) ? `${uid}-opt-${selected}` : undefined}
+      aria-activedescendant={popover !== null && (popover !== "term" || termMatches.length > 0) && (popover !== "agent" || agentRows.length > 0) ? `${uid}-opt-${selected}` : undefined}
       class:voice={voiceOn}
       class:dictating={spoken !== null}
       class:mod-decorated={hasNativeDecorations && spoken === null}
@@ -1208,7 +1277,7 @@
             ? afterTurnHint !== ""
               ? `add to this turn… · ${afterTurnHint} after it ends`
               : "add to this turn…"
-            : nativeSuggestion ? `${nativeSuggestion} (Tab to accept)` : "message the agent… · / commands · @ files"}
+            : nativeSuggestion ? `${nativeSuggestion} (Tab to accept)` : "Message the agent… · / commands · @ files"}
       rows={1}
       {disabled}
     ></textarea>
@@ -1421,8 +1490,9 @@
     bottom: 100%;
     left: 10px;
     right: 10px;
-    margin-bottom: 4px;
+    margin-bottom: 6px;
     z-index: 10;
+    border-radius: 12px;
   }
   .pop-row {
     display: flex;
@@ -1475,9 +1545,18 @@
   .input-row {
     position: relative;
     display: flex;
-    /* The mention highlights sit under the textarea's (translucent) fill:
-       their layer goes negative inside this row, not under the page. */
+    /* The mention highlights sit under the textarea (which paints no fill
+       of its own): their layer goes negative inside this row, above the
+       row's card fill and not under the page. */
     isolation: isolate;
+    /* The card: a raised sheet with soft corners, the one surface in the
+       pane that is the user's. The fill and shadow live here, the border on
+       the textarea, so the field's box (and every mirror of it) is unchanged. */
+    border-radius: var(--composer-radius);
+    background: var(--overlay-bg);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.04),
+      0 4px 18px rgba(0, 0, 0, 0.06);
   }
   /* A top-edge grip is the natural geometry for a bottom-anchored composer:
      dragging up makes room, while click toggles expanded/content-fit.
@@ -1486,8 +1565,8 @@
     position: absolute;
     z-index: 2;
     top: -5px;
-    left: 18px;
-    right: 18px;
+    left: 24px;
+    right: 24px;
     height: 10px;
     display: flex;
     align-items: center;
@@ -1518,22 +1597,25 @@
   textarea {
     width: 100%;
     resize: none;
-    background: color-mix(in srgb, var(--fg) 3%, transparent);
+    background: none;
     border: 1px solid var(--edge);
-    border-radius: var(--radius-card);
+    border-radius: var(--composer-radius);
     color: var(--fg);
     font: inherit;
     font-size: var(--text-md);
     line-height: var(--chat-line-height, 1.45);
-    padding: 7px 38px 7px 10px; /* right clears the 26px action button */
-    min-height: 38px;
+    padding: 9px 42px 9px 14px; /* right clears the 28px action button */
+    min-height: 42px;
     max-height: min(42vh, 22rem);
     overflow-y: auto;
     outline: none;
     box-sizing: border-box;
+    transition: border-color 0.12s ease;
   }
+  /* Focus warms the edge toward the accent (app.css --focus-edge): the
+     field is focused most of the time it is on screen. */
   textarea:focus {
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--edge));
+    border-color: var(--focus-edge);
   }
   /* The hint in the empty box: the theme's muted ink, not the browser's
      default grey, so both curated themes hold. */
@@ -1543,19 +1625,19 @@
   }
   /* Room for the mic beside the action button. */
   textarea.voice {
-    padding-right: 66px;
+    padding-right: 70px;
   }
   /* Dictating: the textarea keeps the text (so its size, wrapping and scroll
      are the real ones) but draws none of it; .ghost draws it instead, with
      the spoken words dimmed. Every box and font property must match. */
   textarea.dictating {
-    padding-right: 96px; /* DICTATING_PAD: stop + send + waveform */
+    padding-right: 100px; /* DICTATING_PAD: stop + send + waveform */
     color: transparent;
     caret-color: transparent;
   }
   textarea.mod-decorated { color: transparent; caret-color: var(--fg); }
-  .ghost.mod-decoration { padding-right: 38px; }
-  textarea.voice ~ .ghost.mod-decoration { padding-right: 66px; }
+  .ghost.mod-decoration { padding-right: 42px; }
+  textarea.voice ~ .ghost.mod-decoration { padding-right: 70px; }
   .ghost {
     position: absolute;
     inset: 0;
@@ -1563,7 +1645,7 @@
     pointer-events: none;
     box-sizing: border-box;
     border: 1px solid transparent;
-    padding: 7px 96px 7px 10px;
+    padding: 9px 100px 9px 14px;
     font: inherit;
     font-size: var(--text-md);
     line-height: var(--chat-line-height, 1.45);
@@ -1580,8 +1662,8 @@
   }
   .meter-slot {
     position: absolute;
-    right: 67px;
-    bottom: 10px;
+    right: 71px;
+    bottom: 12px;
     z-index: 2;
     display: inline-flex;
     pointer-events: auto;
@@ -1592,17 +1674,17 @@
   /* Bottom-anchored so it stays put while the textarea autosizes upward. */
   .action {
     position: absolute;
-    right: 5px;
-    bottom: 5px;
-    width: 26px;
-    height: 26px;
+    right: 7px;
+    bottom: 7px;
+    width: 28px;
+    height: 28px;
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 8px;
     cursor: pointer;
     transition:
       color 0.12s ease,
@@ -1611,7 +1693,7 @@
   }
   /* The workbench's active-accent treatment (.chip.on / UpdateToast .primary):
      tinted, not solid — there is no on-accent token, and the composer is quiet
-     chrome. */
+     chrome. The accent here is the house mark on the card. */
   .send {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     border-color: color-mix(in srgb, var(--accent) 55%, var(--edge));
@@ -1631,17 +1713,17 @@
   /* Quiet until recording: then it takes the recording red. */
   .mic {
     position: absolute;
-    right: 35px;
-    bottom: 5px;
-    width: 26px;
-    height: 26px;
+    right: 39px;
+    bottom: 7px;
+    width: 28px;
+    height: 28px;
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 8px;
     background: none;
     color: var(--muted);
     cursor: pointer;
@@ -1675,7 +1757,7 @@
     content: "";
     position: absolute;
     inset: -1px;
-    border-radius: 7px; /* .action's 6px, outside its 1px border */
+    border-radius: 9px; /* .action's 8px, outside its 1px border */
     pointer-events: none;
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 8%, transparent);
     opacity: 0;

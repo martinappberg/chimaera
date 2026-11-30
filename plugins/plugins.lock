@@ -14,7 +14,9 @@
 # each repository's latest release hourly (SHA256SUMS against the downloaded
 # bytes; the manifest's id, version and [release] github against this file),
 # rewrites the entry — version, the two sha256s, and `name` / `summary` from
-# the release's plugin.toml — and opens a `fix:` PR, which CI (these same
+# the release's plugin.toml — appends the pin it replaces to
+# plugins/plugins.history (a copy installed at a past pin stays verified),
+# and opens a `fix:` PR, which CI (these same
 # releases, downloaded and installed) gates. `category` is the Extensions
 # page's group for the plugin (writing, presentations, data, knowledge or
 # agents): the maintainers' call, which a bump never touches. `tier` and
@@ -22,9 +24,20 @@
 # (`chimaera plugin caps plugin.toml` prints both): a sandboxed plugin
 # keeps its badge on an update only while
 # its capability digest is this one, and a privileged plugin (one that runs
-# or downloads programs) is verified only at the pinned version. So the PR
-# auto-merges only when the release is sandboxed and asks for nothing new;
-# anything else waits for a person, who updates tier and caps. Hand edits
+# or downloads programs) is verified only at the pinned version (or one
+# plugins.history lists, byte for byte). A bump
+# writes the release's own tier and caps (read by the chimaera CLI built
+# from the checkout: `chimaera plugin caps --against`) and auto-merges only
+# when the pinned release reads as this file records, the two plugin.tomls
+# are identical except for words, and, for a privileged plugin, its
+# plugin.wasm and plugin.toml are in
+# one attestation from the plugin repository's release workflow, at the
+# release's tag or on main, from the commit the tag points to, which is on
+# main. That proves where the files were built, not that anyone reviewed
+# the commit: whoever can merge to a privileged plugin's main and release it
+# ships without a second look here. Anything else waits for a person, who
+# reads the code (CI checking the lock against the release is not an
+# approval). Hand edits
 # follow the same rules; keep every value a one-line "string". To run a
 # local build of a plugin against the daemon: `chimaera plugin add --path
 # <dir>` (see plugins/AGENTS.md).
@@ -72,14 +85,14 @@ caps = "3030956b9321bdbfd2a11652164338a86d57b62ae83b04f1f3a6ce0a83130f07"
 [[plugin]]
 id = "pptx"
 name = "PowerPoint"
-summary = "Agents see their slides, build on curated themes, and fix what the deck checker finds."
+summary = "Agents see their slides, change decks in place without overwriting a person's edits, place icons and drawings as native shapes, build on curated themes, and fix what the deck checker finds."
 category = "presentations"
-version = "0.1.0"
+version = "0.3.1"
 repo = "martinappberg/chimaera-plugin-pptx"
-sha256_wasm = "5837fb6352ea99e5aa97970c9d14d4cf46ba53a55c3c6d0a973a9a1aef2d5d48"
-sha256_toml = "76b5581d07c4b09cb02ff37ba66f6a0df0c5b99912971ef565bf63cdfee4ee31"
+sha256_wasm = "b85248f42c4a2c68f3c9e42fdd7dab62e33129efb41478f667b637543e96637d"
+sha256_toml = "3d86af5484f846f3a51cf53b30ee9cf4265fff2bc136297937499c858e8802ba"
 tier = "privileged"
-caps = "b2133ff434f7b3b75c3444f9313ffb55391e18523a48285f6e63945229255c10"
+caps = "788578742493c36b11b40445de8ea0cea649da663f3ecf3daed3745ee63c62ef"
 
 [[plugin]]
 id = "chromium"
@@ -92,3 +105,27 @@ sha256_wasm = "dce3557fb97092d60aa993bc58cde31224a9684c7c0e6ca2023c2feb5e6b6f3b"
 sha256_toml = "f93825344ff752be17dbff84946b24fd88e510acf48c944524c986e797ef8bfd"
 tier = "privileged"
 caps = "02bdf423845a47fb262c73114fa0a03d59d93aaca1472519d168ee75f463c533"
+
+[[plugin]]
+id = "manimble"
+name = "Manimble"
+summary = "Manimble decks open as slides beside their code, and agents see every slide they write."
+category = "presentations"
+version = "0.1.2"
+repo = "martinappberg/chimaera-plugin-manimble"
+sha256_wasm = "88a8294e14a1887291a65f173927d6de14f5857972f557c394eec9061959a4eb"
+sha256_toml = "8b9d9ea54c80284b6b8df7214f715fb500ef5d442500c197bfe1cf5ad0972430"
+tier = "privileged"
+caps = "19664ea3327545386301f4088ae758fe04f46d6b8bdd733874832f7d0a8b09fd"
+
+[[plugin]]
+id = "genomespy"
+name = "GenomeSpy"
+summary = "Genome views of BAM, VCF, BigWig and GenomeSpy specs, and agents that read genomic files' headers and check views before anyone opens them."
+category = "biology"
+version = "0.2.1"
+repo = "martinappberg/chimaera-plugin-genomespy"
+sha256_wasm = "67af1c981e89704e2ed3c4197420345cbda6919ef93a8559dbf580eafea69ea7"
+sha256_toml = "5bbeda649cdbbea2bb7c709ef67e40a98e9a60765cea03b2ed04d3d468b47a6d"
+tier = "sandboxed"
+caps = "6d732af1b2e9d765edb6b7c62e4bec9dd2da7ef360b140a583d196e2293e72a5"

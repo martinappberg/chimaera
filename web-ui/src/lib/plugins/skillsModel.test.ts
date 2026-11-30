@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Skill } from "./store";
-import { filterSkills, groupSkills, invokeSyntax, pluginSections, shortName, skillCounts } from "./skillsModel";
+import { badgeAgents, filterSkills, groupSkills, invokeSyntax, pluginSections, shortName, skillCounts, skillFiles } from "./skillsModel";
 
 function skill(
   name: string,
@@ -64,6 +64,34 @@ describe("groupSkills", () => {
   });
 });
 
+describe("account skills", () => {
+  it("skills synced from claude.ai are their own group, after the user's, never built in", () => {
+    const docx = skill("docx", "account", "available", "absent");
+    const groups = groupSkills([docx, ...skills], "cluster");
+    expect(groups.map((g) => g.key)).toEqual(["project", "plugin", "user", "account", "builtin-claude", "builtin-codex"]);
+    const account = groups.find((g) => g.key === "account")!;
+    expect(account.label).toBe("From claude.ai");
+    expect(account.skills.map((s) => s.name)).toEqual(["docx"]);
+    expect(groups.find((g) => g.key === "builtin-claude")!.skills.map((s) => s.name)).not.toContain("docx");
+  });
+});
+
+describe("skillFiles", () => {
+  it("one row both agents load lists each agent's own file, once per distinct path", () => {
+    const both: Skill = {
+      ...skill("develop", "project", "available", "available"),
+      paths: { claude: ".claude/skills/develop/SKILL.md", codex: ".agents/skills/develop/SKILL.md" },
+    };
+    expect(skillFiles(both)).toEqual([
+      { file: ".claude/skills/develop/SKILL.md", agents: ["claude"] },
+      { file: ".agents/skills/develop/SKILL.md", agents: ["codex"] },
+    ]);
+    const shared: Skill = { ...both, paths: { claude: "/k/review", codex: "/k/review/SKILL.md", grok: undefined } };
+    expect(skillFiles(shared)).toEqual([{ file: "/k/review/SKILL.md", agents: ["claude", "codex"] }]);
+    expect(skillFiles(skill("compact", "builtin", "available", "absent"))).toEqual([]);
+  });
+});
+
 describe("filterSkills", () => {
   it("filters by agent and by search text", () => {
     expect(filterSkills(skills, "codex", "").map((s) => s.name)).toEqual([
@@ -116,4 +144,11 @@ it("handles future agents without impersonating Codex", () => {
   expect(invokeSyntax(item, "grok")).toBe("");
   expect(invokeSyntax(item, "unknown")).toBe("");
   expect(groupSkills([item]).map(g => g.key)).toEqual(["builtin-vendor.pi", "builtin-grok"]);
+});
+
+it("badges the agents installed here or named by a skill, never a dead one", () => {
+  const agents = { claude: { available: true }, codex: { available: true }, agy: { available: false }, grok: { available: false } };
+  expect(badgeAgents(agents, skills)).toEqual(["claude", "codex"]);
+  const pi: Skill = { name: "x", description: "", source: "user", paths: {}, agents: { "vendor.pi": { state: "available" } } };
+  expect(badgeAgents({ claude: { available: true }, codex: { available: false } }, [pi])).toEqual(["claude", "vendor.pi"]);
 });

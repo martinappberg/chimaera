@@ -147,7 +147,7 @@ async fn drives_a_real_chromium() {
         eprintln!("CHIMAERA_TEST_CHROMIUM is not set; skipping");
         return;
     };
-    let data = std::env::temp_dir().join(format!(
+    let data = chimaera_core::test_support::temp_path(format!(
         "chimaera-chromium-live-{}-{}",
         std::process::id(),
         now_ms() as u64

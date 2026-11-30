@@ -3,8 +3,8 @@
 Launching and managing Claude Code, Codex, Antigravity, Grok Build and Cursor CLI. Chimaera runs
 the agent's own runtime as its **real interactive TUI** in a daemon-owned PTY
 (Tier A) or as a **structured chat session** through its native protocol
-(Tier B — see [chat-mode.md](chat-mode.md)). Claude Code and Codex can switch a
-saved conversation between these views. This page covers getting an agent running,
+(Tier B — see [chat-mode.md](chat-mode.md)). Claude Code, Codex and Antigravity (when its
+chat runs the CLI's own `agy acp`) can switch a saved conversation between these views. This page covers getting an agent running,
 the session rail that tracks it, renaming/killing, managed installs, and resuming
 ended conversations.
 
@@ -61,6 +61,14 @@ which the free plans still have. Once available, the host's account-specific cat
   than 6 seconds to start.") and every surface reads it as *couldn't check* with a Retry, never as
   not installed with an Install. Retry is `POST /api/v1/agents/{id}/detect`: the same resolution
   with a 30 s shell budget (`launcher::verify`; spawns keep 6 s), answering what the row will say.
+  A shell that ran out of time is hung up on and given a second to clean up before it is killed,
+  so a tool the rc runs behind a lock file (`pyenv init` → `pyenv rehash`) releases it; killed
+  outright, the lock stayed and every later shell start waited out pyenv's own 60 s. After a
+  restart the daemon looks for the agents it is about to bring back once, with a 75 s budget,
+  so a shell that is slow just then does not retire the chats (one it still cannot ask retires
+  them as before, without a further shell per chat). The shell is started with the signals that
+  end it at their defaults, because a detached daemon (a remote host, WSL) ignores the hang-up
+  and its children would inherit that.
   One login shell answers for every agent at once, and detections running together share it
   (`launcher::ShellProbes`), so a catalog read starts one shell rather than one per agent.
   A runnable explicit path wins without probing the shell; a
@@ -70,9 +78,10 @@ which the free plans still have. Once available, the host's account-specific cat
   setting forgets every miss (`forget_misses`). `model`/`resume` are
   charset-validated (`safe_arg` refuses flag-shaped/control-byte values). The launcher env scrubs
   the daemon's own `CLAUDE_CODE_*`/`CLAUDE_AGENT_*` markers so a spawned claude doesn't think it's
-  a nested child. Terminal `resume` is accepted for Claude and Codex (400 for other
-  agents); all five chat adapters resume saved native sessions. Codex TUI resumes map to
-  `codex resume <thread-id>`. Chat is gated to
+  a nested child. Terminal `resume` is accepted for Claude, Codex and Antigravity
+  (`AgentKind::terminal_resume`; 400 for other agents); all five chat adapters resume saved
+  native sessions. Codex TUI resumes map to `codex resume <thread-id>`, Antigravity's to
+  `agy --conversation <id>` (in agy since 1.2.16). Chat is gated to
   `chat_capable()` agents: Claude, Codex, Antigravity, Grok Build and Cursor CLI. Gemini CLI remains readable in old records but is retired from the new-agent catalog.
 
 ## The environment an agent starts with
@@ -327,7 +336,7 @@ which the free plans still have. Once available, the host's account-specific cat
   | Codex | `codex login status` (exit 0 "Logged in" / exit 1 "Not logged in") | `codex login --device-auth` | page + a device code to enter |
   | Grok Build | `grok models` ("You are logged in" / "You are not authenticated") | `grok login --device-auth` | page + a device code to enter |
   | Cursor CLI | `cursor-agent status --format json` → `isAuthenticated` | `NO_OPEN_BROWSER=1 cursor-agent login` | page |
-  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy -p /skills` (no login command, but print mode signs in headlessly: the native zero-turn `/skills` triggers its OAuth URL and waits 60 s for Google's hosted callback; no stdin — print mode reads a piped stdin as its prompt and abandons the login — so no pasted code; a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself, it ignores `BROWSER` and `NO_BROWSER`) | page (finish within 60 s, else Try again) |
+  | Antigravity | `agy models` (lists the account's models; signed out it says "Please sign in", exit 1; any other failure is unknown) | `agy -p /skills` (no login command, but print mode signs in headlessly: the native zero-turn `/skills` triggers its OAuth URL and waits 60 s for Google's hosted callback or a pasted authorization code; the code goes in through a pseudo-terminal stdin, because a piped stdin makes print mode abandon the login at once; a no-op `open`/`xdg-open` first on its PATH keeps it from opening a browser itself, it ignores `BROWSER` and `NO_BROWSER`) | page, or paste the code it shows (within 60 s, else Try again) |
 
   A status command that does not answer in 10 s is *unknown* (nothing is offered), never a
   verdict. A device code is single-use and leaves the wire with the operation's end.
@@ -542,6 +551,20 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Key behaviors.** Settings/mcp files are written 0600 (they embed the secret). Attention state
   is **Claude-only for TUIs**. In chat mode protocol events provide the richer state; Claude
   chat still receives hooks for context, agent-message delivery and transcript integration.
+- **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
+  statusLine command receives JSON that names the conversation (`conversation_id`, empty until
+  the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`
+  arrived in 1.5.0) starts with `--settings <file>`
+  (`agents::write_agy_settings`, mode 0600, "settings for this session only, never saved")
+  whose statusLine is the same throttled wrapper Claude's heartbeat uses — except that a changed
+  conversation id posts at once, inside the 2 s window too; the ingest keeps the id
+  as `AgentRecord::native_id` and the context/model fields as the row's `usage`. It follows a
+  `/resume` or `/new` inside the TUI. The user's own statusLine (`~/.gemini/antigravity-cli/settings.json`)
+  still renders through the wrapper with its other keys; with none, `stack_with_default` keeps
+  agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
+  as it did. A statusLine the wrapper cannot reproduce (not one single-line command) is left in
+  charge and the id stays unknown. agy's `transcript_path` there is one shared log, not a
+  per-conversation file, and is never recorded.
 
 ## Recents — resume ended conversations
 
@@ -570,7 +593,8 @@ which the free plans still have. Once available, the host's account-specific cat
   a recoverable error with a terminal suggestion, rather than silently changing views. A Codex
   recent resumes on its last surface: `thread/resume` in chat, `codex resume <thread-id>` in the
   TUI. A normally finished Codex chat copies its native `ChatInfo` thread id into Recents before
-  registry removal. Resume stays **honest per row**: a row with no captured native handle starts
+  registry removal. An Antigravity terminal's row carries the id its statusLine reported (or the
+  one it was resumed from) and reopens with `agy --conversation <id>`. Resume stays **honest per row**: a row with no captured native handle starts
   fresh and says so without claiming the agent lacks resume support; Claude handles additionally
   require a real transcript (Claude 2.1.x interactive sessions can persist none). Cap 20/workspace;
   live conversations are hidden at read time (they return when the session ends). Right-click a
@@ -608,7 +632,11 @@ which the free plans still have. Once available, the host's account-specific cat
     first folder is deleted (codex 0.162.1). Chimaera passes the id straight through.
   - **Antigravity, Grok and Cursor (ACP)** resume by session id through the adapter
     (`session/resume` when the agent advertises it, else `session/load`, both with the cwd). Antigravity keeps conversations
-    by id with the cwd as metadata (`~/.gemini/antigravity-acp/conversations/<id>.*`). Grok files
+    by id with the cwd as metadata: the agy CLI, its TUI and its `agy acp` chat in one store
+    (`~/.gemini/antigravity-cli/conversations/<id>.db`; `agy -p … --conversation <ACP session id>`
+    answered from the chat's history, agy 1.5.18), the deprecated standalone `.par` server in its own
+    (`~/.gemini/antigravity-acp/conversations/<id>.*`), whose ids the CLI cannot open. So a terminal
+    and a chat move one Antigravity conversation between them only while chat runs `agy acp`. Grok files
     sessions under a directory per cwd (`~/.grok/sessions/<url-encoded cwd>/<id>`), so a Grok chat
     resumes in the folder it ran in: a worktree session comes back while its worktree exists;
     after the worktree is removed it starts at the root, where Grok may not find it.

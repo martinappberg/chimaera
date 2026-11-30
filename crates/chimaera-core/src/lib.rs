@@ -5,6 +5,8 @@ pub mod paths;
 pub mod proc;
 pub mod shellint;
 pub mod slurm;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 use std::io::ErrorKind;
 use std::io::Write;
@@ -28,6 +30,19 @@ pub const PANE_BRIDGE_JS: &str = include_str!("pane_bridge.js");
 /// into the page's own world (agent views, and a shared pane on
 /// `instrument`); never served to a framed preview.
 pub const PANE_AGENT_JS: &str = include_str!("pane_agent.js");
+
+/// The page API (`page_api.js`): `window.chimaera` for an HTML page a pane
+/// or an embed card shows — the app's theme as `--ch-*` variables, and
+/// `send` / `draft` for the agent, which the host honours only after the
+/// person's own input. The page's convenience, never a boundary. The daemon
+/// appends it to the ticket's own page (`?bridge=1`, after the bridge, for
+/// a framed page; `?api=1` alone for a native view).
+pub const PAGE_API_JS: &str = include_str!("page_api.js");
+
+/// `chimaera-web.css`: the app's look for a page's own controls (buttons,
+/// inputs, toolbars, tables, cards) in the `--ch-*` variables the page API
+/// sets. A page links it as `chimaera:web.css`, which the daemon serves.
+pub const WEB_CSS: &str = include_str!("chimaera_web.css");
 
 /// Version of the chimaera workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -636,7 +651,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn private_dir_refuses_a_foreign_mode_or_symlink() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_support::temp_path(format!(
             "chimaera-private-dir-test-{}-{}",
             std::process::id(),
             &generate_token()[..8]
@@ -756,8 +771,21 @@ mod tests {
     #[test]
     fn manifest_round_trip() {
         let tmp_home =
-            std::env::temp_dir().join(format!("chimaera-core-test-{}", std::process::id()));
+            crate::test_support::temp_path(format!("chimaera-core-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_home).unwrap();
+        // `tmp_home` is removed when this test ends. Put HOME back then, pass
+        // or panic: a later test in this process that resolves a per-user
+        // dir would make the folder again, and nothing would remove it.
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("HOME"));
         std::env::set_var("HOME", &tmp_home);
 
         assert!(Manifest::load().unwrap().is_none(), "no manifest yet");
@@ -903,7 +931,7 @@ mod tests {
         // Explicit-path variants: no HOME mutation (which would race the
         // manifest test across parallel test threads).
         let dir =
-            std::env::temp_dir().join(format!("chimaera-handoff-test-{}", std::process::id()));
+            crate::test_support::temp_path(format!("chimaera-handoff-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("handoff.json");
 

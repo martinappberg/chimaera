@@ -174,13 +174,24 @@ enum PluginCmd {
     /// Withdraw your trust: the plugin goes off everywhere until trusted again.
     Untrust { id: String },
     /// What a plugin.toml can do: its tier, capability digest and the
-    /// card's Can list (no daemon needed; plugin authors and the lock's
-    /// maintainers use it).
+    /// card's Can list, and (with the built component) how much of its
+    /// instruction paragraph agents are handed (no daemon needed; plugin
+    /// authors and the lock's maintainers use it).
     Caps {
         manifest: std::path::PathBuf,
+        /// The built component whose guidance to measure (default: a
+        /// plugin.wasm beside the manifest, when there is one).
+        #[arg(long, value_name = "PLUGIN_WASM", conflicts_with = "against")]
+        wasm: Option<std::path::PathBuf>,
         /// Print the JSON the lock and the card read.
         #[arg(long)]
         json: bool,
+        /// Compare with the release the lock pins now: each one's tier,
+        /// digest and Can lines, what is added and dropped, and whether the
+        /// two are the same but for their words (JSON; the plugin-lock
+        /// workflow reads it).
+        #[arg(long, value_name = "PINNED_TOML")]
+        against: Option<std::path::PathBuf>,
     },
     /// A plugin's activity log (installs, updates, trust, blocks), newest first.
     Activity { id: String },
@@ -489,7 +500,12 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             PluginCmd::Remove { id } => plugin::remove(&id).await,
             PluginCmd::Trust { id, yes } => plugin::trust(&id, yes).await,
             PluginCmd::Untrust { id } => plugin::untrust(&id).await,
-            PluginCmd::Caps { manifest, json } => plugin::caps(&manifest, json),
+            PluginCmd::Caps {
+                manifest,
+                wasm,
+                json,
+                against,
+            } => plugin::caps(&manifest, wasm.as_deref(), json, against.as_deref()).await,
             PluginCmd::Activity { id } => plugin::activity(&id).await,
         },
     }
@@ -608,6 +624,23 @@ mod tests {
             &["chimaera", "plugin", "trust", "latex", "--yes"],
             &["chimaera", "plugin", "untrust", "latex"],
             &["chimaera", "plugin", "caps", "plugin.toml", "--json"],
+            &[
+                "chimaera",
+                "plugin",
+                "caps",
+                "plugin.toml",
+                "--wasm",
+                "plugin.wasm",
+            ],
+            &[
+                "chimaera",
+                "plugin",
+                "caps",
+                "new.toml",
+                "--against",
+                "old.toml",
+                "--json",
+            ],
             &["chimaera", "plugin", "activity", "latex"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");

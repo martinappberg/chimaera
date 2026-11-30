@@ -394,7 +394,7 @@ pub(crate) async fn apply(state: &Arc<AppState>) {
             .await;
         }
     }
-    state.changes.notify_waiters();
+    super::releases::announce(state);
 }
 
 /// A block on the wire: `{level, reason}`.
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn a_kept_list_counts_only_with_its_signatures() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-revoke-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

@@ -5,7 +5,21 @@
 //! - **One engine per process**, built on first use (Cranelift, epoch
 //!   interruption, a 64 MiB virtual reservation per memory instead of 4 GiB:
 //!   login nodes run under `ulimit -v`). Each component compiles once per
-//!   cache lifetime, off the reactor (two builds per id, 32 ids).
+//!   cache lifetime, off the reactor (two builds per id, 32 ids), as a task
+//!   of its own that no waiter can cancel: a caller that gives up leaves the
+//!   compile running for the next one. At most `COMPILES_AT_ONCE` builds
+//!   compile at once daemon-wide.
+//! - **What a build offers agents never waits past an agent's patience.**
+//!   The offer (tools, paragraph) is the build's, asked of a detached
+//!   instance and kept in memory and on disk (`offers.rs`), found by one
+//!   un-cancellable task per build; the gate is checked again after every
+//!   compile and before every instance is made; a session
+//!   whose build has no offer yet waits `OFFER_WAIT`, then gets a
+//!   provisional one from the manifest (never kept). A call waits for its
+//!   compile at most `COMPILE_WAIT` (a hook `HOOK_COMPILE_WAIT`; background
+//!   events as long as it takes), then says the plugin is still starting.
+//!   No compiled component is kept on disk: wasmtime's `deserialize`
+//!   trusts its input, which needs its own review first.
 //! - **One ticker thread** bumps the engine's epoch every 100 ms; a store's
 //!   deadline callback yields to tokio on each tick and interrupts the guest
 //!   once the call's wall-clock budget is spent. The deadline starts at 0, so
@@ -51,14 +65,72 @@ use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use super::offers::RawOffer;
 use super::Manifest;
 use crate::AppState;
 
-/// The 0.2 world (`wit/`): what the host implements and speaks inside.
-pub(crate) mod v2 {
+/// The 0.6 world (`wit/`): what the host implements and speaks inside.
+pub(crate) mod v6 {
     wasmtime::component::bindgen!({
         world: "chimaera-plugin",
         path: "../chimaera-plugin-api/wit",
+        imports: { default: async },
+        exports: { default: async },
+    });
+}
+
+/// The 0.5 world (`wit-0.5/`), served unchanged beside 0.6: the same
+/// exports, and the imports without 0.6's `tool-read`, under its own
+/// package version. Its `types` interface is 0.6's word for word, so the
+/// bindings reuse 0.6's Rust types (a component's values are checked by
+/// shape, not by package name) and nothing is translated at the edge
+/// (`hostfns::v5_host`, `invoke_v5`).
+pub(crate) mod v5 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.5",
+        imports: { default: async },
+        exports: { default: async },
+        with: {
+            "chimaera:plugin/types@0.5.0": super::v6::chimaera::plugin::types,
+        },
+    });
+}
+
+/// The 0.4 world (`wit-0.4/`), served unchanged beside 0.5: the same
+/// exports, and the imports without 0.5's `package-read`, `package-write`,
+/// `held` and `watch-hold`, under its own package version; its `event` has
+/// no `hold-ended`. The host translates its types at the edge
+/// (`hostfns::v4_host`, `invoke_v4`).
+pub(crate) mod v4 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.4",
+        imports: { default: async },
+        exports: { default: async },
+    });
+}
+
+/// The 0.3 world (`wit-0.3/`), served unchanged beside 0.4: the same
+/// exports, and the imports without 0.4's `web-call`, `web-call-result`
+/// and `reveal`, under its own package version; the host translates its
+/// types at the edge (`hostfns::v3_host`, `invoke_v3`).
+pub(crate) mod v3 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.3",
+        imports: { default: async },
+        exports: { default: async },
+    });
+}
+
+/// The 0.2 world (`wit-0.2/`), served unchanged beside 0.3: the same
+/// imports and exports without `web`, under its own package version; the
+/// host translates its types at the edge (`hostfns::v2_host`, `invoke_v2`).
+pub(crate) mod v2 {
+    wasmtime::component::bindgen!({
+        world: "chimaera-plugin",
+        path: "../chimaera-plugin-api/wit-0.2",
         imports: { default: async },
         exports: { default: async },
     });
@@ -76,7 +148,7 @@ pub(crate) mod v1 {
     });
 }
 
-pub(crate) use v2::chimaera::plugin::types as wit;
+pub(crate) use v6::chimaera::plugin::types as wit;
 
 /// Wall-clock budget for `tools`, `instructions`, `call-tool`, `query` and
 /// `on-event`; `knowledge` (a whole reader pass) gets `KNOWLEDGE_BUDGET`.
@@ -85,6 +157,10 @@ const KNOWLEDGE_BUDGET: Duration = Duration::from_secs(30);
 /// Past the budget, a call still waiting (a host function stuck on a slow
 /// filesystem, where no guest code runs to be interrupted) is abandoned.
 const HOST_GRACE: Duration = Duration::from_secs(2);
+/// The most wall-clock time host functions may add to one call's budget
+/// (`HostState::host_work`): hashing and splicing a 256 MiB package takes
+/// seconds of host time, which must not count against the guest's own 5 s.
+const HOST_WORK_MAX: Duration = Duration::from_secs(120);
 /// The epoch tick: the resolution of every deadline.
 const TICK: Duration = Duration::from_millis(100);
 /// Linear memory per instance.
@@ -122,6 +198,17 @@ const STAMP_MAX: usize = 1 << 20;
 /// Why a provider couldn't read, in its own words: shown on the Knowledge
 /// view and logged, so bounded like a hook line.
 const KNOWLEDGE_ERROR_MAX: usize = 1024;
+/// How long `initialize` and `tools/list` wait for a build's offer before
+/// answering a provisional one from the manifest: an agent's MCP client
+/// gives a server 30 s to connect (Claude Code), and both requests must
+/// fit inside that.
+const OFFER_WAIT: Duration = Duration::from_secs(8);
+/// How long a call waits for its build to compile before answering that the
+/// plugin is still starting: inside Codex's default 60 s MCP tool timeout.
+const COMPILE_WAIT: Duration = Duration::from_secs(40);
+/// A hook's line is optional context on the agent's own turn: a hook never
+/// holds the turn longer than a call's budget for a compile.
+const HOOK_COMPILE_WAIT: Duration = CALL_BUDGET;
 /// `emit` frames kept for the `/ws/events` clients, and one frame's size.
 const EVENTS_KEPT: usize = 256;
 pub(crate) const EVENT_MAX: usize = 16 * 1024;
@@ -131,12 +218,20 @@ pub(crate) const EVENT_MAX: usize = 16 * 1024;
 enum Pre {
     V1(v1::ChimaeraPluginPre<HostState>),
     V2(v2::ChimaeraPluginPre<HostState>),
+    V3(v3::ChimaeraPluginPre<HostState>),
+    V4(v4::ChimaeraPluginPre<HostState>),
+    V5(v5::ChimaeraPluginPre<HostState>),
+    V6(v6::ChimaeraPluginPre<HostState>),
 }
 
 /// A live instance's bindings, of the world it was built against.
 enum Bindings {
     V1(v1::ChimaeraPlugin),
     V2(v2::ChimaeraPlugin),
+    V3(v3::ChimaeraPlugin),
+    V4(v4::ChimaeraPlugin),
+    V5(v5::ChimaeraPlugin),
+    V6(v6::ChimaeraPlugin),
 }
 
 /// One plugin's compiled builds by SHA-256, most recently used first. Only
@@ -154,8 +249,9 @@ struct Shared {
 }
 
 /// One compile's outcome, shared by every call that asked for that build
-/// while it ran.
-type Compiling = Arc<tokio::sync::OnceCell<Result<Pre, String>>>;
+/// while it ran. The compile is its own task: a waiter that goes away (an
+/// MCP client that gave up) neither cancels it nor loses its result.
+type Compiling = tokio::sync::watch::Receiver<Option<Result<Pre, String>>>;
 
 #[derive(Default)]
 struct Compiled {
@@ -221,10 +317,14 @@ fn build_shared() -> wasmtime::Result<Shared> {
     let engine = Engine::new(&config)?;
     let mut linker: Linker<HostState> = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
-    // Both worlds in one linker: their imports are versioned
-    // (`chimaera:plugin/host@0.1.0`, `…@0.2.0`), so they never collide.
+    // Every world in one linker: their imports are versioned
+    // (`chimaera:plugin/host@0.1.0`, … `…@0.6.0`), so they never collide.
     v1::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     v2::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v3::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v4::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v5::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+    v6::ChimaeraPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
     // The daemon's one ticker: it only bumps an atomic, 10 times a second,
     // and only once a plugin has been used.
     let ticking = engine.clone();
@@ -248,45 +348,273 @@ fn build_shared() -> wasmtime::Result<Shared> {
 /// at all. A failure isn't kept here: the caller remembers it
 /// (`PluginRuntime::refused`), where a retry clears it.
 async fn component(m: &Manifest) -> Result<Pre, String> {
-    let shared = shared()?;
-    let key: BuildKey = (m.id.clone(), m.wasm.sha256.clone());
-    let cell = {
-        let mut compiled = crate::lock(&shared.compiled);
-        if let Some(pre) = compiled.hit(&m.id, &m.wasm.sha256) {
-            return Ok(pre);
-        }
-        compiled.inflight.entry(key.clone()).or_default().clone()
-    };
-    let result = cell.get_or_init(|| compile(shared, m)).await.clone();
-    // Recorded and released in one step: a caller that misses the cache
-    // after this finds the build there, never a second compile.
-    let mut compiled = crate::lock(&shared.compiled);
-    if let Ok(pre) = &result {
-        if compiled.hit(&m.id, &m.wasm.sha256).is_none() {
-            compiled.keep(&m.id, m.wasm.sha256.clone(), pre.clone());
+    // A compile task that ended without an answer (its runtime shut down
+    // under it) is started again, once.
+    for _ in 0..2 {
+        match begin_compile(m)? {
+            Begun::Ready(pre) => return Ok(pre),
+            Begun::Waiting(rx) => {
+                if let Some(result) = compiled(rx).await {
+                    return result;
+                }
+            }
         }
     }
-    if compiled
-        .inflight
-        .get(&key)
-        .is_some_and(|c| Arc::ptr_eq(c, &cell))
-    {
-        compiled.inflight.remove(&key);
-    }
-    result
+    Err(format!("{}: its compile ended without an answer", m.name))
 }
 
-/// Tests only: a compile of this plugin id first sleeps this long (a large
-/// component on a slow login node).
+/// `component`, waiting at most `wait`: None when the compile is still
+/// running then (it goes on; the next caller finds it done or joins it).
+async fn component_within(m: &Manifest, wait: Duration) -> Option<Result<Pre, String>> {
+    tokio::time::timeout(wait, component(m)).await.ok()
+}
+
+enum Begun {
+    Ready(Pre),
+    Waiting(Compiling),
+}
+
+/// `m`'s build if it is compiled, else the compile in flight for it,
+/// started now if there is none.
+fn begin_compile(m: &Manifest) -> Result<Begun, String> {
+    let shared = shared()?;
+    let key: BuildKey = (m.id.clone(), m.wasm.sha256.clone());
+    let mut compiled = crate::lock(&shared.compiled);
+    if let Some(pre) = compiled.hit(&m.id, &m.wasm.sha256) {
+        return Ok(Begun::Ready(pre));
+    }
+    if let Some(rx) = compiled.inflight.get(&key) {
+        // The task removes its entry before it answers, so an entry whose
+        // task is gone (`has_changed` errs once the sender dropped) was
+        // never answered: start it again rather than wait on it forever.
+        if rx.has_changed().is_ok() {
+            return Ok(Begun::Waiting(rx.clone()));
+        }
+        compiled.inflight.remove(&key);
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    compiled.inflight.insert(key.clone(), rx.clone());
+    drop(compiled);
+    let m = m.clone();
+    let mine = rx.clone();
+    tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(delay) = test_value(&COMPILE_DELAY, &m.id) {
+            tokio::time::sleep(delay).await;
+        }
+        // A compile waiting its turn holds no lock: other builds' cache hits
+        // and the waits bounded by `OFFER_WAIT` / `COMPILE_WAIT` go on.
+        let slot = COMPILE_SLOTS.acquire().await;
+        #[cfg(test)]
+        let in_slot = InSlot::enter(&m.id);
+        let result = compile(shared, &m).await;
+        // The test count leaves before the slot does and before the answer
+        // goes out: the next build never counts beside this one, and a
+        // waiter the answer wakes reads the count settled.
+        #[cfg(test)]
+        drop(in_slot);
+        drop(slot);
+        // Recorded and released in one step: a caller that misses the
+        // cache after this finds the build there, never a second compile.
+        {
+            let mut compiled = crate::lock(&shared.compiled);
+            if let Ok(pre) = &result {
+                if compiled.hit(&m.id, &m.wasm.sha256).is_none() {
+                    compiled.keep(&m.id, m.wasm.sha256.clone(), pre.clone());
+                }
+            }
+            if compiled
+                .inflight
+                .get(&key)
+                .is_some_and(|c| c.same_channel(&mine))
+            {
+                compiled.inflight.remove(&key);
+            }
+        }
+        // Nobody waiting is fine: the build is in the cache.
+        let _ = tx.send(Some(result));
+    });
+    Ok(Begun::Waiting(rx))
+}
+
+/// Builds compiling at once, daemon-wide: a session that connects with
+/// several plugins active asks them all together (`tools::offered`), and
+/// each compile is a core of Cranelift and its memory on a host the daemon
+/// may share. One compile per build is the `inflight` map's.
+const COMPILES_AT_ONCE: usize = 2;
+static COMPILE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(COMPILES_AT_ONCE);
+
+/// The compile's answer; None when its task ended without one.
+async fn compiled(mut rx: Compiling) -> Option<Result<Pre, String>> {
+    match rx.wait_for(Option::is_some).await {
+        Ok(done) => (*done).clone(),
+        Err(_) => None,
+    }
+}
+
+/// Tests only: drop `id`'s compiled builds, as a restarted daemon has none.
 #[cfg(test)]
-static COMPILE_DELAY: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+pub(crate) fn forget_compiled_for_tests(id: &str) {
+    if let Ok(shared) = shared() {
+        crate::lock(&shared.compiled)
+            .builds
+            .retain(|(i, _)| i != id);
+    }
+}
+
+/// Tests only: per-plugin-id hooks (tests run in parallel, so each keys
+/// its own ids).
+#[cfg(test)]
+type TestHook<T> = Mutex<Vec<(String, T)>>;
+
+#[cfg(test)]
+fn test_value<T: Copy>(hook: &TestHook<T>, id: &str) -> Option<T> {
+    crate::lock(hook)
+        .iter()
+        .find(|(i, _)| i == id)
+        .map(|(_, v)| *v)
+}
+
+#[cfg(test)]
+fn set_test_value<T>(hook: &TestHook<T>, id: &str, value: Option<T>) {
+    let mut hook = crate::lock(hook);
+    hook.retain(|(i, _)| i != id);
+    if let Some(value) = value {
+        hook.push((id.to_string(), value));
+    }
+}
+
+/// Tests only: a compile of these ids is slow this long before it takes a
+/// compile slot (a large component on a slow login node, without holding a
+/// slot every other test's compile would wait for).
+#[cfg(test)]
+static COMPILE_DELAY: TestHook<Duration> = Mutex::new(Vec::new());
+/// Tests only: a compile of these ids holds its slot this long.
+#[cfg(test)]
+static COMPILE_HOLD: TestHook<Duration> = Mutex::new(Vec::new());
+/// Tests only: a compile of these ids fails.
+#[cfg(test)]
+static COMPILE_FAIL: TestHook<()> = Mutex::new(Vec::new());
+/// Tests only: a detached `tools` / `instructions` ask of these ids fails,
+/// as a trap would.
+#[cfg(test)]
+static ASK_FAIL: TestHook<()> = Mutex::new(Vec::new());
+/// Tests only: a detached ask of these ids runs out of its budget.
+#[cfg(test)]
+static ASK_SLOW: TestHook<()> = Mutex::new(Vec::new());
+/// Tests only: compiles started, per plugin id.
+#[cfg(test)]
+static COMPILES: TestHook<usize> = Mutex::new(Vec::new());
+/// Tests only: instances made, per (plugin id, build).
+#[cfg(test)]
+static INSTANCES: TestHook<usize> = Mutex::new(Vec::new());
+/// Tests only: builds with a `COMPILE_HOLD` in a compile slot now, and the
+/// most there were since the test reset it. Counted by the task that holds
+/// the slot, and left as its compile returns (or when the task is dropped,
+/// a runtime shutting down included). Only held builds count, so other
+/// tests' compiles never do.
+#[cfg(test)]
+static IN_SLOT: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+#[cfg(test)]
+struct InSlot(bool);
+
+#[cfg(test)]
+impl InSlot {
+    fn enter(id: &str) -> InSlot {
+        let held = test_value(&COMPILE_HOLD, id).is_some();
+        if held {
+            let mut slots = crate::lock(&IN_SLOT);
+            slots.0 += 1;
+            slots.1 = slots.1.max(slots.0);
+        }
+        InSlot(held)
+    }
+}
+
+#[cfg(test)]
+impl Drop for InSlot {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::lock(&IN_SLOT).0 -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_compile_delay_for_tests(id: &str, delay: Option<Duration>) {
+    set_test_value(&COMPILE_DELAY, id, delay);
+}
+
+#[cfg(test)]
+pub(crate) fn set_compile_failure_for_tests(id: &str, fail: bool) {
+    set_test_value(&COMPILE_FAIL, id, fail.then_some(()));
+}
+
+#[cfg(test)]
+pub(crate) fn set_ask_failure_for_tests(id: &str, fail: bool) {
+    set_test_value(&ASK_FAIL, id, fail.then_some(()));
+}
+
+#[cfg(test)]
+pub(crate) fn set_ask_timeout_for_tests(id: &str, slow: bool) {
+    set_test_value(&ASK_SLOW, id, slow.then_some(()));
+}
+
+#[cfg(test)]
+pub(crate) fn compiles_for_tests(id: &str) -> usize {
+    test_value(&COMPILES, id).unwrap_or(0)
+}
+
+/// Tests only: whether `m`'s build is compiled (and kept).
+#[cfg(test)]
+pub(crate) fn compiled_for_tests(m: &Manifest) -> bool {
+    shared().is_ok_and(|shared| {
+        crate::lock(&shared.compiled)
+            .hit(&m.id, &m.wasm.sha256)
+            .is_some()
+    })
+}
+
+/// Tests only: whether `m`'s build is compiling, or compiled already.
+#[cfg(test)]
+pub(crate) fn compile_begun_for_tests(m: &Manifest) -> bool {
+    shared().is_ok_and(|shared| {
+        let mut compiled = crate::lock(&shared.compiled);
+        compiled.hit(&m.id, &m.wasm.sha256).is_some()
+            || compiled
+                .inflight
+                .contains_key(&(m.id.clone(), m.wasm.sha256.clone()))
+    })
+}
+
+/// Tests only: instances made of `m`'s build, by any path.
+#[cfg(test)]
+pub(crate) fn instances_for_tests(m: &Manifest) -> usize {
+    test_value(&INSTANCES, &format!("{}@{}", m.id, m.wasm.sha256)).unwrap_or(0)
+}
+
+#[cfg(test)]
+fn count(hook: &TestHook<usize>, id: &str) {
+    let mut hook = crate::lock(hook);
+    match hook.iter_mut().find(|(i, _)| i == id) {
+        Some((_, n)) => *n += 1,
+        None => hook.push((id.to_string(), 1)),
+    }
+}
 
 async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
     #[cfg(test)]
-    let delay = crate::lock(&COMPILE_DELAY)
-        .as_ref()
-        .filter(|(id, _)| *id == m.id)
-        .map(|(_, d)| *d);
+    count(&COMPILES, &m.id);
+    #[cfg(test)]
+    let hold = test_value(&COMPILE_HOLD, &m.id);
+    #[cfg(test)]
+    if test_value(&COMPILE_FAIL, &m.id).is_some() {
+        return Err(format!(
+            "{} is not a component this host can run: a test failure",
+            m.name
+        ));
+    }
     let bytes = m.wasm.bytes.clone();
     let engine = shared.engine.clone();
     let linker = shared.linker.clone();
@@ -295,16 +623,19 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
     let started = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
+        if let Some(hold) = hold {
+            std::thread::sleep(hold);
         }
         let component = Component::new(&engine, &**bytes)?;
         let pre = linker.instantiate_pre(&component)?;
         // The gate already refused an `api` this host doesn't serve.
-        Ok::<_, wasmtime::Error>(if api == "0.1" {
-            Pre::V1(v1::ChimaeraPluginPre::new(pre)?)
-        } else {
-            Pre::V2(v2::ChimaeraPluginPre::new(pre)?)
+        Ok::<_, wasmtime::Error>(match api.as_str() {
+            "0.1" => Pre::V1(v1::ChimaeraPluginPre::new(pre)?),
+            "0.2" => Pre::V2(v2::ChimaeraPluginPre::new(pre)?),
+            "0.3" => Pre::V3(v3::ChimaeraPluginPre::new(pre)?),
+            "0.4" => Pre::V4(v4::ChimaeraPluginPre::new(pre)?),
+            "0.5" => Pre::V5(v5::ChimaeraPluginPre::new(pre)?),
+            _ => Pre::V6(v6::ChimaeraPluginPre::new(pre)?),
         })
     })
     .await
@@ -323,30 +654,38 @@ async fn compile(shared: &Shared, m: &Manifest) -> Result<Pre, String> {
 }
 
 /// Compile, in the background, the builds of plugins switched on in some
-/// workspace (or just `only`), so a window's first render or an agent's
-/// first tool call never waits on Cranelift: seconds for a large component
-/// on a slow login node. One at a time, after a short delay at boot; a build
-/// already compiled is a cache hit. Faulted and held plugins are skipped
-/// (they never run here). A plugin that runs programs also gets the login
+/// workspace (at boot, `only` None) or the one build `only` names (an
+/// install, an update, a switch-on, a trust: whether or not it is on
+/// anywhere yet), so a window's first render or an agent's first tool call
+/// never waits on Cranelift: seconds for a large component on a slow login
+/// node. Each build's offer is asked and kept on disk too when the disk has
+/// none (`PluginRuntime::prepare`), so the next daemon start answers
+/// agents at once. One build at a time, after a short delay at boot (which
+/// first sweeps the offers of builds no longer installed); a build already
+/// compiled is a cache hit. Faulted and held plugins are skipped (they
+/// never run here). A plugin that runs programs also gets the login
 /// environment of each workspace it is on captured, so its first job start
 /// (inside a 5 s guest call) doesn't wait on a slow login shell.
 pub(crate) fn warm(state: &Arc<AppState>, only: Option<String>, delay: Duration) {
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
+        if only.is_none() {
+            super::offers::sweep(&state).await;
+        }
         let workspaces = crate::lock(&state.workspaces).list();
         let on: std::collections::HashSet<&String> =
             workspaces.iter().flat_map(|w| &w.plugins_on).collect();
         let mut envs: std::collections::BTreeSet<&str> = Default::default();
         for m in super::catalog(&state).iter() {
-            if only.as_ref().is_some_and(|id| id != &m.id)
-                || !on.contains(&m.id)
-                || m.origin.fault.is_some()
-                || super::trust::hold(&state, m).is_some()
-            {
+            let wanted = match &only {
+                Some(id) => id == &m.id,
+                None => on.contains(&m.id),
+            };
+            if !wanted || m.origin.fault.is_some() || super::trust::hold(&state, m).is_some() {
                 continue;
             }
-            let _ = component(m).await;
+            state.plugin_runtime.prepare(&state, m).await;
             if !m.programs.is_empty() {
                 envs.extend(
                     workspaces
@@ -505,6 +844,10 @@ pub(crate) struct HostState {
     /// Set by `begin`, cleared by `end`: an idle instance never holds the
     /// daemon's state (the store lives in that state — a cycle otherwise).
     pub(super) call: Option<CallScope>,
+    /// Milliseconds host functions added to the call in flight
+    /// (`host_work`), read by the abandon timer while the call runs; reset
+    /// by `begin`.
+    extra_ms: Arc<AtomicU64>,
 }
 
 /// What the host knows about the call in flight. The host serves from this,
@@ -514,6 +857,19 @@ pub(super) struct CallScope {
     pub(super) cx: wit::Context,
     /// `log` lines this call wrote (capped per call).
     pub(super) logs: usize,
+    /// What the host is calling: some imports answer only some exports
+    /// (`reveal` only an agent's tool, `web-call` never a `render`).
+    pub(super) kind: CallKind,
+}
+
+/// The export a call is in, as the imports that care see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallKind {
+    /// `call-tool` or `tool-resume`: an agent's own call.
+    Tool,
+    /// `render`: drawing a view (which the headless host itself asks for).
+    Render,
+    Other,
 }
 
 impl WasiView for HostState {
@@ -546,17 +902,47 @@ impl HostState {
             access,
             manifest: None,
             call: None,
+            extra_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn begin(&mut self, app: &Arc<AppState>, cx: &wit::Context, budget: Duration) {
+    fn begin(&mut self, app: &Arc<AppState>, cx: &wit::Context, budget: Duration, kind: CallKind) {
         self.deadline = Instant::now() + budget;
+        self.extra_ms.store(0, Ordering::Relaxed);
         self.stderr.clear();
         self.call = Some(CallScope {
             app: app.clone(),
             cx: cx.clone(),
             logs: 0,
+            kind,
         });
+    }
+
+    /// Run slow host work (`fut`: a package hash and splice, off the
+    /// reactor) without spending the guest's budget on it: up to `grant` is
+    /// added to the call's deadline and to its abandon timer before it
+    /// starts (a 256 MiB deck takes seconds), and what it did not use is
+    /// taken back after. All host work of one call together gets at most
+    /// `HOST_WORK_MAX`; past that the work runs on the guest's own budget.
+    /// Work that outruns its grant is abandoned with the call like any slow
+    /// host function, so `fut` must leave nothing half done when dropped.
+    pub(super) async fn host_work<T>(
+        &mut self,
+        grant: Duration,
+        fut: impl Future<Output = T>,
+    ) -> T {
+        let used = Duration::from_millis(self.extra_ms.load(Ordering::Relaxed));
+        let grant = grant.min(HOST_WORK_MAX.saturating_sub(used));
+        let ms = grant.as_millis() as u64;
+        self.extra_ms.fetch_add(ms, Ordering::Relaxed);
+        self.deadline += grant;
+        let started = Instant::now();
+        let out = fut.await;
+        let unused = grant.saturating_sub(started.elapsed());
+        self.extra_ms
+            .fetch_sub(unused.as_millis() as u64, Ordering::Relaxed);
+        self.deadline -= unused;
+        out
     }
 
     fn end(&mut self) {
@@ -764,9 +1150,30 @@ pub(crate) struct PluginRuntime {
     /// link). Not asked again until a reset or `forget_plugin`.
     refused: Mutex<HashMap<BuildKey, String>>,
     events: Mutex<Events>,
+    /// (plugin id, build) → the task finding its offer now (`ask`): one per
+    /// build, which no waiter can cancel.
+    asking: Mutex<HashMap<BuildKey, Asking>>,
+    /// (plugin id, build) → when its detached `tools` / `instructions` ask
+    /// trapped, within `FAULT_WINDOW` (at most `FAULT_LIMIT` each): the
+    /// `FAULT_LIMIT`th refuses the build. A timeout is never counted.
+    offer_traps: Mutex<HashMap<BuildKey, VecDeque<Instant>>>,
+    /// The offers kept on disk (`offers.rs`): one disk job at a time.
+    pub(super) offers_disk: crate::persist::DiskGate,
     /// Tests only: a shorter call budget, in ms (0 = the real ones).
     budget_override_ms: AtomicU64,
+    /// Tests only: shorter `OFFER_WAIT` and `COMPILE_WAIT`, in ms (0 = the
+    /// real ones).
+    offer_wait_override_ms: AtomicU64,
+    compile_wait_override_ms: AtomicU64,
 }
+
+/// What the task finding a build's offer answers: the outer error is a
+/// build that did not answer (it didn't compile, trapped, ran out of time,
+/// is no longer current), the inner result its check against the manifest.
+/// `Ok(None)`: the build did not answer within its budget this time (a
+/// loaded host), which refuses nothing: the next caller asks again.
+type Asked = Result<Option<Result<Offer, String>>, String>;
+type Asking = tokio::sync::watch::Receiver<Option<Asked>>;
 
 enum Call {
     Tools,
@@ -778,6 +1185,7 @@ enum Call {
     Render(String, String),
     Action(String, String, String),
     ToolResume(String, String),
+    WebBundle,
 }
 
 enum Reply {
@@ -787,14 +1195,19 @@ enum Reply {
     Knowledge(Result<Option<wit::Snapshot>, String>),
     Json(Result<String, String>),
     Event(Option<String>),
-    /// A 0.2 export asked of a 0.1 build (the routes check `api` first).
+    Bytes(Vec<u8>),
+    /// A newer export asked of an older build (the routes check `api` first).
     Unsupported,
 }
 
 async fn invoke(live: &mut Live, cx: &wit::Context, call: Call) -> wasmtime::Result<Reply> {
     let store = &mut live.store;
     let plugin = match &live.plugin {
-        Bindings::V2(plugin) => plugin,
+        Bindings::V6(plugin) => plugin,
+        Bindings::V5(old) => return invoke_v5(old, store, cx, call).await,
+        Bindings::V4(old) => return invoke_v4(old, store, cx, call).await,
+        Bindings::V3(old) => return invoke_v3(old, store, cx, call).await,
+        Bindings::V2(old) => return invoke_v2(old, store, cx, call).await,
         Bindings::V1(old) => return invoke_v1(old, store, cx, call).await,
     };
     let exports = plugin.chimaera_plugin_plugin();
@@ -821,6 +1234,305 @@ async fn invoke(live: &mut Live, cx: &wit::Context, call: Call) -> wasmtime::Res
         Call::ToolResume(name, job) => {
             Reply::ToolResult(screens.call_tool_resume(store, cx, &name, &job).await?)
         }
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.5 build: the same exports and, through the bindings'
+/// `with`, the same Rust types as 0.6, so nothing is translated.
+async fn invoke_v5(
+    plugin: &v5::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    Ok(match call {
+        Call::Tools => Reply::Tools(exports.call_tools(store).await?),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => {
+            Reply::ToolResult(exports.call_call_tool(store, cx, &name, &args).await?)
+        }
+        Call::Knowledge(known) => {
+            Reply::Knowledge(exports.call_knowledge(store, cx, known.as_ref()).await?)
+        }
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, cx, &name, &args).await?),
+        Call::OnEvent(event) => Reply::Event(exports.call_on_event(store, cx, &event).await?),
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => {
+            Reply::ToolResult(screens.call_tool_resume(store, cx, &name, &job).await?)
+        }
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.4 build: the same exports as 0.5, its own types; its
+/// `event` has no `hold-ended`, which never reaches it (a 0.4 manifest
+/// can't declare it).
+async fn invoke_v4(
+    plugin: &v4::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
+    use v4::chimaera::plugin::types as old;
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    let cx = old::Context {
+        workspace: cx.workspace.clone(),
+        session: cx.session.clone(),
+        mastermind: cx.mastermind,
+    };
+    let result = |r: old::ToolResult| wit::ToolResult {
+        text: r.text,
+        is_error: r.is_error,
+        wait: r.wait,
+    };
+    Ok(match call {
+        Call::Tools => Reply::Tools(
+            exports
+                .call_tools(store)
+                .await?
+                .into_iter()
+                .map(|d| wit::ToolDef {
+                    name: d.name,
+                    description: d.description,
+                    input_schema: d.input_schema,
+                })
+                .collect(),
+        ),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => Reply::ToolResult(result(
+            exports.call_call_tool(store, &cx, &name, &args).await?,
+        )),
+        Call::Knowledge(known) => Reply::Knowledge(
+            exports
+                .call_knowledge(store, &cx, known.as_ref())
+                .await?
+                .map(|s| {
+                    s.map(|s| wit::Snapshot {
+                        stamp: s.stamp,
+                        data: s.data,
+                    })
+                }),
+        ),
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, &cx, &name, &args).await?),
+        Call::OnEvent(event) => {
+            let event = match event {
+                wit::Event::Hook(h) => old::Event::Hook(old::Hook {
+                    session: h.session,
+                    name: h.name,
+                }),
+                wit::Event::SessionEnded(s) => old::Event::SessionEnded(s),
+                wit::Event::SwitchedOn => old::Event::SwitchedOn,
+                wit::Event::SwitchedOff => old::Event::SwitchedOff,
+                wit::Event::FileSaved(p) => old::Event::FileSaved(p),
+                wit::Event::FileChanged(p) => old::Event::FileChanged(p),
+                wit::Event::JobFinished(j) => old::Event::JobFinished(old::JobEnd {
+                    id: j.id,
+                    exit: j.exit,
+                    timed_out: j.timed_out,
+                    duration_ms: j.duration_ms,
+                }),
+                wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
+            };
+            Reply::Event(exports.call_on_event(store, &cx, &event).await?)
+        }
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, &cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, &cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => Reply::ToolResult(result(
+            screens.call_tool_resume(store, &cx, &name, &job).await?,
+        )),
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.3 build: the same exports as 0.4, its own types.
+async fn invoke_v3(
+    plugin: &v3::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
+    use v3::chimaera::plugin::types as old;
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    let cx = old::Context {
+        workspace: cx.workspace.clone(),
+        session: cx.session.clone(),
+        mastermind: cx.mastermind,
+    };
+    let result = |r: old::ToolResult| wit::ToolResult {
+        text: r.text,
+        is_error: r.is_error,
+        wait: r.wait,
+    };
+    Ok(match call {
+        Call::Tools => Reply::Tools(
+            exports
+                .call_tools(store)
+                .await?
+                .into_iter()
+                .map(|d| wit::ToolDef {
+                    name: d.name,
+                    description: d.description,
+                    input_schema: d.input_schema,
+                })
+                .collect(),
+        ),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => Reply::ToolResult(result(
+            exports.call_call_tool(store, &cx, &name, &args).await?,
+        )),
+        Call::Knowledge(known) => Reply::Knowledge(
+            exports
+                .call_knowledge(store, &cx, known.as_ref())
+                .await?
+                .map(|s| {
+                    s.map(|s| wit::Snapshot {
+                        stamp: s.stamp,
+                        data: s.data,
+                    })
+                }),
+        ),
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, &cx, &name, &args).await?),
+        Call::OnEvent(event) => {
+            let event = match event {
+                wit::Event::Hook(h) => old::Event::Hook(old::Hook {
+                    session: h.session,
+                    name: h.name,
+                }),
+                wit::Event::SessionEnded(s) => old::Event::SessionEnded(s),
+                wit::Event::SwitchedOn => old::Event::SwitchedOn,
+                wit::Event::SwitchedOff => old::Event::SwitchedOff,
+                wit::Event::FileSaved(p) => old::Event::FileSaved(p),
+                wit::Event::FileChanged(p) => old::Event::FileChanged(p),
+                wit::Event::JobFinished(j) => old::Event::JobFinished(old::JobEnd {
+                    id: j.id,
+                    exit: j.exit,
+                    timed_out: j.timed_out,
+                    duration_ms: j.duration_ms,
+                }),
+                wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                // 0.5 only: an older manifest can't declare it.
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
+            };
+            Reply::Event(exports.call_on_event(store, &cx, &event).await?)
+        }
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, &cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, &cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => Reply::ToolResult(result(
+            screens.call_tool_resume(store, &cx, &name, &job).await?,
+        )),
+        Call::WebBundle => Reply::Bytes(plugin.chimaera_plugin_web().call_web_bundle(store).await?),
+    })
+}
+
+/// A call into a 0.2 build: the 0.3 exports but `web`, its own types.
+async fn invoke_v2(
+    plugin: &v2::ChimaeraPlugin,
+    store: &mut Store<HostState>,
+    cx: &wit::Context,
+    call: Call,
+) -> wasmtime::Result<Reply> {
+    use v2::chimaera::plugin::types as old;
+    let exports = plugin.chimaera_plugin_plugin();
+    let screens = plugin.chimaera_plugin_screens();
+    let cx = old::Context {
+        workspace: cx.workspace.clone(),
+        session: cx.session.clone(),
+        mastermind: cx.mastermind,
+    };
+    let result = |r: old::ToolResult| wit::ToolResult {
+        text: r.text,
+        is_error: r.is_error,
+        wait: r.wait,
+    };
+    Ok(match call {
+        Call::Tools => Reply::Tools(
+            exports
+                .call_tools(store)
+                .await?
+                .into_iter()
+                .map(|d| wit::ToolDef {
+                    name: d.name,
+                    description: d.description,
+                    input_schema: d.input_schema,
+                })
+                .collect(),
+        ),
+        Call::Instructions => Reply::Instructions(exports.call_instructions(store).await?),
+        Call::Tool(name, args) => Reply::ToolResult(result(
+            exports.call_call_tool(store, &cx, &name, &args).await?,
+        )),
+        Call::Knowledge(known) => Reply::Knowledge(
+            exports
+                .call_knowledge(store, &cx, known.as_ref())
+                .await?
+                .map(|s| {
+                    s.map(|s| wit::Snapshot {
+                        stamp: s.stamp,
+                        data: s.data,
+                    })
+                }),
+        ),
+        Call::Query(name, args) => Reply::Json(exports.call_query(store, &cx, &name, &args).await?),
+        Call::OnEvent(event) => {
+            let event = match event {
+                wit::Event::Hook(h) => old::Event::Hook(old::Hook {
+                    session: h.session,
+                    name: h.name,
+                }),
+                wit::Event::SessionEnded(s) => old::Event::SessionEnded(s),
+                wit::Event::SwitchedOn => old::Event::SwitchedOn,
+                wit::Event::SwitchedOff => old::Event::SwitchedOff,
+                wit::Event::FileSaved(p) => old::Event::FileSaved(p),
+                wit::Event::FileChanged(p) => old::Event::FileChanged(p),
+                wit::Event::JobFinished(j) => old::Event::JobFinished(old::JobEnd {
+                    id: j.id,
+                    exit: j.exit,
+                    timed_out: j.timed_out,
+                    duration_ms: j.duration_ms,
+                }),
+                wit::Event::SettingsChanged(k) => old::Event::SettingsChanged(k),
+                // 0.5 only: an older manifest can't declare it.
+                wit::Event::HoldEnded(_) => return Ok(Reply::Event(None)),
+            };
+            Reply::Event(exports.call_on_event(store, &cx, &event).await?)
+        }
+        Call::Render(view, args) => {
+            Reply::Json(screens.call_render(store, &cx, &view, &args).await?)
+        }
+        Call::Action(view, action, payload) => Reply::Json(
+            screens
+                .call_on_action(store, &cx, &view, &action, &payload)
+                .await?,
+        ),
+        Call::ToolResume(name, job) => Reply::ToolResult(result(
+            screens.call_tool_resume(store, &cx, &name, &job).await?,
+        )),
+        Call::WebBundle => Reply::Unsupported,
     })
 }
 
@@ -887,8 +1599,28 @@ async fn invoke_v1(
             };
             Reply::Event(exports.call_on_event(store, &cx, &event).await?)
         }
-        Call::Render(..) | Call::Action(..) | Call::ToolResume(..) => Reply::Unsupported,
+        Call::Render(..) | Call::Action(..) | Call::ToolResume(..) | Call::WebBundle => {
+            Reply::Unsupported
+        }
     })
+}
+
+/// `fut`, abandoned once `base` plus whatever host work added (`extra_ms`)
+/// has passed since it started: `tokio::time::timeout` with a deadline that
+/// can move later while the call runs.
+async fn within<F: Future>(base: Duration, extra_ms: &AtomicU64, fut: F) -> Result<F::Output, ()> {
+    let started = Instant::now();
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        let limit = base + Duration::from_millis(extra_ms.load(Ordering::Relaxed));
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(());
+        }
+        if let Ok(out) = tokio::time::timeout(left, fut.as_mut()).await {
+            return Ok(out);
+        }
+    }
 }
 
 /// Why a call failed, in words for the log and the caller.
@@ -911,6 +1643,19 @@ fn describe(
     match stderr {
         Some(line) => format!("{} {what} ({line})", m.name),
         None => format!("{} {what}", m.name),
+    }
+}
+
+/// A wait as the daemon applies it. Under test a debug compile on a loaded
+/// machine can outlast the real bounds, and a test that is not about the
+/// bound would then see a provisional offer or "still starting" by chance:
+/// tests wait as long as it takes unless they set a bound themselves
+/// (`set_waits_for_tests`).
+fn unhurried(wait: Duration) -> Duration {
+    if cfg!(test) {
+        Duration::from_secs(600)
+    } else {
+        wait
     }
 }
 
@@ -937,6 +1682,45 @@ impl PluginRuntime {
             .store(budget.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Tests only: `OFFER_WAIT` and `COMPILE_WAIT` become these.
+    #[cfg(test)]
+    pub(crate) fn set_waits_for_tests(&self, offer: Duration, compile: Duration) {
+        self.offer_wait_override_ms
+            .store(offer.as_millis() as u64, Ordering::Relaxed);
+        self.compile_wait_override_ms
+            .store(compile.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn offer_wait(&self) -> Duration {
+        match self.offer_wait_override_ms.load(Ordering::Relaxed) {
+            0 => unhurried(OFFER_WAIT),
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    fn compile_wait(&self) -> Duration {
+        match self.compile_wait_override_ms.load(Ordering::Relaxed) {
+            0 => unhurried(COMPILE_WAIT),
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// How long `call` waits for its build to compile; None is as long as
+    /// it takes. `tools` and `instructions` are asked only by the task that
+    /// finds an offer, which no waiter cancels. Events other than a hook
+    /// are delivered off any caller's path, and one dropped for a slow
+    /// compile (a job's end, a file saved) would be lost for good.
+    fn compile_wait_for(&self, call: &Call) -> Option<Duration> {
+        match call {
+            Call::Tools | Call::Instructions => None,
+            Call::OnEvent(wit::Event::Hook(_)) => {
+                Some(unhurried(HOOK_COMPILE_WAIT).min(self.compile_wait()))
+            }
+            Call::OnEvent(_) => None,
+            _ => Some(self.compile_wait()),
+        }
+    }
+
     /// Why `m` isn't answering in `ws`, if it isn't (for the card).
     pub(crate) fn fault(&self, m: &Manifest, ws: &str) -> Option<String> {
         if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
@@ -958,6 +1742,11 @@ impl PluginRuntime {
         crate::lock(&self.slots).remove(&key);
         crate::lock(&self.faults).remove(&key);
         crate::lock(&self.refused).retain(|(p, _), _| p != plugin);
+        crate::lock(&self.offer_traps).retain(|(p, _), _| p != plugin);
+        // The retry asks afresh: a task still finishing the ask that failed
+        // keeps its own waiters, but a caller after the retry must not join
+        // it and get that failure back (seen on a loaded CI runner).
+        crate::lock(&self.asking).retain(|(p, _), _| p != plugin);
     }
 
     /// `plugin`'s `current` moved (installed, updated, rolled back,
@@ -969,6 +1758,11 @@ impl PluginRuntime {
         crate::lock(&self.faults).retain(|(p, _), _| p != plugin);
         crate::lock(&self.offers).retain(|(p, _), _| p != plugin);
         crate::lock(&self.refused).retain(|(p, _), _| p != plugin);
+        // A task still finding an old build's offer finishes on its own and
+        // keeps nothing (`keep_offer` checks the build is current); the next
+        // caller starts afresh.
+        crate::lock(&self.asking).retain(|(p, _), _| p != plugin);
+        crate::lock(&self.offer_traps).retain(|(p, _), _| p != plugin);
     }
 
     /// Tests only: how many live instances `plugin` has.
@@ -1057,22 +1851,7 @@ impl PluginRuntime {
         session: Option<&str>,
         call: Call,
     ) -> Result<Reply, String> {
-        // The one gate every call passes (tools, views, events, a job's
-        // end): a copy that failed its checks, or a build that is blocked,
-        // untrusted or refused by policy, never runs, whoever asks.
-        if let Some(fault) = &m.origin.fault {
-            return Err(format!("{} can't run on this daemon: {fault}", m.name));
-        }
-        if super::trust::hold(state, m).is_some() {
-            return Err(format!(
-                "{} can't run here until it is trusted and allowed",
-                m.name
-            ));
-        }
-        // A caller holding `m` across an await (a long tool's resume, a
-        // route that looked it up before an update or a remove) never runs
-        // that build again: its `[access]` and code are no longer what runs.
-        super::still_current(state, m, None)?;
+        may_run(state, m)?;
         let key: Key = (m.id.clone(), ws.to_string());
         if let Some(fault) = self.faulted(&key) {
             return Err(format!(
@@ -1084,14 +1863,32 @@ impl PluginRuntime {
         if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
             return Err(refused.clone());
         }
-        let pre = match component(m).await {
+        let compiled = match self.compile_wait_for(&call) {
+            None => component(m).await,
+            // Past the wait the compile goes on; this call says so, and is
+            // no fault of the plugin's.
+            Some(wait) => match component_within(m, wait).await {
+                Some(compiled) => compiled,
+                None => return Err(still_starting(m)),
+            },
+        };
+        let pre = match compiled {
             Ok(pre) => pre,
             Err(refused) => {
                 crate::lock(&self.refused).insert(offer_key(m), refused.clone());
                 return Err(refused);
             }
         };
+        // Again after the compile, which can take a minute: a build whose
+        // trust was withdrawn, that was blocked or replaced meanwhile never
+        // runs.
+        may_run(state, m)?;
         let budget = self.budget(&call);
+        let kind = match &call {
+            Call::Tool(..) | Call::ToolResume(..) => CallKind::Tool,
+            Call::Render(..) => CallKind::Render,
+            _ => CallKind::Other,
+        };
         let cx = wit::Context {
             workspace: ws.to_string(),
             session: session.map(str::to_string),
@@ -1114,28 +1911,11 @@ impl PluginRuntime {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "all plugin instances are busy — retry shortly".to_string())?;
-            let access = super::capabilities::Access::of(m);
-            let mut host = HostState::new(&m.id, ws, access);
-            host.manifest = Some(Arc::new(m.clone()));
-            let mut store = Store::new(&shared()?.engine, host);
-            store.limiter(|s| &mut s.limits);
-            // Yield to tokio on every tick; stop the guest past its budget.
-            store.epoch_deadline_callback(|ctx| {
-                Ok(if Instant::now() < ctx.data().deadline {
-                    UpdateDeadline::Yield(1)
-                } else {
-                    UpdateDeadline::Interrupt
-                })
-            });
-            store.data_mut().begin(state, &cx, budget);
+            let mut store = store_for(m, ws)?;
+            store.data_mut().begin(state, &cx, budget, kind);
             store.set_epoch_deadline(1);
-            let made = tokio::time::timeout(budget + HOST_GRACE, async {
-                match &pre {
-                    Pre::V1(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V1),
-                    Pre::V2(pre) => pre.instantiate_async(&mut store).await.map(Bindings::V2),
-                }
-            })
-            .await;
+            let made =
+                tokio::time::timeout(budget + HOST_GRACE, instantiate(&pre, &mut store)).await;
             store.data_mut().end();
             match made {
                 Ok(Ok(plugin)) => {
@@ -1164,9 +1944,10 @@ impl PluginRuntime {
         // closed window's request) drops the instance with it, instead of
         // leaving one wasmtime can't enter again to trap the next call.
         let mut live = guard.take().expect("instantiated above");
-        live.store.data_mut().begin(state, &cx, budget);
+        live.store.data_mut().begin(state, &cx, budget, kind);
         live.store.set_epoch_deadline(1);
-        let outcome = tokio::time::timeout(budget + HOST_GRACE, invoke(&mut live, &cx, call)).await;
+        let extra_ms = live.store.data().extra_ms.clone();
+        let outcome = within(budget + HOST_GRACE, &extra_ms, invoke(&mut live, &cx, call)).await;
         live.store.data_mut().end();
         slot.touch();
         let why = match outcome {
@@ -1204,37 +1985,357 @@ impl PluginRuntime {
     }
 
     /// What `m` offers agents (its tool definitions as MCP JSON and its
-    /// instruction paragraph), asked once per plugin. A component whose tool
-    /// names differ from its manifest's `provides.mcp_tools` is refused
-    /// everywhere: the card's Adds line and the call gate come from the
-    /// manifest, so the two must agree.
-    pub(crate) async fn offer(
+    /// instruction paragraph). A component whose tool names differ from its
+    /// manifest's `provides.mcp_tools` is refused everywhere: the card's
+    /// Adds line and the call gate come from the manifest, so the two must
+    /// agree. `tools` and `instructions` take no context, so the offer is
+    /// the build's, never a workspace's: asked of a detached instance, kept
+    /// in memory, and on disk (`offers.rs`) so a restarted daemon answers
+    /// before it has compiled the build. A build that has not answered
+    /// within `OFFER_WAIT` (a compile on a busy host) gets a provisional
+    /// offer from its manifest (`provisional`), never kept: the next
+    /// `initialize` or `tools/list` asks again.
+    pub(crate) async fn offer(&self, state: &Arc<AppState>, m: &Manifest) -> Result<Offer, String> {
+        let wait = self.offer_wait();
+        Ok(self
+            .settled_offer(state, m, Some(wait))
+            .await?
+            .unwrap_or_else(|| provisional(m)))
+    }
+
+    /// `m`'s offer for a reader that is no session (the install step's
+    /// guidance line, `GET /plugins/{pid}/guidance`): the one kept, else
+    /// asked and kept, however long its compile takes. The same gate as
+    /// every call: a build that is faulted, held or no longer current never
+    /// runs.
+    pub(crate) async fn guidance(
         &self,
         state: &Arc<AppState>,
         m: &Manifest,
-        ws: &str,
     ) -> Result<Offer, String> {
-        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
-            return known.clone();
+        self.settled_offer(state, m, None)
+            .await?
+            .ok_or_else(|| still_starting(m))
+    }
+
+    /// Warm-up (`warm`): `m`'s offer found and kept (asked and stored on
+    /// disk when the disk has none), then its compile waited for, so warm
+    /// compiles one build at a time.
+    async fn prepare(&self, state: &Arc<AppState>, m: &Manifest) {
+        if let Err(err) = self.settled_offer(state, m, None).await {
+            tracing::debug!(plugin = %m.id, %err, "plugin offer not prepared");
         }
-        let Reply::Tools(defs) = self.run(state, m, ws, None, Call::Tools).await? else {
-            unreachable!("tools answers Tools")
+        let _ = component(m).await;
+    }
+
+    /// `m`'s offer once the gates pass: kept in memory, else found by the
+    /// build's one task (`ask`), waited for at most `wait` (None: as long as
+    /// it takes). `Ok(None)`: not found within `wait`; the task goes on.
+    async fn settled_offer(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        wait: Option<Duration>,
+    ) -> Result<Option<Offer>, String> {
+        // Before any kept offer: a faulted, held or replaced build is never
+        // served, from memory or from disk.
+        may_run(state, m)?;
+        if let Some(known) = crate::lock(&self.offers).get(&offer_key(m)) {
+            return known.clone().map(Some);
+        }
+        if let Some(refused) = crate::lock(&self.refused).get(&offer_key(m)) {
+            return Err(refused.clone());
+        }
+        let mut rx = self.ask(state, m);
+        let found = async move {
+            match rx.wait_for(Option::is_some).await {
+                Ok(done) => (*done).clone().expect("waited for an answer"),
+                Err(_) => Err(format!("{} did not answer", m.name)),
+            }
         };
-        let Reply::Instructions(instructions) =
-            self.run(state, m, ws, None, Call::Instructions).await?
-        else {
-            unreachable!("instructions answers Instructions")
+        let asked = match wait {
+            None => found.await,
+            Some(wait) => match tokio::time::timeout(wait, found).await {
+                Ok(asked) => asked,
+                Err(_) => return Ok(None),
+            },
         };
-        let offer = check_offer(m, defs, instructions);
+        match asked? {
+            None => Ok(None),
+            Some(offer) => offer.map(Some),
+        }
+    }
+
+    /// The task finding `m`'s offer: the one running, else started now. It
+    /// is its own task, so a waiter that goes away (an MCP client that gave
+    /// up) neither cancels it nor loses what it finds.
+    fn ask(&self, state: &Arc<AppState>, m: &Manifest) -> Asking {
+        let key = offer_key(m);
+        let mut asking = crate::lock(&self.asking);
+        // The task answers before `AskDone` releases its entry, so an entry
+        // that already holds an answer (or whose task is gone) is a finished
+        // ask: the caller after that answer asks again, as one after the
+        // release does. Joining it would hand back the last trap uncounted.
+        if let Some(rx) = asking.get(&key) {
+            if rx.borrow().is_none() && rx.has_changed().is_ok() {
+                return rx.clone();
+            }
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        asking.insert(key.clone(), rx.clone());
+        drop(asking);
+        let (state, m) = (state.clone(), m.clone());
+        let mine = rx.clone();
+        tokio::spawn(async move {
+            // Released however the task ends: a later caller never waits on
+            // a task that is gone.
+            let _done = AskDone {
+                runtime: &state.plugin_runtime,
+                key,
+                mine,
+            };
+            state.plugin_runtime.find_offer(&state, &m, &tx).await;
+        });
+        rx
+    }
+
+    /// The disk's offer when it has one for this build that passes the
+    /// check against the manifest now (served at once, then checked against
+    /// the component once it compiled: `heal`), else the component's, asked
+    /// once it compiled and then kept on disk. A kept answer can't refuse a
+    /// build; only the component's own answer can.
+    async fn find_offer(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        tx: &tokio::sync::watch::Sender<Option<Asked>>,
+    ) {
+        if let Some(raw) = super::offers::load(state, m).await {
+            match checked(m, &raw) {
+                Ok(offer) => {
+                    let kept = self.keep_offer(state, m, &Ok(offer.clone()));
+                    let _ = tx.send(Some(kept.map(|()| Some(Ok(offer)))));
+                    self.heal(state, m, &raw).await;
+                    return;
+                }
+                Err(why) => tracing::warn!(
+                    plugin = %m.id,
+                    %why,
+                    "the plugin's offer kept on disk does not pass the check; asking the plugin"
+                ),
+            }
+        }
+        let raw = match self.ask_alone(state, m).await {
+            Ok(Some(raw)) => raw,
+            // Not in time: not ready, as a compile still running is.
+            Ok(None) => {
+                let _ = tx.send(Some(Ok(None)));
+                return;
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(err)));
+                return;
+            }
+        };
+        let offer = checked(m, &raw);
         if let Err(refused) = &offer {
             tracing::error!(plugin = %m.id, %refused, "plugin refused");
         }
+        match self.keep_offer(state, m, &offer) {
+            Ok(()) => {
+                let _ = tx.send(Some(Ok(Some(offer))));
+                // The raw answer, checked again against the manifest when
+                // it is read: what passes the check may change with it.
+                super::offers::store(state, m, &raw).await;
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(err)));
+            }
+        }
+    }
+
+    /// Keep `offer` in memory, unless `m` stopped being the build that runs
+    /// (updated, removed, held) while it was asked.
+    fn keep_offer(
+        &self,
+        state: &AppState,
+        m: &Manifest,
+        offer: &Result<Offer, String>,
+    ) -> Result<(), String> {
+        super::still_current(state, m, None)?;
         crate::lock(&self.offers).insert(offer_key(m), offer.clone());
-        offer
+        Ok(())
+    }
+
+    /// `m`'s raw offer asked of a detached instance: no workspace's
+    /// instance, so the offer never depends on which session asked first,
+    /// and no workspace's fault count. A build that can't compile is
+    /// remembered in `refused`, as `run` remembers it. One that did not
+    /// answer within its budget (a loaded host) is `Ok(None)` and refuses
+    /// nothing: the next caller asks again. A trap (or an instance that
+    /// could not be made) counts in the build's own window
+    /// (`offer_trapped`); `FAULT_LIMIT` within `FAULT_WINDOW` refuse it, the
+    /// card says why, and switching the plugin off and on asks again.
+    async fn ask_alone(&self, state: &AppState, m: &Manifest) -> Result<Option<RawOffer>, String> {
+        let pre = match component(m).await {
+            Ok(pre) => pre,
+            Err(refused) => {
+                crate::lock(&self.refused).insert(offer_key(m), refused.clone());
+                return Err(refused);
+            }
+        };
+        match self.ask_gated(state, m, pre).await? {
+            Ok(raw) => Ok(Some(raw)),
+            Err(failed) => self.ask_failed(m, failed),
+        }
+    }
+
+    /// What a failed detached ask means: a timeout nothing, a trap one more
+    /// in the build's window.
+    fn ask_failed(&self, m: &Manifest, failed: AskFailure) -> Result<Option<RawOffer>, String> {
+        match failed {
+            AskFailure::Late(why) => {
+                tracing::warn!(plugin = %m.id, %why, "plugin did not say what it offers in time; asked again on next use");
+                Ok(None)
+            }
+            AskFailure::Trap(why) => {
+                tracing::warn!(plugin = %m.id, %why, "plugin did not say what it offers");
+                self.offer_trapped(m, &why);
+                Err(why)
+            }
+        }
+    }
+
+    /// Count one trap of `m`'s `tools` / `instructions`; the `FAULT_LIMIT`th
+    /// within `FAULT_WINDOW` refuses the build.
+    fn offer_trapped(&self, m: &Manifest, why: &str) {
+        let key = offer_key(m);
+        let mut traps = crate::lock(&self.offer_traps);
+        let times = traps.entry(key.clone()).or_default();
+        let now = Instant::now();
+        times.push_back(now);
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > FAULT_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() >= FAULT_LIMIT {
+            traps.remove(&key);
+            drop(traps);
+            tracing::warn!(plugin = %m.id, "plugin refused: its offer trapped {FAULT_LIMIT} times within a minute");
+            crate::lock(&self.refused).insert(
+                key,
+                format!("{FAULT_LIMIT} failures within a minute; the last: {why}"),
+            );
+        }
+    }
+
+    /// Tests only: traps counted against `m`'s build's offer now.
+    #[cfg(test)]
+    pub(crate) fn offer_traps_for_tests(&self, m: &Manifest) -> usize {
+        crate::lock(&self.offer_traps)
+            .get(&offer_key(m))
+            .map_or(0, VecDeque::len)
+    }
+
+    /// `ask_raw_detached` behind the gate, checked again after the compile
+    /// and once an instance permit is held, right before the instance is
+    /// made: a build whose trust was withdrawn, that was blocked or that
+    /// was replaced while it compiled (up to a minute) never runs. The
+    /// outer error is the gate's; the inner one a build that did not
+    /// answer.
+    async fn ask_gated(
+        &self,
+        state: &AppState,
+        m: &Manifest,
+        pre: Pre,
+    ) -> Result<Result<RawOffer, AskFailure>, String> {
+        may_run(state, m)?;
+        let permit = self.instance_permit().await;
+        may_run(state, m)?;
+        Ok(ask_raw_detached(m, pre, permit).await)
+    }
+
+    /// One of the daemon's instance permits, waited for: the cap on live
+    /// instances holds for a detached reader as for every call. The pool is
+    /// never closed.
+    async fn instance_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.instances
+            .0
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the instance pool is never closed")
+    }
+
+    /// A build whose offer came from disk, once it compiled in this process:
+    /// asked again, and when its answer is not the one served, the file and
+    /// the kept offer are replaced (a stale or altered file never survives
+    /// the first compile). A build that does not compile, or whose
+    /// component can't answer, loses the offer it was served and its file:
+    /// the next caller asks the component and gets its real outcome.
+    async fn heal(&self, state: &Arc<AppState>, m: &Manifest, served: &RawOffer) {
+        let pre = match component(m).await {
+            Ok(pre) => pre,
+            Err(refused) => {
+                tracing::warn!(plugin = %m.id, %refused, "plugin served from its kept offer does not compile; offer dropped");
+                crate::lock(&self.refused).insert(offer_key(m), refused);
+                self.drop_kept(state, m).await;
+                return;
+            }
+        };
+        let fresh = match self.ask_gated(state, m, pre).await {
+            // No longer the build that runs: nothing to heal.
+            Err(_) => return,
+            Ok(Ok(fresh)) => fresh,
+            // Dropped either way, once: the next caller asks the component
+            // (one find task per build, each waiter bounded by `OFFER_WAIT`)
+            // and gets its real outcome; a trap counts in the window.
+            Ok(Err(failed)) => {
+                tracing::warn!(
+                    plugin = %m.id,
+                    "plugin served from its kept offer did not answer; offer dropped, asked again on next use"
+                );
+                let _ = self.ask_failed(m, failed);
+                self.drop_kept(state, m).await;
+                return;
+            }
+        };
+        if fresh == *served {
+            return;
+        }
+        tracing::warn!(
+            plugin = %m.id,
+            version = %m.version,
+            "the plugin's offer kept on disk is not what it answers now; replaced"
+        );
+        let offer = checked(m, &fresh);
+        if super::still_current(state, m, None).is_err() {
+            return;
+        }
+        if let Some(kept) = crate::lock(&self.offers).get_mut(&offer_key(m)) {
+            *kept = offer;
+        }
+        super::offers::store(state, m, &fresh).await;
+    }
+
+    /// `m`'s kept offer gone, from memory and from disk.
+    async fn drop_kept(&self, state: &Arc<AppState>, m: &Manifest) {
+        crate::lock(&self.offers).remove(&offer_key(m));
+        super::offers::remove(state, m).await;
+    }
+
+    /// Tests only: whether an offer is kept in memory for `m`'s build.
+    #[cfg(test)]
+    pub(crate) fn kept_offer_for_tests(&self, m: &Manifest) -> bool {
+        crate::lock(&self.offers).contains_key(&offer_key(m))
     }
 
     /// A tool call, answered in the MCP result shape. The caller already
-    /// checked the plugin is active in `ws`.
+    /// checked the plugin is active in `ws`. A build still compiling is
+    /// waited for at most `COMPILE_WAIT` in all; past that the call answers
+    /// that the plugin is still starting (no fault: the compile goes on).
     pub(crate) async fn call_tool(
         &self,
         state: &Arc<AppState>,
@@ -1244,17 +2345,36 @@ impl PluginRuntime {
         name: &str,
         args: &Value,
     ) -> Value {
-        if let Err(refused) = self.offer(state, m, ws).await {
-            return tool_error(refused);
+        let wait = self.compile_wait();
+        let started = Instant::now();
+        match self.settled_offer(state, m, Some(wait)).await {
+            Err(refused) => return tool_error(refused),
+            Ok(None) => return tool_error(still_starting(m)),
+            Ok(Some(_)) => {}
+        }
+        // An offer from disk is there before the build compiled.
+        match component_within(m, wait.saturating_sub(started.elapsed())).await {
+            None => return tool_error(still_starting(m)),
+            Some(Err(refused)) => {
+                crate::lock(&self.refused).insert(offer_key(m), refused.clone());
+                return tool_error(refused);
+            }
+            Some(Ok(_)) => {}
         }
         let call = Call::Tool(name.to_string(), args.to_string());
         let mut answer = self.run(state, m, ws, Some(session), call).await;
-        // A long tool: the call waits (the instance doesn't) for its job,
-        // then the plugin gives the final answer; past the hold, its own
-        // "still running" text stands.
+        // A long tool: the call waits (the instance doesn't) for its job or
+        // page call, then the plugin gives the final answer; past the hold,
+        // its own "still running" text stands.
         if let Ok(Reply::ToolResult(result)) = &answer {
             if let Some(job) = result.wait.clone() {
-                if super::jobs::tool_wait(state, &m.id, &job).await {
+                // A page call (`web-call`) or a job.
+                let ended = if super::web_calls::is_call(&job) {
+                    super::web_calls::tool_wait(state, &m.id, &job).await
+                } else {
+                    super::jobs::tool_wait(state, &m.id, &job).await
+                };
+                if ended {
                     let resume = Call::ToolResume(name.to_string(), job);
                     answer = self.run(state, m, ws, Some(session), resume).await;
                 }
@@ -1409,6 +2529,25 @@ impl PluginRuntime {
         self.json_call(state, m, ws, call).await
     }
 
+    /// 0.3's web bundle: the tar of the plugin's pages, asked once per
+    /// build (`plugins::web` unpacks and keeps it). Empty when it has none;
+    /// an older build has none to give.
+    pub(crate) async fn web_bundle(
+        &self,
+        state: &Arc<AppState>,
+        m: &Manifest,
+        ws: &str,
+    ) -> Result<Vec<u8>, String> {
+        match self.run(state, m, ws, None, Call::WebBundle).await? {
+            Reply::Bytes(bytes) => Ok(bytes),
+            Reply::Unsupported => Err(format!(
+                "{} is built for plugin API {}, which has no web pages",
+                m.name, m.api
+            )),
+            _ => unreachable!("web-bundle answers Bytes"),
+        }
+    }
+
     /// A read the UI makes (`query`, 0.1 and 0.2).
     pub(crate) async fn query(
         &self,
@@ -1459,6 +2598,216 @@ impl PluginRuntime {
 
 fn tool_error(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+/// A fresh store for `m` in `ws`: nothing granted, the limits armed, the
+/// guest stopped past its deadline (the caller sets one before each call).
+fn store_for(m: &Manifest, ws: &str) -> Result<Store<HostState>, String> {
+    let access = super::capabilities::Access::of(m);
+    let mut host = HostState::new(&m.id, ws, access);
+    host.manifest = Some(Arc::new(m.clone()));
+    let mut store = Store::new(&shared()?.engine, host);
+    store.limiter(|s| &mut s.limits);
+    // Yield to tokio on every tick; stop the guest past its budget.
+    store.epoch_deadline_callback(|ctx| {
+        Ok(if Instant::now() < ctx.data().deadline {
+            UpdateDeadline::Yield(1)
+        } else {
+            UpdateDeadline::Interrupt
+        })
+    });
+    Ok(store)
+}
+
+async fn instantiate(pre: &Pre, store: &mut Store<HostState>) -> wasmtime::Result<Bindings> {
+    #[cfg(test)]
+    if let Some(m) = &store.data().manifest {
+        count(&INSTANCES, &format!("{}@{}", m.id, m.wasm.sha256));
+    }
+    match pre {
+        Pre::V1(pre) => pre.instantiate_async(store).await.map(Bindings::V1),
+        Pre::V2(pre) => pre.instantiate_async(store).await.map(Bindings::V2),
+        Pre::V3(pre) => pre.instantiate_async(store).await.map(Bindings::V3),
+        Pre::V4(pre) => pre.instantiate_async(store).await.map(Bindings::V4),
+        Pre::V5(pre) => pre.instantiate_async(store).await.map(Bindings::V5),
+        Pre::V6(pre) => pre.instantiate_async(store).await.map(Bindings::V6),
+    }
+}
+
+/// What `m` offers, asked of an instance that belongs to no workspace and
+/// is dropped once it answered: `tools` and `instructions` take no context,
+/// and with no call in flight every host import answers an error, so the
+/// component reads and writes nothing. For measuring a build's guidance
+/// where no session is involved (`chimaera plugin caps` with no daemon at
+/// all, `PluginRuntime::guidance`).
+pub(crate) async fn detached_offer(m: &Manifest) -> Result<Offer, String> {
+    let pre = component(m).await?;
+    // No daemon's instance pool to draw from: the one instance of a
+    // `chimaera plugin caps` run.
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .expect("a fresh semaphore has its permit");
+    let raw = ask_raw_detached(m, pre, permit)
+        .await
+        .map_err(AskFailure::into_words)?;
+    checked(m, &raw)
+}
+
+/// The gate every call and every kept offer passes (tools, views, events, a
+/// job's end): a copy that failed its checks, or a build that is blocked,
+/// untrusted or refused by policy, never runs, whoever asks. A caller
+/// holding `m` across an await (a long tool's resume, a route that looked
+/// it up before an update or a remove) never runs that build again: its
+/// `[access]` and code are no longer what runs.
+fn may_run(state: &AppState, m: &Manifest) -> Result<(), String> {
+    if let Some(fault) = &m.origin.fault {
+        return Err(format!("{} can't run on this daemon: {fault}", m.name));
+    }
+    if super::trust::hold(state, m).is_some() {
+        return Err(format!(
+            "{} can't run here until it is trusted and allowed",
+            m.name
+        ));
+    }
+    super::still_current(state, m, None)
+}
+
+/// What a call answers while its build is still compiling.
+pub(crate) fn still_starting(m: &Manifest) -> String {
+    format!(
+        "{} is still starting on this host (the first use after an install or a restart \
+         compiles it). Call again in a few seconds.",
+        m.name
+    )
+}
+
+/// The offer of a build that has not answered yet: its manifest's tools,
+/// each taking any object, no paragraph. Never kept: the session's next
+/// `initialize` or `tools/list` gets the real one.
+pub(crate) fn provisional(m: &Manifest) -> Offer {
+    let description = format!(
+        "{} is still starting on this host. Call this tool and it answers once it has; its \
+         full description is there from your next session on.",
+        m.name
+    );
+    Offer {
+        tools: m
+            .provides
+            .mcp_tools
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "description": clip(&description, TOOL_DESCRIPTION_MAX),
+                    "inputSchema": { "type": "object" },
+                })
+            })
+            .collect(),
+        instructions: None,
+    }
+}
+
+/// Releases a build's entry in `PluginRuntime::asking` when its task ends,
+/// however it ends; an entry a later task replaced is left alone.
+struct AskDone<'a> {
+    runtime: &'a PluginRuntime,
+    key: BuildKey,
+    mine: Asking,
+}
+
+impl Drop for AskDone<'_> {
+    fn drop(&mut self) {
+        let mut asking = crate::lock(&self.runtime.asking);
+        if asking
+            .get(&self.key)
+            .is_some_and(|rx| rx.same_channel(&self.mine))
+        {
+            asking.remove(&self.key);
+        }
+    }
+}
+
+/// A raw answer checked against `m`'s manifest, as every answer is,
+/// fresh or read back from disk.
+fn checked(m: &Manifest, raw: &RawOffer) -> Result<Offer, String> {
+    check_offer(m, raw.defs(), raw.instructions.clone())
+}
+
+/// Why a detached ask got no answer.
+#[derive(Debug)]
+enum AskFailure {
+    /// Its budget ran out: a loaded host as much as the plugin.
+    Late(String),
+    /// The guest trapped, or its instance could not be made.
+    Trap(String),
+}
+
+impl AskFailure {
+    fn into_words(self) -> String {
+        match self {
+            AskFailure::Late(why) | AskFailure::Trap(why) => why,
+        }
+    }
+}
+
+/// `m`'s raw offer asked of an instance that belongs to no workspace, on a
+/// compiled build, holding `permit` while the instance lives.
+async fn ask_raw_detached(
+    m: &Manifest,
+    pre: Pre,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<RawOffer, AskFailure> {
+    #[cfg(test)]
+    if test_value(&ASK_FAIL, &m.id).is_some() {
+        return Err(AskFailure::Trap(format!(
+            "{} did not answer: a test trap",
+            m.name
+        )));
+    }
+    #[cfg(test)]
+    if test_value(&ASK_SLOW, &m.id).is_some() {
+        return Err(AskFailure::Late(format!(
+            "{} did not answer within its budget",
+            m.name
+        )));
+    }
+    let mut store = store_for(m, "").map_err(AskFailure::Trap)?;
+    store.data_mut().deadline = Instant::now() + CALL_BUDGET;
+    store.set_epoch_deadline(1);
+    let cx = wit::Context {
+        workspace: String::new(),
+        session: None,
+        mastermind: false,
+    };
+    let asked = tokio::time::timeout(CALL_BUDGET + HOST_GRACE, async {
+        let plugin = instantiate(&pre, &mut store).await?;
+        let mut live = Live {
+            store,
+            plugin,
+            sha256: m.wasm.sha256.clone(),
+            _permit: permit,
+        };
+        let Reply::Tools(defs) = invoke(&mut live, &cx, Call::Tools).await? else {
+            unreachable!("tools answers Tools")
+        };
+        let Reply::Instructions(instructions) = invoke(&mut live, &cx, Call::Instructions).await?
+        else {
+            unreachable!("instructions answers Instructions")
+        };
+        Ok::<_, wasmtime::Error>((defs, instructions))
+    })
+    .await;
+    match asked {
+        Ok(Ok((defs, instructions))) => Ok(RawOffer::of(defs, instructions)),
+        Ok(Err(err)) => Err(AskFailure::Trap(format!(
+            "{} did not answer: {err:#}",
+            m.name
+        ))),
+        Err(_) => Err(AskFailure::Late(format!(
+            "{} did not answer within its budget",
+            m.name
+        ))),
+    }
 }
 
 fn offer_key(m: &Manifest) -> BuildKey {
@@ -1729,7 +3078,7 @@ mod tests {
         component(&fast).await.unwrap();
         let mut slow = (*fast).clone();
         slow.id = "slow-compile-test".into();
-        *crate::lock(&COMPILE_DELAY) = Some((slow.id.clone(), Duration::from_secs(3)));
+        set_compile_delay_for_tests(&slow.id, Some(Duration::from_secs(3)));
         let compiling = tokio::spawn(async move { component(&slow).await.map(|_| ()) });
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = Instant::now();
@@ -1741,6 +3090,111 @@ mod tests {
         );
         assert!(!compiling.is_finished());
         compiling.await.unwrap().unwrap();
+    }
+
+    /// A compile whose only waiter gave up (an MCP client that stopped
+    /// waiting) still finishes, once, and the next caller gets that build
+    /// without a second compile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compile_whose_waiter_gave_up_still_finishes_once() {
+        let mut m = (*crate::plugins::test_catalog::fixture()).clone();
+        m.id = "dropped-waiter-test".into();
+        set_compile_delay_for_tests(&m.id, Some(Duration::from_millis(800)));
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), component(&m)).await;
+        assert!(gave_up.is_err(), "the compile can't be done yet");
+        let started = Instant::now();
+        loop {
+            let done = crate::lock(&shared().unwrap().compiled)
+                .hit(&m.id, &m.wasm.sha256)
+                .is_some();
+            if done {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the abandoned compile never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let asked = Instant::now();
+        component(&m).await.unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        assert_eq!(compiles_for_tests(&m.id), 1);
+        set_compile_delay_for_tests(&m.id, None);
+    }
+
+    /// Two waiters on one compile, the first dropped mid-way: one compile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiters_share_one_compile_whoever_goes_away() {
+        let mut m = (*crate::plugins::test_catalog::fixture()).clone();
+        m.id = "shared-compile-test".into();
+        set_compile_delay_for_tests(&m.id, Some(Duration::from_millis(600)));
+        let first = {
+            let m = m.clone();
+            tokio::spawn(async move { component(&m).await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.abort();
+        component(&m).await.unwrap();
+        component(&m).await.unwrap();
+        assert_eq!(compiles_for_tests(&m.id), 1);
+        set_compile_delay_for_tests(&m.id, None);
+    }
+
+    /// The provisional offer: every manifest tool, any object, no paragraph.
+    #[test]
+    fn a_provisional_offer_names_the_manifests_tools() {
+        let m = crate::plugins::test_catalog::fixture();
+        let offer = provisional(&m);
+        assert!(offer.instructions.is_none());
+        let names: Vec<&str> = offer
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, m.provides.mcp_tools);
+        for tool in &offer.tools {
+            assert_eq!(tool["inputSchema"], json!({"type": "object"}));
+            let said = tool["description"].as_str().unwrap();
+            assert!(
+                said.starts_with("Test fixture is still starting on this host."),
+                "{said}"
+            );
+        }
+    }
+
+    /// Three builds asked together (a session connecting with three
+    /// plugins on) never compile more than two at once; the third waits its
+    /// turn and then compiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn at_most_two_builds_compile_at_once() {
+        let builds: Vec<Manifest> = (0..3)
+            .map(|i| {
+                let mut m = (*crate::plugins::test_catalog::fixture()).clone();
+                m.id = format!("compile-slots-test-{i}");
+                set_test_value(&COMPILE_HOLD, &m.id, Some(Duration::from_millis(700)));
+                m
+            })
+            .collect();
+        // Only these builds hold a slot (`COMPILE_HOLD`), so only they count.
+        *crate::lock(&IN_SLOT) = (0, 0);
+        let started = Instant::now();
+        let all = futures::future::join_all(builds.iter().map(component)).await;
+        assert!(all.iter().all(Result::is_ok));
+        // Two slots, three builds holding one 700 ms each: the third
+        // started only once one of the first two was done.
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "{:?}",
+            started.elapsed()
+        );
+        let (now, peak) = *crate::lock(&IN_SLOT);
+        assert_eq!(now, 0);
+        assert!((1..=COMPILES_AT_ONCE).contains(&peak), "{peak}");
+        for m in &builds {
+            set_test_value(&COMPILE_HOLD, &m.id, None);
+            assert_eq!(compiles_for_tests(&m.id), 1);
+        }
     }
 
     #[test]

@@ -12,6 +12,14 @@ completion_file=$7
 # is unset or too old. First on PATH so the agent's marketplace clone uses
 # it, not an old system git. A ':' would split it into two PATH entries.
 git_dir=${8:-}
+# `install` (the default) or `update`. An update refreshes the marketplace
+# named `market_name` with `plugin marketplace <refresh_verb>` (skipped when
+# either is empty), then runs `plugin <install_verb> <id>`, with `-s scope`
+# when one is given.
+mode=${9:-install}
+refresh_verb=${10:-}
+market_name=${11:-}
+scope=${12:-}
 case $git_dir in *:*) git_dir= ;; esac
 if [ -n "$git_dir" ]; then
     PATH="$git_dir:$PATH"
@@ -22,7 +30,13 @@ finish() {
     install_status=$?
     trap - EXIT
     printf '\n'
-    if [ "$install_status" -eq 0 ]; then
+    if [ "$mode" = update ]; then
+        if [ "$install_status" -eq 0 ]; then
+            printf '%s\n' 'Updated. Start a new agent session to load the new version.'
+        else
+            printf 'Update failed (exit %s). Review the output above, then retry from Extensions.\n' "$install_status"
+        fi
+    elif [ "$install_status" -eq 0 ]; then
         printf '%s\n' 'Installed. Return to Extensions to review hooks and set up this workspace.'
         printf '%s\n' 'Start a new agent session to load the installed plugin.'
     else
@@ -35,7 +49,11 @@ finish() {
     fi
     # The title is presentation only. Probe invalidation uses a private file,
     # because plugin names and CLI output can contain arbitrary OSC sequences.
-    printf '\033]2;Plugin installation finished\007'
+    if [ "$mode" = update ]; then
+        printf '\033]2;Plugin update finished\007'
+    else
+        printf '\033]2;Plugin installation finished\007'
+    fi
     printf '1' > "$completion_file"
     if [ -t 0 ]; then
         IFS= read -r acknowledgement
@@ -44,7 +62,6 @@ finish() {
 }
 trap finish EXIT
 
-printf 'Installing %s for %s with the agent plugin manager.\n\n' "$plugin_name" "$agent_name"
 explain_claude_git_failure() {
     # Check only after a failed fetch: local or already-cached marketplaces
     # can install successfully without modern Git. Codex has its own fetcher.
@@ -63,6 +80,27 @@ explain_claude_git_failure() {
             ;;
     esac
 }
+
+if [ "$mode" = update ]; then
+    printf 'Updating %s for %s with the agent plugin manager.\n\n' "$plugin_name" "$agent_name"
+    if [ -n "$refresh_verb" ] && [ -n "$market_name" ]; then
+        printf '$ %s plugin marketplace %s %s\n' "$agent_name" "$refresh_verb" "$market_name"
+        if ! "$agent_bin" plugin marketplace "$refresh_verb" "$market_name"; then
+            explain_claude_git_failure
+            printf '%s\n' 'Marketplace refresh failed; updating from the copy already here.'
+        fi
+    fi
+    if [ -n "$scope" ]; then
+        printf '\n$ %s plugin %s %s -s %s\n' "$agent_name" "$install_verb" "$plugin_id" "$scope"
+        "$agent_bin" plugin "$install_verb" "$plugin_id" -s "$scope"
+    else
+        printf '\n$ %s plugin %s %s\n' "$agent_name" "$install_verb" "$plugin_id"
+        "$agent_bin" plugin "$install_verb" "$plugin_id"
+    fi
+    exit $?
+fi
+
+printf 'Installing %s for %s with the agent plugin manager.\n\n' "$plugin_name" "$agent_name"
 printf '$ %s plugin marketplace add %s\n' "$agent_name" "$marketplace"
 if ! "$agent_bin" plugin marketplace add "$marketplace"; then
     explain_claude_git_failure

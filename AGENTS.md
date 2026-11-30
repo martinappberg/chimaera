@@ -81,7 +81,7 @@ just win-check                     # cargo check for x86_64-pc-windows-gnu (the 
 bash scripts/build-plugins.sh      # tests only: the fixture + the locked releases → plugins/dist-test; not needed to build or run the daemon; `just plugins`
 node scripts/check-doc-links.mjs   # every relative markdown link + #anchor resolves
 node scripts/check-site.mjs        # public-site links, search/sharing metadata, and sitemap
-node scripts/check-agent-assets.mjs # Claude/Codex skill + agent bridges stay in sync
+node scripts/check-agent-assets.mjs # Claude/Codex skill + agent bridges stay in sync; every skill's and agent's frontmatter is strict YAML (scripts/frontmatter-lint.mjs)
 node scripts/check-workflow-security.mjs # immutable Actions pins + explicit permissions
 node scripts/check-feature-registry.mjs # docs/features/registry.json: every page has an entry, every owning path/map/rule exists; --write regenerates the README routing table
 node scripts/change-impact.mjs     # feature pages + area maps this diff (origin/main...HEAD) touches; CI posts it on the PR and fails unless they changed too or the body says "Docs unaffected: <ids> — <reason>"
@@ -139,6 +139,15 @@ pane and no HPC access; a SessionStart hook installs the web-UI deps and builds
   adapters (live, billed). **Terminal state is
   server-side** (never serialize the `alacritty` `Term` grid). **UI quality is an
   acceptance criterion** (curated light/dark, the brand mark, a real workbench feel).
+- **A test never leaves anything in the system temp folder.** Build a test's
+  temp path with `chimaera_core::test_support::temp_path("chimaera-<what>-…")`
+  (a dev-dependency feature of `chimaera-core`), never
+  `std::env::temp_dir().join(…)`: the path is removed when the test ends, pass
+  or panic. `CHIMAERA_TEST_KEEP_TMP=1` keeps them to inspect a failure. A test
+  that points a process-wide variable (`HOME`, `CHIMAERA_HOME`) at such a path
+  puts it back before the test ends. Nor in the developer's runtime dir: daemon
+  code reaches it through `state.runtime_dir()`, which a test's state keeps
+  under its own data dir.
 - **Comments state constraints and *why*, not narration.** `cargo +1.99.1 fmt` and
   `clippy -D warnings` must pass clean.
 - Area-specific constraints live in `.claude/rules/*.md`; read every rule whose

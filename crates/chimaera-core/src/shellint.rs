@@ -324,8 +324,10 @@ mod tests {
     use super::*;
 
     fn test_base(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-shellint-{label}-{}", std::process::id()));
+        let dir = crate::test_support::temp_path(format!(
+            "chimaera-shellint-{label}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

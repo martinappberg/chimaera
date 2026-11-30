@@ -27,3 +27,7 @@ nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+# Tests only: temp paths that remove themselves (`chimaera_core::test_support`).
+chimaera-core = { workspace = true, features = ["test-support"] }

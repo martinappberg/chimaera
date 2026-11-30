@@ -49,10 +49,9 @@ use crate::AppState;
 /// Protocol version offered when the client's is unknown to us.
 const PROTOCOL_FALLBACK: &str = "2025-06-18";
 
-/// How much of the `initialize` instructions active plugins' paragraphs
-/// may lead with (`initialize_result`): Claude Code keeps only the first
-/// ~4 KB, and chimaera's own opening paragraphs take about 2 KB of it.
-const PLUGIN_LEAD_MAX: usize = 2048;
+/// How long active plugins may take to say what they offer before the log
+/// says an agent's MCP client has likely stopped waiting.
+const SLOW_OFFER: std::time::Duration = std::time::Duration::from_secs(20);
 /// Journal entries returned by read_terminal when unspecified.
 const DEFAULT_READ_COMMANDS: usize = 5;
 /// Screen lines returned by read_terminal in screen mode.
@@ -386,13 +385,28 @@ pub(crate) async fn mcp(
         && workspace_of(&state, &agent_id)
             .and_then(|w| w.mastermind)
             .is_some();
-    // What the active plugins add (paragraphs, tool defs) — asked of them
+    // What the active plugins add (guidance, tool defs) — asked of them
     // only when one is active, so a plugin-free workspace hands agents
     // byte-identical answers.
-    let (plugin_paragraphs, plugin_tools) =
+    let (plugin_guidance, plugin_tools) =
         match crate::plugins::workspace_of_session(&state, &agent_id) {
-            Some(ws) if !plugins.is_empty() && matches!(method, "initialize" | "tools/list") => {
-                crate::plugins::tools::offered(&state, &plugins, &ws).await
+            Some(_) if !plugins.is_empty() && matches!(method, "initialize" | "tools/list") => {
+                let asked = std::time::Instant::now();
+                let offered = crate::plugins::tools::offered(&state, &plugins).await;
+                // A build compiled on first use can outlast the agent's MCP
+                // client (Claude Code gives a server 30 s to connect): the
+                // session then has no chimaera tools at all and nothing
+                // tells the user. The log at least names the cause.
+                if asked.elapsed() > SLOW_OFFER {
+                    tracing::warn!(
+                        session = %agent_id,
+                        method,
+                        secs = asked.elapsed().as_secs(),
+                        "plugins took so long to answer that the agent's MCP client may have \
+                         given up: this session may have no chimaera tools until it is restarted"
+                    );
+                }
+                offered
             }
             _ => (Vec::new(), Vec::new()),
         };
@@ -405,7 +419,7 @@ pub(crate) async fn mcp(
             comms_on,
             mastermind,
             mastermind_here,
-            &plugin_paragraphs,
+            &plugin_guidance,
         )),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
@@ -458,7 +472,7 @@ fn initialize_result(
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
-    plugin_paragraphs: &[String],
+    plugin_guidance: &[crate::plugins::lead::Guidance],
 ) -> Value {
     // Echo a protocol version we can serve; the shapes we use are stable
     // across all published revisions.
@@ -466,32 +480,28 @@ fn initialize_result(
         .get("protocolVersion")
         .and_then(|v| v.as_str())
         .unwrap_or(PROTOCOL_FALLBACK);
-    // Active plugins' paragraphs come first: Claude Code keeps only the first
-    // ~4 KB of a server's instructions ("… [truncated]"), which chimaera's
-    // own text fills, so a paragraph appended after it never reached Claude.
-    // Only up to `PLUGIN_LEAD_MAX` of them lead, so plugins together can't
-    // push chimaera's own opening (~2 KB) out of that window; the rest
-    // follow it.
+    // Active plugins' guidance comes first, inside a budget of its own
+    // (`plugins::lead`, which owns the rule and the measurements behind
+    // it): Claude Code keeps only the first 4096 characters of a server's
+    // instructions and Codex shows little but their opening, so a paragraph
+    // appended after chimaera's own text never reached an agent.
     //
-    // A chat's plan paragraph (every runtime's, in its own words) sits right
-    // after that lead and counts against its budget: appended after
-    // chimaera's text, a full lead pushed it past the window and the plan
-    // card went unkept. So a chat's instructions now open with it; only a
-    // terminal session with no plugin on starts with chimaera's own text.
+    // A chat's plan paragraph (every runtime's, in its own words) follows
+    // that lead directly: appended after chimaera's text, a full lead
+    // pushed it past the window and the plan card went unkept. It no longer
+    // counts against the plugins' budget: sharing one left a chat's plugins
+    // about 1000 bytes together, and a longer paragraph was moved behind
+    // chimaera's text, where Claude never saw it. What a full lead now
+    // pushes past Claude Code's window instead is the end of chimaera's own
+    // text, whose tools each carry their own description. Only a terminal
+    // session with no plugin on starts with chimaera's own text.
+    let composed = crate::plugins::lead::compose(plugin_guidance);
+    if !composed.cut.is_empty() {
+        tracing::debug!(session = agent_id, plugins = ?composed.cut, "plugin guidance cut to fit the lead");
+    }
     let plan = task_list_instructions(kind, chat);
     let plan = plan.trim_start();
-    let lead_max = PLUGIN_LEAD_MAX.saturating_sub(if plan.is_empty() { 0 } else { plan.len() + 2 });
-    let mut instructions = String::new();
-    let mut trailing = Vec::new();
-    for paragraph in plugin_paragraphs {
-        let paragraph = paragraph.trim();
-        if instructions.len() + paragraph.len() + 2 <= lead_max {
-            instructions.push_str(paragraph);
-            instructions.push_str("\n\n");
-        } else {
-            trailing.push(paragraph);
-        }
-    }
+    let mut instructions = composed.lead;
     if !plan.is_empty() {
         instructions.push_str(plan);
         instructions.push_str("\n\n");
@@ -508,10 +518,7 @@ fn initialize_result(
     if mastermind {
         instructions.push_str(MASTERMIND_INSTRUCTIONS);
     }
-    for paragraph in trailing {
-        instructions.push_str("\n\n");
-        instructions.push_str(paragraph);
-    }
+    instructions.push_str(&composed.tail);
     json!({
         "protocolVersion": requested,
         "capabilities": { "tools": {} },
@@ -1286,6 +1293,7 @@ fn resolve_workspace_session(
         .get("agent")
         .or_else(|| args.get("session"))
         .and_then(|s| s.as_str())
+        .map(crate::comms::mention_target)
     else {
         return Err("missing required argument: agent".to_string());
     };
@@ -2664,80 +2672,122 @@ mod tests {
             .contains(TASK_LIST_FINISH_INSTRUCTIONS));
     }
 
-    /// Plugins' paragraphs lead, but together never push chimaera's own
-    /// opening out of Claude Code's ~4 KB window: one that would pass the
-    /// lead budget follows chimaera's text instead.
-    #[test]
-    fn plugin_paragraphs_lead_within_a_budget() {
-        let short = "Short plugin paragraph.".to_string();
-        let long = "x".repeat(PLUGIN_LEAD_MAX);
-        let result = initialize_result(
-            &json!({}),
-            "test-agent",
-            None,
-            false,
-            false,
-            false,
-            false,
-            &[format!("\n\n{short}"), long.clone(), "Third.".to_string()],
-        );
-        let text = result["instructions"].as_str().unwrap();
-        assert!(
-            text.starts_with("Short plugin paragraph.\n\nThird.\n\n"),
-            "{text}"
-        );
-        let core = text.find(INSTRUCTIONS).unwrap();
-        assert!(core < PLUGIN_LEAD_MAX, "{core}");
-        assert!(text.ends_with(&long));
-        let plain = initialize_result(&json!({}), "a", None, false, false, false, false, &[]);
-        assert!(plain["instructions"]
-            .as_str()
-            .unwrap()
-            .starts_with(INSTRUCTIONS));
+    fn guidance(name: &str, guide: &str, paragraph: &str) -> crate::plugins::lead::Guidance {
+        crate::plugins::lead::Guidance::new(name, &[guide.to_string()], Some(paragraph))
     }
 
-    /// A Claude (or Antigravity) chat always gets its plan paragraph inside
-    /// the ~4 KB Claude Code keeps, however much plugin text leads: the
-    /// paragraph counts against the lead budget and follows it directly.
+    /// `n` bytes of short sentences.
+    fn prose(n: usize) -> String {
+        let mut text = "Read this. ".repeat(n / 11 + 1);
+        text.truncate(n - 1);
+        text.push('.');
+        text
+    }
+
+    const KINDS: [crate::agents::AgentKind; 5] = [
+        crate::agents::AgentKind::Claude,
+        crate::agents::AgentKind::Codex,
+        crate::agents::AgentKind::Cursor,
+        crate::agents::AgentKind::Grok,
+        crate::agents::AgentKind::Antigravity,
+    ];
+
+    /// A plugin's paragraph leads whole in a chat as in a terminal, for
+    /// every agent: the plan text follows it and takes none of its budget.
+    /// 1660 bytes is the PowerPoint plugin's paragraph in 0.2.2, which every
+    /// chat used to move behind chimaera's own text.
     #[test]
-    fn the_plan_paragraph_fits_claude_codes_window_with_a_full_plugin_lead() {
-        use crate::agents::AgentKind;
-        let lead: Vec<String> = (0..8).map(|i| format!("{i}{}", "p".repeat(500))).collect();
-        for kind in [AgentKind::Claude, AgentKind::Antigravity] {
-            let result = initialize_result(
-                &json!({}),
-                "a",
-                Some(kind),
-                true,
-                false,
-                false,
-                false,
-                &lead,
-            );
-            let text = result["instructions"].as_str().unwrap();
-            let plan = task_list_instructions(Some(kind), true);
-            let plan = plan.trim_start();
-            let at = text.find(plan).expect("the plan paragraph");
-            assert!(at + plan.len() < 4096, "{}", at + plan.len());
-            assert!(text.find(INSTRUCTIONS).unwrap() < PLUGIN_LEAD_MAX);
-            // Plugins still lead, and the ones that no longer fit follow.
-            assert!(text.starts_with("0ppp"));
-            assert!(text.ends_with(&lead[7]));
+    fn a_plugins_paragraph_leads_in_a_chat_as_in_a_terminal() {
+        let paragraph = prose(1660);
+        let deck = [guidance("PowerPoint", "deck_guide", &paragraph)];
+        for kind in KINDS {
+            for chat in [false, true] {
+                let result =
+                    initialize_result(&json!({}), "a", Some(kind), chat, true, false, false, &deck);
+                let text = result["instructions"].as_str().unwrap();
+                let plan = task_list_instructions(Some(kind), chat);
+                let plan = plan.trim_start();
+                let after = text
+                    .strip_prefix(&format!("{paragraph}\n\n"))
+                    .unwrap_or_else(|| panic!("{kind:?} chat={chat}: {text}"));
+                if chat {
+                    let after = after.strip_prefix(plan).expect("the plan follows the lead");
+                    assert!(after.starts_with(&format!("\n\n{INSTRUCTIONS}")));
+                    // The whole paragraph and the whole plan are inside
+                    // what Claude Code keeps.
+                    assert!(paragraph.len() + 2 + plan.len() < crate::plugins::lead::CLAUDE_WINDOW);
+                } else {
+                    assert!(after.starts_with(INSTRUCTIONS), "{kind:?}: {after}");
+                }
+                assert!(!text.contains("Cut to fit"));
+            }
         }
-        // With no plugin on, every chat opens with its own runtime's paragraph.
-        for kind in [
-            AgentKind::Claude,
-            AgentKind::Codex,
-            AgentKind::Cursor,
-            AgentKind::Grok,
-            AgentKind::Antigravity,
-        ] {
+    }
+
+    /// However much plugin text is on, the lead stays inside its budget, a
+    /// chat's plan paragraph stays inside the 4096 characters Claude Code
+    /// keeps, chimaera's own text begins there, and each plugin's cut says
+    /// where the rest is.
+    #[test]
+    fn a_full_plugin_lead_keeps_the_plan_in_claude_codes_window() {
+        use crate::plugins::lead::{CLAUDE_WINDOW, LEAD_MAX, ROSTER_MAX};
+        let many: Vec<_> = (0..8)
+            .map(|i| guidance(&format!("Plugin {i}"), &format!("p{i}_guide"), &prose(3000)))
+            .collect();
+        for plugins in [&many[..1], &many[..2], &many[..]] {
+            for kind in KINDS {
+                let result =
+                    initialize_result(&json!({}), "a", Some(kind), true, true, true, true, plugins);
+                let text = result["instructions"].as_str().unwrap();
+                let plan = task_list_instructions(Some(kind), true);
+                let plan = plan.trim_start();
+                let at = text.find(plan).expect("the plan paragraph");
+                assert!(at <= ROSTER_MAX + 2 + LEAD_MAX, "{at}");
+                assert!(at + plan.len() < CLAUDE_WINDOW, "{}", at + plan.len());
+                assert!(text.find(INSTRUCTIONS).unwrap() < CLAUDE_WINDOW);
+                for (i, g) in plugins.iter().enumerate() {
+                    let mark = format!("call p{i}_guide for all of Plugin {i}'s guidance.]");
+                    assert!(text[..at].contains(&mark), "{i}: {}", &text[..at]);
+                    // What was cut follows chimaera's own text, to the last byte.
+                    let rest = text.split(&format!("Plugin {i}, continued: ")).nth(1);
+                    assert!(rest.is_some_and(|r| r.len() > 500), "{i}");
+                    assert!(
+                        text.ends_with(&g.paragraph[g.paragraph.len() - 40..])
+                            || i + 1 < plugins.len()
+                    );
+                }
+                // Two or more are named first, in one line.
+                assert_eq!(
+                    text.starts_with("Plugins on here: Plugin 0 (p0_guide), "),
+                    plugins.len() > 1
+                );
+            }
+        }
+    }
+
+    /// With no plugin on nothing changes: a chat opens with its runtime's
+    /// plan paragraph, a terminal with chimaera's own text; and in a Claude
+    /// chat chimaera's own opening and its documents paragraph fit what
+    /// Claude Code keeps.
+    #[test]
+    fn without_plugins_the_instructions_open_as_before() {
+        for kind in KINDS {
             let result =
                 initialize_result(&json!({}), "a", Some(kind), true, false, false, false, &[]);
             let text = result["instructions"].as_str().unwrap();
             let plan = task_list_instructions(Some(kind), true);
             assert!(text.starts_with(plan.trim_start()), "{kind:?}: {text}");
+            assert!(
+                text.len() < crate::plugins::lead::CLAUDE_WINDOW,
+                "{kind:?}: {}",
+                text.len()
+            );
         }
+        let plain = initialize_result(&json!({}), "a", None, false, false, false, false, &[]);
+        assert!(plain["instructions"]
+            .as_str()
+            .unwrap()
+            .starts_with(INSTRUCTIONS));
     }
 
     /// `advance` steps the stored plan; the reply names where the agent is.
@@ -2857,7 +2907,10 @@ mod tests {
     /// the session being blocked.
     #[test]
     fn journal_tail_marks_asks_as_history_and_liveness_from_the_flag() {
-        let dir = std::env::temp_dir().join(format!("chimaera-mcp-tail-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-mcp-tail-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s-test.jsonl");
         let lines = [
@@ -2894,7 +2947,10 @@ mod tests {
     /// once, and a call drained out of the window is listed again.
     #[test]
     fn journal_tail_lists_a_re_emitted_call_once() {
-        let dir = std::env::temp_dir().join(format!("chimaera-mcp-retitle-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-mcp-retitle-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s-test.jsonl");
         let call = |seq: u64, id: &str, title: &str, status: &str| {

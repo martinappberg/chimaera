@@ -497,7 +497,7 @@ async fn settings_getters_answer_from_the_cache_while_the_read_is_stalled() {
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)
             .expect("the cached host prelude");
         let text = std::fs::read_to_string(&prelude).unwrap();
-        crate::environment::remove_prelude_file(&session);
+        crate::environment::remove_prelude_file(&state.runtime_dir(), &session);
         assert!(text.contains("ml cached-host"), "{text}");
     }
     let (status, _) = request(&state, Method::GET, "/api/v1/health", None).await;

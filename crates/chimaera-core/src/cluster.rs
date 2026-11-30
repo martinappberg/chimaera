@@ -845,8 +845,10 @@ mod tests {
     }
 
     fn scratch(label: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("chimaera-browse-{label}-{}", std::process::id()));
+        let d = crate::test_support::temp_path(format!(
+            "chimaera-browse-{label}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::canonicalize(&d).unwrap()

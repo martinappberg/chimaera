@@ -388,9 +388,10 @@ focus-mode exactly.
 
 **Cohesive type.** The terminal ships a bundled open-source mono (JetBrains Mono, OFL — no
 CDN, embedded in the binary like everything else) instead of the system ui-monospace default,
-and the same face is used for the UI's monospace accents (session ordinals, paths,
-breadcrumbs, the strip), so terminal content and chrome share typographic DNA instead of
-feeling like two applications.
+and the same face is used for the UI's monospace accents (commands, paths in prose, hashes,
+counts that must align), so terminal content and chrome share typographic DNA instead of
+feeling like two applications. Titles people read (sessions, view tabs, the agent's name) are set in the interface face
+through `--name-font`; file names keep the mono through `--file-font` (`app.css`).
 
 ### Interaction model: naming, orientation, navigation
 
@@ -957,10 +958,10 @@ hook's `additionalContext`, a chat send or steer, a billed wake. One switch
 *Added 2026-09-26. Plan: [plugin-system-plan.md](../design/plugin-system-plan.md); what users see:
 [features/plugins.md](../features/plugins.md); authoring: [plugins.md](plugins.md).*
 
-Opt-in capabilities beyond the core (Mycelium's Knowledge reader, LaTeX, Typst, PowerPoint) are **workbench
+Opt-in capabilities beyond the core (Mycelium's Knowledge reader, LaTeX, Typst, PowerPoint, Chromium, Manimble, GenomeSpy) are **workbench
 plugins**, with their feature logic in separate repositories. API 0.2 implements
 semantic screens, declared native programs, downloaded tools, output folders,
-settings and durable plugin state. LaTeX, Typst and PowerPoint use that platform:
+settings and durable plugin state; API 0.3 adds a plugin's own web views. LaTeX, Typst, PowerPoint, Chromium and Manimble use 0.2, GenomeSpy 0.3:
 [plugin-platform-plan.md](../design/plugin-platform-plan.md),
 [latex-reports-plan.md](../design/latex-reports-plan.md). A plugin is a
 Rust crate compiled to one portable WebAssembly component (`plugin.wasm`, `wasm32-wasip2`)

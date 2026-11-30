@@ -970,6 +970,22 @@ fn rel(path: &str, root: Option<&Path>) -> String {
 /// lifetime watcher starts (`agents::spawn_agent_watch`) — every spawn path
 /// goes through there, and a view switch or rewind does not (the record
 /// spans the session, whatever surface it is on).
+/// The millisecond a new record's `rid` names: `now`, or one past the last
+/// one minted when `now` would repeat it. A session closed and reopened in
+/// the same millisecond (a restart's resurrection, a test) must still get a
+/// record of its own; equal rids merge into one.
+fn rid_stamp(now: u64) -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
 pub(crate) fn open(state: &Arc<AppState>, sid: &str, started_by: StartedBy) {
     let Some(ws) = crate::lock(&state.session_workspaces).get(sid).cloned() else {
         return;
@@ -987,7 +1003,7 @@ pub(crate) fn open(state: &Arc<AppState>, sid: &str, started_by: StartedBy) {
         .is_some_and(|m| m.session_id == sid);
     let now = now_ms();
     let rec = Record {
-        rid: format!("{sid}@{now}"),
+        rid: format!("{sid}@{}", rid_stamp(now)),
         id: sid.to_string(),
         agent: kind.as_str().to_string(),
         ui: if chat { "chat" } else { "term" }.to_string(),
@@ -1560,8 +1576,13 @@ pub(crate) fn observe_chat(state: &AppState, sid: &str, ev: &AgentEvent) {
                         prior.and_then(|p| p.tout),
                     );
                 }
-            } else if l.rec.agent == AgentKind::Claude.as_str() {
-                // Claude's result carries the turn's own tokens.
+            } else if l.rec.agent == AgentKind::Claude.as_str()
+                || usage.input_tokens > 0
+                || usage.output_tokens > 0
+            {
+                // Claude's result carries the turn's own tokens, and so does
+                // an ACP prompt response that reports usage (Antigravity); an
+                // ACP agent that reports none stays `null`, never zero.
                 l.tokens_summed = true;
                 l.tin_sum = l.tin_sum.saturating_add(usage.input_tokens);
                 l.tout_sum = l.tout_sum.saturating_add(usage.output_tokens);

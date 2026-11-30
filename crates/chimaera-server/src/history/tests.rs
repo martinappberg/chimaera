@@ -28,7 +28,7 @@ fn rec(rid: &str, started: u64, agent: &str, model: &str, cost: Option<f64>) -> 
 }
 
 fn temp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = chimaera_core::test_support::temp_path(format!(
         "chimaera-history-{tag}-{}-{}",
         std::process::id(),
         now_ms()

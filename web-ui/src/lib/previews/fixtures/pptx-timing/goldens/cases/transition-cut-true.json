@@ -1,0 +1,22 @@
+{
+  "part": "transition-cut-true.xml",
+  "id": 0,
+  "transition": {
+    "kind": "cut-black",
+    "dir": null,
+    "dur": 500,
+    "advanceAfter": null,
+    "advanceOnClick": true,
+    "morph": null
+  },
+  "steps": [
+    []
+  ],
+  "states": [
+    {
+      "hidden": [],
+      "moved": {}
+    }
+  ],
+  "interactive": 0
+}

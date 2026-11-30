@@ -29,7 +29,7 @@ use chimaera_core::paths::wire_path;
 use crate::AppState;
 
 mod row_index;
-mod zip_splice;
+pub(crate) mod zip_splice;
 
 /// Hard cap on a single `fs/file` read.
 const MAX_FILE_CHUNK: u64 = 2 * 1024 * 1024;
@@ -271,7 +271,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1218,7 +1218,7 @@ const MAX_NAME_BYTES: usize = 255;
 /// shortened (at a UTF-8 boundary when it is UTF-8) so the whole stays within
 /// [`MAX_NAME_BYTES`] — a 250-byte file name must still be saveable.
 #[cfg(unix)]
-fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let nonce = &chimaera_core::generate_token()[..8];
     let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
@@ -1240,7 +1240,7 @@ fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
 /// [`temp_name`] in UTF-16 units, Windows' name limit. A name that isn't
 /// valid Unicode keeps a lossy prefix: the temp is only ever renamed.
 #[cfg(windows)]
-fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     let nonce = &chimaera_core::generate_token()[..8];
     let budget = MAX_NAME_BYTES - (".".len() + ".".len() + nonce.len() + ".tmp".len());
     let mut kept = String::new();
@@ -1260,7 +1260,7 @@ fn temp_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
 /// it belongs to — the shared project directory case — so a refused full
 /// `fchown` retries with the group alone. Failures are expected and ignored.
 #[cfg(unix)]
-fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
+pub(crate) fn carry_owner(file: &std::fs::File, target: &std::fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
     let Ok(now) = file.metadata() else { return };
     if now.uid() == target.uid() && now.gid() == target.gid() {
@@ -1422,7 +1422,7 @@ fn create_temp(
 /// Whether the file behind `meta` has other hard links, which renaming a temp
 /// over one name would split it from. Windows metadata carries no link
 /// count (that needs an open handle), so a Windows save always renames.
-fn hard_linked(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn hard_linked(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1510,8 +1510,9 @@ fn write_in_place(
     })
 }
 
-/// Largest file `fs/package` splices and `fs/file/stream` accepts. Both
-/// stream, so this bounds disk and I/O per save, not memory.
+/// Largest file `fs/package` splices and `fs/file/stream` accepts, and the
+/// largest a package splice may write (`fs/zip_splice.rs`). Both stream,
+/// so this bounds disk and I/O per save, not memory.
 pub(crate) const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Cap on a `fs/package` body: the base64 JSON of the changed parts only.
 pub(crate) const MAX_PACKAGE_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -1817,13 +1818,13 @@ fn commit_temp(mut guard: TempFile, target: &Path, hash: String) -> anyhow::Resu
 
 /// A writer that hashes what it passes on: the spliced package's
 /// `X-Content-Hash`, without reading the output back.
-struct HashingWriter<W> {
+pub(crate) struct HashingWriter<W> {
     inner: W,
     hasher: sha2::Sha256,
 }
 
 impl<W> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         use sha2::Digest;
         Self {
             inner,
@@ -1831,7 +1832,7 @@ impl<W> HashingWriter<W> {
         }
     }
 
-    fn finish(self) -> (W, String) {
+    pub(crate) fn finish(self) -> (W, String) {
         use sha2::Digest;
         (self.inner, hex_lower(&self.hasher.finalize()))
     }
@@ -1855,7 +1856,7 @@ mod slice_tests {
     use super::*;
 
     fn temp_file(tag: &str, contents: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-slice-{tag}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -1928,7 +1929,7 @@ mod write_tests {
     /// armed, so no failure after that point can leave a hidden temp behind.
     #[test]
     fn temp_guard_removes_unless_disarmed() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-temp-guard-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
@@ -3957,7 +3958,7 @@ mod table_tests {
     /// checkpoints the first one left instead of starting over.
     #[test]
     fn scan_budget_resumes_from_the_row_index() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-table-budget-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -5297,6 +5298,13 @@ pub(crate) async fn raw(
             return raw_not_found();
         }
     };
+    if crate::plugins::web::is_html(&path) {
+        let caching = Caching::For(fresh_for);
+        return serve_page(
+            &state, &ticket, &path, file, &meta, &path, &headers, caching, None,
+        )
+        .await;
+    }
     serve_raw(
         file,
         &meta,
@@ -5306,6 +5314,37 @@ pub(crate) async fn raw(
         None,
     )
     .await
+}
+
+/// An agent's page (an HTML file `/raw` serves) under the one fixed rule
+/// (`plugins::web`): it reads the files beside it, loads libraries from
+/// active plugins and the library CDNs, and sends nothing anywhere else —
+/// its CSP — with its `chimaera:` addresses rewritten to this daemon.
+#[allow(clippy::too_many_arguments)]
+async fn serve_page(
+    state: &AppState,
+    ticket: &str,
+    page: &Path,
+    mut file: tokio::fs::File,
+    meta: &std::fs::Metadata,
+    name: &Path,
+    headers: &HeaderMap,
+    caching: Caching,
+    tail: Option<PageTail>,
+) -> Response {
+    use crate::plugins::web;
+    let _permit = web::PAGE_WORK.acquire().await;
+    let bytes = web::page_bytes(&mut file, meta).await;
+    let origin = web::request_origin(headers);
+    let served = web::agent_page(state, ticket, page, bytes, origin.as_deref()).await;
+    let serve = Serve {
+        caching,
+        security: web::page_security(&served.csp),
+        extra: Vec::new(),
+        tail,
+        body: served.body,
+    };
+    serve_file(file, meta, name, headers, serve).await
 }
 
 /// GET /raw/{ticket}/{*rest} — a file beside an HTML report, so the report's
@@ -5348,9 +5387,13 @@ pub(crate) async fn raw_asset(
         .file_name()
         .filter(|name| name.as_encoded_bytes() == rest.as_bytes())
         .map(PathBuf::from);
-    // A preview frame asks for its own page with the pane bridge appended
-    // (see [`PANE_BRIDGE_TAIL`]); nothing else ever gets it.
-    let bridge = own.is_some() && wants_pane_bridge(query.as_deref());
+    // A preview asks for its own page with the page API appended, and a
+    // framed one with the pane bridge before it ([`PageTail`]); nothing
+    // else ever gets either.
+    let tail = own
+        .is_some()
+        .then(|| PageTail::asked(query.as_deref()))
+        .flatten();
     let (Some(relative), Some(dir)) = (own.or_else(|| asset_relative(&rest)), path.parent()) else {
         return raw_not_found();
     };
@@ -5369,48 +5412,89 @@ pub(crate) async fn raw_asset(
         Ok(Ok(opened)) => opened,
         _ => return raw_not_found(),
     };
+    if crate::plugins::web::is_html(&relative) {
+        let file = tokio::fs::File::from_std(file);
+        let caching = Caching::Revalidate;
+        return serve_page(
+            &state, &ticket, &path, file, &meta, &relative, &headers, caching, tail,
+        )
+        .await;
+    }
     serve_raw(
         tokio::fs::File::from_std(file),
         &meta,
         &relative,
         &headers,
         RawRoute::Folder,
-        bridge.then(pane_bridge_tail),
+        tail,
     )
     .await
 }
 
-/// The pane bridge as appended to a framed HTML preview: the same script the
-/// app injects into a native pane view (`chimaera_core::PANE_BRIDGE_JS`),
-/// here posting to the parent window. After `</html>` on purpose: the parser
-/// still runs it, and nothing before the page's own doctype changes (a
-/// leading script would drop the page into quirks mode).
-fn pane_bridge_tail() -> &'static str {
-    static TAIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TAIL.get_or_init(|| format!("\n<script>{}</script>\n", chimaera_core::PANE_BRIDGE_JS))
+/// What a preview's own page is served with, after `</html>` on purpose:
+/// the parser still runs it, and nothing before the page's own doctype
+/// changes (a leading script would drop the page into quirks mode).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PageTail {
+    /// `?bridge=1`, a framed preview: the pane bridge (the same script the
+    /// app injects into a native pane view, `chimaera_core::PANE_BRIDGE_JS`,
+    /// here posting to the parent window), then the page API.
+    Framed,
+    /// `?api=1`, a native pane view, whose bridge the app injects into a
+    /// world of its own: the page API alone (`chimaera_core::PAGE_API_JS`).
+    Native,
 }
 
-/// The bridged page's `ETag` part: a hash of the bridge itself, so a daemon
-/// whose bridge changed (at any length) never answers 304 for an old copy.
-fn pane_bridge_tag() -> &'static str {
-    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TAG.get_or_init(|| {
-        // FNV-1a: stable across builds and platforms (unlike `DefaultHasher`).
-        let hash = chimaera_core::PANE_BRIDGE_JS
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+impl PageTail {
+    /// Which tail the query asks for, `bridge=1` winning.
+    pub(crate) fn asked(query: Option<&str>) -> Option<Self> {
+        let has = |want: &str| query.is_some_and(|q| q.split('&').any(|pair| pair == want));
+        if has("bridge=1") {
+            Some(Self::Framed)
+        } else if has("api=1") {
+            Some(Self::Native)
+        } else {
+            None
+        }
+    }
+
+    fn text(self) -> &'static str {
+        static FRAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static NATIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        match self {
+            Self::Framed => FRAMED.get_or_init(|| {
+                format!(
+                    "\n<script>{}</script>\n<script>{}</script>\n",
+                    chimaera_core::PANE_BRIDGE_JS,
+                    chimaera_core::PAGE_API_JS
+                )
+            }),
+            Self::Native => NATIVE
+                .get_or_init(|| format!("\n<script>{}</script>\n", chimaera_core::PAGE_API_JS)),
+        }
+    }
+
+    /// The tailed page's `ETag` part: a hash of the tail itself, so a
+    /// daemon whose scripts changed (at any length) never answers 304 for
+    /// an old copy, and the two tails never share a validator.
+    fn tag(self) -> &'static str {
+        static FRAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static NATIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let (cell, mark) = match self {
+            Self::Framed => (&FRAMED, "pb"),
+            Self::Native => (&NATIVE, "pa"),
+        };
+        cell.get_or_init(|| {
+            // FNV-1a: stable across builds and platforms (unlike `DefaultHasher`).
+            let hash = self.text().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
             });
-        format!("{hash:016x}")
-    })
+            format!("{mark}{hash:016x}")
+        })
+    }
 }
 
-/// `?bridge=1` among the query's pairs.
-fn wants_pane_bridge(query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.split('&').any(|pair| pair == "bridge=1"))
-}
-
-fn raw_not_found() -> Response {
+pub(crate) fn raw_not_found() -> Response {
     let mut response = (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -5474,9 +5558,25 @@ fn raw_security_headers(
     out
 }
 
+/// The security headers of a file under a page's folder, a plugin's
+/// bundle or a data ticket that is not served as a page: no scripts, ever.
+pub(crate) fn folder_security(name: &Path) -> Vec<(HeaderName, HeaderValue)> {
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    let mut security = raw_security_headers(&mime, RawRoute::Folder);
+    // HTML here is data, not a page: the folder route's sandbox for it too.
+    if raw_sandbox(&mime, RawRoute::Folder) == Some("sandbox allow-scripts") {
+        security.retain(|(name, _)| name != header::CONTENT_SECURITY_POLICY);
+        security.push((
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        ));
+    }
+    security
+}
+
 /// Whether a ticket's file opens its folder to [`raw_asset`]: HTML documents
 /// only (a report's page is what references neighbors by relative URL).
-fn opens_its_folder(path: &Path) -> bool {
+pub(crate) fn opens_its_folder(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -5488,7 +5588,7 @@ fn opens_its_folder(path: &Path) -> bool {
 
 /// `rest` as a relative path of plain, visible components, or `None`.
 /// Axum has already percent-decoded it, so `%2e%2e` arrives as `..` here.
-fn asset_relative(rest: &str) -> Option<PathBuf> {
+pub(crate) fn asset_relative(rest: &str) -> Option<PathBuf> {
     if rest.is_empty() || rest.starts_with('/') || rest.contains('\0') {
         return None;
     }
@@ -5506,7 +5606,10 @@ fn asset_relative(rest: &str) -> Option<PathBuf> {
 
 /// Open `relative` beneath `dir` without following any symlink, as a
 /// regular file (O_NONBLOCK: a planted FIFO must not park the worker).
-fn open_asset(dir: &Path, relative: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+pub(crate) fn open_asset(
+    dir: &Path,
+    relative: &Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     use crate::download::Beneath;
     let root = crate::download::open_nofollow(dir, Beneath::Dir)?;
     let file = crate::download::open_beneath(&root, relative, Beneath::Any)?;
@@ -5542,6 +5645,30 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .any(|tag| tag.trim() == "*" || bare(tag) == want)
 }
 
+/// How a `/raw`-family response may be cached.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Caching {
+    /// The URL is stable per file version: fresh for this long.
+    For(Duration),
+    /// The URL outlives the file's version: revalidated on every load.
+    Revalidate,
+}
+
+/// What a `/raw`-family response carries besides the file: the headers it
+/// is confined with, the page tail, and — for a page whose `chimaera:`
+/// addresses were rewritten — the bytes to serve instead of the file.
+pub(crate) struct Serve {
+    pub(crate) caching: Caching,
+    /// On every status (304 and 416 too).
+    pub(crate) security: Vec<(HeaderName, HeaderValue)>,
+    /// CORS headers and the like: on every status too.
+    pub(crate) extra: Vec<(HeaderName, HeaderValue)>,
+    pub(crate) tail: Option<PageTail>,
+    /// The page as served instead of the file (never in ranges), and a mark
+    /// for its `ETag`: what it was made from besides the file.
+    pub(crate) body: Option<(Vec<u8>, String)>,
+}
+
 /// Stream an opened regular file as a `/raw` response. Caching: a strong
 /// `ETag` (version token + size) and `Last-Modified`, with, for the ticketed
 /// file itself, `Cache-Control: private, max-age=` the ticket's remaining
@@ -5550,32 +5677,68 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
 /// revalidates to a 304 instead of re-downloading over the tunnel. A file
 /// in a report's folder is `private, no-cache`: revalidated every load.
 /// `name` decides the content type, and with `route` the sandbox
-/// ([`raw_security_headers`], on every status). `append` (the pane bridge
-/// on a preview's own page) is streamed after the file: it gets its own
-/// `ETag` and is never served in ranges.
+/// ([`raw_security_headers`], on every status). `tail` (the page API, and
+/// for a framed page the pane bridge, on a preview's own page) is streamed
+/// after the file: it gets its own `ETag` and is never served in ranges.
 async fn serve_raw(
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     meta: &std::fs::Metadata,
     name: &Path,
     headers: &HeaderMap,
     route: RawRoute,
-    append: Option<&'static str>,
+    tail: Option<PageTail>,
 ) -> Response {
-    let total = meta.len();
-    let etag = match append {
-        None => raw_etag(meta),
-        Some(_) => format!(
-            "\"{}-{}-pb{}\"",
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    let caching = match route {
+        RawRoute::File { fresh_for } => Caching::For(fresh_for),
+        RawRoute::Folder => Caching::Revalidate,
+    };
+    let serve = Serve {
+        caching,
+        security: raw_security_headers(&mime, route),
+        extra: Vec::new(),
+        tail,
+        body: None,
+    };
+    serve_file(file, meta, name, headers, serve).await
+}
+
+/// [`serve_raw`] with every choice the caller's: the `/raw` routes, the
+/// plugin web views' `/web`, `/webdata` and `/lib` (`plugins::web`).
+pub(crate) async fn serve_file(
+    mut file: tokio::fs::File,
+    meta: &std::fs::Metadata,
+    name: &Path,
+    headers: &HeaderMap,
+    serve: Serve,
+) -> Response {
+    let Serve {
+        caching,
+        mut security,
+        extra,
+        tail,
+        body,
+    } = serve;
+    security.extend(extra);
+    let total = body.as_ref().map_or(meta.len(), |(b, _)| b.len() as u64);
+    let etag = match (tail, &body) {
+        (None, None) => raw_etag(meta),
+        (tail, body) => format!(
+            "\"{}-{}{}{}\"",
             mtime_token(meta),
             meta.len(),
-            pane_bridge_tag()
+            tail.map(|t| format!("-{}", t.tag())).unwrap_or_default(),
+            body.as_ref()
+                .map(|(_, mark)| format!("-{mark}"))
+                .unwrap_or_default()
         ),
     };
+    let appended: &'static str = tail.map(PageTail::text).unwrap_or("");
+    let whole = !appended.is_empty() || body.is_some();
     let mime = mime_guess::from_path(name).first_or_octet_stream();
-    let security = raw_security_headers(&mime, route);
-    let cache_control = match route {
-        RawRoute::File { fresh_for } => format!("private, max-age={}", fresh_for.as_secs()),
-        RawRoute::Folder => "private, no-cache".to_string(),
+    let cache_control = match caching {
+        Caching::For(fresh_for) => format!("private, max-age={}", fresh_for.as_secs()),
+        Caching::Revalidate => "private, no-cache".to_string(),
     };
     let mut validators: Vec<(HeaderName, HeaderValue)> = vec![
         (header::ETAG, ascii_header(&etag)),
@@ -5596,7 +5759,7 @@ async fn serve_raw(
 
     let range = headers
         .get(header::RANGE)
-        .filter(|_| append.is_none())
+        .filter(|_| !whole)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| parse_byte_range(v, total));
     let (status, span) = match range {
@@ -5618,29 +5781,37 @@ async fn serve_raw(
 
     let (start, end) = span;
     let len = if total == 0 { 0 } else { end - start + 1 };
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    if let Err(err) = file.seek(SeekFrom::Start(start)).await {
-        tracing::warn!(path = %name.display(), %err, "ticketed file read failed");
-        return raw_not_found();
-    }
-
-    // Stream the selected span. The previous `vec![0; len]` loaded an
-    // un-ranged file (or attacker-chosen large range) wholly into daemon RSS.
-    let tail = append.unwrap_or("");
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(
-        file.take(len).chain(tail.as_bytes()),
-    ));
+    let body = match body {
+        Some((bytes, _)) => {
+            let mut bytes = bytes;
+            bytes.extend_from_slice(appended.as_bytes());
+            Body::from(bytes)
+        }
+        None => {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+                tracing::warn!(path = %name.display(), %err, "ticketed file read failed");
+                return raw_not_found();
+            }
+            // Stream the selected span. The previous `vec![0; len]` loaded an
+            // un-ranged file (or attacker-chosen large range) wholly into
+            // daemon RSS.
+            Body::from_stream(tokio_util::io::ReaderStream::new(
+                file.take(len).chain(appended.as_bytes()),
+            ))
+        }
+    };
     let mut response = (
         status,
         [
             (header::CONTENT_TYPE, mime.essence_str().to_string()),
             (
                 header::ACCEPT_RANGES,
-                if append.is_some() { "none" } else { "bytes" }.to_string(),
+                if whole { "none" } else { "bytes" }.to_string(),
             ),
             (
                 header::CONTENT_LENGTH,
-                (len + tail.len() as u64).to_string(),
+                (len + appended.len() as u64).to_string(),
             ),
         ],
         body,

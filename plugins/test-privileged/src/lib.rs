@@ -1,6 +1,7 @@
 //! The privileged fixture: stand-in programs run as jobs, a stand-in tool
-//! the host downloads and sets up, a long agent tool, and `job-finished`,
-//! each reachable from the daemon's tests
+//! the host downloads and sets up, a long agent tool, `job-finished`, and a
+//! data pack read through `tool-read` (`pack_read`, `pack_state`), each
+//! reachable from the daemon's tests
 //! (crates/chimaera-server/src/tests/plugin_jobs.rs). Never shipped.
 //!
 //! What it heard is recorded under the `events` state key (`"finished <id>
@@ -45,16 +46,57 @@ fn start(cx: &Context, spec: Value) -> Result<Option<Value>, String> {
 
 impl Plugin for Fixture {
     fn tools() -> Vec<ToolDef> {
-        vec![ToolDef::new(
-            "build",
-            "Run the fixture's stand-in build and answer with what it printed.",
-            json!({"type": "object", "properties": {"slow": {"type": "boolean"}, "picture": {"type": "boolean"}}}),
-        )]
+        vec![
+            ToolDef::new(
+                "build",
+                "Run the fixture's stand-in build and answer with what it printed.",
+                json!({"type": "object", "properties": {"slow": {"type": "boolean"}, "picture": {"type": "boolean"}}}),
+            ),
+            ToolDef::new(
+                "pack_read",
+                "Read `path` in the data pack `pack` of data tool `tool` (tool-read), from \
+                 `offset` (default 0), at most `cap` bytes (default 1 MiB); answers the bytes as \
+                 text.",
+                json!({"type": "object", "required": ["tool", "pack", "path"], "properties": {
+                    "tool": {"type": "string"}, "pack": {"type": "string"},
+                    "path": {"type": "string"}, "offset": {"type": "number"},
+                    "cap": {"type": "number"}
+                }}),
+            ),
+            ToolDef::new(
+                "pack_state",
+                "What the host says of data tool `tool` (tool-state), as JSON text.",
+                json!({"type": "object", "required": ["tool"], "properties": {
+                    "tool": {"type": "string"}
+                }}),
+            ),
+        ]
     }
 
     fn call_tool(cx: Context, name: &str, args: Value) -> ToolResult {
-        if name != "build" {
-            return ToolResult::error(format!("unknown tool {name}"));
+        let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+        match name {
+            "build" => {}
+            "pack_read" => {
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                let cap = args.get("cap").and_then(Value::as_u64).unwrap_or(1 << 20);
+                let cap = u32::try_from(cap).unwrap_or(u32::MAX);
+                return match platform::tool_read(
+                    &cx,
+                    arg("tool"),
+                    arg("pack"),
+                    arg("path"),
+                    offset,
+                    cap,
+                ) {
+                    Ok(bytes) => ToolResult::text(String::from_utf8_lossy(&bytes)),
+                    Err(e) => ToolResult::error(e),
+                };
+            }
+            "pack_state" => {
+                return ToolResult::text(platform::tool_state(&cx, arg("tool")).to_string());
+            }
+            other => return ToolResult::error(format!("unknown tool {other}")),
         }
         // A picture in the answer (the host turns the line into an image).
         if args.get("picture").and_then(Value::as_bool) == Some(true) {

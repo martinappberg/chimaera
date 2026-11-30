@@ -1,41 +1,45 @@
 <script lang="ts">
   /**
-   * The Plugins segment of the Extensions tab: the chimaera plugins as cards
-   * (PluginCard.svelte — one primary control each, everything secondary in
-   * its "…" menu), a small form that previews or installs a plugin from a
-   * repository (the preview is a PluginCard of its own under the form),
-   * then the agent plugins, as each agent CLI reports them. Agent state is
-   * read from the agents, never guessed; versions, sources and verification
-   * from the daemon.
+   * The Plugins segment of the Extensions tab: the chimaera plugins as
+   * compact cards under quiet category labels (PluginCard.svelte — one
+   * control each, details on a click, everything secondary in its "…"
+   * menu), one quiet "Add from GitHub…" row that looks a repository's
+   * release up and shows it as a preview card (its own Install installs
+   * it), then the agent plugins as each agent CLI reports them, one folded
+   * group per agent installed here. Agent state is read from the agents,
+   * never guessed; versions, sources and verification from the daemon.
    */
   import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import { formatTokenCount } from "../shared/format";
   import { pageVisible } from "../shared/visibility";
-  import { knowledge } from "../workspace/knowledge";
   import { installedOutcome, type Outcome } from "./installCopy";
   import AgentExtensionControls from "./AgentExtensionControls.svelte";
+  import NoticeMark from "./NoticeMark.svelte";
   import PluginCard from "./PluginCard.svelte";
   import { groupByCategory } from "./categories";
-  import TrustDialog from "./TrustDialog.svelte";
-  import type { AgentsState } from "./requirementsModel";
+  import { markFreshInstall } from "./setupPanel";
+  import { agentProblem, showsAgentGroup, type AgentsState } from "./requirementsModel";
+  import { cleanVersion } from "./connections";
   import {
     agentName,
+    isMissingRoute,
+    pluginPolicy,
+    type AgentHook,
+    type AgentPlugin,
+    type AgentPlugins,
+    type AgentPluginsEntry,
+    type PluginChange,
+    type PluginDetails,
+    type WorkspacePlugin,
+  } from "./store";
+  import {
     agentExtensionAction,
     changeWorkbenchPlugin,
     checkedAt,
     installWorkbenchPlugin,
-    isMissingRoute,
-    pluginPolicy,
     previewPlugin,
-    TrustNeeded,
-    type AgentHook,
-    type AgentPlugin,
-    type AgentPlugins,
-    type PluginChange,
-    type PluginDetails,
-    type TrustAsk,
-    type WorkspacePlugin,
-  } from "./store";
+    switchOnAfterInstall,
+  } from "./pluginActions";
 
   interface Props {
     /** null while the first list is on its way. */
@@ -65,9 +69,6 @@
   /** The list under its categories (Writing, Presentations, …). */
   const groups = $derived(groupByCategory(plugins));
 
-  const k = $derived($knowledge);
-  const counts = $derived(k !== null && k.provider !== null ? k.counts : null);
-  const anyInstalled = $derived(plugins.some((p) => p.installed));
 
   // The "checked 2 hours ago" lines age while someone can see them: one
   // tick a minute, only while shown and only once something was checked.
@@ -105,74 +106,37 @@
     }
   }
 
-  // --- install from a repository -----------------------------------------------
+  // --- add from GitHub: look the release up, install from its preview ----------
 
-  let repo = $state("");
   let adding = $state(false);
+  let field = $state<HTMLInputElement | null>(null);
+  let repo = $state("");
   let looking = $state(false);
   let added = $state<(Outcome & { error: boolean }) | null>(null);
-  /** The repository last previewed (as typed) and what its release says. */
+  /** The repository last looked up (as typed) and what its release says. */
   let previewed = $state<{ github: string; plugin: PluginDetails } | null>(null);
-  const formBusy = $derived(adding || looking);
   /** This host's policy: an admin's file or the Unverified Plugins setting
    *  may allow only verified plugins (the form says so up front). */
   const policy = $derived($pluginPolicy);
 
-  /** The trust prompt an install from the form was answered with. */
-  let asking = $state<{ github: string; ask: TrustAsk } | null>(null);
-  let askBusy = $state(false);
-  let askError = $state<string | null>(null);
+  // A success clears itself: the new card in the list is the answer. A
+  // refusal stays until the next attempt.
+  $effect(() => {
+    if (added === null || added.error) return;
+    const t = setTimeout(() => (added = null), 4000);
+    return () => clearTimeout(t);
+  });
 
-  async function addFromRepository(): Promise<void> {
-    const github = repo.trim();
-    if (github === "" || formBusy) return;
+  function openForm(): void {
     adding = true;
-    added = null;
-    try {
-      const res = await installWorkbenchPlugin(github);
-      added = { ...installedOutcome(res, res.id), error: false };
-      repo = "";
-      previewed = null;
-    } catch (e) {
-      if (e instanceof TrustNeeded) {
-        askError = null;
-        asking = { github, ask: e.ask };
-      } else {
-        added = {
-          text: isMissingRoute(e) ? "this daemon can't install plugins yet — update chimaera" : e instanceof Error ? e.message : String(e),
-          error: true,
-        };
-      }
-    } finally {
-      adding = false;
-    }
+    queueMicrotask(() => field?.focus());
   }
 
-  /** Trust and install: the same install, with the digest shown. */
-  async function trustAndInstall(): Promise<void> {
-    if (asking === null || askBusy) return;
-    const { github, ask } = asking;
-    askBusy = true;
-    askError = null;
-    try {
-      const res = await installWorkbenchPlugin(github, undefined, ask.caps);
-      added = { ...installedOutcome(res, res.id), error: false };
-      asking = null;
-      if (repo.trim() === github) repo = "";
-      previewed = null;
-    } catch (e) {
-      if (e instanceof TrustNeeded) asking = { github, ask: e.ask };
-      askError = e instanceof Error ? e.message : String(e);
-    } finally {
-      askBusy = false;
-    }
-  }
-
-  /** Preview: what the repository's release says, in a card under the form;
-   *  nothing is installed. A refusal is the outcome line, as for Install. */
-  async function previewRepository(): Promise<void> {
+  /** Look up: what the repository's release says, as a card under the
+   *  field; nothing is installed. A refusal is the outcome line. */
+  async function lookUp(): Promise<void> {
     const github = repo.trim();
-    if (github === "" || formBusy) return;
+    if (github === "" || looking) return;
     looking = true;
     added = null;
     try {
@@ -180,7 +144,7 @@
     } catch (e) {
       previewed = null;
       added = {
-        text: isMissingRoute(e) ? "this daemon can't preview plugins yet — update chimaera" : e instanceof Error ? e.message : String(e),
+        text: isMissingRoute(e) ? "this daemon can't look plugins up yet — update chimaera" : e instanceof Error ? e.message : String(e),
         error: true,
       };
     } finally {
@@ -188,16 +152,29 @@
     }
   }
 
-  /** The preview's own Install: the repository it previewed. Done, the
-   *  preview gives way to the new card and the outcome line; a refusal
-   *  stays on the preview (the card shows it). */
+  /** The preview's own Install: the repository it previewed, then — as the
+   *  list's Install does — on in this workspace when nothing needs the user
+   *  first. Done, the preview gives way to the new card; a refusal stays on
+   *  the preview (the card shows it, a trust question as its prompt). */
   async function installPreviewed(trust?: string): Promise<PluginChange> {
     if (previewed === null) throw new Error("nothing previewed");
     const github = previewed.github;
     const res = await installWorkbenchPlugin(github, undefined, trust);
     added = { ...installedOutcome(res, res.id), error: false };
+    // Its card in the list opens the setup panel, as an Install there does.
+    markFreshInstall(res.id);
     previewed = null;
-    if (repo.trim() === github) repo = "";
+    if (repo.trim() === github) {
+      repo = "";
+      adding = false;
+    }
+    if (wsId !== null) {
+      try {
+        await switchOnAfterInstall(res.id);
+      } catch (e) {
+        added = { text: e instanceof Error ? e.message : String(e), error: true };
+      }
+    }
     return res;
   }
 
@@ -207,9 +184,13 @@
     if (!wsId || actionBusy) return;
     actionBusy = `${agent}:${target}`;
     actionError = null;
-    try { onOpenSession(await agentExtensionAction(wsId, agent, action, target)); }
-    catch (e) { actionError = e instanceof Error ? e.message : String(e); }
-    finally { actionBusy = null; }
+    try {
+      onOpenSession(await agentExtensionAction(wsId, agent, action, target));
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      actionBusy = null;
+    }
   }
 
   // --- agent plugins ------------------------------------------------------------
@@ -231,35 +212,41 @@
     );
   }
 
-  /** "2.1.283 (Claude Code)" · "codex-cli 0.157.1" → the version itself. */
-  function agentVersion(v: string): string {
-    return v.match(/\d+\.\d+\.\d+[\w.+-]*/)?.[0] ?? v;
-  }
-
-  function fmtTokens(n: number): string {
-    return `~${formatTokenCount(n)}`;
-  }
-
-  /** "4 skills · 2 hooks · ~1.2k tokens in every session". */
-  function metaLine(pl: AgentPlugin): string {
-    const parts: string[] = [];
+  /** A row's tooltip: everything the row itself leaves out — its id,
+   *  scope, origin, and what it brings ("4 skills · 2 hooks · ~1.2k
+   *  tokens in every session"). */
+  function rowTitle(pl: AgentPlugin): string {
+    const parts: string[] = [pl.id];
+    if (pl.scope) parts.push(`${pl.scope} scope`);
+    if (pl.origin) parts.push(pl.origin);
     if (pl.skills_n !== undefined && pl.skills_n > 0) parts.push(`${pl.skills_n} skill${pl.skills_n === 1 ? "" : "s"}`);
     if (pl.has_hooks && pl.hooks_n === undefined) parts.push("hooks");
     if (pl.hooks_n !== undefined && pl.hooks_n > 0) parts.push(`${pl.hooks_n} hook${pl.hooks_n === 1 ? "" : "s"}`);
     if (pl.always_on_tokens !== undefined && pl.always_on_tokens > 0) {
-      parts.push(`${fmtTokens(pl.always_on_tokens)} tokens in every session`);
+      parts.push(`~${formatTokenCount(pl.always_on_tokens)} tokens in every session`);
     }
     return parts.join(" · ");
   }
+
+  /** The agents worth a group (`showsAgentGroup`): installed here, with
+   *  something to list or manage — never one that isn't on this host. */
+  const shownAgents = $derived((agentPlugins?.agents ?? []).filter(showsAgentGroup));
+
+  /** A group opens by itself when something in it needs the user. */
+  function needsUser(a: AgentPluginsEntry): boolean {
+    return agentProblem(a) !== null || a.plugins.some((pl) => waitingHooks(a.hooks, pl) > 0);
+  }
+
+  /** The groups the user opened or closed, by agent (this view's life). */
+  let toggled = $state<Record<string, boolean>>({});
+  const isOpen = (a: AgentPluginsEntry): boolean => toggled[a.agent] ?? needsUser(a);
 </script>
 
-<section class="sec" aria-labelledby="wb-title">
-  <h2 id="wb-title" class="lbl">Chimaera plugins</h2>
-
+<section class="sec" aria-label="Chimaera plugins">
   {#if loaded === null}
     <p class="empty">looking for plugins…</p>
   {:else if plugins.length === 0}
-    <p class="empty">No plugins on this host yet — install one from a repository below.</p>
+    <p class="empty">No plugins on this host yet.</p>
   {/if}
 
   {#each groups as g (g.id)}
@@ -271,7 +258,6 @@
           {agentPlugins}
           {agentState}
           {agentError}
-          {counts}
           {wsId}
           {now}
           {onAttach}
@@ -287,42 +273,55 @@
     </div>
   {/each}
 
-  {#if plugins.length > 0 && !anyInstalled}
-    <p class="empty">Nothing installed yet — pick one above.</p>
-  {/if}
-
-  <form
-    class="add"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void addFromRepository();
-    }}
-  >
-    <label class="addlabel" for="wb-add-repo">Install from a repository</label>
-    <div class="field">
-      <input
-        id="wb-add-repo"
-        type="text"
-        placeholder="owner/repo"
-        spellcheck="false"
-        autocomplete="off"
-        autocapitalize="off"
-        aria-describedby="wb-add-help"
-        readonly={formBusy}
-        bind:value={repo}
-      />
-      <button type="button" class="opt" disabled={repo.trim() === "" || formBusy} onclick={() => void previewRepository()}>
-        {looking ? "Looking…" : "Preview"}
-      </button>
-      <button type="submit" class="opt primary" disabled={repo.trim() === "" || formBusy}>
-        {adding ? "Installing…" : "Install"}
-      </button>
-    </div>
-    <p id="wb-add-help" class="help">
-      The latest release of a plugin's GitHub repository: Preview shows what it adds and what it can do, Install puts it
-      on this host. One the Chimaera maintainers haven't verified asks for your trust first. It does nothing until you
-      switch it on in a workspace.
-    </p>
+  <div class="add">
+    {#if !adding}
+      <button class="addbtn" onclick={openForm}>Add from GitHub…</button>
+    {:else}
+      <form
+        class="field"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void lookUp();
+        }}
+      >
+        <input
+          bind:this={field}
+          type="text"
+          aria-label="A plugin's GitHub repository"
+          placeholder="owner/repo"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          readonly={looking}
+          bind:value={repo}
+          onkeydown={(e) => {
+            if (e.key === "Escape" && !looking) {
+              e.stopPropagation();
+              adding = false;
+              repo = "";
+            }
+          }}
+        />
+        <button type="submit" class="opt" disabled={repo.trim() === "" || looking}>
+          {looking ? "Looking…" : "Look up"}
+        </button>
+        <button
+          type="button"
+          class="more"
+          aria-label="Close"
+          title="Close"
+          disabled={looking}
+          onclick={() => {
+            adding = false;
+            repo = "";
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </button>
+      </form>
+    {/if}
     {#if policy !== null && policy.error !== null}
       <p class="help warn" role="note">
         This host's plugin policy couldn't be read, so only verified plugins that run no programs are allowed. Ask
@@ -338,7 +337,7 @@
     {#if added !== null}
       <p class="outcome" class:err={added.error} role={added.error ? "alert" : "status"}>{added.text}</p>
     {/if}
-  </form>
+  </div>
 
   {#if previewed !== null}
     {@const pv = previewed}
@@ -348,7 +347,6 @@
         {agentPlugins}
         {agentState}
         {agentError}
-        {counts}
         {wsId}
         {now}
         {onAttach}
@@ -359,19 +357,6 @@
     {/key}
   {/if}
 </section>
-
-{#if asking !== null}
-  <TrustDialog
-    ask={asking.ask}
-    mode="install"
-    busy={askBusy}
-    error={askError}
-    onConfirm={() => void trustAndInstall()}
-    onCancel={() => {
-      if (!askBusy) asking = null;
-    }}
-  />
-{/if}
 
 {#if removing !== null}
   <ConfirmDialog
@@ -387,115 +372,138 @@
   />
 {/if}
 
-<section class="sec" aria-labelledby="ag-title">
-  <h2 id="ag-title" class="lbl">Agent plugins</h2>
-  {#if actionError}<p class="err" role="alert">{actionError}</p>{/if}
-  {#if agentState === "unavailable"}
-    <p class="empty">This daemon can't ask the agents about their plugins yet — update chimaera.</p>
-  {:else if agentState === "error" && agentPlugins === null}
-    <p class="empty">
-      <span class="err">Couldn't ask the agents: {agentError}</span>
-      <button class="link" onclick={onRefresh}>Try again</button>
-    </p>
-  {:else if agentPlugins === null}
-    <p class="empty">Asking your agents…</p>
-  {:else}
-    <div class="agents">
-      {#each agentPlugins.agents as a (a.agent)}
-        <div class="agroup">
-          <div class="ghead">
-            <span class="gname">{agentName(a.agent)}</span>
-            {#if a.version}<span class="gver" title={a.version}>{agentVersion(a.version)}</span>{/if}
-            {#if a.available && !a.error && a.plugins.length > 0}
-              <span class="gcount">{a.plugins.length} plugin{a.plugins.length === 1 ? "" : "s"}</span>
+{#if agentState === "unavailable" || agentState === "error" || agentPlugins === null || shownAgents.length > 0}
+  <section class="sec" aria-labelledby="ag-title">
+    <h2 id="ag-title" class="lbl">Agent plugins</h2>
+    {#if actionError}<p class="empty err" role="alert">{actionError}</p>{/if}
+    {#if agentState === "unavailable"}
+      <p class="empty">This daemon can't ask the agents about their plugins yet — update chimaera.</p>
+    {:else if agentState === "error" && agentPlugins === null}
+      <p class="empty">
+        <span class="err">Couldn't ask the agents: {agentError}</span>
+        <button class="link" onclick={onRefresh}>Try again</button>
+      </p>
+    {:else if agentPlugins === null}
+      <p class="empty">Asking your agents…</p>
+    {:else}
+      <div class="agents">
+        {#each shownAgents as a (a.agent)}
+          {@const opened = isOpen(a)}
+          {@const problem = agentProblem(a)}
+          <div class="agroup">
+            {#if a.pending}
+              <div class="ghead asking" role="status">
+                <span class="gname">{agentName(a.agent)}</span>
+                <span class="gcount">asking…</span>
+              </div>
+            {:else}
+            <div class="ghrow">
+            <button
+              class="ghead"
+              aria-expanded={opened}
+              aria-controls="ag-{a.agent}"
+              onclick={() => (toggled = { ...toggled, [a.agent]: !opened })}
+            >
+              <span class="gname">{agentName(a.agent)}</span>
+              {#if a.version}<span class="gver" title={a.version}>{cleanVersion(a.version)}</span>{/if}
+              <span class="gcount" class:err={problem !== null} class:warn={problem === null && needsUser(a)}>
+                {#if problem !== null}couldn't ask{:else}{a.plugins.length} plugin{a.plugins.length === 1 ? "" : "s"}{/if}
+              </span>
+              <svg class="chev" class:up={opened} viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            {#if a.notice}<span class="ghmark"><NoticeMark notice={a.notice} /></span>{/if}
+            </div>
+            {#if opened}
+              <div class="gbody" id="ag-{a.agent}">
+                {#if a.available && wsId && a.actions?.includes("manage_plugins")}
+                  <div class="gline">
+                    <AgentExtensionControls agent={a.agent} {wsId} {onOpenSession} canInstall={a.actions?.includes("install_plugin") ?? false} />
+                  </div>
+                {/if}
+                {#if problem !== null}
+                  <p class="gline err">{problem} <button class="link" onclick={onRefresh}>Check again</button></p>
+                {:else if a.plugins.length === 0}
+                  <p class="gline">No plugins</p>
+                {:else}
+                  <ul class="plist">
+                    <!-- The agent lists one row per installation: the same id can come
+                         back at user and project scope, so the id alone isn't a key. -->
+                    {#each a.plugins as pl, i (`${i}:${pl.id}`)}
+                      {@const waiting = waitingHooks(a.hooks, pl)}
+                      {@const wb = waiting > 0 ? wantedBy(a.agent, pl.id) : undefined}
+                      <li class="prow" title={rowTitle(pl)}>
+                        <span class="pname">{pl.id.split("@")[0]}</span>
+                        {#if pl.version && pl.version !== "unknown"}<span class="pver">{pl.version}</span>{/if}
+                        <span class="pstate">
+                          {#if waiting > 0}
+                            <span class="warn">{waiting} hook{waiting === 1 ? "" : "s"} not trusted</span>
+                            {#if wb !== undefined}
+                              <button class="opt small" title="See exactly what {a.agent} will run, then trust it" onclick={() => onAttach(wb.id)}
+                                >Review</button
+                              >
+                            {:else}
+                              <span class="quiet">trust them in codex's /hooks</span>
+                            {/if}
+                          {/if}
+                          <span class="on" class:off={pl.enabled === false}
+                            >{pl.enabled === null ? "installed" : pl.enabled ? "enabled" : "disabled"}</span
+                          >
+                          {#if pl.enabled !== true && pl.actions?.includes("enable_plugin")}
+                            <button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "enable_plugin", pl.id)}
+                              >Enable</button
+                            >
+                          {/if}
+                          {#if pl.enabled !== false && pl.actions?.includes("disable_plugin")}
+                            <button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "disable_plugin", pl.id)}
+                              >Disable</button
+                            >
+                          {/if}
+                          {#if pl.actions?.includes("update_plugin")}
+                            <button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "update_plugin", pl.id)}
+                              >Update</button
+                            >
+                          {/if}
+                        </span>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
             {/if}
           </div>
-          {#if a.available && wsId && a.actions?.includes("manage_plugins")}
-            <AgentExtensionControls agent={a.agent} {wsId} {onOpenSession} canInstall={a.actions?.includes("install_plugin") ?? false} />
-          {/if}
-          {#if a.notice}<p class="gline">{a.notice}</p>{/if}
-          {#if a.error}
-            <p class="gline err">{a.error}</p>
-          {:else if !a.available}
-            <p class="gline">{agentName(a.agent)} isn't installed on this host</p>
-          {:else if a.plugins.length === 0 && (a.actions?.length ?? 1) > 0}
-            <!-- An agent with no plugin actions at all (Cursor) said why in
-                 its notice; every other agent's empty list is news. -->
-            <p class="gline">No plugins reported for {agentName(a.agent)}</p>
-          {:else}
-            <ul class="plist">
-              <!-- The agent lists one row per installation: the same id can come
-                   back at user and project scope, so the id alone isn't a key. -->
-              {#each a.plugins as pl, i (`${i}:${pl.id}`)}
-                {@const waiting = waitingHooks(a.hooks, pl)}
-                {@const meta = metaLine(pl)}
-                {@const wb = waiting > 0 ? wantedBy(a.agent, pl.id) : undefined}
-                <li class="prow">
-                  <div class="pmain">
-                    <span class="pname" title={pl.id}>{pl.id.split("@")[0]}</span>
-                    <span class="pver">{[pl.version, pl.scope, pl.origin].filter(Boolean).join(" · ")}</span>
-                  </div>
-                  <div class="pmeta">
-                    {#if waiting > 0}
-                      <span class="warn">{waiting} hook{waiting === 1 ? "" : "s"} not trusted</span>
-                      {#if wb !== undefined}
-                        <button class="opt small" title="See exactly what {a.agent} will run, then trust it" onclick={() => onAttach(wb.id)}
-                          >Review</button
-                        >
-                      {:else}
-                        <span>— trust them in codex's /hooks</span>
-                      {/if}
-                    {:else}
-                      {meta}
-                    {/if}
-                  </div>
-                  <div class="pstate">
-                    <span class:off={pl.enabled === false}>{pl.enabled === null ? "installed" : pl.enabled ? "enabled" : "disabled"}</span>
-                    {#if pl.enabled !== true && pl.actions?.includes("enable_plugin")}
-                      <button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "enable_plugin", pl.id)}>Enable</button>
-                    {/if}
-                    {#if pl.enabled !== false && pl.actions?.includes("disable_plugin")}
-                      <button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "disable_plugin", pl.id)}>Disable</button>
-                    {/if}
-                    {#if pl.actions?.includes("update_plugin")}<button class="opt small" disabled={actionBusy !== null} onclick={() => void changeAgentPlugin(a.agent, "update_plugin", pl.id)}>Update</button>{/if}
-                  </div>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </div>
-      {/each}
-    </div>
-  {/if}
-</section>
+        {/each}
+      </div>
+    {/if}
+  </section>
+{/if}
 
 <style>
   .sec {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
   }
   .group {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
   }
   .group + .group {
-    margin-top: 6px;
+    margin-top: 10px;
   }
-  .cat {
-    margin: 0;
-    font-size: var(--text-sm);
+  /* The category: a quiet label, in its own case. */
+  .cat,
+  .lbl {
+    margin: 0 0 0 2px;
+    font-size: var(--text-xs);
     font-weight: 600;
-    color: var(--fg);
+    color: var(--muted);
   }
   .lbl {
-    margin: 0;
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-    font-weight: 600;
+    margin-top: 14px;
   }
   .empty {
     margin: 0;
@@ -515,7 +523,7 @@
     background: none;
     padding: 0;
     font: inherit;
-    color: var(--accent);
+    color: var(--accent-text);
     cursor: pointer;
     border-radius: 3px;
   }
@@ -526,29 +534,57 @@
     font-size: var(--text-xs);
     padding: 2px 10px;
   }
+  .more {
+    appearance: none;
+    border: 1px solid transparent;
+    background: none;
+    color: var(--muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+  .more:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--row-hover);
+  }
 
-  /* --- install from a repository: a small form ------------------------------ */
+  /* --- add from GitHub: one quiet row ---------------------------------------- */
   .add {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-top: 4px;
-    padding: 16px 20px;
-    border: 1px solid var(--edge);
-    border-radius: 12px;
+    gap: 6px;
+    margin-top: 6px;
   }
   .add p {
     margin: 0;
   }
-  .addlabel {
-    font-size: var(--text-md);
-    font-weight: 600;
-    color: var(--fg);
+  .addbtn {
+    align-self: flex-start;
+    appearance: none;
+    border: none;
+    background: none;
+    padding: 4px 2px;
+    font: inherit;
+    font-size: var(--text-sm);
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 4px;
+    min-height: 28px;
+  }
+  .addbtn:hover {
+    color: var(--accent-text);
   }
   .field {
     display: flex;
+    align-items: center;
     gap: 8px;
     max-width: 440px;
+    min-height: 28px;
   }
   /* The field and its button share height and radius, like Settings' inputs. */
   .field input {
@@ -561,7 +597,7 @@
     background: var(--bg);
     border: 1px solid var(--edge);
     border-radius: 7px;
-    padding: 5px 10px;
+    padding: 4px 10px;
   }
   .field input:focus {
     outline: 2px solid var(--focus-ring);
@@ -573,12 +609,11 @@
   .field .opt {
     flex: none;
     border-radius: 7px;
-    padding: 5px 14px;
+    padding: 4px 14px;
   }
   .help {
     font-size: var(--text-xs);
     line-height: 1.5;
-    color: var(--muted);
     max-width: 70ch;
   }
   .help.warn {
@@ -586,7 +621,7 @@
   }
   /* A refusal can carry a URL: break it rather than widen the page. */
   .outcome {
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     line-height: 1.45;
     color: var(--muted);
     overflow-wrap: anywhere;
@@ -595,11 +630,11 @@
     color: var(--err);
   }
 
-  /* --- agent plugins: one quiet group per agent, rows aligned in columns -- */
+  /* --- agent plugins: one folded group per agent ------------------------------ */
   .agents {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
   }
   .agroup {
     border: 1px solid var(--edge);
@@ -607,15 +642,43 @@
     background: var(--overlay-bg);
     overflow: hidden;
   }
+  /* The header button and, when the agent sent one, its notice's mark. */
+  .ghrow {
+    display: flex;
+    align-items: center;
+  }
+  .ghmark {
+    flex: none;
+    display: inline-flex;
+    padding-right: 12px;
+  }
   .ghead {
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    width: 100%;
     display: flex;
     align-items: baseline;
     gap: 8px;
-    padding: 11px 16px;
-    border-bottom: 1px solid var(--edge);
+    padding: 10px 16px;
+    border: none;
+    background: none;
+    font: inherit;
+    color: var(--fg);
+    text-align: left;
+    cursor: pointer;
+  }
+  .ghead.asking {
+    cursor: default;
+    opacity: 0.7;
+  }
+  .ghead:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -3px;
+    border-radius: 11px;
   }
   .gname {
-    font-family: var(--mono);
+    font-family: var(--name-font);
     font-size: var(--text-md);
     font-weight: 600;
   }
@@ -629,43 +692,68 @@
     font-size: var(--text-xs);
     color: var(--muted);
   }
+  .gcount.err {
+    color: var(--err);
+  }
+  .gcount.warn {
+    color: var(--warn);
+  }
+  .chev {
+    align-self: center;
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  .ghead:hover .chev {
+    color: var(--fg);
+  }
+  .chev.up {
+    transform: rotate(180deg);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chev {
+      transition: none;
+    }
+  }
+  .gbody {
+    border-top: 1px solid var(--edge);
+  }
   .gline {
     margin: 0;
-    padding: 12px 16px;
+    padding: 2px 16px;
     font-size: var(--text-sm);
     color: var(--muted);
+  }
+  p.gline {
+    padding: 10px 16px;
   }
   .gline.err {
     color: var(--err);
     overflow-wrap: anywhere;
+  }
+  .gline + .plist {
+    border-top: 1px solid var(--edge);
   }
   .plist {
     list-style: none;
     margin: 0;
     padding: 0;
   }
-  /* Name + version · scope | what it brings | enabled — the same columns in
-     every row, so the list reads down. */
+  /* Name · version · state and actions, one line per plugin; the rest is
+     the row's tooltip. */
   .prow {
-    display: grid;
-    grid-template-columns: minmax(0, 260px) minmax(0, 1fr) auto;
-    align-items: baseline;
-    column-gap: 18px;
-    row-gap: 2px;
-    padding: 9px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-height: 36px;
+    padding: 4px 16px;
     font-size: var(--text-sm);
   }
   .prow + .prow {
     border-top: 1px solid var(--edge);
   }
-  .pmain {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    min-width: 0;
-  }
   .pname {
-    font-family: var(--mono);
+    font-family: var(--name-font);
     font-weight: 600;
     min-width: 0;
     overflow: hidden;
@@ -679,36 +767,19 @@
     white-space: nowrap;
   }
   .pstate {
-    font-size: var(--text-xs);
-    color: var(--accent);
-  }
-  .pstate .off {
-    color: var(--muted);
-  }
-  .pmeta {
+    margin-left: auto;
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
+    align-items: center;
+    justify-content: flex-end;
     gap: 4px 10px;
     font-size: var(--text-xs);
-    color: var(--muted);
-    min-width: 0;
   }
-
-  @container (max-width: 600px) {
-    .add {
-      padding: 14px 16px;
-    }
-    /* Narrow: name and state on the first line, the rest under the name. */
-    .prow {
-      grid-template-columns: minmax(0, 1fr) auto;
-    }
-    .pmeta {
-      grid-column: 1;
-      grid-row: 2;
-    }
-    .pmeta:empty {
-      display: none;
-    }
+  .pstate .on {
+    color: var(--accent-text);
+  }
+  .pstate .off,
+  .pstate .quiet {
+    color: var(--muted);
   }
 </style>

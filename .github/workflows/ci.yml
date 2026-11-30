@@ -34,6 +34,7 @@ jobs:
     # A failed asset build must fail the required `ui` check, not skip it.
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Require successful UI build
         env:
@@ -56,6 +57,7 @@ jobs:
   # the required `ui` check and the full main CI run still gate shipping.
   ui-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -80,6 +82,7 @@ jobs:
   # preinstalled on ubuntu-24.04.
   scripts:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -101,6 +104,7 @@ jobs:
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
@@ -110,6 +114,7 @@ jobs:
   rust:
     needs: ui-build
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -144,6 +149,16 @@ jobs:
       - run: cargo test --workspace
         env:
           CHIMAERA_WIRE_FIXTURES: check
+      # The plugin-lock decision end to end: the chimaera CLI this commit
+      # builds reads the manifests, plugin-lock.mjs decides on its answer
+      # (the node job runs the rest of that suite without a binary).
+      - run: cargo build --locked -p chimaera
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: node --test --test-name-pattern "real CLI" .github/scripts/plugin-lock.test.mjs
+        env:
+          CHIMAERA_BIN: ${{ github.workspace }}/target/debug/chimaera
       - run: cargo test --manifest-path plugins/Cargo.toml
 
   # The native Windows daemon: the compile/lint/test gate for every
@@ -217,6 +232,7 @@ jobs:
   musl:
     needs: ui-build
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     # This gate proves the static cross-build compiles and links; the binaries
     # users get are built by release.yml. So it skips the `release` profile's
     # fat LTO and single codegen unit, whose whole-program link dominates the

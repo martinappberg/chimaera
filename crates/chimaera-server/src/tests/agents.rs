@@ -516,7 +516,8 @@ async fn create_agent_spawns_command_with_generated_settings() {
     let id = session["id"].as_str().unwrap().to_string();
 
     // The generated settings file wires every hook to this daemon+session.
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{id}-settings.json"));
     let settings: serde_json::Value =
@@ -1088,7 +1089,8 @@ async fn claude_theme_fills_gap_in_generated_settings() {
 
     let generated_settings = |session: &serde_json::Value| -> serde_json::Value {
         let id = session["id"].as_str().unwrap();
-        let path = chimaera_core::runtime_dir()
+        let path = state
+            .runtime_dir()
             .join("agents")
             .join(format!("{id}-settings.json"));
         let value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1217,7 +1219,7 @@ async fn agents_rows_flag_managed_installs() {
     assert_eq!(codex["sign_in"]["how"], "browser");
     assert_eq!(codex["sign_in"]["command"], "codex login --device-auth");
     assert_eq!(row("agy")["sign_in"]["how"], "browser");
-    assert_eq!(row("agy")["sign_in"]["accepts_code"], false);
+    assert_eq!(row("agy")["sign_in"]["accepts_code"], true);
     assert!(row("agy")["signed_in"].is_null());
     assert_eq!(row("cursor")["sign_in"]["command"], "cursor-agent login");
 }
@@ -1896,10 +1898,162 @@ async fn create_codex_agent_is_plain_tui_with_agent_kind() {
     assert_eq!(session["display_name"], "codex");
     // No hook settings file was generated (hooks are claude-only).
     let id = session["id"].as_str().unwrap();
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{id}-settings.json"));
     assert!(!settings_path.exists(), "codex must not get hook settings");
+}
+
+/// An Antigravity terminal resumes by id (`--conversation`) and carries its
+/// session settings; its statusLine names the conversation, and once it has
+/// one, and chat runs `agy acp` (from AGY_CLI_CHAT_MIN), the row offers the
+/// switch to chat. The fake agy records its argv.
+#[cfg(unix)] // a sh stand-in for agy
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_terminal_resumes_by_id_and_switches_once_its_conversation_is_known() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = test_state();
+    let dir = test_dir("agy-terminal-resume");
+    let argv_file = dir.join("argv.txt");
+    let fake = dir.join("agy");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 600\n",
+            argv_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    preset_agent(
+        &state,
+        agents::AgentKind::Antigravity,
+        Ok(fake.clone()),
+        Some("1.5.18"),
+    );
+    let (_, ws) = request(
+        &state,
+        Method::POST,
+        "/api/v1/workspaces",
+        Some(serde_json::json!({"root": dir.to_string_lossy()})),
+    )
+    .await;
+    let argv_of = || async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(argv) = std::fs::read_to_string(&argv_file) {
+                let _ = std::fs::remove_file(&argv_file);
+                break argv.lines().map(str::to_string).collect::<Vec<_>>();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "agy never started");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+
+    let (status, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws["id"], "kind": "agent", "agent": "agy",
+            "resume": "conv-1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let id = session["id"].as_str().unwrap().to_string();
+    let argv = argv_of().await;
+    let settings = agents::settings_path(&state.runtime_dir(), &id);
+    assert_eq!(
+        argv,
+        [
+            "--settings".to_string(),
+            settings.to_string_lossy().into_owned(),
+            "--conversation".into(),
+            "conv-1".into(),
+        ]
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(written["statusLine"]["stack_with_default"], true);
+    // Resumed: the id is known, and `agy acp` serves chat at 1.5.18.
+    assert_eq!(session_entry(&state, &id).await["view_switchable"], true);
+
+    // A fresh terminal: no id until its statusLine names one.
+    let (_, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws["id"], "kind": "agent", "agent": "agy"})),
+    )
+    .await;
+    let fresh = session["id"].as_str().unwrap().to_string();
+    assert!(!argv_of().await.iter().any(|a| a == "--conversation"));
+    assert_eq!(
+        session_entry(&state, &fresh).await["view_switchable"],
+        false
+    );
+    let key = crate::lock(&state.agents)[&fresh].key.clone();
+    let statusline = |conversation: &str| {
+        serde_json::json!({
+            "conversation_id": conversation,
+            "transcript_path": "/h/.gemini/antigravity/brain/.system_generated/logs/transcript.jsonl",
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 3},
+        })
+    };
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{fresh}?key={key}&event=statusline"),
+        Some(statusline("")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        session_entry(&state, &fresh).await["view_switchable"],
+        false
+    );
+    request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/agent-events/{fresh}?key={key}&event=statusline"),
+        Some(statusline("conv-2")),
+    )
+    .await;
+    let row = session_entry(&state, &fresh).await;
+    assert_eq!(row["view_switchable"], true);
+    assert_eq!(row["usage"]["context_pct"], 3);
+    let record = crate::lock(&state.agents)[&fresh].clone();
+    assert_eq!(record.resume_id().as_deref(), Some("conv-2"));
+    // agy's transcript_path is not a per-conversation file: never recorded.
+    assert_eq!(record.transcript_path, None);
+
+    // Below AGY_CLI_CHAT_MIN chat runs the standalone server, which keeps
+    // its own store: no switch, id or not.
+    preset_agent(
+        &state,
+        agents::AgentKind::Antigravity,
+        Ok(fake.clone()),
+        Some("1.5.12"),
+    );
+    let (_, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws["id"], "kind": "agent", "agent": "agy",
+            "resume": "conv-3",
+        })),
+    )
+    .await;
+    let old = session["id"].as_str().unwrap().to_string();
+    argv_of().await;
+    assert_eq!(session_entry(&state, &old).await["view_switchable"], false);
+    for id in [id, fresh, old] {
+        let _ = state.sessions.kill(&id);
+    }
 }
 
 #[tokio::test]
@@ -2016,7 +2170,8 @@ async fn create_agent_validates_agent_model_and_resume() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     assert_eq!(session["agent_kind"], "claude");
-    let settings_path = chimaera_core::runtime_dir()
+    let settings_path = state
+        .runtime_dir()
         .join("agents")
         .join(format!("{}-settings.json", session["id"].as_str().unwrap()));
     assert!(settings_path.exists(), "claude keeps hook injection");
@@ -2680,13 +2835,14 @@ fn runtime_file(dir: &std::path::Path, name: &str, days: u64) -> PathBuf {
 /// The sweep's name table covers every file the runtime paths make.
 #[test]
 fn every_runtime_file_names_its_session() {
+    let runtime = test_dir("runtime-names");
     let sid = agents::fresh_session_id();
-    let script = agents::statusline_script_path(&sid);
+    let script = agents::statusline_script_path(&runtime, &sid);
     for path in [
-        agents::settings_path(&sid),
-        agents::mcp_config_path(&sid),
-        agents::fork_context_path(&sid),
-        agents::statusline_header_path(&sid),
+        agents::settings_path(&runtime, &sid),
+        agents::mcp_config_path(&runtime, &sid),
+        agents::fork_context_path(&runtime, &sid),
+        agents::statusline_header_path(&runtime, &sid),
         script.with_extension("stamp"),
         script,
     ] {
@@ -2754,14 +2910,15 @@ fn stale_runtime_files_go_by_session() {
 /// On Unix the runtime dir stays the OS's to clear.
 #[tokio::test]
 async fn startup_sweep_runs_on_windows_only() {
-    let sid = agents::fresh_session_id();
-    let path = agents::settings_path(&sid);
+    let runtime = test_dir("runtime-sweep-start");
+    let path = agents::settings_path(&runtime, &agents::fresh_session_id());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "{}").unwrap();
     age_file(&path, agents::STALE_RUNTIME_FILE_AGE.as_secs() + 3600);
-    agents::sweep_runtime_files_at_start().await;
+    let swept = runtime.clone();
+    agents::sweep_runtime_files_at_start(move || swept).await;
     assert_eq!(path.exists(), cfg!(unix));
-    std::fs::remove_file(&path).ok();
+    std::fs::remove_dir_all(&runtime).ok();
 }
 
 /// A file another process holds open without delete sharing can't be
@@ -2789,4 +2946,23 @@ fn a_held_runtime_file_waits_for_the_next_sweep() {
     assert_eq!(agents::sweep_stale_runtime_files(&dir, max_age, now), 1);
     assert!(!script.exists());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The process-wide runtime dir is the developer's real one, shared with a
+/// running daemon: a test's state must never resolve to it.
+#[tokio::test]
+async fn a_test_state_has_a_runtime_dir_of_its_own() {
+    let data = test_dir("data");
+    let state = test_state_with_data_dir(0, data.clone());
+    let runtime = state.runtime_dir();
+    assert_eq!(runtime, data.join("run"));
+    // Mode bits are Unix's; on Windows the profile's inherited ACL is the
+    // privacy.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&runtime).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "private, like the real one");
+    }
+    assert!(agents::settings_path(&runtime, "s-own").starts_with(&data));
 }

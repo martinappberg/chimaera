@@ -192,6 +192,8 @@
         "crates/chimaera-server/src/comms.rs",
         "web-ui/src/lib/workspace/comms.svelte.ts",
         "web-ui/src/lib/chat/agentMessages.ts",
+        "web-ui/src/lib/chat/agentMentions.ts",
+        "web-ui/src/lib/chat/agentRoster.ts",
         "web-ui/src/lib/chat/AgentMessageCards.svelte",
         "web-ui/src/lib/dashboard/WakeRequestCard.svelte"
       ],
@@ -619,7 +621,7 @@
         "crates/chimaera-app/src/**",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
-    "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WindowNameCard.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [
@@ -675,10 +677,24 @@
       "paths": [
         "crates/chimaera-server/src/plugins/**",
         "crates/chimaera-server/src/agent_probe.rs",
+        "crates/chimaera-server/src/agent_probe/**",
         "plugins/plugins.lock",
+        "plugins/plugins.history",
+        "scripts/plugin-history.mjs",
         "web-ui/src/lib/plugins/**",
         "crates/chimaera-plugin-api/**",
-        "crates/chimaera/src/plugin.rs"
+        "crates/chimaera/src/plugin.rs",
+        "crates/chimaera-server/src/tests/plugin_package.rs",
+        "crates/chimaera-server/src/tests/plugin_status.rs",
+        "crates/chimaera-server/src/tests/plugin_holds.rs",
+        "plugins/test-package/**",
+        "plugins/api-0.4/**",
+        "plugins/test-api-0.4/**",
+        "plugins/api-0.5/**",
+        "plugins/test-api-0.5/**",
+        "plugins/test-privileged/**",
+        "crates/chimaera-server/src/tests/plugin_packs.rs",
+        "crates/chimaera-server/src/tests/plugin_jobs.rs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -696,6 +712,48 @@
         "cargo test -p chimaera-server",
         "cargo test -p chimaera",
         "cargo test -p chimaera-plugin-api",
+        "cargo test -p chimaera-server plugin_package",
+        "bash scripts/build-plugins.sh",
+        "npm --prefix web-ui run check",
+        "npm --prefix web-ui run test"
+      ]
+    },
+    {
+      "id": "web-views",
+      "name": "Web views",
+      "page": "docs/features/web-views.md",
+      "paths": [
+        "crates/chimaera-server/src/plugins/web.rs",
+        "crates/chimaera-server/src/plugins/web_calls.rs",
+        "crates/chimaera-server/src/plugins/web_headless.rs",
+        "crates/chimaera-server/src/plugins/reveal.rs",
+        "crates/chimaera-core/src/page_api.js",
+        "crates/chimaera-core/src/chimaera_web.css",
+        "web-ui/src/lib/plugins/ui/WebNode.svelte",
+        "web-ui/src/lib/plugins/ui/webViews.svelte.ts",
+        "web-ui/src/lib/plugins/ui/webCalls.ts",
+        "web-ui/src/lib/shared/guardFrame.ts",
+        "web-ui/src/lib/shared/pageCrop.ts",
+        "web-ui/src/lib/shared/pageNeeds.ts",
+        "plugins/test-web/**",
+        "plugins/api-0.3/**",
+        "plugins/test-api-0.3/**"
+      ],
+      "maps": [
+        "crates/chimaera-server/AGENTS.md",
+        "crates/chimaera-core/AGENTS.md",
+        "crates/chimaera-plugin-api/AGENTS.md",
+        "docs/agent-guides/plugins.md",
+        "plugins/AGENTS.md",
+        "web-ui/src/lib/plugins/AGENTS.md",
+        "web-ui/src/lib/shared/AGENTS.md"
+      ],
+      "rules": [
+        ".claude/rules/daemon.md",
+        ".claude/rules/web-ui.md"
+      ],
+      "checks": [
+        "cargo test -p chimaera-server plugin_web",
         "bash scripts/build-plugins.sh",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"

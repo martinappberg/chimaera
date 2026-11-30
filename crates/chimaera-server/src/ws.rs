@@ -208,6 +208,11 @@ enum ClientMessage {
         /// URL in app terms). Agents see these read-only.
         #[serde(default)]
         pages: Vec<crate::agent_browser::channel::HelloPage>,
+        /// Additive: the plugins' web nodes this window shows on screen
+        /// (`{plugin, view, id, file?}`), which answer their plugin's calls
+        /// (`plugins::web_calls`).
+        #[serde(default)]
+        web_views: Vec<crate::agent_browser::channel::HelloWebView>,
     },
     /// `/ws/events` only: the answer to a `browser_request` with this `rid`.
     BrowserReply {
@@ -978,6 +983,9 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                     }
                     match serde_json::from_str::<chimaera_agent::model::AgentCommand>(&text) {
                         Ok(mut cmd) => {
+                            // A send a page asked for (the page API's
+                            // `send`, after the user's click) journals as one.
+                            let origin = asked_origin(&text, &cmd);
                             // Before the images are saved: a blank block never
                             // reaches an agent, and a send left with nothing is
                             // refused like an oversized one.
@@ -1005,7 +1013,7 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                                     | chimaera_agent::model::AgentCommand::SendAfterTurn { .. }
                                     | chimaera_agent::model::AgentCommand::SendNow { .. }
                             );
-                            let sent = state.chat.command(&id, cmd).await;
+                            let sent = state.chat.command_as(&id, cmd, origin).await;
                             if sent.is_ok() && prompt {
                                 crate::comms::user_stepped_in(&state, &id);
                             }
@@ -1201,6 +1209,7 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
     let mut last_update_epoch: Option<u64> = None;
     let mut last_recents_epoch: Option<u64> = None;
     let mut last_agent_plugins_epoch: Option<u64> = None;
+    let mut last_plugins_epoch: Option<u64> = None;
     let mut last_timeline: Option<String> = None;
     let mut last_comms: Option<String> = None;
     // Notices start at the head: a (re)connecting window is told about what
@@ -1275,6 +1284,12 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
     }
 
     if send_agent_plugins_snapshot(&mut socket, &state, &mut last_agent_plugins_epoch)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if send_plugins_snapshot(&mut socket, &state, &mut last_plugins_epoch)
         .await
         .is_err()
     {
@@ -1400,6 +1415,12 @@ async fn handle_events(mut socket: WebSocket, state: Arc<AppState>, preauth: Pre
         {
             return;
         }
+        if send_plugins_snapshot(&mut socket, &state, &mut last_plugins_epoch)
+            .await
+            .is_err()
+        {
+            return;
+        }
         if let Some(frame) = crate::notices::frame_since(&state, &mut last_notice) {
             if socket.send(Message::Text(frame.into())).await.is_err() {
                 return;
@@ -1515,6 +1536,7 @@ async fn events_client_text(
             height,
             tabs,
             pages,
+            web_views,
         }) => state.browsers.channel.hello(
             socket_id,
             Hello {
@@ -1525,6 +1547,7 @@ async fn events_client_text(
                 height,
                 tabs,
                 pages,
+                web_views,
             },
         ),
         Ok(ClientMessage::BrowserReply {
@@ -1566,6 +1589,22 @@ async fn send_agent_plugins_snapshot(
         return Ok(());
     }
     send_json(socket, &frames::agent_plugins(epoch)).await?;
+    *last_epoch = Some(epoch);
+    Ok(())
+}
+
+/// The plugin lists changed (`plugins::releases::announce`): push only an
+/// invalidation; each window re-pulls its own workspace's list.
+async fn send_plugins_snapshot(
+    socket: &mut WebSocket,
+    state: &AppState,
+    last_epoch: &mut Option<u64>,
+) -> Result<(), axum::Error> {
+    let epoch = state.plugin_releases.epoch();
+    if *last_epoch == Some(epoch) {
+        return Ok(());
+    }
+    send_json(socket, &frames::plugins(epoch)).await?;
     *last_epoch = Some(epoch);
     Ok(())
 }
@@ -1780,6 +1819,30 @@ async fn send_json(socket: &mut WebSocket, value: &serde_json::Value) -> Result<
     socket.send(Message::Text(value.to_string().into())).await
 }
 
+/// The `origin` a chat send may carry beside its command (`AgentCommand`
+/// itself ignores it): only [`chimaera_agent::model::ORIGIN_PAGE`] is honoured.
+#[derive(serde::Deserialize)]
+struct AskedOrigin {
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+/// The origin a window's chat frame asks its send to journal with: a page's
+/// send (`"page"`, the page API after the user's click) or nothing — the one
+/// origin a window may name; any other it asks for (`restart`, `agent`, …)
+/// is the daemon's alone and the send is the composer's.
+fn asked_origin(text: &str, cmd: &chimaera_agent::model::AgentCommand) -> Option<&'static str> {
+    use chimaera_agent::model::{AgentCommand, ORIGIN_PAGE};
+    if !matches!(
+        cmd,
+        AgentCommand::Send { .. } | AgentCommand::SendAfterTurn { .. }
+    ) {
+        return None;
+    }
+    let asked = serde_json::from_str::<AskedOrigin>(text).ok()?.origin?;
+    (asked == ORIGIN_PAGE).then_some(ORIGIN_PAGE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,6 +1926,37 @@ mod tests {
         assert_eq!(batch.bytes, 0);
     }
 
+    /// A window may ask that its send journal as a page's, and nothing else.
+    #[test]
+    fn a_chat_send_may_say_it_came_from_a_page_only() {
+        let origin_of = |text: &str| {
+            let cmd = serde_json::from_str::<AgentCommand>(text)
+                .expect("the command parses beside origin");
+            asked_origin(text, &cmd)
+        };
+        let send = |origin: &str| {
+            format!(
+                r#"{{"type":"send","blocks":[{{"type":"text","text":"hi"}}],"origin":{origin}}}"#
+            )
+        };
+        assert_eq!(origin_of(&send(r#""page""#)), Some("page"));
+        assert_eq!(origin_of(&send(r#""restart""#)), None);
+        assert_eq!(origin_of(&send(r#""agent""#)), None);
+        assert_eq!(origin_of(&send("null")), None);
+        assert_eq!(
+            origin_of(r#"{"type":"send","blocks":[{"type":"text","text":"hi"}]}"#),
+            None
+        );
+        assert_eq!(
+            origin_of(
+                r#"{"type":"send_after_turn","blocks":[{"type":"text","text":"hi"}],"origin":"page"}"#
+            ),
+            Some("page")
+        );
+        // Only a send journals a message.
+        assert_eq!(origin_of(r#"{"type":"interrupt","origin":"page"}"#), None);
+    }
+
     #[test]
     fn maximum_valid_browser_command_fits_transport_envelope() {
         let mut blocks = vec![ContentBlock::Text {
@@ -1895,8 +1989,10 @@ mod tests {
                 height,
                 tabs,
                 pages,
+                web_views,
             } => {
                 assert!(app_engine && visible && !focused);
+                assert!(web_views.is_empty(), "older windows send no web views");
                 assert_eq!((width, height), (1440, 900));
                 assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
                 assert!(pages.is_empty(), "older windows send no pages");
@@ -2167,7 +2263,7 @@ mod tests {
         pin(
             "events-bus",
             "crates/chimaera-server/src/ws.rs",
-            "/ws/events frames (ws::frames): the sessions roster + links + browser links, settings, the invalidation frames, fs changes, update status, notices, browser_open, the agent browser's browser_request ops, the plugin platform frames, and the error.",
+            "/ws/events frames (ws::frames): the sessions roster + links + browser links, settings, the invalidation frames, fs changes, update status, notices, browser_open, the agent browser's browser_request ops (and a plugin's web_call), plugin_reveal, the plugin platform frames, and the error.",
             vec![
                 case("sessions", "the full roster (a shell row, a chat row; session-rows.json has every row shape), one terminal link and one shared browser tab (page = the id the agent uses)", frames::sessions(rows, links, browser_links)),
                 case("sessions_empty", "no sessions, no links", frames::sessions(vec![], vec![], vec![])),
@@ -2181,6 +2277,7 @@ mod tests {
                 case("comms", "agent-communication epochs per workspace", frames::comms(&epochs)),
                 case("recents", "recents changed", frames::recents(3)),
                 case("agent_plugins", "agent plugin installs/trust changed", frames::agent_plugins(2)),
+                case("plugins", "a workspace's plugin list (an offer, an install, trust) changed", frames::plugins(3)),
                 case(
                     "fs",
                     "mounted paths that changed on disk",
@@ -2248,6 +2345,25 @@ mod tests {
                     "agent browser: the driving/paused marker for a shared pane (no native call; reply {})",
                     frames::browser_request(24, "state", None, Some("k3x9a2b"),
                         fields(serde_json::json!({"driving": true, "paused": false}))),
+                ),
+                case(
+                    "browser_request_web_call",
+                    "a plugin's call to the page of a web node this window shows (reply {value} or the page's {error}; a refusal means not here; plugins::web_calls)",
+                    frames::browser_request(25, "web_call", None, None,
+                        fields(serde_json::json!({"workspace": "w1", "plugin": "genomespy", "node_view": "data", "node": "genome",
+                            "file": "reads/tp53.bam", "call": "wc-0123456789abcdef", "method": "look",
+                            "args": {"width": 1200}}))),
+                ),
+                case(
+                    "plugin_reveal",
+                    "a plugin opens its view (or a file it claims) beside an agent session, without focus",
+                    frames::plugin_reveal("s-chat1", "w1", "genomespy", "genome", None,
+                        &fields(serde_json::json!({"locus": "chr17:7,668,402-7,687,550"}))),
+                ),
+                case(
+                    "plugin_reveal_file",
+                    "a reveal of a file the plugin claims (workspace-relative), in its view",
+                    frames::plugin_reveal("s-chat1", "w1", "genomespy", "data", Some("reads/tp53.bam"), &serde_json::Map::new()),
                 ),
                 case("plugin_view", "a plugin screen should re-render", frames::plugin_view("latex", "w1", "preview")),
                 case("plugin_surface", "a plugin published a data surface key", frames::plugin_surface(&"latex", &"w1", &"figures", &"fig-1")),

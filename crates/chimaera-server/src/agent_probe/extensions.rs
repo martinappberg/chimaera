@@ -148,17 +148,14 @@ pub(super) async fn inventory(
     ws: &str,
     root: &Path,
     kind: AgentKind,
+    land: &super::answers::Lander,
 ) -> Value {
     let agent = kind.as_str();
-    let key = format!("extensions:{agent}:{ws}");
-    if let Some(hit) = state.probes.get(&key) {
-        return hit;
-    }
     if kind == AgentKind::Cursor {
         // `cursor-agent plugin` manages marketplaces only, and there is no
         // skills command: nothing to ask, so no gate, no prelude, and nothing
         // derived from `.cursor/` by hand. Connections are the CLI's `mcp list`.
-        return match bin_of(state, kind).await {
+        return match probe_bin(state, kind).await {
             Ok((_, version, _usage)) => {
                 json!({"agent":agent,"available":true,"version":version,"plugins":[],"skills":[],"connections":[],"actions":[],
                 "notice":"Cursor's CLI lists no plugins or skills; manage them in Cursor. Its MCP servers are under Connections."})
@@ -168,23 +165,24 @@ pub(super) async fn inventory(
             }
         };
     }
-    let work = async {
-        let _permit = GATE.acquire().await;
-        if let Some(hit) = state.probes.get(&key) {
-            return hit;
+    let (bin, version, _usage) = match probe_bin(state, kind).await {
+        Ok(v) => v,
+        Err(_) => {
+            return json!({"agent":agent,"available":false,"plugins":[],"skills":[],"connections":[]})
         }
-        let (bin, version, _usage) = match bin_of(state, kind).await {
-            Ok(v) => v,
-            Err(_) => {
-                return json!({"agent":agent,"available":false,"plugins":[],"skills":[],"connections":[]})
-            }
-        };
-        let generation = state.probes.generation.load(Ordering::Relaxed);
-        let prelude = ProbePrelude::write(state, Some(ws)).await;
+    };
+    // The budget is for the agent's own work: it starts once the shared gate
+    // is held (a route bounds the wait, `answers::settle`).
+    let _permit = gate(state).await;
+    if land.superseded() {
+        return land.abandoned();
+    }
+    let work = async {
+        let launch = probe_env::Launch::prepare(state, Some(ws), root).await;
         let mut result = json!({"agent":agent,"available":true,"version":version,"plugins":[],"skills":[],"connections":[],"actions":["manage_plugins","manage_connections","install_plugin"]});
         match kind {
             AgentKind::Grok => {
-                let raw = connections::run_cli(&bin, &["inspect", "--json"], root, prelude.path())
+                let raw = connections::run_cli(&launch, &bin, &["inspect", "--json"], root)
                     .await
                     .map_err(|_| "Grok couldn't report its extensions.")
                     .and_then(|s| {
@@ -204,6 +202,7 @@ pub(super) async fn inventory(
             AgentKind::Antigravity => {
                 let skills = if supports_agy_skill_inventory(version.as_deref()) {
                     connections::run_cli(
+                    &launch,
                     &bin,
                     &[
                         "-p",
@@ -214,7 +213,6 @@ pub(super) async fn inventory(
                         "15s",
                     ],
                     root,
-                    prelude.path(),
                 )
                 .await
                 .map_err(|_| {
@@ -230,7 +228,10 @@ pub(super) async fn inventory(
                     Ok(v) => result["skills"] = json!(v),
                     Err(e) => result["skills_error"] = json!(e),
                 }
-                let listed = connections::run_cli(&bin, &["plugin", "list"], root, prelude.path())
+                if land.superseded() {
+                    return land.abandoned();
+                }
+                let listed = connections::run_cli(&launch, &bin, &["plugin", "list"], root)
                     .await
                     .map_err(|_| "Antigravity couldn't report its installed plugins.")
                     .and_then(|out| agy_plugins(&out, result["skills"].as_array().unwrap()));
@@ -242,7 +243,6 @@ pub(super) async fn inventory(
             }
             _ => result["error"] = json!("Extension discovery is unavailable for this agent."),
         }
-        state.probes.put(&key, result.clone(), generation);
         result
     };
     tokio::time::timeout(Duration::from_secs(60),work).await.unwrap_or_else(|_| json!({"agent":agent,"available":true,"plugins":[],"skills":[],"connections":[],"error":"Checking extensions timed out. Try again."}))

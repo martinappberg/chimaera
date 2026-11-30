@@ -196,8 +196,10 @@ mod tests {
     fn transcript(lines: &[serde_json::Value]) -> Transcript {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("chimaera-goal-{}-{n}.jsonl", std::process::id()));
+        let path = chimaera_core::test_support::temp_path(format!(
+            "chimaera-goal-{}-{n}.jsonl",
+            std::process::id()
+        ));
         let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(&path, body).unwrap();
         Transcript(path)

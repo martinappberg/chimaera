@@ -5,7 +5,7 @@
 //! workspace, data surfaces, file events (a save, a known write, the
 //! sweep), the watch set, switched-on/off, and invalidation. A 0.1 plugin
 //! keeps loading beside it (`plugin_host.rs`, the first-party releases in
-//! `plugins.rs`).
+//! `plugins.rs`), and so does a 0.5 one (`a_0_5_component_runs_beside_0_6`).
 
 use std::time::Duration;
 
@@ -275,10 +275,11 @@ async fn a_0_2_plugin_draws_every_node_and_acts() {
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     assert!(doc["tree"].to_string().contains("one two"), "{doc}");
+    // A file no kind claims and no action takes (`*.md` is an action's).
     let (status, _) = request(
         &state,
         Method::GET,
-        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/views/doc?file=notes.md"),
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/views/doc?file=notes.txt"),
         None,
     )
     .await;
@@ -310,6 +311,36 @@ async fn file_actions_and_queries_reach_the_plugin() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["message"], "README.md: 4 words");
     assert_eq!(answer["open"]["view"], "board");
+    assert!(answer["open"]["file"].is_null(), "{answer}");
+    // A file view opened on a file: the answer names it.
+    let (status, answer) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/file-actions/open-as-doc"),
+        Some(json!({"file": "README.md"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["open"], json!({"view": "doc", "file": "README.md"}));
+    // The file view draws it: a file its actions take, though no kind claims it.
+    let (status, screen) = request(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/views/doc?file=README.md"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{screen}");
+    // A file neither claimed nor acted on stays refused.
+    std::fs::write(root_of(&state, &ws).join("notes.txt"), "x\n").unwrap();
+    let (status, _) = request(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/views/doc?file=notes.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     // Not a file the action matches.
     let (status, _) = request(
         &state,
@@ -319,6 +350,17 @@ async fn file_actions_and_queries_reach_the_plugin() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An answer naming a file its view may not draw opens nothing.
+    std::fs::write(root_of(&state, &ws).join("elsewhere.md"), "z\n").unwrap();
+    let (status, answer) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/plugins/{PID}/file-actions/open-as-doc"),
+        Some(json!({"file": "elsewhere.md"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["open"].is_null(), "{answer}");
     // A long list's next page, through the query route.
     let (status, page) = request(
         &state,
@@ -680,4 +722,60 @@ async fn file_events_reach_only_claimed_or_watched_files() {
         !events.iter().any(|x| x.contains("other.txt")),
         "{events:?}"
     );
+}
+
+/// A plugin built against API 0.5 keeps running beside 0.6 in one
+/// workspace, through the frozen world's own bindings: its tool, its view
+/// and its 0.5-only imports (`held`, `package-read`, whose records the 0.5
+/// bindings share with 0.6) answer as before.
+#[tokio::test]
+async fn a_0_5_component_runs_beside_0_6() {
+    let old = crate::plugins::test_catalog::api05();
+    assert_eq!(old.api, "0.5");
+    let (state, ws) = platform_workspace("platform-api-05").await;
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        &format!("/api/v1/workspaces/{ws}/plugins/test-api-05"),
+        Some(json!({"on": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let deck = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web-ui/src/lib/previews/fixtures/pptx-timing/decks/entrances.pptx"),
+    )
+    .unwrap();
+    std::fs::write(root_of(&state, &ws).join("a.pptx"), &deck).unwrap();
+    let answer = state
+        .plugin_runtime
+        .call_tool(
+            &state,
+            &old,
+            &ws,
+            "s-api-05",
+            "echo05",
+            &json!({"text": "hi", "path": "a.pptx", "package": true}),
+        )
+        .await;
+    let text = answer["content"][0]["text"].as_str().unwrap_or_default();
+    assert_ne!(answer["isError"], true, "{answer}");
+    let sha = crate::fs::sha256_hex(&deck);
+    assert!(
+        text.starts_with(&format!("0.5 says hi held no {sha} "))
+            && text.ends_with(" parts (heard )"),
+        "{answer}"
+    );
+    let (status, body) = request(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/plugins/test-api-05/views/board"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("last: hi"), "{body}");
+    // The 0.6 build beside it still draws.
+    let board = render(&state, &ws, "board").await;
+    assert_eq!(heading(&board["tree"]), "hello (calm)");
 }

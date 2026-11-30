@@ -25,6 +25,7 @@ concurrency:
 jobs:
   cla:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: >-
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         (github.event.comment.body == 'recheck' ||

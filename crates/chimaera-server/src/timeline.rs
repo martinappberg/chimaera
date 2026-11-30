@@ -858,7 +858,7 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-timeline-{tag}-{}-{}",
             std::process::id(),
             now_ms()

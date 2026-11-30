@@ -1,6 +1,6 @@
 ---
 name: diff-reviewer
-description: Reviews the current working diff (vs origin/main) against Chimaera's invariants — the daemon↔UI wire contract, auth-on-every-route, bounded RSS / no-blocking-fs-on-the-reactor, terminal-state-server-side, pinned agent protocols, verify-live. Read-only: it reports findings ranked by severity, it does NOT fix. Use before opening a PR, or to sanity-check a branch.
+description: "Reviews the current working diff (vs origin/main) against Chimaera's invariants — the daemon↔UI wire contract, auth-on-every-route, bounded RSS / no-blocking-fs-on-the-reactor, terminal-state-server-side, pinned agent protocols, verify-live. Read-only: it reports findings ranked by severity, it does NOT fix. Use before opening a PR, or to sanity-check a branch."
 tools: Read, Grep, Glob, Bash
 ---
 

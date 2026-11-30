@@ -9,17 +9,28 @@
 //!   (`skills/list`, `hooks/list`, `config/batchWrite`) — no model call, no
 //!   thread. Wire facts live-probed 2026-09-25 on codex 0.153 (PROTOCOL.md).
 //!
-//! Login-node discipline: every child is login-shell wrapped (the same env
-//! the TUI sees), time-boxed, output-capped, `kill_on_drop`; ONE probe runs
-//! daemon-wide at a time (a semaphore — three windows on the Plugins tab
-//! must not spawn three app-servers); answers are cached for a minute.
+//! Login-node discipline: every child runs in the environment the TUI sees
+//! (one login shell + the Environment prelude, captured once and reused:
+//! `probe_env`), time-boxed, output-capped, `kill_on_drop`. Probes share
+//! one daemon-wide gate ([`gate`]): ONE at a time on a cluster login node
+//! (or while the placement is unknown), up to [`GATE_WIDE`] side by side
+//! elsewhere — never one per window: three windows on the Plugins tab join
+//! one probe per answer (`answers.rs`).
 //!
 //! Probes run under the user's Environment prelude, like sessions do — on
-//! HPC hosts `module load` is how claude and node reach PATH at all. The
-//! host-wide claude answer gets the host scope only; codex's per-directory
-//! answer (and its trust write) gets host ⊕ workspace. All `plugin details`
-//! calls share ONE login shell: the profile plus a prelude can take seconds
-//! per shell on a busy login node, and the gate is held throughout.
+//! HPC hosts `module load` is how claude and node reach PATH at all. Both
+//! agents are asked in the workspace (claude's `plugin list` reports
+//! project and local scopes from its cwd) under host ⊕ workspace, and each
+//! answer is cached per workspace.
+//!
+//! Answers are stale-while-revalidate (`answers.rs`): a route answers at
+//! once with what the daemon has, of any age up to [`STALE_MAX`], and an
+//! answer older than [`CACHE_TTL`] (or one from before the user's re-check)
+//! starts ONE background probe that every reader joins. A real change (an
+//! install, a hook trust) drops the answers instead. A route asked with
+//! `partial=true` answers as soon as one agent beyond the caller's `have`
+//! has something new, marking the rest `pending` / `refreshing`; without
+//! it, a route waits for every agent until [`ROUTE_BUDGET`], as before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
@@ -36,11 +47,27 @@ use crate::agents::AgentKind;
 use crate::AppState;
 
 pub(crate) mod actions;
+mod answers;
 pub(crate) mod connections;
 mod extensions;
+pub(crate) mod probe_env;
 pub(crate) mod usage;
 
+pub(crate) use answers::ProbeQuery;
+
+/// How long an answer is fresh: an older one is still served, and starts a
+/// background probe (stale-while-revalidate).
 const CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long an answer is served at all; past it the agent is asked cold.
+const STALE_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+/// Cached answers, whatever their age: keys are per workspace and agent.
+const CACHE_MAX: usize = 128;
+/// Probes side by side on a host that isn't a cluster login node.
+const GATE_WIDE: u32 = 3;
+/// What a route waits for its agents. The client gives up at 65 s
+/// (`AGENT_PROBE_TIMEOUT_MS`, `fetchConnections`); the rest of a route is
+/// local work.
+const ROUTE_BUDGET: Duration = Duration::from_secs(50);
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 const CLI_OUTPUT_CAP: usize = 4 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,43 +100,196 @@ const SKILLS_PER_DIR: usize = 200;
 /// A plugin's hooks.json read for the "what it runs" line.
 const HOOKS_JSON_MAX: u64 = 256 * 1024;
 
-#[derive(Default)]
-pub(crate) struct ProbeState {
-    cache: Mutex<HashMap<String, (Instant, Value)>>,
-    generation: AtomicU64,
-    changed_epoch: AtomicU64,
-    connection_auth: connections::AuthState,
+/// One cached answer: when it landed, under which generation, and its
+/// sequence number (what a partial reader's `have` names).
+struct Entry {
+    at: Instant,
+    generation: u64,
+    seq: u64,
+    value: Value,
+    /// Landed by a probe that isn't done (claude's list ahead of its
+    /// details): a partial reader shows it, a full one waits on.
+    provisional: bool,
 }
 
-/// Daemon-wide: at most one agent CLI probe in flight.
-static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+#[derive(Default)]
+pub(crate) struct ProbeState {
+    cache: Mutex<HashMap<String, Entry>>,
+    /// The probe running for each key, joined by every reader (answers.rs).
+    flights: Mutex<HashMap<String, answers::Flight>>,
+    generation: AtomicU64,
+    /// Bumped by every landed answer; never reused, so a reader's `have`
+    /// names one answer.
+    seq: AtomicU64,
+    /// Woken when an answer lands or the cache changes: a waiting route
+    /// looks again.
+    landed: tokio::sync::Notify,
+    changed_epoch: AtomicU64,
+    connection_auth: connections::AuthState,
+    /// Probe environments, captured once and reused (`probe_env`).
+    envs: probe_env::Envs,
+    gate: Gate,
+    /// `claude plugin details` totals per installed copy ([`details_key`]).
+    details: Mutex<HashMap<String, (Instant, Totals)>>,
+}
+
+/// Daemon-wide: the agent CLI probes in flight ([`gate`]). Held by the
+/// daemon's state, not the process: one daemon, one gate.
+pub(crate) struct Gate(tokio::sync::Semaphore);
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate(tokio::sync::Semaphore::new(GATE_WIDE as usize))
+    }
+}
+
+/// A probe's turn at the gate. On a cluster login node — or while the
+/// placement isn't known yet — one probe holds the whole gate (shared hosts:
+/// no fan-out of CLIs, each of which may start MCP servers or an
+/// app-server); in a Slurm job or on a host that isn't a cluster, up to
+/// [`GATE_WIDE`] agents' probes run side by side, so one slow agent doesn't
+/// queue every other agent's answer behind it.
+pub(crate) async fn gate(state: &AppState) -> tokio::sync::SemaphorePermit<'_> {
+    let shared_host = shared_host(state);
+    let want = if shared_host { GATE_WIDE } else { 1 };
+    let started = Instant::now();
+    let permit = state
+        .probes
+        .gate
+        .0
+        .acquire_many(want)
+        .await
+        .expect("the probe gate is never closed");
+    let waited = started.elapsed();
+    if waited > Duration::from_millis(5) {
+        tracing::debug!(
+            ms = waited.as_millis() as u64,
+            shared_host,
+            "agent probe waited for the gate"
+        );
+    }
+    permit
+}
+
+/// A cluster login node, or a host whose placement isn't known yet: probes
+/// keep to one at a time there. Both are false inside a Slurm job.
+fn shared_host(state: &AppState) -> bool {
+    state.compute.is_login_node() || state.compute.login_node_unknown()
+}
+
+/// The claude answer's cache key prefix (`claude:<workspace>`).
+const CLAUDE_KEY: &str = "claude:";
+
+/// Whether `kind` was found here, from the last detection only (never a new
+/// one): an unanswered probe's row must not invent an agent.
+fn maybe_available(state: &AppState, kind: AgentKind) -> bool {
+    if let Some(found) = crate::lock(&state.agent_bins).get(&kind) {
+        return found.path.is_ok();
+    }
+    // A recent miss: not installed, so no "still answering" line for it.
+    !crate::lock(&state.agent_misses).contains_key(&kind)
+}
+
+/// The row text for an agent that hasn't answered by the route's deadline.
+fn still_answering(kind: AgentKind) -> String {
+    format!(
+        "{} is still answering. Its answer appears on the next check.",
+        kind.product_name()
+    )
+}
 
 impl ProbeState {
+    /// The answer for `key` while it is fresh and from the current
+    /// generation (what `/usage` serves; the routes read [`answers`]).
     fn get(&self, key: &str) -> Option<Value> {
+        let current = self.generation.load(Ordering::Relaxed);
         crate::lock(&self.cache)
             .get(key)
-            .filter(|(at, _)| at.elapsed() < CACHE_TTL)
-            .map(|(_, v)| v.clone())
+            .filter(|e| e.at.elapsed() < CACHE_TTL && e.generation == current)
+            .map(|e| e.value.clone())
     }
 
-    fn put(&self, key: &str, value: Value, generation: u64) {
-        let mut cache = crate::lock(&self.cache);
-        // An install may finish while a CLI probe is still in flight. Its
-        // old result can answer that caller, but must not refill the cache.
-        if self.generation.load(Ordering::Relaxed) != generation {
-            return;
-        }
-        if cache.len() > 64 {
-            cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        }
-        cache.insert(key.to_string(), (Instant::now(), value));
+    /// Keep `value` as `key`'s answer, unless the truth changed since the
+    /// probe began (`generation`): an install may finish while a CLI probe
+    /// is still in flight, and its old result must not refill the cache.
+    fn put(&self, key: &str, value: Value, generation: u64) -> bool {
+        self.land(key, value, generation, false)
     }
 
-    /// Forget everything (an install or trust write just changed the truth).
+    fn land(&self, key: &str, value: Value, generation: u64, provisional: bool) -> bool {
+        {
+            let mut cache = crate::lock(&self.cache);
+            if self.generation.load(Ordering::Relaxed) != generation {
+                return false;
+            }
+            if cache.len() > CACHE_MAX / 2 {
+                cache.retain(|_, e| e.at.elapsed() < STALE_MAX);
+            }
+            while cache.len() >= CACHE_MAX && !cache.contains_key(key) {
+                let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            cache.insert(
+                key.to_string(),
+                Entry {
+                    at: Instant::now(),
+                    generation,
+                    seq,
+                    value,
+                    provisional,
+                },
+            );
+        }
+        self.landed.notify_waiters();
+        true
+    }
+
+    /// Forget everything (an install or trust write just changed the truth):
+    /// no stale answer is served after this.
     pub(crate) fn invalidate(&self) {
-        let mut cache = crate::lock(&self.cache);
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        cache.clear();
+        {
+            let mut cache = crate::lock(&self.cache);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            cache.clear();
+        }
+        self.landed.notify_waiters();
+    }
+
+    /// Tests: every cached answer is `by` older (past [`CACHE_TTL`]: stale).
+    #[cfg(all(test, unix))]
+    pub(crate) fn age_for_tests(&self, by: Duration) {
+        for entry in crate::lock(&self.cache).values_mut() {
+            entry.at = entry.at.checked_sub(by).unwrap_or(entry.at);
+        }
+    }
+
+    /// Tests: probes running now.
+    #[cfg(all(test, unix))]
+    pub(crate) fn flights_for_tests(&self) -> usize {
+        crate::lock(&self.flights).len()
+    }
+
+    /// Tests: take every gate slot (a probe queued behind it waits).
+    #[cfg(all(test, unix))]
+    pub(crate) async fn hold_gate_for_tests(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.gate.0.acquire_many(GATE_WIDE).await.unwrap()
+    }
+
+    /// The user's re-check: every answer stays servable but is asked again,
+    /// and a probe that began before it can't land.
+    pub(crate) fn refresh(&self) {
+        {
+            let _cache = crate::lock(&self.cache);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.landed.notify_waiters();
     }
 
     /// A write changed agent plugins/hooks. Explicit refreshes invalidate
@@ -119,8 +299,40 @@ impl ProbeState {
         self.changed_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Background agent-plugin jobs started or were acknowledged: advance
+    /// the epoch so windows refetch, keeping every cached answer (the jobs
+    /// are merged into the report at response time).
+    pub(crate) fn announce(&self) {
+        self.changed_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn changed_epoch(&self) -> u64 {
         self.changed_epoch.load(Ordering::Relaxed)
+    }
+
+    /// The scope the cached claude answers report for plugin `id`, when it
+    /// is one `claude plugin update -s` takes and the only one they report
+    /// (in every workspace asked: each is cached under its own key).
+    /// Never asks claude: no fresh answer, or copies at several scopes,
+    /// leave the choice to claude's own scope detection.
+    pub(crate) fn claude_scope(&self, id: &str) -> Option<String> {
+        let answers: Vec<Value> = crate::lock(&self.cache)
+            .iter()
+            .filter(|(key, e)| key.starts_with(CLAUDE_KEY) && e.at.elapsed() < CACHE_TTL)
+            .map(|(_, e)| e.value.clone())
+            .collect();
+        let scopes: std::collections::BTreeSet<&str> = answers
+            .iter()
+            .filter_map(|probe| probe.get("plugins")?.as_array())
+            .flatten()
+            .filter(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            .filter_map(|p| p.get("scope").and_then(Value::as_str))
+            .collect();
+        let mut only = scopes.into_iter();
+        match (only.next(), only.next()) {
+            (Some(scope @ ("user" | "project" | "local")), None) => Some(scope.to_string()),
+            _ => None,
+        }
     }
 }
 
@@ -145,6 +357,11 @@ impl ProbePrelude {
         // `base_command`.
         crate::shell_env::ready().await;
         ProbePrelude(path)
+    }
+
+    /// No prelude file: a probe whose environment is reused needs none.
+    pub(crate) fn none() -> Self {
+        ProbePrelude(None)
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
@@ -211,14 +428,10 @@ pub(crate) fn base_command(
 
 /// Run a CLI to completion: stdout capped (over the cap is an error, never a
 /// silently truncated JSON), stderr tail kept for the error message.
-async fn run_bounded(
-    argv: &[String],
-    cwd: Option<&Path>,
-    prelude: Option<&Path>,
-) -> Result<String, String> {
-    let mut child = base_command(argv, cwd, prelude)
+async fn run_bounded(mut cmd: tokio::process::Command, name: &str) -> Result<String, String> {
+    let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start {}: {e}", argv[0]))?;
+        .map_err(|e| format!("could not start {name}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
     let work = async {
@@ -296,15 +509,23 @@ pub(crate) fn own_tree(cmd: &mut tokio::process::Command) -> &mut tokio::process
 /// arrived before it (or before the cap) — partial by design: the caller
 /// trusts only sections whose end marker made it in. Once reading stops
 /// (the shell would block on a full pipe past the cap), or if the probe is
-/// abandoned, the batch's process group is killed.
+/// abandoned, the batch's process group is ended: killed at once when the
+/// batch was exec'd directly, but hung up on first when it runs under a
+/// login shell (`login_shell`: the probe environment couldn't be captured),
+/// since an rc tool killed mid-work leaves its lock for every later shell
+/// start to wait out (`launcher::end_shell_group`).
 #[cfg(unix)]
-async fn run_until(argv: &[String], prelude: Option<&Path>, limit: Duration) -> String {
-    let mut cmd = base_command(argv, None, prelude);
+async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shell: bool) -> String {
     // Each call's failure is in its end marker's status; nothing reads stderr.
     cmd.stderr(Stdio::null());
     // Its own group: the login shell execs into the batch shell, whose
     // children are the calls (see `GroupKill`).
     own_tree(&mut cmd);
+    // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
+    #[cfg(unix)]
+    if login_shell {
+        crate::launcher::default_signals(&mut cmd);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -312,29 +533,89 @@ async fn run_until(argv: &[String], prelude: Option<&Path>, limit: Duration) -> 
             return String::new();
         }
     };
-    // Declared after `child`, so on an abandoned probe it drops first.
-    let group = GroupKill::of(&child);
+    // Declared after `child`, so on an abandoned probe they drop first; only
+    // one of them holds the group. Windows starts no login shell
+    // (`probe_env`), so a batch there is always killed outright.
+    #[cfg(unix)]
+    let (kill, shell) = if login_shell {
+        let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
+        (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
+    } else {
+        (
+            GroupKill::of(&child),
+            crate::launcher::ShellProbeGroup(None),
+        )
+    };
+    #[cfg(not(unix))]
+    let kill = GroupKill::of(&child);
     let Some(mut stdout) = child.stdout.take() else {
         return String::new();
     };
     let deadline = tokio::time::Instant::now() + limit;
     let mut out = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
+    // `read` is cancel-safe: the deadline never loses bytes already read.
+    let mut ended = read_until(&mut stdout, &mut out, &mut chunk, deadline).await;
+    #[cfg(unix)]
+    let child = if login_shell {
+        // Reaped by its own task after the grace; no caller waits on it.
+        crate::launcher::end_shell_group(shell, child);
+        None
+    } else {
+        drop(kill);
+        let _ = child.start_kill();
+        Some(child)
+    };
+    #[cfg(not(unix))]
+    let child = {
+        let _ = login_shell;
+        drop(kill);
+        let _ = child.start_kill();
+        Some(child)
+    };
+    if !ended {
+        // What the batch wrote before it was stopped is still in the pipe:
+        // keep it (a section that ended just before the deadline counts).
+        // Once every writer is gone EOF follows the last byte; bounded all
+        // the same (a hung-up shell may still be cleaning up), by a short
+        // grace and the cap.
+        let grace = tokio::time::Instant::now() + DRAIN_GRACE;
+        ended = read_until(&mut stdout, &mut out, &mut chunk, grace).await;
+    }
+    if let Some(mut child) = child {
+        let _ = child.wait().await;
+    }
+    tracing::debug!(
+        complete = ended,
+        bytes = out.len(),
+        "agent probe batch read"
+    );
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// How long a stopped batch's pipe is drained.
+#[cfg(unix)]
+const DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Read into `out` until EOF (true), the cap, an error or `until` (false).
+#[cfg(unix)]
+async fn read_until(
+    stdout: &mut tokio::process::ChildStdout,
+    out: &mut Vec<u8>,
+    chunk: &mut [u8],
+    until: tokio::time::Instant,
+) -> bool {
     while out.len() < CLI_OUTPUT_CAP {
-        // `read` is cancel-safe: the deadline never loses bytes already read.
-        match tokio::time::timeout_at(deadline, stdout.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => {
+        match tokio::time::timeout_at(until, stdout.read(chunk)).await {
+            Ok(Ok(0)) => return true,
+            Ok(Ok(n)) => {
                 let keep = n.min(CLI_OUTPUT_CAP - out.len());
                 out.extend_from_slice(&chunk[..keep]);
             }
-            // EOF, a read error, or the deadline.
-            _ => break,
+            _ => return false,
         }
     }
-    drop(group);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    String::from_utf8_lossy(&out).into_owned()
+    false
 }
 
 /// A short-lived codex app-server: initialize once, then requests.
@@ -350,7 +631,16 @@ struct CodexRpc {
 impl CodexRpc {
     async fn open(bin: &Path, cwd: &Path, prelude: Option<&Path>) -> Result<Self, String> {
         let argv = wrapped(bin, &["app-server"]);
-        let mut cmd = base_command(&argv, Some(cwd), prelude);
+        Self::start(base_command(&argv, Some(cwd), prelude)).await
+    }
+
+    /// An app-server from a probe's [`probe_env::Launch`].
+    async fn launch(launch: &probe_env::Launch, bin: &Path, cwd: &Path) -> Result<Self, String> {
+        Self::start(launch.cli(bin, &["app-server"], Some(cwd))).await
+    }
+
+    async fn start(mut cmd: tokio::process::Command) -> Result<Self, String> {
+        let started = Instant::now();
         own_tree(cmd.stdin(Stdio::piped()).stderr(Stdio::null()));
         let mut child = cmd
             .spawn()
@@ -375,6 +665,10 @@ impl CodexRpc {
         )
         .await?;
         rpc.send(&json!({"method": "initialized"})).await?;
+        tracing::debug!(
+            ms = started.elapsed().as_millis() as u64,
+            "codex app-server initialized"
+        );
         Ok(rpc)
     }
 
@@ -458,11 +752,34 @@ async fn read_rpc_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-async fn bin_of(
+type Found = (PathBuf, Option<String>, crate::runtime_retention::Usage);
+
+async fn bin_of(state: &AppState, kind: AgentKind) -> Result<Found, String> {
+    let det = crate::launcher::detect(state, kind, false).await;
+    retain(state, kind, det).await
+}
+
+/// [`bin_of`] for the Extensions probes: a recent detection miss is served
+/// as the catalog's read serves it (`launcher::detect_for_catalog`), so an
+/// agent that isn't installed costs no login shell per read — the user's
+/// re-check forgets the misses (`refresh_probes`). Never under the gate.
+async fn probe_bin(state: &AppState, kind: AgentKind) -> Result<Found, String> {
+    let started = Instant::now();
+    let det = crate::launcher::detect_for_catalog(state, kind, false).await;
+    tracing::debug!(
+        agent = kind.as_str(),
+        found = det.path.is_ok(),
+        ms = started.elapsed().as_millis() as u64,
+        "agent probe detection"
+    );
+    retain(state, kind, det).await
+}
+
+async fn retain(
     state: &AppState,
     kind: AgentKind,
-) -> Result<(PathBuf, Option<String>, crate::runtime_retention::Usage), String> {
-    let det = crate::launcher::detect(state, kind, false).await;
+    det: crate::launcher::AgentDetection,
+) -> Result<Found, String> {
     match det.path {
         Ok(path) => {
             let (usage, mut bins) =
@@ -535,8 +852,15 @@ fn split_details(out: &str, nonce: &str, count: usize) -> Vec<Option<String>> {
 }
 
 /// `claude plugin details` for every id (in order; None = no clean answer),
-/// in ONE login shell under one deadline.
-async fn claude_details(bin: &Path, ids: &[&str], prelude: Option<&Path>) -> Vec<Option<String>> {
+/// in `batches` shells side by side (one on a shared host), each under one
+/// deadline. Ids and the binary are arguments, never shell source.
+async fn claude_details(
+    launch: &probe_env::Launch,
+    bin: &Path,
+    ids: &[&str],
+    root: &Path,
+    batches: usize,
+) -> Vec<Option<String>> {
     if ids.is_empty() {
         return Vec::new();
     }
@@ -544,12 +868,13 @@ async fn claude_details(bin: &Path, ids: &[&str], prelude: Option<&Path>) -> Vec
     {
         // No POSIX shell to batch them in: one call after another, under
         // the same overall deadline.
+        let _ = batches;
         let deadline = Instant::now() + DETAILS_TIMEOUT;
         let mut sections = Vec::with_capacity(ids.len());
         for id in ids {
             let left = deadline.saturating_duration_since(Instant::now());
-            let argv = wrapped(bin, &["plugin", "details", id]);
-            let text = tokio::time::timeout(left, run_bounded(&argv, None, prelude))
+            let cmd = launch.cli(bin, &["plugin", "details", id], Some(root));
+            let text = tokio::time::timeout(left, run_bounded(cmd, "claude plugin details"))
                 .await
                 .ok()
                 .and_then(Result::ok);
@@ -559,59 +884,134 @@ async fn claude_details(bin: &Path, ids: &[&str], prelude: Option<&Path>) -> Vec
     }
     #[cfg(unix)]
     {
-        let nonce = chimaera_core::generate_token();
-        let mut argv = vec![
-            "/bin/bash".to_string(),
-            "-c".to_string(),
-            DETAILS_SCRIPT.to_string(),
-            "chimaera-probe".to_string(),
-            nonce.clone(),
-            bin.to_string_lossy().into_owned(),
-        ];
-        argv.extend(ids.iter().map(|id| id.to_string()));
-        let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
-        let out = run_until(&argv, prelude, DETAILS_TIMEOUT).await;
-        split_details(&out, &nonce, ids.len())
+        let per = ids.len().div_ceil(batches.max(1));
+        let asks = ids.chunks(per).map(|chunk| async move {
+            let nonce = chimaera_core::generate_token();
+            let mut argv = vec![
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                DETAILS_SCRIPT.to_string(),
+                "chimaera-probe".to_string(),
+                nonce.clone(),
+                bin.to_string_lossy().into_owned(),
+            ];
+            argv.extend(chunk.iter().map(|id| id.to_string()));
+            let out = run_until(
+                launch.command(argv, Some(root)),
+                DETAILS_TIMEOUT,
+                launch.via_login_shell(),
+            )
+            .await;
+            split_details(&out, &nonce, chunk.len())
+        });
+        futures::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
-async fn claude_state(state: &Arc<AppState>) -> Value {
-    if let Some(hit) = state.probes.get("claude") {
-        return hit;
+/// `claude plugin details` totals (skills, hooks, always-on tokens).
+type Totals = (Option<u64>, Option<u64>, Option<u64>);
+
+/// Totals kept per installed copy: a plugin's details change only with its
+/// files, which a new version or install path is. A plugin claude reads
+/// from a folder (a local marketplace) can change in place: never kept.
+const DETAILS_KEPT_MAX: usize = 256;
+
+fn details_key(row: &Value) -> Option<String> {
+    if row.get("folder").is_some_and(|f| !f.is_null()) {
+        return None;
     }
-    let (bin, version, _usage) = match bin_of(state, AgentKind::Claude).await {
+    let field = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
+    Some(format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}",
+        field("id"),
+        field("version"),
+        field("scope"),
+        field("install_path")
+    ))
+}
+
+fn kept_totals(state: &AppState, key: &str) -> Option<Totals> {
+    crate::lock(&state.probes.details)
+        .get(key)
+        .filter(|(at, _)| at.elapsed() < STALE_MAX)
+        .map(|(_, t)| *t)
+}
+
+fn keep_totals(state: &AppState, key: String, totals: Totals) {
+    let mut kept = crate::lock(&state.probes.details);
+    if kept.len() >= DETAILS_KEPT_MAX && !kept.contains_key(&key) {
+        kept.retain(|_, (at, _)| at.elapsed() < STALE_MAX);
+        while kept.len() >= DETAILS_KEPT_MAX {
+            let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+    }
+    kept.insert(key, (Instant::now(), totals));
+}
+
+fn set_totals(row: &mut Value, (skills, hooks, tokens): Totals) {
+    row["skills_n"] = json!(skills);
+    row["hooks_n"] = json!(hooks);
+    row["always_on_tokens"] = json!(tokens);
+}
+
+/// Claude's plugins as `claude plugin list --json` reports them in this
+/// workspace: project- and local-scope installs and per-project enablement
+/// depend on the cwd, so the answer is the workspace's own. The list lands
+/// ahead of the `details` it still has to ask (`land`), so the rows show
+/// while their totals are read.
+async fn claude_state(
+    state: &Arc<AppState>,
+    workspace_id: &str,
+    root: &Path,
+    land: &answers::Lander,
+) -> Value {
+    let (bin, version, _usage) = match probe_bin(state, AgentKind::Claude).await {
         Ok(found) => found,
         Err(err) => return json!({"agent": "claude", "available": false, "error": err}),
     };
-    let _permit = GATE.acquire().await;
-    // Whoever held the gate may have just filled the cache (two views asking
-    // at once): don't rerun a dozen login-shell CLI calls for the same answer.
-    if let Some(hit) = state.probes.get("claude") {
-        return hit;
+    let _permit = gate(state).await;
+    if land.superseded() {
+        return land.abandoned();
     }
-    let generation = state.probes.generation.load(Ordering::Relaxed);
-    // Host scope only: this one answer serves every workspace.
-    let prelude = ProbePrelude::write(state, None).await;
+    // Host ⊕ workspace, as a claude session in this workspace would see.
+    let launch = probe_env::Launch::prepare(state, Some(workspace_id), root).await;
+    let started = Instant::now();
     let listed = run_bounded(
-        &wrapped(&bin, &["plugin", "list", "--json"]),
-        None,
-        prelude.path(),
+        launch.cli(&bin, &["plugin", "list", "--json"], Some(root)),
+        "claude",
     )
     .await;
+    tracing::debug!(
+        agent = "claude",
+        step = "plugin list",
+        ok = listed.is_ok(),
+        ms = started.elapsed().as_millis() as u64,
+        "agent probe step"
+    );
     let plugins: Vec<Value> = match listed.and_then(|out| {
         serde_json::from_str::<Vec<Value>>(out.trim())
             .map_err(|e| format!("unexpected output: {e}"))
     }) {
         Ok(list) => list,
         Err(err) => {
-            let v = json!({"agent": "claude", "available": true, "version": version,
+            return json!({"agent": "claude", "available": true, "version": version,
                 "plugins": [], "error": err});
-            return v;
         }
     };
     let mut rows = Vec::new();
-    // (row index, id) of every plugin whose details are asked for.
-    let mut asked: Vec<(usize, String)> = Vec::new();
+    // (row index, id, kept-totals key) of every plugin whose details are asked for.
+    let mut asked: Vec<(usize, String, Option<String>)> = Vec::new();
     for (i, p) in plugins.iter().enumerate() {
         let id = p
             .get("id")
@@ -621,65 +1021,112 @@ async fn claude_state(state: &Arc<AppState>) -> Value {
         if id.is_empty() {
             continue;
         }
-        if i < DETAILS_MAX && crate::launcher::safe_arg(&id.replace(['@', '/'], "-")) {
-            asked.push((rows.len(), id.clone()));
-        }
-        rows.push(json!({
+        let mut row = json!({
             "id": id,
             "version": p.get("version"),
             "scope": p.get("scope"),
             "enabled": p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             "install_path": p.get("installPath"),
-        }));
+            // A plugin claude reads from a folder (`readFromFolder`, a local
+            // marketplace): that copy, not the cache, is what it loads.
+            "folder": p.get("readFromFolder").and_then(Value::as_str),
+        });
+        if i < DETAILS_MAX && crate::launcher::safe_arg(&id.replace(['@', '/'], "-")) {
+            let key = details_key(&row);
+            match key.as_deref().and_then(|key| kept_totals(state, key)) {
+                Some(totals) => set_totals(&mut row, totals),
+                None => asked.push((rows.len(), id.clone(), key)),
+            }
+        }
+        rows.push(row);
     }
-    let ids: Vec<&str> = asked.iter().map(|(_, id)| id.as_str()).collect();
-    let details = claude_details(&bin, &ids, prelude.path()).await;
-    for ((row, _), text) in asked.iter().zip(details) {
+    if !asked.is_empty() {
+        land.put(
+            json!({"agent": "claude", "available": true, "version": version,
+            "plugins": rows}),
+        );
+    }
+    if land.superseded() {
+        return land.abandoned();
+    }
+    let ids: Vec<&str> = asked.iter().map(|(_, id, _)| id.as_str()).collect();
+    let batches = if shared_host(state) {
+        1
+    } else {
+        GATE_WIDE as usize
+    };
+    let started = Instant::now();
+    let details = claude_details(&launch, &bin, &ids, root, batches).await;
+    tracing::debug!(
+        agent = "claude",
+        step = "plugin details",
+        asked = ids.len(),
+        kept = rows.len().saturating_sub(ids.len()),
+        batches,
+        ms = started.elapsed().as_millis() as u64,
+        "agent probe step"
+    );
+    for ((row, _, key), text) in asked.iter().zip(details) {
         let Some(text) = text else {
             continue;
         };
-        let (skills, hooks, tokens) = parse_claude_details(&text);
-        rows[*row]["skills_n"] = json!(skills);
-        rows[*row]["hooks_n"] = json!(hooks);
-        rows[*row]["always_on_tokens"] = json!(tokens);
+        let totals = parse_claude_details(&text);
+        set_totals(&mut rows[*row], totals);
+        if let Some(key) = key {
+            keep_totals(state, key.clone(), totals);
+        }
     }
-    let value = json!({"agent": "claude", "available": true, "version": version, "plugins": rows});
-    state.probes.put("claude", value.clone(), generation);
-    value
+    json!({"agent": "claude", "available": true, "version": version, "plugins": rows})
 }
 
 // ---------------------------------------------------------------- codex
 
 /// The raw `skills/list` + `hooks/list` answers for one workspace's cwd.
-async fn codex_raw(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> Value {
-    let key = format!("codex:{}", root.display());
-    if let Some(hit) = state.probes.get(&key) {
-        return hit;
-    }
-    let (bin, version, _usage) = match bin_of(state, AgentKind::Codex).await {
+async fn codex_raw(
+    state: &Arc<AppState>,
+    workspace_id: &str,
+    root: &Path,
+    land: &answers::Lander,
+) -> Value {
+    let (bin, version, _usage) = match probe_bin(state, AgentKind::Codex).await {
         Ok(found) => found,
         Err(err) => return json!({"available": false, "error": err}),
     };
-    let _permit = GATE.acquire().await;
-    if let Some(hit) = state.probes.get(&key) {
-        return hit;
+    let _permit = gate(state).await;
+    if land.superseded() {
+        return land.abandoned();
     }
-    let generation = state.probes.generation.load(Ordering::Relaxed);
     // Host ⊕ workspace, as a codex session in this workspace would see.
-    let prelude = ProbePrelude::write(state, Some(workspace_id)).await;
+    let launch = probe_env::Launch::prepare(state, Some(workspace_id), root).await;
+    let started = Instant::now();
     let result = async {
-        let mut rpc = CodexRpc::open(&bin, root, prelude.path()).await?;
+        let mut rpc = CodexRpc::launch(&launch, &bin, root).await?;
         let cwd = root.to_string_lossy().into_owned();
         let skills = rpc
             .request("skills/list", json!({"cwds": [cwd], "forceReload": false}))
             .await;
         let hooks = rpc.request("hooks/list", json!({"cwds": [cwd]})).await;
+        // Installed versions, for the card's update offer. An older codex
+        // without the method (or any failure) only means no versions: it is
+        // not an error the card shows.
+        let installed = rpc
+            .request("plugin/installed", json!({"cwds": [cwd]}))
+            .await
+            .map(|r| codex_installed_versions(&r))
+            .unwrap_or_default();
         rpc.close().await;
-        Ok::<_, String>((skills, hooks))
+        Ok::<_, String>((skills, hooks, installed))
     }
     .await;
-    let value = match result {
-        Ok((skills, hooks)) => {
+    tracing::debug!(
+        agent = "codex",
+        step = "app-server skills/hooks/plugins",
+        ok = result.is_ok(),
+        ms = started.elapsed().as_millis() as u64,
+        "agent probe step"
+    );
+    match result {
+        Ok((skills, hooks, installed)) => {
             let first = |v: &Result<Value, String>| {
                 v.as_ref()
                     .ok()
@@ -697,12 +1144,44 @@ async fn codex_raw(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> Va
                 errors.push(e.clone());
             }
             json!({"available": true, "version": version,
-                "skills": first(&skills), "hooks": first(&hooks), "errors": errors})
+                "skills": first(&skills), "hooks": first(&hooks),
+                "installed": installed, "errors": errors})
         }
         Err(err) => json!({"available": true, "version": version, "error": err}),
-    };
-    state.probes.put(&key, value.clone(), generation);
-    value
+    }
+}
+
+/// Installed plugins kept from one `plugin/installed` answer (its response
+/// carries each plugin's whole interface; only the version is kept).
+const CODEX_INSTALLED_MAX: usize = 256;
+
+/// `plugin/installed` → `{pluginId: localVersion}` for the installed copies
+/// (codex 0.164: `marketplaces[].plugins[].{id, installed, localVersion}`;
+/// `localVersion` is the copy on disk, which `marketplace upgrade` moves).
+fn codex_installed_versions(result: &Value) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let plugins = result
+        .get("marketplaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("plugins").and_then(Value::as_array))
+        .flatten();
+    for p in plugins {
+        if out.len() >= CODEX_INSTALLED_MAX {
+            break;
+        }
+        let id = p.get("id").and_then(Value::as_str);
+        let version = p.get("localVersion").and_then(Value::as_str);
+        if let (Some(id), Some(version), Some(true)) =
+            (id, version, p.get("installed").and_then(Value::as_bool))
+        {
+            if id.len() <= 200 && version.len() <= 64 {
+                out.insert(id.to_string(), json!(version));
+            }
+        }
+    }
+    out
 }
 
 /// snake_case hook event (from a codex hook key) → the hooks.json section
@@ -804,8 +1283,8 @@ fn codex_hooks(raw: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-async fn codex_state(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> Value {
-    let raw = codex_raw(state, workspace_id, root).await;
+/// Codex's section of the agent-plugins report, from its raw answer.
+async fn codex_state(raw: &Value) -> Value {
     if raw.get("available") == Some(&json!(false)) {
         return json!({"agent": "codex", "available": false, "error": raw.get("error")});
     }
@@ -836,7 +1315,10 @@ async fn codex_state(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> 
     let plugins: Vec<Value> = plugins
         .into_iter()
         .map(|(id, (skills, hooks))| {
-            json!({"id": id, "enabled": true, "skills_n": skills, "hooks_n": hooks})
+            // Null when codex didn't say (older codex): no update is offered.
+            let version = raw.get("installed").and_then(|v| v.get(&id)).cloned();
+            json!({"id": id, "enabled": true, "skills_n": skills, "hooks_n": hooks,
+                "version": version})
         })
         .collect();
     json!({
@@ -851,6 +1333,51 @@ async fn codex_state(state: &Arc<AppState>, workspace_id: &str, root: &Path) -> 
 
 // ---------------------------------------------------------------- routes
 
+/// The section of an agent with no answer yet: available as last detected
+/// (never a new detection: it must not invent an agent), and — for a reader
+/// that doesn't follow `pending` — the still-answering line.
+fn pending_section(state: &AppState, kind: AgentKind, partial: bool) -> Value {
+    let mut section = json!({"agent": kind.as_str(),
+        "available": maybe_available(state, kind),
+        "plugins": [], "skills": [], "connections": []});
+    if !partial {
+        section["error"] = json!(still_answering(kind));
+    }
+    section
+}
+
+/// The agent-plugins report's agents, in their order.
+const PLUGINS_PLAN: [(AgentKind, &[answers::Part]); 5] = [
+    (AgentKind::Claude, &[answers::Part::Claude]),
+    (AgentKind::Codex, &[answers::Part::CodexRaw]),
+    (
+        AgentKind::Antigravity,
+        &[answers::Part::Inventory(AgentKind::Antigravity)],
+    ),
+    (
+        AgentKind::Grok,
+        &[answers::Part::Inventory(AgentKind::Grok)],
+    ),
+    (
+        AgentKind::Cursor,
+        &[answers::Part::Inventory(AgentKind::Cursor)],
+    ),
+];
+
+/// The skills report's agents.
+const SKILLS_PLAN: [(AgentKind, &[answers::Part]); 4] = [
+    (AgentKind::Claude, &[answers::Part::Claude]),
+    (AgentKind::Codex, &[answers::Part::CodexRaw]),
+    (
+        AgentKind::Antigravity,
+        &[answers::Part::Inventory(AgentKind::Antigravity)],
+    ),
+    (
+        AgentKind::Grok,
+        &[answers::Part::Inventory(AgentKind::Grok)],
+    ),
+];
+
 fn workspace_root(state: &AppState, id: &str) -> Option<PathBuf> {
     crate::lock(&state.workspaces).get(id).map(|w| w.root)
 }
@@ -864,14 +1391,13 @@ fn not_found() -> axum::response::Response {
         .into_response()
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct ProbeQuery {
-    #[serde(default)]
-    refresh: bool,
-}
-
+/// The user's re-check: every answer is asked again (and stays on screen
+/// meanwhile), with fresh eyes on the environment and the agents.
 pub(crate) async fn refresh_probes(state: &AppState) {
-    state.probes.invalidate();
+    state.probes.refresh();
+    // `plugin details` totals stay: they are kept per installed copy (id,
+    // version, scope and path), which the re-check's new list names afresh.
+    state.probes.envs.invalidate();
     // "Check again" covers what the user's rc files export too.
     crate::shell_env::invalidate();
     // "Check again" means the agents too: a cached detection miss must not
@@ -915,19 +1441,58 @@ pub(crate) async fn agent_plugins(
     if query.refresh {
         refresh_probes(&state).await;
     }
-    let (claude, codex, agy, grok, cursor) = tokio::join!(
-        claude_state(&state),
-        codex_state(&state, &id, &root),
-        extensions::inventory(&state, &id, &root, AgentKind::Antigravity),
-        extensions::inventory(&state, &id, &root, AgentKind::Grok),
-        extensions::inventory(&state, &id, &root, AgentKind::Cursor),
-    );
-    axum::Json(json!({
+    // Background agent-plugin installs, from memory (never part of a cached
+    // probe answer), read BEFORE the agents are asked: a job that ends while
+    // they answer must not read "done" beside an answer from before it ended
+    // (the row would offer Install again until the next report).
+    let installs = crate::plugins::agent_install::report(&state);
+    let views = answers::settle(&state, &id, &root, &PLUGINS_PLAN, &query).await;
+    axum::Json(plugins_report(&state, &views, query.partial, installs).await).into_response()
+}
+
+/// The agent-plugins report from each agent's answer (`pending` where there
+/// is none yet) and the background installs.
+async fn plugins_report(
+    state: &AppState,
+    views: &[answers::AgentView],
+    partial: bool,
+    installs: Vec<Value>,
+) -> Value {
+    let mut agents = Vec::with_capacity(views.len());
+    for view in views {
+        let mut section = match view.value(0) {
+            None => pending_section(state, view.kind, partial),
+            Some(raw) if view.kind == AgentKind::Codex => codex_state(raw).await,
+            Some(answer) => answer.clone(),
+        };
+        view.mark(&mut section);
+        agents.push(section);
+    }
+    json!({
         "schema": 1,
         "host": state.hostname,
-        "agents": [claude, codex, agy, grok, cursor],
-    }))
-    .into_response()
+        "agents": agents,
+        "installs": installs,
+    })
+}
+
+/// GET /workspaces/{id}/agent-plugins/cached — the agent-plugins report
+/// from what the daemon already holds (any cached answer up to `STALE_MAX`,
+/// a missing one as `pending`), with the background installs. It never
+/// asks an agent: no probe starts, no revalidation, no gate, no CLI — the
+/// rail's update mark reads it on its own, and only a view the user opened
+/// asks the agents.
+pub(crate) async fn agent_plugins_cached(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(root) = workspace_root(&state, &id) else {
+        return not_found();
+    };
+    let installs = crate::plugins::agent_install::report(&state);
+    let views = answers::cached(&state, &id, &root, &PLUGINS_PLAN);
+    axum::Json(plugins_report(&state, &views, true, installs).await).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -977,7 +1542,7 @@ pub(crate) async fn trust_hooks(
             return (StatusCode::CONFLICT, axum::Json(json!({"error": err}))).into_response()
         }
     };
-    let _permit = GATE.acquire().await;
+    let _permit = gate(&state).await;
     let prelude = ProbePrelude::write(&state, Some(&id)).await;
     let result = async {
         let mut rpc = CodexRpc::open(&bin, &root, prelude.path()).await?;
@@ -1131,13 +1696,245 @@ fn scan_skills(dir: &Path) -> Vec<(String, String, PathBuf)> {
     out
 }
 
+/// The namespace claude gives a skill synced from the claude.ai account when
+/// its plain name is taken (live 2.1.331 catalog: `docx` beside
+/// `anthropic-skills:deep-research`, whose plain name is a built-in).
+const ACCOUNT_NAMESPACE: &str = "anthropic-skills";
+/// `.claude.json` read for the signed-in account (it also holds history).
+const ACCOUNT_FILE_MAX: u64 = 8 * 1024 * 1024;
+
+/// claude's config dir (`CLAUDE_CONFIG_DIR`, as a chat gets it, else
+/// `~/.claude`) and the file naming its signed-in account (`.claude.json`
+/// inside that dir, else `~/.claude.json`).
+fn claude_config(home: &Path) -> (PathBuf, PathBuf) {
+    let mut env = Vec::new();
+    crate::shell_env::overlay_current(&mut env);
+    let configured = env
+        .into_iter()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| v)
+        .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
+        .filter(|v| !v.is_empty());
+    match configured {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            let account = dir.join(".claude.json");
+            (dir, account)
+        }
+        None => (home.join(".claude"), home.join(".claude.json")),
+    }
+}
+
+/// The folder of skills claude syncs from the signed-in claude.ai account:
+/// `<config>/skills/synced/<organizationUuid>_<accountUuid>` (live 2.1.332:
+/// one folder per account ever signed in, the CLI loads the current one).
+/// Without a readable account, a lone folder is the one. Blocking.
+fn synced_skills_dir(config: &Path, account_file: &Path) -> Option<PathBuf> {
+    let root = config.join("skills/synced");
+    let uuid = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+            })
+            .map(str::to_string)
+    };
+    let account = std::fs::File::open(account_file).ok().and_then(|file| {
+        let mut text = String::new();
+        std::io::Read::take(file, ACCOUNT_FILE_MAX + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() as u64 > ACCOUNT_FILE_MAX {
+            return None;
+        }
+        let doc: Value = serde_json::from_str(&text).ok()?;
+        let oauth = doc.get("oauthAccount")?;
+        Some(format!(
+            "{}_{}",
+            uuid(oauth, "organizationUuid")?,
+            uuid(oauth, "accountUuid")?
+        ))
+    });
+    if let Some(bucket) = account {
+        let dir = root.join(bucket);
+        return dir.is_dir().then_some(dir);
+    }
+    let mut dirs = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .take(16)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path());
+    match (dirs.next(), dirs.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// One skill file claude loads: where it comes from (`project`, `user`,
+/// `account` or `plugin`, with the plugin's full id), its name as claude
+/// invokes it, its description and file.
+struct ClaudeSkill {
+    source: &'static str,
+    plugin_id: Option<String>,
+    name: String,
+    description: String,
+    path: PathBuf,
+}
+
+/// An agent's hold on a skill: state, why not, and its own file.
+type Slot = Option<(String, Option<String>, Option<PathBuf>)>;
+
 #[derive(Default)]
 struct SkillRow {
+    name: String,
     description: String,
     source: &'static str,
+    /// What makes two agents' skills one: the same name from the same place
+    /// (`project`, `user`, `account`, `plugin:<id>`, `builtin`, `system`).
+    group: String,
     plugin: Option<String>,
-    claude: Option<(String, Option<String>, Option<PathBuf>)>,
-    codex: Option<(String, Option<String>, Option<PathBuf>)>,
+    claude: Slot,
+    codex: Slot,
+}
+
+fn plugin_name(id: &str) -> String {
+    id.split('@').next().unwrap_or(id).to_string()
+}
+
+fn skill_group(source: &str, plugin_id: Option<&str>) -> String {
+    match plugin_id {
+        Some(id) => format!("plugin:{id}"),
+        None => source.to_string(),
+    }
+}
+
+/// The row a skill of `name` from `group` joins: one with the same name and
+/// place that this agent hasn't filled yet (two of one agent's skills are
+/// never one row), else a new one.
+fn row_for(
+    rows: &mut Vec<SkillRow>,
+    name: &str,
+    group: &str,
+    filled: fn(&SkillRow) -> bool,
+) -> usize {
+    if let Some(i) = rows
+        .iter()
+        .position(|r| r.name == name && r.group == group && !filled(r))
+    {
+        return i;
+    }
+    rows.push(SkillRow {
+        name: name.to_string(),
+        group: group.to_string(),
+        ..SkillRow::default()
+    });
+    rows.len() - 1
+}
+
+/// Claude's skill files, codex's `skills/list` entry and a live claude
+/// session's catalog, as one row per skill: a skill both agents load from
+/// the same place (a project skill in `.claude/skills` and `.agents/skills`,
+/// a user skill in `~/.claude/skills` and `~/.agents/skills`, one plugin's
+/// skill from each agent's cache) is one row carrying each agent's own path.
+/// Same-named skills from different places stay apart. A catalog name that
+/// a file already gives claude adds nothing; the rest are built in.
+fn merge_skills(
+    found: Vec<ClaudeSkill>,
+    codex: Option<&Value>,
+    catalog: &[(String, String)],
+) -> Vec<SkillRow> {
+    let mut rows: Vec<SkillRow> = Vec::new();
+    let in_catalog = |n: &str| catalog.iter().any(|(name, _)| name == n);
+    let (synced, files): (Vec<_>, Vec<_>) = found.into_iter().partition(|s| s.source == "account");
+    for skill in files.into_iter().chain(synced) {
+        let mut name = skill.name;
+        if skill.source == "account" {
+            let spaced = format!("{ACCOUNT_NAMESPACE}:{name}");
+            if in_catalog(&spaced) || rows.iter().any(|r| r.name == name) {
+                name = spaced;
+            }
+        }
+        let group = skill_group(skill.source, skill.plugin_id.as_deref());
+        let i = row_for(&mut rows, &name, &group, |r| r.claude.is_some());
+        let row = &mut rows[i];
+        row.source = skill.source;
+        row.plugin = skill.plugin_id.as_deref().map(plugin_name);
+        if row.description.is_empty() {
+            row.description = skill.description;
+        }
+        row.claude = Some(("available".into(), None, Some(skill.path)));
+    }
+    for skill in codex
+        .and_then(|entry| entry.get("skills"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = skill.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let enabled = skill
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let scope = skill.get("scope").and_then(Value::as_str).unwrap_or("");
+        let plugin_id = skill.get("pluginId").and_then(Value::as_str);
+        let source = match (scope, plugin_id) {
+            (_, Some(_)) => "plugin",
+            ("repo", _) => "project",
+            ("user", _) => "user",
+            _ => "system",
+        };
+        let group = skill_group(source, plugin_id);
+        let i = row_for(&mut rows, name, &group, |r| r.codex.is_some());
+        let row = &mut rows[i];
+        if row.source.is_empty() {
+            row.source = source;
+            row.plugin = plugin_id.map(plugin_name);
+        }
+        if row.description.is_empty() {
+            row.description = crate::timeline::cap(
+                skill
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                400,
+            );
+        }
+        let path = skill.get("path").and_then(Value::as_str).map(PathBuf::from);
+        row.codex = Some(if enabled {
+            ("available".into(), None, path)
+        } else {
+            (
+                "off".into(),
+                Some("disabled in codex's config".into()),
+                path,
+            )
+        });
+    }
+    // `_`-prefixed entries are the CLI's internal commands and ` (MCP)` ones
+    // a connector's prompts: neither is a skill.
+    for (name, description) in catalog
+        .iter()
+        .filter(|(name, _)| !name.starts_with('_') && !name.ends_with(" (MCP)"))
+    {
+        if rows.iter().any(|r| &r.name == name && r.claude.is_some()) {
+            continue;
+        }
+        rows.push(SkillRow {
+            name: name.clone(),
+            description: description.clone(),
+            source: "builtin",
+            group: "builtin".into(),
+            claude: Some(("available".into(), None, None)),
+            ..SkillRow::default()
+        });
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.group.cmp(&b.group)));
+    rows
 }
 
 /// GET /workspaces/{id}/skills — every skill each agent can use here.
@@ -1153,13 +1950,17 @@ pub(crate) async fn skills(
     if query.refresh {
         refresh_probes(&state).await;
     }
-    let (claude, codex, agy, grok) = tokio::join!(
-        claude_state(&state),
-        codex_raw(&state, &id, &root),
-        extensions::inventory(&state, &id, &root, AgentKind::Antigravity),
-        extensions::inventory(&state, &id, &root, AgentKind::Grok),
-    );
+    let views = answers::settle(&state, &id, &root, &SKILLS_PLAN, &query).await;
+    let answer = |i: usize| {
+        let view = &views[i];
+        view.value(0)
+            .cloned()
+            .unwrap_or_else(|| pending_section(&state, view.kind, query.partial))
+    };
+    let (claude, codex, agy, grok) = (answer(0), answer(1), answer(2), answer(3));
+    let codex_pending = views[1].value(0).is_none();
     let home = chimaera_core::paths::home_dir();
+    // (full id, the folder claude loads it from) of each enabled plugin.
     let plugin_dirs: Vec<(String, PathBuf)> = claude
         .get("plugins")
         .and_then(Value::as_array)
@@ -1167,150 +1968,110 @@ pub(crate) async fn skills(
             ps.iter()
                 .filter(|p| p.get("enabled").and_then(Value::as_bool).unwrap_or(false))
                 .filter_map(|p| {
-                    let id = p.get("id")?.as_str()?;
-                    let name = id.split('@').next()?.to_string();
-                    Some((name, PathBuf::from(p.get("install_path")?.as_str()?)))
+                    let id = p.get("id")?.as_str()?.to_string();
+                    let dir = p
+                        .get("folder")
+                        .and_then(Value::as_str)
+                        .or_else(|| p.get("install_path")?.as_str())?;
+                    Some((id, PathBuf::from(dir)))
                 })
                 .collect()
         })
         .unwrap_or_default();
     let scan_root = root.clone();
     let scanned = tokio::task::spawn_blocking(move || {
-        let mut found: Vec<(&'static str, Option<String>, String, String, PathBuf)> = Vec::new();
-        for (n, d, p) in scan_skills(&scan_root.join(".claude/skills")) {
-            found.push(("project", None, n, d, p));
-        }
+        let mut found: Vec<ClaudeSkill> = Vec::new();
+        let mut add = |source, plugin_id: Option<&str>, dir: &Path, prefix: Option<&str>| {
+            for (name, description, path) in scan_skills(dir) {
+                found.push(ClaudeSkill {
+                    source,
+                    plugin_id: plugin_id.map(str::to_string),
+                    name: prefix.map_or_else(|| name.clone(), |p| format!("{p}:{name}")),
+                    description,
+                    path,
+                });
+            }
+        };
+        add("project", None, &scan_root.join(".claude/skills"), None);
         if let Some(home) = &home {
-            for (n, d, p) in scan_skills(&home.join(".claude/skills")) {
-                found.push(("user", None, n, d, p));
+            let (config, account_file) = claude_config(home);
+            add("user", None, &config.join("skills"), None);
+            if let Some(dir) = synced_skills_dir(&config, &account_file) {
+                add("account", None, &dir, None);
             }
         }
-        for (plugin, dir) in &plugin_dirs {
-            for (n, d, p) in scan_skills(&dir.join("skills")) {
-                found.push((
-                    "plugin",
-                    Some(plugin.clone()),
-                    format!("{plugin}:{n}"),
-                    d,
-                    p,
-                ));
-            }
+        for (id, dir) in &plugin_dirs {
+            let name = plugin_name(id);
+            add("plugin", Some(id), &dir.join("skills"), Some(&name));
         }
         found
     })
     .await
     .unwrap_or_default();
 
-    let mut rows: BTreeMap<(String, Option<PathBuf>), SkillRow> = BTreeMap::new();
-    for (source, plugin, name, description, path) in scanned {
-        let row = rows.entry((name.clone(), Some(path.clone()))).or_default();
-        row.description = description;
-        row.source = source;
-        row.plugin = plugin;
-        row.claude = Some(("available".into(), None, Some(path)));
-    }
-    // Built into claude: the catalog a live claude chat session reported at
-    // its handshake (only source for skills with no file).
+    // A live claude chat session's catalog: the only source for skills with
+    // no file, and the names claude gives the synced ones.
     let live_catalog = crate::chat::claude_catalog_in_workspace(&state, &id);
     let live = live_catalog.is_some();
-    // `_`-prefixed entries are the CLI's internal commands, not skills.
-    for (name, description) in live_catalog
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with('_'))
-    {
-        let row = rows.entry((name.clone(), None)).or_default();
-        if row.claude.is_none() {
-            row.claude = Some(("available".into(), None, None));
-            row.source = "builtin";
-            row.description = description;
-        }
-    }
+    let codex_entry = codex.get("skills").filter(|v| !v.is_null());
+    let rows = merge_skills(scanned, codex_entry, &live_catalog.unwrap_or_default());
+
     let mut errors: Vec<Value> = Vec::new();
-    if let Some(entry) = codex.get("skills").filter(|v| !v.is_null()) {
-        for skill in entry
-            .get("skills")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(name) = skill.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let enabled = skill
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let scope = skill.get("scope").and_then(Value::as_str).unwrap_or("");
-            let plugin_id = skill.get("pluginId").and_then(Value::as_str);
-            let path = skill.get("path").and_then(Value::as_str).map(PathBuf::from);
-            let row = rows.entry((name.to_string(), path)).or_default();
-            if row.source.is_empty() {
-                row.source = match (scope, plugin_id) {
-                    (_, Some(_)) => "plugin",
-                    ("repo", _) => "project",
-                    ("user", _) => "user",
-                    _ => "system",
-                };
-                row.plugin = plugin_id.map(|p| p.split('@').next().unwrap_or(p).to_string());
-                row.description = crate::timeline::cap(
-                    skill
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    400,
-                );
-            }
-            row.codex = Some(if enabled {
-                (
-                    "available".into(),
-                    None,
-                    skill.get("path").and_then(Value::as_str).map(PathBuf::from),
-                )
-            } else {
-                (
-                    "off".into(),
-                    Some("disabled in codex's config".into()),
-                    skill.get("path").and_then(Value::as_str).map(PathBuf::from),
-                )
-            });
-        }
-        for err in entry
-            .get("errors")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            errors.push(json!({"agent": "codex", "path": err.get("path"),
-                "message": err.get("message")}));
-        }
+    for err in codex_entry
+        .and_then(|entry| entry.get("errors"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        errors.push(json!({"agent": "codex", "path": err.get("path"),
+            "message": err.get("message")}));
     }
     let claude_available = claude.get("available") == Some(&json!(true));
     let codex_available = codex.get("available") == Some(&json!(true));
+    // A probe that failed is said, never an empty list read as "no skills".
+    // Fixed words: the CLIs' own error text stays out of the report.
+    let unanswered = |v: &Value, kind: AgentKind| {
+        v.get("error").and_then(Value::as_str) == Some(still_answering(kind).as_str())
+    };
+    if claude_available && claude.get("error").is_some_and(|e| !e.is_null()) {
+        errors.push(
+            json!({"agent": "claude", "message": if unanswered(&claude, AgentKind::Claude) {
+                "Claude is still answering. Its plugins' skills appear on the next check."
+            } else {
+                "Claude couldn't list its plugins, so their skills aren't shown. Check again."
+            }}),
+        );
+    }
+    // A partial reader shows a pending agent as pending: no error for it.
+    if codex_available && codex_entry.is_none() && !(query.partial && codex_pending) {
+        errors.push(
+            json!({"agent": "codex", "message": if unanswered(&codex, AgentKind::Codex) {
+                "Codex is still answering. Its skills appear on the next check."
+            } else {
+                "Codex couldn't list its skills. Check again."
+            }}),
+        );
+    }
     let mut skills: Vec<Value> = rows
         .into_iter()
-        .map(|((name, _), row)| {
-            let side = |slot: &Option<(String, Option<String>, Option<PathBuf>)>,
-                        prefix: char,
-                        available: bool,
-                        agent: &str| {
-                match slot {
-                    Some((state, reason, _)) => json!({
-                        "state": state,
-                        "reason": reason,
-                        "invoke": format!("{prefix}{name}"),
-                    }),
-                    None => json!({
-                        "state": "absent",
-                        "reason": if !available {
-                            Some(format!("{agent} is not installed here"))
-                        } else if row.source == "plugin" {
-                            Some(format!("the plugin is not installed for {agent}"))
-                        } else {
-                            None
-                        },
-                    }),
-                }
+        .map(|row| {
+            let name = &row.name;
+            let side = |slot: &Slot, prefix: char, available: bool, agent: &str| match slot {
+                Some((state, reason, _)) => json!({
+                    "state": state,
+                    "reason": reason,
+                    "invoke": format!("{prefix}{name}"),
+                }),
+                None => json!({
+                    "state": "absent",
+                    "reason": if !available {
+                        Some(format!("{agent} is not installed here"))
+                    } else if row.source == "plugin" {
+                        Some(format!("the plugin is not installed for {agent}"))
+                    } else {
+                        None
+                    },
+                }),
             };
             json!({
                 "name": name,
@@ -1345,15 +2106,19 @@ pub(crate) async fn skills(
         let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         skill["id"] = json!(format!("skill-{hex}"));
     }
+    let mut agents = json!({
+        "claude": {"available": claude_available, "version": claude.get("version"), "live": live},
+        "codex": {"available": codex_available, "version": codex.get("version")},
+        "agy": {"available":agy["available"],"version":agy["version"]},
+        "grok": {"available":grok["available"],"version":grok["version"]},
+    });
+    for view in &views {
+        view.mark(&mut agents[view.kind.as_str()]);
+    }
     axum::Json(json!({
         "schema": 1,
         "host": state.hostname,
-        "agents": {
-            "claude": {"available": claude_available, "version": claude.get("version"), "live": live},
-            "codex": {"available": codex_available, "version": codex.get("version")},
-            "agy": {"available":agy["available"],"version":agy["version"]},
-            "grok": {"available":grok["available"],"version":grok["version"]},
-        },
+        "agents": agents,
         "skills": skills,
         "errors": errors,
     }))
@@ -1363,6 +2128,267 @@ pub(crate) async fn skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// codex 0.164's `plugin/installed`, trimmed to what is read: only an
+    /// installed copy's `localVersion` counts.
+    #[test]
+    fn codex_installed_versions_keeps_installed_copies_only() {
+        let answer = json!({"marketplaces": [
+            {"name": "m", "plugins": [
+                {"id": "demo@m", "localVersion": "0.2.0", "version": null, "installed": true},
+                {"id": "other@m", "localVersion": "1.0.0", "installed": false},
+                {"id": "bare@m", "localVersion": null, "installed": true},
+            ]},
+            {"name": "n"},
+        ], "marketplaceLoadErrors": []});
+        let got = codex_installed_versions(&answer);
+        assert_eq!(Value::Object(got), json!({"demo@m": "0.2.0"}));
+        assert!(codex_installed_versions(&json!(null)).is_empty());
+    }
+
+    /// The update route's `-s` comes only from one fresh, unambiguous answer.
+    #[test]
+    fn claude_scope_is_the_only_reported_scope() {
+        let probes = ProbeState::default();
+        assert_eq!(probes.claude_scope("a@m"), None);
+        let gen = probes.generation.load(Ordering::Relaxed);
+        probes.put(
+            "claude:w1",
+            json!({"plugins": [
+                {"id": "a@m", "scope": "project"},
+                {"id": "b@m", "scope": "user"},
+                {"id": "b@m", "scope": "project"},
+                {"id": "c@m", "scope": "managed"},
+                {"id": "d@m", "scope": "user"},
+            ]}),
+            gen,
+        );
+        // Another workspace's answer: the same scope agrees, another differs.
+        probes.put(
+            "claude:w2",
+            json!({"plugins": [{"id": "a@m", "scope": "project"}, {"id": "d@m", "scope": "local"}]}),
+            gen,
+        );
+        probes.put(
+            "connections:claude:w3",
+            json!({"plugins": [{"id": "a@m", "scope": "user"}]}),
+            gen,
+        );
+        assert_eq!(probes.claude_scope("a@m").as_deref(), Some("project"));
+        assert_eq!(probes.claude_scope("b@m"), None);
+        assert_eq!(probes.claude_scope("c@m"), None);
+        assert_eq!(
+            probes.claude_scope("d@m"),
+            None,
+            "scopes differ by workspace"
+        );
+        assert_eq!(probes.claude_scope("z@m"), None);
+    }
+
+    /// Per-workspace keys must not grow the cache without bound.
+    #[test]
+    fn the_probe_cache_is_capped() {
+        let probes = ProbeState::default();
+        for i in 0..CACHE_MAX * 2 {
+            probes.put(&format!("claude:w{i}"), json!(i), 0);
+        }
+        let cache = crate::lock(&probes.cache);
+        assert_eq!(cache.len(), CACHE_MAX);
+        assert!(cache.contains_key(&format!("claude:w{}", CACHE_MAX * 2 - 1)));
+    }
+
+    fn found(source: &'static str, plugin: Option<&str>, name: &str, path: &str) -> ClaudeSkill {
+        ClaudeSkill {
+            source,
+            plugin_id: plugin.map(str::to_string),
+            name: name.into(),
+            description: format!("claude's {name}"),
+            path: PathBuf::from(path),
+        }
+    }
+
+    /// Shapes from this host (claude 2.1.332, codex 0.164.0 `skills/list`,
+    /// paths made generic): the same project, user and plugin skills both
+    /// agents load are one row each; same names from different places, and
+    /// two of one agent's own, are not.
+    #[test]
+    fn one_skill_both_agents_load_is_one_row() {
+        let claude = vec![
+            found(
+                "project",
+                None,
+                "develop",
+                "/w/.claude/skills/develop/SKILL.md",
+            ),
+            found(
+                "user",
+                None,
+                "goldfish",
+                "/h/.claude/skills/goldfish/SKILL.md",
+            ),
+            found("user", None, "review", "/h/.claude/skills/review/SKILL.md"),
+            found(
+                "project",
+                None,
+                "review",
+                "/w/.claude/skills/review/SKILL.md",
+            ),
+            found(
+                "plugin",
+                Some("mycelium@mycelium"),
+                "mycelium:analyze",
+                "/h/.mycelium/skills/analyze/SKILL.md",
+            ),
+        ];
+        let codex = json!({"skills": [
+            {"name": "develop", "scope": "repo", "pluginId": null, "enabled": true,
+             "description": "codex bridge", "path": "/w/.agents/skills/develop/SKILL.md"},
+            {"name": "goldfish", "scope": "user", "pluginId": null, "enabled": true,
+             "description": "x", "path": "/h/.agents/skills/goldfish/SKILL.md"},
+            {"name": "mycelium:analyze", "scope": "user", "pluginId": "mycelium@mycelium",
+             "enabled": false, "description": "x",
+             "path": "/h/.codex/plugins/cache/mycelium/mycelium/0.7.2/skills/analyze/SKILL.md"},
+            {"name": "mycelium:analyze", "scope": "user", "pluginId": "mycelium@other",
+             "enabled": true, "description": "another market's",
+             "path": "/h/.codex/plugins/cache/other/mycelium/1/skills/analyze/SKILL.md"},
+            {"name": "skill-creator", "scope": "system", "enabled": true,
+             "description": "codex's own", "path": "/h/.codex/skills/.system/skill-creator/SKILL.md"},
+        ]});
+        let rows = merge_skills(claude, Some(&codex), &[]);
+        let named = |name: &str| rows.iter().filter(|r| r.name == name).collect::<Vec<_>>();
+        let develop = named("develop");
+        assert_eq!(develop.len(), 1);
+        assert_eq!(develop[0].source, "project");
+        assert_eq!(
+            develop[0].description, "claude's develop",
+            "claude's words kept"
+        );
+        assert_eq!(
+            develop[0].codex.as_ref().unwrap().2.as_deref(),
+            Some(Path::new("/w/.agents/skills/develop/SKILL.md")),
+            "each agent keeps its own path"
+        );
+        assert!(develop[0].claude.is_some());
+        assert_eq!(named("goldfish").len(), 1);
+        assert!(named("goldfish")[0].codex.is_some());
+        let review = named("review");
+        assert_eq!(review.len(), 2, "a project and a user skill sharing a name");
+        let analyze = named("mycelium:analyze");
+        assert_eq!(analyze.len(), 2, "a different plugin id is another skill");
+        let ours = analyze
+            .iter()
+            .find(|r| r.group == "plugin:mycelium@mycelium")
+            .unwrap();
+        assert_eq!(ours.plugin.as_deref(), Some("mycelium"));
+        assert_eq!(ours.codex.as_ref().unwrap().0, "off");
+        assert!(ours.claude.is_some());
+        assert_eq!(named("skill-creator")[0].source, "system");
+        assert_eq!(rows.len(), 7);
+    }
+
+    /// The live catalog (claude 2.1.331's own names) adds only what no file
+    /// gives claude; MCP prompts are not skills; synced account skills take
+    /// the name claude gives them.
+    #[test]
+    fn the_live_catalog_folds_into_file_rows() {
+        let claude =
+            vec![
+            found("user", None, "goldfish", "/h/.claude/skills/goldfish/SKILL.md"),
+            found(
+                "plugin",
+                Some("decks@chimaera-plugin-pptx"),
+                "decks:decks",
+                "/h/.claude/plugins/cache/chimaera-plugin-pptx/decks/0.3.0/skills/decks/SKILL.md",
+            ),
+            found("account", None, "docx", "/h/.claude/skills/synced/o_a/docx/SKILL.md"),
+            found(
+                "account",
+                None,
+                "deep-research",
+                "/h/.claude/skills/synced/o_a/deep-research/SKILL.md",
+            ),
+            found("account", None, "goldfish", "/h/.claude/skills/synced/o_a/goldfish/SKILL.md"),
+        ];
+        let catalog: Vec<(String, String)> = [
+            "goldfish",
+            "decks:decks",
+            "deep-research",
+            "compact",
+            "__remote-workflow",
+            "docx",
+            "anthropic-skills:deep-research",
+            "claude.ai bioRxiv:analyze_preprint (MCP)",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), format!("catalog {n}")))
+        .collect();
+        let rows = merge_skills(claude, None, &catalog);
+        let names: Vec<(&str, &str)> = rows.iter().map(|r| (r.name.as_str(), r.source)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("anthropic-skills:deep-research", "account"),
+                ("anthropic-skills:goldfish", "account"),
+                ("compact", "builtin"),
+                ("decks:decks", "plugin"),
+                ("deep-research", "builtin"),
+                ("docx", "account"),
+                ("goldfish", "user"),
+            ]
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.name == "goldfish")
+                .unwrap()
+                .description,
+            "claude's goldfish",
+            "the file's words, not the catalog's"
+        );
+    }
+
+    #[test]
+    fn synced_skills_come_from_the_signed_in_accounts_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "chimaera-synced-{}-{}",
+            std::process::id(),
+            chimaera_core::generate_token()
+        ));
+        let config = dir.join(".claude");
+        let account = dir.join(".claude.json");
+        let mine = config.join("skills/synced/0a-1b_2c-3d");
+        let other = config.join("skills/synced/9f_8e");
+        for d in [&mine, &other] {
+            std::fs::create_dir_all(d.join("docx")).unwrap();
+            std::fs::write(
+                d.join("docx/SKILL.md"),
+                "---\nname: docx\ndescription: d\n---\n",
+            )
+            .unwrap();
+        }
+        // Two accounts' folders and no account: neither is guessed.
+        assert_eq!(synced_skills_dir(&config, &account), None);
+        std::fs::write(
+            &account,
+            r#"{"numStartups":3,"oauthAccount":{"organizationUuid":"0a-1b","accountUuid":"2c-3d","emailAddress":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(synced_skills_dir(&config, &account), Some(mine.clone()));
+        let skills = scan_skills(&mine);
+        assert_eq!(skills.len(), 1);
+        // An account that names a path is not an account.
+        std::fs::write(
+            &account,
+            r#"{"oauthAccount":{"organizationUuid":"../x","accountUuid":"2c"}}"#,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        assert_eq!(
+            synced_skills_dir(&config, &account),
+            Some(mine),
+            "a lone folder is the one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A probe reads: agy's updater (spawned by `agy -p /usage`) must not
     /// rewrite whichever agy it ran, managed or the user's own.
@@ -1442,7 +2468,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_past_its_deadline_keeps_the_finished_sections() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-probe-deadline-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -1457,6 +2483,15 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Run the new script once first: the first exec of a just-written
+        // executable can be held by the OS's checks (macOS scans it) for
+        // longer than the deadline below on a loaded machine — that is the
+        // test's setup, not the batch's time.
+        let warm = std::process::Command::new(&bin)
+            .args(["plugin", "details", "warm"])
+            .output()
+            .unwrap();
+        assert!(warm.status.success());
         let nonce = "n0nce";
         let argv: Vec<String> = [
             "/bin/bash",
@@ -1471,15 +2506,21 @@ mod tests {
         .map(str::to_string)
         .to_vec();
         let started = Instant::now();
-        let out = run_until(&argv, None, Duration::from_millis(1500)).await;
+        let out = run_until(
+            base_command(&argv, None, None),
+            Duration::from_secs(3),
+            false,
+        )
+        .await;
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(5),
             "the deadline held"
         );
         let sections = split_details(&out, nonce, 2);
         assert_eq!(
             sections[0].as_deref().map(parse_claude_details),
-            Some((Some(7), None, None))
+            Some((Some(7), None, None)),
+            "{out:?}"
         );
         assert_eq!(sections[1], None);
         let slow: i32 = std::fs::read_to_string(dir.join("slow.pid"))
@@ -1492,6 +2533,44 @@ mod tests {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(slow), None).is_err()
         });
         assert!(gone, "the call in flight at the deadline was killed too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch under a login shell that runs out of time is hung up on (its
+    /// HUP trap runs), never killed first; what it wrote still comes back.
+    // A bash batch hung up on: Unix's login-shell path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_shell_batch_past_its_deadline_is_hung_up_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "chimaera-probe-hup-{}-{}",
+            std::process::id(),
+            chimaera_core::generate_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sig = dir.join("signal");
+        let script = format!(
+            "trap 'echo hup > \"{}\"; exit 0' HUP; echo partial; sleep 30 & wait",
+            sig.display()
+        );
+        let argv: Vec<String> = ["/bin/bash", "-c", &script].map(str::to_string).to_vec();
+        let started = Instant::now();
+        let out = run_until(
+            base_command(&argv, None, None),
+            Duration::from_millis(500),
+            true,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the deadline held"
+        );
+        assert_eq!(out.trim(), "partial");
+        let hung_up = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(&sig).is_ok_and(|s| s.trim() == "hup")
+        });
+        assert!(hung_up, "the shell got SIGHUP before any SIGKILL");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

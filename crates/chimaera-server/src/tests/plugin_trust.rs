@@ -260,6 +260,17 @@ async fn withdrawn_trust_turns_a_plugin_off_until_trusted_again() {
     assert!(active_ids(&state, &ws).await.is_empty(), "off at once");
     let names = tool_names(&state, &sid, "kt3").await;
     assert!(!names.contains(&"echo".to_string()), "{names:?}");
+    // Measuring its guidance would run its code: the same gate refuses.
+    let (status, body) = request(
+        &state,
+        Method::GET,
+        "/api/v1/plugins/tr-untrust/guidance",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("until it is trusted"), "{why}");
 
     // Switching it on asks the question again.
     switch(&state, &ws, "tr-untrust", false).await;
@@ -650,17 +661,32 @@ async fn a_privileged_first_party_release_past_the_pin_asks() {
     assert_eq!(body["plugin"]["standing"], "verified");
     assert_eq!(body["plugin"]["tier"], "privileged");
     // The next release asks for nothing more, but the lock vouches for the
-    // pin alone: a privileged update comes through the lock or asks.
+    // pin alone: a privileged update comes through the lock or asks — a
+    // click, since it comes from the curated repository — and isn't
+    // offered as a plain Update.
     let next = toml.replacen(
         &format!("version = \"{}\"", l.version),
         "version = \"9.9.9\"",
         1,
     );
     fake.publish(&l.repo, "9.9.9", &next, &wasm);
+    let (status, body) = request(&state, Method::POST, "/api/v1/plugins/latex/check", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["update"], Value::Null, "{body}");
     let (status, body) = request(&state, Method::POST, "/api/v1/plugins/latex/update", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["trust"]["tier"], "privileged", "{body}");
     assert_eq!(body["trust"]["grown"], json!([]), "{body}");
+    assert_eq!(body["trust"]["confirm"], Value::Null, "{body}");
+    assert_eq!(body["trust"]["curated"], true, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "LaTeX 9.9.9 is newer than the version Chimaera has checked ({})",
+            l.version
+        )
+        .as_str()
+    );
     assert_eq!(
         link(&state, "latex", "current").as_deref(),
         Some(l.version.as_str())
@@ -692,6 +718,60 @@ async fn a_first_party_plugin_is_verified_and_asks_nothing() {
     assert!(
         trust::records_for_tests(&state).is_empty(),
         "the lock covers it: no record"
+    );
+}
+
+/// A sandboxed first-party release that starts changing documents asks
+/// like any growth: its digest is not the lock's, so it is not verified, and
+/// the prompt names the write. The running release keeps running.
+#[tokio::test]
+async fn a_first_party_update_that_starts_writing_asks() {
+    let (l, toml, wasm, sums) = locked_release("mycelium");
+    let fake = FakeReleases::start().await;
+    let state = state_for(&fake);
+    fake.publish_with_sums(&l.repo, &l.version, &toml, &wasm, &sums);
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/plugins/mycelium/install",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plugin"]["standing"], "verified");
+    let next = toml
+        .replacen(
+            &format!("version = \"{}\"", l.version),
+            "version = \"9.9.9\"",
+            1,
+        )
+        .replacen("api = \"0.1\"", "api = \"0.5\"", 1)
+        .replacen(
+            "[access]\n",
+            "[access]\nfiles = \"read\"\nwrites = [\"*.pptx\"]\n",
+            1,
+        );
+    fake.publish(&l.repo, "9.9.9", &next, &wasm);
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/plugins/mycelium/update",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let t = &body["trust"];
+    assert_eq!(t["tier"], "sandboxed", "{body}");
+    assert_eq!(t["from_version"], l.version.as_str());
+    assert_ne!(t["caps"], l.caps.as_str());
+    let line = "Changes *.pptx files in this workspace, never over a newer version on disk; it \
+                can't add macros, embedded objects, run-program actions or links other than web and mail \
+                links";
+    assert_eq!(texts(&t["grown"]), [line]);
+    assert!(texts(&t["can"]).contains(&line.to_string()));
+    assert_eq!(
+        link(&state, "mycelium", "current").as_deref(),
+        Some(l.version.as_str())
     );
 }
 

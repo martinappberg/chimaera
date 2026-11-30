@@ -213,7 +213,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   decompressed bytes). `PUT /api/v1/fs/file?path=&expect_hash=` (or `expect_mtime=` against a
   daemon that never sent a hash) writes atomically. Cmd/Ctrl+S saves; Mod-f searches (every
   editor, read-only ones too); the **Autosave** setting (`editor.autosave` off | after a delay,
-  `editor.autosaveDelay`) saves after idle typing and on blur / tab switch.
+  `editor.autosaveDelay`) saves after idle typing and on blur / tab switch. **Word Wrap**
+  (`editor.wordWrap`, on by default) wraps long lines to the pane in every CodeMirror surface (the
+  editor, diffs, comparisons, the settings JSON); a wrapped line's continuation rows hang under its
+  own indentation, up to half the pane width (`previews/wrap.ts`). Markdown live always wraps.
 - **Where it lives.** `fs.rs` (`file`/`read_file_response`/`read_gz_slice`, `put_file`/
   `write_file_atomic`); UI `previews/buffers.svelte.ts` (the buffer store), `CodeView.svelte` (a
   view onto a buffer) + `cm.ts`, `textCodec.ts` (byte fidelity), `merge.ts` (three-way merge over
@@ -907,7 +910,10 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   Space / Home / End page the deck, a thumbnail strip jumps, **present** goes full screen (a show
   skips hidden slides, as PowerPoint's does, and counts only the slides it shows; browsing walks
   every slide — `slideShow.ts`),
-  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it), the
+  `#slide=N` reveals a slide (clamped to the deck; `#slide=N&xywh=…` outlines a box on it),
+  `#slide=id:257` the slide with that id of the deck's own (`p:sldId`: the same slide after
+  others move; a deck with no such slide stays where it is) and `&click=K` lands it after that
+  many clicks (0: as it opens; held to the slide's clicks; shown at once, never played), the
   slide's **@** and the area tool point an agent at the slide or part of it ([Pointing at part of
   a file](#pointing-at-part-of-a-file)), and **speaker notes** (read straight from the
   package; the renderer doesn't model them) show under the stage — under the deck's zip entry cap,
@@ -922,9 +928,248 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   renderer finishes text layout asynchronously and a detached slide measures as empty and loses
   its text — and the strip mounts only the thumbnails near its visible span, two per tick. Charts
   draw with ECharts (most of the viewer's ~1.1 MB / 345 KB-gzip chunk, loaded only by a deck).
-  Animations and transitions aren't played and missing fonts fall back to the system's; the ⓘ in
-  the bar says so, and counts shapes that couldn't be drawn. Refused past 100 MB. A reveal's
+  **A placeholder looks as its layout says.** PowerPoint draws a slide's placeholder with every
+  shape property the slide leaves unsaid taken from the layout's placeholder of the same `idx`,
+  and from the master's of its kind after that; a theme builds its panels this way (a title
+  layout whose title placeholder is filled dark with white text, a "takeaways" column on a
+  tinted box). The renderer passes down a placeholder's position, size and text properties but
+  not its fill, outline, geometry, effects or style, so such a slide lost its panel and its
+  white title sat on white. Before a slide is laid out the viewer writes those properties into
+  the render model's copy of the slide (`pptxInherit.ts` `inheritLooks`, pure, over the
+  offset-carrying scan; called by `pptxDeck.ts` `materializeSlide`, the one way a slide's shapes
+  are laid out), so the renderer parses them as the shape's own: each in its place in `p:spPr`,
+  what the slide states (`a:noFill` included) kept, a picture fill given a relationship of the
+  slide's own to the same target, namespaces declared on what is copied. It is bounded and
+  fails safe: an element past 128 KiB, or one a browser's XML parser would refuse, is not
+  copied; a slide whose placeholders would take more than 1 MiB together, or whose result does
+  not parse, is drawn as written. Only the picture changes: the file, the edit history's parts
+  (a save writes the edit and nothing inherited), the timing extract and Morph's shapes keep
+  the slide as written. A bullet or a list number also takes the weight and slant of its
+  paragraph's first run, as PowerPoint draws it (`pptxBullets.ts`, on the drawn slide). And a
+  slide moved in edit mode keeps its own layout: the renderer finds a slide's layout by its
+  place in the deck, so after a reorder each place is given the layout of the slide now
+  standing there (`reindexLayouts`; before, two swapped slides were drawn on each other's
+  background and layout shapes). Held to the PowerPoint extension's eight curated themes,
+  every layout of each drawn in Chrome and WKWebView and compared with LibreOffice's rendering
+  of the same slide.
+  **Builds step click by click.** The show opens each slide as PowerPoint's
+  does, before its first click; each click (→, Space, Enter, PageDown) lands on the state
+  PowerPoint's show reaches after it (shapes and paragraphs appear and disappear, motion paths
+  land at their ends), and at the last build the next click is the next slide's first state. Back
+  lands on the previous build, or on the previous slide's last; Home, End and a jump land on a
+  slide's first state; a slide with an advance time (`advTm`) moves on by itself that long after
+  its last build, only while the show is on screen. **present** from edit mode leaves edit mode
+  first. At load each slide keeps only its timing and transition XML (`extractTiming`, capped);
+  the timing is parsed on demand by `pptxTiming.ts` (the contract and its PowerPoint-written
+  corpus: `fixtures/pptx-timing/`): browsing, the current slide's only; in the show, also the
+  slides a click can land on, hidden ones skipped, so a step back over a hidden slide lands on
+  the last build before it.
+  `pptxTag.ts` finds each top-level shape and paragraph in the drawn slide and `pptxPlay.ts`
+  hides it (`opacity: 0` + `inert`) or offsets it (`translate`; a paragraph's offset is divided
+  by the scale of a text body the renderer shrank to fit). A text box that grows to fit its text
+  is drawn at the size its text measures here, so a shape is matched by its origin and a size no
+  smaller than the file's. The bar shows a row of click dots for the slide, last in its left
+  cluster so it shifts nothing as it grows or goes (a start mark, then one dot a click; past
+  eight clicks the dots window around the build; none on a slide without clicks or in edit
+  mode). Browsing shows every slide as drawn,
+  as PowerPoint's normal view does, until a dot is used; the dot of the build on screen, clicked
+  again, or Esc, goes back to as drawn. Thumbnails and edit mode always show the slide as drawn.
+  Approximate, and said in the dots' tooltip: a slide whose timing is past the parser's caps (it
+  plays as a plain slide); a slide whose drawn shapes didn't line up with the file's (found by
+  their boxes instead); a text box whose background builds apart from its text (the renderer
+  draws one box, so it shows with its text); paragraphs the renderer didn't draw one to one (the
+  whole shape then comes with its first paragraph). Group members animate with their group.
+  **A click in the show plays its effects as motion**, read from the effect's own behaviours in
+  the file rather than a table of presets (`pptxMotion.ts`, the arithmetic of its time values in
+  `pptxFormula.ts`), so an effect outside the vocabulary, like boomerang, still plays: fades;
+  fly, float and rise (`ppt_x`/`ppt_y`, from off the slide on their side); zoom and grow
+  (`ppt_w`/`ppt_h`, `animScale`); spin, teeter and other turns; motion paths (followed at a steady
+  speed, curves sampled, ending where the build state puts the shape); wipe from the side it
+  names (`wipe(down)`, PowerPoint's "From Bottom", shows the bottom first), split, box, circle,
+  diamond, plus (`in` closes from the edges, `out` opens from the centre), blinds, wheel,
+  wedge, checkerboard and strips laid out as PowerPoint's own film shows them, each moving edge
+  a soft band 15% of its sweep as in that film (gradient masks; checkerboard's cells and strips'
+  squares as pictures); dissolve and random bars through a random pattern of fine cells or bars,
+  the same each time for a shape, filling at the film's pace (pattern pictures change 60 times
+  a second, drawn while the show is idle and loaded before a click may show them: one shown
+  before it is loaded paints a blank frame, a strobe, so a click that comes first fades); with the file's delays, durations, repeats, auto-reverse and ease in/out. An
+  arrival by a click plays the slide's on-entry step first, and "after previous" chains run on
+  their own times. A filter the viewer does not draw (the contract lists them in
+  `fixtures/pptx-timing/fallbacks.json`, under `filters`: only `slide`) fades; an entrance or exit
+  whose values can't be read fades over its duration; an emphasis that can't be read plays
+  nothing; the dots' tooltip names each such effect. **Emphasis holds** until the slide is left,
+  as in PowerPoint: a build state carries each target's size, turn, opacity and colours
+  (`fixtures/pptx-timing/README.md` R24–R32: what is held is read from the file's `fill`,
+  `autoRev`, `repeatCount` and never-ending sets, so a pulse or a full spin holds nothing; on a
+  text box animated by paragraph, a paragraph grows and turns about the centre of its own words
+  (as PowerPoint's film shows), an effect on the whole box acts on its body and never its
+  text, as PowerPoint's own film shows, and overlapping paragraph changes keep the later),
+  through later clicks, exits and re-entrances, on a jump, a step back and the presenter's
+  "next". Grow and shrink scale about the shape's centre (two grows multiply), turns add on top
+  of the shape's own rotation, transparency is instant, and colour changes blend during their
+  click and stay: fill colour replaces any fill (solid, gradient, picture) with one colour,
+  resolved against the slide's theme; line and font colour (by box or by paragraph) recolour the
+  outline and the text (on all three, a theme colour the effect names lighter or darker plays as
+  the plain theme colour, as PowerPoint's own show does, and an RGB colour keeps its shade); darken, lighten, desaturate and complementary colour shift a solid
+  fill, a gradient (which goes solid in its first stop's colour, as PowerPoint's film shows: it
+  writes `fill.type solid` beside each), the outline and the text (a picture fill gets a CSS filter
+  instead, named in the tooltip). Every click ends on exactly its build state, and its motion
+  ends there too (each animation's last frame is the landed value). Nothing animates on back,
+  Home, End, a dot or strip jump, a window joining, browsing, the presenter's own view (its now
+  and next show states at once), thumbnails or edit mode; forward clicks under 400 ms apart land
+  without playing (a click after a pause plays again); a click while one plays lands it first;
+  a slide's advance time starts once its last click has played; leaving the show, edit mode, a
+  re-read deck, hiding the pane or page and closing the view all land a playing click on its
+  state; `prefers-reduced-motion` plays nothing. A window resized while a click plays keeps it
+  playing at the new size, as PowerPoint does (the click is planned in slide px inside the `zoom`
+  fit, so nothing is re-planned; checked in Chrome and WKWebView: fitted and centred at each size,
+  landed on its state, nothing left inline). A show window following the presenter plays
+  the clicks the presenter makes and lands on the same state. Each moved element runs one Web
+  Animation over the click (`fill: both`, then cancelled), so nothing is left inline. The show (and the presenter's now and next) fits the slide with CSS
+  `zoom`, so it is laid out and painted at its real size: under a `transform: scale()` fit WebKit
+  composites the scaled stage whenever a shape animates and every label on the slide thins,
+  shifts and (above a fit of 1) blurs until the click lands. Browsing and edit mode keep the
+  transform fit; text lays out the same under both, and at every fit (WebKit sets optical sizing
+  off on every slide it draws, browse, edit, show, presenter and thumbnails alike, since it picks
+  the optical size and tracking from the used font size), which a wrap probe holds for every corpus
+  paragraph at fits 0.4–3 in Chrome and WebKit. In the native app this changed browsing from
+  earlier releases for text in the system font: no corpus paragraph changes its line count, line
+  widths move by up to 3.2% (largest at display sizes), so a line already at its box's edge can
+  wrap differently than before; browse and the show then agree. A shape that
+  grows or shrinks during a click repaints its shadow, glow or soft edge every frame: WebKit keeps
+  an SVG filter's picture from the scale it was first painted at, so a zoom from nothing drew a
+  pale smear the size of the shadow until it landed. A grow, shrink or turn is painted at the
+  size and angle it stands at in every frame (it plays through registered custom properties that
+  the shape's own `scale` and `rotate` read): played on `scale` itself WebKit stretched a picture
+  of the text drawn at the click's start, so a grown label was soft until it landed and then
+  sharpened (2,166 device px of a 1.5x grow's label changed at the landing; now 0, and a grown
+  paragraph's words at rest are as sharp as the same words laid out at that size). The last
+  animated frame and the landed one are the same picture (0 px apart in window captures of fade,
+  zoom, float, fly, wipe, grow by box and by paragraph and a path in WebKit; a shrink and a turn
+  differ 1 ms before their end only by the motion left). A paragraph's wipe, split or other filter sweeps its words padded by
+  0.7 em on the left and right and its lines by 0.55 em above and below, at PowerPoint's pace (its
+  film: 424 px/s for a 253 px line wiped from the side over 1 s, where the words alone gave 300; a
+  wipe from the top or bottom reveals a 40 pt line in 0.35 s of 1 s, and the viewer now in 0.32–0.36
+  against 0.60–0.64 unpadded; a split's edges move at 202 and 458 px/s on one and three lines,
+  the viewer's at 212 and 461; blinds, box, circle and the rest follow the same box, unfilmed). A wipe, pattern or iris is laid over the shape's whole drawing, its
+  outline and shadow included (a scaled shadow too), as PowerPoint's film lays it, and reveals the
+  shadow with the shape: while it plays the shape's box is grown to the mask's by a transparent border,
+  its content held in place to the device pixel, so nothing pops in when it lands; a shape wiped
+  while it moves, grows or turns in the same click lands where its state says. The next click
+  is planned while the show is idle, so a click only starts its animations.
+  **A slide's transition plays** when a click in the show moves on to it: first the transition from
+  the slide left (which keeps the state it was left in until the transition lands), then the new
+  slide's on-entry step (`pptxStage.svelte.ts` `playArrival`). Each kind is drawn as PowerPoint's own
+  exported film shows it (`pptxTransition.ts`; the measurements are in the contract's README):
+  fade (the incoming slide's share on smoothstep), fade through black, cut through black (the
+  old slide for half the time, black for the other half), push in four directions (both slides
+  together, easing in and out evenly), wipe in four directions and split (horizontal or vertical,
+  in or out) with PowerPoint's wide soft edge, cover and uncover in eight directions (only the
+  covering or uncovering slide moves, on the path the film shows, drawn slightly darker while it
+  moves), circle, diamond, plus and wedge growing from the centre with an edge a third of their
+  reach wide, wheel with each spoke's sector swept clockwise, box in and out (closing over the
+  first half, opening over the second), strips along the slide's diagonal, dissolve and random
+  bars in PowerPoint's own fixed patterns (read off its films, cell by cell and line by line),
+  comb (the old slide's strips sliding off alternately to each side, accelerating) and news flash
+  (the incoming slide growing and spinning in as it fades in). Diamond, plus, box, dissolve and
+  random bars play as pictures drawn and loaded while the show is idle (`maskImages`; a click
+  that comes before they are loaded, within about a third of a second, fades); comb plays on copies
+  of the outgoing slide, one a strip (a slide past 4,096 elements fades instead). The duration
+  is the file's (`p14:dur`, else `spd`: R15), as are `dir` and a wheel's `spokes`. `cut` and a
+  slide without a transition change at once. Every other kind (blinds and checkerboard, which
+  PowerPoint turns over in 3D, random, and PowerPoint 2010's and later ones such as reveal, vortex
+  or curtains) plays as a fade over its duration; the contract
+  lists each with its reason (`fallbacks.json`, `transitions`) and the ⓘ in the bar and the dots'
+  tooltip say so on such a slide. **Morph** plays by object (`pptxMorph.ts`): which shapes pair is
+  the contract's R34 (`pptxMorphPairs.ts`, read from the two slide parts as PowerPoint's film pairs
+  them: a `!!` name pairs two shapes whatever they are; otherwise only shapes of the same kind and
+  content pair, the same look first, the nearest among equals; plain names and ids decide
+  nothing). A paired shape moves, resizes, turns the short way and recolours from where the slide
+  left has it (its build state included) to its own place, on PowerPoint's clock (a short ease in,
+  a long ease out), laid out at every size so its text is never stretched; a shape without a
+  partner fades out over the first third or in over the last third, and the background
+  cross-fades. A `!!` pair of two different drawings cross-fades along its path (PowerPoint morphs
+  the outline through in-between shapes); Morph by word and by character play by object, and the
+  bar says so. Past its caps (256 shapes, 1,024 animations, 128 copied drawings), without a pair
+  to move, or on slides past R34's caps, a Morph fades. The same rules hold as for a click: a
+  transition lands on exactly the incoming slide's first state and its last frame is that picture;
+  a click or key while one plays lands it first; back, Home, End, a jump, browsing, edit mode and
+  the presenter's own view never play one (a show window following the presenter does); forward
+  clicks under 400 ms apart and `prefers-reduced-motion` cut; a slide's advance time starts when
+  its transition and last click have landed; leaving the show, a re-read deck, a hidden pane or
+  page and closing the view land it; nothing is left inline and no animation keeps running (every
+  value rides on Web Animations that are cancelled at the landing, and anything added to the
+  stage is removed). Checked in Chrome and in WKWebView.
+  Missing fonts fall back to the system's;
+  the ⓘ in the bar says so, and counts shapes that couldn't be drawn. Refused past 100 MB. A reveal's
   plain line (`deck.pptx:3`, a deck check's problem on slide 3) lands on that slide.
+  A click in the show advances one build, as the clicker would, except on a link in the slide (a
+  web link opens through the app, a slide link jumps) and when the press dragged or selected text.
+- **Presenting a deck.** **presenter** (or P) is the speaker's side of the show, on the sunken
+  surface the stage uses: this slide at its current build on the left, its top level with the next
+  click on the right, drawn live (a second render of that slide with the state it reaches: the
+  same slide one build on, or the next shown slide before its first click; after the last, the
+  same frame says "End of the show"), the speaker notes under it (nothing when the slide has
+  none), and a footer with the elapsed time, the place ("3 / 12") and the slide's click dots
+  (the bar's, so the clicks left are seen), and the time of day; the strip of every slide below,
+  hidden ones dimmed, jumps the show to a slide's first state. The timer starts the first time
+  the view opens and keeps running through presenter off and on, the show and an edit; it ticks
+  only while the view is visible, and a double-click starts it over. The keys work as in the show
+  from anywhere in the view, and ⌘S / ⌘Z / ⇧⌘Z do what the bar's save and undo do. **show in
+  window** opens the same tab in a new window that starts its own show (drag it to the
+  projector) at the place the presenter stands, and makes this view the presenter's once that
+  window is open; the button stays lit while that window answers. A localStorage invite (fresh
+  for 60 s, taken only by a document created after it, carrying the place) starts the show; a
+  blocked window clears it, leaves the view as it was and says so for a few seconds. The two
+  windows keep step over a `BroadcastChannel` named for the workspace and the deck's path while
+  either is in the show or the presenter's view: each click, jump and dot names the slide's part
+  (`ppt/slides/slide3.xml`, stable when slides are reordered) and the build. The presenter's
+  view leads: the show window always takes its place, the presenter never takes a place the show
+  window answers with, and a click made in the show window is taken by the presenter and told
+  back, so two clicks at once end on the same place in both. A deck saved again on disk mid-show
+  keeps both windows on the same slide part, the build held to its clicks. The show window never
+  edits (its edit tools stay hidden even with unsaved edits) until its show ends and it is a
+  viewer again; **edit** from the presenter's view leaves it first. The show, the presenter's
+  view, the timer, the sync and the invite are the shared show controller
+  (`show/showController.svelte.ts`, messages and the leading rule in `show/showSync.ts`); the
+  layout is `show/PresenterView.svelte` and the dots `show/ClickDots.svelte`.
+- **A deck's animation timeline.** The bar's timeline switch (offered when any slide of the deck
+  has an animation or a transition; off until asked for, and kept while the view lives, as the
+  notes and thumbnails switches are) opens a rail beside the stage, under it in a narrow pane
+  (`PptxTimeline.svelte`). It lists what PowerPoint's Animation Pane would for the slide on the
+  stage, read-only: a deck's timeline is edited in PowerPoint, and nothing here writes `p:timing`.
+  On top, one quiet line for the slide's transition: its name with its direction (`push up`,
+  `split vertical in`, `morph by word`), a mark and a time when the show moves on by itself, and
+  its duration. Then each click, numbered as the dots count them (a `start` row stands for the
+  slide before its first click; what runs there by itself is listed in its place), one row an
+  effect: the effect by the contract's name (`fly-in` `from left`, `wipe-out` `to top`,
+  `other entrance` for a preset outside the vocabulary), its target (the shape's name, `¶2` or
+  `¶2–4` and the paragraph's first words for a paragraph build, `background` for a text box's
+  fill; a shape the deck doesn't name goes by `#id`), a clock where it starts after the previous
+  effect (none where it starts with it), its own delay (`+0.5s`, in a column of its own on a
+  slide that has any) and its duration (`∞` for one that lasts until the slide ends). An effect
+  or transition the viewer plays as a fade carries `≈`, and every row's tooltip says all of it in
+  words. In a narrow rail a row's parts give way in turn: the shape's name first, then the
+  paragraph's words, the effect's name never. Sequences that a click on a shape starts are listed
+  last, each under "on a click of <shape>", outside the click order. Pointing at a row (or moving
+  to it with the keys) outlines its target on the stage, where the build on screen has put it and
+  turned as it is: an overlay of the view's own, never a style on the slide's shapes; a paragraph
+  is outlined on its own lines, and a member of a group by itself where the renderer drew one
+  element a member, else by its group. A click on a row shows the slide after that row's click (a
+  jump, so nothing plays), and the rail marks the click on the stage and keeps it in view as the
+  dots step. In edit mode the stage shows the slide as drawn, so a row selects its shape instead
+  (the rows of the selected shape are lit; nothing is selected while a shape's text is being
+  typed) and no state changes. One Tab stop among the rows; ↑ ↓ Home End move along them, Enter
+  or Space acts, Escape goes back to the slide as drawn. The rail is not part of the show, the
+  presenter's view or a show window. Its rows are worked out only while it is open
+  (`pptxTimelineRows.ts`, held to every corpus slide's golden by `pptxTimelineRows.test.ts`), 300
+  effects of a slide at a time with the rest listed on request, and a deck's strings (shape
+  names, paragraph words) are cut short and only ever rendered as text.
+  **Thumbnails are marked**: a small picture for a transition (another for Morph) and one for
+  builds with the number of clicks (`PptxSlideMarks.svelte`), laid over the thumbnail's corner so
+  the strip's layout never changes; the thumbnail's tooltip says what they are (`fade 2s · 3
+  clicks (5 effects)`). Each slide's marks are read from its timing a few slides at a time after
+  the deck opens (`DeckMarks`, without building any slide's states).
 - **Editing a deck.** The bar's **edit** turns the stage into an editor (`PptxEditLayer.svelte`):
   click a shape to select it (the grey around the slide deselects), drag it (snapping to the
   slide's edges and centre and to other shapes, with guides and a position readout in points;
@@ -971,8 +1216,13 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   on the same slide. A deck on a remote or cluster host takes a round trip run by the shell: a
   working copy on this Mac opened in PowerPoint, watched, and each save uploaded with the host's
   hash from the last download or upload as the precondition (`PUT /fs/file/stream`, streamed to
-  disk). If the host's file changed meanwhile, nothing is overwritten: the banner offers **save mine
-  as a copy**, **open theirs** or **overwrite**. A save that reached the host whose answer was lost
+  disk). While PowerPoint has that working copy open, the shell also tells the host the deck is
+  held (`POST /fs/hold`), since its `~$` owner file is on this Mac and not beside the host's
+  file: a plugin's write to the deck is then refused or waits
+  ([plugins](plugins.md#changing-documents-api-05)), though not for a deck PowerPoint has not
+  shown open within 2 minutes (the hash check still guards the upload). If the host's file changed meanwhile,
+  nothing is overwritten: the banner offers **save mine as a copy**, **open theirs** or
+  **overwrite**. A save that reached the host whose answer was lost
   (a connection that dropped under a long upload) is not such a change: the retry is refused, but
   the host reports the hash of the very save being sent, and the trip treats that as saved.
   **done** ends the trip. In a plain browser the remote deck keeps its **download**.
@@ -1082,7 +1332,15 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   an HTML report (the folder-scoped raw URL, fixed height, expand — see **HTML cards in the app**
   below);
   video/audio (`#t=start,end`, the browser seeks natively); a notebook cell (`#cell=N`, else the
-  first cell that drew a figure); a Marp slide (`#slide=N`); a markdown excerpt (`#heading`, else
+  first cell that drew a figure); a Marp slide (`#slide=N`); a PowerPoint slide (`#slide=N` or
+  `#slide=id:257`, at a click with `&click=K`; the first slide when none is named), drawn live
+  by the `.pptx` viewer's renderer into a 16:9 box that is reserved before anything loads and is
+  as large as a picture embedded the same way (as wide as the column, 420 px tall at most)
+  (`shared/embed/DeckBody.svelte` holds the box and one button that opens the deck there;
+  `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
+  loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
+  and sanitizing, one read per deck, the click's landed state, nothing played, released when it
+  scrolls away); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);
   failed loads say why, with **try again** — never a blank box.
@@ -1102,6 +1360,77 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   since nothing draws over a view. A browser tab, the Linux and Windows apps, and an app build
   without pane views — or with pane views but older than this (`native_view_show` answers
   `fit`; an older shell drops the crop silently) — keep the sandboxed frame.
+- **Pages under one fixed rule, reading the files beside them.** Every HTML page `/raw` serves gets the fixed CSP of [web views](web-views.md#an-agents-page-under-the-fixed-rule): scripts from the daemon and five library CDNs, requests and images to the daemon only (plus the declared hosts of a plugin library it imports), no forms, and no navigating away (a frame sits in `shared/guardFrame.ts`'s guard; the app's view refuses). A report that loads outside images or calls an outside API no longer reaches them here; it still opens fully in the browser pane. A preview or card asks the daemon for the page's key first (`POST /fs/page-key`, `shared/pageNeeds.ts`), so `await chimaera.url("data.csv")` reads a file in its folder by Range; `chimaera:lib/<name>/…` imports an active plugin's library, and where that plugin is off the card or preview offers "This page uses <plugin>. Turn it on here". `chimaera.reference({text, crop})` drafts with a picture.
+- **Pages that wear the theme and answer back.** An HTML page a preview or a card shows gets
+  `window.chimaera`, the page API (`chimaera-core` `page_api.js`), which the daemon appends to the
+  ticket's own page: with the pane bridge for a framed page (`?bridge=1`), alone for an app view
+  (`?api=1`, whose bridge the app injects). Pages still draw whatever they like, with any script.
+  Appended after the document, it runs after the page's own inline scripts and before
+  `DOMContentLoaded`: a page reads `window.chimaera` from that event or a click handler.
+  - **Theme.** The app's tokens arrive as CSS variables on the page's root — `--ch-bg`, `--ch-fg`,
+    `--ch-muted`, `--ch-accent`, `--ch-accent-text`, `--ch-edge`, `--ch-surface`, `--ch-hover`,
+    `--ch-focus`, `--ch-err`, `--ch-warn`, `--ch-font`, `--ch-mono`, `--ch-text-sm/md/lg`,
+    `--ch-radius` — with the mode as `data-chimaera-theme`, `chimaera.theme` and `onTheme(fn)`.
+    Only variables, never an element style, so an old report renders exactly as before. A page
+    that wears the theme — inline, any `--ch-` variable in its own `<style>` or `style`
+    attributes, or `<meta name="chimaera" content="theme">` (a linked stylesheet can't be read
+    from the page's sandbox) — also gets the theme's canvas wherever it is shown, a preview pane included: its
+    root's background when it sets none of its own, and `color-scheme` for the browser's own
+    light or dark defaults. A page that never mentions the theme keeps the browser's white. An
+    app pane's placeholder is the workbench's surface while a page loads, not white. The
+    names are a contract (`shared/pageTheme.ts`, read off the window's computed style, so custom
+    themes and the accent come through): add, never rename. CSS that uses them follows a switch
+    live. A chart library is never re-coloured token by token: a page picks the library's own
+    light or dark theme from `chimaera.theme.mode` (Plotly's `plotly_dark`, Vega-Lite's dark config,
+    GenomeSpy's `defaultThemeColors` parameter) and draws again in `chimaera.onTheme`; a library
+    without a theme keeps its own light background, so nothing ends up dark on dark — the chat host
+    frame tells agents so. A fuller mapping for a library, where it is worth it, is written once by
+    its owner: the library's plugin, or the bundled plotting toolkit (issue 396). The page's URL carries the theme
+    (`chimaera-theme`, base64url JSON) so it applies at once; a framed page hears later themes as
+    messages and never reloads, while an app view loads again for a new theme.
+  - **`chimaera.send(text)` / `chimaera.draft(text)`.** 4,000 characters at most, at most one a
+    second, led by `[from the page “title”]` so the agent knows its source. A send goes over the
+    chat socket with `origin: "page"` — the one origin a window may ask for (`ws.rs`
+    `asked_origin`) — and journals as `UserMessage.origin = "page"`
+    (`chimaera_agent::model::ORIGIN_PAGE`); the transcript shows the words without the lead and the
+    page as a quiet "from <title>" tag under the bubble (`splitPageMessage`). A send needs the person's fresh press, one message
+    per press: the app's bridge, in its own world, takes a pointer press or Enter/Space in the page
+    and consumes it (`pane_bridge.js`; nothing while an agent drives the view); for a frame, which
+    the window can't look inside, the parent takes the person at the frame (focus in it, or the
+    pointer over it: a canvas such as GenomeSpy's keeps focus out), the window's transient
+    activation with no press or key of the window's own for an activation's life (5 s), and one
+    send per activation — and with no `navigator.userActivation` a frame never sends
+    (`shared/paneFrame.ts`). Short of that evidence a send is a draft. Even then only a card in a
+    chat's own answer whose file was written while that chat ran (its mtime against the session's
+    start, `writtenDuringChat`) sends, to that chat (`shared/pageMessage.ts`, App's handler, the
+    chat's live socket; a closed one drafts instead with a notice). Anywhere else — an older file
+    the agent only embedded, a preview pane, a card in a document, a hover — both draft into the
+    agent the person works with, who sends it or not: a page that isn't the agent's own must not
+    message an agent as the person. Agents learn the variables and the two calls from the chat
+    host frame (`launcher::CHAT_HOST_PROMPT`).
+  - **Inline or a file.** `![quiz](learn/quiz.html#inline)` makes a page part of the answer: no
+    file header, box, caption or expand; it sits on the app's background at its own height — the
+    page API reports its body's height (`page_size`, clamped 48–720 px; past that it scrolls
+    inside), and its browser defaults (text, controls) follow the theme's light or dark
+    (`chimaera-inline=<max px>` in its URL, `color-scheme` on its root); up to that most it never
+    shows a scrollbar (its root's `overflow-y` is hidden, so a scrollbar can't narrow the page,
+    rewrap it and resize the card in a loop), the app's bridge always delivers the latest size
+    (held to ten a second, never dropped), and a shrink under 3 px is ignored. With no background
+    of its own the page is painted the colour behind its card (`backgroundBehind`: a chat paints
+    its own, not the window's `--bg`), so a web view's default canvas never shows as a box. A small
+    **open ↗** shows under its corner, in space the card keeps, while the pointer is over the page
+    — the pane bridge reports `hover` from trusted pointer events, since the window sees no hover
+    over a view or a site-isolated frame — and nothing moves when it does. A page laid out at
+    `height: 100%` has no height of its own and stays at the 160 px start: give a plot an explicit
+    height. Without `#inline` an HTML page is a file card, right for a report. The agent decides,
+    per embed; Chimaera never guesses from size.
+  - **Limits.** A sandboxed page can't load the app's own fonts: `--ch-mono` and `--ch-font` name
+    them with their fallbacks, so a page shows the first one the system has. `--ch-text-*` are the
+    window's root sizes; chat prose sets its own, so a page in an answer may read a step larger.
+    An app view's URL carries the theme, so a page that wears the theme reloads once a theme
+    change settles (400 ms) — it says so with `page_themed` — while a page that doesn't (an old
+    report) is never reloaded for one and keeps its scroll and state; a framed page takes a new
+    theme live either way.
 - **PDF rendering.** Cards, panes and region snapshots share nonzero raster dimensions capped at
   12 million pixels and 8192 pixels per edge (`shared/pdfCanvas.ts`). Each draw owns a fresh canvas,
   and failed draws are cancelled before their handles are discarded: a graphics-initialization
@@ -1533,3 +1862,48 @@ _Captured 2026-11-04 (the maintainer, in the session that built it)._
 - **Deliberately left out:** "we skip all real Linters" — "If something is out of scope it should
   be an extension". Core reads and highlights; checking code is not core.
 - **Do not change (or: open to change):** nothing is frozen; the area is open to improvement.
+
+### Pages in an answer (theme, inline, answering back) — why it exists
+_Captured 2026-11-27 (the maintainer, in the session that built it; their words quoted)._
+
+- **Problem it solves:** agents write HTML artifacts all the time, "something that lives within
+  the answer, such as when you try to learn things". They "should be allowed to do that however
+  they want … like when they do interactive plots with like things to teach you", and "own
+  elements" meant the *theme*, not a fixed set of components. An HTML file that is part of the
+  answer should show inline, while "sometimes … there are files we definitely should open! So
+  needs to be a good distinction between those two". A click in such a page is an answer: "should
+  this not be an automatic answer? since it is a click." The page-to-agent message is meant to be
+  general, not only for quizzes.
+- **How settled it is (intended vs provisional):** **provisional**, in the maintainer's word: an
+  experiment, and most of it — the aim included — may change once it is used.
+- **Deliberately open / where it may go:** users configure nothing ("we dont want it complicated
+  for the users") — no modes, settings or prompts for pages. Chart libraries are themed through
+  their own light/dark themes, never colour by colour ("if something has not a default theme, we
+  cant go through all of these acrobatics"); the bundled plotting toolkit is a separate task
+  (issue 396). The open button shows on hover rather than as a permanent row.
+- **Do not change (or: open to change):** **open to change** — the maintainer named nothing as
+  off limits; everything here may change if improved.
+
+### A PowerPoint deck steps through its builds — why it exists
+_Captured 2026-11-27 (the maintainer, in the session that planned and shipped it; PR #406)._
+
+- **Problem it solves:** the maintainer's decks had been Manimble decks, whose animations are
+  videos; presenting them from the app stayed rough ("the presenting view is still terrible") and
+  "when I export Manimble to powerpoint it doesn't work at all". The ask was the same fluency for
+  real PowerPoint files: "the agents REALLY understand, can inspect and see and use animations
+  etc. and the layout. Would be so awesome to have something similar in powerpoint", with the
+  deck staying a file a person opens and edits in PowerPoint ("easily edit in powerpoint
+  ourselves and for this to then be picked up (so the builder doesn't just rebuild and overwrite
+  things)"), and, for the show itself, "I just want to be able to go through the slides in a
+  nice way". Stepping builds click by click in the viewer is the first visible part of that.
+- **How settled it is (intended vs provisional):** **provisional.** Asked what here is a promise
+  and what is just how it works for now, the maintainer answered: "All can change".
+- **Decisions the maintainer made while planning** (choices, not frozen contracts): timelines
+  are edited by hand in PowerPoint, and the viewer shows them read-only; the viewer is to play
+  the common effects and Morph as motion with rare effects falling back to a fade, and every
+  click ends on what PowerPoint would show (this page's first version only shows and hides,
+  with no motion); agents write decks through the PowerPoint extension, never by regenerating
+  the file; an agent's change waits while PowerPoint has the deck open.
+- **Do not change (or: open to change):** **open to change.** The maintainer named nothing as
+  off limits: "All can change".
+

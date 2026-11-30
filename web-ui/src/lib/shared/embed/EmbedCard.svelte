@@ -5,8 +5,9 @@
    * piece shown, open in a pane, download on a remote host) over the file's
    * own compact viewer: an image (a `#xywh=` region cropped), a PDF page, a
    * code excerpt with line numbers, a table slice, a sandboxed HTML report,
-   * a player, a notebook cell, a Marp slide, a markdown excerpt — or a plain
-   * file card for everything else.
+   * a player, a notebook cell, a Marp slide, a PowerPoint slide (at the
+   * click a reference names), a markdown excerpt — or a plain file card for
+   * everything else.
    *
    * Nothing loads until the card nears its scroller's viewport. Its box is
    * reserved from the start (image dimensions come with the resolve answer),
@@ -34,7 +35,9 @@
     type TargetInfo,
     type TargetResult,
   } from "./embed";
-  import { fragmentLabel, fragmentReveal, parseEmbedFragment } from "./fragment";
+  import { deckLabel, fragmentLabel, fragmentReveal, parseEmbedFragment } from "./fragment";
+  import type { DeckPlace } from "./deckSlide";
+  import DeckBody from "./DeckBody.svelte";
   import ImageBody from "./ImageBody.svelte";
   import PdfBody from "./PdfBody.svelte";
   import CodeBody from "./CodeBody.svelte";
@@ -60,12 +63,18 @@
     compact?: boolean;
     /** The host supplies its own filename/actions (Finder's preview column). */
     chrome?: boolean;
+    /** Past the host's budget of live drawings: a deck's slide keeps its
+     *  box and opens its deck, but is not read or drawn. */
+    idle?: boolean;
     /** How to resolve when no `info` came with the card (chat prose embeds
      *  resolve against the session's directories). Default: `path` as an
      *  absolute path. Null answer = unknown (the daemon did not answer). */
     resolve?: () => Promise<TargetResult | null>;
     /** Open in a pane. Default: the workbench opener (`openPath`). */
     onOpen?: (path: string, kind: "file" | "dir", reveal?: Reveal) => void;
+    /** The chat whose answer shows the card: an HTML page in it may send
+     *  to that chat (`shared/pageMessage.ts`). */
+    chat?: string | null;
   }
 
   let {
@@ -76,8 +85,10 @@
     width = null,
     compact = false,
     chrome = true,
+    idle = false,
     resolve,
     onOpen,
+    chat = null,
   }: Props = $props();
 
   /** A fresher answer than `info` (a self-resolve, or a refresh after the
@@ -102,7 +113,31 @@
   /** The piece to show, read as links and references read it (`cell=`
    *  depends on the file's extension). */
   const frag = $derived(parseEmbedFragment(fragment, hit?.path ?? path));
-  const label = $derived(fragmentLabel(frag, tableHeaderRow(hit?.path ?? path)));
+  /** Where a deck's named slide stands, once its body has read the deck. */
+  let place = $state<DeckPlace | null>(null);
+  $effect(() => {
+    void hit?.version;
+    void fragment;
+    place = null;
+  });
+  const label = $derived(
+    kind === "pptx" ? deckLabel(frag, place) : fragmentLabel(frag, tableHeaderRow(hit?.path ?? path)),
+  );
+  /** A deck's slide in prose is a figure: the slide, and under it the
+   *  author's caption (the file's name when there is none). Known from the
+   *  name alone, so the tile has its final box before the file resolves,
+   *  while it is missing, and when it can't be reached. */
+  const figure = $derived(
+    !compact && chrome && embedKind({ path: hit?.path ?? path, kind: hit?.kind ?? "file" }) === "pptx",
+  );
+  /** A slide's figure names itself by the author's caption, in the prose's
+   *  own voice; the file's name is in its tooltip. */
+  const captioned = $derived(figure && alt !== "");
+  /** `![…](page.html#inline)`: a page that is part of the answer (a quiz, an
+   *  interactive plot), not a file to open — drawn in the prose at its own
+   *  height, without the file's header, box or caption; an open button on
+   *  hover. Without `#inline` an HTML page is a file card (a report). */
+  const inline = $derived(kind === "html" && frag.anchor === "inline" && !compact && chrome);
 
   let card = $state<HTMLElement | null>(null);
   /** Near the scroller's viewport: load (one-way — a loaded body stays). */
@@ -267,19 +302,21 @@
   class:compact
   class:bare={!chrome}
   class:fit={kind === "image" && !compact}
+  class:slide={figure}
   class:missing={current !== null && isMissing(current)}
+  class:inline
   bind:this={card}
   data-embed-kind={kind ?? "pending"}
 >
-  {#if chrome}
+  {#if chrome && !inline}
   <div class="head">
-    <button class="name" title={hit !== null ? `open ${hit.path} in a pane` : path} disabled={hit === null} onclick={open} {@attach grip}>
+    <button class="name" title={hit !== null ? `${captioned ? `${alt} — ` : ""}open ${hit.path} in a pane` : path} disabled={hit === null} onclick={open} {@attach grip}>
       {#if kind === "dir"}
         <FolderIcon size={13} />
-      {:else}
+      {:else if !captioned}
         <FileIcon path={hit?.path ?? path} size={13} />
       {/if}
-      <span class="label">{name}</span>
+      <span class="label" class:said={captioned}>{captioned ? alt : name}</span>
     </button>
     {#if label !== ""}<span class="frag" title={fragment ?? ""}>{label}</span>{/if}
     <span class="spacer"></span>
@@ -300,7 +337,26 @@
   </div>
   {/if}
 
-  {#if current === null}
+  {#if figure && hit === null}
+    <DeckBody
+      {path}
+      version=""
+      size={null}
+      at={{}}
+      name={alt !== "" ? alt : name}
+      compact={false}
+      active={false}
+      hold={current !== null
+        ? { text: `Not found: ${path}`, action: canRecheck ? "check again" : "" }
+        : failed !== null
+          ? { text: failed, action: "try again" }
+          : { text: "", action: "" }}
+      onOpen={() => {
+        checkedAt = Date.now();
+        void load();
+      }}
+    />
+  {:else if current === null}
     <div class="state" class:tile={compact}>
       {#if failed !== null}
         <span>{failed}</span>
@@ -336,7 +392,17 @@
   {:else if kind === "table" || kind === "xlsx"}
     <TableBody path={hit.path} version={hit.version} {kind} {frag} {compact} active={near} />
   {:else if kind === "html"}
-    <HtmlBody {url} title={name} {compact} active={near} visible={onScreen} />
+    <HtmlBody
+      {url}
+      title={alt !== "" ? alt : name}
+      {compact}
+      {inline}
+      active={near}
+      visible={onScreen}
+      {chat}
+      writtenAtMs={hit?.mtime_ms ?? null}
+      onOpen={open}
+    />
   {:else if kind === "video" || kind === "audio"}
     <MediaBody {url} {kind} time={frag.at?.time} {compact} active={near} onDownload={remote ? download : undefined} />
   {:else if kind === "notebook"}
@@ -351,6 +417,22 @@
       active={near}
       onOpen={open}
     />
+  {:else if kind === "pptx"}
+    <DeckBody
+      path={hit.path}
+      version={hit.version}
+      size={hit.size}
+      at={frag.at ?? {}}
+      name={alt !== "" ? alt : name}
+      where={label}
+      tabStop={!chrome}
+      {compact}
+      active={near}
+      {idle}
+      onOpen={open}
+      onPlace={(p) => (place = p)}
+      {grip}
+    />
   {:else}
     <div class="state file" class:tile={compact}>
       {#if kind === "dir"}
@@ -362,20 +444,31 @@
       {#if !chrome && kind === "file"}<span class="quiet">No inline preview for this file type.</span>{/if}
     </div>
   {/if}
-  {#if alt !== "" && kind !== null && kind !== "image" && !compact}
+  {#if alt !== "" && kind !== null && kind !== "image" && !figure && !compact && !inline}
     <div class="caption">{alt}</div>
   {/if}
 </div>
 
 <style>
+  /* Part of the answer: no box, no header, no caption — the page draws in
+     the prose on the app's background, at its own height. */
+  .embed-card.inline {
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    /* The open button sits under the page, in this kept space. */
+    overflow: visible;
+    margin-bottom: 1.7em;
+  }
   .embed-card {
     display: flex;
     flex-direction: column;
     min-width: 0;
     max-width: 100%;
-    margin: 0.5em 0;
+    margin: 0.9em 0;
     border: 1px solid color-mix(in srgb, var(--edge) 75%, transparent);
-    border-radius: 8px;
+    border-radius: 10px;
     background: color-mix(in srgb, var(--fg) 2%, var(--bg));
     overflow: hidden;
     /* Agent prose around the card must not restyle it. */
@@ -389,10 +482,86 @@
     margin: 0;
     height: 100%;
   }
-  /* A picture's card hugs the picture (a figure, not a banner). */
+  /* A picture is a figure, not a card: it hugs the picture, draws no box of
+     its own, and names the file in a caption under it. */
   .embed-card.fit {
     width: fit-content;
     min-width: min(240px, 100%);
+    border: none;
+    border-radius: 0;
+    background: none;
+    overflow: visible;
+  }
+  .embed-card.fit > .head {
+    order: 1;
+    min-height: 24px;
+    padding: 3px 0 0;
+    border-bottom: none;
+  }
+  .embed-card.fit > .head .name {
+    padding-left: 2px;
+  }
+  .embed-card.fit > :global(.image-body) {
+    padding: 0;
+    background: none;
+  }
+  .embed-card.fit:not(.bare) > :global(.image-body .frame) {
+    border-radius: 10px;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--edge) 80%, transparent);
+  }
+  .embed-card.fit.missing {
+    border: 1px dashed color-mix(in srgb, var(--edge) 75%, transparent);
+    border-radius: 10px;
+  }
+  .embed-card.fit.missing > .head {
+    order: 0;
+    padding: 0 4px 0 6px;
+  }
+  /* A deck's slide is a figure too, of a fixed shape: as wide as its slot
+     (a tile in a row of slides), the caption under the slide. */
+  .embed-card.slide {
+    width: 100%;
+    border: none;
+    border-radius: 0;
+    background: none;
+    overflow: visible;
+  }
+  .embed-card.slide.missing {
+    border: none;
+  }
+  .embed-card.slide > .head {
+    order: 1;
+    /* A fixed height, with the placeholder's (Markdown.svelte): the tile is
+       the same size before and after it becomes a card. */
+    height: 26px;
+    min-height: 0;
+    padding: 2px 0 0;
+    border-bottom: none;
+  }
+  .embed-card.slide > .head .name {
+    padding-left: 2px;
+  }
+  /* A tile is narrow: which slide and click it shows is never cut short;
+     the caption gives way, and takes the room the header's actions would
+     (the slide itself opens the deck; its menu has the rest). */
+  .embed-card.slide > .head .frag {
+    max-width: none;
+  }
+  .embed-card.slide > .head .act,
+  .embed-card.slide > .head .spacer {
+    display: none;
+  }
+  .embed-card.slide > :global(.deck-body) {
+    padding: 0;
+    background: none;
+  }
+  .embed-card.slide > :global(.deck-body .frame) {
+    margin: 0;
+    border-radius: 8px;
+  }
+  /* A caption is the author's words, not a file name. */
+  .label.said {
+    font-family: var(--ui-font);
   }
   .embed-card.missing {
     border-style: dashed;
@@ -412,7 +581,7 @@
     gap: 6px;
     min-height: 28px;
     padding: 0 4px 0 6px;
-    border-bottom: 1px solid color-mix(in srgb, var(--edge) 55%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--edge) 45%, transparent);
   }
   .missing .head {
     border-bottom-style: dashed;
@@ -426,16 +595,34 @@
     border: none;
     border-radius: 4px;
     background: none;
-    color: var(--fg);
+    /* The name is there when you look for it: the muted voice at rest (no
+       fainter: it must hold the theme's contrast floor), in ink once the
+       pointer or the keyboard is on the card. */
+    color: var(--muted);
     font: inherit;
-    font-family: var(--mono, monospace);
+    font-family: var(--file-font, var(--mono, monospace));
     font-size: var(--text-xs);
     cursor: pointer;
     transition:
       color 0.12s ease,
       background-color 0.12s ease;
   }
-  .name:hover:not(:disabled) {
+  .name > :global(svg) {
+    flex: none;
+    opacity: 0.75;
+    transition: opacity 0.12s ease;
+  }
+  .embed-card:hover .name:not(:disabled),
+  .embed-card:focus-within .name:not(:disabled) {
+    color: var(--fg);
+  }
+  .embed-card:hover .name > :global(svg),
+  .embed-card:focus-within .name > :global(svg) {
+    opacity: 1;
+  }
+  /* Out-specifies the card-hover ink above: on the name itself, the link
+     colour. */
+  .embed-card .name:hover:not(:disabled) {
     color: var(--accent);
     background: color-mix(in srgb, var(--fg) 5%, transparent);
   }
@@ -475,9 +662,23 @@
     background: none;
     color: var(--muted);
     cursor: pointer;
+    /* Actions keep their place and show with the pointer or the keyboard,
+       so nothing moves when they appear. */
+    opacity: 0;
     transition:
+      opacity 0.12s ease,
       color 0.12s ease,
       background-color 0.12s ease;
+  }
+  .embed-card:hover .act,
+  .embed-card:focus-within .act,
+  .embed-card.compact .act {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .act {
+      opacity: 1;
+    }
   }
   .act:hover {
     color: var(--accent);

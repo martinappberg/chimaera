@@ -19,6 +19,10 @@ export interface ChatHoverTarget {
   fragment: string | null;
   /** A line above the preview ("changed after this turn"). */
   note?: string;
+  /** Previewed only while the element is narrower than this (px): a
+   *  picture the transcript already draws larger than a preview would
+   *  gains nothing from one (a deck's slide standing alone). */
+  below?: number;
 }
 
 export class HoverTargets {
@@ -39,6 +43,7 @@ export class HoverTargets {
   targetOf(el: Element): HostTarget | null {
     const t = this.#map.get(el);
     if (t === undefined) return this.refs.hoverTarget(el);
+    if (t.below !== undefined && el.getBoundingClientRect().width >= t.below) return null;
     return {
       target: {
         kind: "file",
@@ -51,11 +56,22 @@ export class HoverTargets {
   }
 }
 
+/** A deck's slide as its fragment (`slide=3&click=2`, `slide=id:257`), or
+ *  null when the reference names none. */
+function slideFragment(ref: FileRef): string | null {
+  const at = ref.at;
+  const slide = at?.slideId !== undefined ? `slide=id:${at.slideId}` : at?.slide !== undefined ? `slide=${at.slide}` : null;
+  if (slide === null) return null;
+  return at?.click !== undefined ? `${slide}&click=${at.click}` : slide;
+}
+
 /** The piece of its file a path reference names, as an embed fragment: a
- *  link's own `#fragment` when it has one, else its line range. */
+ *  link's own `#fragment` when it has one, else its line range, else the
+ *  slide a path written in prose names (`deck.pptx#slide=3&click=2`), so
+ *  its preview shows that slide and not the deck's first. */
 export function refFragment(ref: FileRef, href: string | null = null): string | null {
   const hash = href?.indexOf("#") ?? -1;
   if (href !== null && hash >= 0 && hash < href.length - 1) return href.slice(hash + 1);
-  if (ref.line === undefined) return null;
+  if (ref.line === undefined) return slideFragment(ref);
   return ref.endLine !== undefined ? `L${ref.line}-L${ref.endLine}` : `L${ref.line}`;
 }

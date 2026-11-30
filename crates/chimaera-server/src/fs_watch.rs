@@ -464,7 +464,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
+            let path = chimaera_core::test_support::temp_path(format!(
                 "chimaera-fs-watch-{label}-{}-{nonce}",
                 std::process::id()
             ));
