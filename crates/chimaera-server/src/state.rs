@@ -167,7 +167,9 @@ pub(crate) struct AppState {
     pub(crate) browser_opens: crate::browser_open::BrowserOpens,
     /// Agent binaries resolved via the login shell (with `--version`),
     /// cached per agent for the daemon's lifetime;
-    /// `GET /api/v1/agents?refresh=true` bypasses and refills it.
+    /// `GET /api/v1/agents?refresh=true` refills it at most once per
+    /// `launcher::CATALOG_REFRESH_EVERY` per agent (the launcher sends it on
+    /// every open); `check=true`, a Retry and an install's check always do.
     pub(crate) agent_bins: Mutex<HashMap<agents::AgentKind, launcher::AgentDetection>>,
     /// Recent detection MISSES (the reason, whether the login shell couldn't
     /// answer, and when), served only to the catalog read

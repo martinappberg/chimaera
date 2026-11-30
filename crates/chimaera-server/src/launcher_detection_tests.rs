@@ -506,6 +506,51 @@ async fn daemon_retries_failed_discovery_and_never_caches_an_alternative_from_it
     assert_eq!(recovered.path.unwrap(), brew);
 }
 
+#[test]
+fn a_catalog_refresh_is_due_once_per_window() {
+    let now = Instant::now();
+    let ago = |d: Duration| now.checked_sub(d).expect("the clock is past a minute");
+    assert!(refresh_due(None, now), "never resolved");
+    assert!(!refresh_due(Some(now), now));
+    assert!(!refresh_due(
+        Some(ago(CATALOG_REFRESH_EVERY - Duration::from_secs(1))),
+        now
+    ));
+    assert!(refresh_due(Some(ago(CATALOG_REFRESH_EVERY)), now));
+    // A stamp later than `now` (taken on another thread meanwhile) is fresh.
+    assert!(!refresh_due(Some(now + Duration::from_secs(1)), now));
+    assert!(CATALOG_REFRESH_EVERY < MISS_TTL);
+}
+
+/// The launcher opening again (its `?refresh=true`) serves what the last
+/// resolution found; a re-check someone asked for resolves at once.
+#[tokio::test]
+async fn a_catalog_refresh_inside_the_window_serves_the_cache_until_asked_again() {
+    let f = Fixture::new();
+    let state = f.state();
+    let kind = AgentKind::Codex;
+    assert!(catalog_refresh(&state, kind, true, false), "never resolved");
+    assert!(!catalog_refresh(&state, kind, false, false), "not asked");
+    let bin = f.executable("bin/codex", "echo codex-cli 0.162.1");
+    let found = detect_with_resolver(&state, kind, true, true, |_, _| async move { Ok(bin) }).await;
+    assert!(found.path.is_ok());
+    assert!(!catalog_refresh(&state, kind, true, false), "just resolved");
+    assert!(
+        catalog_refresh(&state, AgentKind::Claude, true, false),
+        "each agent has its own window"
+    );
+    assert!(catalog_refresh(&state, kind, true, true), "Settings' Check");
+    // Served inside the window: the validated hit, no resolution.
+    let served = detect_with_resolver(&state, kind, false, true, |_, _| async {
+        panic!("a refresh inside the window serves the cache")
+    })
+    .await;
+    assert_eq!(served.path, found.path);
+    // Extensions' re-check and a changed path setting.
+    forget_misses(&state);
+    assert!(catalog_refresh(&state, kind, true, false), "asked again");
+}
+
 #[tokio::test]
 async fn managed_detection_after_a_confirmed_miss_is_reported_in_the_catalog() {
     use axum::{body::Body, http::Request};

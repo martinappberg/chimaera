@@ -24,6 +24,11 @@
 //!   deadline callback yields to tokio on each tick and interrupts the guest
 //!   once the call's wall-clock budget is spent. The deadline starts at 0, so
 //!   it is armed before every call (an unarmed store traps at once).
+//! - **Guest code runs on its own two threads** (`on_guest_threads`), never
+//!   on the daemon's async workers: a guest is CPU in 100 ms slices for up
+//!   to its whole budget, and those few workers carry every chat stream and
+//!   socket. Host functions still run in the daemon's runtime context, so
+//!   whatever they start belongs to it as before.
 //! - **Instances** are created lazily, one call at a time each (an async
 //!   mutex), at most `MAX_INSTANCES` daemon-wide (least recently used idle slot goes),
 //!   and dropped after `IDLE` (swept on access — no polling task).
@@ -161,8 +166,13 @@ const HOST_GRACE: Duration = Duration::from_secs(2);
 /// (`HostState::host_work`): hashing and splicing a 256 MiB package takes
 /// seconds of host time, which must not count against the guest's own 5 s.
 const HOST_WORK_MAX: Duration = Duration::from_secs(120);
-/// The epoch tick: the resolution of every deadline.
+/// The epoch tick: the resolution of every deadline, and the longest slice
+/// of guest CPU between two yields.
 const TICK: Duration = Duration::from_millis(100);
+/// Threads that poll guest calls (`on_guest_threads`). Calls into one
+/// instance are serialized anyway; more CPU-bound guests than this share
+/// them a `TICK` at a time, without touching the daemon's own workers.
+const GUEST_THREADS: usize = 2;
 /// Linear memory per instance.
 const MEMORY_CAP: usize = 64 << 20;
 /// Linear memory of every instance together, daemon-wide: `MAX_INSTANCES`
@@ -339,6 +349,111 @@ fn build_shared() -> wasmtime::Result<Shared> {
         linker,
         compiled: Mutex::new(Compiled::default()),
     })
+}
+
+/// The runtime whose threads poll guest calls, built on first use and never
+/// shut down. None when its threads could not be started (a host at its
+/// thread limit): calls then run on the caller's task, as they once did.
+fn guest_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static GUEST: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    GUEST
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(GUEST_THREADS)
+                // Host work goes to the daemon's blocking pool (`InHome`);
+                // this one only catches a stray drop.
+                .max_blocking_threads(GUEST_THREADS)
+                .thread_name("plugin-guest")
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "plugin guest threads did not start; guests run on the daemon's workers")
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+/// `fut` run to its end on the guest threads, awaited by the caller.
+///
+/// A guest call is CPU-bound between its epoch yields (a `TICK`) for up to
+/// its whole budget: polled on the daemon's async workers, a busy plugin
+/// would hold one of them for 100 ms at a time while chat streams and
+/// sockets wait behind it. Here only the polling moves: `InHome` keeps the
+/// caller's runtime as the current one, so what host functions start
+/// (`tokio::spawn` of a job or a package write, timers, sockets,
+/// `spawn_blocking`) is the daemon's, as before.
+///
+/// A caller that goes away aborts the task (`AbortOnDrop`), which drops
+/// `fut`, and with it the instance it owns, at the guest's next yield or
+/// at the host function it awaits: the same as a dropped caller's own
+/// future, at most one `TICK` of guest CPU later. `Err` only when the task
+/// was cancelled without that, which a runtime never shut down does not
+/// do; a panic is the caller's again.
+async fn on_guest_threads<F>(fut: F) -> Result<F::Output, String>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use tracing::Instrument;
+    let (Some(guest), Ok(home)) = (guest_runtime(), tokio::runtime::Handle::try_current()) else {
+        return Ok(fut.await);
+    };
+    let fut = Box::pin(fut.in_current_span());
+    let mut task = AbortOnDrop(guest.spawn(InHome {
+        home,
+        fut: Some(fut),
+    }));
+    match (&mut task.0).await {
+        Ok(out) => Ok(out),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(format!("the call was cancelled: {err}")),
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A future polled, and dropped, with `home` as the current runtime,
+/// whichever runtime's thread does it (`tokio_util::context::TokioContext`,
+/// plus the drop).
+struct InHome<F> {
+    home: tokio::runtime::Handle,
+    fut: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future> Future for InHome<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let this = &mut *self;
+        let _home = this.home.enter();
+        let Some(fut) = this.fut.as_mut() else {
+            return std::task::Poll::Pending;
+        };
+        let out = fut.as_mut().poll(cx);
+        if out.is_ready() {
+            this.fut = None;
+        }
+        out
+    }
+}
+
+impl<F> Drop for InHome<F> {
+    fn drop(&mut self) {
+        if let Some(fut) = self.fut.take() {
+            let _home = self.home.enter();
+            drop(fut);
+        }
+    }
 }
 
 /// The component for `m`'s build, compiled on first use (Cranelift: tens
@@ -1902,9 +2017,20 @@ impl PluginRuntime {
             let mut store = store_for(m, ws)?;
             store.data_mut().begin(state, &cx, budget, kind);
             store.set_epoch_deadline(1);
-            let made =
-                tokio::time::timeout(budget + HOST_GRACE, instantiate(&pre, &mut store)).await;
-            store.data_mut().end();
+            // A component's start-up is guest code too. The permit rides
+            // with the store, so an aborted start still counts until its
+            // store is gone.
+            let made = on_guest_threads(async move {
+                let made =
+                    tokio::time::timeout(budget + HOST_GRACE, instantiate(&pre, &mut store)).await;
+                store.data_mut().end();
+                (store, permit, made)
+            })
+            .await;
+            let (store, permit, made) = match made {
+                Ok(made) => made,
+                Err(why) => return Err(format!("{} did not start: {why}", m.name)),
+            };
             match made {
                 Ok(Ok(plugin)) => {
                     *guard = Some(Live {
@@ -1929,15 +2055,25 @@ impl PluginRuntime {
         }
         // Out of the slot for the call, back only when it finished: a
         // caller dropped mid-call (a hook claude stopped waiting for, a
-        // closed window's request) drops the instance with it, instead of
-        // leaving one wasmtime can't enter again to trap the next call.
+        // closed window's request) drops the instance with it (its guest
+        // task is aborted), instead of leaving one wasmtime can't enter
+        // again to trap the next call.
         let mut live = guard.take().expect("instantiated above");
-        live.store.data_mut().begin(state, &cx, budget, kind);
-        live.store.set_epoch_deadline(1);
-        let extra_ms = live.store.data().extra_ms.clone();
-        let outcome = within(budget + HOST_GRACE, &extra_ms, invoke(&mut live, &cx, call)).await;
-        live.store.data_mut().end();
+        let app = state.clone();
+        let ran = on_guest_threads(async move {
+            live.store.data_mut().begin(&app, &cx, budget, kind);
+            live.store.set_epoch_deadline(1);
+            let extra_ms = live.store.data().extra_ms.clone();
+            let outcome =
+                within(budget + HOST_GRACE, &extra_ms, invoke(&mut live, &cx, call)).await;
+            live.store.data_mut().end();
+            (live, outcome)
+        })
+        .await;
         slot.touch();
+        // Cancelled under the call (never, short of a runtime shutdown): the
+        // instance went with the task, and it is no fault of the plugin's.
+        let (live, outcome) = ran.map_err(|why| format!("{} did not answer: {why}", m.name))?;
         let why = match outcome {
             Ok(Ok(reply)) => {
                 *guard = Some(live);
@@ -2761,12 +2897,13 @@ async fn ask_raw_detached(
         session: None,
         mastermind: false,
     };
-    let asked = tokio::time::timeout(CALL_BUDGET + HOST_GRACE, async {
+    let sha256 = m.wasm.sha256.clone();
+    let asked = on_guest_threads(tokio::time::timeout(CALL_BUDGET + HOST_GRACE, async move {
         let plugin = instantiate(&pre, &mut store).await?;
         let mut live = Live {
             store,
             plugin,
-            sha256: m.wasm.sha256.clone(),
+            sha256,
             _permit: permit,
         };
         let Reply::Tools(defs) = invoke(&mut live, &cx, Call::Tools).await? else {
@@ -2777,15 +2914,17 @@ async fn ask_raw_detached(
             unreachable!("instructions answers Instructions")
         };
         Ok::<_, wasmtime::Error>((defs, instructions))
-    })
+    }))
     .await;
     match asked {
-        Ok(Ok((defs, instructions))) => Ok(RawOffer::of(defs, instructions)),
-        Ok(Err(err)) => Err(AskFailure::Trap(format!(
+        Ok(Ok(Ok((defs, instructions)))) => Ok(RawOffer::of(defs, instructions)),
+        Ok(Ok(Err(err))) => Err(AskFailure::Trap(format!(
             "{} did not answer: {err:#}",
             m.name
         ))),
-        Err(_) => Err(AskFailure::Late(format!(
+        // Cancelled (never, short of a runtime shutdown) refuses nothing,
+        // like a budget that ran out.
+        Ok(Err(_)) | Err(_) => Err(AskFailure::Late(format!(
             "{} did not answer within its budget",
             m.name
         ))),
@@ -3191,5 +3330,51 @@ mod tests {
         assert_eq!(budget.used, 10);
         assert!(budget.grow(10, 64, None, 64));
         assert!(!budget.grow(0, 1, None, 64));
+    }
+
+    fn thread_name() -> Option<String> {
+        std::thread::current().name().map(str::to_string)
+    }
+
+    /// Guest code is polled on the guest threads, while what it starts
+    /// (here a spawned task, as a job or a package write is) stays on the
+    /// caller's runtime: the test's single thread.
+    #[tokio::test]
+    async fn guest_code_runs_on_its_own_threads_and_its_work_on_the_callers() {
+        let home = thread_name();
+        let (polled, spawned) = on_guest_threads(async {
+            let spawned = tokio::spawn(async { thread_name() });
+            (thread_name(), spawned)
+        })
+        .await
+        .unwrap();
+        assert_eq!(polled.as_deref(), Some("plugin-guest"));
+        assert_eq!(spawned.await.unwrap(), home);
+    }
+
+    /// A caller that stops waiting takes the guest's future with it (and so
+    /// the instance it owns), as when the call ran on the caller's task.
+    #[tokio::test]
+    async fn a_dropped_caller_drops_its_guest_future() {
+        struct Gone(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = Gone(gone.clone());
+        let call = on_guest_threads(async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), call)
+            .await
+            .is_err());
+        let started = Instant::now();
+        while !gone.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never dropped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
