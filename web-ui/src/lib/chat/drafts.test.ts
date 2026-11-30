@@ -42,6 +42,19 @@ describe("composer reload safety", () => {
     vi.unstubAllGlobals();
   });
 
+  it("saves a keystroke without notifying the tab strips or rewriting the tags", () => {
+    const tags = [{ short: "◇ Which batch?", whole: "> Which batch? (you recommended: B)" }];
+    saveDraft("small", "◇ Which batch? a", [], tags);
+    let notified = 0;
+    const stop = volatileChatDrafts.subscribe(() => notified++);
+    const setItem = vi.spyOn(sessionStorage, "setItem");
+    saveDraft("small", "◇ Which batch? ab", [], tags);
+    stop();
+    expect(notified).toBe(1); // the subscription's own first call
+    expect(setItem.mock.calls.map(([key]) => key)).toEqual(["chimaera.chatDraft.small"]);
+    expect(JSON.parse(sessionStorage.getItem("chimaera.chatDraftTags.small") ?? "[]")).toEqual(tags);
+  });
+
   it("treats successfully stored text as reload-safe", () => {
     saveDraft("small", "kept across reload", []);
     expect(get(volatileChatDrafts).has("small")).toBe(false);
