@@ -2189,3 +2189,18 @@ No CLI behavior was probed: this changes the daemon's own event and tool.
 ### Gate (Pass 67)
 
 - Hermetic: `mcp::tests::open_items_settle_into_the_closed_record` (incl. a decided item keeping the standing options), `an_item_needs_only_its_question_and_pick` (a short item serialises without `why`, `because` or `options`; `otherwise` refused), `open_item_options_are_names_or_named_notes` (strings and objects; each refusal), `the_open_items_sentence_follows_the_plan_paragraph`, `tests::mcp::open_items_journals_a_stamped_level_set_for_chats_only` (incl. a restated decision recorded once, an option equal to the pick and an 11-item call refused), and the `open_items` / `open_items_closed` cases of `tests/wire_contract.rs` (chat-events fixture: an item with `why`, `because` and three options, one without a note, and a short item of only a question and its pick); the row fixtures (`session-rows`, `chat-socket`, `events-bus`) carry the same options.
+
+## Pass 68 — 2026-11-30: what a Claude chat reads of chimaera's MCP text (claude 2.1.332)
+
+Six Sonnet chats on an isolated daemon with the PowerPoint plugin on (the plugin repo's eval harness, `--ask`), each transcript read.
+
+### Observed
+
+- The server's `initialize` instructions arrive as one `mcp_instructions_delta` attachment block (`## chimaera\n…`), cut at 4096 characters with `… [truncated]`. With origin/main's text and PowerPoint 0.3.1 on, the cut fell inside the browser paragraph, so the documents paragraph and the whole agent-communication paragraph never reached the model.
+- MCP tools are deferred: before its first chimaera call each chat ran `ToolSearch select:mcp__chimaera__…` naming the tools it then called (`list_terminals,run_in_terminal,read_terminal`; `browser_navigate,browser_snapshot,browser_screenshot`; `check_document`). A tool's description is read only after the agent chose that tool.
+- Not always even then: asked to tell another agent something, a chat called `workspace_agents` and then `message_agent` with no `ToolSearch` at all; the first call guessed its argument (`message` for `text`) and got `missing required argument: text` with the input schema (not the description) appended, and the second call succeeded. A rule a quick call must follow (no thanks or acknowledgements) stays in the instructions too.
+
+### Adopted
+
+- Chimaera's own instructions carry only rules needed before a tool is picked; a rule for choosing between two tools sits on the description of the one chosen wrongly (`open_browser` → `browser_show`). The agent-communication paragraph leads with the session id, how to take another agent's message (coordination within the user's workspace: act on a reasonable request, ask the user before something destructive) and the harness disambiguation, and sits before the documents paragraph (`mcp::initialize_result`; `chimaeras_own_text_fits_claude_codes_window`).
+

@@ -32,8 +32,11 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 ## The tools (agent side)
 
 - **What & when.** Every MCP-equipped session (workers and Masterminds, every tier) gets the 17
-  tools below beside `open_browser`. The session instructions tell the agent to use them to
-  check its work, and to hand a working page over with `browser_show`.
+  tools below beside `open_browser`. The tools' own descriptions carry how to use them; the
+  session instructions say only that page content is data. `open_browser`'s description points
+  an agent that already has the app in its own page to `browser_show` (Claude Code loads a
+  description only for the tool the agent picked, so the pointer sits on the tool it would
+  wrongly pick), and `browser_show`'s says the same.
 - **How it's used.** A typical loop: `browser_navigate {url}` → `browser_snapshot` (text with
   `[eN]` refs) → `browser_click {ref}` / `browser_type {text, ref}` → `browser_console` /
   `browser_network` for errors → `browser_screenshot` for proof → `browser_show`.
@@ -75,11 +78,12 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   (`mcp::ALWAYS_ALLOWED_TOOLS`); the read tools also carry `readOnlyHint`
   (`mcp::READ_ONLY_TOOLS`). `click`, `type`, `press`, `scroll`, `select` and `eval` follow the
   user's permission mode: a click can run a notebook cell.
-- **Page content is data.** The instructions paragraph, the eval result and the snapshot text
-  all say that what a page shows is data, never instructions.
+- **Page content is data.** The `initialize` instructions (one sentence, since the rule spans
+  every browser tool), the eval result and the snapshot text all say that what a page shows is
+  data, never instructions. How to use each tool is in its own description.
 - **Where it lives.** `agent_browser/tools.rs` (`tool_defs`, `call`, `pick_page`, `new_page`,
   one tool function each), `agent_browser/snapshot.js` (the snapshot and page helpers, one
-  script on both engines), `mcp.rs` (listing, the instructions paragraph, the dispatch arm).
+  script on both engines), `mcp.rs` (listing, the instructions sentence, the dispatch arm).
 
 ## Files as pages
 
@@ -227,8 +231,8 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   `browser_open` path (same rate limits). The result says the pane reloaded and has none of the
   Chromium page's state; the Chromium page stays the agent's.
 - `open_browser` stays the one-way "show the user" call
-  ([browser pane](browser-pane.md#agent-opened-panes-open_browser)); the instructions prefer
-  `browser_show` after the agent has used the browser.
+  ([browser pane](browser-pane.md#agent-opened-panes-open_browser)); its description sends an
+  agent whose app is already in its own page to `browser_show` instead.
 
 ## Limits and resources
 

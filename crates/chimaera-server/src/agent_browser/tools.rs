@@ -351,7 +351,8 @@ pub(crate) fn tool_defs() -> Vec<Value> {
             "browser_show",
             "Hand your own page to the user: it opens as a browser pane beside you. On the app \
              engine it is the same live page (nothing reloads) and becomes a shared pane you can \
-             keep using; on Chromium the pane loads the same URL afresh in the user's window.",
+             keep using; on Chromium the pane loads the same URL afresh in the user's window. \
+             Once you have used your own page, prefer this to open_browser.",
             &[],
             json!({"page": page_prop()}),
         ),

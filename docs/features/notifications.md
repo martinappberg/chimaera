@@ -69,7 +69,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 
 - **What & when.** Every session that has the chimaera MCP server (all five chat providers, Claude
   terminals and eligible Codex terminals) can call `notify(message, title?)` — "ping me when the job finishes" now works. The
-  tool description and the MCP instructions steer agents to use it only for news the user
+  tool description steers agents to use it only for news the user
   asked for or would want while away: turn ends and permission asks are already automatic.
 - **Where it lives.** `mcp.rs` (`notify_tool_def`, `notify`, `ALWAYS_ALLOWED_TOOLS`),
   `notices.rs::push_agent_notice`.

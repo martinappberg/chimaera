@@ -3,8 +3,8 @@
 //! the initialize instructions (plain and supervised), the generated claude
 //! `--settings`, the codex chat argv — is compared byte-for-byte against
 //! fixtures. Agent communication (on by default) adds exactly its four
-//! tools and paragraph; switched off, the view is byte-for-byte the one
-//! captured before it existed (`*_off`). Only a workspace with a plugin
+//! tools and paragraph; switched off, the view is the same without them
+//! (`*_off`). Only a workspace with a plugin
 //! switched on may differ further, and only by exactly what that plugin's
 //! card says it adds.
 //!
@@ -44,6 +44,26 @@
 //! the supervised view has its own `supervised_tools.json`; the settings
 //! pre-allow `open_items`. `worker_tools.json`, `supervised_tools.json`,
 //! `worker_instructions.txt` and `worker_settings.json` change.
+//! Re-blessed 2026-11-30: chimaera's own instructions say only what no tool
+//! description can (what `@term:NAME` means, that an agent cannot link a
+//! terminal itself, page content as data, the documents conventions); how
+//! to use a linked shell moved into `run_in_terminal`'s description, and
+//! `browser_show`'s says to prefer it to `open_browser` once the agent used
+//! its own page. Every instruction file and every tool file changes, the
+//! `_off` view too; the settings and the codex argv do not.
+//! Re-blessed again 2026-11-30 after review: Claude Code loads a tool's
+//! description only for the tool it picked, so the opening keeps the rules
+//! needed before a pick (work needing a linked shell's environment runs
+//! there), `open_browser`'s description points to `browser_show`,
+//! `check_document`'s and the documents paragraph name documents written
+//! for a person to read, and the comms paragraph keeps only the session id,
+//! the authority rule, the harness disambiguation and `@agent:` (its
+//! how-to moved into `message_agent`'s description) and now comes before
+//! the documents paragraph. Every instruction and tool file changes.
+//! Re-blessed 2026-11-30 (the maintainer's call): another agent's message
+//! is coordination within the user's own workspace, to act on unless it is
+//! destructive or far from the agent's work, never to refuse; only the
+//! comms paragraph of both instruction files changes.
 
 use super::support::*;
 use crate::{lock, AppState};

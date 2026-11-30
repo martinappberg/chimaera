@@ -153,8 +153,8 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
   one-way — nothing about the page (content, screenshots, load state) comes back through it,
   and a successful call says nothing about whether the page works. To see and check a page,
   an agent uses the [agent browser](agent-browser.md)'s `browser_*` tools, and hands a
-  working page over with `browser_show`, which keeps the live page; the tool description and
-  the session instructions point there.
+  working page over with `browser_show`, which keeps the live page; `open_browser`'s
+  description points there when the app is already in the agent's own page.
 - **How it works.** The daemon parses the URL with the terminal link rules (`http` only, no
   userinfo, an explicit port unless the host is loopback — then 80; path, query and fragment
   kept), then applies the proxy's own mint allowlist (`proxy::check_target`, the function
