@@ -138,3 +138,51 @@ describe("FileEntry.changes", () => {
     expect(fresh.changes).toBe(0);
   });
 });
+
+// A deck view opens by range and reads a small deck whole in one request
+// when it knows the size: the store's own 1-byte probes carry it.
+describe("FileEntry.size", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const chunk = (mtime: string, size: number) => ({ bytes: new Uint8Array(1), size, truncated: true, mtime, hash: null });
+
+  it("keeps the size the mtime probes saw, and forgets it at an in-app save", async () => {
+    mocks.fsFile.mockResolvedValue(chunk("t1", 4096));
+    const entry = new FileEntry("decks/talk.pptx");
+    expect(entry.size).toBeNull();
+    await entry.ensureMtime();
+    expect(entry.size).toBe(4096);
+
+    mocks.fsFile.mockResolvedValue(chunk("t2", 8192));
+    await entry.revalidate();
+    expect(entry.mtime).toBe("t2");
+    expect(entry.size).toBe(8192);
+
+    entry.noteWrite("t3");
+    expect(entry.size).toBeNull();
+  });
+
+  it("waits for the probe in flight, once, and only so long", async () => {
+    let answer!: (c: ReturnType<typeof chunk>) => void;
+    mocks.fsFile.mockReturnValue(new Promise((r) => (answer = r)));
+    const entry = new FileEntry("decks/talk.pptx");
+    const probing = entry.ensureMtime();
+    void entry.ensureMtime(); // joins: still one request
+    expect(mocks.fsFile).toHaveBeenCalledTimes(1);
+
+    const size = entry.knownSize(1000);
+    answer(chunk("t1", 1234));
+    await probing;
+    await expect(size).resolves.toBe(1234);
+
+    // A probe that does not answer in time leaves the size unknown.
+    const slow = new FileEntry("decks/slow.pptx");
+    mocks.fsFile.mockReturnValue(new Promise(() => {}));
+    void slow.ensureMtime();
+    await expect(slow.knownSize(5)).resolves.toBeNull();
+    // No probe in flight: the last size, at once.
+    await expect(entry.knownSize(1000)).resolves.toBe(1234);
+  });
+});
