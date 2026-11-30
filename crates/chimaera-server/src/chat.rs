@@ -739,8 +739,10 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // A Mastermind parked because `mastermind.enabled` went off: its ledger
     // entry is dormant and its binding stays, so nothing retires it into
     // Recents or unbinds it. Its identity leaves the live maps; turning the
-    // Mastermind on respawns it from the dormant entry.
-    if crate::ledger::take_parking(id) {
+    // Mastermind on respawns it from the dormant entry. The mark is released
+    // LAST: a wake waits for it (and for the registry slot), and a respawn
+    // between the two would have its fresh identity removed here.
+    if crate::ledger::is_parking(state, id) {
         let resume = state
             .chat
             .remove(id)
@@ -758,6 +760,7 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
                 resume.as_deref(),
             );
         }
+        crate::ledger::take_parking(state, id);
         state.changes.notify_waiters();
         return;
     }
@@ -4465,6 +4468,9 @@ fn chat_mcp_auto_approve(
 /// running) and with `stopping` set (so these exits retire nothing). Bounded
 /// by the grace plus a margin; stragglers are left to the runtime's kill.
 pub(crate) async fn stop_all_for_exit(state: &Arc<AppState>) {
+    // No parked exit is handled from here on (`handle_chat_exit` returns
+    // early while stopping): the marks must not outlive the process.
+    crate::ledger::clear_parking(state);
     let live: Vec<String> = state
         .chat
         .list()

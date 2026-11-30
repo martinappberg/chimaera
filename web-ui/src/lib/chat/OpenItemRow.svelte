@@ -111,11 +111,15 @@
     onclick={toggle}
   >
     <span class="mark"><OpenGlyph /></span>
-    <span class="question">{item.question}</span>
-    {#if sourceLabel}<span class="source">{sourceLabel}</span>{/if}
-    {#if item.pick !== ""}
-      <span class="pick"><span class="arrow" aria-hidden="true">→</span><span class="sr-only">going with</span> {item.pick}</span>
-    {/if}
+    <span class="words">
+      <span class="question">{item.question}</span>
+      {#if sourceLabel}<span class="source" style:min-width="{Math.min([...sourceLabel].length, 6)}ch"
+          >{sourceLabel}</span
+        >{/if}
+      {#if item.pick !== ""}
+        <span class="pick"><span class="arrow" aria-hidden="true">→</span><span class="sr-only">going with</span> {item.pick}</span>
+      {/if}
+    </span>
     <Chevron open={expanded} />
   </button>
   {#if expanded}
@@ -190,9 +194,18 @@
   .expanded .mark {
     color: var(--accent);
   }
-  /* Room goes to the question first; the source label gives way before it
-     (its far larger shrink weight), and the pick keeps its place at the
-     end. */
+  /* The words share one baseline (the name is smaller, so by baseline, not
+     by box); the glyph and chevron stay centred on the line. Squeezed, the
+     name gives way first (its far larger shrink weight) from about 14
+     characters down to about 6 (its inline min-width, or its own length when
+     shorter), then the question; the pick keeps its place at the end. */
+  .words {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
   .question {
     flex: 0 1 auto;
     min-width: 0;
@@ -201,7 +214,7 @@
   }
   .source {
     flex: 0 1000 auto;
-    min-width: 0;
+    max-width: 14ch;
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--muted);

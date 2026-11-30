@@ -22,6 +22,42 @@ export function runningAgents(sessions: Iterable<Session>, wsId: string | null):
     .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
 }
 
+/**
+ * Which rows Running shows, in creation order: every agent with something
+ * to say (`hasPhrase`: working, waiting on you, errored, stalled, rate
+ * limited, a scheduled wake) always; idle ones fill the places left up to
+ * `max`; only idle agents fold, and never a single one behind a fold row.
+ * All of them when `expanded`. `hidden` is the number of idle agents folded.
+ */
+export function foldRunning<T>(
+  agents: readonly T[],
+  hasPhrase: (a: T) => boolean,
+  expanded: boolean,
+  max = ROWS_MAX,
+): { shown: T[]; hidden: number } {
+  if (expanded) return { shown: [...agents], hidden: 0 };
+  const busy = agents.filter(hasPhrase).length;
+  const idle = agents.length - busy;
+  let places = Math.max(0, max - busy);
+  if (idle - places === 1) places = idle;
+  if (places >= idle) return { shown: [...agents], hidden: 0 };
+  let left = places;
+  const shown = agents.filter((a) => {
+    if (hasPhrase(a)) return true;
+    if (left > 0) {
+      left -= 1;
+      return true;
+    }
+    return false;
+  });
+  return { shown, hidden: idle - places };
+}
+
+/** The fold row's words. */
+export function foldLabel(hidden: number): string {
+  return `${hidden} more idle`;
+}
+
 /** Cards or one row each, by `dashboard.cardDensity`. */
 export function useCards(count: number, density: string): boolean {
   if (density === "comfortable") return true;

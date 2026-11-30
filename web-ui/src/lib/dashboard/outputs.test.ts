@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { TimelineEntry } from "../workspace/timeline.svelte";
-import { parseEntry } from "../workspace/timeline.svelte";
+import { evidencePath, parseEntry } from "../workspace/timeline.svelte";
 import {
   OUTPUTS_PREF_MAX,
   deriveOutputs,
   gridColumns,
+  outputName,
   readOutputPrefs,
   removeOutput,
   toggleKeep,
@@ -61,6 +62,30 @@ describe("deriveOutputs", () => {
     const tiles = deriveOutputs(many, none);
     expect(tiles).toHaveLength(9);
     expect(tiles[0].path).toBe("f14.png");
+  });
+});
+
+describe("absolute outputs (a chat in a worktree outside the root)", () => {
+  const abs = "/Users/me/.chimaera/worktrees/ws-1/fix/figures/umap.png";
+
+  it("lists them beside relative ones, keyed on the path as written", () => {
+    const tiles = deriveOutputs([ep(1, ["figures/umap.png"]), ep(2, [abs])], none);
+    expect(tiles.map((t) => t.path)).toEqual([abs, "figures/umap.png"]);
+    expect(outputName(abs)).toBe("umap.png");
+  });
+
+  it("keeps and removes them by that path", () => {
+    const kept = toggleKeep(none, abs);
+    expect(deriveOutputs([], kept).map((t) => [t.path, t.kept])).toEqual([[abs, true]]);
+    const gone = removeOutput(kept, abs, 2000);
+    expect(deriveOutputs([ep(2, [abs])], gone)).toEqual([]);
+    expect(deriveOutputs([ep(3, [abs])], gone).map((t) => t.path)).toEqual([abs]);
+  });
+
+  it("resolves relative paths against the root and leaves absolute ones alone", () => {
+    expect(evidencePath("/w", "figures/a.png")).toBe("/w/figures/a.png");
+    expect(evidencePath("/w", abs)).toBe(abs);
+    expect(evidencePath(null, "figures/a.png")).toBe("figures/a.png");
   });
 });
 

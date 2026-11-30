@@ -277,7 +277,9 @@ pub(crate) async fn put_mastermind(
             agent: kind.as_str().to_string(),
         }),
     ) {
-        Ok(Some(_)) => {}
+        // A dormant entry of the previous binding (the Mastermind off) must
+        // not come back at the next boot as an ordinary chat.
+        Ok(Some(_)) => crate::ledger::forget_unbound_dormant(&state),
         Ok(None) => return err(StatusCode::NOT_FOUND, format!("unknown workspace {id}")),
         Err(e) => {
             // The in-memory binding moved but didn't reach disk. Nothing was
@@ -374,6 +376,7 @@ pub(crate) async fn delete_mastermind(
         )
             .into_response();
     }
+    crate::ledger::forget_unbound_dormant(&state);
     retire_mastermind_session(&state, &cfg.session_id).await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -459,6 +462,7 @@ pub(crate) async fn delete_workspace(
     let removed = crate::lock(&state.workspaces).remove(&id);
     match removed {
         Ok(true) => {
+            crate::ledger::forget_unbound_dormant(&state);
             if let Some(cfg) = mastermind {
                 retire_mastermind_session(&state, &cfg.session_id).await;
             }

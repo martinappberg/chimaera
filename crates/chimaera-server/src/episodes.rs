@@ -1205,6 +1205,33 @@ fn in_machine_folder(rel: &Path) -> bool {
     })
 }
 
+/// How an episode names an output at `path`, or `None` when it is not one.
+/// A path is allowed under the workspace `root` or under the session's
+/// `cwd` (the worktree the chat works in, which may be `<root>/.claude/
+/// worktrees/<name>` or a managed worktree outside the root); hidden and
+/// `node_modules` folders are judged on the path relative to the DEEPEST
+/// allowed base containing it, so a worktree's own `figs/a.png` is kept and
+/// its `.venv/x.png` is not, while `<root>/.claude/…` from a chat at the
+/// root stays out. Named workspace-relative under the root, absolute
+/// otherwise — as the episode's `files` are (`relative_to`).
+fn place_output(path: &Path, root: &Path, cwd: &Path) -> Option<String> {
+    if kept_by_machinery(&path.to_string_lossy()) {
+        return None;
+    }
+    let base = [root, cwd]
+        .into_iter()
+        .filter(|base| path.starts_with(base))
+        .max_by_key(|base| base.components().count())?;
+    let rel = path.strip_prefix(base).ok()?;
+    if rel.as_os_str().is_empty() || in_machine_folder(rel) {
+        return None;
+    }
+    Some(match path.strip_prefix(root) {
+        Ok(under_root) => under_root.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    })
+}
+
 /// Where a candidate points, lexically: absolute as written, else under
 /// `cwd`; `None` for `~` paths and `..` past the top.
 fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
@@ -1261,16 +1288,9 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
         let Some(abs) = candidate_path(written, &job.cwd) else {
             continue;
         };
-        if kept_by_machinery(&abs.to_string_lossy()) {
-            continue;
-        }
-        let Ok(rel) = abs.strip_prefix(&job.root) else {
+        let Some(rel) = place_output(&abs, &job.root, &job.cwd) else {
             continue;
         };
-        if rel.as_os_str().is_empty() || in_machine_folder(rel) {
-            continue;
-        }
-        let rel = rel.to_string_lossy().into_owned();
         if !out.contains(&rel) {
             out.push(rel);
         }
@@ -1280,10 +1300,11 @@ fn lexical_edits(job: &OutputJob) -> Vec<String> {
 
 /// The blocking batch: the root and the session folder resolved to their
 /// real paths once (a `/var` vs `/private/var` or automount spelling, a
-/// worktree cwd under the root), each candidate stat'ed and kept only when
-/// it is a file whose real path is still under the real root (a symlink out
-/// of the workspace is neither listed nor confirmed), outside machinery and
-/// hidden folders, and — for a mention — modified inside `(start, end)`.
+/// worktree cwd under or outside the root), each candidate stat'ed and kept
+/// only when it is a file whose real path is still under the real root or
+/// the real cwd (a symlink out of both is neither listed nor confirmed),
+/// placed by [`place_output`], and — for a mention — modified inside
+/// `(start, end)`.
 fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
     let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
     let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
@@ -1305,15 +1326,9 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
         let Ok(real) = std::fs::canonicalize(&abs) else {
             continue;
         };
-        let Ok(rel) = real.strip_prefix(&real_root) else {
+        let Some(rel) = place_output(&real, &real_root, &real_cwd) else {
             continue;
         };
-        if rel.as_os_str().is_empty()
-            || in_machine_folder(rel)
-            || kept_by_machinery(&real.to_string_lossy())
-        {
-            continue;
-        }
         if !edit {
             let fresh = meta
                 .modified()
@@ -1325,7 +1340,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
             }
         }
         if seen.insert(real.clone()) {
-            out.push(rel.to_string_lossy().into_owned());
+            out.push(rel);
             if out.len() >= timeline::OUTPUTS_MAX {
                 break;
             }
@@ -1680,6 +1695,70 @@ mod tests {
         assert_eq!(out, ["wt/fig.png"]);
         // Lexically too (the no-stat fallback): machine folders stay out.
         assert!(lexical_edits(&job(&real_root, &real_root, &candidates)).is_empty());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A chat in a worktree keeps its outputs: one under the root's own
+    /// `.claude/worktrees/<name>` (named workspace-relative) and one outside
+    /// the root (named absolute, as `files` names a file outside the root);
+    /// hidden folders inside either are judged from the worktree, and the
+    /// root's own `.claude/…` from a chat at the root stays out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outputs_of_a_chat_in_a_worktree_are_kept() {
+        let base = scratch("outputs-worktree");
+        let root = base.join("proj");
+        let inner = root.join(".claude/worktrees/feat");
+        let outer = base.join("managed/proj-feat");
+        for dir in [&inner, &outer] {
+            touch(&dir.join("figs/a.png"), 0);
+            touch(&dir.join(".venv/x.png"), 0);
+            touch(&dir.join("node_modules/p/y.png"), 0);
+        }
+        let leak = base.join("elsewhere/leak.png");
+        touch(&leak, 0);
+        std::os::unix::fs::symlink(&leak, outer.join("figs/link.png")).unwrap();
+        let now = crate::session_view::now_ms();
+        let window = Some((now - 1000, now + 1000));
+        let candidates = [
+            ("figs/a.png", false),
+            (".venv/x.png", false),
+            ("node_modules/p/y.png", true),
+            ("figs/link.png", false),
+        ];
+        // Under the root, in a Claude Code worktree.
+        assert_eq!(
+            confirm_outputs("ws-wt-in", job(&root, &inner, &candidates), window).await,
+            [".claude/worktrees/feat/figs/a.png"]
+        );
+        // Outside the root, in a managed worktree: absolute.
+        let real_outer = std::fs::canonicalize(&outer).unwrap();
+        assert_eq!(
+            confirm_outputs("ws-wt-out", job(&root, &outer, &candidates), window).await,
+            [real_outer.join("figs/a.png").to_string_lossy().into_owned()]
+        );
+        // Lexically too, for an edit file in each.
+        let edit = [("figs/a.png", true), (".venv/x.png", true)];
+        assert_eq!(
+            lexical_edits(&job(&root, &inner, &edit)),
+            [".claude/worktrees/feat/figs/a.png"]
+        );
+        assert_eq!(
+            lexical_edits(&job(&root, &outer, &edit)),
+            [outer.join("figs/a.png").to_string_lossy().into_owned()]
+        );
+        // A chat at the root does not list what lies in its `.claude`.
+        assert!(confirm_outputs(
+            "ws-wt-root",
+            job(
+                &root,
+                &root,
+                &[(".claude/worktrees/feat/figs/a.png", false)]
+            ),
+            window
+        )
+        .await
+        .is_empty());
         std::fs::remove_dir_all(&base).ok();
     }
 

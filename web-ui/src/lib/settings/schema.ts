@@ -308,6 +308,7 @@ const DEFS = {
     type: "boolean",
     default: false,
     scope: "daemon",
+    note: "Needs “Agents can see and message each other”.",
   },
 
   // Claude Code's own switch, set per session through the generated

@@ -10,7 +10,7 @@
   import { untrack } from "svelte";
   import { embedKind, isMissing, resolveFile, type TargetResult } from "../shared/embed/embed";
   import { lastDiskChange } from "../workspace/diskWatch";
-  import { timelineStore, type SeenMark } from "../workspace/timeline.svelte";
+  import { evidencePath, timelineStore, type SeenMark } from "../workspace/timeline.svelte";
   import OutputTile from "./OutputTile.svelte";
   import {
     OUTPUTS_GRID_MAX,
@@ -54,9 +54,9 @@
     timelineStore.available === false ? [] : deriveOutputs(timelineStore.entries, prefs, OUTPUTS_GRID_MAX * 2),
   );
 
-  function absOf(p: string): string {
-    return p.startsWith("/") || wsRoot === null ? p : `${wsRoot}/${p}`;
-  }
+  /** Tiles key on the path as the episode wrote it (relative or absolute);
+   *  resolving, opening and the disk check use the absolute one. */
+  const absOf = (p: string): string => evidencePath(wsRoot, p);
 
   /** What the daemon said about each candidate (absolute path → answer;
    *  absent = not asked yet, null = it could not answer: unknown, kept). */

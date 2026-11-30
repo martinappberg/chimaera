@@ -42,6 +42,7 @@
   import { cropBlob, referenceText } from "../pageCrop";
   import { fetchPageAccess, pluginOffer, type PageAccess, type PluginOffer } from "../pageNeeds";
   import type { WebEvent } from "../paneViewBridge";
+  import FileIcon from "../FileIcon.svelte";
 
   interface Props {
     /** The page's own `/raw` URL, as the card resolved it. */
@@ -66,9 +67,11 @@
     /** A compact glance at the whole page (the dashboard's Outputs tile):
      *  the framed page is laid out at 2.5× the box and scaled to 0.4, so a
      *  report reads as a page, not one huge cropped heading. Opt-in; off,
-     *  nothing changes. The app's own web view cannot be scaled by CSS (it
-     *  lies over the card, and its zoom moves only in the app's ⌘+/⌘−
-     *  steps), so there the page shows clipped from its top-left corner. */
+     *  nothing changes. In the app no live view is ever mounted for it — a
+     *  native view lies over the card, where CSS can neither scale it nor
+     *  make it inert, so it would scroll and swallow the tile's click —
+     *  instead the page's still from another card in this window, scaled,
+     *  or the file's icon. */
     thumbnail?: boolean;
   }
 
@@ -241,13 +244,16 @@
   });
   /** Holds a view: one of the cards most recently on screen. Off screen
    *  it stays, hidden (`shown`), so scrolling back doesn't load it again. */
-  const live = $derived(native && active && url !== null && liveViews.live(id));
+  const live = $derived(native && !thumbnail && active && url !== null && liveViews.live(id));
+  /** A native thumbnail's picture: any still of the page this window has. */
+  const thumbStill = $derived(native && thumbnail ? liveViews.anyStill(url) : null);
   const working = $derived(liveViews.active === id);
 
   // `seen` reads the list it writes: untracked, or every card on screen
   // re-runs every other one's effect without end.
   $effect(() => {
-    if (native && active && visible) untrack(() => liveViews.seen(id));
+    // A thumbnail never holds a view, so it takes no place in the budget.
+    if (native && !thumbnail && active && visible) untrack(() => liveViews.seen(id));
   });
   $effect(() => () => liveViews.drop(id));
   $effect(() => {
@@ -317,7 +323,17 @@
     {/each}
   </div>
 {/if}
-{#if native}
+{#if native && thumbnail}
+  <!-- Static by design: a picture of the page, or its icon — nothing that
+       takes the pointer. -->
+  <div class="html-body native tile thumbnail still-thumb">
+    {#if thumbStill !== null}
+      <img class="thumb-still" src={thumbStill.src} alt="" draggable="false" />
+    {:else}
+      <div class="thumb-icon"><FileIcon path={title} size={22} /></div>
+    {/if}
+  </div>
+{:else if native}
   <div class="html-body native" class:tile={compact} class:inline style:height="{height}px" bind:this={box}>
     <div class="stage" bind:this={host} bind:clientWidth={stageWidth}>
       {#if still !== null}
@@ -471,6 +487,28 @@
     width: 100%;
     height: 100%;
     border: none;
+  }
+  /* The app's thumbnail: the still scaled to the tile's width, from the top,
+     or the file's icon on the card's own tone. */
+  .still-thumb {
+    pointer-events: none;
+  }
+  .thumb-still {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: top left;
+    user-select: none;
+  }
+  .thumb-icon {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    opacity: 0.7;
   }
   /* The thumbnail: the page laid out at 2.5× the box, scaled to fit it. */
   .html-body.thumbnail {

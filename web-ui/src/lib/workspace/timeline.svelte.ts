@@ -40,6 +40,14 @@ export interface TimelineEvidence {
 /** The daemon's cap on an episode's `evidence.outputs`. */
 export const OUTPUTS_MAX = 12;
 
+/** An evidence path (`evidence.files`, `evidence.outputs`) as an absolute
+ *  one: the daemon writes a path workspace-relative when the file is under
+ *  the workspace root and absolute otherwise (a chat in a managed worktree
+ *  outside it). The rule `TimelineRow`'s own `abs` applies. */
+export function evidencePath(wsRoot: string | null, p: string): string {
+  return p.startsWith("/") || wsRoot === null ? p : `${wsRoot}/${p}`;
+}
+
 export interface TimelineCommand {
   text: string;
   exit?: number;

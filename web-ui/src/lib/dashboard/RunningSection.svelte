@@ -5,8 +5,9 @@
    * terminals. Three agents or fewer get a card each (name and task
    * progress; the goal when the chat has one; a third line only when it
    * says something — the step in progress, waiting on you, a wake, a stall,
-   * an error); more get one row each carrying that same phrase, folded only
-   * above ten. Stable creation order, never re-ranked by activity.
+   * an error); more get one row each carrying that same phrase. Stable
+   * creation order, never re-ranked; only idle agents fold, past ten rows
+   * (`foldRunning`), so nobody with something to say is ever hidden.
    * `dashboard.cardDensity` can pin either. No label: the section reads as
    * itself. Absent when nothing runs.
    */
@@ -23,7 +24,7 @@
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
   import StateDot from "./StateDot.svelte";
-  import { ROWS_MAX, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+  import { foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
   interface Props {
     sessions: Map<string, Session>;
@@ -42,13 +43,16 @@
   const terminals = $derived(terminalsLine(sessions.values(), wsId));
 
   let expanded = $state(false);
-  const rowsShown = $derived(expanded || agents.length <= ROWS_MAX + 1 ? agents : agents.slice(0, ROWS_MAX));
-  const rowsHidden = $derived(agents.length - rowsShown.length);
 
   /** Ticks "wakes in 4m" while a card or row shows one (shared clock, gated). */
   const clock = liveClock(() => visible && agents.some((s) => scheduledWake(s) !== null));
 
   const nameOf = (s: Session): string => names.get(s.id) ?? displayName(s);
+
+  /** Only idle agents fold: anyone with something to say always shows. */
+  const hasPhrase = (s: Session): boolean => runningPhrase(s, clock.ms) !== null;
+  const folded = $derived(foldRunning(agents, hasPhrase, false));
+  const rows = $derived(expanded ? agents : folded.shown);
 
   function goalTone(status: string): "active" | "idle" | "warn" {
     return status === "active" ? "active" : status === "paused" ? "idle" : "warn";
@@ -121,7 +125,7 @@
     {#if (!cards && agents.length > 0) || jobs.length > 0}
       <ListBox>
         {#if !cards}
-          {#each rowsShown as s (s.id)}
+          {#each rows as s (s.id)}
             {@const plan = planLabel(s.plan)}
             {@const phrase = runningPhrase(s, clock.ms)}
             <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
@@ -138,10 +142,10 @@
               {/snippet}
             </ListRow>
           {/each}
-          {#if rowsHidden > 0 || (expanded && agents.length > ROWS_MAX + 1)}
+          {#if folded.hidden > 0}
             <ListRow quiet onclick={() => (expanded = !expanded)}>
               {#snippet lead()}<Chevron open={expanded} />{/snippet}
-              {expanded ? "Show fewer" : `${rowsHidden} more`}
+              {expanded ? "Show fewer" : foldLabel(folded.hidden)}
             </ListRow>
           {/if}
         {/if}

@@ -1273,6 +1273,19 @@ pub(crate) fn forget_open_items(agent_id: &str) {
     crate::lock(&OPEN_ITEMS).remove(agent_id);
 }
 
+/// Unicode format characters that change how a line reads without showing:
+/// the bidi embeddings, overrides and isolates, the Arabic letter mark, and
+/// the zero-width and invisible-operator characters (plus the BOM).
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{061C}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{FEFF}')
+}
+
 /// One item from the call, checked: every required field present and
 /// non-empty after trimming, each within its cap (an error names the field,
 /// so the agent rewrites it rather than losing the end of a sentence).
@@ -1313,13 +1326,21 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
                 let text = if one_line {
                     s.trim().to_string()
                 } else {
-                    s.split_whitespace().collect::<Vec<_>>().join(" ")
+                    s.chars()
+                        .filter(|c| !is_invisible_format(*c))
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 };
-                if text.chars().any(char::is_control) {
+                if text
+                    .chars()
+                    .any(|c| c.is_control() || (one_line && is_invisible_format(c)))
+                {
                     return Err(if one_line {
                         format!(
-                            "item {n}: `{field}` is one line: drop the line breaks and control \
-                             characters"
+                            "item {n}: `{field}` is one line of plain text: drop the line \
+                             breaks, control and invisible formatting characters"
                         )
                     } else {
                         format!("item {n}: `{field}` holds a control character: write plain text")
@@ -3217,6 +3238,23 @@ mod tests {
             let err = item(field, "escape \u{1b}[31m").unwrap_err();
             assert!(err.contains("control character"), "{field}: {err}");
         }
+        // Invisible formatting (a right-to-left override, a zero-width
+        // space) is refused on one line and stripped from prose.
+        for field in ["id", "question", "pick"] {
+            for bad in [
+                "evil\u{202E}gnp.exe",
+                "zero\u{200B}width",
+                "bom\u{FEFF}",
+                "mark\u{061C}",
+            ] {
+                assert!(
+                    item(field, bad).unwrap_err().contains("one line"),
+                    "{field} {bad:?}"
+                );
+            }
+        }
+        let ok = item("because", "it\u{200B} is\u{2066} fine\u{2069}").unwrap();
+        assert_eq!(ok.because, "it is fine");
         // 120 characters of a two-byte letter fit the question's cap.
         assert!(item("question", &"é".repeat(120)).is_ok());
         assert!(item("question", &"é".repeat(121)).is_err());

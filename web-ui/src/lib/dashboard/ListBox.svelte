@@ -26,7 +26,11 @@
     background: var(--overlay-bg);
     overflow: hidden;
   }
-  .box > :global(* + *) {
+  /* Every row gets the same hairline, whatever component draws it: the
+     doubled class outranks a row's own `border: none` (a button reset in
+     ListRow), which otherwise won on source order and left asks and the
+     fold row without one. */
+  .box.box > :global(* + *) {
     border-top: 1px solid var(--edge);
   }
 </style>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "../workspace/sessions";
-import { jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+import { foldLabel, foldRunning, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
 function s(over: Partial<Session>): Session {
   return {
@@ -108,5 +108,34 @@ describe("jobs and terminals", () => {
     expect(terminalsLine([shell("t1", "ready"), shell("t2", "running")], "w")).toBe("2 terminals · 1 running a command");
     expect(terminalsLine([shell("t1", "ready")], "w")).toBe("1 terminal");
     expect(terminalsLine([], "w")).toBeNull();
+  });
+});
+
+describe("foldRunning", () => {
+  // Agents by number; the busy ones are the multiples of five.
+  const agents = Array.from({ length: 17 }, (_, i) => i + 1);
+  const busy = (n: number) => n % 5 === 0;
+
+  it("never folds a busy agent and keeps creation order", () => {
+    const { shown, hidden } = foldRunning(agents, busy, false);
+    expect(shown).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 10, 15]);
+    expect(hidden).toBe(7);
+    expect(foldLabel(hidden)).toBe("7 more idle");
+  });
+
+  it("shows every busy agent even past the limit", () => {
+    const { shown, hidden } = foldRunning(agents, (n) => n <= 12, false);
+    expect(shown).toEqual(agents.slice(0, 12));
+    expect(hidden).toBe(5);
+  });
+
+  it("never hides a single idle agent behind a fold row", () => {
+    expect(foldRunning(agents.slice(0, 11), () => false, false)).toEqual({ shown: agents.slice(0, 11), hidden: 0 });
+    expect(foldRunning(agents.slice(0, 12), () => false, false).hidden).toBe(2);
+  });
+
+  it("shows all when expanded or within the limit", () => {
+    expect(foldRunning(agents, busy, true)).toEqual({ shown: agents, hidden: 0 });
+    expect(foldRunning([1, 2, 3], () => false, false)).toEqual({ shown: [1, 2, 3], hidden: 0 });
   });
 });
