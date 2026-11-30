@@ -14,8 +14,9 @@ import { parseFileRef } from "../shared/fileRef";
  * and a path by the rule the chat's path links use (`parseFileRef`,
  * delimited: no scheme, no command line, no `*` or tab). Anything else
  * stays as marked reads it. The label is bounded like marked's (a bracket
- * nested at most twice, one line, no `<`), which also keeps the work per
- * `[` constant: each candidate reads its label once.
+ * nested at most twice, code spans closed, one line, no `<`), which also
+ * keeps the work per `[` constant: each candidate reads its label once. A
+ * line suffix (`a b.md:12`) is kept, as for an unspaced path.
  *
  * The token is marked's own `link` / `image`, built the way marked builds
  * one for `[text](<path>)`: the renderer encodes the spaces, and the
@@ -50,8 +51,7 @@ function labelEnd(src: string, open: number): number {
     else if (c === "`") {
       let run = 1;
       while (src[i + run] === "`") run += 1;
-      // The closing run is one of exactly as many; an unmatched run is
-      // literal backticks.
+      // The closing run is one of exactly as many.
       let close = -1;
       for (let j = i + run; j < limit && src[j] !== "\n"; ) {
         if (src[j] !== "`") {
@@ -66,7 +66,9 @@ function labelEnd(src: string, open: number): number {
         }
         j = k;
       }
-      i = close >= 0 ? close - 1 : i + run - 1;
+      // An unmatched run: marked's label grammar reads no link there.
+      if (close < 0) return -1;
+      i = close - 1;
     } else if (c === "[") {
       if (++depth > LABEL_DEPTH_MAX) return -1;
     } else if (c === "]" && --depth === 0) return i;
@@ -95,6 +97,9 @@ const WEB_HOST = /^(?:www\.|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.(?:com|org|net|
 /** A file extension on the last segment: letter-led; a one-letter one only
  *  where real files carry it (`.c`, `.h`, `.R`), so `Python 3.x` is prose. */
 const FILE_EXT = /\.(?:[\p{L}][\p{L}\p{N}_]{1,15}|[chrmsfd])$/iu;
+/** A line suffix after the name (`:12`, `:12:3`, `:12-20`), as
+ *  `parseFileRef` reads one. */
+const LINE_SUFFIX = /:\d{1,7}(?::\d{1,7})?(?:-\d{1,7})?$/;
 
 /** Whether `href` (escapes removed, a space in it) is plainly a file path
  *  and not prose or a web address that happens to sit in brackets. */
@@ -103,7 +108,7 @@ function plainFile(href: string): boolean {
   if (WEB_HOST.test(path)) return false;
   const segments = path.split("/");
   if (segments.some((seg) => seg !== seg.trim())) return false;
-  if (!FILE_EXT.test(segments[segments.length - 1])) return false;
+  if (!FILE_EXT.test(segments[segments.length - 1].replace(LINE_SUFFIX, ""))) return false;
   return parseFileRef(href, { delimited: true }) !== null;
 }
 

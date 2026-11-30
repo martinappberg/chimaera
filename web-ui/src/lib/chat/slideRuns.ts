@@ -169,7 +169,10 @@ export function mayBeImageOpening(text: string): boolean {
   const quote = rest[0];
   if (quote !== '"' && quote !== "'" && quote !== "(") return false;
   const end = rest.indexOf(quote === "(" ? ")" : quote, 1);
-  return end < 0 || end === rest.length - 1;
+  if (end < 0 || end === rest.length - 1) return true;
+  // A `'` can sit inside a name the chat reads with spaces
+  // (`my deck 'final'.pptx`, spacedLinks.ts): more of it may follow.
+  return quote === "'" && !/[)\n]/.test(rest.slice(end + 1));
 }
 
 /** Text on a line of its own that may yet turn out to be the start of

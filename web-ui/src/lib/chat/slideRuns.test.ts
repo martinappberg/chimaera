@@ -204,6 +204,9 @@ describe("mayBeImageOpening", () => {
       "![a](talks/my deck.pptx#slide=2",
       "![a](talks/my deck (1).pptx#slide=2",
       "![a](my file's.png",
+      // A quoted word inside a spaced name, not a title.
+      "![a](my deck 'final'.pp",
+      "![a](b 'c' d.pn",
       "![a](talks/my deck.pptx#slide=2 \"the ti",
       '![a](deck.pptx#slide=2 "the ti',
       "![a](deck.pptx#slide=2 'the title'",
@@ -212,6 +215,12 @@ describe("mayBeImageOpening", () => {
       "![a caption on\ntwo lines",
     ]) {
       expect(mayBeImageOpening(t), t).toBe(true);
+    }
+  });
+
+  it("is false once a quoted name or title closes the destination", () => {
+    for (const t of ["![a](my deck 'final'.pptx#slide=2)", "![a](b 'c' d.png) and", "![a](b 'c' d\ne"]) {
+      expect(mayBeImageOpening(t), t).toBe(false);
     }
   });
 

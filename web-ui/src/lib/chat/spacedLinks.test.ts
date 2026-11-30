@@ -52,6 +52,34 @@ describe("spaced file links in chat", () => {
     expect(html).toBe(parse("![UMAP of all cells](<figs/umap all cells.png>)"));
   });
 
+  it("keeps a line suffix, as the unspaced form does", () => {
+    for (const [spaced, line, col, endLine] of [
+      ["notes/a b.md:12", 12, undefined, undefined],
+      ["notes/a b.md:12:3", 12, 3, undefined],
+      ["notes/a b.md:12-20", 12, undefined, 20],
+    ] as const) {
+      const html = parse(`[x](${spaced})`);
+      const plain = parse(`[x](${spaced.replace("a b", "ab")})`);
+      expect(html, spaced).toContain(`href="${spaced.replace(" ", "%20")}"`);
+      expect(plain).toContain("<a ");
+      const href = /href="([^"]+)"/.exec(html)![1];
+      expect(hrefRef(href), spaced).toEqual({
+        path: "notes/a b.md",
+        line,
+        ...(col !== undefined ? { col } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      });
+    }
+    // Not a line suffix: the name has no extension after it.
+    expect(parse("[x](notes/a b:12)")).toBe(parseBefore("[x](notes/a b:12)"));
+  });
+
+  it("keeps a quoted word inside a name", () => {
+    expect(parse("![a](talks/my deck 'final'.pptx#slide=2)")).toContain(
+      'src="talks/my%20deck%20&#39;final&#39;.pptx#slide=2"',
+    );
+  });
+
   it("keeps a fragment, a slide included", () => {
     expect(parse("[results](notes/run report.md#results)")).toContain('href="notes/run%20report.md#results"');
     expect(parse("![s](talks/lab meeting.pptx#slide=3)")).toContain('src="talks/lab%20meeting.pptx#slide=3"');
@@ -85,6 +113,8 @@ describe("spaced file links in chat", () => {
       "`[x](a b.md)` and ``[y](c d.md)``",
       // An escaped bracket opens nothing.
       "\\[x](a b.md)",
+      // An unmatched backtick in the label, as marked's label grammar.
+      "[`](a b.md)",
       // Prose and web addresses that only look like paths.
       "[see](input/output section)",
       "[here](is it a/b?)",
