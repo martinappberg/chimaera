@@ -1343,6 +1343,9 @@ async fn retire_off_reactor(state: &Arc<AppState>, entry: &LedgerEntry, last_act
 /// nothing recognizable and are skipped). Returns whether a row landed.
 /// Blocking.
 fn retire_to_recents(state: &Arc<AppState>, entry: &LedgerEntry, last_active: u64) -> bool {
+    // Not coming back under this id: the files its agent ran with go (on the
+    // blocking pool, like every caller of this).
+    crate::agents::remove_session_files(&state.runtime_dir(), &entry.id);
     let Some(agent) = &entry.agent else {
         return false; // shells have no conversation to remember
     };

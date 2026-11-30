@@ -444,6 +444,18 @@ async fn retire_mastermind_session(state: &Arc<AppState>, session_id: &str) {
     // recents::retire would have done).
     crate::upload::prune_session_uploads(state, session_id);
     crate::environment::remove_prelude_file(&state.runtime_dir(), session_id);
+    // Its files go once the killed process is reaped (bounded), so a dying
+    // agent's statusline wrapper can't write a stamp file back after them.
+    let (reaped, id) = (state.clone(), session_id.to_string());
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (reaped.chat.get(&id).is_some() || reaped.sessions.get(&id).is_some())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        crate::agents::remove_session_files_later(reaped.runtime_dir_later(), &id);
+    });
     state.changes.notify_waiters();
 }
 

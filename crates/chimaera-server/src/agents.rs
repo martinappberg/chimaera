@@ -159,6 +159,56 @@ pub(crate) fn write_fork_context(
     Ok(path)
 }
 
+/// Every per-session file the daemon may have written under the runtime
+/// folder for `session_id`: the generated settings and MCP config, the fork
+/// context, the statusline wrapper and its two stamp files, the auth header
+/// and the SessionStart hook script. A new kind of per-session file belongs
+/// here, or it outlives its session.
+pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) -> Vec<PathBuf> {
+    let script = statusline_script_path(runtime, session_id);
+    vec![
+        settings_path(runtime, session_id),
+        mcp_config_path(runtime, session_id),
+        fork_context_path(runtime, session_id),
+        script.with_extension("stamp"),
+        script.with_extension("conv"),
+        script,
+        statusline_header_path(runtime, session_id),
+        hook_script_path(runtime, session_id),
+    ]
+}
+
+/// Remove a session's files ([`session_file_paths`]) once its identity has
+/// ended (`recents::retire`). Blocking: callers on the reactor go through
+/// [`remove_session_files_later`]. A file already gone is not an error.
+pub(crate) fn remove_session_files(runtime: &std::path::Path, session_id: &str) {
+    for path in session_file_paths(runtime, session_id) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, path = %path.display(), "failed to remove session file");
+            }
+        }
+    }
+}
+
+/// [`remove_session_files`] off the reactor when one is running (the runtime
+/// folder's resolution and eight unlinks; a stalled NFS-backed runtime
+/// folder must not hold a worker), inline otherwise. `runtime` is
+/// `AppState::runtime_dir_later`.
+pub(crate) fn remove_session_files_later(
+    runtime: impl FnOnce() -> PathBuf + Send + 'static,
+    session_id: &str,
+) {
+    let id = session_id.to_string();
+    let remove = move || remove_session_files(&runtime(), &id);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(remove);
+        }
+        Err(_) => remove(),
+    }
+}
+
 pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
     let path = fork_context_path(runtime, session_id);
     if let Err(error) = std::fs::remove_file(&path) {
@@ -175,7 +225,8 @@ pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
 /// claude 2.1.20x). SessionStart is not among them: Claude Code skips `http`
 /// hooks for SessionStart ("HTTP hooks are not supported for SessionStart",
 /// claude 2.1.332, Pass 69), so it rides [`SESSION_START_MATCHER`]'s command
-/// hook instead.
+/// hook instead. `PreCompact` / `PostCompact` may join safely: they map to no
+/// state (`agent_state::map_event`), since a `/compact` ends no turn.
 const HOOK_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PreToolUse",
