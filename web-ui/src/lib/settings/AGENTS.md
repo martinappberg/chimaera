@@ -109,8 +109,8 @@ Rosters keep filtering out a bound Mastermind session either way.
   so importing it mutates document styles. Intentional, but be aware of import-order
   sensitivity during any restructure. Interface chrome consumes the shared `--text-*`
   scale; chat overrides it locally, while terminal/editor keep content-specific settings.
-  Defaults: interface 13.5 px (`--text-xs/sm/md/lg` = 11.5/12.5/13.5/15.5, mirrored as
-  `app.css` fallbacks), chat 14 px at line height 1.6, rendered Markdown 14 px.
+  Defaults: interface 14 px (`--text-xs/sm/md/lg` = 12/13/14/16, mirrored as
+  `app.css` fallbacks), chat 14.5 px at line height 1.6, rendered Markdown 14 px.
 - **Reading Width (`chat.contentWidth`) is the column width**, not a cap on 48em:
   `ChatView`'s `--chat-column` and `MarkdownView`/`mdLive`'s `--doc-measure` use it
   directly (default 680, the desktop app's column). Wrapping it in a `min()` with an em measure
