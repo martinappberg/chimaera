@@ -20,13 +20,14 @@
   import { pageVisible } from "../shared/visibility";
   import { messageTimestampRefreshIn } from "../shared/time";
   import OpenGlyph from "./OpenGlyph.svelte";
+  import RecommendedTag from "./RecommendedTag.svelte";
   import { fold } from "./motion";
   import { explanation, openJumpLinks, optionNames, type OpenItem, type OpenJump } from "./openItems";
 
   /**
    * One open item: one line in the host's body type — the question, then
-   * "Recommended: <pick>" with only the word muted — and the whole line is
-   * the button. Opened, the agent's reasons follow as one paragraph (why,
+   * the pick led by a small "Recommended" tag (the chat's "Left open for
+   * you" block leads it the same way) — and the whole line is the button. Opened, the agent's reasons follow as one paragraph (why,
    * the reason, the alternative), then quiet links: Reply, and "asked at
    * 5:46 PM" into the chat where it was raised ("changed at …" when it
    * changed). The chat's Open card and the dashboard draw this same row;
@@ -151,7 +152,7 @@
           >{sourceLabel}</span
         >{/if}
       {#if item.pick !== ""}
-        <span class="pick"><span class="rec">Recommended:</span> <span class="picked">{item.pick}</span></span>
+        <span class="pick"><RecommendedTag /> <span class="picked">{item.pick}</span></span>
       {/if}
     </span>
   </button>
@@ -290,17 +291,15 @@
   }
   .pick {
     flex: 0 2 auto;
-    min-width: 0;
+    /* Room for the whole tag: an ellipsis can't cut inside it, so a narrower
+       pick would show half a pill; the question gives way instead. */
+    min-width: 7.5em;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .rec {
-    color: var(--muted);
-  }
-  /* The pick stands out: the accent's text tone (contrast holds in both
-     themes), a touch heavier. */
+  /* The tag marks the pick; the pick itself is the text's ink, a touch
+     heavier. */
   .picked {
-    color: var(--accent-text);
     font-weight: 500;
   }
   .body {
