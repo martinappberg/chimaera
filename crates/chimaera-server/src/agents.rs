@@ -49,6 +49,84 @@ fn agents_runtime_dir(runtime: &std::path::Path) -> PathBuf {
     runtime.join("agents")
 }
 
+/// Make the runtime folder and its `agents/` folder private before a
+/// session's files go in: they hold the session key and scripts the agent
+/// runs. The runtime folder can be a predictable name under a shared `/tmp`
+/// (`/tmp/chimaera-<uid>`) that another user could have made first; one
+/// that is not this user's own real folder is refused with the reason (the
+/// spawn fails visibly), and one of ours that is only too open is tightened
+/// to 0700. A link the user made (`CHIMAERA_RUNTIME_DIR`, `$CHIMAERA_HOME/run`
+/// or `$XDG_RUNTIME_DIR/chimaera` pointing elsewhere) is followed once, and
+/// its target held to the same rules; a link another user made is refused,
+/// since only its owner could have put it there. Returns the `agents/` folder.
+pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let agents = agents_runtime_dir(runtime);
+    for dir in [runtime, agents.as_path()] {
+        private_dir(dir).with_context(|| {
+            format!(
+                "refusing to write agent session files under {}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(agents)
+}
+
+/// [`chimaera_core::ensure_private_dir`], tightening a folder that is ours
+/// and real but group- or world-accessible (an older daemon made `agents/`
+/// 0755) instead of refusing it, and following a link of our own to its
+/// target (see [`ensure_agents_dir`]).
+fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let euid = nix::unistd::Uid::effective().as_raw();
+    if let Ok(link) = std::fs::symlink_metadata(path) {
+        if link.file_type().is_symlink() && link.uid() == euid {
+            let target = std::fs::canonicalize(path)?;
+            return private_dir(&target);
+        }
+    }
+    let Err(refused) = chimaera_core::ensure_private_dir(path) else {
+        return Ok(());
+    };
+    let meta = std::fs::symlink_metadata(path)?;
+    let ours = meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid;
+    if !ours {
+        return Err(refused);
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    chimaera_core::ensure_private_dir(path)
+}
+
+/// Write `bytes` to `path` with `mode` from the first byte: a fresh file is
+/// created under a temporary name with that mode, then renamed over `path`,
+/// so the content is never readable with wider permissions and an existing
+/// file (whatever its mode or owner) is replaced, not written through.
+fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.tmp",
+        &chimaera_core::generate_token()[..12]
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("failed to write {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Path to a session's generated `--settings` file. The single source for the
 /// `{id}-settings.json` convention — the writer ([`write_settings`]) and the
 /// respawn reader (`chat::resolve_respawn_inputs`) must agree.
@@ -75,25 +153,9 @@ pub(crate) fn write_fork_context(
     session_id: &str,
     context: &str,
 ) -> anyhow::Result<PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
     let path = fork_context_path(runtime, session_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
-    file.write_all(context.as_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    ensure_agents_dir(runtime)?;
+    write_private_file(&path, context.as_bytes(), 0o600)?;
     Ok(path)
 }
 
@@ -106,12 +168,15 @@ pub(crate) fn remove_fork_context(runtime: &std::path::Path, session_id: &str) {
     }
 }
 
-/// Hook events wired into the generated settings file. Everything the state
-/// machine consumes, plus PostToolUse so long tool-free stretches still
-/// refresh "running", plus SubagentStart/Stop for the live-subagent roster
-/// (payloads carry `agent_id`/`agent_type` — verified claude 2.1.20x).
-const HOOK_EVENTS: [&str; 10] = [
-    "SessionStart",
+/// Hook events wired into the generated settings file as `http` hooks.
+/// Everything the state machine consumes, plus PostToolUse so long tool-free
+/// stretches still refresh "running", plus SubagentStart/Stop for the
+/// live-subagent roster (payloads carry `agent_id`/`agent_type` — verified
+/// claude 2.1.20x). SessionStart is not among them: Claude Code skips `http`
+/// hooks for SessionStart ("HTTP hooks are not supported for SessionStart",
+/// claude 2.1.332, Pass 69), so it rides [`SESSION_START_MATCHER`]'s command
+/// hook instead.
+const HOOK_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
@@ -130,11 +195,29 @@ pub(crate) fn statusline_script_path(runtime: &std::path::Path, session_id: &str
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.sh"))
 }
 
-/// Path to a session's statusline auth-header file (mode 0600): it holds the
-/// `Authorization: Bearer <key>` line the wrapper's curl reads via `-H @file`.
+/// The SessionStart sources the command hook answers: a start and a resume
+/// carry the cluster context (once per record) and active plugins' lines;
+/// `compact` and `clear`, which lose what the context held, the cluster
+/// context again, and `compact` a chat's unfinished plan.
+const SESSION_START_MATCHER: &str = "startup|resume|compact|clear";
+
+/// How long a SessionStart answer waits for the cluster context and for
+/// active plugins' lines, each (they are found together): well inside the
+/// hook script's `curl -m 8`, so the answer is written before curl gives up.
+/// What misses it is left for a later carrier.
+const SESSION_START_BUDGET: Duration = Duration::from_secs(4);
+
+/// Path to a session's SessionStart hook script ([`write_hook_script`]).
+pub(crate) fn hook_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-hook.sh"))
+}
+
+/// Path to a session's auth-header file (mode 0600): it holds the
+/// `Authorization: Bearer <key>` line the statusline wrapper's and the
+/// SessionStart hook's curl read via `-H @file`.
 /// The key rides this file, NOT the curl argv — `/proc/<pid>/cmdline` is
 /// world-readable on shared login nodes, so the live curl must never carry
-/// the secret as an argument. Same runtime dir / lifecycle as the script.
+/// the secret as an argument. Same runtime dir / lifecycle as the scripts.
 pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
 }
@@ -185,14 +268,22 @@ pub(crate) fn write_settings(
     plugin_tools: &[String],
     compaction: Compaction,
 ) -> anyhow::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?key={key}");
     let hook = json!({ "type": "http", "url": url, "timeout": 10 });
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
         hooks.insert(event.to_string(), json!([{ "hooks": [hook] }]));
     }
+    // The flag layer's hooks run beside the user's and the project's, never
+    // instead of them.
+    let script = write_hook_script(runtime, session_id, key, port)?;
+    hooks.insert(
+        "SessionStart".into(),
+        json!([{
+            "matcher": SESSION_START_MATCHER,
+            "hooks": [{ "type": "command", "command": sh_quote(&script), "timeout": 10 }],
+        }]),
+    );
     let mut settings = json!({ "hooks": hooks });
     if let Some(theme) = theme {
         settings["theme"] = json!(theme);
@@ -256,14 +347,8 @@ pub(crate) fn write_settings(
     }
 
     let path = settings_path(runtime, session_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    ensure_agents_dir(runtime)?;
+    write_private_file(&path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
     Ok(path)
 }
 
@@ -287,8 +372,6 @@ pub(crate) fn write_agy_settings(
     port: u16,
     user: Option<&serde_json::Value>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    use std::os::unix::fs::PermissionsExt;
-
     let Some(passthrough) = statusline_passthrough(user) else {
         return Ok(None);
     };
@@ -304,14 +387,8 @@ pub(crate) fn write_agy_settings(
     }
     let settings = json!({ "statusLine": statusline });
     let path = settings_path(runtime, session_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    ensure_agents_dir(runtime)?;
+    write_private_file(&path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
     Ok(Some(path))
 }
 
@@ -373,8 +450,10 @@ pub(crate) fn refresh_settings_compaction(
     path: &std::path::Path,
     compaction: Compaction,
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
+    // The file sits in `<runtime>/agents/`: both stay private on reuse too.
+    if let Some(runtime) = path.parent().and_then(|agents| agents.parent()) {
+        ensure_agents_dir(runtime)?;
+    }
     let body = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     let mut settings: serde_json::Value = serde_json::from_slice(&body)
         .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -405,11 +484,7 @@ pub(crate) fn refresh_settings_compaction(
     if *object == before {
         return Ok(());
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
-    Ok(())
+    write_private_file(path, &serde_json::to_vec_pretty(&settings)?, 0o600)
 }
 
 /// Whether/how to wrap the user's statusline: `Some(passthrough_command)` =
@@ -448,6 +523,63 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// How the generated scripts start curl: `-q` (it must come first) skips the
+/// user's `.curlrc`, whose `-i`, `-w` or `--trace` would corrupt what the
+/// hook prints (Claude reads it as context) and whose proxy would reroute
+/// the POST; `--noproxy '*'` keeps a `http_proxy` / `ALL_PROXY` from the
+/// environment (common on cluster nodes) from sending the session key to a
+/// proxy instead of the loopback daemon.
+const CURL: &str = "curl -q --noproxy '*'";
+
+/// Write the Bearer-header file (0600) the generated scripts' curl
+/// authenticates with ([`statusline_header_path`]); regenerated on every
+/// spawn.
+fn write_header_file(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+) -> anyhow::Result<PathBuf> {
+    ensure_agents_dir(runtime)?;
+    let hdr_path = statusline_header_path(runtime, session_id);
+    write_private_file(
+        &hdr_path,
+        format!("Authorization: Bearer {key}\n").as_bytes(),
+        0o600,
+    )?;
+    Ok(hdr_path)
+}
+
+/// Write the SessionStart command hook (mode 0700): post the hook input to
+/// the ingest route and print its answer, which Claude reads as the hook's
+/// output. The key rides the 0600 header file, never argv or the URL. A
+/// daemon that is away or refuses costs nothing: curl gives up within
+/// seconds, prints nothing (`-f`), and the hook exits 0. The daemon runs on
+/// the workspace host, so the loopback URL is local to claude there too.
+/// [`CURL`] keeps a user's `.curlrc` and proxy settings out of it.
+pub(crate) fn write_hook_script(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+    port: u16,
+) -> anyhow::Result<String> {
+    let hdr_q = sh_quote(&write_header_file(runtime, session_id, key)?.to_string_lossy());
+    let url_q = sh_quote(&format!(
+        "http://127.0.0.1:{port}/api/v1/agent-events/{session_id}"
+    ));
+    let script = format!(
+        "#!/bin/sh\n\
+         # generated by chimaera — do not edit (rewritten on session spawn)\n\
+         # Hands this Claude Code SessionStart hook to the chimaera daemon and\n\
+         # prints the context it adds; prints nothing when the daemon is away.\n\
+         {CURL} -sf --connect-timeout 2 -m 8 -H @{hdr_q} -H 'Content-Type: application/json' \
+         --data-binary @- {url_q} 2>/dev/null || :\n\
+         exit 0\n"
+    );
+    let path = hook_script_path(runtime, session_id);
+    write_private_file(&path, script.as_bytes(), 0o700)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Returns the script path as the string the settings `command` carries.
 fn write_statusline_script(
     runtime: &std::path::Path,
@@ -456,25 +588,13 @@ fn write_statusline_script(
     port: u16,
     passthrough: Option<&str>,
 ) -> anyhow::Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-
     // The URL is SECRET-FREE: the key would otherwise ride the curl argv, and
     // /proc/<pid>/cmdline is world-readable on the shared login nodes — any
     // other user could scrape the session id + key and reach this session's
     // MCP endpoint (for a Mastermind, its act tools). Instead the key lives in
     // a 0600 header file curl reads via `-H @file` (below), off argv entirely.
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?event=statusline");
-    // Write the Bearer-header file (0600) the wrapper's curl authenticates
-    // with. Same runtime dir as the script; regenerated on every spawn.
-    let hdr_path = statusline_header_path(runtime, session_id);
-    if let Some(dir) = hdr_path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&hdr_path, format!("Authorization: Bearer {key}\n"))
-        .with_context(|| format!("failed to write {}", hdr_path.display()))?;
-    std::fs::set_permissions(&hdr_path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", hdr_path.display()))?;
+    let hdr_path = write_header_file(runtime, session_id, key)?;
     let stamp = statusline_script_path(runtime, session_id).with_extension("stamp");
     let conv_stamp = statusline_script_path(runtime, session_id).with_extension("conv");
     // The runtime dir usually has a safe charset, but a user-set
@@ -520,7 +640,7 @@ fn write_statusline_script(
          if [ \"$((now - last))\" -ge 2 ] || [ \"$conv\" != \"$lastconv\" ]; then\n\
          printf '%s' \"$now\" > {stamp}\n\
          printf '%s' \"$conv\" > {conv_stamp}\n\
-         printf '%s' \"$input\" | curl -s -m 5 -H @{hdr_q} -H 'Content-Type: application/json' \
+         printf '%s' \"$input\" | {CURL} -s -m 5 -H @{hdr_q} -H 'Content-Type: application/json' \
          --data-binary @- {url_q} >/dev/null 2>&1 &\n\
          fi\n"
     );
@@ -531,13 +651,7 @@ fn write_statusline_script(
         script.push_str(&format!("printf '%s\\n' \"$input\" | {cmd}\n"));
     }
     let path = statusline_script_path(runtime, session_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&path, script).with_context(|| format!("failed to write {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    write_private_file(&path, script.as_bytes(), 0o700)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -565,21 +679,13 @@ pub(crate) fn write_mcp_config(
     key: &str,
     port: u16,
 ) -> anyhow::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     let url = mcp_url(session_id, key, port);
     let config = json!({
         "mcpServers": { "chimaera": { "type": "http", "url": url } }
     });
     let path = mcp_config_path(runtime, session_id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod {}", path.display()))?;
+    ensure_agents_dir(runtime)?;
+    write_private_file(&path, &serde_json::to_vec_pretty(&config)?, 0o600)?;
     Ok(path)
 }
 
@@ -646,10 +752,11 @@ fn note_for_notices(record: &mut AgentRecord, event: &str, payload: &serde_json:
 ///
 /// Not behind bearer auth (claude's hook cannot know the daemon token); the
 /// per-session random key authorizes it. The hooks (`type:http`, made in
-/// claude's own process) pass it as `?key=`; the statusline wrapper, which
-/// shells out to `curl`, passes it as `Authorization: Bearer` instead so the
-/// secret never rides a world-readable curl argv — both channels carry the
-/// same per-session key and either satisfies the check.
+/// claude's own process) pass it as `?key=`; the statusline wrapper and the
+/// SessionStart command hook, which shell out to `curl`, pass it as
+/// `Authorization: Bearer` instead so the secret never rides a
+/// world-readable curl argv — both channels carry the same per-session key
+/// and either satisfies the check.
 pub(crate) async fn ingest(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -719,6 +826,21 @@ pub(crate) async fn ingest(
         .get("hook_event_name")
         .and_then(|e| e.as_str())
         .unwrap_or("");
+    // A hook fired inside a subagent (`agent_id` set — verified claude
+    // 2.1.289) speaks for the subagent, not the session: its `cwd` is the
+    // subagent's folder, and what this answers lands in the subagent's
+    // context.
+    let own_hook = subagent_identity(&payload).is_none();
+    // The session's own SessionStart, by source. A subagent's is answered
+    // with nothing of the session's: it could take the one-time cluster
+    // context.
+    let start_source = (event == "SessionStart" && own_hook)
+        .then(|| payload.get("source").and_then(|s| s.as_str()).unwrap_or(""));
+    // The session's context was just compacted (auto or `/compact`; claude
+    // 2.1.332 runs SessionStart `compact` before the boundary, Pass 69) or
+    // cleared: what the context carried goes back in.
+    let compacted = start_source == Some("compact");
+    let context_lost = compacted || start_source == Some("clear");
 
     let mut changed = false;
     let mut touched_path: Option<String> = None;
@@ -741,8 +863,8 @@ pub(crate) async fn ingest(
         }
 
         // Every hook payload carries the current transcript_path (verified against
-        // claude 2.1.196), so capture it from any event — SessionStart does not
-        // reliably fire for hooks injected via --settings.
+        // claude 2.1.196), so capture it from any event — SessionStart answers
+        // only some of its sources (`SESSION_START_MATCHER`).
         if let Some(path) = payload.get("transcript_path").and_then(|p| p.as_str()) {
             let path = PathBuf::from(path);
             if record.transcript_path.as_ref() != Some(&path) {
@@ -824,16 +946,13 @@ pub(crate) async fn ingest(
         note_for_notices(record, event, &payload);
 
         // Compute-session context wants delivering on whichever carrier
-        // fires first (see below); the record's flag is only SET once the
-        // context actually exists — checked outside this lock.
-        matches!(event, "SessionStart" | "UserPromptSubmit") && !record.compute_ctx_delivered
+        // fires first (see below), and again after a compaction or a clear;
+        // the record's flag is only SET once the context actually exists —
+        // checked outside this lock.
+        context_lost
+            || ((start_source.is_some() || event == "UserPromptSubmit")
+                && !record.compute_ctx_delivered)
     };
-
-    // A hook fired inside a subagent (`agent_id` set — verified claude
-    // 2.1.289) speaks for the subagent, not the session: its `cwd` is the
-    // subagent's folder, and what this answers lands in the subagent's
-    // context.
-    let own_hook = subagent_identity(&payload).is_none();
 
     // Every hook payload carries claude's current `cwd`: an agent that
     // enters a worktree mid-session is shown there (git session tracker).
@@ -918,24 +1037,49 @@ pub(crate) async fn ingest(
     // hooks) without touching any user-owned file ($HOME is a shared
     // filesystem, so a CLAUDE.md edit would leak into every node's
     // sessions). Delivered once per record, on whichever carrier fires
-    // first: SessionStart covers chat mode (hooks fire normally under
-    // stream-json EXCEPT UserPromptSubmit — PROTOCOL.md), the first
-    // UserPromptSubmit covers TUIs where SessionStart has been unreliable
-    // (see the transcript_path note above). Off-cluster `agent_context` is
-    // None after one Option check and one atomic load — response unchanged.
-    let mut context: Vec<String> = Vec::new();
-    if compute_ctx_pending {
-        if let Some(ctx) = state.compute.agent_context().await {
-            let mut agents = crate::lock(&state.agents);
-            // Re-check under the lock: a concurrent hook may have delivered
-            // it between the block above and here.
-            if let Some(record) = agents.get_mut(&id) {
-                if !record.compute_ctx_delivered {
-                    record.compute_ctx_delivered = true;
-                    context.push(ctx);
-                }
+    // first: the SessionStart command hook at startup or resume (chat mode
+    // has no other: UserPromptSubmit does not fire for stdin messages —
+    // PROTOCOL.md), else the first UserPromptSubmit; and again at every
+    // compaction or `/clear`, which lose it. Off-cluster `agent_context` is None after
+    // one Option check and one atomic load — response unchanged.
+    //
+    // The context and active plugins' lines are found together, and on
+    // SessionStart each within `SESSION_START_BUDGET`: the hook's curl gives
+    // up at 8 s, and a cold start in a job is when both are slow (a first
+    // squeue, a plugin's first compile). The context counts as delivered
+    // only once the whole answer is built, at the very end: a request
+    // dropped before then (the client gone) leaves it for the next carrier.
+    let plugin_start = matches!(start_source, Some("startup" | "resume" | ""));
+    let limit = start_source.map(|_| SESSION_START_BUDGET);
+    let (cluster_ctx, plugin_lines) = tokio::join!(
+        within(limit, async {
+            if compute_ctx_pending {
+                state.compute.agent_context().await
+            } else {
+                None
             }
-        }
+        }),
+        // Active plugins: each may add one line on a carrier that already
+        // fires — never a new turn. Nothing switched on returns before any
+        // work. SessionStart only at a start or resume: the plugin event
+        // names the hook, not its source, so a plugin would repeat its line
+        // after every compaction.
+        within(limit, async {
+            if plugin_start || event == "UserPromptSubmit" {
+                crate::plugins::runtime::hook(&state, &id, event).await
+            } else {
+                Vec::new()
+            }
+        }),
+    );
+    let cluster_ctx = cluster_ctx.flatten();
+    let mut context: Vec<String> = Vec::new();
+
+    // A chat's plan card: a compaction's summary keeps no MCP tool state,
+    // and an agent that lost its plan stopped updating the card. Nothing
+    // when no step is left to do.
+    if compacted {
+        context.extend(crate::mcp::plan_reanchor_note(&id));
     }
 
     // `@term:` mentions in the user's prompt auto-link those terminals to
@@ -948,16 +1092,13 @@ pub(crate) async fn ingest(
         }
     }
 
-    // Active plugins: each may add one line on a carrier that already
-    // fires — never a new turn. Nothing switched on returns before any work.
-    if matches!(event, "SessionStart" | "UserPromptSubmit") {
-        context.extend(crate::plugins::runtime::hook(&state, &id, event).await);
-    }
+    context.extend(plugin_lines.unwrap_or_default());
 
     // Messages from other agents ride the same carriers: at the agent's
     // next step (PostToolUse — live-verified to reach claude in chat mode
-    // too, PROTOCOL.md Pass 39), with the user's prompt, or at start. Never
-    // a new turn; nothing waiting adds nothing. A subagent's hook is never
+    // too, PROTOCOL.md Pass 39) or with the user's prompt (never SessionStart:
+    // see `comms::hook_context`). Never a new turn; nothing waiting adds
+    // nothing. A subagent's hook is never
     // the carrier: the message would be marked read inside a context the
     // session's own agent never sees — it waits for the session's next step.
     if own_hook {
@@ -970,6 +1111,19 @@ pub(crate) async fn ingest(
     // adds nothing and the answer stays byte-identical.
     if own_hook && matches!(event, "PostToolUse" | "UserPromptSubmit") {
         context.extend(crate::history::same_file_lines(&state, &id));
+    }
+
+    // The cluster context leads the answer, marked delivered now that the
+    // answer is ready (nothing awaits after this). Re-checked under the
+    // lock: a concurrent hook may have delivered it meanwhile.
+    if let Some(ctx) = cluster_ctx {
+        let mut agents = crate::lock(&state.agents);
+        if let Some(record) = agents.get_mut(&id) {
+            if context_lost || !record.compute_ctx_delivered {
+                record.compute_ctx_delivered = true;
+                context.insert(0, ctx);
+            }
+        }
     }
 
     // `context` is only ever non-empty for SessionStart, UserPromptSubmit or
@@ -986,6 +1140,17 @@ pub(crate) async fn ingest(
     }
 
     Json(json!({})).into_response()
+}
+
+/// `work`, given at most `limit` when there is one; `None` when it ran out.
+async fn within<T>(
+    limit: Option<Duration>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, work).await.ok(),
+        None => Some(work.await),
+    }
 }
 
 /// Transcript poll interval: 2s in production, fast in tests. (Shared with
@@ -1322,6 +1487,49 @@ mod tests {
             );
             assert_eq!(value["hooks"][event][0]["hooks"][0]["url"], json!(url));
         }
+        // SessionStart is a command hook (Claude Code runs no http hook for
+        // it): the generated script posts with the key from the 0600 header
+        // file, never on its command line or in its URL.
+        let start = &value["hooks"]["SessionStart"][0];
+        assert_eq!(start["matcher"], "startup|resume|compact|clear");
+        assert_eq!(start["hooks"][0]["type"], "command");
+        let script_path = hook_script_path(&rt, &sid);
+        assert_eq!(
+            start["hooks"][0]["command"],
+            json!(sh_quote(&script_path.to_string_lossy()))
+        );
+        let script = std::fs::read_to_string(&script_path).unwrap();
+        assert!(!script.contains(&key) && !contents.contains(&format!("{key}'")));
+        assert!(
+            script.contains(&format!(
+                "'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
+            )),
+            "{script}"
+        );
+        let hdr_path = statusline_header_path(&rt, &sid);
+        assert!(
+            script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
+            "{script}"
+        );
+        assert!(
+            script.contains("|| :") && script.ends_with("exit 0\n"),
+            "{script}"
+        );
+        // Neither generated curl reads the user's `.curlrc` (`-q` first) or
+        // goes through a proxy from the environment.
+        let statusline = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
+        for text in [&script, &statusline] {
+            assert!(text.contains("curl -q --noproxy '*' -s"), "{text}");
+            assert_eq!(text.matches("curl ").count(), 1, "{text}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&hdr_path).unwrap(),
+            format!("Authorization: Bearer {key}\n")
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&hdr_path), 0o600);
+        assert_eq!(mode(&script_path), 0o700);
         // No theme requested: the settings stay hooks-only (a user with an
         // explicit theme choice is never overridden).
         assert!(value.get("theme").is_none());
@@ -1352,11 +1560,107 @@ mod tests {
                 "mcp__chimaera__browser_pages",
             ])
         );
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    /// The session files' folders are private: a folder of ours that is too
+    /// open is tightened, a link of ours is followed to a target held to the
+    /// same rules, anything else is refused with the reason, and a file is
+    /// replaced with its mode from the first byte, whatever the old one was
+    /// (a link included). Another user's folder needs root to set up: that
+    /// refusal is `chimaera_core::ensure_private_dir`'s own, tested there.
+    #[test]
+    fn session_files_go_only_into_private_folders() {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let rt = run_dir();
+        std::fs::create_dir_all(rt.join("agents")).unwrap();
+        for dir in [rt.clone(), rt.join("agents")] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let agents = ensure_agents_dir(&rt).unwrap();
+        assert_eq!((mode(&rt), mode(&agents)), (0o700, 0o700));
+
+        let hdr = statusline_header_path(&rt, "s-1");
+        std::fs::write(&hdr, "old").unwrap();
+        std::fs::set_permissions(&hdr, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_header_file(&rt, "s-1", "k").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hdr).unwrap(),
+            "Authorization: Bearer k\n"
+        );
+        assert_eq!(mode(&hdr), 0o600);
+        // No temporary file is left beside it.
+        assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 1);
+
+        // Links planted at a session's files are replaced, never written
+        // through: the files they pointed at keep their content.
+        let outside = run_dir();
+        std::fs::create_dir_all(&outside).unwrap();
+        for name in ["s-2-settings.json", "s-2-mcp.json"] {
+            std::fs::write(outside.join(name), "theirs").unwrap();
+            std::os::unix::fs::symlink(outside.join(name), agents.join(name)).unwrap();
+        }
+        write_settings(
+            &rt,
+            "s-2",
+            "k2",
+            9,
+            None,
+            None,
+            None,
+            &[],
+            Compaction::default(),
+        )
+        .unwrap();
+        write_mcp_config(&rt, "s-2", "k2", 9).unwrap();
+        for name in ["s-2-settings.json", "s-2-mcp.json"] {
+            assert_eq!(
+                std::fs::read_to_string(outside.join(name)).unwrap(),
+                "theirs"
+            );
+            let meta = std::fs::symlink_metadata(agents.join(name)).unwrap();
+            assert!(meta.file_type().is_file(), "{name}");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        }
+        // The reuse path keeps the folders private too.
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).unwrap();
+        refresh_settings_compaction(
+            &settings_path(&rt, "s-2"),
+            Compaction {
+                enabled: Some(false),
+                at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(mode(&agents), 0o700);
+
+        // A runtime folder the user linked elsewhere is followed, and its
+        // target held to the same rules.
+        let target = run_dir();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let linked = run_dir();
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        ensure_agents_dir(&linked).unwrap();
+        assert_eq!(
+            (mode(&target), mode(&target.join("agents"))),
+            (0o700, 0o700)
+        );
+
+        // One that is not a folder is refused with the reason, and nothing
+        // is written.
+        let rt = run_dir();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(outside.join("file"), "").unwrap();
+        std::os::unix::fs::symlink(outside.join("file"), rt.join("agents")).unwrap();
+        let refused = format!("{:#}", ensure_agents_dir(&rt).unwrap_err());
+        assert!(
+            refused.contains("refusing") && refused.contains("not a directory"),
+            "{refused}"
+        );
+        assert!(write_header_file(&rt, "s-1", "k").is_err());
     }
 
     /// The scheme-matched theme merges into the SAME settings file the hooks
@@ -1383,10 +1687,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["theme"], "light");
         // The hooks still ride along untouched.
-        assert_eq!(
-            value["hooks"]["SessionStart"][0]["hooks"][0]["type"],
-            "http"
-        );
+        assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
     }
@@ -1475,10 +1776,7 @@ mod tests {
             "{allow:?}"
         );
         // The hooks still ride along untouched.
-        assert_eq!(
-            value["hooks"]["SessionStart"][0]["hooks"][0]["type"],
-            "http"
-        );
+        assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
 

@@ -101,7 +101,8 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 - **How it's used.**
   - **Claude, chat or terminal:** the next hook that fires answers with it as
     `additionalContext` — at its next step (PostToolUse), with the user's next prompt
-    (UserPromptSubmit), or at start. A hook fired inside one of its subagents never carries it
+    (UserPromptSubmit); never at SessionStart, whose answer could time out after the
+    message was settled read. A hook fired inside one of its subagents never carries it
     (it would be read there and never by the agent it was sent to). A chat session also journals an `agent_message` event so
     its transcript shows the message where the agent read it.
   - **Claude chat waiting on a subagent:** a turn blocked on a foreground subagent has no

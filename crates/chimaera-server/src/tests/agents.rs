@@ -518,7 +518,7 @@ async fn create_agent_spawns_command_with_generated_settings() {
         .get(&id)
         .map(|r| r.key.clone())
         .expect("agent record registered");
-    let url = settings["hooks"]["SessionStart"][0]["hooks"][0]["url"]
+    let url = settings["hooks"]["Stop"][0]["hooks"][0]["url"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1089,7 +1089,7 @@ async fn claude_theme_fills_gap_in_generated_settings() {
     let value = generated_settings(&session);
     assert_eq!(value["theme"], "light");
     assert_eq!(
-        value["hooks"]["SessionStart"][0]["hooks"][0]["type"], "http",
+        value["hooks"]["Stop"][0]["hooks"][0]["type"], "http",
         "the theme merges into the SAME file the hooks ride"
     );
 
@@ -2186,15 +2186,64 @@ async fn agent_events_rejects_bad_key_and_unknown_session() {
     state.sessions.kill(&id).ok();
 }
 
+/// The cluster context rides the session's own SessionStart: once at a
+/// start, again after a compaction or a clear (which lose it), never for a
+/// subagent's hook, and not again at the next prompt once delivered.
+#[tokio::test]
+async fn the_cluster_context_rides_session_start_once_and_after_a_lost_context() {
+    let state = test_state();
+    state.compute.assume_login_node();
+    let id = inject_agent(&state, "kc");
+    let context = |payload: serde_json::Value| {
+        let (state, id) = (state.clone(), id.clone());
+        async move {
+            let (status, out) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{id}?key=kc"),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+            out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let start =
+        |source: &str| serde_json::json!({"hook_event_name": "SessionStart", "source": source});
+    let login_node = "shared login node";
+
+    // A subagent's SessionStart takes nothing of the session's.
+    let mut sub = start("startup");
+    sub["agent_id"] = "sub-1".into();
+    sub["agent_type"] = "Explore".into();
+    assert_eq!(context(sub).await, "");
+    assert!(!lock(&state.agents)[&id].compute_ctx_delivered);
+
+    assert!(context(start("startup")).await.contains(login_node));
+    assert!(lock(&state.agents)[&id].compute_ctx_delivered);
+    assert_eq!(context(start("resume")).await, "");
+    assert_eq!(
+        context(serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"})).await,
+        ""
+    );
+    assert!(context(start("compact")).await.contains(login_node));
+    assert!(context(start("clear")).await.contains(login_node));
+    state.sessions.kill(&id).ok();
+}
+
 #[tokio::test]
 async fn agent_events_state_transitions() {
     let state = test_state();
     let id = inject_agent(&state, "k");
 
     let cases = [
+        // A start is not a turn: the session stays as it was.
         (
             serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
-            "running",
+            "unknown",
         ),
         (
             serde_json::json!({

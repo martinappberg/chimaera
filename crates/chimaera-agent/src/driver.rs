@@ -121,9 +121,10 @@ pub struct SpawnSpec {
     pub portable_context: Option<String>,
     /// Developer-role context added to the thread's history right after it
     /// opens — a cluster job's facts. Codex-only (`thread/inject_items`, over
-    /// stdin, never argv); Claude gets the same text through its hook carrier.
-    /// It reaches resumed threads too, whose opening instructions Codex never
-    /// replaces (PROTOCOL.md Pass 41).
+    /// stdin, never argv), injected again after every compaction, which drops
+    /// it (Pass 69); Claude gets the same text through its SessionStart
+    /// command hook. It reaches resumed threads too, whose opening
+    /// instructions Codex never replaces (PROTOCOL.md Pass 41).
     pub developer_note: Option<String>,
     /// ACP MCP servers, supplied by the embedder over stdin (never argv).
     pub mcp_servers: Vec<Value>,

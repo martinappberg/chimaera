@@ -552,11 +552,11 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
         return;
     };
     let next = match ev {
-        // Claude's SessionStart hook reads as Running and always lands
-        // before this Init: an `http` hook blocks the `initialize` answer
-        // (claude.rs `await_initialize`). A process with no turn in flight
-        // and no send waiting is idle — without this a resumed idle
-        // conversation reads "running" until its next turn ends. No turn
+        // A stale Running (one the record kept from before this process,
+        // a view switch's terminal, say) is corrected here. A process with
+        // no turn in flight and no send waiting is idle — without this a
+        // resumed idle conversation reads "running" until its next turn
+        // ends. No turn
         // ended, so the notice feed is told to take the correction as a
         // baseline, never a "finished" edge.
         AgentEvent::Init { .. }
@@ -1322,6 +1322,17 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
+        // The reused settings name the SessionStart hook script and its
+        // header file: written again, since a scrub may have taken them
+        // alone (the hook would fail at every start and compaction).
+        let hook = crate::lock(&state.agents).get(id).map(|record| {
+            (
+                state.runtime_dir(),
+                id.to_string(),
+                record.key.clone(),
+                state.port,
+            )
+        });
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1329,7 +1340,14 @@ async fn resolve_respawn_inputs(
             if !(probe_settings.exists() && probe_mcp.exists()) {
                 return false;
             }
-            match crate::agents::refresh_settings_compaction(&probe_settings, compaction) {
+            let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
+                .and_then(|()| match &hook {
+                    Some((runtime, id, key, port)) => {
+                        crate::agents::write_hook_script(runtime, id, key, *port).map(|_| ())
+                    }
+                    None => Ok(()),
+                });
+            match refreshed {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, path = %probe_settings.display(), "settings file unusable; regenerating");
@@ -3529,6 +3547,7 @@ async fn cleanup_failed_fork_seed(
         paths.push(script.with_extension("conv"));
         paths.push(script);
         paths.push(crate::agents::statusline_header_path(&runtime, id));
+        paths.push(crate::agents::hook_script_path(&runtime, id));
     }
     if let Some(path) = mcp_config {
         paths.push(path);
@@ -3845,7 +3864,7 @@ pub(crate) async fn spawn_chat_session(
     // Read before the no-await stretch below: a cluster job's startup
     // commands (the outermost prelude scope) and, for codex, the cluster
     // context it gets as a developer note once its thread opens (claude's
-    // rides the hook carrier). Both are None off-cluster without any I/O.
+    // rides its SessionStart command hook). Both are None off-cluster without any I/O.
     let startup = crate::environment::job_startup().await;
     let codex_cluster_context = if recipe.kind == AgentKind::Codex {
         state.compute.agent_context().await
@@ -5999,11 +6018,11 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Claude's SessionStart hook (Running) lands before the handshake's
-    /// Init. A resumed conversation with no turn reads idle at its Init; a
-    /// repeated Init during a turn leaves it running.
+    /// A record that reads Running before the handshake's Init: a resumed
+    /// conversation with no turn reads idle at its Init; a repeated Init
+    /// during a turn leaves it running.
     #[tokio::test]
-    async fn a_session_start_hook_before_init_leaves_an_idle_chat_idle() {
+    async fn a_running_reading_before_init_leaves_an_idle_chat_idle() {
         use chimaera_agent::driver::SpawnSpec;
 
         let nonce = std::time::SystemTime::now()
@@ -6045,10 +6064,8 @@ mod tests {
             remote_control_auto_enable: false,
             remote_control: None,
         };
-        // The SessionStart hook, as `agents::ingest` maps it.
         let hooked = |state: &AppState| {
-            crate::lock(&state.agents).get_mut(id).unwrap().state =
-                crate::agent_state::map_event("SessionStart", &serde_json::Value::Null).unwrap();
+            crate::lock(&state.agents).get_mut(id).unwrap().state = AgentState::Running;
         };
         hooked(&state);
         apply_chat_event(&state, id, &init());

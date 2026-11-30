@@ -664,7 +664,10 @@ async fn claude_exit_plan_mode_approval_roundtrip() {
 
 /// Chimaera's Tier A state machine is driven by injected `--settings` hooks;
 /// the chat mode keeps them (same settings file rides the chat argv). This
-/// asserts hooks still fire while stream-json owns stdio.
+/// asserts hooks still fire while stream-json owns stdio: the http `Stop`
+/// hook, and `SessionStart` as the command hook `agents::write_settings`
+/// generates (Claude Code runs no http SessionStart hook, Pass 69), whose
+/// curl reads its key from a header file.
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn claude_hooks_fire_alongside_stream_json() {
@@ -674,28 +677,51 @@ async fn claude_hooks_fire_alongside_stream_json() {
         .await
         .expect("bind hook listener");
     let port = listener.local_addr().expect("local addr").port();
-    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let hits_task = std::sync::Arc::clone(&hits);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_task = std::sync::Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut buf = [0u8; 65536];
-            let _ = sock.read(&mut buf).await;
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            seen_task
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
             let _ = sock
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
                 .await;
         }
     });
 
-    // Mirrors agents::write_settings: http hooks POSTing to the daemon.
+    // Mirrors agents::write_settings: http hooks, and SessionStart's command
+    // hook script.
     let dir = tmpdir();
+    let hdr = dir.path().join("hook.hdr");
+    std::fs::write(&hdr, "Authorization: Bearer k\n").expect("write header");
+    let script = dir.path().join("hook.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncurl -q --noproxy '*' -sf --connect-timeout 2 -m 8 -H @'{}' -H 'Content-Type: application/json' \
+             --data-binary @- 'http://127.0.0.1:{port}/agent-events/test' 2>/dev/null || :\nexit 0\n",
+            hdr.display()
+        ),
+    )
+    .expect("write hook script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod hook script");
+    }
     let hook = json!({ "type": "http", "url": format!("http://127.0.0.1:{port}/agent-events/test?key=k"), "timeout": 10 });
     let settings = json!({
         "hooks": {
-            "SessionStart": [{ "hooks": [hook] }],
+            "SessionStart": [{ "matcher": "startup|resume|compact|clear", "hooks": [
+                { "type": "command", "command": format!("'{}'", script.display()), "timeout": 10 },
+            ] }],
             "UserPromptSubmit": [{ "hooks": [hook] }],
             "Stop": [{ "hooks": [hook] }],
         }
@@ -718,16 +744,21 @@ async fn claude_hooks_fire_alongside_stream_json() {
     assert_eq!(result["subtype"], "success");
 
     // Stop-hook delivery can trail the result frame briefly.
+    let has = |needle: &str| seen.lock().unwrap().iter().any(|r| r.contains(needle));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0
-        && tokio::time::Instant::now() < deadline
-    {
+    while !has("\"Stop\"") && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "at least one hook POST arrived while stream-json owned stdio"
-    );
+    assert!(has("\"Stop\""), "the http Stop hook POSTed");
+    let start = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.contains("\"SessionStart\""))
+        .cloned()
+        .expect("the SessionStart command hook POSTed");
+    assert!(start.contains("Authorization: Bearer k"), "{start}");
+    assert!(start.contains("\"startup\""), "{start}");
 
     chat.shutdown(Duration::from_secs(5))
         .await

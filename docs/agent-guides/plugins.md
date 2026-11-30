@@ -517,7 +517,9 @@ fn lines(cx: &Context) -> Vec<Value> {
 ```
 
 `INSTRUCTIONS` is in the same file (the paragraph an agent gets at
-`initialize`). Note what the plugin does not do: cap its state or the hint
+`initialize`). A `SessionStart` hook reaches a plugin when a Claude session
+starts or resumes, never after a compaction or a `/clear`: the event names the
+hook, not its source, so the line would otherwise repeat after each one. Note what the plugin does not do: cap its state or the hint
 line, or fill in which workspace a line belongs to. The host does (state is
 per plugin and workspace, 64 KiB; a hook line ≤ 1 KiB); `keep_newest` is the
 plugin's own choice of how much to keep.

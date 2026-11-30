@@ -311,7 +311,7 @@ pub(crate) struct AgentRecord {
     /// so at turn end this holds the start of the reply the turn ended on.
     pub(crate) reply_draft: String,
     /// The state the latest change only corrected a stale reading to (a
-    /// resumed idle chat's Init after its SessionStart hook read Running).
+    /// resumed idle chat's Init after a hook read Running).
     /// The notice feed (`notices`) takes it as a baseline, not an edge, and
     /// clears it — but only while the record still reads that state: a
     /// change since (a failed process, a permission asked by a queued turn)
@@ -777,12 +777,15 @@ pub(crate) fn statusline_usage(payload: &serde_json::Value) -> AgentUsage {
 
 /// Map a hook event to the agent state it implies, if any. `SessionEnd`
 /// intentionally maps to `None`: the last state is kept, and the PTY exit
-/// still reaps the whole session (a closed claude TUI vanishes).
+/// still reaps the whole session (a closed claude TUI vanishes). Nor does
+/// `SessionStart`: its command hook runs for an idle session at startup and
+/// resume, and after a `/compact` that may end no turn (Pass 69).
 pub(crate) fn map_event(event: &str, payload: &serde_json::Value) -> Option<AgentState> {
     match event {
-        "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse"
-        | "PostToolUseFailure" | "PostToolBatch" | "SubagentStart" | "SubagentStop"
-        | "PreCompact" | "PostCompact" => Some(AgentState::Running),
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        | "PostToolBatch" | "SubagentStart" | "SubagentStop" | "PreCompact" | "PostCompact" => {
+            Some(AgentState::Running)
+        }
         "Notification" => {
             let kind = payload
                 .get("notification_type")
@@ -881,7 +884,7 @@ mod tests {
     #[test]
     fn map_event_covers_contract() {
         let empty = json!({});
-        assert_eq!(map_event("SessionStart", &empty), Some(AgentState::Running));
+        assert_eq!(map_event("SessionStart", &empty), None);
         assert_eq!(
             map_event("UserPromptSubmit", &empty),
             Some(AgentState::Running)

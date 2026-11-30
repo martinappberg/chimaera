@@ -229,42 +229,47 @@ fn task_list_instructions(
             "\n\n\
 Plan card: for any request that edits files or runs more than one command, \
 keep the update_plan TOOL from the chimaera MCP server current (only it \
-draws the card): the whole plan with your first tool call, exactly one step \
-in_progress; at each step boundary, the message that starts the next step \
-also sends {\"advance\": true}. A list left unchanged while work moves on is \
-wrong."
+draws the card). Steps are a few words each, no explanations. Send the whole \
+list with your first tool call, one step in_progress; at each step boundary, \
+the message that starts the next step also sends {\"advance\": true}; when \
+the work changes, send the whole list again, revised. A list left unchanged \
+while work moves on is wrong."
         }
         Some(AgentKind::Codex) => {
             "\n\n\
 Plan card: for any request that edits files or runs more than one command, \
-keep your built-in update_plan TOOL current (only it draws the card): the \
-whole list with your first tool call, exactly one step in_progress; at each \
-step boundary, the message that starts the next step also updates the list. \
-A list left unchanged while work moves on is wrong."
+keep your built-in update_plan TOOL current (only it draws the card). Steps \
+are a few words each, no explanations. Send the whole list with your first \
+tool call, one step in_progress; at each step boundary, the message that \
+starts the next step also updates the list; when the work changes, revise \
+the list. A list left unchanged while work moves on is wrong."
         }
         Some(AgentKind::Cursor) => {
             "\n\n\
 Plan card: for any request that edits files or runs more than one command, \
-keep your built-in TodoWrite TOOL current (only it draws the card): the \
-whole list with your first tool call, exactly one item in_progress; at each \
-item boundary, the message that starts the next item also updates the list. \
-A list left unchanged while work moves on is wrong."
+keep your built-in TodoWrite TOOL current (only it draws the card). Items \
+are a few words each, no explanations. Send the whole list with your first \
+tool call, one item in_progress; at each item boundary, the message that \
+starts the next item also updates the list; when the work changes, revise \
+the list. A list left unchanged while work moves on is wrong."
         }
         Some(AgentKind::Grok) => {
             "\n\n\
 Plan card: for any request that edits files or runs more than one command, \
-keep your built-in todo_write TOOL current (only it draws the card): the \
-whole list with your first tool call, exactly one item in_progress; at each \
-item boundary, the message that starts the next item also updates the list. \
-A list left unchanged while work moves on is wrong."
+keep your built-in todo_write TOOL current (only it draws the card). Items \
+are a few words each, no explanations. Send the whole list with your first \
+tool call, one item in_progress; at each item boundary, the message that \
+starts the next item also updates the list; when the work changes, revise \
+the list. A list left unchanged while work moves on is wrong."
         }
         _ => {
             "\n\n\
 Plan card: when you have a plan or to-do tool of your own, keep it current \
-for any request that edits files or runs more than one command — the whole \
-plan up front, one step in progress at a time, each marked done as it \
-finishes. The user follows it as a card beside the chat while you work; a \
-plan written as a file or prose draws nothing there."
+for any request that edits files or runs more than one command: steps of a \
+few words, the whole plan up front, one step in progress at a time, each \
+marked done as it finishes, the list revised when the work changes. The user \
+follows it as a card beside the chat; a plan written as a file or prose \
+draws nothing there."
         }
     };
     format!("{instructions}\n\n{TASK_LIST_FINISH_INSTRUCTIONS}").into()
@@ -273,16 +278,10 @@ plan written as a file or prose draws nothing there."
 /// Finishing the task includes updating its list, without making the user
 /// request it. A stopped or blocked step is not evidence of completion.
 const TASK_LIST_FINISH_INSTRUCTIONS: &str = "\
-If you have a task tool, keep the task list current yourself; never ask the user to refresh it. \
-Before your final reply, use your task tool to update any list you created \
-or worked from, even if the only change is marking the final step completed. \
-If no task list exists for this work, skip this step; do not create a list \
-just to finish a reply. \
-Mark only work you actually finished as completed. Leave unfinished work \
-pending and explain what remains in your reply. Use in_progress only for \
-work that is still running, including work continuing in the background. \
-Do not leave a finished step in_progress or mark unfinished work completed \
-just to clear the list.";
+Before your final reply, update the list you worked from yourself (never ask \
+the user to; no list: skip this, do not make one): completed only for work \
+that finished, in_progress only for work still running (background \
+included), pending for the rest, and say what remains.";
 
 /// The open-items sentence, for a chat offered the tool. It sits with the
 /// plan paragraph, right after the plugins' lead: Codex shows an agent little
@@ -1001,7 +1000,7 @@ fn update_plan_tool_def() -> Value {
                         for the rest. At every step boundary, in the same message that \
                         starts the next step, send {\"advance\": true}: it completes the \
                         step in progress and starts the next pending one. Send `items` \
-                        again only when the plan itself changes. A list left unchanged while \
+                        again, revised, whenever the work changes. A list left unchanged while \
                         work moves on is wrong. Before your final reply, make it show what \
                         actually finished; leave unfinished work pending. Only this tool \
                         draws the card; a file, a checklist or prose shows nothing there.",
@@ -1018,7 +1017,7 @@ fn update_plan_tool_def() -> Value {
                         "properties": {
                             "content": {
                                 "type": "string",
-                                "description": "The step, a short imperative phrase.",
+                                "description": "The step in a few words, no explanation.",
                             },
                             "status": {
                                 "type": "string",
@@ -1058,6 +1057,21 @@ const PLANS_MAX: usize = 256;
 /// Drop a chat's stored plan: its driver exited.
 pub(crate) fn forget_plan(agent_id: &str) {
     crate::lock(&PLANS).remove(agent_id);
+}
+
+/// How a Claude chat keeps its plan card, closing the note its compaction
+/// hook answers. ToolSearch: the model may believe the deferred tool it
+/// loaded before the compaction is gone (claude 2.1.332, Pass 69).
+const CLAUDE_PLAN_RULE: &str = "Keep it current with mcp__chimaera__update_plan: \
+{\"advance\": true} when a step ends; the whole list, revised, when the work changes. \
+If the tool isn't loaded, load it with ToolSearch select:mcp__chimaera__update_plan.";
+
+/// The plan note for a Claude chat whose context was just compacted
+/// (`agents::ingest`, SessionStart `compact`): the plan `update_plan` last
+/// drew, while a step is left to do ([`chimaera_agent::model::plan_reanchor_note`]).
+pub(crate) fn plan_reanchor_note(agent_id: &str) -> Option<String> {
+    let plans = crate::lock(&PLANS);
+    chimaera_agent::model::plan_reanchor_note(plans.get(agent_id)?, CLAUDE_PLAN_RULE)
 }
 
 /// `advance`: the step in progress completes and the next pending one (after

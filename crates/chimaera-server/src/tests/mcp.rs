@@ -342,6 +342,44 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     assert_eq!(entries[2]["status"], "todo");
     assert_eq!(entries[2]["id"], "3");
 
+    // A compaction (the SessionStart command hook, source `compact`) hands
+    // the plan back as context; a start, a resume, a clear or a subagent's
+    // hook does not.
+    let hook = |payload: serde_json::Value| {
+        let (state, sid, key) = (state.clone(), sid.clone(), key.clone());
+        async move {
+            let (status, out) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{sid}?key={key}"),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+            out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let compact = serde_json::json!({"hook_event_name": "SessionStart", "source": "compact"});
+    let note = hook(compact.clone()).await;
+    assert!(
+        note.starts_with("Plan card (your context was just compacted")
+            && note.contains("1. completed: Read the config\n2. in_progress: Run the tests\n")
+            && note.contains("ToolSearch select:mcp__chimaera__update_plan"),
+        "{note}"
+    );
+    for payload in [
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "resume"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "clear"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "compact",
+            "agent_id": "sub-1", "agent_type": "Explore"}),
+    ] {
+        assert_eq!(hook(payload.clone()).await, "", "{payload}");
+    }
+
     // `advance` steps that plan on and journals the new level-set.
     let (is_error, text) = mcp_tool_call(
         &state,
@@ -362,6 +400,8 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     )
     .await;
     assert_eq!((is_error, text.as_str()), (false, "All 3 steps done."));
+    // A finished plan is nothing to hand back.
+    assert_eq!(hook(compact.clone()).await, "");
     let (is_error, text) = mcp_tool_call(
         &state,
         &sid,
