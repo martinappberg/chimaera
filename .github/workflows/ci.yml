@@ -92,6 +92,7 @@ jobs:
       - run: bash .claude/hooks/guard-bash.test.sh
       - run: bash scripts/worktree-gc.test.sh
       - run: node scripts/check-doc-links.mjs
+      - run: node scripts/check-doc-paths.mjs
       - run: node scripts/check-site.mjs
       - run: node scripts/check-agent-assets.mjs
       - run: node scripts/check-feature-registry.mjs

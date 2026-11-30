@@ -68,6 +68,7 @@ solely because a newer version exists.
    node scripts/check-agent-assets.mjs
    node scripts/check-workflow-security.mjs
    node scripts/check-doc-links.mjs
+   node scripts/check-doc-paths.mjs
    npm --prefix web-ui run check
    npm --prefix web-ui run test
    npm --prefix web-ui run build

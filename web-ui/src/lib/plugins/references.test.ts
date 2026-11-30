@@ -92,3 +92,16 @@ describe("a shape whose matches open a view", () => {
     expect(bad.has("gs")).toBe(false);
   });
 });
+
+describe("a plugin's source stamp", () => {
+  it("is the same for the same publish and changes with any id, view or name", () => {
+    const stamp = (its: SurfaceItem[], name = "LaTeX", root: string | null = "/ws") =>
+      pluginSource(collectReferences(its).get("latex")!, name, root).stamp;
+    expect(stamp(items)).toBe(stamp(structuredClone(items)));
+    const moved = structuredClone(items);
+    (moved[0].data as { ids: { span: { line: number } }[] }).ids[0].span.line = 6;
+    expect(stamp(moved)).not.toBe(stamp(items));
+    expect(stamp(items, "LaTeX 2")).not.toBe(stamp(items));
+    expect(stamp(items, "LaTeX", "/other")).not.toBe(stamp(items));
+  });
+});

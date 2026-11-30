@@ -108,7 +108,7 @@ A plugin can ship its own HTML and JavaScript page for a drawing area that an ex
 - **Acceptance checks.**
   - `cargo test -p chimaera-server plugin_web` (`an_agent_page_imports_a_plugin_library_and_reads_the_files_beside_it`, `a_plain_report_keeps_its_bytes_under_the_fixed_rule`).
   - `cargo test -p chimaera-server embed`.
-  - Live: in a workspace with `test-web` on, open a page that imports `chimaera:lib/testlib/lib.mjs`. It logs the module's greeting, and reading `data.csv` beside it answers 206. Asking for `../x` is refused, and an outside fetch is refused. Switched off, the page offers to turn it on.
+  - Live: in a workspace with `test-web` on, open a page that imports `chimaera:lib/testlib/lib.mjs` (the fixture's `plugins/test-web/web/testlib/lib.mjs`). It logs the module's greeting, and reading `data.csv` beside it answers 206. Asking for `../x` is refused, and an outside fetch is refused. Switched off, the page offers to turn it on.
 
 ## Key constraints
 

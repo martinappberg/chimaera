@@ -66,6 +66,12 @@ export interface RefSource {
    *  source's own context (Knowledge: the citing entry), for narrowing a
    *  reused id. */
   lookup: (id: string, kind: string, near?: unknown, at?: RefSite) => RefTarget[];
+  /** What `lookup` answers from: a snapshot object, or a string that
+   *  changes whenever its answers can. Registering a source with the same
+   *  id, root, shapes and stamp as the one held changes nothing, so no
+   *  surface re-links (a plugin re-publishing the same ids). Absent, every
+   *  registration counts as a change. */
+  stamp?: unknown;
 }
 
 /** Where in a run of text an id was found, for a source whose ids also
@@ -82,22 +88,57 @@ const sources = writable<Map<string, RefSource>>(new Map());
 /** The registered sources; a change re-links what shows them. */
 export const referenceSources: Readable<Map<string, RefSource>> = { subscribe: sources.subscribe };
 
-/** Register (or replace) a source; returns the unregister. */
+/** Who registered each source id last: only that registration's unregister
+ *  removes it (an unchanged re-register keeps the held source object, so
+ *  the object can't say whose it is). */
+const owners = new Map<string, symbol>();
+
+function sameShapes(a: readonly RefShape[], b: readonly RefShape[]): boolean {
+  return a.length === b.length && a.every((s, i) => s.kind === b[i].kind && s.pattern === b[i].pattern);
+}
+
+/** `next` would answer exactly as `held` does. */
+function sameSource(held: RefSource, next: RefSource): boolean {
+  return (
+    held === next ||
+    (next.stamp !== undefined &&
+      Object.is(held.stamp, next.stamp) &&
+      held.root === next.root &&
+      sameShapes(held.shapes, next.shapes))
+  );
+}
+
+/** Register (or replace) a source; returns the unregister. Every mounted
+ *  transcript message re-links on a change, so an unchanged source (see
+ *  `RefSource.stamp`) leaves the registry as it was. */
 export function registerReferenceSource(src: RefSource): () => void {
-  sources.update((m) => new Map(m).set(src.id, src));
-  return () =>
+  const token = Symbol(src.id);
+  owners.set(src.id, token);
+  const held = get(sources).get(src.id);
+  if (held === undefined || !sameSource(held, src)) sources.update((m) => new Map(m).set(src.id, src));
+  return () => {
+    if (owners.get(src.id) !== token) return;
+    owners.delete(src.id);
     sources.update((m) => {
-      if (m.get(src.id) !== src) return m;
+      if (!m.has(src.id)) return m;
       const next = new Map(m);
       next.delete(src.id);
       return next;
     });
+  };
 }
 
 export interface RefMatcher {
   re: RegExp;
   /** Per capture group: the source and the shape's kind. */
   groups: { source: RefSource; kind: string }[];
+}
+
+/** The candidates a link pass found: chips made, and ids no source resolved
+ *  (a later source change may resolve them, so only then re-link). */
+export interface LinkResult {
+  made: number;
+  unresolved: number;
 }
 
 /** A shape is used only when it is a plain, bounded regex source that
@@ -147,9 +188,19 @@ function usable(pattern: string): boolean {
   }
 }
 
+/** One matcher per registry state: every mounted message asks for it, and
+ *  they must share one object (a message re-links only when it changes). */
+const matchers = new WeakMap<ReadonlyMap<string, RefSource>, RefMatcher | null>();
+/** The last compiled regex, by its source text: a source whose answers
+ *  changed but whose shapes did not keeps the same `re`. */
+let compiled: { text: string; re: RegExp } | null = null;
+
 /** One regex over every source's shapes, bounded by non-word, non-dash
- *  edges; null when no source has a usable shape. */
+ *  edges; null when no source has a usable shape. The same registry map
+ *  answers the same matcher; a matcher over the same patterns shares `re`. */
 export function referenceMatcher(all: ReadonlyMap<string, RefSource> = get(sources)): RefMatcher | null {
+  const known = matchers.get(all);
+  if (known !== undefined) return known;
   const parts: string[] = [];
   const groups: RefMatcher["groups"] = [];
   for (const source of all.values()) {
@@ -159,8 +210,23 @@ export function referenceMatcher(all: ReadonlyMap<string, RefSource> = get(sourc
       groups.push({ source, kind: s.kind });
     }
   }
-  if (parts.length === 0) return null;
-  return { re: new RegExp(`(?<![\\w-])(?:${parts.join("|")})(?![\\w-])`, "g"), groups };
+  let matcher: RefMatcher | null = null;
+  if (parts.length > 0) {
+    const text = `(?<![\\w-])(?:${parts.join("|")})(?![\\w-])`;
+    if (compiled?.text !== text) compiled = { text, re: new RegExp(text, "g") };
+    matcher = { re: compiled.re, groups };
+  }
+  matchers.set(all, matcher);
+  return matcher;
+}
+
+/** Whether content last linked with `linked` (which left `unresolved` ids
+ *  unresolved) can gain chips from `next`: a new regex can match new text;
+ *  the same regex over changed sources can only resolve what it already
+ *  matched and left as text. */
+export function relinkNeeded(linked: RefMatcher, unresolved: number, next: RefMatcher): boolean {
+  if (next === linked) return false;
+  return next.re.source !== linked.re.source || unresolved > 0;
 }
 
 /** What each chip a surface built points at. */
@@ -210,6 +276,11 @@ export function referenceHoverTarget(targets: readonly RefTarget[]): HostTarget 
 
 const SKIP = new Set(["A", "PRE", "SCRIPT", "STYLE", "TEXTAREA", "BUTTON", "INPUT", "SVG"]);
 
+/** Text under this element never becomes a chip. */
+function leftAlone(el: Element): boolean {
+  return SKIP.has(el.tagName) || el.classList.contains("kchip") || el.classList.contains("katex");
+}
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /** A tag chip's mark, built by hand like the chip itself (this module makes
@@ -233,25 +304,28 @@ function tagIcon(icon: { d: string; stroke: number }): SVGSVGElement {
  * Turn resolvable ids in `root`'s text into chips (`span.kchip`, focusable,
  * role link), registered in `chips`. Text inside links, code blocks,
  * controls, equations and existing chips is left alone. `near` is passed to
- * each source's lookup. Returns how many chips it made.
+ * each source's lookup. Returns how many chips it made and how many
+ * candidates no source resolved.
  */
 export function linkReferences(
   root: HTMLElement,
   matcher: RefMatcher,
   chips: ReferenceChips,
   near?: unknown,
-): number {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+): LinkResult {
+  if (leftAlone(root)) return { made: 0, unresolved: 0 };
+  // An excluded element is rejected whole (a long code fence is one step),
+  // rather than every text node checking each of its ancestors.
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
-      for (let p = node.parentElement; p !== null && p !== root.parentElement; p = p.parentElement) {
-        if (SKIP.has(p.tagName) || p.classList.contains("kchip") || p.classList.contains("katex")) return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
+      if (node.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
+      return leftAlone(node as Element) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
     },
   });
   const texts: Text[] = [];
   for (let n = walker.nextNode(); n !== null; n = walker.nextNode()) texts.push(n as Text);
   let made = 0;
+  let unresolved = 0;
   for (const node of texts) {
     const text = node.data;
     matcher.re.lastIndex = 0;
@@ -272,12 +346,18 @@ export function linkReferences(
       const group = matcher.groups[g];
       if (group === undefined) continue;
       const found = group.source.lookup(id, group.kind, near, { text, index: m.index });
-      if (found.length === 0) continue;
+      if (found.length === 0) {
+        unresolved++;
+        continue;
+      }
       if (code !== null && found[0].label !== undefined) {
         // Left alone inside code (`message_agent to=s-…` stays a command),
         // unless the id is all the code there is: an id put in backticks
         // names the thing, and reads as its tag in place of the code span.
-        if (code.textContent?.trim() !== id || !root.contains(code) || code === root) continue;
+        if (code.textContent?.trim() !== id || !root.contains(code) || code === root) {
+          unresolved++;
+          continue;
+        }
         quoted = code;
       }
       if (m.index > last) frag.append(text.slice(last, m.index));
@@ -309,7 +389,7 @@ export function linkReferences(
     if (last < text.length) frag.append(text.slice(last));
     node.replaceWith(frag);
   }
-  return made;
+  return { made, unresolved };
 }
 
 /** The targets a bare id names, from the first source whose shape it

@@ -79,6 +79,7 @@ npm --prefix web-ui run build      # build before Rust checks: the daemon embeds
 just check                         # plugin test assets + fmt/clippy/test in daemon and plugin workspaces
 bash scripts/build-plugins.sh      # tests only: the fixture + the locked releases → plugins/dist-test; not needed to build or run the daemon; `just plugins`
 node scripts/check-doc-links.mjs   # every relative markdown link + #anchor resolves
+node scripts/check-doc-paths.mjs   # no `file:NN` line numbers in living docs; every backticked repo path exists
 node scripts/check-site.mjs        # public-site links, search/sharing metadata, and sitemap
 node scripts/check-agent-assets.mjs # Claude/Codex skill + agent bridges stay in sync; every skill's and agent's frontmatter is strict YAML (scripts/frontmatter-lint.mjs)
 node scripts/check-workflow-security.mjs # immutable Actions pins + explicit permissions

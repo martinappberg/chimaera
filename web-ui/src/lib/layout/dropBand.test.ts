@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { BAND_MAX_FRAC, bandFraction, REF_BAND_FRAC } from "./dnd";
+import { afterEach, describe, expect, it } from "vitest";
+import { BAND_MAX_FRAC, bandFraction, holdBandShares, paneBandFraction, REF_BAND_FRAC, registerPane, unregisterPane } from "./dnd";
 
 // The "@ reference" / "link to agent" band is the drop target that means
 // "into this input". Its share of the pane decides whether a release on the
@@ -31,5 +31,65 @@ describe("bandFraction", () => {
 
   it("falls back to the fixed share for a pane with no height", () => {
     expect(bandFraction(0, 0)).toBe(REF_BAND_FRAC);
+  });
+});
+
+describe("paneBandFraction during a drag", () => {
+  const g = globalThis as Record<string, unknown>;
+  const saved = g.window;
+  afterEach(() => {
+    g.window = saved;
+  });
+
+  /** A pane 800 px tall whose composer's top sits at `inputTop`; counts how
+   *  often its subtree is queried. */
+  function pane(id: string, inputTop: number) {
+    const listeners = new Map<string, () => void>();
+    g.window = {
+      addEventListener: (t: string, f: () => void) => listeners.set(t, f),
+      removeEventListener: (t: string) => listeners.delete(t),
+    };
+    const rect = (top: number, height: number) => ({ top, height }) as DOMRect;
+    const band = { closest: () => null, getBoundingClientRect: () => rect(inputTop, 800 - inputTop) };
+    const counts = { queries: 0 };
+    const root = { getBoundingClientRect: () => rect(0, 800) } as unknown as HTMLElement;
+    const content = {
+      querySelectorAll: () => {
+        counts.queries++;
+        return [band];
+      },
+    } as unknown as HTMLElement;
+    registerPane(id, { root, content, tabbar: null });
+    return {
+      counts,
+      listeners,
+      move: (top: number) => (inputTop = top),
+      done: () => unregisterPane(id, root),
+    };
+  }
+
+  it("measures each pane once per drag, and live outside one", () => {
+    const p = pane("p-band", 500);
+    expect(paneBandFraction("p-band")).toBeCloseTo(0.375);
+    expect(paneBandFraction("p-band")).toBeCloseTo(0.375);
+    expect(p.counts.queries).toBe(2);
+
+    const release = holdBandShares();
+    p.counts.queries = 0;
+    for (let frame = 0; frame < 60; frame++) expect(paneBandFraction("p-band")).toBeCloseTo(0.375);
+    expect(p.counts.queries).toBe(1);
+
+    // A window resize measures again on the next frame.
+    p.move(400);
+    p.listeners.get("resize")?.();
+    expect(paneBandFraction("p-band")).toBeCloseTo(0.5);
+    expect(p.counts.queries).toBe(2);
+
+    release();
+    expect(p.listeners.has("resize")).toBe(false);
+    p.move(500);
+    expect(paneBandFraction("p-band")).toBeCloseTo(0.375);
+    expect(p.counts.queries).toBe(3);
+    p.done();
   });
 });

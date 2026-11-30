@@ -4,9 +4,10 @@ import type { Playing } from "./pptxPlay";
 import * as morph from "./pptxMorph";
 import type { MorphPairs } from "./pptxMorphPairs";
 import type { TaggedSlide } from "./pptxTag";
-import { parseTimeline, buildStates, type Transition } from "./pptxTiming";
+import { parseTimeline, buildStates, type SlideTimeline, type Transition } from "./pptxTiming";
 import * as transition from "./pptxTransition";
-import { FLICK_MS, playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type StageSide, type Timed } from "./pptxStage.svelte";
+import { FLICK_MS, playArrival, slidePalette, SlideTimings, StageMotion, ThumbMarks, transitionNote, transitionPlays, type StageSide, type Timed } from "./pptxStage.svelte";
+import type { SlideMarks } from "./pptxTimelineRows";
 
 // The players are stood in for: what plays when is this module's; how it
 // looks is theirs (verified live against PowerPoint's film).
@@ -369,5 +370,75 @@ describe("a deck's Morph pairs", () => {
     expect(t.morph(deck[2], deck[3])).toBeNull();
     expect(t.morph(deck[0], deck[1])).toBeNull();
     expect(t.morph(deck[3], deck[4])).toBeNull();
+  });
+});
+
+describe("ThumbMarks", () => {
+  /** A stand-in `DeckMarks`: slide `i`'s marks are its timeline's clicks;
+   *  reads `per` slides a pass from the start. */
+  function source(per: number) {
+    const marks = new Map<string, SlideMarks>();
+    return {
+      reset: () => marks.clear(),
+      put: (path: string, t: SlideTimeline | null) => void marks.set(path, mark(t)),
+      of: (path: string) => marks.get(path) ?? null,
+      get animated() {
+        return [...marks.values()].some((m) => m.clicks > 0);
+      },
+      read(slides: readonly { slidePath: string }[], _from: number, timeline: (i: number) => SlideTimeline | null): boolean {
+        let n = 0;
+        for (const [i, sl] of slides.entries()) {
+          if (marks.has(sl.slidePath)) continue;
+          if (n === per) return true;
+          marks.set(sl.slidePath, mark(timeline(i)));
+          n += 1;
+        }
+        return false;
+      },
+    };
+  }
+  const mark = (t: SlideTimeline | null): SlideMarks => ({ transition: null, morph: false, transitionDur: 0, advanceAfter: null, clicks: t === null ? 0 : t.steps.length, effects: 0, interactive: 0 });
+  const timeline = (clicks: number) => ({ steps: Array.from({ length: clicks }) }) as unknown as SlideTimeline;
+  const slides = ["a", "b", "c", "d", "e"].map((n) => ({ slidePath: `ppt/slides/${n}.xml` }));
+
+  it("writes only the cells of the slides a pass read", () => {
+    const src = source(2);
+    // Each cell write reads that slide's marks from the source once.
+    const written: string[] = [];
+    const of = src.of;
+    src.of = (path: string) => (written.push(path.slice(11, 12)), of(path));
+    const marks = new ThumbMarks(src as never);
+    marks.reset(slides);
+    const t = (i: number) => (i === 3 ? timeline(2) : null);
+    expect(marks.read(slides, 0, t, 6)).toBe(true);
+    expect(written).toEqual(["a", "b"]);
+    expect(marks.of(slides[2].slidePath)).toBeNull();
+    expect(marks.animated).toBe(false);
+    expect(marks.read(slides, 0, t, 6)).toBe(true);
+    expect(written).toEqual(["a", "b", "c", "d"]);
+    expect(marks.animated).toBe(true);
+    expect(marks.of(slides[3].slidePath)?.clicks).toBe(2);
+    expect(marks.read(slides, 0, t, 6)).toBe(false);
+    expect(written).toEqual(["a", "b", "c", "d", "e"]);
+    // A pass with nothing left to read writes nothing.
+    expect(marks.read(slides, 0, t, 6)).toBe(false);
+    expect(written).toHaveLength(5);
+    // An edit redraws one slide: only its cell.
+    marks.put(slides[1].slidePath, timeline(1));
+    expect(written).toEqual(["a", "b", "c", "d", "e", "b"]);
+    expect(marks.of(slides[1].slidePath)?.clicks).toBe(1);
+    // Edits that remove the deck's last animations withdraw the rail at
+    // once, and one that adds an animation offers it at once.
+    marks.put(slides[1].slidePath, null);
+    expect(marks.animated).toBe(true);
+    marks.put(slides[3].slidePath, null);
+    expect(marks.animated).toBe(false);
+    marks.put(slides[4].slidePath, timeline(3));
+    expect(marks.animated).toBe(true);
+    // A new version: every slide unread again.
+    marks.reset(slides);
+    expect(marks.of(slides[1].slidePath)).toBeNull();
+    expect(marks.of(undefined)).toBeNull();
+    expect(marks.animated).toBe(false);
   });
 });
