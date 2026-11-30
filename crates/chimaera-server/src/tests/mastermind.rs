@@ -1069,3 +1069,119 @@ async fn by_default_a_bound_mastermind_is_retired_for_agents() {
         state.sessions.kill(&sid).ok();
     }
 }
+
+/// A bound Mastermind is never respawned at boot while the Mastermind is
+/// off: its ledger entry and binding wait (other chats come back as
+/// usual). Switching the setting on respawns it from that entry; switching
+/// it off again stops it, keeping the binding and the entry.
+#[tokio::test]
+async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
+    let data = test_dir("mm-dormant");
+    let state = test_state_with_data_dir(0, data);
+    let ws = make_workspace(&state, "mm-dormant-ws").await;
+    let root = lock(&state.workspaces).get(&ws).unwrap().root;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("mm-dormant-fake")),
+        Some("9.9.9-fake"),
+    );
+    lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: "s-mm-dormant".to_string(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let chat = |id: &str| ledger::LedgerEntry {
+        id: id.to_string(),
+        workspace_id: ws.clone(),
+        cwd: root.clone(),
+        pinned_name: None,
+        cols: 120,
+        rows: 40,
+        theme: "dark".to_string(),
+        created_at: 0,
+        agent: Some(ledger::LedgerAgent {
+            kind: agents::AgentKind::Claude,
+            resume: None,
+            transcript: None,
+            title: "watch the jobs".to_string(),
+            ui: chimaera_agent::model::SessionUi::Chat,
+            model: None,
+            carryover: None,
+        }),
+    };
+    let boot = ledger::BootLedger {
+        sessions: vec![chat("s-mm-dormant"), chat("s-worker-chat")],
+        links: std::collections::HashMap::new(),
+        written_at: 0,
+    };
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert!(state.chat.get("s-worker-chat").is_some_and(|c| c.alive));
+    assert!(
+        !state.chat.contains("s-mm-dormant"),
+        "never respawned while off"
+    );
+    assert_eq!(ledger::dormant_ids(&state), ["s-mm-dormant"]);
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        "s-mm-dormant"
+    );
+    assert!(
+        lock(&state.recents).list(&ws).is_empty(),
+        "a Mastermind never lands in Recents"
+    );
+
+    async fn wait(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    // On: it comes back from its entry, as the Mastermind.
+    let put = |on: bool| {
+        let state = state.clone();
+        async move {
+            let (status, body) = request(
+                &state,
+                Method::PUT,
+                "/api/v1/settings",
+                Some(serde_json::json!({"mastermind.enabled": on})),
+            )
+            .await;
+            assert!(status.is_success(), "{status} {body}");
+        }
+    };
+    put(true).await;
+    wait("respawned when switched on", || {
+        state.chat.get("s-mm-dormant").is_some_and(|c| c.alive)
+    })
+    .await;
+    assert!(ledger::dormant_ids(&state).is_empty());
+
+    // Off: it stops, keeps its binding, and waits again.
+    put(false).await;
+    wait("stopped when switched off", || {
+        !state.chat.get("s-mm-dormant").is_some_and(|c| c.alive)
+    })
+    .await;
+    wait("its identity left the live maps", || {
+        !lock(&state.agents).contains_key("s-mm-dormant")
+    })
+    .await;
+    assert_eq!(ledger::dormant_ids(&state), ["s-mm-dormant"]);
+    assert_eq!(
+        workspace_entry(&state, &ws).await["mastermind"]["session_id"],
+        "s-mm-dormant"
+    );
+    assert!(lock(&state.recents).list(&ws).is_empty());
+    assert!(state.chat.get("s-worker-chat").is_some_and(|c| c.alive));
+    state.chat.kill("s-worker-chat");
+}

@@ -1,18 +1,18 @@
 /**
  * Pure derivations for the dashboard's Running section: who is listed, in
- * what order, cards or rows, and the one honest line under a card — the
- * rail's vocabulary (`dotTitle`, `scheduledWake`, `needsAttention`), never a
- * state of our own. Unit-tested in running.test.ts.
+ * what order, cards or rows, and the one honest phrase a card or row
+ * carries when it has something to say — the rail's vocabulary
+ * (`scheduledWake`, `isBusy`, the agent states), never a state of our own. Unit-tested in running.test.ts.
  */
 import { shortDuration, untilLabel } from "../chat/ahead";
-import { dotTitle, isBusy, isMastermind, scheduledWake, type Session } from "../workspace/sessions";
+import { isBusy, isMastermind, scheduledWake, type Session } from "../workspace/sessions";
 import type { ComputeJob } from "../workspace/compute";
 import { parseSlurmTimeLeft } from "../workspace/compute";
 
 /** Cards for this many agents or fewer (auto density). */
 export const CARDS_MAX = 3;
-/** Rows shown before "N more". */
-export const ROWS_MAX = 6;
+/** Rows shown before "N more": a normal busy workspace shows everyone. */
+export const ROWS_MAX = 10;
 
 /** Live agent sessions of `wsId`, in the order they were created (stable:
  *  a turn ending never reshuffles the list). Never the Mastermind. */
@@ -37,17 +37,23 @@ export function planLabel(plan: Session["plan"]): string | null {
 
 export type PhraseTone = "muted" | "warn" | "err";
 
+export interface Phrase {
+  text: string;
+  tone: PhraseTone;
+  /** Agent text (goes through inlineMarkdown). */
+  markdown: boolean;
+}
+
 /**
- * The card's third line: the step in progress (the agent's own words),
- * else what the session is doing in the rail's words. `markdown` marks
- * agent text (it goes through inlineMarkdown).
+ * What the session is doing, when that says something the dot does not:
+ * the step in progress (or the latest hook / status line) while it works,
+ * waiting on you, a scheduled wake, a stalled claim, an error, a rate
+ * limit. Null for a chat that is simply idle or finished — the hollow dot
+ * already says so — and for a working one with nothing more to say. The
+ * rail's vocabulary throughout, never a state of our own.
  */
-export function runningPhrase(s: Session, nowMs: number): { text: string; tone: PhraseTone; markdown: boolean } {
-  const current = s.plan?.current;
-  if (s.alive && s.agent_state === "running" && typeof current === "string" && current !== "") {
-    return { text: current, tone: "muted", markdown: true };
-  }
-  if (!s.alive) return { text: "exited", tone: "muted", markdown: false };
+export function runningPhrase(s: Session, nowMs: number): Phrase | null {
+  if (!s.alive) return null;
   switch (s.agent_state) {
     case "needs_permission":
       return { text: "needs permission", tone: "warn", markdown: false };
@@ -66,14 +72,12 @@ export function runningPhrase(s: Session, nowMs: number): { text: string; tone: 
   if (s.agent_state === "running" && s.stalled === true) {
     return { text: "no output for a while", tone: "warn", markdown: false };
   }
-  if (typeof current === "string" && current !== "" && isBusy(s)) {
-    return { text: current, tone: "muted", markdown: true };
-  }
+  if (!isBusy(s)) return null;
+  const current = s.plan?.current;
+  if (typeof current === "string" && current !== "") return { text: current, tone: "muted", markdown: true };
   const said = s.now_line ?? s.status_detail;
-  if (said != null && said !== "" && (isBusy(s) || s.agent_state === "finished")) {
-    return { text: said, tone: "muted", markdown: true };
-  }
-  return { text: dotTitle(s), tone: "muted", markdown: false };
+  if (said != null && said !== "") return { text: said, tone: "muted", markdown: true };
+  return null;
 }
 
 /** Running Slurm jobs, as the store has them. */

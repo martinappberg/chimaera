@@ -2654,7 +2654,8 @@ describe("tool timing and prose honesty", () => {
 });
 
 describe("ChatStore open items", () => {
-  const raised = 1_795_990_000_000;
+  // Journal times: each event at its own ms, as the daemon journals them.
+  const T = 1_795_990_000_000;
   const batch = {
     id: "batch-correction",
     question: "Which batch correction?",
@@ -2662,8 +2663,8 @@ describe("ChatStore open items", () => {
     pick: "Harmony",
     because: "It keeps the rare populations apart and runs on CPU in minutes.",
     otherwise: "scVI mixes better, but needs a GPU job of about two hours.",
-    raised_ms: raised,
-    updated_ms: raised,
+    raised_ms: T + 2_000,
+    updated_ms: T + 2_000,
   };
   const genes = {
     id: "min-genes",
@@ -2671,67 +2672,94 @@ describe("ChatStore open items", () => {
     why: "It sets how many low-quality cells stay in.",
     pick: "200",
     because: "The usual floor for this chemistry.",
-    raised_ms: raised + 1,
-    updated_ms: raised + 1,
+    raised_ms: T + 4_000,
+    updated_ms: T + 4_000,
   };
+  const reworded = { ...batch, pick: "scVI", updated_ms: T + 5_000 };
+  /** Fold events at given journal times. */
+  function foldAt(events: [number, Record<string, unknown>][]): ChatStore {
+    const store = new ChatStore();
+    events.forEach(([ts, ev], i) => store.apply({ seq: i + 1, ts, ev } as SeqEvent));
+    return store;
+  }
   const markers = (store: ChatStore) =>
-    store.blocks.flatMap((b) => (b.kind === "open_marker" ? [[b.label, b.itemId, b.question, b.seq]] : []));
-  const STREAM: Record<string, unknown>[] = [
-    { type: "init", native_session_id: "s" },
-    { type: "open_items", items: [batch] },
+    store.blocks.flatMap((b) => (b.kind === "open_marker" ? [[b.label, b.itemId, b.seq]] : []));
+  const STREAM: [number, Record<string, unknown>][] = [
+    [T, { type: "init", native_session_id: "s" }],
+    [T + 2_000, { type: "open_items", items: [batch] }],
     // Restated as it was: no line.
-    { type: "open_items", items: [batch] },
-    { type: "open_items", items: [batch, genes] },
+    [T + 3_000, { type: "open_items", items: [batch] }],
+    [T + 4_000, { type: "open_items", items: [batch, genes] }],
     // Reworded: an Updated line; the other item restated.
-    { type: "open_items", items: [{ ...batch, pick: "scVI", updated_ms: raised + 60_000 }, genes] },
+    [T + 5_000, { type: "open_items", items: [reworded, genes] }],
   ];
 
-  it("replaces the list on each event (a level-set) and marks new and changed items only", () => {
-    const store = fold(STREAM);
+  it("replaces the list on each event (a level-set) and marks raises and rewordings only", () => {
+    const store = foldAt(STREAM);
     expect(store.openItems.map((i) => [i.id, i.pick])).toEqual([
       ["batch-correction", "scVI"],
       ["min-genes", "200"],
     ]);
     expect(store.openItems[1].otherwise).toBeNull();
     expect(markers(store)).toEqual([
-      ["Left open", "batch-correction", "Which batch correction?", 2],
-      ["Left open", "min-genes", "Minimum genes per cell?", 4],
-      ["Updated", "batch-correction", "Which batch correction?", 5],
+      ["Left open", "batch-correction", 2],
+      ["Left open", "min-genes", 4],
+      ["Updated", "batch-correction", 5],
     ]);
     expect([...store.unhandledEventTypes]).toEqual([]);
   });
 
   it("an identical re-sent list pushes nothing and leaves the transcript untouched", () => {
-    const store = fold(STREAM.slice(0, 2));
+    const store = foldAt(STREAM.slice(0, 2));
     const blocks = store.blocks.length;
     const version = store.transcriptVersion;
-    store.apply({ seq: 3, ts: 3, ev: { type: "open_items", items: [batch] } } as SeqEvent);
+    store.apply({ seq: 3, ts: T + 3_000, ev: { type: "open_items", items: [batch] } } as SeqEvent);
     expect(store.blocks.length).toBe(blocks);
     expect(store.transcriptVersion).toBe(version);
   });
 
   it("an empty list clears the card without a line", () => {
-    const store = fold([...STREAM, { type: "open_items", items: [] }]);
+    const store = foldAt([...STREAM, [T + 6_000, { type: "open_items", items: [] }]]);
     expect(store.openItems).toEqual([]);
     expect(markers(store)).toHaveLength(3);
   });
 
-  it("clears on exit and on a fork: a dead chat shows no Open card", () => {
-    expect(fold([...STREAM, { type: "exited", status: 0 }]).openItems).toEqual([]);
-    expect(fold([...STREAM, { type: "forked", native: true, source_agent: "claude" }]).openItems).toEqual([]);
-    // Raised again after a relaunch: a fresh line.
-    const again = fold([...STREAM, { type: "exited", status: 0 }, { type: "init", native_session_id: "s" }, { type: "open_items", items: [batch] }]);
-    expect(markers(again).at(-1)?.[0]).toBe("Left open");
+  it("keeps the list across an exit (the view hides it), clears it on a fork", () => {
+    expect(foldAt([...STREAM, [T + 6_000, { type: "exited", status: 0 }]]).openItems).toHaveLength(2);
+    expect(foldAt([...STREAM, [T + 6_000, { type: "forked", native: true, source_agent: "claude" }]]).openItems).toEqual([]);
+  });
+
+  it("a restart carries the list: restated after exit adds nothing, one rewording adds exactly one Updated", () => {
+    const head: [number, Record<string, unknown>][] = [
+      ...STREAM.slice(0, 4),
+      [T + 10_000, { type: "exited", status: 0 }],
+      [T + 600_000, { type: "init", native_session_id: "s" }],
+    ];
+    const restated = foldAt([...head, [T + 601_000, { type: "open_items", items: [batch, genes] }]]);
+    expect(markers(restated)).toHaveLength(2);
+    const changed = foldAt([
+      ...head,
+      [T + 601_000, { type: "open_items", items: [{ ...batch, pick: "scVI", updated_ms: T + 601_000 }, genes] }],
+    ]);
+    expect(markers(changed).slice(2)).toEqual([["Updated", "batch-correction", 7]]);
+  });
+
+  it("a first event whose items are old (a truncated journal, a resumed chat) draws no lines", () => {
+    const store = foldAt([
+      [T + 900_000, { type: "init", native_session_id: "s" }],
+      [T + 900_500, { type: "open_items", items: [batch, genes] }],
+    ]);
+    expect(store.openItems).toHaveLength(2);
+    expect(markers(store)).toEqual([]);
   });
 
   it("replay rebuilds the same lines after a journal reset", () => {
-    const live = fold(STREAM);
-    const replayed = new ChatStore();
-    STREAM.forEach((ev, i) => replayed.apply({ seq: i + 1, ts: i, ev } as SeqEvent));
+    const live = foldAt(STREAM);
+    const replayed = foldAt(STREAM);
     // A journal reset (head below lastSeq) rebuilds from scratch.
     replayed.onReady({ alive: true, exit_status: null, model: null, current_mode: null } as unknown as ChatSessionInfo, 0, 0);
     expect(replayed.openItems).toEqual([]);
-    STREAM.forEach((ev, i) => replayed.apply({ seq: i + 1, ts: i, ev } as SeqEvent));
+    STREAM.forEach(([ts, ev], i) => replayed.apply({ seq: i + 1, ts, ev } as SeqEvent));
     expect(markers(replayed)).toEqual(markers(live));
     expect(replayed.openItems).toEqual(live.openItems);
   });

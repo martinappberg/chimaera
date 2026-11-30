@@ -373,7 +373,7 @@ enum Job {
     Episode {
         sid: String,
         entry: Entry,
-        outputs: Vec<Output>,
+        outputs: Option<OutputJob>,
     },
     /// An entry that only needs its place in line (a crash after the
     /// session's last turn).
@@ -506,7 +506,9 @@ async fn drain(state: Arc<AppState>, ws: String) {
                         .then_some(entry.start_ts)
                         .flatten()
                         .map(|start| (start, entry.ts));
-                    evidence.outputs = confirm_outputs(outputs, window).await;
+                    if let Some(job) = outputs {
+                        evidence.outputs = confirm_outputs(&ws, job, window).await;
+                    }
                 }
                 if catching_up {
                     crate::knowledge::forget_baseline(&state, &ws);
@@ -586,9 +588,13 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
         .map(|c| c.cwd)
         .or_else(|| state.sessions.get(sid).map(|i| i.cwd))
         .or_else(|| root.clone());
-    let outputs = match (root.as_deref(), cwd.as_deref()) {
-        (Some(root), Some(cwd)) => resolve_outputs(&draft.outputs, root, cwd),
-        _ => Vec::new(),
+    let outputs = match (root.clone(), cwd) {
+        (Some(root), Some(cwd)) if !draft.outputs.is_empty() => Some(OutputJob {
+            candidates: draft.outputs.clone(),
+            root,
+            cwd,
+        }),
+        _ => None,
     };
 
     let mut entry = Entry::new(Kind::Episode);
@@ -1007,16 +1013,6 @@ impl OutputCandidates {
     }
 }
 
-/// A resolved candidate: where it is, how the entry names it, and whether
-/// its mtime must still be checked (a mention; an edit tool's file was
-/// confirmed by the tool).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Output {
-    abs: PathBuf,
-    rel: String,
-    check: bool,
-}
-
 /// The extension that decides a path's view kind: a gzip wrapper's inner
 /// one (`x.tsv.gz` is a table), as `previews/files.ts` `innerExtension`.
 fn inner_extension(path: &str) -> String {
@@ -1187,44 +1183,40 @@ fn normalized(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The candidates as workspace files: resolved against the session's
-/// folder, inside the workspace root, never in a machinery folder, deduped
-/// by where they are (an edit's confirmation wins over a mention's check).
-fn resolve_outputs(candidates: &[(String, bool)], root: &Path, cwd: &Path) -> Vec<Output> {
-    let mut out: Vec<Output> = Vec::new();
-    for (written, edit) in candidates {
-        if written.starts_with('~') {
-            continue;
-        }
-        let joined = if Path::new(written).is_absolute() {
-            PathBuf::from(written)
-        } else {
-            cwd.join(written)
-        };
-        let Some(abs) = normalized(&joined) else {
-            continue;
-        };
-        if kept_by_machinery(&abs.to_string_lossy()) {
-            continue;
-        }
-        let Ok(rel) = abs.strip_prefix(root) else {
-            continue;
-        };
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let rel = rel.to_string_lossy().into_owned();
-        if let Some(seen) = out.iter_mut().find(|o| o.abs == abs) {
-            seen.check &= !edit;
-            continue;
-        }
-        out.push(Output {
-            abs,
-            rel,
-            check: !edit,
-        });
+/// One turn's output candidates on their way to the queue's worker: the
+/// paths as the turn wrote them (edit-tool files flagged), and the
+/// workspace root and session folder they resolve against.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OutputJob {
+    candidates: Vec<(String, bool)>,
+    root: PathBuf,
+    cwd: PathBuf,
+}
+
+/// Whether a workspace-relative path lies under a folder no person browses
+/// for results: a hidden one (`.git`, `.venv`, `.chimaera-dev`, …) or
+/// `node_modules`. The file's own name may start with a dot only if it is
+/// not hidden itself (`artifact_mentions` already skips those).
+fn in_machine_folder(rel: &Path) -> bool {
+    let parts: Vec<_> = rel.components().collect();
+    parts.iter().take(parts.len().saturating_sub(1)).any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with('.') || name == "node_modules"
+    })
+}
+
+/// Where a candidate points, lexically: absolute as written, else under
+/// `cwd`; `None` for `~` paths and `..` past the top.
+fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
+    if written.starts_with('~') {
+        return None;
     }
-    out
+    let joined = if Path::new(written).is_absolute() {
+        PathBuf::from(written)
+    } else {
+        cwd.join(written)
+    };
+    normalized(&joined)
 }
 
 /// Whether a file modified at `mtime_ms` was written during a turn that ran
@@ -1233,51 +1225,151 @@ fn written_during(mtime_ms: u64, start: u64, end: u64) -> bool {
     mtime_ms + MTIME_SLACK_MS >= start && mtime_ms <= end + MTIME_SLACK_MS
 }
 
-/// The first [`timeline::OUTPUTS_MAX`] outputs, in the turn's order: an
-/// edit tool's file as the tool reported it, a mention only when the file
-/// exists and was modified inside `window`. The stats run on the blocking
-/// pool, within a budget; without a window (or past the budget) the
-/// mentions are left out.
-async fn confirm_outputs(outputs: Vec<Output>, window: Option<(u64, u64)>) -> Vec<String> {
-    let checks: Vec<PathBuf> = match window {
-        Some(_) => outputs
-            .iter()
-            .filter(|o| o.check)
-            .map(|o| o.abs.clone())
-            .collect(),
-        None => Vec::new(),
-    };
-    let confirmed: HashSet<PathBuf> = if checks.is_empty() {
-        HashSet::new()
-    } else {
-        let (start, end) = window.unwrap_or_default();
-        let stat = tokio::task::spawn_blocking(move || {
-            checks
-                .into_iter()
-                .filter(|path| {
-                    std::fs::metadata(path)
-                        .ok()
-                        .filter(std::fs::Metadata::is_file)
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_some_and(|d| written_during(d.as_millis() as u64, start, end))
-                })
-                .collect::<HashSet<_>>()
-        });
-        match tokio::time::timeout(OUTPUT_STAT_BUDGET, stat).await {
-            Ok(Ok(found)) => found,
-            _ => {
-                tracing::debug!("output stats timed out or failed; mentions left out");
-                HashSet::new()
+/// Workspaces with an output stat batch on the blocking pool. A stat on a
+/// hung NFS/Lustre mount never returns, and the budget below gives up the
+/// wait, not the thread: one batch per workspace at a time keeps every turn
+/// end from stranding another blocking thread. Entries leave when their
+/// batch's thread actually finishes ([`InFlight`]'s drop).
+static STATS_IN_FLIGHT: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A workspace's claim on [`STATS_IN_FLIGHT`], released when dropped.
+struct InFlight(String);
+
+impl InFlight {
+    fn claim(ws: &str) -> Option<Self> {
+        crate::lock(&STATS_IN_FLIGHT)
+            .insert(ws.to_string())
+            .then(|| InFlight(ws.to_string()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        crate::lock(&STATS_IN_FLIGHT).remove(&self.0);
+    }
+}
+
+/// The edit-tool files alone, checked lexically: what an episode lists
+/// when nothing may be stat'ed (no window, a backlog, a batch still out).
+fn lexical_edits(job: &OutputJob) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (written, edit) in &job.candidates {
+        if !edit {
+            continue;
+        }
+        let Some(abs) = candidate_path(written, &job.cwd) else {
+            continue;
+        };
+        if kept_by_machinery(&abs.to_string_lossy()) {
+            continue;
+        }
+        let Ok(rel) = abs.strip_prefix(&job.root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() || in_machine_folder(rel) {
+            continue;
+        }
+        let rel = rel.to_string_lossy().into_owned();
+        if !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// The blocking batch: the root and the session folder resolved to their
+/// real paths once (a `/var` vs `/private/var` or automount spelling, a
+/// worktree cwd under the root), each candidate stat'ed and kept only when
+/// it is a file whose real path is still under the real root (a symlink out
+/// of the workspace is neither listed nor confirmed), outside machinery and
+/// hidden folders, and — for a mention — modified inside `(start, end)`.
+fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Vec<String> {
+    let real_root = std::fs::canonicalize(&job.root).unwrap_or_else(|_| job.root.clone());
+    let real_cwd = std::fs::canonicalize(&job.cwd).unwrap_or_else(|_| job.cwd.clone());
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for (written, edit) in &job.candidates {
+        let Some(abs) = candidate_path(written, &real_cwd) else {
+            continue;
+        };
+        if kept_by_machinery(&abs.to_string_lossy()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(real) = std::fs::canonicalize(&abs) else {
+            continue;
+        };
+        let Ok(rel) = real.strip_prefix(&real_root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty()
+            || in_machine_folder(rel)
+            || kept_by_machinery(&real.to_string_lossy())
+        {
+            continue;
+        }
+        if !edit {
+            let fresh = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| written_during(d.as_millis() as u64, start, end));
+            if !fresh {
+                continue;
             }
         }
+        if seen.insert(real.clone()) {
+            out.push(rel.to_string_lossy().into_owned());
+            if out.len() >= timeline::OUTPUTS_MAX {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The first [`timeline::OUTPUTS_MAX`] outputs, in the turn's order. With
+/// a window, one stat batch per workspace runs on the blocking pool within
+/// a budget ([`stat_outputs`]); without one, past the budget, or while the
+/// workspace's previous batch is still out, the edit tools' files alone,
+/// checked lexically ([`lexical_edits`]).
+async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -> Vec<String> {
+    let fallback = |job: &OutputJob| {
+        let mut edits = lexical_edits(job);
+        edits.truncate(timeline::OUTPUTS_MAX);
+        edits
     };
-    outputs
-        .into_iter()
-        .filter(|o| !o.check || confirmed.contains(&o.abs))
-        .map(|o| o.rel)
-        .take(timeline::OUTPUTS_MAX)
-        .collect()
+    let Some((start, end)) = window else {
+        return fallback(&job);
+    };
+    let Some(claim) = InFlight::claim(ws) else {
+        tracing::debug!(
+            workspace = ws,
+            "an output stat batch is still out; listing edit files only"
+        );
+        return fallback(&job);
+    };
+    let batch = job.clone();
+    let stat = tokio::task::spawn_blocking(move || {
+        let _claim = claim;
+        stat_outputs(&batch, start, end)
+    });
+    match tokio::time::timeout(OUTPUT_STAT_BUDGET, stat).await {
+        Ok(Ok(found)) => found,
+        _ => {
+            tracing::debug!(
+                workspace = ws,
+                "output stats timed out or failed; listing edit files only"
+            );
+            fallback(&job)
+        }
+    }
 }
 
 fn relative_to(root: Option<&Path>, path: &str) -> String {
@@ -1420,99 +1512,175 @@ mod tests {
         ));
     }
 
-    /// Candidates resolve against the session's folder, stay inside the
-    /// workspace and out of machinery folders, and dedupe by where they are.
-    #[test]
-    fn outputs_resolve_inside_the_workspace() {
-        let root = Path::new("/w");
-        let cwd = Path::new("/w/analysis");
-        let candidates: Vec<(String, bool)> = [
-            ("figs/a.png", false),
-            ("/w/analysis/figs/a.png", true),
-            ("../report.html", false),
-            ("../../etc/x.png", false),
-            ("/other/b.png", false),
-            ("~/c.png", false),
-            ("/w/.cache/chimaera/plugins/p/w-0a1b2c3d/s.png", true),
-        ]
-        .iter()
-        .map(|(p, e)| (p.to_string(), *e))
-        .collect();
-        let out = resolve_outputs(&candidates, root, cwd);
-        assert_eq!(
-            out,
-            [
-                Output {
-                    abs: PathBuf::from("/w/analysis/figs/a.png"),
-                    rel: "analysis/figs/a.png".into(),
-                    check: false,
-                },
-                Output {
-                    abs: PathBuf::from("/w/report.html"),
-                    rel: "report.html".into(),
-                    check: true,
-                },
-            ]
-        );
+    /// A fresh test folder (removed by the caller).
+    fn scratch(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chimaera-server-test-{}-{label}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path, age_secs: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+        if age_secs > 0 {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+                )
+                .unwrap();
+        }
+    }
+
+    fn job(root: &Path, cwd: &Path, candidates: &[(&str, bool)]) -> OutputJob {
+        OutputJob {
+            candidates: candidates
+                .iter()
+                .map(|(p, e)| (p.to_string(), *e))
+                .collect(),
+            root: root.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+        }
     }
 
     /// A mention is kept only when its file exists and was modified inside
-    /// the turn (with the clock slack); an edit tool's file needs no stat;
-    /// at most twelve, in order.
+    /// the turn (with the clock slack); an edit tool's file needs no fresh
+    /// mtime; relative mentions resolve against the session's folder; at
+    /// most twelve, in order; without a window, edits only.
     #[tokio::test]
     async fn outputs_keep_mentions_written_during_the_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "chimaera-server-test-{}-episode-outputs",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fresh = dir.join("fresh.png");
-        let old = dir.join("old.png");
-        std::fs::write(&fresh, b"x").unwrap();
-        std::fs::write(&old, b"x").unwrap();
+        let root = scratch("outputs-window");
+        let cwd = root.join("analysis");
+        touch(&cwd.join("figs/fresh.png"), 0);
+        touch(&root.join("old.png"), 3600);
+        touch(&root.join("edited.pdf"), 3600);
         let now = crate::session_view::now_ms();
-        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(hour_ago)
-            .unwrap();
-        let out = |name: &str, check: bool| Output {
-            abs: dir.join(name),
-            rel: name.to_string(),
-            check,
-        };
-        let outputs = vec![
-            out("edited.pdf", false),
-            out("fresh.png", true),
-            out("old.png", true),
-            out("missing.png", true),
+        let candidates = [
+            ("../edited.pdf", true),
+            ("figs/fresh.png", false),
+            ("/w/elsewhere.png", false),
+            ("../old.png", false),
+            ("missing.png", false),
+            ("../../outside.png", false),
         ];
         let window = Some((now - 1000, now + 1000));
         assert_eq!(
-            confirm_outputs(outputs.clone(), window).await,
-            ["edited.pdf", "fresh.png"]
+            confirm_outputs("ws-window", job(&root, &cwd, &candidates), window).await,
+            ["edited.pdf", "analysis/figs/fresh.png"]
         );
         // The slack: a turn that ended 2 s before the write still owns it.
+        let fresh = [("figs/fresh.png", false)];
         assert_eq!(
-            confirm_outputs(vec![out("fresh.png", true)], Some((now - 9000, now - 2000))).await,
-            ["fresh.png"]
+            confirm_outputs(
+                "ws-window",
+                job(&root, &cwd, &fresh),
+                Some((now - 9000, now - 2000))
+            )
+            .await,
+            ["analysis/figs/fresh.png"]
         );
         assert!(confirm_outputs(
-            vec![out("fresh.png", true)],
+            "ws-window",
+            job(&root, &cwd, &fresh),
             Some((now - 20_000, now - 10_000))
         )
         .await
         .is_empty());
-        // No window (no start stamp, or a backlog): edits only.
-        assert_eq!(confirm_outputs(outputs, None).await, ["edited.pdf"]);
-        let many: Vec<Output> = (0..20).map(|i| out(&format!("e{i}.png"), false)).collect();
+        // No window (no start stamp, or a backlog): edits only, lexically.
         assert_eq!(
-            confirm_outputs(many, None).await.len(),
+            confirm_outputs("ws-window", job(&root, &cwd, &candidates), None).await,
+            ["edited.pdf"]
+        );
+        let many: Vec<String> = (0..20).map(|i| format!("e{i}.png")).collect();
+        let many: Vec<(&str, bool)> = many.iter().map(|p| (p.as_str(), true)).collect();
+        assert_eq!(
+            confirm_outputs("ws-window", job(&root, &root, &many), None)
+                .await
+                .len(),
             timeline::OUTPUTS_MAX
         );
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// While a workspace's stat batch is still out (a hung mount), the next
+    /// turn's mentions are not stat'ed: its edit files alone are listed.
+    #[tokio::test]
+    async fn a_stat_batch_in_flight_skips_the_next_turns_mentions() {
+        let root = scratch("outputs-inflight");
+        touch(&root.join("fresh.png"), 0);
+        let now = crate::session_view::now_ms();
+        let candidates = [("edited.pdf", true), ("fresh.png", false)];
+        let window = Some((now - 1000, now + 1000));
+        let held = InFlight::claim("ws-inflight").expect("first claim");
+        assert!(InFlight::claim("ws-inflight").is_none(), "one at a time");
+        assert_eq!(
+            confirm_outputs("ws-inflight", job(&root, &root, &candidates), window).await,
+            ["edited.pdf"]
+        );
+        // Another workspace is not held up.
+        assert_eq!(
+            confirm_outputs("ws-other", job(&root, &root, &candidates), window).await,
+            ["fresh.png"]
+        );
+        drop(held);
+        assert_eq!(
+            confirm_outputs("ws-inflight", job(&root, &root, &candidates), window).await,
+            ["fresh.png"],
+            "a batch that finished releases its workspace"
+        );
+        assert!(!crate::lock(&STATS_IN_FLIGHT).contains("ws-inflight"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Real paths decide: a symlink out of the workspace is neither listed
+    /// nor confirmed; a root spelled through a link (macOS `/var` vs
+    /// `/private/var`, an automount) still takes the session's mentions;
+    /// nothing under a hidden folder or `node_modules` is listed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outputs_follow_real_paths_and_skip_machine_folders() {
+        let base = scratch("outputs-real");
+        let real_root = base.join("real");
+        let outside = base.join("outside");
+        touch(&outside.join("leak.png"), 0);
+        touch(&real_root.join("wt/fig.png"), 0);
+        touch(&real_root.join(".venv/lib/plot.png"), 0);
+        touch(&real_root.join("node_modules/pkg/logo.png"), 0);
+        touch(&real_root.join(".git/x.md"), 0);
+        std::os::unix::fs::symlink(outside.join("leak.png"), real_root.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, real_root.join("out")).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real_root, &alias).unwrap();
+        let now = crate::session_view::now_ms();
+        let window = Some((now - 1000, now + 1000));
+        // The workspace is registered through the alias; the chat runs in a
+        // worktree under its real path.
+        let candidates = [
+            ("fig.png", false),
+            ("../link.png", false),
+            ("../out/leak.png", false),
+            ("../.venv/lib/plot.png", false),
+            ("../node_modules/pkg/logo.png", true),
+            ("../.git/x.md", true),
+        ];
+        let out = confirm_outputs(
+            "ws-real",
+            job(&alias, &real_root.join("wt"), &candidates),
+            window,
+        )
+        .await;
+        assert_eq!(out, ["wt/fig.png"]);
+        // Lexically too (the no-stat fallback): machine folders stay out.
+        assert!(lexical_edits(&job(&real_root, &real_root, &candidates)).is_empty());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// `outputs` rides an episode's evidence only when there are some.

@@ -246,7 +246,10 @@
     lastNativeText = text;
     nativeTimer = setTimeout(() => {
       nativeTimer = null;
-      void onNativeEdit!({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
+      // The prop can go away while the timer waits (the chat's mods detach).
+      const edit = onNativeEdit;
+      if (!edit) return;
+      void edit({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
         // App edits only synchronize Claude's previous-box state. Its ack has
         // no decoration runs and must not erase the fill the app just painted.
         if (by === "app") return;

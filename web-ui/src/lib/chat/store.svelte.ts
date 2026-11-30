@@ -16,7 +16,7 @@ import { agentMessageFromEvent, isAgentOrigin, parseAgentText, type AgentMessage
 import type { AgentEvent, ChatSessionInfo, SeqEvent } from "./chatWs";
 import { parseCapabilities, type ChatCapabilities } from "./capabilities";
 import { agentProductName } from "../shared/agentNames";
-import { openItemChanges, parseOpenItems, type OpenItem, type OpenMarkerLabel } from "./openItems";
+import { openItemMarks, openMarkKey, parseOpenItems, type OpenItem, type OpenMarkerLabel } from "./openItems";
 
 /** Names a reply may use that still cover their files (a reply listing
  *  thirty outputs covers thirty); resolve candidates from shell text stay
@@ -458,6 +458,9 @@ export type ChatBlock = BlockIdentity &
       seq: number;
       itemId: string;
       label: OpenMarkerLabel;
+      /** The daemon stamp this line marks: the item's `raised_ms` for "Left
+       *  open", its `updated_ms` for "Updated". */
+      stampMs: number;
       question: string;
     }
   | {
@@ -698,6 +701,10 @@ export class ChatStore {
    *  rebuilt: what a lookup of those lines (`openMarkerUids`) re-reads on,
    *  with `trimmedCount`, instead of on every chunk. */
   openMarkerVersion = $state(0);
+  /** Every (item, stamp) a transcript line was drawn for in this journal,
+   *  trimmed lines included, so a line is never drawn twice. Bounded: past
+   *  the cap the oldest go (their stamps are long past any event's slack). */
+  private openMarksSeen = new Set<string>();
   initialized = $state(false);
   startupDetail = $state<string | null>(null);
   model = $state<string | null>(null);
@@ -1043,7 +1050,6 @@ export class ChatStore {
   onExited(status: number | null): void {
     this.hydrating = false;
     this.exited = { status };
-    this.openItems = [];
     this.touchTranscript();
   }
 
@@ -1117,6 +1123,7 @@ export class ChatStore {
     this.plan = [];
     this.planTouched = false;
     this.openItems = [];
+    this.openMarksSeen.clear();
     this.openMarkerVersion += 1;
     this.backgroundTasks = [];
     this.wakeup = null;
@@ -1728,16 +1735,24 @@ export class ChatStore {
         break;
       }
       case "open_items": {
-        // LEVEL-SET, like plan: the whole list each time. Each item that is
-        // new, or whose words changed, leaves one quiet transcript line; a
-        // list restated as it was adds nothing. Pure over the previous list,
-        // so replay rebuilds the same lines.
+        // LEVEL-SET, like plan: the whole list each time. The lines come
+        // from the daemon's stamps, never from the previous list: an item
+        // raised or reworded by THIS event (its stamp at the event's journal
+        // time) leaves one quiet line. A list the daemon carried over a
+        // restart, a restated one, or one first seen after its raise was
+        // trimmed adds nothing, so live, replay and truncation agree.
         const next = parseOpenItems(ev.items);
-        const changes = openItemChanges(this.openItems, next);
-        for (const { item, label } of changes) {
+        const changes = openItemMarks(next, entry.ts, this.openMarksSeen);
+        for (const { item, label, stampMs } of changes) {
+          this.openMarksSeen.add(openMarkKey(item.id, stampMs));
           this.blocks.push(
-            this.stamp({ kind: "open_marker", seq: entry.seq, itemId: item.id, label, question: item.question }),
+            this.stamp({ kind: "open_marker", seq: entry.seq, itemId: item.id, label, stampMs, question: item.question }),
           );
+        }
+        while (this.openMarksSeen.size > 512) {
+          const oldest = this.openMarksSeen.values().next().value;
+          if (oldest === undefined) break;
+          this.openMarksSeen.delete(oldest);
         }
         if (changes.length > 0) {
           this.openMarkerVersion += 1;
@@ -2176,8 +2191,9 @@ export class ChatStore {
         // Nothing resumes a dead process on its own.
         this.wakeup = null;
         this.jobs = [];
-        // Open items end with their chat: a dead chat shows no Open card.
-        this.openItems = [];
+        // Open items are KEPT across an exit: the daemon carries a resumed
+        // chat's list (seeded back on resume, nothing journaled), and the
+        // view hides the card while the chat is exited.
         // The reply route for any pending ask died with the process. The
         // driver drains resolutions before Exited, so this is usually a
         // no-op — it covers old journals recorded before that fix.

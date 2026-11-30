@@ -118,7 +118,9 @@ pub struct Reopened {
     pub jobs: Vec<crate::model::ScheduledJob>,
     /// The last task list's brief and the last open items, what a resumed
     /// chat's row starts with. Kept across `Exited`: a daemon stop journals
-    /// one, and the restart's resume continues the same conversation.
+    /// one, and the restart's resume continues the same conversation. Reset
+    /// by `Forked` (the copied prefix is the parent's) and by the empty
+    /// level-sets a fresh, non-resumed spawn journals (`ChatManager::spawn`).
     pub plan: Option<crate::PlanBrief>,
     pub open_items: Vec<crate::model::OpenItem>,
     /// Waiting user messages (a `queued` echo) no `UserMessageUpdate` has
@@ -140,6 +142,12 @@ impl Reopened {
             AgentEvent::Schedule { jobs, .. } => self.jobs = jobs.clone(),
             AgentEvent::Plan { entries } => self.plan = crate::PlanBrief::of(entries),
             AgentEvent::OpenItems { items } => self.open_items = items.clone(),
+            // A fork's copied prefix is its parent's conversation: the
+            // task list and the notes on it are the parent's, not the fork's.
+            AgentEvent::Forked { .. } => {
+                self.plan = None;
+                self.open_items.clear();
+            }
             AgentEvent::UserMessage {
                 id: Some(id),
                 queued: true,
@@ -1207,6 +1215,18 @@ mod tests {
             })
         );
         assert_eq!(reopened.open_items, vec![item]);
+
+        // A fork's copied prefix is its parent's: the marker ends both.
+        let journal = Journal::open(dir.path(), "s-plan").unwrap();
+        journal
+            .append(AgentEvent::Forked {
+                source_agent: "claude".into(),
+                source_seq: 3,
+                native: true,
+            })
+            .await;
+        let forked = journal.reopened();
+        assert!(forked.plan.is_none() && forked.open_items.is_empty());
     }
 
     /// A reopened journal knows which waiting messages nothing settled, in

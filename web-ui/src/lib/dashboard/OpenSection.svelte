@@ -88,7 +88,7 @@
   }
 </script>
 
-{#snippet diamond()}<OpenGlyph size={13} />{/snippet}
+{#snippet diamond()}<OpenGlyph />{/snippet}
 
 {#if total > 0}
   <section class="open" aria-labelledby="dash-open">
@@ -147,5 +147,16 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+    /* Every collapsed row of the list is one height with its glyph and text
+       on one gutter: the asks and the fold row (ListRow) take
+       chat/OpenItemRow's horizontal geometry (8px in, a 12px mark, an 8px
+       gap), and the items take this row height. The blocking cards keep
+       their own height (an answerable card) on the same gutter (`flat`). */
+    --dash-row-height: 34px;
+    --dash-row-quiet-height: 34px;
+    --dash-row-pad: 8px;
+    --dash-row-gap: 8px;
+    --dash-row-lead: 12px;
+    --open-row-height: 34px;
   }
 </style>

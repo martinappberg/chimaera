@@ -8558,10 +8558,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Chimaera's own `update_plan` (the MCP tool a headless claude keeps
-    /// its plan with) draws the card through the daemon's journal, so the
-    /// call itself renders no row; its result is still absorbed, not
-    /// reported as an update to a row that never was.
+    /// Chimaera's own `open_items` draws the Open card through the daemon's
+    /// journal, so the call renders no row (its result's update targets a
+    /// row the client never drew, as `update_plan`'s does).
     #[test]
     fn chimaera_open_items_renders_no_row() {
         let mut m = mapper();
@@ -8590,6 +8589,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// Chimaera's own `update_plan` (the MCP tool a headless claude keeps
+    /// its plan with) draws the card through the daemon's journal, so the
+    /// call itself renders no row; its result is still absorbed, not
+    /// reported as an update to a row that never was.
     #[test]
     fn chimaera_update_plan_renders_no_row() {
         let mut m = mapper();

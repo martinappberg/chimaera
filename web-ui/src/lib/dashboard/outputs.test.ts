@@ -99,6 +99,26 @@ describe("prefs storage", () => {
     expect([...s.data.keys()]).toEqual(["chimaera.dashboard.outputs.w1"]);
   });
 
+  it("reads each path once, whatever was stored", () => {
+    const s = mem();
+    s.data.set(
+      "chimaera.dashboard.outputs.w1",
+      JSON.stringify({
+        keep: ["a.png", "b.png", "a.png"],
+        remove: [
+          { path: "c.png", at: 1 },
+          { path: "c.png", at: 9 },
+        ],
+      }),
+    );
+    const prefs = readOutputPrefs("w1", s);
+    expect(prefs).toEqual({ keep: ["b.png", "a.png"], remove: [{ path: "c.png", at: 9 }] });
+    // So the tiles' keys stay unique.
+    const tiles = deriveOutputs([], prefs);
+    expect(new Set(tiles.map((t) => t.path)).size).toBe(tiles.length);
+    expect(tiles.map((t) => t.path)).toEqual(["a.png", "b.png"]);
+  });
+
   it("survives garbage and a throwing store", () => {
     const s = mem();
     s.data.set("chimaera.dashboard.outputs.w1", "{not json");

@@ -13,8 +13,9 @@ import { untrack } from "svelte";
 import { registerChatReveal, retryChatReveal, type ChatRevealTarget } from "./chatReveal";
 import { TRIMMED_REASON } from "./openItems";
 
-/** How long the reached line keeps Find's mark. */
-const MARK_MS = 1600;
+/** How long the reached line keeps Find's mark: long enough to be found
+ *  when it lands near the transcript's foot, under the jump-to-bottom arrow. */
+const MARK_MS = 2400;
 
 export interface OpenRevealHost {
   /** The chat's session id; null for a view that takes no requests (a
@@ -25,7 +26,7 @@ export interface OpenRevealHost {
   /** The store is still replaying history. */
   hydrating: () => boolean;
   /** Each item's first and latest transcript line (uids). */
-  markers: () => Map<string, { first: number; latest: number }>;
+  markers: () => Map<string, { first?: number; latest?: number }>;
   /** History was trimmed from the front of this chat. */
   trimmed: () => boolean;
   /** Bring the row with this uid into view; the row, or null. */

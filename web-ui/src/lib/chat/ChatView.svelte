@@ -1298,6 +1298,13 @@
     const index = store.blocks.findIndex((block) => block.uid === uid);
     if (index < 0 || !visible || transcriptEl === null) return null;
     atBottom = false;
+    // A jump is newer intent than a follow still queued (a first mount's
+    // land-at-bottom is forced, so it would ignore `atBottom` and undo this).
+    forceFollow = false;
+    if (followFrame !== null) {
+      cancelAnimationFrame(followFrame);
+      followFrame = null;
+    }
     pagingTranscript = true;
     const page = pageAround(index, store.blocks.length);
     const tail = page.end >= store.blocks.length;
@@ -1409,12 +1416,16 @@
   // sessions stick to the bottom, otherwise jump back to where the user was
   // reading. Guarded so it never re-fires mid-stream and fights the autoscroll.
   let didRestore = false;
+  /** The restore below has landed: an open-item reveal waits for it, or a
+   *  first mount's land-at-bottom overrides the line it just scrolled to. */
+  let restored = $state(false);
   $effect(() => {
     const el = transcriptEl;
     if (el === null || didRestore || store.hydrating || !renderReady) return;
     didRestore = true;
     const saved = chatScroll(chatId);
     void tick().then(() => {
+      restored = true;
       if (transcriptEl === null) return;
       if (saved.atBottom) {
         scrollToBottom();
@@ -2700,12 +2711,13 @@
   const openMarkers = $derived.by(() => {
     void store.openMarkerVersion;
     void store.trimmedCount;
-    return untrack(() => openMarkerUids(store.blocks));
+    const items = openShown;
+    return untrack(() => openMarkerUids(store.blocks, items));
   });
   const openReveal = openItemReveal({
     sessionId: () => (readOnly ? null : session.id),
     shown: () => visible && transcriptEl !== null,
-    hydrating: () => store.hydrating,
+    hydrating: () => store.hydrating || !restored,
     markers: () => openMarkers,
     trimmed: () => store.trimmedCount > 0,
     reveal: revealFindMessage,

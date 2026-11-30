@@ -666,9 +666,13 @@ pub(crate) const MASTERMIND_ENABLED_KEY: &str = "mastermind.enabled";
 /// Whether the Mastermind is on. Reads the CACHED settings map: it runs on
 /// MCP and comms hot paths.
 pub(crate) fn mastermind_enabled(state: &crate::AppState) -> bool {
-    crate::lock(&state.settings)
-        .map_cached()
-        .get(MASTERMIND_ENABLED_KEY)
+    mastermind_in(crate::lock(&state.settings).map_cached())
+}
+
+/// [`mastermind_enabled`] of a settings map (the settings paths compare the
+/// map before and after a change, `ledger::mastermind_switched`).
+pub(crate) fn mastermind_in(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.get(MASTERMIND_ENABLED_KEY)
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }

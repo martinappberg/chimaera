@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   OPEN_ITEMS_MAX,
+  OPEN_MARK_SLACK_MS,
   openItemChanges,
+  openItemMarks,
+  openMarkKey,
   openJumpLinks,
   openMarkerText,
   openMarkerUids,
@@ -108,20 +111,24 @@ describe("markers and links", () => {
     );
   });
 
-  it("finds each item's first and latest line; a re-raised id starts over", () => {
+  it("finds each current item's first line (its current raise) and its newest line since", () => {
+    const a = item({ id: "a", raisedMs: 2_000, updatedMs: 4_000 });
+    const b = item({ id: "b", raisedMs: 5_000, updatedMs: 5_000 });
     const blocks = [
       { kind: "message", uid: 1 },
-      { kind: "open_marker", uid: 2, itemId: "a", label: "Left open" },
-      { kind: "open_marker", uid: 3, itemId: "b", label: "Left open" },
-      { kind: "open_marker", uid: 4, itemId: "a", label: "Updated" },
-      { kind: "open_marker", uid: 5, itemId: "b", label: "Left open" },
+      // b's earlier incarnation, before it was dropped and raised again.
+      { kind: "open_marker", uid: 2, itemId: "b", label: "Left open", stampMs: 1_000 },
+      { kind: "open_marker", uid: 3, itemId: "a", label: "Left open", stampMs: 2_000 },
+      { kind: "open_marker", uid: 4, itemId: "a", label: "Updated", stampMs: 4_000 },
+      { kind: "open_marker", uid: 5, itemId: "b", label: "Left open", stampMs: 5_000 },
     ];
-    const at = openMarkerUids(blocks);
-    expect(at.get("a")).toEqual({ first: 2, latest: 4 });
+    const at = openMarkerUids(blocks, [a, b]);
+    expect(at.get("a")).toEqual({ first: 3, latest: 4 });
     expect(at.get("b")).toEqual({ first: 5, latest: 5 });
-    expect(at.has("c")).toBe(false);
-    // Trimmed past its "Left open": the oldest line left stands in.
-    expect(openMarkerUids(blocks.slice(3)).get("a")).toEqual({ first: 4, latest: 4 });
+    // The raise trimmed away: no first, the update still reachable.
+    expect(openMarkerUids(blocks.slice(3), [a, b]).get("a")).toEqual({ latest: 4 });
+    // Only b's old line left: nothing of the current raise.
+    expect(openMarkerUids(blocks.slice(0, 2), [b]).get("b")).toEqual({});
   });
 
   it("offers one link until the text changes, then two", () => {
@@ -140,5 +147,31 @@ describe("markers and links", () => {
   it("summarizes a list by its first question", () => {
     expect(openSummary([item(), item({ id: "x", question: "Other?" })])).toBe("Which batch correction?");
     expect(openSummary([])).toBe("");
+  });
+});
+
+describe("openItemMarks: lines from the daemon's stamps", () => {
+  const ts = 1_795_990_000_500;
+  const fresh = item({ raisedMs: ts - 400, updatedMs: ts - 400 });
+
+  it("draws Left open for a raise stamped at the event, once", () => {
+    expect(openItemMarks([fresh], ts, new Set()).map((m) => [m.label, m.stampMs])).toEqual([["Left open", fresh.raisedMs]]);
+    expect(openItemMarks([fresh], ts, new Set([openMarkKey(fresh.id, fresh.raisedMs)]))).toEqual([]);
+  });
+
+  it("draws Updated for a rewording stamped at the event, once", () => {
+    const old = ts - 3_600_000;
+    const reworded = item({ raisedMs: old, updatedMs: ts - 10 });
+    const seen = new Set([openMarkKey(reworded.id, old)]);
+    expect(openItemMarks([reworded], ts, seen).map((m) => m.label)).toEqual(["Updated"]);
+    seen.add(openMarkKey(reworded.id, reworded.updatedMs));
+    expect(openItemMarks([reworded], ts, seen)).toEqual([]);
+  });
+
+  it("draws nothing for stamps far from the event: carried over, restated, or raised before the journal", () => {
+    const old = item({ raisedMs: ts - OPEN_MARK_SLACK_MS - 1, updatedMs: ts - OPEN_MARK_SLACK_MS - 1 });
+    expect(openItemMarks([old], ts, new Set())).toEqual([]);
+    expect(openItemMarks([fresh], 0, new Set())).toEqual([]);
+    expect(openItemMarks([item({ raisedMs: 0, updatedMs: 0 })], ts, new Set())).toEqual([]);
   });
 });

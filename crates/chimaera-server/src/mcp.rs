@@ -1302,9 +1302,31 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
     }
     let mut values: [Option<String>; 6] = Default::default();
     for (slot, (field, max, required)) in values.iter_mut().zip(FIELDS) {
+        // `id`, `question` and `pick` are one line: a control character
+        // (a newline included) is refused. The prose fields have their
+        // whitespace runs, newlines included, folded to one space; any other
+        // control character is refused.
+        let one_line = matches!(field, "id" | "question" | "pick");
         let value = match object.get(field) {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
+            Some(Value::String(s)) => {
+                let text = if one_line {
+                    s.trim().to_string()
+                } else {
+                    s.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
+                if text.chars().any(char::is_control) {
+                    return Err(if one_line {
+                        format!(
+                            "item {n}: `{field}` is one line: drop the line breaks and control \
+                             characters"
+                        )
+                    } else {
+                        format!("item {n}: `{field}` holds a control character: write plain text")
+                    });
+                }
+                Some(text).filter(|s| !s.is_empty())
+            }
             Some(_) => return Err(format!("item {n}: `{field}` must be a string")),
         };
         match value {
@@ -1320,7 +1342,7 @@ fn parse_open_item(n: usize, item: &Value) -> Result<chimaera_agent::model::Open
                     v.chars().count()
                 ))
             }
-            v => *slot = v.map(str::to_string),
+            v => *slot = v,
         }
     }
     let [id, question, why, pick, because, otherwise] = values;
@@ -1346,8 +1368,8 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
     use chimaera_agent::model::{AgentEvent, OPEN_ITEMS_CAP};
     if !open_items_enabled(state) {
         return tool_error(
-            "open items are switched off in this workspace's settings: mention the choice in \
-             your reply instead"
+            "open items are switched off in Chimaera's settings: mention the choice in your \
+             reply instead"
                 .to_string(),
         );
     }
@@ -1416,6 +1438,7 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
     if next == previous {
         return tool_text(match next.len() {
             0 => "Nothing changed: there are no open items.".to_string(),
+            1 => "Nothing changed: the Open card already shows this item.".to_string(),
             n => format!("Nothing changed: the Open card already shows these {n}."),
         });
     }
@@ -1424,6 +1447,9 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
         .filter(|p| !next.iter().any(|n| n.id == p.id))
         .count();
     let count = next.len();
+    // The session is a chat (checked above): a refusal here is its queue,
+    // full for a moment, or a driver that just went away — never "a
+    // terminal session".
     if state
         .chat
         .annotate(
@@ -1434,11 +1460,14 @@ fn open_items(state: &AppState, agent_id: &str, args: &Value) -> Value {
         )
         .is_err()
     {
-        return tool_error(
-            "this session has no chat to show open items beside (a terminal session): mention \
-             the choice in your reply instead"
-                .to_string(),
-        );
+        let alive = state.chat.get(agent_id).is_some_and(|c| c.alive);
+        return tool_error(if alive {
+            "the chat is busy and could not take the open items just now: send the same list \
+             again in a moment"
+                .to_string()
+        } else {
+            "this chat's process has ended, so the open items could not be shown".to_string()
+        });
     }
     if !stored.contains_key(agent_id) && stored.len() >= PLANS_MAX {
         stored.retain(|id, _| state.chat.get(id).is_some_and(|info| info.alive));
@@ -3161,6 +3190,36 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(INSTRUCTIONS));
+    }
+
+    /// One-line fields refuse line breaks and control characters; the
+    /// prose fields fold whitespace runs to one space and refuse other
+    /// control characters; caps count characters, not bytes.
+    #[test]
+    fn open_item_text_is_one_line_or_folded_prose() {
+        let item = |field: &str, value: &str| {
+            let mut v = json!({"id": "a", "question": "Which?", "why": "w", "pick": "p",
+                "because": "b"});
+            v[field] = json!(value);
+            parse_open_item(1, &v)
+        };
+        for field in ["id", "question", "pick"] {
+            for bad in ["two\nlines", "tab\there", "bell\u{7}"] {
+                let err = item(field, bad).unwrap_err();
+                assert!(err.contains("one line"), "{field} {bad:?}: {err}");
+            }
+        }
+        let ok = item("why", "  It decides\n\nthe   figures\t shown.  ").unwrap();
+        assert_eq!(ok.why, "It decides the figures shown.");
+        let ok = item("otherwise", "a\r\nb").unwrap();
+        assert_eq!(ok.otherwise.as_deref(), Some("a b"));
+        for field in ["why", "because", "otherwise"] {
+            let err = item(field, "escape \u{1b}[31m").unwrap_err();
+            assert!(err.contains("control character"), "{field}: {err}");
+        }
+        // 120 characters of a two-byte letter fit the question's cap.
+        assert!(item("question", &"é".repeat(120)).is_ok());
+        assert!(item("question", &"é".repeat(121)).is_err());
     }
 
     /// `advance` steps the stored plan; the reply names where the agent is.

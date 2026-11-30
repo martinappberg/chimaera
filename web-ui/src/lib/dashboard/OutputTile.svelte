@@ -41,8 +41,12 @@
 {/snippet}
 
 <div class="tile" class:big>
-  <div class="body">
-    <EmbedCard path={abs} {info} compact chrome={false} onOpen={() => onOpen()} />
+  <!-- A glance, not a viewer: the whole body opens the file (the name button
+       is the keyboard path), and the viewer inside takes no pointer input, so
+       a table, a page or a note never scrolls or swallows the click. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div class="body" onclick={onOpen}>
+    <EmbedCard path={abs} {info} compact thumbnail chrome={false} onOpen={() => onOpen()} />
   </div>
   <button class="name" title="open {tile.path} in a pane" onclick={onOpen}>{name}</button>
   <div class="meta">
@@ -83,12 +87,25 @@
     grid-column: span 2;
     grid-row: span 2;
   }
+  /* One height for every small tile: the tallest compact viewer whole —
+     a table's tile (shared/embed/TableBody: a header and six rows of
+     22px + a 1px rule, 4px insets top and bottom = 169px, then its
+     caption line, ~28px) = 197px, rounded up. The lead tile spans two rows
+     and lets its body fill the rest (flex), so the grid lines up. */
   .body {
-    height: 132px;
+    height: 200px;
     min-height: 0;
     border-radius: 5px;
     overflow: hidden;
     background: color-mix(in srgb, var(--fg) 3%, transparent);
+    cursor: pointer;
+  }
+  .body > :global(*) {
+    pointer-events: none;
+  }
+  /* The table and code viewers scroll in their own tile mode; here they clip. */
+  .body :global(.scroll) {
+    overflow: hidden;
   }
   .big .body {
     flex: 1;

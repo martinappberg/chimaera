@@ -67,21 +67,28 @@ describe("runningPhrase", () => {
   });
   it("says waiting on you and errors in the rail's words", () => {
     expect(runningPhrase(s({ agent_state: "idle_prompt" }), now)).toMatchObject({ text: "waiting on you", tone: "warn" });
-    expect(runningPhrase(s({ agent_state: "errored" }), now).tone).toBe("err");
+    expect(runningPhrase(s({ agent_state: "errored" }), now)?.tone).toBe("err");
+    expect(runningPhrase(s({ agent_state: "rate_limited" }), now)?.text).toBe("rate limited");
   });
   it("says when a looping chat wakes, never finished", () => {
     const p = runningPhrase(
       s({ agent_state: "finished", next_wake: { at_ms: now + 4 * 60_000, label: "check the job", count: 1 } }),
       now,
     );
-    expect(p.text).toBe("wakes in 4m · check the job");
+    expect(p?.text).toBe("wakes in 4m · check the job");
   });
   it("calls out a stalled claim", () => {
-    expect(runningPhrase(s({ stalled: true, ui: "term" }), now).text).toBe("no output for a while");
+    expect(runningPhrase(s({ stalled: true, ui: "term" }), now)?.text).toBe("no output for a while");
   });
-  it("uses the agent's status line, else the dot's words", () => {
-    expect(runningPhrase(s({ agent_state: "finished", status_detail: "review ready" }), now).text).toBe("review ready");
-    expect(runningPhrase(s({ agent_state: "finished" }), now).text).toBe("finished");
+  it("says nothing for a chat that is simply idle or finished", () => {
+    expect(runningPhrase(s({ agent_state: "finished" }), now)).toBeNull();
+    expect(runningPhrase(s({ agent_state: "finished", status_detail: "review ready" }), now)).toBeNull();
+    expect(runningPhrase(s({ agent_state: "finished", plan: { done: 3, total: 3, current: "stale step" } }), now)).toBeNull();
+    expect(runningPhrase(s({ agent_state: null }), now)).toBeNull();
+  });
+  it("says what a working agent is on, or nothing", () => {
+    expect(runningPhrase(s({ ui: "term", now_line: "ran Bash" }), now)?.text).toBe("ran Bash");
+    expect(runningPhrase(s({}), now)).toBeNull();
   });
 });
 

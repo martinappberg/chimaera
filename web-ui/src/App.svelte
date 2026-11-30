@@ -961,9 +961,11 @@
       },
       (err: unknown) => {
         // A chunk that can't load (stale assets after an update) must not
-        // leave a request nobody can see or answer: drop it.
+        // leave a request nobody can see or answer: drop it, and say so —
+        // the click would otherwise do nothing at all.
         console.error("Agent setup dialog failed to load", err);
         agentSetup.set(null);
+        showFlash("Agent setup couldn't open — reload the window and try again.");
       },
     );
   });
@@ -1092,7 +1094,6 @@
     wsName: workspace?.name ?? "",
     ready: gotSessions,
     recents: recentsRail.visible,
-    mru: agentMru,
     mastermind: mastermindOn ? (workspace?.mastermind ?? null) : null,
     refreshWorkspaces,
     onOpenRecent: recentsRail.open,
@@ -1102,8 +1103,6 @@
     onOpenSession: openSess,
     onOpenTimeline: openTimelineSurface,
     onOpenKnowledge: openKnowledgeSurface,
-    onOpenExtensions: openPluginsSurface,
-    onOpenActivity: openActivitySurface,
   });
 
   /**

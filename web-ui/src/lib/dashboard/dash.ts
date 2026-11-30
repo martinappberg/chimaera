@@ -3,7 +3,7 @@
  *
  * `DashCtx` is the one prop App threads through SplitNode → Pane into
  * DashboardView: the app-level data and actions the dashboard needs that the
- * pane tree doesn't already carry (recents, MRU, the new-session actions).
+ * pane tree doesn't already carry (recents, the new-session actions).
  * Everything session-shaped rides the existing `sessions` map prop instead.
  */
 
@@ -17,8 +17,6 @@ export interface DashCtx {
   ready: boolean;
   /** Ended conversations for this workspace, newest first (the rail's set). */
   recents: RecentConvo[];
-  /** Agent session ids this window focused, most recent first. */
-  mru: string[];
   /** The workspace's Mastermind binding (the additive `GET /workspaces`
    *  field); null when none is configured. The dock renders from this. */
   mastermind: { session_id: string; mode: "ask" | "auto"; agent?: string } | null;
@@ -34,10 +32,6 @@ export interface DashCtx {
   /** Open/focus the workspace singletons the dashboard links into. */
   onOpenTimeline: () => void;
   onOpenKnowledge: () => void;
-  onOpenExtensions: () => void;
-  /** Open Settings at Activity. Unused since the 2026-11-29 rebuild dropped
-   *  the activity line; kept so App's context stays valid until it drops it. */
-  onOpenActivity?: () => void;
 }
 
 /** Workspace-relative display path (verbatim when outside the root). */

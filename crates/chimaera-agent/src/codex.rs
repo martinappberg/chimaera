@@ -44,14 +44,14 @@ pub const TESTED_CODEX_VERSION: &str = "0.172.0";
 /// PROTOCOL.md Pass 44).
 pub const COLLAB_WAIT_TITLE: &str = "waiting for subagents";
 
-/// Ticks (~3 s) an accepted `turn/start` waits for its `turn/started` before
-/// the driver adopts the turn the answer named (`start_ack`). A fresh turn's
-/// start lands within milliseconds of the answer (hermetic 0.158.0); the
-/// grace only bounds a start that never comes.
 /// The name the daemon registers its MCP server under for codex
 /// (`mcp_servers.chimaera`, chimaera-server's Codex MCP injection).
 const CHIMAERA_MCP_SERVER: &str = "chimaera";
 
+/// Ticks (~3 s) an accepted `turn/start` waits for its `turn/started` before
+/// the driver adopts the turn the answer named (`start_ack`). A fresh turn's
+/// start lands within milliseconds of the answer (hermetic 0.158.0); the
+/// grace only bounds a start that never comes.
 const START_ACK_GRACE_TICKS: u32 = (3000 / crate::model::COALESCE_INTERVAL_MS) as u32;
 
 /// The `initialize` request both the probe client and the driver handshake

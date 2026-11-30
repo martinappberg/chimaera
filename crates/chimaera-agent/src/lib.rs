@@ -972,9 +972,16 @@ impl ChatManager {
         // items its journal last held, so a restart does not blank them
         // until the agent next restates them. Nothing is journaled for it:
         // the replay already carries both events.
+        let reopened = journal.reopened();
+        // A spawn that does NOT resume starts a new conversation in an old
+        // journal (its agent transcript was gone): what the journal still
+        // says about the old one's task list and notes must end here, or the
+        // next real resume would bring them back. Queued below with the
+        // other lifecycle resets.
+        let end_old_notes = !spec.resumes && !reopened.open_items.is_empty();
+        let end_old_plan = !spec.resumes && reopened.plan.is_some();
         let (seed_plan, seed_open_items) = if spec.resumes {
-            let reopened = journal.reopened();
-            (reopened.plan, reopened.open_items)
+            (reopened.plan.clone(), reopened.open_items.clone())
         } else {
             (None, Vec::new())
         };
@@ -1031,6 +1038,18 @@ impl ChatManager {
                 ended: None,
             })
             .expect("fresh driver event queue has room for lifecycle reset");
+        if end_old_notes {
+            ev_tx
+                .try_send(AgentEvent::OpenItems { items: Vec::new() })
+                .expect("fresh driver event queue has room for lifecycle reset");
+        }
+        if end_old_plan {
+            ev_tx
+                .try_send(AgentEvent::Plan {
+                    entries: Vec::new(),
+                })
+                .expect("fresh driver event queue has room for lifecycle reset");
+        }
         // And for messages still waiting: each lived in the old process's
         // queue (or its driver's hold), which died with it, and the new
         // driver ignores an id it never minted — its bubble would wait

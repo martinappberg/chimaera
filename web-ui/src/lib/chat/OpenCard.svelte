@@ -62,7 +62,7 @@
           {item}
           onReply={readOnly ? null : () => onReply(item)}
           onJump={(which) => onJump(item, which)}
-          jumpDisabledReason={jumpDisabledReason?.(item, "first") ?? null}
+          jumpDisabledReason={(which) => jumpDisabledReason?.(item, which) ?? null}
         />
       {/each}
     </div>

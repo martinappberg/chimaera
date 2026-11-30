@@ -132,7 +132,8 @@
     }
   }
   .wcard.flat {
-    padding: 9px 11px;
+    /* The Open list's gutter (8px in, a 12px mark, an 8px gap). */
+    padding: 9px 8px;
     background: none;
     border: none;
     border-radius: 0;

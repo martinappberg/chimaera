@@ -92,8 +92,9 @@ export type OpenMarkerLabel = "Left open" | "Updated";
 
 /** What a new list adds to the transcript against the previous one: a "Left
  *  open" line for each id that is new, an "Updated" line for each whose words
- *  changed, nothing for an item restated as it was (an identical re-sent list
- *  adds nothing). In the new list's order. */
+ *  changed, nothing for an item restated as it was. In the new list's order.
+ *  A comparison of two lists only (the dashboard's "changed since"): the
+ *  chat's transcript lines come from the daemon's stamps, `openItemMarks`. */
 export function openItemChanges(
   previous: readonly OpenItem[],
   next: readonly OpenItem[],
@@ -104,6 +105,41 @@ export function openItemChanges(
     const was = before.get(item.id);
     if (was === undefined) out.push({ item, label: "Left open" });
     else if (was !== wording(item)) out.push({ item, label: "Updated" });
+  }
+  return out;
+}
+
+/** How far a stamp may sit from its event's journal time and still be that
+ *  event's own: the daemon stamps an item and journals it at once, so only
+ *  clock steps and serialization separate the two. */
+export const OPEN_MARK_SLACK_MS = 30_000;
+
+/** The key a transcript line is known by: the item and the stamp it marks. */
+export function openMarkKey(id: string, stampMs: number): string {
+  return `${id}\u0000${stampMs}`;
+}
+
+/** The transcript lines an `open_items` event at journal time `tsMs` adds,
+ *  decided from the daemon's stamps alone, never from the previous list: a
+ *  "Left open" line when `raisedMs` is this event's own (within
+ *  {@link OPEN_MARK_SLACK_MS} of `tsMs`) and no line marks it yet; an
+ *  "Updated" line likewise for `updatedMs` once it is past `raisedMs`. A list
+ *  carried over a restart, restated, or first seen after its raise was
+ *  trimmed adds nothing, so live, replayed and truncated journals agree. */
+export function openItemMarks(
+  items: readonly OpenItem[],
+  tsMs: number,
+  seen: ReadonlySet<string>,
+): { item: OpenItem; label: OpenMarkerLabel; stampMs: number }[] {
+  const own = (ms: number) => ms > 0 && tsMs > 0 && Math.abs(ms - tsMs) <= OPEN_MARK_SLACK_MS;
+  const out: { item: OpenItem; label: OpenMarkerLabel; stampMs: number }[] = [];
+  for (const item of items) {
+    if (own(item.raisedMs) && !seen.has(openMarkKey(item.id, item.raisedMs))) {
+      out.push({ item, label: "Left open", stampMs: item.raisedMs });
+    }
+    if (item.updatedMs > item.raisedMs && own(item.updatedMs) && !seen.has(openMarkKey(item.id, item.updatedMs))) {
+      out.push({ item, label: "Updated", stampMs: item.updatedMs });
+    }
   }
   return out;
 }
@@ -119,23 +155,29 @@ interface MarkerLike {
   uid: number;
   itemId?: unknown;
   label?: unknown;
+  stampMs?: unknown;
 }
 
-/** Where each item's transcript lines are: `first`, the newest "Left open"
- *  line of that id (an id dropped and raised again starts over, as its
- *  `raised_ms` does), else its oldest line; `latest`, its newest line. A uid
- *  per id; an id whose lines were trimmed from a long chat is absent. One
+/** Where each current item's transcript lines are (uids): `first`, the "Left
+ *  open" line of its current raise (`raisedMs`); `latest`, its newest line
+ *  since that raise. Either is absent when its line is not in `blocks` (it
+ *  was trimmed from a long chat, or the raise predates this journal). One
  *  pass over the blocks. */
-export function openMarkerUids(blocks: readonly MarkerLike[]): Map<string, { first: number; latest: number }> {
-  const out = new Map<string, { first: number; latest: number }>();
+export function openMarkerUids(
+  blocks: readonly MarkerLike[],
+  items: readonly OpenItem[],
+): Map<string, { first?: number; latest?: number }> {
+  const raised = new Map(items.map((item) => [item.id, item.raisedMs]));
+  const out = new Map<string, { first?: number; latest?: number }>();
+  for (const item of items) out.set(item.id, {});
   for (const block of blocks) {
     if (block.kind !== "open_marker" || typeof block.itemId !== "string") continue;
-    const at = out.get(block.itemId);
-    if (at === undefined) out.set(block.itemId, { first: block.uid, latest: block.uid });
-    else {
-      at.latest = block.uid;
-      if (block.label === "Left open") at.first = block.uid;
-    }
+    const since = raised.get(block.itemId);
+    const stampMs = typeof block.stampMs === "number" ? block.stampMs : 0;
+    if (since === undefined || stampMs < since) continue;
+    const at = out.get(block.itemId)!;
+    if (block.label === "Left open" && stampMs === since) at.first = block.uid;
+    at.latest = block.uid;
   }
   return out;
 }

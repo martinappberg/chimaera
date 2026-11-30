@@ -33,12 +33,14 @@
    */
   interface Props {
     item: OpenItem;
-    /** The chat's name, before the times (the dashboard's rows). */
+    /** The chat's name, muted on the line between the question and the
+     *  pick (the dashboard's list mixes chats); it gives way first. */
     sourceLabel?: string | null;
     onReply?: (() => void) | null;
     onJump: (which: "first" | "latest") => void;
-    /** Set: the links cannot go (their line was trimmed), with this why. */
-    jumpDisabledReason?: string | null;
+    /** Set: a link cannot go (its line was trimmed), with this why. A string
+     *  holds for both links; a function answers per link. */
+    jumpDisabledReason?: string | null | ((which: OpenJump) => string | null);
     /** The row's key inside its `openRowGroup` (default: the item's id).
      *  A host listing several chats' items passes one unique across them:
      *  two agents may pick the same id. */
@@ -88,7 +90,12 @@
     arm();
     return () => clearTimeout(timer);
   });
-  const links = $derived(openJumpLinks(item, now));
+  const links = $derived(
+    openJumpLinks(item, now).map((link) => ({
+      ...link,
+      disabled: typeof jumpDisabledReason === "function" ? jumpDisabledReason(link.which) : jumpDisabledReason,
+    })),
+  );
   const LINK_TITLE: Record<OpenJump, string> = {
     first: "Show where this was left open in the chat",
     latest: "Show its latest version in the chat",
@@ -105,6 +112,7 @@
   >
     <span class="mark"><OpenGlyph /></span>
     <span class="question">{item.question}</span>
+    {#if sourceLabel}<span class="source">{sourceLabel}</span>{/if}
     {#if item.pick !== ""}
       <span class="pick"><span class="arrow" aria-hidden="true">→</span><span class="sr-only">going with</span> {item.pick}</span>
     {/if}
@@ -120,15 +128,14 @@
           <button type="button" class="opt reply" onclick={() => onReply?.()}>Reply</button>
         {/if}
         <span class="trace">
-          {#if sourceLabel}<span class="source">{sourceLabel}</span>{/if}
           {#each links as link (link.which)}
             <button
               type="button"
-              class="opt-link quiet jump"
-              aria-disabled={jumpDisabledReason !== null ? "true" : undefined}
-              title={jumpDisabledReason ?? LINK_TITLE[link.which]}
+              class="jump"
+              aria-disabled={link.disabled ? "true" : undefined}
+              title={link.disabled ?? LINK_TITLE[link.which]}
               onclick={() => {
-                if (jumpDisabledReason === null) onJump(link.which);
+                if (!link.disabled) onJump(link.which);
               }}>{link.text}</button
             >
           {/each}
@@ -139,8 +146,11 @@
 </div>
 
 <style>
+  /* Its own size: the dashboard mounts it straight into a list whose other
+     rows are --text-sm, where it would otherwise take the page's base size. */
   .open-row {
     min-width: 0;
+    font-size: var(--text-sm);
   }
   /* One line, hover or not: everything that might grow clips instead, and
      hover changes only colors. */
@@ -150,7 +160,9 @@
     gap: 8px;
     width: 100%;
     min-width: 0;
-    height: 26px;
+    /* The host may set the row's height (the dashboard matches its other
+       list rows); it stays one line at any value. */
+    height: var(--open-row-height, 26px);
     padding: 0 8px;
     border: none;
     border-radius: 5px;
@@ -178,14 +190,28 @@
   .expanded .mark {
     color: var(--accent);
   }
+  /* Room goes to the question first; the source label gives way before it
+     (its far larger shrink weight), and the pick keeps its place at the
+     end. */
   .question {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .source {
+    flex: 0 1000 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--muted);
+    font-family: var(--name-font, inherit);
+    font-size: var(--text-xs);
+  }
   .pick {
     flex: 0 1 auto;
+    margin-left: auto;
+    padding-left: 4px;
     max-width: 40%;
     min-width: 0;
     overflow: hidden;
@@ -233,11 +259,24 @@
     color: var(--muted);
     font-size: var(--text-xs);
   }
-  .source {
-    font-family: var(--name-font, inherit);
-  }
+  /* Both links alike, and plainly links: a dotted underline at rest, a
+     solid one under the pointer (color and line only; nothing moves). */
   .jump {
+    padding: 2px 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
     font-variant-numeric: tabular-nums;
+    text-decoration: underline dotted;
+    text-decoration-color: color-mix(in srgb, var(--muted) 70%, transparent);
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  .jump:hover {
+    color: var(--fg);
+    text-decoration-style: solid;
+    text-decoration-color: currentColor;
   }
   .jump:focus-visible {
     outline: 2px solid var(--focus-ring);
@@ -247,8 +286,10 @@
   .jump[aria-disabled="true"],
   .jump[aria-disabled="true"]:hover {
     opacity: 0.55;
+    color: var(--muted);
     cursor: default;
-    text-decoration: none;
+    text-decoration-style: dotted;
+    text-decoration-color: color-mix(in srgb, var(--muted) 70%, transparent);
   }
   @media (prefers-reduced-motion: reduce) {
     .line {

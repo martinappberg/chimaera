@@ -219,6 +219,9 @@ pub(crate) async fn prune_journals(state: &Arc<AppState>, spawning: Option<&str>
     }
     let mut keep: HashSet<String> = crate::lock(&state.agents).keys().cloned().collect();
     keep.extend(spawning.map(str::to_string));
+    // A dormant Mastermind lives nowhere, but its journal is what it resumes
+    // from when the Mastermind is switched on.
+    keep.extend(crate::ledger::dormant_ids(state));
     // Stats every journal (and may unlink some) on a possibly-NFS dir.
     let manager = Arc::clone(&state.chat);
     if let Err(err) = tokio::task::spawn_blocking(move || manager.prune_journal_dir(keep)).await {
@@ -731,6 +734,31 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // boot, so nothing here may retire, degrade or reroute them. A dead entry
     // left in the registry this way is the lifecycle's to settle.
     if state.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // A Mastermind parked because `mastermind.enabled` went off: its ledger
+    // entry is dormant and its binding stays, so nothing retires it into
+    // Recents or unbinds it. Its identity leaves the live maps; turning the
+    // Mastermind on respawns it from the dormant entry.
+    if crate::ledger::take_parking(id) {
+        let resume = state
+            .chat
+            .remove(id)
+            .and_then(|info| info.native_session_id);
+        crate::lock(&state.chat_recipes).remove(id);
+        crate::lock(&state.session_workspaces).remove(id);
+        if let Some(record) = crate::lock(&state.agents).remove(id) {
+            crate::history::close(
+                state,
+                id,
+                &record,
+                None,
+                None,
+                chimaera_agent::model::SessionUi::Chat,
+                resume.as_deref(),
+            );
+        }
+        state.changes.notify_waiters();
         return;
     }
     // Startup cleanup and deliberate view switches must own the lifecycle

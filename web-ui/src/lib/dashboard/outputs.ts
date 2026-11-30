@@ -87,7 +87,8 @@ export function deriveOutputs(
   const keptInWindow = all.filter((t) => t.kept);
   const keptGone: OutputTile[] = [...prefs.keep]
     .reverse()
-    .filter((p) => !seen.has(p) && !removedAt.has(p))
+    // Each path once even if handed a repeat (a repeated key freezes the window).
+    .filter((p, i, all) => all.indexOf(p) === i && !seen.has(p) && !removedAt.has(p))
     .map((p) => ({ path: p, seq: null, ts: null, sid: null, name: null, kept: true }));
   const rest = all.filter((t) => !t.kept);
   return [...keptInWindow, ...keptGone, ...rest].slice(0, max);
@@ -133,11 +134,16 @@ function defaultStorage(): PrefStorage | null {
   }
 }
 
+/** Stored paths, each once (the last mention wins its place): a repeated
+ *  path would repeat a tile's `{#each}` key, which freezes the window. */
 function strings(v: unknown): string[] {
-  return Array.isArray(v) ? bounded(v.filter((p): p is string => typeof p === "string" && p !== "")) : [];
+  if (!Array.isArray(v)) return [];
+  const paths = v.filter((p): p is string => typeof p === "string" && p !== "");
+  return bounded(paths.filter((p, i) => paths.lastIndexOf(p) === i));
 }
 
-/** Only well-formed `{path, at}` entries (nothing older exists). */
+/** Only well-formed `{path, at}` entries (nothing older exists), one per
+ *  path (the last wins). */
 function removals(v: unknown): OutputRemoval[] {
   if (!Array.isArray(v)) return [];
   return bounded(
@@ -145,7 +151,7 @@ function removals(v: unknown): OutputRemoval[] {
       if (r === null || typeof r !== "object") return [];
       const { path, at } = r as { path?: unknown; at?: unknown };
       return typeof path === "string" && path !== "" && typeof at === "number" && Number.isFinite(at) ? [{ path, at }] : [];
-    }),
+    }).filter((r, i, all) => all.findLastIndex((x) => x.path === r.path) === i),
   );
 }
 

@@ -63,6 +63,13 @@
     inline?: boolean;
     /** Open the page in a pane (inline mode's only control). */
     onOpen?: () => void;
+    /** A compact glance at the whole page (the dashboard's Outputs tile):
+     *  the framed page is laid out at 2.5× the box and scaled to 0.4, so a
+     *  report reads as a page, not one huge cropped heading. Opt-in; off,
+     *  nothing changes. The app's own web view cannot be scaled by CSS (it
+     *  lies over the card, and its zoom moves only in the app's ⌘+/⌘−
+     *  steps), so there the page shows clipped from its top-left corner. */
+    thumbnail?: boolean;
   }
 
   let {
@@ -75,6 +82,7 @@
     writtenAtMs = null,
     inline = false,
     onOpen,
+    thumbnail = false,
   }: Props = $props();
 
   /** An inline page's height as it reports it (the page API's `page_size`),
@@ -387,10 +395,12 @@
     {/if}
   </div>
 {:else}
-  <div class="html-body" class:tile={compact} class:inline style:height="{height}px" bind:this={box}>
+  <div class="html-body" class:tile={compact} class:inline class:thumbnail style:height="{height}px" bind:this={box}>
     {#if active && frameUrl !== null}
       {#key reloadKey}
         <iframe
+          class:thumb={thumbnail}
+          inert={thumbnail}
           srcdoc={guardedPage(frameUrl, title)}
           {title}
           use:paneFrame={{ onPageMessage, onPageSize, onHover, onWeb, theme }}
@@ -461,6 +471,17 @@
     width: 100%;
     height: 100%;
     border: none;
+  }
+  /* The thumbnail: the page laid out at 2.5× the box, scaled to fit it. */
+  .html-body.thumbnail {
+    overflow: hidden;
+  }
+  iframe.thumb {
+    width: 250%;
+    height: 250%;
+    transform: scale(0.4);
+    transform-origin: 0 0;
+    pointer-events: none;
   }
   .expand {
     position: absolute;

@@ -74,6 +74,9 @@
     /** The chat whose answer shows the card: an HTML page in it may send
      *  to that chat (`shared/pageMessage.ts`). */
     chat?: string | null;
+    /** With `compact`: an HTML page is drawn as a scaled thumbnail of the
+     *  whole page (`HtmlBody`'s `thumbnail`). Opt-in; off by default. */
+    thumbnail?: boolean;
   }
 
   let {
@@ -88,6 +91,7 @@
     resolve,
     onOpen,
     chat = null,
+    thumbnail = false,
   }: Props = $props();
 
   /** A fresher answer than `info` (a self-resolve, or a refresh after the
@@ -399,6 +403,7 @@
       active={near}
       visible={onScreen}
       {chat}
+      thumbnail={thumbnail && compact}
       writtenAtMs={hit?.mtime_ms ?? null}
       onOpen={open}
     />

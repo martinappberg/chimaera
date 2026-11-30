@@ -3,10 +3,12 @@
    * Running: every live agent of the workspace in the order they started
    * (never the Mastermind), then running Slurm jobs and one line for the
    * terminals. Three agents or fewer get a card each (name and task
-   * progress; the goal when the chat has one; the step in progress or the
-   * rail's honest phrase); more get one row each, six then "N more" in
-   * place. `dashboard.cardDensity` can pin either. No label: the section
-   * reads as itself. Absent when nothing runs.
+   * progress; the goal when the chat has one; a third line only when it
+   * says something — the step in progress, waiting on you, a wake, a stall,
+   * an error); more get one row each carrying that same phrase, folded only
+   * above ten. Stable creation order, never re-ranked by activity.
+   * `dashboard.cardDensity` can pin either. No label: the section reads as
+   * itself. Absent when nothing runs.
    */
   import GoalGlyph from "../shared/GoalGlyph.svelte";
   import Chevron from "../shared/Chevron.svelte";
@@ -21,7 +23,7 @@
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
   import StateDot from "./StateDot.svelte";
-  import { ROWS_MAX, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+  import { ROWS_MAX, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
 
   interface Props {
     sessions: Map<string, Session>;
@@ -43,8 +45,8 @@
   const rowsShown = $derived(expanded || agents.length <= ROWS_MAX + 1 ? agents : agents.slice(0, ROWS_MAX));
   const rowsHidden = $derived(agents.length - rowsShown.length);
 
-  /** Ticks "wakes in 4m" while a card shows one (shared clock, gated). */
-  const clock = liveClock(() => visible && cards && agents.some((s) => scheduledWake(s) !== null));
+  /** Ticks "wakes in 4m" while a card or row shows one (shared clock, gated). */
+  const clock = liveClock(() => visible && agents.some((s) => scheduledWake(s) !== null));
 
   const nameOf = (s: Session): string => names.get(s.id) ?? displayName(s);
 
@@ -66,6 +68,15 @@
     }
   }
 </script>
+
+{#snippet said(p: Phrase)}
+  {#if p.markdown}
+    <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+    {@html inlineMarkdown(p.text)}
+  {:else}
+    {p.text}
+  {/if}
+{/snippet}
 
 {#if agents.length > 0 || jobs.length > 0 || terminals !== null}
   <section class="running" aria-label="Running">
@@ -97,14 +108,11 @@
               {#if word !== null}<span class="mono" class:warn={goalTone(s.goal.status) === "warn"}>{word}</span>{/if}
             </div>
           {/if}
-          <div class="line now {phrase.tone}">
-            {#if phrase.markdown}
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
-              <span class="grow">{@html inlineMarkdown(phrase.text)}</span>
-            {:else}
-              <span class="grow">{phrase.text}</span>
-            {/if}
-          </div>
+          {#if phrase !== null}
+            <div class="line now {phrase.tone}">
+              <span class="grow">{@render said(phrase)}</span>
+            </div>
+          {/if}
           <SameFileNotice sessionId={s.id} {visible} />
         </div>
       {/each}
@@ -115,9 +123,13 @@
         {#if !cards}
           {#each rowsShown as s (s.id)}
             {@const plan = planLabel(s.plan)}
-            <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}" strong={isUnread(s.id)}>
+            {@const phrase = runningPhrase(s, clock.ms)}
+            <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
               {#snippet lead()}<StateDot session={s} />{/snippet}
-              {nameOf(s)}
+              <span class="rline">
+                <span class="rname" class:unread={isUnread(s.id)}>{nameOf(s)}</span>
+                {#if phrase !== null}<span class="rphrase {phrase.tone}">{@render said(phrase)}</span>{/if}
+              </span>
               {#snippet tail()}
                 {#if s.goal != null && s.goal.objective !== ""}
                   <span class="goalmark" title={s.goal.objective}><GoalGlyph tone={goalTone(s.goal.status)} size={12} /></span>
@@ -242,6 +254,45 @@
   }
   .mono.warn {
     color: var(--warn);
+  }
+  /* A row: the name, then what it is doing taking the rest of the width. */
+  .rline {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .rname {
+    flex: 0 1 auto;
+    max-width: 55%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--name-font);
+    font-weight: 500;
+  }
+  .rname.unread {
+    font-weight: 700;
+  }
+  .rphrase {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+  .rphrase.warn {
+    color: var(--warn);
+  }
+  .rphrase.err {
+    color: var(--err);
+  }
+  .rphrase :global(code) {
+    font-family: var(--mono);
+    font-size: 0.92em;
   }
   .goalmark {
     display: inline-flex;

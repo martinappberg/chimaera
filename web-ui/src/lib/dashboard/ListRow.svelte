@@ -32,11 +32,13 @@
   .row {
     display: flex;
     align-items: center;
-    gap: 9px;
+    /* A list can retune the geometry so its rows line up with rows drawn
+       by another component (Open, beside chat/OpenItemRow). */
+    gap: var(--dash-row-gap, 9px);
     min-width: 0;
     width: 100%;
-    min-height: 34px;
-    padding: 0 11px;
+    min-height: var(--dash-row-height, 34px);
+    padding: 0 var(--dash-row-pad, 11px);
     border: none;
     background: none;
     color: var(--fg);
@@ -56,7 +58,7 @@
     outline-offset: -2px;
   }
   .row.quiet {
-    min-height: 28px;
+    min-height: var(--dash-row-quiet-height, 28px);
     color: var(--muted);
     font-size: var(--text-xs);
   }
@@ -65,7 +67,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 14px;
+    width: var(--dash-row-lead, 14px);
     color: var(--muted);
   }
   .text {
