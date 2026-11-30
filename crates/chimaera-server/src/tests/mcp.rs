@@ -343,8 +343,8 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     assert_eq!(entries[2]["id"], "3");
 
     // A compaction (the SessionStart command hook, source `compact`) hands
-    // the plan back as context; a start, a resume or a subagent's hook does
-    // not.
+    // the plan back as context; a start, a resume, a clear or a subagent's
+    // hook does not.
     let hook = |payload: serde_json::Value| {
         let (state, sid, key) = (state.clone(), sid.clone(), key.clone());
         async move {
@@ -373,6 +373,7 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     for payload in [
         serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
         serde_json::json!({"hook_event_name": "SessionStart", "source": "resume"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "clear"}),
         serde_json::json!({"hook_event_name": "SessionStart", "source": "compact",
             "agent_id": "sub-1", "agent_type": "Explore"}),
     ] {

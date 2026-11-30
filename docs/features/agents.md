@@ -545,13 +545,18 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Key behaviors.** Settings/mcp files are written 0600 (they embed the secret). Attention state
   is **Claude-only for TUIs**. In chat mode protocol events provide the richer state; Claude
   chat still receives hooks for context, agent-message delivery and transcript integration.
-  `SessionStart` is a **command** hook (matcher `startup|resume|compact`): Claude Code never runs
+  `SessionStart` is a **command** hook (matcher `startup|resume|compact|clear`): Claude Code never runs
   an `http` SessionStart hook, so the generated `<id>-hook.sh` posts the hook input with `curl`
-  (the key read from a 0600 header file, never argv or the URL) and prints the daemon's answer;
-  it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster context at
-  start and resume and again after a compaction, active plugins' SessionStart lines and waiting
-  agent messages, and after a chat's compaction its unfinished plan (PROTOCOL.md Pass 69).
-  SessionStart sets no attention state: it fires for idle sessions.
+  (the key read from a 0600 header file, never argv or the URL; `curl -q --noproxy '*'`, so a
+  `.curlrc` or a cluster node's proxy settings can't reroute or garble it) and prints the daemon's
+  answer; it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster
+  context at start and resume and again after a compaction or a `/clear`, active plugins'
+  SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
+  (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. SessionStart sets
+  no attention state: it fires for idle sessions. Measured on a Claude terminal: the hook took
+  158 ms at a first start (beside Claude's own startup work), 20 ms at `/compact`, about 10 ms
+  warm, and showed no error in the terminal. The session's files live in a private runtime folder
+  (`agents::ensure_agents_dir`).
 - **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
   statusLine command receives JSON that names the conversation (`conversation_id`, empty until
   the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`

@@ -934,9 +934,6 @@ impl RpcFailure {
     }
 }
 
-/// One handshake RPC under the 5 s bound every optional handshake step uses
-/// (a binary that silently drops an unknown method must not wedge the
-/// handshake until the watchdog fires).
 /// How a Codex chat keeps its plan card, closing the plan note a compaction
 /// re-injects (the server's plan paragraph asks for the same).
 const CODEX_PLAN_RULE: &str = "Keep it current with your update_plan tool at each step \
@@ -956,6 +953,9 @@ fn developer_note_params(thread_id: &str, note: &str) -> Value {
     })
 }
 
+/// One handshake RPC under the 5 s bound every optional handshake step uses
+/// (a binary that silently drops an unknown method must not wedge the
+/// handshake until the watchdog fires).
 async fn bounded_rpc(
     sink: &mut JsonlSink,
     stream: &mut JsonlStream,

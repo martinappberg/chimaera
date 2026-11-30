@@ -65,7 +65,7 @@
 //! destructive or far from the agent's work, never to refuse; only the
 //! comms paragraph of both instruction files changes.
 //! Re-blessed 2026-11-30: `SessionStart` is a command hook (matcher
-//! `startup|resume|compact`) running the session's generated `-hook.sh`,
+//! `startup|resume|compact|clear`) running the session's generated `-hook.sh`,
 //! since Claude Code never runs an `http` SessionStart hook (PROTOCOL.md
 //! Pass 69). Only `worker_settings.json` changes.
 

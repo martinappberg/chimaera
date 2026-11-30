@@ -1882,11 +1882,15 @@ async fn deliver_all(
 // ---- Carriers ---------------------------------------------------------------
 
 /// A claude hook's answer carries the reader's unread messages as
-/// `additionalContext` — at its next step (PostToolUse), with the user's
-/// prompt (UserPromptSubmit) or at start. Never starts a turn. A chat
-/// session also journals each as an `AgentMessage`.
+/// `additionalContext` — at its next step (PostToolUse) or with the user's
+/// prompt (UserPromptSubmit). Never starts a turn. A chat session also
+/// journals each as an `AgentMessage`. Never at SessionStart: messages are
+/// settled read before the answer reaches the agent, and that hook (a
+/// command whose curl gives up after 8 s, with plugin hooks before it) is
+/// the one most likely to time out and lose them; they wait for the next
+/// step instead.
 pub(crate) async fn hook_context(state: &Arc<AppState>, sid: &str, event: &str) -> Vec<String> {
-    if !matches!(event, "PostToolUse" | "UserPromptSubmit" | "SessionStart") || !enabled(state) {
+    if !matches!(event, "PostToolUse" | "UserPromptSubmit") || !enabled(state) {
         return Vec::new();
     }
     // A terminal's prompt is the user's own (nothing types into one); a

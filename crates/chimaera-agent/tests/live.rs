@@ -705,7 +705,7 @@ async fn claude_hooks_fire_alongside_stream_json() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncurl -sf --connect-timeout 2 -m 8 -H @'{}' -H 'Content-Type: application/json' \
+            "#!/bin/sh\ncurl -q --noproxy '*' -sf --connect-timeout 2 -m 8 -H @'{}' -H 'Content-Type: application/json' \
              --data-binary @- 'http://127.0.0.1:{port}/agent-events/test' 2>/dev/null || :\nexit 0\n",
             hdr.display()
         ),
@@ -719,7 +719,7 @@ async fn claude_hooks_fire_alongside_stream_json() {
     let hook = json!({ "type": "http", "url": format!("http://127.0.0.1:{port}/agent-events/test?key=k"), "timeout": 10 });
     let settings = json!({
         "hooks": {
-            "SessionStart": [{ "matcher": "startup|resume|compact", "hooks": [
+            "SessionStart": [{ "matcher": "startup|resume|compact|clear", "hooks": [
                 { "type": "command", "command": format!("'{}'", script.display()), "timeout": 10 },
             ] }],
             "UserPromptSubmit": [{ "hooks": [hook] }],

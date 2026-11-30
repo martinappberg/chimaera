@@ -2102,8 +2102,8 @@ pub fn truncate_label(text: &str, max: usize) -> String {
 
 /// A step's text in [`plan_reanchor_note`].
 pub const PLAN_NOTE_STEP_MAX: usize = 80;
-/// The whole note: the oldest completed steps fold into one line, then the
-/// last steps, until it fits.
+/// The whole note: the oldest completed steps fold into one count line,
+/// then the last steps are cut, until it fits.
 pub const PLAN_NOTE_MAX: usize = 1500;
 
 /// What an agent is told of its plan card right after its context was
@@ -2139,7 +2139,7 @@ pub fn plan_reanchor_note(entries: &[PlanEntry], rule: &str) -> Option<String> {
             "Plan card (your context was just compacted; this is the card the user sees):\n",
         );
         if folded > 0 {
-            note.push_str(&format!("({folded} earlier steps completed)\n"));
+            note.push_str(&format!("({folded} completed steps not shown)\n"));
         }
         for &i in &shown {
             note.push_str(&lines[i]);
@@ -3005,7 +3005,7 @@ mod plan_note_tests {
         plan[20].status = PlanStatus::InProgress;
         let note = plan_reanchor_note(&plan, &"r".repeat(230)).unwrap();
         assert!(note.len() <= PLAN_NOTE_MAX, "{}", note.len());
-        assert!(note.contains("earlier steps completed"), "{note}");
+        assert!(note.contains("completed steps not shown)"), "{note}");
         // The newest completed steps and the one in progress stay.
         assert!(note.contains("21. in_progress: 20x"), "{note}");
         assert!(!note.contains("1. completed: 00x"), "{note}");
