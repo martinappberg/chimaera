@@ -342,7 +342,7 @@ mod tests {
     use super::*;
 
     fn temp(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        chimaera_core::test_support::temp_path(format!(
             "chimaera-offers-test-{}-{label}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]

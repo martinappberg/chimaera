@@ -894,7 +894,7 @@ mod tests {
     /// A real turn end still does.
     #[test]
     fn a_corrected_reading_is_a_baseline_not_a_finished_notice() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-notices-corrected-{}",
             chimaera_core::generate_token()
         ));

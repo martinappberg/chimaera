@@ -74,8 +74,24 @@ mod tests {
     #[tokio::test]
     async fn kill_leaves_the_manifest_when_the_daemon_survives() {
         // Isolate all per-user state under a tmp CHIMAERA_HOME.
-        let home = std::env::temp_dir().join(format!("chimaera-kill-test-{}", std::process::id()));
+        let home = chimaera_core::test_support::temp_path(format!(
+            "chimaera-kill-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&home).unwrap();
+        // `home` is removed when this test ends. Put the variable back then,
+        // pass or panic: a later test in this process that resolves a
+        // per-user dir would make the folder again.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("CHIMAERA_HOME", home),
+                    None => std::env::remove_var("CHIMAERA_HOME"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("CHIMAERA_HOME"));
         std::env::set_var("CHIMAERA_HOME", &home);
         let manifest_for = |pid: u32, hostname: String| Manifest {
             hostname,
@@ -134,7 +150,5 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         Manifest::remove().ok();
-        std::env::remove_var("CHIMAERA_HOME");
-        std::fs::remove_dir_all(&home).ok();
     }
 }

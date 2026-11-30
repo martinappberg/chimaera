@@ -386,7 +386,10 @@ mod tests {
 
     #[test]
     fn journal_lines_parse_and_other_rows_are_skipped() {
-        let dir = std::env::temp_dir().join(format!("chimaera-edits-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-edits-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
         let rows = [

@@ -395,7 +395,7 @@ mod tests {
     }
 
     fn temp_store(label: &str) -> ViewStateStore {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-view-state-{label}-{}",
             std::process::id()
         ));

@@ -3424,7 +3424,7 @@ mod tests {
 
     #[test]
     fn queue_floor_survives_a_new_process() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-queues-{}",
             &chimaera_core::generate_token()[..12]
         ));
@@ -3526,7 +3526,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         pub(super) fn scratch(label: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = chimaera_core::test_support::temp_path(format!(
                 "chimaera-{label}-{}",
                 &chimaera_core::generate_token()[..12]
             ));

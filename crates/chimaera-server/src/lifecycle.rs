@@ -1117,8 +1117,10 @@ mod tests {
     }
 
     fn lease_dir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-lease-{label}-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-lease-{label}-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1511,8 +1513,10 @@ mod tests {
     /// dropped, and the successor mints a fresh token.
     #[tokio::test]
     async fn crash_restart_reuses_the_kept_fresh_handoff() {
-        let dir =
-            std::env::temp_dir().join(format!("chimaera-crash-handoff-{}", std::process::id()));
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-crash-handoff-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("handoff.json");
 
@@ -1554,7 +1558,7 @@ mod tests {
     }
 
     fn test_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-lifecycle-{label}-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
