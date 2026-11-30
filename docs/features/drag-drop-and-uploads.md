@@ -209,8 +209,10 @@ selection references (see [terminals.md](terminals.md)).
   the chat and the app's own connection check each waited seconds behind it (about 4 s at 1 MB/s,
   16 s at 250 KB/s), long enough for the app to judge the connection dead and rebuild it under the
   upload. With one piece in flight, sized from the link's measured speed to take about half a
-  second (16 KB to 8 MB), nothing waits longer than that. A piece that gets no answer is asked about
-  (`GET /uploads/{id}` gives the daemon's offset) and sent again from there, so a drop costs one
+  second (16 KB to 8 MB), nothing waits longer than that. The first piece is 32 KB, or 2 MB when the
+  link's measured round trip is 10 ms or less, or the size the last upload settled on in the past
+  2 minutes. A piece that gets no answer is asked about
+  (`GET /uploads/{id}` gives the daemon's offset) and sent again from there at half its size, so a drop costs one
   piece and no piece is applied twice (the daemon accepts a piece only at its own offset). Every
   piece carries its SHA-256; `finish` carries a running digest of all of them, which the daemon
   compares with its own, then it syncs the file and renames it into place — so a full disk or an

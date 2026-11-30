@@ -146,7 +146,7 @@
   import type { EmbedResolver } from "./embeds";
   import { chipLabels, embedsAsChip } from "./artifacts";
   import { refFragment, type HoverTargets } from "./hoverTargets";
-  import { linkReferences, referenceMatcher, referenceSources } from "../shared/references";
+  import { linkReferences, referenceMatcher, referenceSources, relinkNeeded, type RefMatcher } from "../shared/references";
   // Registers the agents' reference source (an `@agent:` id in prose reads
   // as that agent's tag) before any prose here is linked.
   import "./agentMentions";
@@ -202,9 +202,16 @@
    *  only with a hover registry to hold them, on settled content. */
   const refMatcher = $derived(hoverTargets !== undefined ? referenceMatcher($referenceSources) : null);
 
+  /** What the settled block was last linked with, and how many ids it left
+   *  as text: a registry change re-links it only when that can add a chip
+   *  (`relinkNeeded`). Every mounted message of every warm chat hears each
+   *  change. */
+  let linkedWith: { root: HTMLElement; matcher: RefMatcher; unresolved: number } | null = null;
+
   function linkRefs(root: HTMLElement): void {
     if (hoverTargets === undefined || refMatcher === null) return;
-    linkReferences(root, refMatcher, hoverTargets.refs);
+    const { unresolved } = linkReferences(root, refMatcher, hoverTargets.refs);
+    if (root === el) linkedWith = { root, matcher: refMatcher, unresolved };
   }
 
   /** Slides of decks one message draws live (`![…](deck.pptx#slide=N)`).
@@ -1269,6 +1276,7 @@
   $effect(() => {
     if (streaming) {
       lastSettledHtml = null; // the next settle re-decorates the fresh subtree
+      linkedWith = null;
       return;
     }
     resetStreamState();
@@ -1287,11 +1295,17 @@
   });
 
   // A reference source arrived or changed (the workspace's knowledge loaded
-  // after this message rendered): link what settled content now names.
+  // after this message rendered): link what settled content now names —
+  // only when the change can add a chip here (the settle above already
+  // linked with this matcher on mount).
   $effect(() => {
     const m = refMatcher; // dep
     if (m === null || streaming || el === null) return;
-    untrack(() => linkRefs(el as HTMLElement));
+    untrack(() => {
+      const last = linkedWith;
+      if (last !== null && last.root === el && !relinkNeeded(last.matcher, last.unresolved, m)) return;
+      linkRefs(el as HTMLElement);
+    });
   });
 
   // A turn ended (the resolver dropped its misses): a settled block that

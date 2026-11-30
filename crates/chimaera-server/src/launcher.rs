@@ -3,7 +3,8 @@
 //! - `GET /api/v1/agents` — the known-agent catalog (Claude Code, Codex,
 //!   Gemini CLI) joined with what this host actually has: installed
 //!   (login-shell `command -v`, cached for the daemon's lifetime,
-//!   `?refresh=true` bypasses after an install), version (`--version`,
+//!   `?refresh=true` bypasses at most once per `CATALOG_REFRESH_EVERY` per
+//!   agent unless `check=true`), version (`--version`,
 //!   2s budget, first line), the curated model list, and the install hint
 //!   the UI pre-types — never executes — into a fresh terminal.
 //! - `GET /api/v1/agents/claude/sessions?workspace_id=` — resumable Claude
@@ -451,6 +452,7 @@ where
         Ok(path) => (Ok(path), None),
         Err(Unresolved { reason, unchecked }) => (Err(reason), unchecked),
     };
+    crate::lock(&state.shell_probes.looked).insert(kind, Instant::now());
     let version = match &path {
         Ok(bin) => probe_version(bin).await,
         Err(_) => None,
@@ -517,8 +519,38 @@ where
 
 /// How long a detection miss is served without re-running the login shell.
 /// Short: a user who installs a CLI in a terminal sees it within this window
-/// on the slow paths and at once on every refresh path.
+/// on the slow paths, within `CATALOG_REFRESH_EVERY` on the catalog's
+/// refresh, and at once on a Retry, a re-check or a start.
 pub(crate) const MISS_TTL: Duration = Duration::from_secs(90);
+
+/// How often the catalog's `?refresh=true` resolves an agent again. The
+/// launcher sends it every time it opens and Settings → Agents each time it
+/// shows, and each one was an interactive login shell (seconds on a slow
+/// rc) plus a `--version` per installed agent. Inside this window it serves
+/// the cache, which every read still validates by mtime, so an agent
+/// updated or removed in place shows at once. What waits up to a minute is
+/// only a new install or a changed PATH choice, on every catalog refresh:
+/// the launcher's, and Settings → Agents' on show, after a save, an
+/// uninstall or a sign-in. A Retry (`verify`), Settings' Check
+/// (`check=true`), Extensions' re-check and a changed path setting
+/// (`forget_misses`) look at once. Under
+/// `MISS_TTL`, so no miss is served longer than before.
+pub(crate) const CATALOG_REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether a refresh is due for an agent last resolved at `last`.
+fn refresh_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= CATALOG_REFRESH_EVERY)
+}
+
+/// Whether the catalog read resolves `kind` again: asked to `refresh`, and
+/// either Settings' Check (`check`, a re-check someone waits on) or due.
+fn catalog_refresh(state: &AppState, kind: AgentKind, refresh: bool, check: bool) -> bool {
+    if !refresh || check {
+        return refresh;
+    }
+    let last = crate::lock(&state.shell_probes.looked).get(&kind).copied();
+    refresh_due(last, Instant::now())
+}
 
 /// A recent miss, for the catalog read: no stats, no probe — a refresh, a
 /// spawn, a changed path setting and an install's own re-detect are the
@@ -541,9 +573,11 @@ fn cached_miss(state: &AppState, kind: AgentKind) -> Option<AgentDetection> {
 /// Forget every cached miss: the next catalog read probes again. Called for
 /// a changed `agents.<id>.path` (settings) and by Extensions' explicit
 /// re-check (`agent_probe::refresh_probes`) — the two moments the user has
-/// said "look again" without opening the launcher.
+/// said "look again" without opening the launcher. The next catalog refresh
+/// resolves again too, inside `CATALOG_REFRESH_EVERY` or not.
 pub(crate) fn forget_misses(state: &AppState) {
     crate::lock(&state.agent_misses).clear();
+    crate::lock(&state.shell_probes.looked).clear();
 }
 
 /// The managed install of `bin` under the managed bin dir, if present and
@@ -981,6 +1015,10 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct ShellProbes {
     flights: std::sync::Mutex<HashMap<FlightKey, (Arc<AtomicBool>, Flight)>>,
+    /// When each agent was last resolved to the end (`look`), probe and
+    /// all: a catalog refresh inside `CATALOG_REFRESH_EVERY` of it serves
+    /// the cache instead (`catalog_refresh`). Cleared by `forget_misses`.
+    looked: std::sync::Mutex<HashMap<AgentKind, Instant>>,
 }
 
 /// The login shell and the budget a flight runs with.
@@ -1236,6 +1274,7 @@ pub(crate) struct AgentsQuery {
 }
 
 /// GET /api/v1/agents[?refresh=true][&check=true] — the launcher's agent rows.
+/// `refresh` resolves each agent again only when due (`catalog_refresh`).
 pub(crate) async fn list_agents(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AgentsQuery>,
@@ -1246,7 +1285,8 @@ pub(crate) async fn list_agents(
     let detect_all = futures::future::join_all(AgentKind::ALL.into_iter().map(|kind| {
         let state = state.clone();
         async move {
-            let detection = detect_for_catalog(&state, kind, query.refresh).await;
+            let refresh = catalog_refresh(&state, kind, query.refresh, query.check);
+            let detection = detect_for_catalog(&state, kind, refresh).await;
             let chat_bin = match &detection.path {
                 Ok(bin) if kind.chat_capable() => {
                     chat_executable(&state, kind, bin, detection.version.as_deref())

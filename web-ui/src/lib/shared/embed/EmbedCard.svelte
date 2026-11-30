@@ -12,8 +12,8 @@
    * Nothing loads until the card nears its scroller's viewport. Its box is
    * reserved from the start (image dimensions come with the resolve answer),
    * so nothing jumps as bytes arrive. While on screen the card watches its
-   * file (the daemon's bounded disk monitor): an overwrite re-resolves it,
-   * and the new version's `/raw` ticket is a new URL, so the fresh bytes
+   * file (the daemon's bounded disk monitor): an overwrite re-resolves it
+   * (once a burst of writes settles), and the new version's `/raw` ticket is a new URL, so the fresh bytes
    * show; an unchanged file keeps its URL and the browser's cached copy.
    * Missing files and failed loads say so in place — never a blank box.
    */
@@ -246,12 +246,27 @@
   /** A primitive, so a refresh to a new version (same path) keeps the
    *  registration instead of dropping and re-adding it. */
   const watchedPath = $derived(hit?.path ?? null);
+  /** Quiet time before a changed file is resolved again: an agent rewriting
+   *  a file several times in a row (a deck through the PowerPoint plugin, a
+   *  plot re-saved) gives one new version, so one fresh read of the body
+   *  (a whole deck re-parsed), not one per write. */
+  const CHANGE_SETTLE_MS = 600;
+  /** A file rewritten without pause still refreshes this often. */
+  const CHANGE_SETTLE_MAX_MS = 3000;
   $effect(() => {
     const target = watchedPath;
     if (!onScreen || target === null) return;
     retainDiskFile(target);
     let first = true;
     let seen = 0;
+    let settle: ReturnType<typeof setTimeout> | null = null;
+    let since = 0;
+    const refresh = (): void => {
+      settle = null;
+      void resolveFile(target, { fresh: true }).then((r) => {
+        if (r !== null && hit?.path === target) fetched = r;
+      });
+    };
     const stop = lastDiskChange.subscribe((change) => {
       if (first) {
         first = false;
@@ -260,16 +275,26 @@
       }
       if (change === null || change.seq === seen) return;
       seen = change.seq;
-      if (change.removed.includes(target)) fetched = { missing: true };
-      else if (change.files.includes(target)) {
-        void resolveFile(target, { fresh: true }).then((r) => {
-          if (r !== null && hit?.path === target) fetched = r;
-        });
+      if (change.removed.includes(target)) {
+        if (settle !== null) clearTimeout(settle);
+        settle = null;
+        fetched = { missing: true };
+      } else if (change.files.includes(target)) {
+        const now = Date.now();
+        if (settle === null) since = now;
+        else clearTimeout(settle);
+        settle = setTimeout(refresh, Math.max(0, Math.min(CHANGE_SETTLE_MS, since + CHANGE_SETTLE_MAX_MS - now)));
       }
     });
     return () => {
       stop();
       releaseDiskFile(target);
+      // Scrolled away mid-settle: the change is not lost (the watch starts
+      // over on the next reveal and would not see it again).
+      if (settle !== null) {
+        clearTimeout(settle);
+        refresh();
+      }
     };
   });
 

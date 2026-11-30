@@ -11,7 +11,10 @@
  *   - a disk change that lands while the view is parked is not rendered into
  *     the parked layer. With `whileHidden: "defer"` the new version is read
  *     and parsed off screen, and its result is applied in the reveal's own
- *     update (a pre effect on the `visible` flip), before that reveal paints.
+ *     update (a pre effect on the `visible` flip), before that reveal paints;
+ *     with "lazy" the parked view only remembers it is stale and reads on
+ *     reveal (the last version shows until the read lands).
+ * `settleMs` folds a burst of versions into one read of the last.
  *
  * The cores are plain classes (`ViewSignal`, `FileClaim`, `DiskVersionLoop`,
  * `RevealQueue`) so node Vitest drives them without a DOM or a component;
@@ -141,8 +144,19 @@ export interface DiskVersionOptions<T> {
   discard?: (result: T) => void;
   /** "run": apply when the load lands, parked or not. "defer": a change
    *  that lands while parked is held and applied when the view is shown.
-   *  The first load always applies when it lands. */
-  whileHidden: "defer" | "run";
+   *  "lazy": a change while parked only marks the view stale; the read
+   *  starts on reveal (a load already running when the view parks is held
+   *  as with "defer"). For a read too heavy to repeat off screen: a deck an
+   *  agent rewrites many times a turn. The first load always runs and
+   *  applies when it lands. */
+  whileHidden: "defer" | "run" | "lazy";
+  /** Trailing quiet time before a change is read: a burst of versions
+   *  becomes one read of the last. Unset or 0: every change reads at once.
+   *  The open is never delayed. */
+  settleMs?: number;
+  /** A burst that never goes quiet still reads at least this often (from
+   *  the first change after the last read started). Default 5 × `settleMs`. */
+  settleMaxMs?: number;
 }
 
 /**
@@ -157,8 +171,16 @@ export class DiskVersionLoop<T> {
   private readonly sig = new ViewSignal();
   private visible = true;
   private held: { outcome: Outcome<T>; gen: number } | null = null;
+  /** A change not read yet: waiting out `settleMs`, or (lazy) the reveal. */
+  private stale = false;
+  private settle: ReturnType<typeof setTimeout> | null = null;
+  /** When the first change since the last read started arrived. */
+  private staleSince = 0;
 
-  constructor(private readonly opts: DiskVersionOptions<T>) {}
+  constructor(
+    private readonly opts: DiskVersionOptions<T>,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
 
   /** The entry's current version token (null: not known yet). */
   token(m: string | null): void {
@@ -168,26 +190,69 @@ export class DiskVersionLoop<T> {
       return;
     }
     this.seen = m;
-    this.start(seen === undefined);
+    if (seen === undefined) this.start(true);
+    else this.changed();
   }
 
   setVisible(visible: boolean): void {
     this.visible = visible;
-    if (!visible || this.held === null) return;
-    const held = this.held;
-    this.held = null;
-    this.deliver(held.outcome, held.gen);
+    if (!visible) return;
+    if (this.held !== null) {
+      const held = this.held;
+      this.held = null;
+      this.deliver(held.outcome, held.gen);
+    }
+    // Lazy: the change seen while parked is read now, not after a settle.
+    if (this.stale && this.settle === null && !this.sig.disposed) this.start(false);
   }
 
   dispose(): void {
+    this.cancelSettle();
+    this.stale = false;
     this.sig.dispose();
     this.drop();
   }
 
+  private changed(): void {
+    const lazyParked = this.opts.whileHidden === "lazy" && !this.visible;
+    const settleMs = this.opts.settleMs ?? 0;
+    if (!lazyParked && settleMs <= 0) {
+      this.start(false);
+      return;
+    }
+    if (!this.stale) this.staleSince = this.now();
+    this.stale = true;
+    if (lazyParked) {
+      // Nothing is read off screen; a read still running or a result held
+      // is older than this change, so both go (one version in memory, not
+      // two, and no parse nobody will see).
+      this.cancelSettle();
+      this.sig.renew();
+      this.drop();
+      return;
+    }
+    this.cancelSettle();
+    const maxMs = this.opts.settleMaxMs ?? settleMs * 5;
+    const wait = Math.max(0, Math.min(settleMs, this.staleSince + maxMs - this.now()));
+    this.settle = setTimeout(() => {
+      this.settle = null;
+      if (this.opts.whileHidden === "lazy" && !this.visible) return;
+      this.start(false);
+    }, wait);
+  }
+
+  private cancelSettle(): void {
+    if (this.settle === null) return;
+    clearTimeout(this.settle);
+    this.settle = null;
+  }
+
   private start(first: boolean): void {
+    this.cancelSettle();
+    this.stale = false;
     const signal = this.sig.renew();
     const gen = this.sig.generation;
-    const hold = !first && this.opts.whileHidden === "defer";
+    const hold = !first && this.opts.whileHidden !== "run";
     let pending: Promise<T>;
     try {
       pending = this.opts.load(signal);

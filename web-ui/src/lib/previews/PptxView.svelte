@@ -62,7 +62,7 @@
   import type { TaggedSlide } from "./pptxTag";
   import { drawSlide } from "./pptxDraw";
   import { applyState, clearMasks, clearState, playStep, type Palette } from "./pptxPlay";
-  import { playArrival, slidePalette, SlideTimings, StageMotion, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
+  import { playArrival, slidePalette, SlideTimings, StageMotion, ThumbMarks, transitionNote, transitionPlays, type Timed } from "./pptxStage.svelte";
   import { motionNotes } from "./pptxMotion";
   import PptxTimeline from "./PptxTimeline.svelte";
   import PptxSlideMarks from "./PptxSlideMarks.svelte";
@@ -106,6 +106,13 @@
   const STAGE_KEEP = 4;
   /** Thumbnails mounted beyond the strip's visible span, per side. */
   const THUMB_OVERSCAN = 6;
+  /** Quiet time before a changed deck is read: past two of the file store's
+   *  250 ms revalidation windows, so the versions one burst of plugin
+   *  writes reports arrive as one read, yet a single save still shows in
+   *  well under a second plus the parse. */
+  const DISK_SETTLE_MS = 600;
+  /** A deck rewritten without pause still refreshes this often. */
+  const DISK_SETTLE_MAX_MS = 3000;
 
   const file = useFileEntry(
     () => path,
@@ -248,8 +255,9 @@
     const bytes = await fetchRawBytes(path, MAX_PPTX_BYTES, signal);
     let d: Deck;
     try {
-      d = await loadDeck(bytes);
+      d = await loadDeck(bytes, signal);
     } catch (e) {
+      if (signal.aborted) throw e;
       const msg = e instanceof Error ? e.message : "";
       throw new Error(
         /limit exceeded/i.test(msg)
@@ -261,8 +269,11 @@
     return { d, bytes };
   }
 
-  // Open, and re-read on every on-disk version. A version that lands while
-  // the tab is parked is parsed off screen and drawn by the reveal.
+  // Open, and re-read on disk versions. A whole-deck read is up to 100 MB
+  // fetched, unzipped and modelled, and an agent editing through the
+  // PowerPoint plugin writes the deck many times a turn: versions settle
+  // (`DISK_SETTLE_MS`) into one read of the last, and a parked tab reads
+  // nothing until it is shown again ("lazy").
   const onScreen = paneVisibility(
     () => visible,
     () => slot,
@@ -290,7 +301,9 @@
       tooLarge = e instanceof TooLargeError;
       error = e instanceof Error ? e.message : "the deck could not be opened";
     },
-    whileHidden: "defer",
+    whileHidden: "lazy",
+    settleMs: DISK_SETTLE_MS,
+    settleMaxMs: DISK_SETTLE_MAX_MS,
   });
 
   /** A disk version that landed while the slide was held. */
@@ -541,7 +554,7 @@
 
   function resetTimelines(d: Deck): void {
     timings.reset(d.presentation.slides);
-    deckMarks.reset();
+    deckMarks.reset(d.presentation.slides);
   }
 
   /** Slide `i`'s timing, parsed on first ask. */
@@ -720,9 +733,9 @@
   /** The rail's switch: kept while the view lives, as the notes' and the
    *  thumbnails' are. */
   let showTimeline = $state(false);
-  /** Each slide's marks, read a few slides at a time after a deck lands. */
-  const deckMarks = new DeckMarks();
-  let marksGen = $state(0);
+  /** Each slide's marks, read a few slides at a time after a deck lands;
+   *  a thumbnail reads only its own (`ThumbMarks`). */
+  const deckMarks = new ThumbMarks(new DeckMarks());
   const MARKS_BUDGET_MS = 6;
   $effect(() => {
     void deckGen;
@@ -732,24 +745,12 @@
       if (disposed) return;
       const slides = deck?.presentation.slides ?? [];
       const more = deckMarks.read(slides, show.at.slide, (i) => timings.peek(slides[i]), MARKS_BUDGET_MS);
-      marksGen += 1;
       if (more) t = setTimeout(pump, 30);
     }, 90);
     return () => clearTimeout(t);
   });
   /** Some slide has an animation or a transition: the rail is offered. */
-  const deckAnimated = $derived.by(() => {
-    void marksGen;
-    void deckGen;
-    void slideGen;
-    return deckMarks.animated;
-  });
-  const thumbMarks = $derived.by(() => {
-    void marksGen;
-    void deckGen;
-    void slideGen;
-    return deck?.presentation.slides.map((sl) => deckMarks.of(sl.slidePath)) ?? [];
-  });
+  const deckAnimated = $derived(deckMarks.animated);
   /** The rail is on screen: never in the show, the presenter's view or a show window. */
   const railOpen = $derived(showTimeline && deckAnimated && deck !== null && show.mode === "browse" && !show.isShowWindow);
   /** A pane too narrow for the rail beside the stage has it underneath. */
@@ -2145,7 +2146,7 @@
   <div class="strip" class:flush={show.mode === "presenter"} bind:this={stripEl} onscroll={() => stripEl !== null && (stripLeft = stripEl.scrollLeft)}>
     <div class="strip-inner" style:width="{count * (thumbW + THUMB_GAP) - THUMB_GAP}px" style:height="{THUMB_H}px">
       {#each { length: count } as _, i (i)}
-        {@const marks = thumbMarks[i] ?? null}
+        {@const marks = deckMarks.of(deck?.presentation.slides[i]?.slidePath)}
         {@const marked = marks === null ? "" : marksTitle(marks)}
         {@const markedAloud = marks === null ? "" : marksTitle(marks, ", ")}
         <button

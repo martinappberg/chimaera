@@ -1340,10 +1340,13 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   `previews/PptxSlideEmbed.svelte`, registered through the `shared/embed/deckSlide.ts` leaf and
   loaded on first use, draws through `pptxEmbedDecks.ts` and `pptxDraw.ts`: the viewer's loader
   and sanitizing, one read per deck, the click's landed state, nothing played, released when it
-  scrolls away); a markdown excerpt (`#heading`, else
+  scrolls away or its chat has been parked 5 minutes (30 s for a deck over 16 MB); a deck version a newer write replaced is let
+  go as soon as no slide shows it); a markdown excerpt (`#heading`, else
   the opening, clipped with a fade and **more**); a plain file or folder card for everything else.
   Missing files show a dashed card that says so (and looks again when it comes back on screen);
-  failed loads say why, with **try again** — never a blank box.
+  failed loads say why, with **try again** — never a blank box. A file rewritten several times in
+  a row is resolved again once the writes settle (600 ms quiet, at least every 3 s), so a burst
+  gives the body one new version to load, not one per write.
 - **HTML cards in the app.** In the macOS app an HTML card is a web view of its own laid over the
   card, like an HTML preview (`shared/embed/HtmlBody.svelte` on `shared/paneView.ts`'s embedded
   mode): an iframe shares the window's web process, and a 52 MB, 3.6 M-element report in one card
@@ -1554,8 +1557,12 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   gives every rendered view its lifetime: `Pane` passes `visible` down (through `FileView`), each
   load carries the signal of its generation and is aborted when a newer one starts or the view
   unmounts, and a disk change that lands while the view is parked is read and parsed off screen,
-  then applied in the reveal's own update, before it paints (PPTX, Word, notebooks, boards,
-  tables). The PDF page-size walk pauses while parked; the log view's follow and the Finder's
+  then applied in the reveal's own update, before it paints (Word, notebooks, boards, tables).
+  A `.pptx` (up to 100 MB fetched, unzipped and modelled per read, rewritten many times a turn by
+  an agent editing through the PowerPoint plugin) instead reads nothing while parked and reads the
+  last version on reveal, the previous one showing until it lands; on screen, versions arriving
+  within 600 ms of each other become one read of the last (a deck rewritten without pause still
+  refreshes every 3 s). The PDF page-size walk pauses while parked; the log view's follow and the Finder's
   side preview stop. MarkdownView and the editor keep their own disk handling (they own "never
   lose an edit"); a parked Finder still re-lists its columns on fs events so the return is instant.
 - **Large reading documents.** `previews/readingWindow.ts` keeps offscreen prose paragraphs

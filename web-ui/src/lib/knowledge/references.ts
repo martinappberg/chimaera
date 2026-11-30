@@ -47,11 +47,14 @@ derived([knowledgeLookup, knowledgeRoot], (x) => x).subscribe(([lookup, root]) =
   const { k, idx } = lookup;
   const labels = providerLabels(k);
   // Registering replaces the source in place: one registry update per
-  // snapshot, so every transcript re-links once, not twice.
+  // snapshot, so every transcript re-links once, not twice. The lookup
+  // object is the snapshot's (kept while its bytes don't change), so a
+  // root re-emit with the same snapshot changes nothing.
   unregister = registerReferenceSource({
     id: KNOWLEDGE_SOURCE,
     shapes: k.id_shapes,
     root,
+    stamp: lookup,
     lookup: (id, kind, near) =>
       resolveRef(idx, { kind, id }, isEntry(near) ? near : undefined).map((e) => entryTarget(idx, e, labels, root)),
   });

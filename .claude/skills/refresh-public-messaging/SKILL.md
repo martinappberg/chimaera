@@ -103,6 +103,7 @@ session; record them in the PR body so the next run knows what was deliberate.
 ## Step 4 — verify (the UI-quality bar applies to the public face too)
 
 - `node scripts/check-doc-links.mjs` — every relative markdown link + `#anchor` in the README/docs.
+- `node scripts/check-doc-paths.mjs` — no `file:NN` line numbers in living docs, and every backticked repo path exists.
 - `node scripts/check-site.mjs` — public-site links, metadata, structured data, social images,
   and sitemap consistency. CI and the Pages deployment both run this guard.
 - Keep page titles and descriptions specific to each page, use canonical URLs in internal

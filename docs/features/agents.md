@@ -75,7 +75,10 @@ which the free plans still have. Once available, the host's account-specific cat
   hit is cached for the daemon's life, a miss for 90 s (`launcher::MISS_TTL`, so a catalog read
   with uninstalled agents doesn't pay the login-shell probe each time) — the launcher's own
   refresh, a runnable explicit path and a landed managed install see past it, and a changed path
-  setting forgets every miss (`forget_misses`). `model`/`resume` are
+  setting forgets every miss (`forget_misses`). The catalog's own `?refresh=true` (the launcher on
+  every open, Settings → Agents on show) looks again at most once a minute per agent
+  (`launcher::CATALOG_REFRESH_EVERY`); Check, Retry, an install's check and Extensions' re-check
+  look at once. `model`/`resume` are
   charset-validated (`safe_arg` refuses flag-shaped/control-byte values). The launcher env scrubs
   the daemon's own `CLAUDE_CODE_*`/`CLAUDE_AGENT_*` markers so a spawned claude doesn't think it's
   a nested child. Terminal `resume` is accepted for Claude, Codex and Antigravity
