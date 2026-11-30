@@ -666,7 +666,7 @@ async fn claude_exit_plan_mode_approval_roundtrip() {
 /// the chat mode keeps them (same settings file rides the chat argv). This
 /// asserts hooks still fire while stream-json owns stdio: the http `Stop`
 /// hook, and `SessionStart` as the command hook `agents::write_settings`
-/// generates (Claude Code runs no http SessionStart hook, Pass 68), whose
+/// generates (Claude Code runs no http SessionStart hook, Pass 69), whose
 /// curl reads its key from a header file.
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
