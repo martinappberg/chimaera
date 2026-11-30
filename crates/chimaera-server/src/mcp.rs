@@ -193,10 +193,10 @@ instructions.";
 const DOCUMENTS_INSTRUCTIONS: &str = "\n\n\
 Documents for the user to read (a report, notes, a README): write portable \
 markdown (document_guide has the rules), embed files as \
-`![alt text](relative/path)` and link with relative paths, never absolute \
-local ones; run check_document on one you wrote before you reply. In replies, \
-cite files workspace-relative as `path:line`, `path#L10-L20` or a relative \
-markdown link.";
+`![alt text](relative/path)` and link with relative paths (spaces as %20), \
+never absolute local ones; run check_document on one you wrote before you \
+reply. In replies, cite files workspace-relative as `path:line`, \
+`path#L10-L20` or a relative markdown link.";
 
 /// The plan paragraph: the workbench draws one plan card beside a CHAT from
 /// the agent's plan level-set — a Claude chat through chimaera's own

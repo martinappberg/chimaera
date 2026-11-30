@@ -266,6 +266,17 @@ describe("streamSegments: scanner pinned to math.ts (marked equivalence)", () =>
       expect(joined).toBe(whole);
     }
   });
+
+  it("a file link or embed with spaces in its path renders identically segmented and whole, at every prefix", () => {
+    const full =
+      "See [the summary](notes/Gayoso 2026 — model.md) first.\n\n![UMAP](figs/umap all (1).png)\n\n- [a](x y/z.md)\n- b\n\nafter";
+    for (let i = 1; i <= full.length; i++) {
+      const chunks = [full.slice(0, Math.max(1, i - 7)), full.slice(0, i)];
+      const { joined, whole } = joinedParse(chunks);
+      expect(joined, full.slice(0, i)).toBe(whole);
+    }
+    expect(joinedParse([full]).whole).toContain('<a href="notes/Gayoso%202026%20%E2%80%94%20model.md">');
+  });
 });
 
 describe("streamSegments: reference definitions", () => {

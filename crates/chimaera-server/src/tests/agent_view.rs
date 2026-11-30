@@ -68,6 +68,9 @@
 //! `startup|resume|compact|clear`) running the session's generated `-hook.sh`,
 //! since Claude Code never runs an `http` SessionStart hook (PROTOCOL.md
 //! Pass 69). Only `worker_settings.json` changes.
+//! Re-blessed 2026-11-30: the documents paragraph asks for spaces in a link's
+//! path as `%20` (CommonMark reads no link around a raw space). The three
+//! instruction files change; the tools and settings do not.
 
 use super::support::*;
 use crate::{lock, AppState};
