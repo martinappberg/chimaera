@@ -291,7 +291,9 @@
   }
   .pick {
     flex: 0 2 auto;
-    min-width: 0;
+    /* Room for the whole tag: an ellipsis can't cut inside it, so a narrower
+       pick would show half a pill; the question gives way instead. */
+    min-width: 7.5em;
     overflow: hidden;
     text-overflow: ellipsis;
   }

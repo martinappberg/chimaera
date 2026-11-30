@@ -82,8 +82,8 @@ from. One thing is new: agents can leave **open items**.
     paragraph per question. The unfolded Open card grows with its items
     instead of scrolling inside a small box (Martin: the small scrollable
     card "is the bad one").
-18. **The recommendation stands out; options are a free list; nothing is
-    forced.** A choice need not be binary: an item may name up to five
+18. **The recommendation is clear but quiet; options are a free list;
+    nothing is forced.** A choice need not be binary: an item may name up to five
     other options, each with a short note. At the end of the answer the
     recommendation is an ordinary sentence led by a small "Recommended" tag
     (the reply tag's look), the pick in bold with its reason; a first build
