@@ -943,7 +943,7 @@ unused week reads 0%); an
     "Recommended" tag (the reply tag's look), the pick in bold, ": " and the reason, then "Other options" as a short list
     (each name, ": " and its note) when the agent named any, and a quiet **Reply**. A short item
     is just the question and the recommendation. When older items still wait, the label adds "N more from earlier", which
-    unfolds the pinned card. Nothing is drawn mid-turn, and the tool call itself draws no row.
+    unfolds the pinned card; when two or more of the block's items can still be answered, it adds **Reply to all**. Nothing is drawn mid-turn, and the tool call itself draws no row.
   - **A decided item** — a choice the agent says it made itself — is one muted line with a tick in
     that block: "⟨question⟩ Went with ⟨pick⟩." It does not join the list.
   - **An item answered or no longer applicable** simply leaves the list. No line marks it; the
