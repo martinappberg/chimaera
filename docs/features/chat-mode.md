@@ -397,7 +397,7 @@ unused week reads 0%); an
   shows for an agent that reports neither (Cursor). Subscription usage (`/usage`, `/cost`, the
   meter) shows **percentages, never dollars**.
 - **Where.** `ChatHeader.svelte`, `UsageMeter.svelte`, `EffortPopover.svelte`, `UsagePanel.svelte`,
-  `../shared/UsageBars.svelte` + `../shared/usage.ts` (levels, reset wording, the headline); store fields fed by
+  `web-ui/src/lib/shared/UsageBars.svelte` + `web-ui/src/lib/shared/usage.ts` (levels, reset wording, the headline); store fields fed by
   `model_switched`/`effort_state`/`mode_changed`/`rate_limit`/`context_usage`/`remote_control`
   events. Commands `set_model`/`set_effort`/`set_mode`/`set_thinking`/`set_ultracode`/`get_usage`/
   `set_remote_control`.
@@ -649,8 +649,8 @@ unused week reads 0%); an
   remains independent on the daemon's session event bus, so none of this pauses the agent.
 - **Where.** `ChatView.svelte` (`renderItems`), `store.svelte.ts` (the `blocks` reducer),
   `AgentMessageMeta.svelte`, `Markdown.svelte`, `UserText.svelte`, `chatPool.ts`, and
-  `layout/Pane.svelte`; timestamp formatting and refresh boundaries live in `../shared/time.ts`, and
-  clipboard writes use `../shared/clipboard.ts`.
+  `layout/Pane.svelte`; timestamp formatting and refresh boundaries live in `web-ui/src/lib/shared/time.ts`, and
+  clipboard writes use `web-ui/src/lib/shared/clipboard.ts`.
 - **Untrusted output.** Everything the model emits is attacker-influenced — see
   [rules/web-ui.md](../../.claude/rules/web-ui.md). Tool-card bodies/diffs render as plain `<pre>`
   (no `{@html}`).
@@ -1067,7 +1067,7 @@ unused week reads 0%); an
 - **A signed-out agent** shows its sign-in card in place of the startup error (the catalog's
   verdict, re-asked on the failure) and relaunches in place once the CLI confirms the login
   (`POST /sessions/{id}/view {ui:"chat"}` on the dead chat, every agent); a live chat whose turn
-  fails with an auth-shaped error (`chat/authFailure.ts`) re-asks the status command and shows the
+  fails with an auth-shaped error (the `authShapedError` derived in `web-ui/src/lib/chat/ChatView.svelte`: the newest notice the daemon classified as a missing login) re-asks the status command and shows the
   card at its tail with the composer closed, and a landed sign-in relaunches every chat of that
   agent that waited on it (`chat::relaunch_after_sign_in` → `{ui:"chat", relaunch:true}`, resuming
   the native conversation once it had a prompt) — [agents.md › Sign in](agents.md#sign-in). A fatal startup error renders once: the banner, no

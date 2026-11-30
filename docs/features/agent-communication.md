@@ -227,7 +227,7 @@ is not moved to the background: its result may be what the next step needs.
 - **Key behaviors.** Off: new sessions get none of the four tools, no paragraph and no
   Mastermind tier, and a codex terminal no MCP injection unless a plugin needs one — the
   worker view is byte-for-byte the one from before the feature
-  (`crates/chimaera-server/src/tests/fixtures/agent_view/*_off`). Running sessions stop at
+  (`crates/chimaera-server/src/tests/fixtures/agent_view/*_off.*`). Running sessions stop at
   once (calls refused with "Settings → Agents", no carriers, no wakes); their tools stay listed
   until they restart. An appointed Mastermind goes dormant — kept, its panel saying so — and
   appointing one is refused (409). Messages already sent stay on the Timeline and are carried

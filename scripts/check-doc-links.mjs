@@ -4,7 +4,7 @@
 // Splitting docs/design/README.md into docs/agent-guides/ moved anchors around; this is what
 // keeps the nested AGENTS.md maps and skills from silently pointing at nothing.
 //
-// Zero deps. Run: `node scripts/check-doc-links.mjs` (CI + the doc-drift hook use it).
+// Zero deps. Run: `node scripts/check-doc-links.mjs` (CI uses it).
 // Scope: tracked + untracked-not-ignored *.md (so it sees new docs before commit).
 import { execSync } from 'node:child_process';
 import { readFileSync, existsSync, statSync } from 'node:fs';
