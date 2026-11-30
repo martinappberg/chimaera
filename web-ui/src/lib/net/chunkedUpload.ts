@@ -26,6 +26,7 @@
  */
 
 import { api } from "./api";
+import { linkRttNow } from "./rtt";
 
 export interface UploadResult {
   /** Absolute path on the host that owns the session. */
@@ -54,6 +55,15 @@ export const CHUNK_MIN = 16 * 1024;
 /** The first piece, before anything is known about the link: small enough
  *  that a 20 KB/s link clears it within the app's 2 s health deadline. */
 export const CHUNK_START = 32 * 1024;
+/** The first piece on a link whose round trip is at most `FAST_LINK_RTT_MS`:
+ *  this computer's own daemon, or one across a local network. Ramping up
+ *  from `CHUNK_START` there cost a request per step (a 7 MB file went in 5
+ *  pieces, ~1 s against one request's ~0.2 s, measured at a 4× slowed CPU),
+ *  while even a 100 Mbit link carries this in well under `CHUNK_TARGET_MS`. */
+export const CHUNK_FAST_START = 2 * 1024 * 1024;
+/** A `/health` round trip at or under this is a local or LAN link; an ssh
+ *  tunnel to a remote host adds more than this. */
+export const FAST_LINK_RTT_MS = 10;
 /** The largest piece — also what one upload holds in memory. */
 export const CHUNK_MAX = 8 * 1024 * 1024;
 /** How long one piece should take to be sent and answered. It bounds how
@@ -78,6 +88,43 @@ const STALL_STEP_MAX_MS = 30_000;
 const BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
 /** A piece the daemon says arrived changed is sent again this many times. */
 const CHECKSUM_RETRIES = 3;
+/** How long a measured piece size stays a fair first guess for the next
+ *  upload. Long enough for a burst of attachments; short, because a first
+ *  piece sized for a link that has since slowed holds the connection that
+ *  many times longer than the target. */
+export const LINK_MEMORY_MS = 2 * 60_000;
+
+/** The last whole piece size that took at most `CHUNK_TARGET_MS` (or, after
+ *  one that took longer, what the link carried in that time), per
+ *  transport (`browserIo` is one per page): the next upload starts there
+ *  instead of ramping up from `CHUNK_START` again, which cost a round trip
+ *  per step (~0.5 s an attachment over an ssh tunnel). Forgotten after any
+ *  failed attempt, so a link that dropped is measured afresh. */
+const linkMemory = new WeakMap<UploadIo, { size: number; at: number }>();
+
+/** Where the next upload's first piece starts on `io`: what the link last
+ *  carried, else a big piece on a link that answers fast, else the ramp. */
+function firstChunk(io: UploadIo, chunkMax: number): number {
+  const known = linkMemory.get(io);
+  const fresh = known !== undefined && io.now() - known.at <= LINK_MEMORY_MS;
+  const rtt = io.rttMs?.() ?? null;
+  const start = fresh ? known.size : rtt !== null && rtt <= FAST_LINK_RTT_MS ? CHUNK_FAST_START : CHUNK_START;
+  return Math.max(CHUNK_MIN, Math.min(start, chunkMax));
+}
+
+/** A piece of `bytes` (a whole one, not a file's short last piece) was
+ *  answered after `elapsedMs`. One that met the target is remembered; one
+ *  that missed it lowers the memory to what the link carried in the target
+ *  time (a fast round trip is no promise of bandwidth). */
+function noteChunk(io: UploadIo, bytes: number, elapsedMs: number, chunkMax: number): void {
+  if (elapsedMs <= CHUNK_TARGET_MS) {
+    linkMemory.set(io, { size: bytes, at: io.now() });
+    return;
+  }
+  const known = linkMemory.get(io);
+  const carried = nextChunkSize(bytes, bytes, elapsedMs, chunkMax);
+  if (known === undefined || carried < known.size) linkMemory.set(io, { size: carried, at: io.now() });
+}
 
 /** What the transport needs from the world; tests replace it. */
 export interface UploadIo {
@@ -87,6 +134,9 @@ export interface UploadIo {
   /** SHA-256 of `bytes`, or null where WebCrypto is unavailable (a page not
    *  served from localhost or https) — then pieces go unverified. */
   sha256(bytes: ArrayBuffer | Uint8Array): Promise<Uint8Array | null>;
+  /** The link's round trip as the `/health` poll measures it, null before
+   *  the first sample (`rtt.ts`). Absent: unknown. */
+  rttMs?(): number | null;
 }
 
 /** Thrown for a cancel, so callers can tell it from a failure. */
@@ -140,6 +190,7 @@ export const browserIo: UploadIo = {
     if (subtle === undefined) return null;
     return new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource));
   },
+  rttMs: linkRttNow,
 };
 
 function hex(bytes: Uint8Array): string {
@@ -265,6 +316,7 @@ export async function uploadChunked(
       attempt = 0;
       return res;
     }
+    linkMemory.delete(io);
     setWaiting(true);
     const backoff = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
     attempt += 1;
@@ -319,7 +371,7 @@ export async function uploadChunked(
     id = opened.id;
     const uploadId = opened.id;
     let offset = 0;
-    let size = Math.min(CHUNK_START, opened.chunkMax);
+    let size = firstChunk(io, opened.chunkMax);
     let chain: Uint8Array | null = new Uint8Array(32);
     let checksumFailures = 0;
     options.onProgress?.(0);
@@ -344,6 +396,7 @@ export async function uploadChunked(
         CHUNK_TIMEOUT_MS,
         offset,
       );
+      if (res !== null && !res.ok) linkMemory.delete(io);
       /** Where the daemon is after this piece, once known. */
       let landed: number;
       if (res === null) {
@@ -396,7 +449,9 @@ export async function uploadChunked(
       setWaiting(false);
       options.onProgress?.(total > 0 ? Math.min(0.99, offset / total) : 0.99);
       if (res !== null && res.ok) {
-        size = nextChunkSize(size, bytes.byteLength, io.now() - started, opened.chunkMax);
+        const elapsed = io.now() - started;
+        if (bytes.byteLength === size) noteChunk(io, size, elapsed, opened.chunkMax);
+        size = nextChunkSize(size, bytes.byteLength, elapsed, opened.chunkMax);
       }
     }
 
@@ -437,6 +492,7 @@ export async function uploadChunked(
       }
     }
   } catch (error) {
+    if (!cancelled()) linkMemory.delete(io);
     discard(id);
     if (cancelled()) throw new UploadCancelled();
     throw error;

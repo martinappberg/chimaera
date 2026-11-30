@@ -534,9 +534,32 @@ export function bandFraction(paneHeight: number, inputTop: number | null): numbe
   return Math.min(BAND_MAX_FRAC, Math.max(REF_BAND_FRAC, share));
 }
 
-/** The band's share of `paneId` right now (`bandFraction` over the shown
- *  view's `data-drop-band` element; a kept-alive view behind it is inert). */
+/** Each pane's band share, measured once per drag: the hit-test runs every
+ *  frame, and the measure walks the pane's whole subtree (hidden chats with
+ *  their transcripts too) right after the ghost moved, a forced layout per
+ *  frame. Nothing it reads changes while the pointer moves; a window resize
+ *  clears it. Null outside a drag. */
+let bandShares: Map<string, number> | null = null;
+
+/** Hold measured band shares until the returned release (`startDrag` holds
+ *  them while a drag is active). */
+export function holdBandShares(): () => void {
+  const mine = new Map<string, number>();
+  bandShares = mine;
+  const onResize = () => mine.clear();
+  window.addEventListener("resize", onResize);
+  return () => {
+    window.removeEventListener("resize", onResize);
+    if (bandShares === mine) bandShares = null;
+  };
+}
+
+/** The band's share of `paneId` (`bandFraction` over the shown view's
+ *  `data-drop-band` element; a kept-alive view behind it is inert): measured
+ *  now, or once per drag while one holds them. */
 export function paneBandFraction(paneId: string): number {
+  const held = bandShares?.get(paneId);
+  if (held !== undefined) return held;
   const reg = paneRegs.get(paneId);
   if (reg === undefined) return REF_BAND_FRAC;
   const r = reg.root.getBoundingClientRect();
@@ -546,7 +569,9 @@ export function paneBandFraction(paneId: string): number {
     const b = el.getBoundingClientRect();
     if (b.height > 0) top = Math.min(top ?? Infinity, b.top - r.top);
   }
-  return bandFraction(r.height, top);
+  const share = bandFraction(r.height, top);
+  bandShares?.set(paneId, share);
+  return share;
 }
 
 /**
@@ -899,6 +924,7 @@ export function startDrag(
   let wasOut = false;
   let outTarget = false;
   let trackSeq = 0;
+  let releaseBands: (() => void) | null = null;
 
   try {
     source?.setPointerCapture(pointerId);
@@ -1002,6 +1028,7 @@ export function startDrag(
     if (!active) {
       if (Math.hypot(lastX - sx, lastY - sy) < DRAG_THRESHOLD_PX) return;
       active = true;
+      releaseBands = holdBandShares();
       ghost = makeGhost(payload.label);
       if (opts.linkIntent === true) leash = makeLeash();
       document.body.classList.add("dragging");
@@ -1020,6 +1047,7 @@ export function startDrag(
     window.removeEventListener("keyup", onModifier, true);
     window.removeEventListener("blur", onBlur);
     if (raf !== 0) cancelAnimationFrame(raf);
+    releaseBands?.();
     ghost?.remove();
     leash?.svg.remove();
     document.body.classList.remove("dragging");

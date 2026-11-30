@@ -8,7 +8,7 @@
  */
 import { agentName } from "./agentNameLookup";
 import { formatElapsedSeconds } from "../shared/time";
-import { diffLines, diffStat } from "./lineDiff";
+import { changeSize } from "./lineDiff";
 
 /** The fields of a tool row the title reads. */
 export interface LabelledTool {
@@ -573,7 +573,8 @@ const statCache = new WeakMap<object, { added: number; removed: number } | null>
 function diffSize(d: DiffContent): { added: number; removed: number } | null {
   let stat = statCache.get(d);
   if (stat === undefined) {
-    stat = d.truncated === true || d.old_text == null ? null : diffStat(diffLines(d.old_text, d.new_text ?? "", 0));
+    // Linear, not the opened diff's LCS (`changeSize` says where they differ).
+    stat = d.truncated === true || d.old_text == null ? null : changeSize(d.old_text, d.new_text ?? "");
     statCache.set(d, stat);
   }
   return stat;
