@@ -610,7 +610,8 @@
     // Markdown links to a LOCAL path ("[demo.csv](demo-assets/demo.csv)",
     // "[x](src/a.rs#L10)") — agents write these constantly. A schemeless
     // target that resolves opens in a pane instead of navigating the SPA;
-    // one that doesn't is neutralized on click (below). DOMPurify drops an
+    // one that doesn't is neutralized on click (below). A local `file:` URL
+    // arrives here as its path (`fileUrls.ts`). DOMPurify drops an
     // href it cannot classify (`main.rs:12`), so a link left without one
     // offers its text instead.
     for (const a of root.querySelectorAll("a")) {
