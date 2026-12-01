@@ -138,9 +138,10 @@ pub(crate) struct ProxyStore {
     entries: HashMap<String, ProxyEntry>,
     tunnels: Arc<AtomicUsize>,
     /// What app labels are derived from: the data dir's key mixed with this
-    /// host's name, so a target's origin (and with it the app's own cookies
+    /// machine's id, so a target's origin (and with it the app's own cookies
     /// and storage) survives a restart, and two daemons never share one, not
-    /// even two hosts over one shared home.
+    /// even two nodes over one shared home. Never the hostname: a laptop's
+    /// changes with its network, and every app would lose its storage.
     label_key: [u8; 32],
     /// Whether this daemon hands out app origins: it holds its port on both
     /// loopbacks (or the host has no IPv6 one), so no other process can
@@ -149,12 +150,12 @@ pub(crate) struct ProxyStore {
 }
 
 impl ProxyStore {
-    /// The store for a daemon on `hostname` whose state lives in `data_dir`
-    /// (reads, or creates, the label key there).
-    pub(crate) fn new(data_dir: &std::path::Path, hostname: &str) -> Self {
+    /// The store for a daemon whose state lives in `data_dir` (reads, or
+    /// creates, the label key there).
+    pub(crate) fn new(data_dir: &std::path::Path) -> Self {
         use sha2::{Digest, Sha256};
         let mut input = load_label_key(data_dir).to_vec();
-        input.extend_from_slice(hostname.as_bytes());
+        input.extend_from_slice(machine_id().as_bytes());
         ProxyStore {
             label_key: Sha256::digest(&input).into(),
             ..ProxyStore::default()
@@ -210,6 +211,20 @@ fn load_label_key(data_dir: &std::path::Path) -> [u8; 32] {
         tracing::warn!(%err, "could not save the proxy label key; app origins change at the next start");
     }
     key
+}
+
+/// This machine's stable id where the OS keeps one (systemd's / D-Bus's
+/// `machine-id`: what tells apart the nodes of a cluster that share a home),
+/// else empty (a Mac's home is its own).
+fn machine_id() -> String {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|p| {
+            let id = std::fs::read_to_string(p).ok()?;
+            let id = id.trim();
+            (!id.is_empty() && id.len() <= 64).then(|| id.to_string())
+        })
+        .unwrap_or_default()
 }
 
 /// 64 hex characters as 32 bytes.
