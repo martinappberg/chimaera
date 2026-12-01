@@ -53,6 +53,9 @@ pub(crate) enum Kind {
     Session,
     Knowledge,
     Note,
+    /// An agent put one result on the workspace dashboard as its lead tile
+    /// (`mcp::highlight_result`); `highlight` names it.
+    Highlight,
     /// A kind written by a newer daemon — kept, rendered generically.
     #[serde(other)]
     Unknown,
@@ -101,6 +104,10 @@ pub(crate) struct Entry {
     pub(crate) knowledge: Option<KnowledgeChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<Note>,
+    /// A `highlight` entry's file (named as `Evidence::outputs` are) and the
+    /// agent's caption. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) highlight: Option<Shown>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -248,6 +255,7 @@ impl Entry {
             job: None,
             knowledge: None,
             note: None,
+            highlight: None,
         }
     }
 }

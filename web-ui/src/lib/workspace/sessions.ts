@@ -175,7 +175,15 @@ export interface Session {
    * do in the agent's words. Chat rows only; absent without a plan and on
    * old daemons (`next` also on daemons before it was added).
    */
-  plan?: { done: number; total: number; current?: string; next?: string } | null;
+  plan?: {
+    done: number;
+    total: number;
+    current?: string;
+    next?: string;
+    /** The whole list in order (the first 16, each text capped); absent on
+     *  older daemons. Read through `dashboard/running.ts` `planStepRows`. */
+    steps?: unknown;
+  } | null;
   /**
    * The agent's open items (the `open_items` tool), raw from the wire:
    * absent when empty. Untrusted agent text — read them through

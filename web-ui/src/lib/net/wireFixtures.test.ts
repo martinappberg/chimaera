@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatSocket, type ChatSessionInfo, type SeqEvent } from "../chat/chatWs";
 import { ChatStore } from "../chat/store.svelte";
 import { parseOpenItems } from "../chat/openItems";
+import { planStepRows } from "../dashboard/running";
 import { parseAgentBrowserOpen } from "../browser/agentOpen";
 import { SessionSocket } from "../terminal/ws";
 import {
@@ -716,7 +717,14 @@ describe("session-rows: every row shape through the workspace helpers", () => {
       expect(plan).toEqual(expect.objectContaining({ done: expect.any(Number), total: expect.any(Number) }));
       expect(plan.done as number).toBeLessThanOrEqual(plan.total as number);
       if (plan.current !== undefined) expect(typeof plan.current).toBe("string");
+      // The whole list the dashboard unfolds: every step survives the parse.
+      if (plan.steps !== undefined) {
+        const steps = plan.steps as unknown[];
+        expect(planStepRows(r.plan as never)).toHaveLength(steps.length);
+        expect(steps.length).toBeLessThanOrEqual(plan.total as number);
+      }
     }
+    expect(withPlan.some((r) => Array.isArray((r.plan as Record<string, unknown>).steps)), "a plan carries its steps").toBe(true);
   });
   it("every row carries the keys the rail reads, chat rows the chat-only ones", () => {
     const required = ["id", "name", "cwd", "cols", "rows", "created_at", "alive", "exit_status", "title", "workspace_id", "kind", "agent_kind", "agent_state", "agent_title", "display_name", "cwd_current", "files_touched", "output_active", "stalled", "subagents", "now_line", "usage", "mastermind", "ui", "chat_capable", "view_switchable", "git", "managed_worktree"];

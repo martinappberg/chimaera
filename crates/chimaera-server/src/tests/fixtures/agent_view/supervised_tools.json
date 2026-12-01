@@ -124,6 +124,33 @@
       "name": "notify"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "description": "When a result is worth the user's attention — a key figure or finding — you may put it on the workspace dashboard, where it leads the results the user sees first. One file in this workspace that a person views (a figure, report, PDF, table, notebook or document), with a one-line caption saying what it shows. The newest highlight leads; the user can remove it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "caption": {
+            "description": "One line saying what the result shows (at most 120 characters).",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file: relative to your working directory, or absolute.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "caption"
+        ],
+        "type": "object"
+      },
+      "name": "highlight_result"
+    },
+    {
       "description": "Show the user a web app you started (a dev server, a notebook, a dashboard) in a Chimaera browser pane beside this session. Only addresses on this host, loopback, or a node of the user's running Slurm jobs open; for anything else, give the user the URL. A successful call says nothing about whether the page loaded or works. Once open, the pane is shared with you: the browser_* tools read and drive it with the user watching (browser_navigate to the same app reuses it). To check something without touching the user's view, use a hidden page (browser_navigate to another app, or page \"own\"). Call once per app, not on every reload. If the app is already in your own page (browser_navigate), browser_show hands that page over instead. Rate-limited per session.",
       "inputSchema": {
         "additionalProperties": false,

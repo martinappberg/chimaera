@@ -76,8 +76,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   rendered Markdown column (plus its padding) on every chat surface; a narrower pane still fits its
   space. It used to cap a 48em column, so any value above 48em did nothing.
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
-  `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto: cards for up
-  to three). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
+  `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
+  one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
   ([chat-mode.md](chat-mode.md#open-items)) and `mastermind.enabled` (default off) turns the
   Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); both are daemon-read, and
   `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's

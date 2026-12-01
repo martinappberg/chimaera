@@ -1,11 +1,13 @@
 <script lang="ts">
   /**
-   * Outputs: the files recent turns produced (`outputs.ts` over the
-   * Timeline's `evidence.outputs`), as a reflowing grid of tiles, at most
-   * nine. Keep and Remove are this viewer's (localStorage per workspace);
-   * a file that no longer resolves is left out. The lead tile spans two by
-   * two when it is a picture or a PDF and the grid has three columns. Absent when
-   * nothing shows.
+   * Outputs: the results agents put in front of the user — the files an
+   * answer embedded (`evidence.shown`) and the ones an agent highlighted
+   * (`outputs.ts` over the Timeline) — plus what this viewer kept, as a
+   * reflowing grid of tiles, at most nine. A file a turn merely wrote is
+   * not a tile. Keep and Remove are this viewer's (localStorage per
+   * workspace); a file that no longer resolves is left out. The lead tile
+   * (`pickHeadline`) spans two by two when the grid has three columns.
+   * Absent when nothing shows.
    */
   import { untrack } from "svelte";
   import { embedKind, isMissing, resolveFile, type TargetResult } from "../shared/embed/embed";
@@ -119,8 +121,8 @@
 
   let width = $state(0);
   const columns = $derived(gridColumns(width, TILE_MIN, GAP));
-  /** The headline (`pickHeadline`: the picture kept last, else the newest
-   *  picture an agent showed, else the newest picture) goes first and
+  /** The headline (`pickHeadline`: the newest highlight, else the newest
+   *  picture an agent showed, else the picture kept last) goes first and
    *  spans 2×2 with three columns to span; every other tile keeps one size
    *  and its order. */
   const isPicture = (p: string): boolean => embedKind({ path: p, kind: "file" }) === "image";

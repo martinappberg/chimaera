@@ -119,6 +119,28 @@
               "current": "Run the test suite",
               "done": 2,
               "next": "Write the report",
+              "steps": [
+                {
+                  "status": "done",
+                  "text": "Read the failing tests"
+                },
+                {
+                  "status": "done",
+                  "text": "Fix the parser"
+                },
+                {
+                  "status": "in_progress",
+                  "text": "Run the test suite"
+                },
+                {
+                  "status": "todo",
+                  "text": "Write the report"
+                },
+                {
+                  "status": "todo",
+                  "text": "Open the PR"
+                }
+              ],
               "total": 5
             },
             "remote_control_url": "https://claude.ai/code/session_01X",
