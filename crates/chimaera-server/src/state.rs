@@ -330,7 +330,7 @@ impl AppState {
         let (chat, chat_signals_rx) = chat::new_manager(data_dir.join("chat"));
         let plugin_catalog = plugins::Catalog::load(data_dir.join("plugins"));
         let plugin_guard = plugins::trust::Guard::load(&plugin_catalog);
-        let proxies = proxy::ProxyStore::new(&data_dir);
+        let proxies = proxy::ProxyStore::new(&data_dir, &hostname);
         AppState {
             token,
             started: Instant::now(),

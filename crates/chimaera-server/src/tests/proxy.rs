@@ -1065,6 +1065,29 @@ async fn app_labels_are_stable_per_daemon_and_differ_between_daemons() {
     // Another daemon (an isolated one, a test daemon): another origin.
     let other = test_state_with_data_dir(9701, dir.join("b"));
     assert_ne!(mint_labeled(&other, 18888).await.1, label);
+
+    // The same data dir under another hostname: on macOS the same origin (a
+    // Mac's hostname follows its network); elsewhere another one (two nodes
+    // over a shared home).
+    let renamed = {
+        let data_dir = dir.join("a");
+        let state = AppState::new(
+            "test-token".to_string(),
+            "another-host".to_string(),
+            4242,
+            9700,
+            data_dir.clone(),
+            data_dir.join("config"),
+        );
+        crate::lock(&state.proxies).set_app_origins(true);
+        Arc::new(state)
+    };
+    let renamed_label = mint_labeled(&renamed, 18888).await.1;
+    if cfg!(target_os = "macos") {
+        assert_eq!(renamed_label, label);
+    } else {
+        assert_ne!(renamed_label, label);
+    }
 }
 
 #[tokio::test]

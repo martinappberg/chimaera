@@ -49,9 +49,10 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
 
 - **What & when.** Every proxy session also has a *label*, `a` + 24 hex characters, a keyed
   hash of its target (the key is `proxy-label-key` in the daemon's data dir): stable for a
-  target across restarts, different on every daemon (the key is mixed with the machine's
-  `machine-id` where the OS keeps one, so two cluster nodes over one shared home differ too;
-  never with the hostname, which a laptop's network changes), not a secret. The app's origin is
+  target across restarts, different on every daemon, not a secret. Off macOS the key is mixed
+  with the OS `machine-id` where there is one plus the hostname, so two cluster nodes over one
+  shared home differ even with no or a cloned machine-id (a node's hostname is stable); on
+  macOS with nothing, since a Mac's hostname follows its network. The app's origin is
   `http://<label>.localhost:<the port the window reaches the daemon on>`. `*.localhost` is
   loopback in Chrome, WebKit and the macOS resolver (RFC 6761), so the name rides every
   existing path to the daemon: the local port, `chimaera connect`'s tunnel, a job's tunnel.

@@ -137,11 +137,10 @@ struct ProxyEntry {
 pub(crate) struct ProxyStore {
     entries: HashMap<String, ProxyEntry>,
     tunnels: Arc<AtomicUsize>,
-    /// What app labels are derived from: the data dir's key mixed with this
-    /// machine's id, so a target's origin (and with it the app's own cookies
-    /// and storage) survives a restart, and two daemons never share one, not
-    /// even two nodes over one shared home. Never the hostname: a laptop's
-    /// changes with its network, and every app would lose its storage.
+    /// What app labels are derived from: the data dir's key mixed with what
+    /// tells this machine apart ([`machine_salt`]), so a target's origin (and
+    /// with it the app's own cookies and storage) survives a restart, and two
+    /// daemons never share one, not even two nodes over one shared home.
     label_key: [u8; 32],
     /// Whether this daemon hands out app origins: it holds its port on both
     /// loopbacks (or the host has no IPv6 one), so no other process can
@@ -150,12 +149,17 @@ pub(crate) struct ProxyStore {
 }
 
 impl ProxyStore {
-    /// The store for a daemon whose state lives in `data_dir` (reads, or
-    /// creates, the label key there).
-    pub(crate) fn new(data_dir: &std::path::Path) -> Self {
+    /// The store for a daemon on `hostname` whose state lives in `data_dir`
+    /// (reads, or creates, the label key there).
+    pub(crate) fn new(data_dir: &std::path::Path, hostname: &str) -> Self {
         use sha2::{Digest, Sha256};
         let mut input = load_label_key(data_dir).to_vec();
-        input.extend_from_slice(machine_id().as_bytes());
+        let salt = if cfg!(target_os = "macos") {
+            String::new()
+        } else {
+            machine_salt(machine_id().as_deref(), hostname)
+        };
+        input.extend_from_slice(salt.as_bytes());
         ProxyStore {
             label_key: Sha256::digest(&input).into(),
             ..ProxyStore::default()
@@ -213,18 +217,33 @@ fn load_label_key(data_dir: &std::path::Path) -> [u8; 32] {
     key
 }
 
-/// This machine's stable id where the OS keeps one (systemd's / D-Bus's
-/// `machine-id`: what tells apart the nodes of a cluster that share a home),
-/// else empty (a Mac's home is its own).
-fn machine_id() -> String {
+/// What tells this machine apart from others that may share its data dir
+/// (cluster nodes over one home), off macOS: the OS `machine-id` where there
+/// is one, and the hostname always. The hostname covers nodes with no
+/// machine-id (stateless images, a container with the image's `/etc`) or a
+/// cloned one (golden-image provisioning); a cluster node's is stable. On
+/// macOS nothing is mixed in: a Mac's home is its own, and its hostname
+/// follows its network, which would give every app a new origin.
+fn machine_salt(machine_id: Option<&str>, hostname: &str) -> String {
+    format!("{}\n{hostname}", machine_id.unwrap_or_default())
+}
+
+/// The OS `machine-id` (systemd's, else D-Bus's copy), if there is one; at
+/// most 64 characters read.
+fn machine_id() -> Option<String> {
+    use std::io::Read;
     ["/etc/machine-id", "/var/lib/dbus/machine-id"]
         .iter()
         .find_map(|p| {
-            let id = std::fs::read_to_string(p).ok()?;
+            let mut id = String::new();
+            std::fs::File::open(p)
+                .ok()?
+                .take(65)
+                .read_to_string(&mut id)
+                .ok()?;
             let id = id.trim();
             (!id.is_empty() && id.len() <= 64).then(|| id.to_string())
         })
-        .unwrap_or_default()
 }
 
 /// 64 hex characters as 32 bytes.
@@ -1702,6 +1721,27 @@ async fn forward_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nodes_over_one_home_differ_even_without_a_machine_id() {
+        use super::machine_salt;
+        // No machine-id (stateless image) or a cloned one: the hostname
+        // still tells the nodes apart.
+        assert_ne!(machine_salt(None, "node1"), machine_salt(None, "node2"));
+        assert_ne!(
+            machine_salt(Some("abc"), "node1"),
+            machine_salt(Some("abc"), "node2")
+        );
+        assert_ne!(
+            machine_salt(Some("abc"), "node1"),
+            machine_salt(Some("def"), "node1")
+        );
+        // Stable for the same machine.
+        assert_eq!(
+            machine_salt(Some("abc"), "node1"),
+            machine_salt(Some("abc"), "node1")
+        );
+    }
+
     use super::*;
 
     #[test]
