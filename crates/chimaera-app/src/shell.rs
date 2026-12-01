@@ -1668,6 +1668,27 @@ mod origin_tests {
     };
 
     #[test]
+    fn the_bundle_lets_pane_views_reach_app_origins() {
+        // App Transport Security blocks plain http to `<label>.localhost`
+        // unless the bundle exempts it; without it every pane view and the
+        // window's ping fail and panes fall back to path mode.
+        let plist = include_str!("../Info.plist");
+        let ats = plist
+            .split("<key>NSAppTransportSecurity</key>")
+            .nth(1)
+            .expect("Info.plist has an NSAppTransportSecurity dict");
+        for key in [
+            "<key>NSExceptionDomains</key>",
+            "<key>localhost</key>",
+            "<key>NSIncludesSubdomains</key>",
+            "<key>NSExceptionAllowsInsecureHTTPLoads</key>",
+        ] {
+            assert!(ats.contains(key), "{key}");
+        }
+        assert!(!ats.contains("NSAllowsArbitraryLoads"));
+    }
+
+    #[test]
     fn app_origins_are_exactly_a_label_on_the_window_port() {
         let label = "a0123456789abcdef01234567";
         for allowed in [

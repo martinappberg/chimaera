@@ -85,7 +85,9 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
 - **Which pages use it.** The pane decides per window (`appOriginRuntime.ts`): the workbench
   must be on `127.0.0.1` or `localhost` (another name, say a LAN address behind the user's own
   forward, has no `*.localhost` that reaches this daemon); in the native app the shell must
-  say it takes app origins (`ao=1` in the window URL); a native pane view needs the ping to
+  say it takes app origins (`ao=1` in the window URL; the bundle's App Transport Security
+  exception for `localhost` and the names under it is what lets its views load them over
+  http at all); a native pane view needs the ping to
   answer, and a frame needs it to pass twice (the name resolves and the partitioned cookie
   comes back). A "yes" holds for the window; a "no" is asked again after 30 s. Otherwise the pane uses
   path mode, below. A nested Chimaera (a test daemon shown in a pane) sits on an app origin,
