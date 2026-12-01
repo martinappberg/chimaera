@@ -462,7 +462,10 @@ unused week reads 0%); an
   when the target is plainly a file, with an extension, though CommonMark does not; prose in
   brackets and web addresses stay text; documents stay strict and `document_guide` asks for
   `%20`), or in your own message becomes a link once the daemon
-  confirms it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
+  confirms it. A link or embed whose target is a local `file:` URL (`[x](file:///tmp/run/x.png)`,
+  `file://localhost/…`), as agents other than Claude write them (Antigravity does), is the
+  absolute path it names; the daemon resolves an absolute path inside the workspace or outside
+  it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
   `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
   the candidates resolve against the session's live cwd, its spawn cwd and the workspace root,

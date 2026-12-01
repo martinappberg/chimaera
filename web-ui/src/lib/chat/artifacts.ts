@@ -17,6 +17,7 @@
 import { viewKindFor } from "../previews/files";
 import { isMissing, splitTarget, type TargetResult } from "../shared/embed/embed";
 import { parseLocator } from "../shared/locator";
+import { fileUrlPath } from "./fileUrls";
 
 /** What a turn's file is FOR: a `visual` is looked at (a figure, a
  *  rendered report, a PDF, a clip), a `document` is opened (a markdown
@@ -176,7 +177,9 @@ export function artifactMentions(texts: readonly string[], cap = 24): string[] {
   for (const text of texts) {
     for (const m of scanned(text).matchAll(TOKEN)) {
       // Trailing sentence punctuation and markdown emphasis come off.
-      const t = m[0].replace(/^[*_]+/, "").replace(/[.:!?*_]+$/, "");
+      const raw = m[0].replace(/^[*_]+/, "").replace(/[.:!?*_]+$/, "");
+      // A local `file:` URL names the path it carries, as the chat renders it.
+      const t = fileUrlPath(raw) ?? raw;
       if (t.length < 3 || seen.has(t) || !PATHLIKE.test(t)) continue;
       if (isUrlLike(t)) continue;
       if (!isArtifactPath(t) || (t.startsWith(".") && !t.startsWith("./") && !t.startsWith("../"))) continue;
@@ -206,7 +209,8 @@ export function proseEmbedTargets(texts: readonly string[]): string[] {
   const seen = new Set<string>();
   for (const text of texts) {
     for (const m of text.replace(CODE_SPANS, "").matchAll(PROSE_EMBED)) {
-      const target = splitTarget(m[1] ?? m[2]).path;
+      const written = m[1] ?? m[2];
+      const target = splitTarget(fileUrlPath(written) ?? written).path;
       if (target === "" || seen.has(target) || isUrlLike(target)) continue;
       seen.add(target);
       out.push(target);
