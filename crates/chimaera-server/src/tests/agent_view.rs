@@ -74,6 +74,9 @@
 //! session is offered `highlight_result` (pre-allowed), which may put one
 //! result at the head of that grid. The three instruction files, the tool
 //! files and `worker_settings.json` change.
+//! Re-blessed 2026-11-30: the documents paragraph asks for spaces in a link's
+//! path as `%20` (CommonMark reads no link around a raw space). The three
+//! instruction files change; the tools and settings do not.
 
 use super::support::*;
 use crate::{lock, AppState};

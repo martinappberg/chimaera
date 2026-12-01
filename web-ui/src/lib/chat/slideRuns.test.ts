@@ -199,6 +199,15 @@ describe("mayBeImageOpening", () => {
       "![a](deck(1).pptx#slide=2",
       "![a](<my deck.pptx#slide=2",
       "![a](<my deck.pptx#slide=2>",
+      // A path with spaces, which the chat reads (spacedLinks.ts).
+      "![a](b c",
+      "![a](talks/my deck.pptx#slide=2",
+      "![a](talks/my deck (1).pptx#slide=2",
+      "![a](my file's.png",
+      // A quoted word inside a spaced name, not a title.
+      "![a](my deck 'final'.pp",
+      "![a](b 'c' d.pn",
+      "![a](talks/my deck.pptx#slide=2 \"the ti",
       '![a](deck.pptx#slide=2 "the ti',
       "![a](deck.pptx#slide=2 'the title'",
       "![a][r",
@@ -209,8 +218,14 @@ describe("mayBeImageOpening", () => {
     }
   });
 
+  it("is false once a quoted name or title closes the destination", () => {
+    for (const t of ["![a](my deck 'final'.pptx#slide=2)", "![a](b 'c' d.png) and", "![a](b 'c' d\ne"]) {
+      expect(mayBeImageOpening(t), t).toBe(false);
+    }
+  });
+
   it("is false for text that has closed as something else, or is no image", () => {
-    for (const t of ["", "Then", "! no", "!![", "[a](b", "![a] and", "![a](b c", "![a](b)", "![a](b) and", '![a](b "t" x', "![a][r]"]) {
+    for (const t of ["", "Then", "! no", "!![", "[a](b", "![a] and", "![a](b)", "![a](b c)", "![a](b c) and", "![a](b c\nd", "![a](b) and", '![a](b "t" x', "![a][r]"]) {
       expect(mayBeImageOpening(t), t).toBe(false);
     }
   });

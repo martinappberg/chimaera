@@ -457,7 +457,11 @@ unused week reads 0%); an
   now requested (`turn/start.summary: "auto"`, unless the user's config sets its own).
 - **File references are links.** A path in agent prose, in inline code (the whole span, or the
   paths inside a command like `cat results/x.csv`), in a markdown link target
-  (`[x](src/a.rs#L10)`, `%20` escapes), or in your own message becomes a link once the daemon
+  (`[x](src/a.rs#L10)`, `%20` escapes, or spaces as written: chat reads
+  `[summary](notes/Gayoso 2026 — model.md)` and `![plot](figs/run 2.png)` as a link and an embed
+  when the target is plainly a file, with an extension, though CommonMark does not; prose in
+  brackets and web addresses stay text; documents stay strict and `document_guide` asks for
+  `%20`), or in your own message becomes a link once the daemon
   confirms it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
   `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
