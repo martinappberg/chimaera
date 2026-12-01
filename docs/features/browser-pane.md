@@ -2,19 +2,24 @@
 
 Live web apps — Jupyter, marimo, Streamlit, RStudio — as first-class workbench panes.
 The daemon carries a ticketed reverse proxy, so an app listening on `localhost` **on the
-daemon's host** (a laptop, a dev server, or a cluster compute node) renders in an iframe pane
-through the same origin and tunnel as the rest of the workbench: remote-transparent by
-construction, with a second hop to Slurm compute nodes. Click the URL Jupyter prints in
-any terminal and it opens beside your shell.
+daemon's host** (a laptop, a dev server, or a cluster compute node) renders in a pane
+through the same port and tunnel as the rest of the workbench: remote-transparent by
+construction, with a second hop to Slurm compute nodes. Each app gets an origin of its own,
+`http://<label>.localhost:<port>`, where it owns every path (its own `/api/v1` and `/ws/`
+included) and can't reach the workbench. Click the URL Jupyter prints in any terminal and it
+opens beside your shell.
 
 **Where it lives (shared):** daemon `crates/chimaera-server/src/proxy.rs` (the whole
-proxy: registry, policy, data plane, relay hop; router rows in `router.rs`, sweeper +
-relay teardown in `lifecycle.rs`). UI `web-ui/src/lib/browser/` (`BrowserView.svelte`
-the pane, `proxy.ts` the mint/health client + title store) +
+proxy: registry, policy, data plane, relay hop) and `proxy/app_origin.rs` (app origins: the
+Host routing, enter and ping, the header fixups); router rows and the outermost app-origin
+layer in `router.rs`, sweeper + relay teardown + the `[::1]` listener in `lifecycle.rs`. UI
+`web-ui/src/lib/browser/` (`BrowserView.svelte` the pane, `proxy.ts` the mint/health client +
+title store, `appOrigin.ts` + `appOriginRuntime.ts` which origin a page uses) +
 `web-ui/src/lib/terminal/urlLinks.ts` (URL detection) + the `BrowserTab` kind in
 `layout/layout.ts`. Wire: `POST/GET /api/v1/proxy`, `DELETE /api/v1/proxy/{id}`,
-`GET /api/v1/proxy/{id}/health` (bearer-authed) and the unauthenticated ticketed data
-plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser` tool
+`GET /api/v1/proxy/{id}/health` (bearer-authed), the app origins `ANY
+http://<label>.localhost:<port>/*` (the ticket in a cookie set by `/.chimaera/enter`) and path
+mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser` tool
 (`browser_open.rs`) and a `browser_open` frame on `/ws/events`. Agents that see and drive pages
 (the `browser_*` tools, shared panes, take-over) are the [agent browser](agent-browser.md).
 
@@ -40,6 +45,64 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
     health route; the UI revokes a target's session when its last tab closes.
   - The daemon's own port is refused as a target (a same-origin loop).
 
+## App origins (each app on an origin of its own)
+
+- **What & when.** Every proxy session also has a *label*, `a` + 24 hex characters, a keyed
+  hash of its target (the key is `proxy-label-key` in the daemon's data dir): stable for a
+  target across restarts, different on every daemon, not a secret. Off macOS the key is mixed
+  with the OS `machine-id` where there is one plus the hostname, so two cluster nodes over one
+  shared home differ even with no or a cloned machine-id (a node's hostname is stable); on
+  macOS with nothing, since a Mac's hostname follows its network. The app's origin is
+  `http://<label>.localhost:<the port the window reaches the daemon on>`. `*.localhost` is
+  loopback in Chrome, WebKit and the macOS resolver (RFC 6761), so the name rides every
+  existing path to the daemon: the local port, `chimaera connect`'s tunnel, a job's tunnel.
+- **Routing.** The router's outermost layer (`app_origin::route`) sends a request whose Host
+  is `<label>.localhost[:port]` to that label's app and nowhere else: no daemon route, UI
+  asset or rescue ever answers there, a valid bearer token included. An unknown label is the
+  expired page. Every other host is the workbench, unchanged.
+- **The ticket.** The pane loads `/.chimaera/enter?t=<id>&to=<path>` on the app's origin once;
+  it answers `303` to `to` (a path on that origin only) with `chimaera_app=<id>; Path=/;
+  HttpOnly; Secure; SameSite=None; Partitioned`, `Referrer-Policy: no-referrer`, `no-store`.
+  Every later request needs that cookie (stripped before the app sees it). A partitioned
+  cookie is the one form a cross-site frame keeps in both Chrome and WebKit, and
+  `*.localhost` is a secure context over plain http; no other site's context ever sends it.
+- **Another site's page can't use an app.** A request another site made that is not a
+  plain navigation (`Sec-Fetch-Site` cross-site or same-site, and not a GET or HEAD with
+  `Sec-Fetch-Dest` document/iframe/frame) is refused, and so is a WebSocket handshake whose
+  `Origin` is not the app's own. In a frame every app shares the workbench's cookie partition,
+  and the app's cookies are all `SameSite=None` there, so this is what keeps one app's page
+  (or a site in the system browser after "Open in browser") from calling, or posting a form
+  to, another's.
+- **Header fixups** (headers only, bodies opaque): a redirect to the target's own address
+  becomes a path on the origin (an absolute path already is one); the app's cookies become
+  host-only `Secure; SameSite=None; Partitioned` (a cookie named like ours is dropped; a
+  `Strict` or `Lax` one loses that, which the cross-site refusal above stands in for, except
+  that a top-level GET from another site, in the system browser, now carries it); its
+  `frame-ancestors` becomes `'self' http://127.0.0.1:<port> http://localhost:<port>` and
+  `X-Frame-Options` goes. The referrer floor applies as in path mode.
+- **The ping.** `/.chimaera/ping` answers only `Origin: http://127.0.0.1:<port>` or
+  `http://localhost:<port>` (CORS with credentials): it sets a probe cookie and says whether
+  it came back, so a window learns whether a page there would work. It refuses while the
+  daemon hands out no app origins (below).
+- **Which pages use it.** The pane decides per window (`appOriginRuntime.ts`): the workbench
+  must be on `127.0.0.1` or `localhost` (another name, say a LAN address behind the user's own
+  forward, has no `*.localhost` that reaches this daemon); in the native app the shell must
+  say it takes app origins (`ao=1` in the window URL; the bundle's App Transport Security
+  exception for `localhost` and the names under it is what lets its views load them over
+  http at all); a native pane view needs the ping to
+  answer, and a frame needs it to pass twice (the name resolves and the partitioned cookie
+  comes back). A "yes" holds for the window; a "no" is asked again after 30 s. Otherwise the pane uses
+  path mode, below. A nested Chimaera (a test daemon shown in a pane) sits on an app origin,
+  so its own panes use path mode, which its daemon serves through the outer app origin.
+- **`[::1]`.** Browsers try `[::1]` first for a `*.localhost` name. The daemon listens on
+  `[::1]:<port>` beside `127.0.0.1:<port>` and drains it on the same shutdown. It hands out
+  labels (and answers the ping) only when it holds both, or the host has no IPv6 loopback; a
+  port another process holds on `[::1]` is logged and every window stays in path mode, as it
+  does under `--bind-routable`. `chimaera connect` picks tunnel ports free on both loopbacks
+  (`ssh -L` with no bind address listens on both) and refuses a `--local-port` another process
+  holds on `[::1]` (checked before ssh binds, so a process that takes the port in between is
+  not ruled out; a window's own ping then sends its panes to path mode).
+
 ## The data plane (HTTP + WebSocket pass-through)
 
 - **How it works.** Per request: dial the target, `hyper` HTTP/1.1 client handshake,
@@ -48,7 +111,7 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
   verbatim and both sides become a raw `copy_bidirectional` byte tunnel (fixed buffers,
   global cap 256) — Jupyter kernels, Streamlit's `_stcore/stream`, marimo's `/ws` all
   ride this.
-- **The absolute-path rescue.** Apps with `base_url /` (Jupyter) emit absolute
+- **The absolute-path rescue (path mode only).** Apps with `base_url /` (Jupyter) emit absolute
   `/static/…`, `/api/…` URLs that escape any path prefix. Serving a proxied *document*
   sets an HttpOnly `chimaera_proxy` cookie; requests that would otherwise fall to the
   SPA index.html and carry a live ticket in that cookie **or** a `/proxy/{id}/` Referer
@@ -59,8 +122,8 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
   chimaera's own embedded assets win before an app's `/assets/…` is tried. Two
   simultaneous absolute-path apps contend only on the cookie half (WS + redirects); the
   last document navigation owns it — reloading a pane re-claims it.
-- **Header fixups** (headers only, bodies are opaque): absolute-path `Location`
-  responses re-prefix under `/proxy/{id}`. Every proxied answer (redirects, error pages
+- **Header fixups** (headers only, bodies are opaque): in path mode absolute-path
+  `Location` responses re-prefix under `/proxy/{id}` (app origins: above). Every proxied answer (redirects, error pages
   and the rescue included) leaves with one `Referrer-Policy` line, so app pages don't leak
   ticket URLs to external links: the app's effective policy (the last recognized token)
   passes when it never sends a path cross-origin (`no-referrer`, `same-origin`, `origin`,
@@ -107,8 +170,7 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
 - **Key behaviors.** The pane keeps its iframe alive across tab switches (the keep-alive
   layer model — a notebook never reloads because you glanced at a terminal); mounted
   panes ping health every 60s (doubles as the proxy keep-alive); navigation inside the
-  app is tracked (same-origin iframe) and persisted onto the tab so reloads land where
-  you were; `openBrowser` dedupes on target so clicking Jupyter's URL twice focuses the
+  app is tracked and persisted onto the tab so reloads land where you were; `openBrowser` dedupes on target so clicking Jupyter's URL twice focuses the
   pane you already have (Cmd/Ctrl+click opens a fresh browser tab beside).
 - **Zoom like a browser.** In the macOS app, ⌘+/⌘−/⌘0 zoom the focused browser pane's page
   (WebKit page zoom, from the pane or from inside the page) and a trackpad pinch magnifies
@@ -117,18 +179,29 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
   `chimaera-app` `shell/native_view.rs`), laid over the pane: its own web process, so a heavy
   app or dev server can only slow itself down, never the workbench (an iframe shares the
   window's process and main thread — a 40 MB HTML report froze a whole window that way,
-  2026-11-04). Same `/proxy/{id}/…` URL, so it works through a remote window's tunnel the
-  same way. The URL bar, the persisted path and the tab title follow the page through the
+  2026-11-04). The page is on the app's origin (entered through its enter URL), on the same
+  port, so it works through a remote window's tunnel the same way. The URL bar, the persisted path and the tab title follow the page through the
   pane bridge's `page` reports; back/forward/reload drive the view itself; a click in the
-  page focuses the pane; ⌘/Ctrl chords pressed in the page still reach the workbench. A
-  whole-document navigation an app built for `/` makes to a root-form path (`/lab/tree/…`)
-  is put back under its `/proxy/{id}` by the view (the daemon's rescue covers subresources
-  only); a clicked link to anywhere else opens in the real browser, and a script's own
-  navigation away is cancelled. Selecting text in the page offers `@ reference in agent`
+  page focuses the pane; ⌘/Ctrl chords pressed in the page still reach the workbench. Any
+  path on an app origin of the window's daemon stays in the view (another app's included: the
+  pane follows it there); in path mode a whole-document navigation an app built for `/` makes
+  to a root-form path (`/lab/tree/…`) is put back under its `/proxy/{id}` by the view (the
+  daemon's rescue covers subresources only); a clicked link to anywhere else opens in the
+  real browser, and a script's own navigation away is cancelled. Selecting text in the page offers `@ reference in agent`
   (`FileSelection` whose path is the app's own address, `http://host:port/path#hash`, never
   the query — Jupyter's `?token=` is a credential — nor the proxy ticket). In a browser tab,
-  on Linux/Windows, or against an app build without pane views it stays the same-origin
-  iframe, unchanged. In the app the same pane view is what the [agent browser](agent-browser.md)
+  on Linux/Windows, or against an app build without pane views the page is an iframe: on the
+  app's origin when the window's ping passed (sandboxed: everything but moving the window;
+  the main window's navigation guard admits that frame, `shell.rs` `app_navigation_allowed`),
+  else the same-origin path-mode iframe. A frame on an app origin is cross-origin, so the pane
+  can't read it: a load the pane started is where it sent the frame, and a load the frame made
+  on its own takes the health route's `document`, the last frame navigation a person made
+  there (`Sec-Fetch-User: ?1`; a subframe the app loads by itself, a script's redirect and the
+  agent's top-level views never count, though a click inside an app's own subframe does, and
+  the record is the target's, shared by every pane on it). The address and the persisted path follow those; back and
+  forward step through the pane's own trail of them, a reload loads the last page again, and the tab
+  keeps `host:port` as its title. Same-document route changes and cookies the app writes
+  from script (WebKit keeps none in a cross-site frame) are what that costs. In the app the same pane view is what the [agent browser](agent-browser.md)
   drives when the user shares the pane with an agent by its chain link; the pane bar then shows
   the agent driving, or "Paused · Resume" after the user took over.
 - **Moving a pane keeps its page.** Dragging the tab to another pane, or a split collapsing
@@ -235,12 +308,14 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
 
 ## Key constraints
 
-- **Same-origin is deliberate, and for the real cases it costs nothing.** The proxied app
-  is served from the workbench's own origin — that is what makes Jupyter's
-  `frame-ancestors 'self'`, its cookies, and the absolute-path rescue work. It does mean
-  script in a proxied page can reach `window.parent` (the daemon token in
-  `sessionStorage`, the parent DOM). Weigh that against **what the app could already
-  do**, because the token grants code execution *as the user, on the daemon's host*:
+- **An app origin serves only its app, and keeps the app away from the workbench.** On its
+  own origin an app reaches every path of its own and nothing of the daemon's; its page is
+  cross-origin to the workbench, so `window.parent`, the token in `sessionStorage` and the
+  Tauri commands are out of its reach. Path mode (the fallback) is the workbench's own
+  origin, with what that meant before app origins existed: script in a proxied page can
+  reach `window.parent` (the daemon token in `sessionStorage`, the parent DOM). For path
+  mode, weigh that against **what the app could already do**, because the token grants
+  code execution *as the user, on the daemon's host*:
   - **loopback / self-host** — the app runs as the user on that same host and can read
     the manifest token off disk. Grants nothing new. This assumes the loopback port is
     the user's own: on a host other people can log in to, anyone can listen on a loopback
@@ -255,29 +330,28 @@ plane `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `open_browser`
   - The one non-equivalent case is a **confirmed remote** target *in the native app*,
     where `window.parent` also reaches granted Tauri commands (`connect_host` et al) —
     a remote-app -> local-machine hop. It takes deliberately confirming a hostile app.
-  - **If we ever want to close that**, the answer is a separate origin (the data plane on
-    its own port), which keeps a *real* origin so cookies, `Referer`, and the rescue all
-    still work. Sandboxing is NOT a substitute: `sandbox` without `allow-same-origin`
-    yields an opaque origin whose requests count as cross-site, so the app's own
-    `SameSite` cookies are withheld (`SameSite=None` needs `Secure`, impossible on http)
-    and the rescue loses both its cookie and its `Referer`. It would touch every tunnel
-    path (`connect`, cluster job forwards), each forwarding a single port — not worth it for
-    the residual risk above unless the threat model changes.
+  - App origins close that for every window that can use them (a separate origin on the
+    same port, so no tunnel changes). A port per app was not: every tunnel path forwards a
+    single port, and cookies ignore ports anyway. Sandboxing a same-origin frame is NOT a
+    substitute: `sandbox` without `allow-same-origin` yields an opaque origin, and with it
+    script undoes the sandbox. Extending the rescue to `/api/v1` and `/ws/` was rejected: a
+    WebSocket handshake carries no Referer, and the rescue cookie rides the workbench's own
+    requests too, so the daemon could not tell an app's `/ws/events` from the workbench's.
 - **The referrer floor is a header, not a boundary.** The proxy never rewrites bodies.
   A page's `<meta name="referrer" content="unsafe-url">`, a `referrerpolicy` attribute on
   a link, image, script or frame, or a script's `fetch(…, {referrerPolicy})` overrides the
-  header. Such a page can still send its `/proxy/{id}` URL to another origin. So can any
-  script that simply reads `location`. Only a separate origin for the data plane (see
-  above) would close this.
+  header. In path mode such a page can still send its `/proxy/{id}` URL to another origin, and
+  so can any script that simply reads `location`. On an app origin the URL holds no ticket
+  (the label is not one; the enter URL is gone after its redirect).
 - **http upstream only.** The data plane opens a plain `TcpStream` and speaks clear-text
   HTTP/1.1, so a TLS-enabled app (`https://localhost:8443`) is deliberately **not**
   proxyable: `proxyableUrl` and the address bar refuse it and hand it to the user's real
   browser rather than showing a pane that could only fail.
 - **Streaming, bounded, capped** — no response buffering, fixed tunnel buffers, capped
   registry/tunnels/relay children. Same review bar as previews.
-- **The Vite dev loop can't exercise the rescue** (unknown root paths aren't proxied to
-  the daemon); use the isolated daemon (`chimaerad-isolated`) to verify Jupyter-class
-  apps live.
+- **The Vite dev loop can't exercise the rescue or app origins** (unknown root paths and
+  other host names aren't proxied to the daemon); use the isolated daemon
+  (`chimaerad-isolated`) to verify Jupyter-class apps live.
 
 ---
 

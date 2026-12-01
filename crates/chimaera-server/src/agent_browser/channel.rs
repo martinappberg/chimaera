@@ -58,6 +58,11 @@ pub(crate) struct Hello {
     /// Plugins' web nodes shown on screen here (additive): they answer
     /// their plugin's calls (`plugins::web_calls`).
     pub(crate) web_views: Vec<HelloWebView>,
+    /// The port this window reaches the daemon on, sent when its pane views
+    /// take app origins (`proxy::app_origin`; additive): the app engine then
+    /// loads pages on `http://<label>.localhost:<port>`, else on path mode's
+    /// `/proxy/{id}`.
+    pub(crate) app_port: Option<u16>,
 }
 
 /// One plugin web node a window shows: its plugin, view and node id, and a
@@ -231,6 +236,16 @@ impl Channel {
         if let Some(s) = crate::lock(&self.inner).sockets.get_mut(&id) {
             s.hello = Some(hello.bounded());
         }
+    }
+
+    /// The port a window's pane views reach app origins on (its hello's
+    /// `app_port`), or `None` for a window on path mode.
+    pub(crate) fn app_port(&self, id: SocketId) -> Option<u16> {
+        crate::lock(&self.inner)
+            .sockets
+            .get(&id)
+            .and_then(|s| s.hello.as_ref())
+            .and_then(|h| h.app_port)
     }
 
     /// Write a frame to every socket now (`browser_open`). A full queue
@@ -464,6 +479,7 @@ mod tests {
             tabs: tabs.iter().map(|t| t.to_string()).collect(),
             pages: Vec::new(),
             web_views: Vec::new(),
+            app_port: None,
         }
     }
 

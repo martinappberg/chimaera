@@ -123,9 +123,13 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 - **App engine.** The agent's own page is a pane view (a shell-owned `WKWebView`, its own web
   process) in a connected app window, framed just past the window's right edge
   (`offscreenRect`). WebKit counts that view visible, so rAF and timers run at full speed while
-  the window is on screen. Pages load through the daemon's proxy (`proxy::mint`, then
-  `/proxy/{id}{path}` on the window's daemon origin), so remote workspaces work through the
-  window's tunnel. Every URL in a result is mapped back to `http://host:port/path`. Input is real
+  the window is on screen. Pages load through the daemon's proxy (`proxy::mint`), on the
+  app's own origin `http://<label>.localhost:<port>` when the window's hello carries `app_port`
+  (entered once through its enter URL; an own page moving to another app's origin is loaded by
+  the shell, never by a script in the current page, which would see that ticket go by), else
+  `/proxy/{id}{path}` on the window's daemon origin;
+  the same port either way, so remote workspaces work through the window's tunnel. Every URL in
+  a result is mapped back to `http://host:port/path`, never the label or the ticket. Input is real
   NSEvents (the page sees `isTrusted` events); screenshots are native.
 - **Chromium engine.** One headless browser per daemon, launched on first use over
   `--remote-debugging-pipe` (never a port), with a throwaway 0700 profile under the node-local
@@ -171,8 +175,9 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   host, and nodes of the user's running Slurm jobs. There is no confirm path for agents: any
   other host is refused with text telling the agent to give the user the URL
   (`browser_open::refusal_text`). The daemon's own port stays refused.
-- App engine: the view's main frame loads only `/proxy/` and `/raw/` on its daemon origin (the
-  shell's `main_frame_policy`), so a page cannot navigate the view elsewhere.
+- App engine: the view's main frame loads only `/proxy/` and `/raw/` on its daemon origin, or an
+  app origin of that daemon (the shell's `main_frame_policy`), so a page cannot navigate the
+  view elsewhere.
 - Chromium: `Fetch` pauses every main-frame document request (redirects and page-initiated
   navigations included) and `check_target` decides; a refused one fails with `BlockedByClient`
   and the tool says why. Subframes and subresources pass, the same as pane views.

@@ -4,9 +4,12 @@
 //! shell (`native_view_show` / `_drive` / `_nav` / `_close`) and replies.
 //!
 //! Pages load through the daemon's own proxy: an allowlisted target is
-//! minted (`proxy::mint`) and the view loads `/proxy/{id}{path}` on the
-//! window's daemon origin, like a pane. Every URL reported back is mapped to
-//! the agent's terms (`http://host:port/path`, [`map_href`]).
+//! minted (`proxy::mint`) and the view loads it like a pane does, on the
+//! app's own origin (`http://<label>.localhost:<port>`, entered once with the
+//! ticket) when the window's hello says its views take app origins, else on
+//! `/proxy/{id}{path}` of the window's daemon origin. Every URL reported back
+//! is mapped to the agent's terms (`http://host:port/path`, [`map_href`]),
+//! the ticket never among them.
 //!
 //! The shell's "shown" reply says nothing about the load, so navigation waits
 //! here: before it, the agent's isolated world gets a mark (`__chimaeraNav`); the load
@@ -58,29 +61,45 @@ pub(crate) async fn act(
 ) -> Result<ActionOut, BrowserError> {
     match action {
         Action::Open { url, width, height } => {
-            let path = proxied_path(state, &url).await?;
             let before = mark(state, addr).await;
-            let fields = obj(json!({"url": path, "width": width, "height": height}));
+            let load = page_load(state, addr, &url, None).await?;
+            let fields = obj(json!({"url": load.url, "width": width, "height": height}));
             request(state, addr, "open", fields, DEFAULT_TIMEOUT).await?;
-            let facts = wait_load(state, addr, before, Some(&path), false).await?;
+            let facts = wait_load(state, addr, before, Some(&load.expect), false).await?;
             Ok(ActionOut::Value(facts))
         }
         Action::Navigate { url } => {
-            let path = proxied_path(state, &url).await?;
             let before = mark(state, addr).await;
-            // In the page itself, so a shared pane navigates in place; the
-            // assign runs after the reply (a navigation would cut it off).
-            let body = "setTimeout(() => location.assign(args.url), 0); return true;";
-            eval(
-                state,
-                addr,
-                World::Isolated,
-                body,
-                json!({"url": path}),
-                5_000,
-            )
-            .await?;
-            let facts = wait_load(state, addr, before, Some(&path), false).await?;
+            let load = page_load(state, addr, &url, before.href.as_deref()).await?;
+            let path = load.url;
+            if addr.tab.is_none() && path.contains(crate::proxy::app_origin::ENTER_PATH) {
+                // Onto another app's origin, an agent's own page loads it
+                // from the shell: a navigation the current page started
+                // would show that page the other app's ticket.
+                request(
+                    state,
+                    addr,
+                    "open",
+                    obj(json!({"url": path})),
+                    DEFAULT_TIMEOUT,
+                )
+                .await?;
+            } else {
+                // In the page itself, so a shared pane navigates in place;
+                // the assign runs after the reply (a navigation would cut
+                // it off).
+                let body = "setTimeout(() => location.assign(args.url), 0); return true;";
+                eval(
+                    state,
+                    addr,
+                    World::Isolated,
+                    body,
+                    json!({"url": path}),
+                    5_000,
+                )
+                .await?;
+            }
+            let facts = wait_load(state, addr, before, Some(&load.expect), false).await?;
             Ok(ActionOut::Value(facts))
         }
         Action::History { op } => {
@@ -273,9 +292,12 @@ pub(crate) async fn set_state(
 /// is mapped onto `fallback`, the page's last known target. Anything else
 /// (`about:blank`, `data:`) is returned as is.
 pub(crate) fn map_href(state: &AppState, href: &str, fallback: Option<&TargetUrl>) -> String {
-    let Some((_, path)) = split_href(href) else {
+    let Some((origin, path)) = split_href(href) else {
         return href.to_string();
     };
+    if let Some(target) = app_origin_target(state, origin, path) {
+        return target.url();
+    }
     if let Some((id, rest)) = proxy_path(path) {
         if let Some((host, port)) = crate::proxy::target_of(state, id) {
             return TargetUrl {
@@ -286,21 +308,115 @@ pub(crate) fn map_href(state: &AppState, href: &str, fallback: Option<&TargetUrl
             .url();
         }
     }
+    // A page whose proxy session is gone: never an enter URL's ticket.
+    let entered = path.starts_with(crate::proxy::app_origin::ENTER_PATH);
+    let path = if entered {
+        entered_path(path)
+    } else {
+        path.to_string()
+    };
     match fallback {
         Some(t) => TargetUrl {
             host: t.host.clone(),
             port: t.port,
-            path: path.to_string(),
+            path,
         }
         .url(),
+        None if entered => format!("{origin}{path}"),
         None => href.to_string(),
     }
 }
 
+/// The target of a URL on an app origin (`http://<label>.localhost:<port>`
+/// followed by `path`): the label's pinned target at `path`, or at the enter
+/// URL's `to` (its ticket dropped). `None` for any other origin or a dead
+/// label.
+fn app_origin_target(state: &AppState, origin: &str, path: &str) -> Option<TargetUrl> {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let label = crate::proxy::app_origin::label_of_host(authority)?;
+    let (_, host, port) = crate::proxy::by_label(state, &label)?;
+    let path = if path.starts_with(crate::proxy::app_origin::ENTER_PATH) {
+        entered_path(path)
+    } else {
+        path.to_string()
+    };
+    Some(TargetUrl { host, port, path })
+}
+
+/// Where an enter URL's path (`/.chimaera/enter?t=…&to=…#hash`) sends the
+/// page: its `to`, with the fragment, never its ticket.
+fn entered_path(path: &str) -> String {
+    let (before_hash, hash) = match path.split_once('#') {
+        Some((b, h)) => (b, format!("#{h}")),
+        None => (path, String::new()),
+    };
+    let to = before_hash
+        .parse::<axum::http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+                .ok()
+        })
+        .and_then(|q| q.0.get("to").cloned())
+        .map(|to| crate::proxy::app_origin::safe_to(&to))
+        .unwrap_or_else(|| "/".to_string());
+    format!("{to}{hash}")
+}
+
 /// Free text (a console message, a stack trace) with every proxied URL in
-/// it put in the agent's terms: `scheme://authority/proxy/{id}` becomes the
-/// id's `http://host:port`. Unknown ids are left alone.
+/// it put in the agent's terms: `scheme://authority/proxy/{id}` and an app
+/// origin `http://<label>.localhost:<port>` become the target's
+/// `http://host:port` (an enter URL its `to`). Unknown ids are left alone.
 pub(crate) fn map_text(state: &AppState, text: &str) -> String {
+    map_proxy_paths(state, &map_app_origins(state, text))
+}
+
+/// [`map_text`]'s app-origin half.
+fn map_app_origins(state: &AppState, text: &str) -> String {
+    const MARK: &str = "http://";
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '(' | '<' | '>' | '`');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARK.len()..];
+        let auth_len = after
+            .find(|c: char| ends(c) || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(after.len());
+        let authority = &after[..auth_len];
+        let target = crate::proxy::app_origin::label_of_host(authority)
+            .and_then(|label| crate::proxy::by_label(state, &label));
+        let Some((_, host, port)) = target else {
+            out.push_str(MARK);
+            rest = after;
+            continue;
+        };
+        let tail = &after[auth_len..];
+        let url_len = tail.find(ends).unwrap_or(tail.len());
+        let path = &tail[..url_len];
+        let path = if path.starts_with(crate::proxy::app_origin::ENTER_PATH) {
+            entered_path(path)
+        } else {
+            path.to_string()
+        };
+        out.push_str(
+            &TargetUrl {
+                host,
+                port,
+                path: if path.is_empty() { "/".into() } else { path },
+            }
+            .url(),
+        );
+        rest = &tail[url_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// [`map_text`]'s path-mode half.
+fn map_proxy_paths(state: &AppState, text: &str) -> String {
     const MARK: &str = "/proxy/";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -334,9 +450,13 @@ pub(crate) fn map_text(state: &AppState, text: &str) -> String {
     out
 }
 
-/// The target a `/proxy/{id}` URL is pinned to, if `href` is one.
+/// The target a `/proxy/{id}` or app-origin URL is pinned to, if `href` is
+/// one.
 pub(crate) fn target_in(state: &AppState, href: &str) -> Option<TargetUrl> {
-    let (_, path) = split_href(href)?;
+    let (origin, path) = split_href(href)?;
+    if let Some(target) = app_origin_target(state, origin, path) {
+        return Some(target);
+    }
     let (id, rest) = proxy_path(path)?;
     let (host, port) = crate::proxy::target_of(state, id)?;
     Some(TargetUrl {
@@ -376,23 +496,90 @@ fn proxy_path(path: &str) -> Option<(&str, String)> {
     Some((id, rest))
 }
 
-/// Mint the target's proxy id: the path the view loads on its daemon origin.
-async fn proxied_path(state: &AppState, url: &TargetUrl) -> Result<String, BrowserError> {
+/// What a view loads for a target: `url` to send it to, and `expect`, the
+/// path (+ query + fragment) its URL shows once there.
+struct Load {
+    url: String,
+    expect: String,
+}
+
+/// Mint the target's proxy id and say how the view at `addr` loads it: on
+/// the app's own origin when the window takes app origins (straight to the
+/// path when the page is on that origin already and so holds its cookie,
+/// else through the enter URL), else under `/proxy/{id}` on the window's
+/// daemon origin. `current` is the page's URL now.
+async fn page_load(
+    state: &AppState,
+    addr: &Addr,
+    url: &TargetUrl,
+    current: Option<&str>,
+) -> Result<Load, BrowserError> {
     // A file page is the window's own daemon origin already (`/raw/` is a
     // path a pane view may show), never an app behind the proxy.
     if super::file_page::is_file_target(state, url) {
-        return Ok(url.path.clone());
+        return Ok(Load {
+            url: url.path.clone(),
+            expect: url.path.clone(),
+        });
     }
-    match crate::proxy::mint(state, &url.host, url.port).await {
-        Ok(id) => Ok(format!("/proxy/{id}{}", url.path)),
-        Err(refusal) => Err(BrowserError::Refused(crate::browser_open::refusal_text(
-            &refusal,
-            "Not loaded",
-            &url.host,
-            url.port,
-            &url.url(),
-        ))),
+    let id = match crate::proxy::mint(state, &url.host, url.port).await {
+        Ok(id) => id,
+        Err(refusal) => {
+            return Err(BrowserError::Refused(crate::browser_open::refusal_text(
+                &refusal,
+                "Not loaded",
+                &url.host,
+                url.port,
+                &url.url(),
+            )))
+        }
+    };
+    let label = crate::proxy::label_of(state, &id);
+    match (state.browsers.channel.app_port(addr.socket), label) {
+        (Some(port), Some(label)) => {
+            let origin = format!("http://{label}.localhost:{port}");
+            let here = current.is_some_and(|href| {
+                href.strip_prefix(&origin)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+            });
+            Ok(Load {
+                url: if here {
+                    format!("{origin}{}", url.path)
+                } else {
+                    enter_url(&origin, &id, &url.path)
+                },
+                expect: url.path.clone(),
+            })
+        }
+        _ => {
+            let path = format!("/proxy/{id}{}", url.path);
+            Ok(Load {
+                url: path.clone(),
+                expect: path,
+            })
+        }
     }
+}
+
+/// An app origin's enter URL: the ticket, then `to` (the path and query),
+/// the fragment after them so it rides the redirect.
+fn enter_url(origin: &str, id: &str, path: &str) -> String {
+    let (before_hash, hash) = match path.split_once('#') {
+        Some((b, h)) => (b, format!("#{h}")),
+        None => (path, String::new()),
+    };
+    let mut to = String::with_capacity(before_hash.len());
+    for b in before_hash.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            to.push(b as char);
+        } else {
+            to.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!(
+        "{origin}{}?t={id}&to={to}{hash}",
+        crate::proxy::app_origin::ENTER_PATH
+    )
 }
 
 /// What the page's document looked like before a navigation: the mark it

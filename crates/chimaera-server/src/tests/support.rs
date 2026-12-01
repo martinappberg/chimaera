@@ -59,6 +59,8 @@ pub(super) fn test_state_with_data_dir(port: u16, data_dir: PathBuf) -> Arc<AppS
         config_dir,
     );
     state.agy_settings_path = agy_settings;
+    // As a daemon that holds its port on both loopbacks.
+    crate::lock(&state.proxies).set_app_origins(true);
     Arc::new(state)
 }
 

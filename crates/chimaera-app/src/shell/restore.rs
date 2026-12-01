@@ -12,7 +12,8 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use super::connect::{do_connect, emit_host_status, with_hosts, HostStatus};
 use super::{
-    authorize_daemon_origin, daemon_navigation_allowed, is_srcdoc_frame, lock, Shell, WindowScope,
+    app_navigation_allowed, authorize_daemon_origin, daemon_navigation_allowed, is_srcdoc_frame,
+    lock, Shell, WindowScope,
 };
 use crate::windows::WindowRecord;
 
@@ -218,6 +219,8 @@ pub(super) fn daemon_window_url(
     if let Some(alias) = alias {
         hash.push_str(&format!("&host={}", urlencoding::encode(alias)));
     }
+    // This shell's pane views and frame guard take app origins.
+    hash.push_str("&ao=1");
     match kind {
         WindowUrlKind::Workbench => {}
         WindowUrlKind::HomeHub => hash.push_str("&hub=1"),
@@ -246,7 +249,8 @@ pub(super) fn open_compute_window(
     record: &WindowRecord,
     scope_alias: &str,
 ) -> tauri::Result<()> {
-    let mut url = format!("{url}&win={}", urlencoding::encode(&record.id));
+    // `ao=1`: this shell's pane views and frame guard take app origins.
+    let mut url = format!("{url}&win={}&ao=1", urlencoding::encode(&record.id));
     let appearance = lock(&app.state::<Shell>().appearance).get(record.alias.as_deref());
     if let Some(appearance) = appearance {
         url.push_str("&appearance=");
@@ -284,8 +288,12 @@ pub(super) fn open_shell_window(
     let page_load_label = label.clone();
     let mut builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
         .on_navigation(move |url| {
+            // The guard sees subframes too: the browser pane's frame on an
+            // app origin of this window's daemon is let through (the frame's
+            // sandbox keeps it from moving the window itself).
             is_srcdoc_frame(url)
                 || daemon_navigation_allowed(&navigation_app, &navigation_label, url)
+                || app_navigation_allowed(&navigation_app, &navigation_label, url)
         })
         .on_page_load(move |_window, payload| {
             super::native_view::owner_page_load(&page_load_app, &page_load_label, payload.event());

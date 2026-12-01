@@ -7,5 +7,24 @@
          view; macOS terminates an app that touches the mic without this. -->
     <key>NSMicrophoneUsageDescription</key>
     <string>chimaera listens only while you dictate to an agent (/voice), and sends what you say to Claude's speech-to-text service.</string>
+    <!-- Browser panes show each web app on its own origin,
+         http://<label>.localhost:<daemon port> (docs/features/browser-pane.md).
+         App Transport Security exempts IP addresses and bare `localhost`
+         but not a name under it, so without this every pane view and the
+         window's reachability ping to such a name fail and the pane falls
+         back to path mode. Plain http to loopback names only. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>localhost</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+            </dict>
+        </dict>
+    </dict>
 </dict>
 </plist>
