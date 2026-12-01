@@ -1,33 +1,55 @@
 <script lang="ts">
   /**
-   * Running: every live agent of the workspace in the order they started
-   * (never the Mastermind), then running Slurm jobs and one line for the
-   * terminals. Three agents or fewer get a card each (name and task
-   * progress; the goal when the chat has one; a third line only when it
-   * says something — the step in progress, waiting on you, a wake, a stall,
-   * an error); more get one row each carrying that same phrase. Stable
-   * creation order, never re-ranked; only idle agents fold, past ten rows
-   * (`foldRunning`), so nobody with something to say is ever hidden.
-   * `dashboard.cardDensity` can pin either. No label: the section reads as
-   * itself. Absent when nothing runs.
+   * Running: every live agent of the workspace (never the Mastermind),
+   * whoever did something latest first — the ones working now, then the
+   * rest by their newest turn (`byActivity`) — then running Slurm jobs and
+   * one line for the terminals. One row each: the dot, the name, what it is
+   * doing (the step in progress, waiting on you, a wake, a stall, an error)
+   * and, when it keeps a task list, `done/total` with a chevron that
+   * unfolds the list under the row in the Tasks card's marks (which rows
+   * are unfolded lasts while the page is open). An idle chat is one quiet
+   * line. Only idle agents fold, past ten rows (`foldRunning`), so nobody
+   * with something to say is ever hidden. `dashboard.cardDensity:
+   * "comfortable"` draws a card each instead. Absent when nothing runs.
    */
   import { fold } from "../chat/motion";
   import GoalGlyph from "../shared/GoalGlyph.svelte";
   import Chevron from "../shared/Chevron.svelte";
   import { inlineMarkdown } from "../shared/inlineMarkdown";
   import { liveClock } from "../shared/liveClock.svelte";
+  import { pageVisible } from "../shared/visibility";
   import { goalStatusWord } from "../chat/ahead";
   import { computeStatus } from "../workspace/compute";
   import { gitStatus } from "../workspace/git";
   import { isUnread } from "../workspace/unread.svelte";
   import SameFileNotice from "../workspace/SameFileNotice.svelte";
-  import { displayName, scheduledWake, type Session } from "../workspace/sessions";
+  import { displayName, isBusy, scheduledWake, type Session } from "../workspace/sessions";
+  import { timelineStore } from "../workspace/timeline.svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { getSetting } from "../settings/store.svelte";
   import ListBox from "./ListBox.svelte";
   import ListRow from "./ListRow.svelte";
   import SectionLabel from "./SectionLabel.svelte";
   import StateDot from "./StateDot.svelte";
-  import { cardFooter, cardSteps, foldLabel, foldRunning, type Phrase, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+  import {
+    ActivityClock,
+    byActivity,
+    cardFooter,
+    cardSteps,
+    foldLabel,
+    foldRunning,
+    type Phrase,
+    jobTimeLeft,
+    lastTimelineActivity,
+    planLabel,
+    planStepRows,
+    runningAgents,
+    runningJobs,
+    runningPhrase,
+    stepsBeyond,
+    terminalsLine,
+    useCards,
+  } from "./running";
 
   interface Props {
     sessions: Map<string, Session>;
@@ -40,8 +62,41 @@
 
   let { sessions, names, wsId, visible, onOpenSession }: Props = $props();
 
-  const agents = $derived(runningAgents(sessions.values(), wsId));
-  const cards = $derived(useCards(agents.length, getSetting("dashboard.cardDensity")));
+  /** Starts and stops this page watched (a memo; see `ActivityClock`). */
+  const activity = new ActivityClock();
+  const timelineAt = $derived(lastTimelineActivity(timelineStore.entries));
+  /** Bumped when a stop's working grace ends: the order reads the time
+   *  once (untracked), so without it a row that stopped would keep its
+   *  working place until something else changed. */
+  let graceEnded = $state(0);
+  const ordered = $derived.by(() => {
+    void graceEnded;
+    const live = runningAgents(sessions.values(), wsId);
+    const now = Date.now();
+    activity.observe(live, isBusy, now);
+    return {
+      at: now,
+      list: byActivity(live, (s) => activity.working(s, isBusy, now), (id) => activity.seen(id), timelineAt),
+    };
+  });
+  const agents = $derived(ordered.list);
+  // One timer for the next grace to end, while the page is seen; returning
+  // to it re-runs this, and a grace that ended meanwhile fires at once.
+  $effect(() => {
+    if (!visible || !$pageVisible) return;
+    const end = activity.graceEndAfter(ordered.at);
+    if (end === null) return;
+    const timer = setTimeout(() => (graceEnded += 1), Math.max(0, end - Date.now()));
+    return () => clearTimeout(timer);
+  });
+  const cards = $derived(useCards(getSetting("dashboard.cardDensity")));
+
+  /** Rows unfolded to their task list, while the page is open. */
+  const unfolded = new SvelteSet<string>();
+  function toggleTasks(id: string): void {
+    if (unfolded.has(id)) unfolded.delete(id);
+    else unfolded.add(id);
+  }
   const jobs = $derived($computeStatus !== null ? runningJobs($computeStatus.jobs) : []);
   const terminals = $derived(terminalsLine(sessions.values(), wsId));
 
@@ -199,19 +254,86 @@
           {#snippet row(s: Session)}
             {@const plan = planLabel(s.plan)}
             {@const phrase = runningPhrase(s, clock.ms)}
-            <ListRow onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
-              {#snippet lead()}<StateDot session={s} />{/snippet}
-              <span class="rline">
-                <span class="rname" class:unread={isUnread(s.id)}>{nameOf(s)}</span>
-                {#if phrase !== null}<span class="rphrase {phrase.tone}">{@render said(phrase)}</span>{/if}
-              </span>
-              {#snippet tail()}
+            {@const open = plan !== null && unfolded.has(s.id)}
+            <!-- Two doors on one line: the row opens the chat, the count
+                 unfolds its task list. -->
+            <div class="arow">
+              <button class="amain" onclick={() => onOpenSession(s.id)} title="open {nameOf(s)}">
+                <span class="lead"><StateDot session={s} /></span>
+                <span class="rline">
+                  <span class="rname" class:unread={isUnread(s.id)} class:quiet={phrase === null && !isUnread(s.id)}>{nameOf(s)}</span>
+                  {#if phrase !== null}<span class="rphrase {phrase.tone}">{@render said(phrase)}</span>{/if}
+                </span>
                 {#if s.goal != null && s.goal.objective !== ""}
                   <span class="goalmark" title={s.goal.objective}><GoalGlyph tone={goalTone(s.goal.status)} size={12} /></span>
                 {/if}
-                {#if plan !== null}<span>{plan}</span>{/if}
-              {/snippet}
-            </ListRow>
+              </button>
+              {#if plan !== null}
+                <button
+                  class="tasks"
+                  aria-expanded={open}
+                  aria-controls={open ? `dash-tasks-${s.id}` : undefined}
+                  aria-label="{open ? 'fold' : 'show'} the task list of {nameOf(s)} ({plan} done)"
+                  title={open ? "fold the task list" : "show the task list"}
+                  onclick={() => toggleTasks(s.id)}
+                >
+                  <span>{plan}</span>
+                  <Chevron {open} />
+                </button>
+              {/if}
+            </div>
+            {#if open}
+              {@const list = planStepRows(s.plan)}
+              {@const steps = cardSteps(s, phrase)}
+              {@const working = s.agent_state === "running"}
+              <!-- A list for assistive tech: each step says its status in
+                   words (the marks are drawn, hidden from it). -->
+              <div class="tasklist" id="dash-tasks-{s.id}" role="list" aria-label="task list of {nameOf(s)}" transition:fold>
+                {#if list.length > 0}
+                  {#each list as st, i (i)}
+                    <div class="step" role="listitem" class:muted={st.status === "done"} class:current={st.status === "in_progress"}>
+                      <span class="slot">{@render mark(st.status === "done" ? "done" : st.status === "in_progress" ? "current" : "todo", st.status === "in_progress" && working)}</span>
+                      <span class="sr-only">{st.status === "done" ? "done" : st.status === "in_progress" ? "in progress" : "to do"}:</span>
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                      <span class="grow">{@html inlineMarkdown(st.text)}</span>
+                      {#if st.status === "in_progress" && steps.doing !== null}
+                        <span class="doing {steps.doing.tone}">{@render said(steps.doing)}</span>
+                      {/if}
+                    </div>
+                  {/each}
+                  {#if stepsBeyond(s.plan, list.length) > 0}
+                    <div class="step muted" role="listitem">
+                      <span class="slot"></span>
+                      <span class="grow">{stepsBeyond(s.plan, list.length)} more</span>
+                    </div>
+                  {/if}
+                {:else}
+                  <!-- An older daemon sends the counts and two steps only. -->
+                  {#if steps.done > 0}
+                    <div class="step muted" role="listitem"><span class="slot">{@render mark("done")}</span><span class="grow">{steps.done} done</span></div>
+                  {/if}
+                  {#if steps.current !== null}
+                    <div class="step current" role="listitem">
+                      <span class="slot">{@render mark("current", working)}</span>
+                      <span class="sr-only">in progress:</span>
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                      <span class="grow">{@html inlineMarkdown(steps.current)}</span>
+                    </div>
+                  {/if}
+                  {#if steps.next !== null}
+                    <div class="step" role="listitem">
+                      <span class="slot">{@render mark("todo")}</span>
+                      <span class="sr-only">to do:</span>
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
+                      <span class="grow">{@html inlineMarkdown(steps.next)}</span>
+                    </div>
+                  {/if}
+                  {#if steps.more > 0}
+                    <div class="step muted" role="listitem"><span class="slot"></span><span class="grow">{steps.more} more</span></div>
+                  {/if}
+                {/if}
+              </div>
+            {/if}
           {/snippet}
           <!-- In order, one wrapper per row: it folds in or out only when the
                row joins or leaves what is listed (the fold toggled, a row
@@ -496,5 +618,100 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+  }
+  /* A row and its unfolded task list keep the list's hairline between. */
+  .row-wrap > :global(* + *) {
+    border-top: 1px solid var(--edge);
+  }
+
+  /* An agent's line: the row (opens the chat) and, when it keeps a task
+     list, the count that unfolds it — ListRow's geometry, two buttons. */
+  .arow {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+    min-height: 36px;
+    transition: background-color 0.12s ease;
+  }
+  .arow:hover {
+    background: var(--row-hover);
+  }
+  .amain {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 11px;
+    border: none;
+    background: none;
+    color: var(--fg);
+    font: inherit;
+    font-size: var(--text-sm);
+    text-align: left;
+    cursor: pointer;
+  }
+  .amain .rline {
+    flex: 1;
+  }
+  .lead {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    color: var(--muted);
+  }
+  .tasks {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: -6px;
+    padding: 0 11px 0 6px;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .tasks:hover,
+  .tasks[aria-expanded="true"] {
+    color: var(--fg);
+  }
+  .amain:focus-visible,
+  .tasks:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+  /* Idle with nothing to say: the quiet line. */
+  .rname.quiet {
+    font-weight: 400;
+    color: color-mix(in srgb, var(--fg) 80%, var(--muted));
+  }
+  /* The task list under its row, in the Tasks card's marks, its marks
+     under the name, on a tinted ground (Open's unfolded chat). */
+  .tasklist {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 11px 8px 34px;
+    background: color-mix(in srgb, var(--fg) 2%, var(--overlay-bg));
+  }
+  .tasklist .step {
+    color: color-mix(in srgb, var(--fg) 80%, var(--muted));
+  }
+  .tasklist .step.muted {
+    color: var(--muted);
+  }
+  .tasklist .step.current {
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .tasklist .doing {
+    font-weight: 400;
   }
 </style>

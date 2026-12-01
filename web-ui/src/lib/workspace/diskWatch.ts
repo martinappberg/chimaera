@@ -125,7 +125,9 @@ export function currentDiskWatches(): { files: string[]; dirs: string[] } {
   return { files: publishedFiles, dirs: publishedDirs };
 }
 
-/** Publish one daemon fs frame to every interested surface. */
+/** Publish one daemon fs frame to every interested surface. Never call it
+ *  from inside an `$effect`: App's subscriber closes tabs and panes with it
+ *  (layout/AGENTS.md, "Never close a tab or pane from an `$effect`"). */
 export function notifyDiskChange(change: Omit<DiskChange, "seq">): void {
   const files = unique(change.files);
   const removed = unique(change.removed);

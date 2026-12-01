@@ -2763,13 +2763,18 @@
   // A record without a raise stamp is matched by its question instead.
   const sameItem = (a: { id: string; raisedMs: number; question: string }, b: { id: string; raisedMs: number; question: string }) =>
     a.id === b.id && (a.raisedMs > 0 && b.raisedMs > 0 ? a.raisedMs === b.raisedMs : a.question === b.question);
-  function replyToTurnItem(item: OpenItem): void {
+  function turnItemNow(item: OpenItem): { question: string; pick: string; settled?: "decided" } | null {
     const current = store.openItems.find((i) => sameItem(i, item));
-    if (current !== undefined) return replyToOpen([current]);
+    if (current !== undefined) return current;
     const settled = store.openSettled.get(item.id);
-    if (settled !== undefined && sameItem(settled, item)) {
-      replyToOpen([{ question: settled.question, pick: settled.pick, settled: "decided" }]);
-    }
+    return settled !== undefined && sameItem(settled, item)
+      ? { question: settled.question, pick: settled.pick, settled: "decided" }
+      : null;
+  }
+  /** Reply to every item of a turn-end block that can still be answered,
+   *  each as it is now, in the block's order. */
+  function replyToTurnItems(items: OpenItem[]): void {
+    replyToOpen(items.map(turnItemNow).filter((i) => i !== null));
   }
   function turnItemReplyable(item: OpenItem): boolean {
     const settled = store.openSettled.get(item.id);
@@ -3607,7 +3612,7 @@
         <OpenTurnBlock
           block={item.block}
           sourceIndex={item.index}
-          onReply={composerDisabled ? null : replyToTurnItem}
+          onReply={composerDisabled ? null : replyToTurnItems}
           canReply={turnItemReplyable}
           onShowOpen={openShown.length > 0 ? () => (openShowRequest += 1) : null}
         />

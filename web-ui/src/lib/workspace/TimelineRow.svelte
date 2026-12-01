@@ -140,6 +140,8 @@
         return first.note?.mastermind === true
           ? { mark: "✉", tone: "accent", title: "a message from the Mastermind" }
           : { mark: "✉", tone: "muted", title: "a message" };
+      case "highlight":
+        return { mark: "★", tone: "accent", title: "put on the dashboard" };
       default:
         return { mark: "·", tone: "muted", title: first.kind };
     }
@@ -258,6 +260,15 @@
       <span class="to">→ {noteTo}</span>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->
       <span class="title">{@html inlineMarkdown(n?.text ?? "")}</span>
+    {:else if first.kind === "highlight" && first.highlight}
+      {@const h = first.highlight}
+      <span class="name">{name}</span>
+      <span class="title">highlighted</span>
+      <button class="file" title={relPath(wsRoot, abs(h.path))} onclick={() => onOpenFile(abs(h.path))}>{base(h.path)}</button>
+      {#if h.caption}
+        <!-- Plain text: the caption is the agent's. -->
+        <span class="title quiet">— {h.caption}</span>
+      {/if}
     {:else}
       <span class="name">{name}</span>
       <!-- eslint-disable-next-line svelte/no-at-html-tags -- sanitized in inlineMarkdown -->

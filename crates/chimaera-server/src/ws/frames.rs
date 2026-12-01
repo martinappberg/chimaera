@@ -364,6 +364,25 @@ pub(crate) mod samples {
                 total: 5,
                 current: Some("Run the test suite".to_string()),
                 next: Some("Write the report".to_string()),
+                steps: [
+                    (
+                        "Read the failing tests",
+                        chimaera_agent::model::PlanStatus::Done,
+                    ),
+                    ("Fix the parser", chimaera_agent::model::PlanStatus::Done),
+                    (
+                        "Run the test suite",
+                        chimaera_agent::model::PlanStatus::InProgress,
+                    ),
+                    ("Write the report", chimaera_agent::model::PlanStatus::Todo),
+                    ("Open the PR", chimaera_agent::model::PlanStatus::Todo),
+                ]
+                .into_iter()
+                .map(|(text, status)| chimaera_agent::PlanStep {
+                    text: text.to_string(),
+                    status,
+                })
+                .collect(),
             }),
             open_items: if rich {
                 vec![chimaera_agent::model::OpenItem {

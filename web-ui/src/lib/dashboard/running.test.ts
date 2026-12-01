@@ -1,6 +1,25 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "../workspace/sessions";
-import { cardFooter, cardSteps, foldLabel, foldRunning, jobTimeLeft, planLabel, runningAgents, runningJobs, runningPhrase, terminalsLine, useCards } from "./running";
+import { isBusy } from "../workspace/sessions";
+import {
+  ActivityClock,
+  WORKING_GRACE_MS,
+  byActivity,
+  cardFooter,
+  cardSteps,
+  foldLabel,
+  foldRunning,
+  jobTimeLeft,
+  lastTimelineActivity,
+  planLabel,
+  planStepRows,
+  runningAgents,
+  runningJobs,
+  runningPhrase,
+  stepsBeyond,
+  terminalsLine,
+  useCards,
+} from "./running";
 
 function s(over: Partial<Session>): Session {
   return {
@@ -40,11 +59,114 @@ describe("runningAgents", () => {
 });
 
 describe("useCards", () => {
-  it("follows the density setting", () => {
-    expect(useCards(3, "auto")).toBe(true);
-    expect(useCards(4, "auto")).toBe(false);
-    expect(useCards(8, "comfortable")).toBe(true);
-    expect(useCards(1, "compact")).toBe(false);
+  it("draws cards only when asked; rows unfold otherwise", () => {
+    expect(useCards("auto")).toBe(false);
+    expect(useCards("comfortable")).toBe(true);
+    expect(useCards("compact")).toBe(false);
+  });
+});
+
+describe("byActivity", () => {
+  const idle = (id: string, created: number) => s({ id, created_at: created, agent_state: "finished" });
+  const working = (id: string, created: number) => s({ id, created_at: created, agent_state: "running" });
+  const none = () => undefined;
+
+  it("puts working agents first, then whoever did something latest", () => {
+    const agents = [idle("a", 1), working("b", 2), idle("c", 3), idle("d", 4)];
+    // c finished a turn at 50 s, a at 90 s; d did nothing since it started.
+    const timeline = new Map([
+      ["a", 90_000],
+      ["c", 50_000],
+    ]);
+    expect(byActivity(agents, isBusy, none, timeline).map((x) => x.id)).toEqual(["b", "a", "c", "d"]);
+  });
+
+  it("keeps working agents in the order they started, whatever they did since", () => {
+    const agents = [working("a", 1), working("b", 2), idle("c", 3)];
+    // b sent a message a moment ago; it keeps its place behind a.
+    const timeline = new Map([["b", 99_000]]);
+    expect(byActivity(agents, isBusy, none, timeline).map((x) => x.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("counts a stop as working for a short grace, so a flicker never moves a row", () => {
+    const clock = new ActivityClock();
+    const tui = (active: boolean) => s({ id: "t", created_at: 1, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    clock.observe([tui(true)], isBusy, 1_000);
+    clock.observe([tui(false)], isBusy, 2_000);
+    expect(clock.working(tui(false), isBusy, 2_000 + WORKING_GRACE_MS - 1)).toBe(true);
+    expect(clock.working(tui(false), isBusy, 2_000 + WORKING_GRACE_MS)).toBe(false);
+    clock.observe([tui(true)], isBusy, 3_000);
+    expect(clock.working(tui(true), isBusy, 99_999)).toBe(true);
+  });
+
+  it("names when a grace ends, so the order re-derives then", () => {
+    const clock = new ActivityClock();
+    const a = (active: boolean) => s({ id: "a", created_at: 1, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    const b = (active: boolean) => s({ id: "b", created_at: 2, agent_state: null, ui: "term", agent_kind: "codex", output_active: active });
+    expect(clock.graceEndAfter(0)).toBeNull();
+    clock.observe([a(true), b(true)], isBusy, 1_000);
+    clock.observe([a(false), b(true)], isBusy, 2_000);
+    clock.observe([a(false), b(false)], isBusy, 5_000);
+    expect(clock.graceEndAfter(5_000)).toBe(2_000 + WORKING_GRACE_MS);
+    // An ordering taken after a's grace ended waits on b's only.
+    expect(clock.graceEndAfter(2_000 + WORKING_GRACE_MS)).toBe(5_000 + WORKING_GRACE_MS);
+    expect(clock.graceEndAfter(5_000 + WORKING_GRACE_MS)).toBeNull();
+    // Working again: no grace pending for it.
+    clock.observe([a(true), b(true)], isBusy, 6_000);
+    expect(clock.graceEndAfter(6_000)).toBeNull();
+  });
+
+  it("falls back to creation order, newest first, with nothing else to go on", () => {
+    const agents = [idle("a", 1), idle("b", 2), idle("c", 2)];
+    expect(byActivity(agents, isBusy, none, new Map()).map((x) => x.id)).toEqual(["b", "c", "a"]);
+  });
+
+  it("ranks by what the page saw before the Timeline catches up", () => {
+    const clock = new ActivityClock();
+    const before = [working("a", 1), idle("b", 2)];
+    clock.observe(before, isBusy, 1_000);
+    // a stops at 5 s; its episode has not landed yet, b's older one has.
+    const after = [idle("a", 1), idle("b", 2)];
+    clock.observe(after, isBusy, 5_000);
+    expect(clock.seen("a")).toBe(5_000);
+    expect(clock.seen("b")).toBeUndefined();
+    const timeline = new Map([["b", 4_000]]);
+    expect(byActivity(after, isBusy, (id) => clock.seen(id), timeline).map((x) => x.id)).toEqual(["a", "b"]);
+    // A session gone from the roster is forgotten.
+    clock.observe([idle("b", 2)], isBusy, 6_000);
+    expect(clock.seen("a")).toBeUndefined();
+  });
+
+  it("reads each session's newest Timeline stamp", () => {
+    const m = lastTimelineActivity([
+      { sid: "a", ts: 5 },
+      { sid: "a", ts: 9 },
+      { ts: 100 },
+      { sid: "b", ts: 3 },
+    ]);
+    expect([...m.entries()]).toEqual([
+      ["a", 9],
+      ["b", 3],
+    ]);
+  });
+});
+
+describe("planStepRows", () => {
+  it("reads the wire's steps tolerantly", () => {
+    const plan = {
+      done: 1,
+      total: 20,
+      steps: [{ text: "Read", status: "done" }, { text: "Fit", status: "in_progress" }, { text: "Plot", status: "blocked" }, { text: "" }, null, { status: "done" }],
+    };
+    expect(planStepRows(plan)).toEqual([
+      { text: "Read", status: "done" },
+      { text: "Fit", status: "in_progress" },
+      { text: "Plot", status: "todo" },
+    ]);
+    expect(stepsBeyond(plan, 3)).toBe(17);
+    expect(planStepRows({ done: 0, total: 2 })).toEqual([]);
+    expect(planStepRows({ done: 0, total: 2, steps: "x" })).toEqual([]);
+    expect(planStepRows(null)).toEqual([]);
   });
 });
 

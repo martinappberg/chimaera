@@ -56,7 +56,7 @@ are also checked on `--bg`, `--rail-bg` and `--row-active` (`--muted` on
 `--row-active`: 4.0:1).
 
 **Observed.** There are no spacing tokens. Density is one setting,
-`dashboard.cardDensity`, read only by `lib/dashboard/DashboardView.svelte`.
+`dashboard.cardDensity`, read only by `lib/dashboard/RunningSection.svelte`.
 Narrow layouts use container queries in Settings (for example
 `@container settings` in `lib/settings/SettingsView.svelte`) and per-component media queries.
 

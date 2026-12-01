@@ -4728,8 +4728,9 @@ mod tests {
     }
 
     /// Codex elicits every MCP call; the driver answers the prompt-free
-    /// tools (`mcp::ALWAYS_ALLOWED_TOOLS`: notify, the read-only document
-    /// tools, open_browser, update_plan, open_items) for every session.
+    /// tools (`mcp::ALWAYS_ALLOWED_TOOLS`: notify, highlight_result, the
+    /// read-only document tools, open_browser, update_plan, open_items) for
+    /// every session.
     #[test]
     fn chat_consent_pre_approves_the_prompt_free_tools_for_every_session() {
         use crate::workspaces::MastermindMode;
@@ -4739,6 +4740,7 @@ mod tests {
             worker.tools,
             Some(vec![
                 "notify".to_string(),
+                "highlight_result".to_string(),
                 "document_guide".to_string(),
                 "check_document".to_string(),
                 "open_browser".to_string(),
