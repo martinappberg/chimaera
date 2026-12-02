@@ -171,8 +171,11 @@ async fn a_busy_guest_leaves_the_callers_thread_free() {
     let ((is_err, text), (ticks, worst)) = tokio::join!(looping, pacing);
     assert!(is_err && text.contains("budget"), "{text}");
     // Sharing the thread, the timer would wake once a tick: about 6 times.
+    // Windows' timer runs at about 15.6 ms, so a 5 ms sleep takes that long
+    // and 600 ms holds at most ~38 ticks there; 15 still tells the two apart.
+    let floor = if cfg!(windows) { 15 } else { 30 };
     assert!(
-        ticks >= 30,
+        ticks >= floor,
         "{ticks} ticks in 600 ms, the worst gap {worst:?}"
     );
     state.sessions.kill(&sid).ok();
