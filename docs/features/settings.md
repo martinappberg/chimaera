@@ -30,7 +30,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   cache within two seconds (one off-reactor poll), `GET /settings` and a new window's first
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
-  `git.path`, `agents.*.path`, `agents.communication.*`, `notifications.*`,
+  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `mastermind.enabled`, `notifications.*`,
   `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
@@ -56,17 +56,17 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   settings; Activity reads session records. Documents offers opt-in writes of the documents dialect into the workspace's `AGENTS.md` or a
   Claude Code skill over `/api/v1/agent-docs`
   ([agents.md](agents.md#documents-the-portable-dialect-check_document-and-the-issues-chip)).
-- **Interface typography applies app-wide.** `appearance.interfaceFontSize` (13.5 px by default;
-  11.5/12.5/13.5/15.5 px for xs/sm/md/lg)
+- **Interface typography applies app-wide.** `appearance.interfaceFontSize` (14 px by default;
+  12/13/14/16 px for xs/sm/md/lg)
   rebuilds the shared `--text-xs`/`--text-sm`/`--text-md`/`--text-lg` scale live, so the rail,
   file tree, pane tabs, dashboard, settings, dialogs, Git, and preview chrome move together.
   `appearance.interfaceFontFamily` supplies the shared UI font stack. Small chrome uses those
   tokens rather than fixed rem/px sizes.
-- **Content surfaces stay independently legible.** Chat defaults to a 14 px base at line height
+- **Content surfaces stay independently legible.** Chat defaults to a 14.5 px base at line height
   1.6 and overrides the shared scale within each `ChatView` (panes, the subagent read-only view,
-  and the dashboard's embedded Mastermind) and exposes font size/family and line height. Terminal
+  and the Mastermind panel) and exposes font size/family and line height. Terminal
   keeps its xterm-specific font controls. Editor typography
-  covers code, diffs, and the JSON editor; rendered Markdown defaults to the same 14 px as Chat, so
+  covers code, diffs, and the JSON editor; rendered Markdown defaults to 14 px (half a pixel under Chat's 14.5), so
   an agent's reply and the document it wrote read alike,
   but has its own font-size and line-height settings rather than borrowing `terminal.fontSize`.
   CodeMirror views reconfigure while mounted. Word Wrap (`editor.wordWrap`, on by default) applies
@@ -76,7 +76,11 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   rendered Markdown column (plus its padding) on every chat surface; a narrower pane still fits its
   space. It used to cap a 48em column, so any value above 48em did nothing.
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
-  `dashboard.cardDensity` selects automatic, comfortable, or compact agent cards. Mastermind's
+  `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
+  one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
+  ([chat-mode.md](chat-mode.md#open-items)) and `mastermind.enabled` (default off) turns the
+  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); both are daemon-read, and
+  `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 

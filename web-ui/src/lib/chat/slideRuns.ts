@@ -115,8 +115,9 @@ const OPENING_MAX = 2048;
 /**
  * Whether `text` (trimmed) is the start of an image that more characters
  * could still complete: `!`, `![cap`, `![a [b] c`, `![cap](deck(1).pp`,
- * `![cap](<my deck.pptx`, `![cap](deck.pptx "ti`, `![cap][re`. One pass,
- * counting brackets; text that has already closed as something else is not.
+ * `![cap](<my deck.pptx`, `![cap](my deck.pp`, `![cap](deck.pptx "ti`,
+ * `![cap][re`. One pass, counting brackets; text that has already closed as
+ * something else is not.
  */
 export function mayBeImageOpening(text: string): boolean {
   if (text.length === 0 || text.length > OPENING_MAX || text[0] !== "!") return false;
@@ -136,23 +137,31 @@ export function mayBeImageOpening(text: string): boolean {
   if (text[i] === "[") return !text.slice(i + 1).includes("]");
   if (text[i] !== "(") return false;
   i += 1;
-  // The destination: `<…>`, or a run without spaces whose parentheses pair.
+  // The destination: `<…>`, or a run whose parentheses pair. The chat
+  // also reads a path with spaces (`spacedLinks.ts`), so a space only ends
+  // it where a title follows; a line break always does.
   if (text[i] === "<") {
     const close = text.indexOf(">", i);
     if (close < 0) return !text.slice(i).includes("\n");
     i = close + 1;
   } else {
     let open = 0;
+    let spaced = false;
     for (; i < text.length; i++) {
       const c = text[i];
+      const afterSpace = text[i - 1] === " " || text[i - 1] === "\t";
       if (c === "\\") i += 1;
+      else if (c === "\n") break;
+      else if ((c === '"' || c === "'") && afterSpace) break; // a title (`my file's.png` is a name)
       else if (c === "(") open += 1;
       else if (c === ")") {
         if (open === 0) return false; // closed: it would be an image, not text
         open -= 1;
-      } else if (c === " " || c === "\t" || c === "\n") break;
+      } else if (c === " " || c === "\t") spaced = true;
     }
     if (i >= text.length) return true;
+    // A path with spaces never crosses a line.
+    if (spaced && text[i] === "\n") return false;
   }
   // After the destination: nothing yet, or a title being written.
   const rest = text.slice(i).trimStart();
@@ -160,7 +169,10 @@ export function mayBeImageOpening(text: string): boolean {
   const quote = rest[0];
   if (quote !== '"' && quote !== "'" && quote !== "(") return false;
   const end = rest.indexOf(quote === "(" ? ")" : quote, 1);
-  return end < 0 || end === rest.length - 1;
+  if (end < 0 || end === rest.length - 1) return true;
+  // A `'` can sit inside a name the chat reads with spaces
+  // (`my deck 'final'.pptx`, spacedLinks.ts): more of it may follow.
+  return quote === "'" && !/[)\n]/.test(rest.slice(end + 1));
 }
 
 /** Text on a line of its own that may yet turn out to be the start of

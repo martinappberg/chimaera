@@ -82,6 +82,21 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   live nowhere, yet its journal is what it replays and resumes from. After that the budget evicts
   history oldest-first but never a live session's journal — an idle resurrected chat is routinely the
   oldest file in the dir.
+- **A retired Mastermind waits.** While `mastermind.enabled` is off, restore does not respawn a
+  workspace's bound Mastermind chat: the ledger keeps its entry dormant (`ledger.rs` `park`), every
+  ledger write carries it, and its journal stays out of the prune (`dormant_ids`). Switching the
+  setting off stops a live bound Mastermind the same way, without retiring it to Recents or
+  unbinding it (`take_parking` in the chat exit path; a stop clears the parking marks); switching
+  it on respawns each dormant entry that is still bound, and the entry leaves the dormant list only
+  once its session is back (`mastermind_switched`). Switches and a restore's respawn of a bound
+  Mastermind are serialized under one lock (`SWITCHING`), each acting on the setting as it reads
+  then, and after every such respawn the setting is checked again, so a switch during boot or
+  during a spawn ends in the state the setting asks for. While the setting is off,
+  `PUT /workspaces/{id}/mastermind` answers 409 and `DELETE` still works. A dormant entry whose
+  binding no longer names it — unbound by `DELETE`, re-bound by a `PUT` whose successor is
+  confirmed bound, or its workspace removed — is dropped (`forget_unbound_dormant`, also on every
+  ledger write); while a `PUT` is still spawning its successor (it may roll back) the entry is kept.
+  So it never respawns as an ordinary chat. See [dashboard.md](dashboard.md#the-mastermind-panel).
 - **A stop during restore loses nothing.** Restore is sequential, and the boot entries it has not
   settled (respawned, retired or dropped) stay *pending*. A stop that lands meanwhile ends restore at
   the next entry (`resurrect_chat` and the PTY respawn also check `stopping` before they spawn, and no

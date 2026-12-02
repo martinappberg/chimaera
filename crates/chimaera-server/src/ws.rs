@@ -213,6 +213,10 @@ enum ClientMessage {
         /// (`plugins::web_calls`).
         #[serde(default)]
         web_views: Vec<crate::agent_browser::channel::HelloWebView>,
+        /// Additive: the port this window reaches the daemon on, when its
+        /// pane views take app origins (`proxy::app_origin`).
+        #[serde(default)]
+        app_port: Option<u16>,
     },
     /// `/ws/events` only: the answer to a `browser_request` with this `rid`.
     BrowserReply {
@@ -1537,6 +1541,7 @@ async fn events_client_text(
             tabs,
             pages,
             web_views,
+            app_port,
         }) => state.browsers.channel.hello(
             socket_id,
             Hello {
@@ -1548,6 +1553,7 @@ async fn events_client_text(
                 tabs,
                 pages,
                 web_views,
+                app_port: app_port.filter(|p| *p != 0),
             },
         ),
         Ok(ClientMessage::BrowserReply {
@@ -1990,9 +1996,11 @@ mod tests {
                 tabs,
                 pages,
                 web_views,
+                app_port,
             } => {
                 assert!(app_engine && visible && !focused);
                 assert!(web_views.is_empty(), "older windows send no web views");
+                assert_eq!(app_port, None, "older windows send no app port");
                 assert_eq!((width, height), (1440, 900));
                 assert_eq!(tabs, vec!["a".to_string(), "b".to_string()]);
                 assert!(pages.is_empty(), "older windows send no pages");
@@ -2010,6 +2018,12 @@ mod tests {
                     url: "http://localhost:8888/lab".into(),
                 }]
             ),
+            _ => panic!("not a hello"),
+        }
+        match parse(
+            r#"{"type":"browser_hello","app_engine":true,"visible":true,"focused":true,"width":1,"height":1,"tabs":[],"app_port":61374}"#,
+        ) {
+            ClientMessage::BrowserHello { app_port, .. } => assert_eq!(app_port, Some(61374)),
             _ => panic!("not a hello"),
         }
         match parse(r#"{"type":"browser_reply","rid":7,"ok":true,"result":{"value":42}}"#) {

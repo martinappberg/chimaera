@@ -448,10 +448,62 @@
           "label": "Check the deploy"
         },
         "now_line": null,
+        "open_items": [
+          {
+            "because": "It keeps the rare populations apart and runs on CPU in minutes.",
+            "id": "batch-correction",
+            "options": [
+              {
+                "name": "scVI",
+                "note": "Mixes better, but needs a GPU job of about two hours."
+              },
+              {
+                "name": "ComBat",
+                "note": "Fast, but flattens real differences between conditions."
+              },
+              {
+                "name": "Leave uncorrected"
+              }
+            ],
+            "pick": "Harmony",
+            "question": "Which batch correction?",
+            "raised_ms": 1700000000000,
+            "updated_ms": 1700000300000,
+            "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors."
+          }
+        ],
         "output_active": null,
         "pending_permission": true,
         "phase": "unknown",
         "pid": null,
+        "plan": {
+          "current": "Run the test suite",
+          "done": 2,
+          "next": "Write the report",
+          "steps": [
+            {
+              "status": "done",
+              "text": "Read the failing tests"
+            },
+            {
+              "status": "done",
+              "text": "Fix the parser"
+            },
+            {
+              "status": "in_progress",
+              "text": "Run the test suite"
+            },
+            {
+              "status": "todo",
+              "text": "Write the report"
+            },
+            {
+              "status": "todo",
+              "text": "Open the PR"
+            }
+          ],
+          "total": 5
+        },
         "remote_control_url": "https://claude.ai/code/session_01X",
         "renamed": false,
         "rows": 0,
@@ -496,10 +548,12 @@
         "name": "claude",
         "next_wake": null,
         "now_line": null,
+        "open_items": null,
         "output_active": null,
         "pending_permission": false,
         "phase": "unknown",
         "pid": null,
+        "plan": null,
         "remote_control_url": null,
         "renamed": false,
         "rows": 0,
@@ -552,10 +606,12 @@
         "name": "claude",
         "next_wake": null,
         "now_line": null,
+        "open_items": null,
         "output_active": null,
         "pending_permission": false,
         "phase": "unknown",
         "pid": null,
+        "plan": null,
         "remote_control_url": null,
         "renamed": true,
         "rows": 0,
@@ -600,10 +656,12 @@
         "name": "claude",
         "next_wake": null,
         "now_line": null,
+        "open_items": null,
         "output_active": null,
         "pending_permission": false,
         "phase": "unknown",
         "pid": null,
+        "plan": null,
         "remote_control_url": null,
         "renamed": false,
         "rows": 0,

@@ -3,8 +3,8 @@
 //! the initialize instructions (plain and supervised), the generated claude
 //! `--settings`, the codex chat argv — is compared byte-for-byte against
 //! fixtures. Agent communication (on by default) adds exactly its four
-//! tools and paragraph; switched off, the view is byte-for-byte the one
-//! captured before it existed (`*_off`). Only a workspace with a plugin
+//! tools and paragraph; switched off, the view is the same without them
+//! (`*_off`). Only a workspace with a plugin
 //! switched on may differ further, and only by exactly what that plugin's
 //! card says it adds.
 //!
@@ -37,6 +37,46 @@
 //! pages in an answer: `#inline`, the `--ch-*` theme variables, a chart
 //! library's own light or dark theme, and `chimaera.send` / `draft`. Only
 //! `codex_argv.json` changes.
+//! Re-blessed 2026-11-29 (dashboard redesign): the Mastermind is off unless
+//! `mastermind.enabled`, and a worker is told of one only where its
+//! workspace has an enabled, bound Mastermind — the comms paragraph's
+//! `"mastermind"` addressee and the comms tool descriptions follow that, so
+//! the supervised view has its own `supervised_tools.json`; the settings
+//! pre-allow `open_items`. `worker_tools.json`, `supervised_tools.json`,
+//! `worker_instructions.txt` and `worker_settings.json` change.
+//! Re-blessed 2026-11-30: chimaera's own instructions say only what no tool
+//! description can (what `@term:NAME` means, that an agent cannot link a
+//! terminal itself, page content as data, the documents conventions); how
+//! to use a linked shell moved into `run_in_terminal`'s description, and
+//! `browser_show`'s says to prefer it to `open_browser` once the agent used
+//! its own page. Every instruction file and every tool file changes, the
+//! `_off` view too; the settings and the codex argv do not.
+//! Re-blessed again 2026-11-30 after review: Claude Code loads a tool's
+//! description only for the tool it picked, so the opening keeps the rules
+//! needed before a pick (work needing a linked shell's environment runs
+//! there), `open_browser`'s description points to `browser_show`,
+//! `check_document`'s and the documents paragraph name documents written
+//! for a person to read, and the comms paragraph keeps only the session id,
+//! the authority rule, the harness disambiguation and `@agent:` (its
+//! how-to moved into `message_agent`'s description) and now comes before
+//! the documents paragraph. Every instruction and tool file changes.
+//! Re-blessed 2026-11-30 (the maintainer's call): another agent's message
+//! is coordination within the user's own workspace, to act on unless it is
+//! destructive or far from the agent's work, never to refuse; only the
+//! comms paragraph of both instruction files changes.
+//! Re-blessed 2026-11-30: `SessionStart` is a command hook (matcher
+//! `startup|resume|compact|clear`) running the session's generated `-hook.sh`,
+//! since Claude Code never runs an `http` SessionStart hook (PROTOCOL.md
+//! Pass 69). Only `worker_settings.json` changes.
+//! Re-blessed 2026-11-30 (dashboard calibration): the documents paragraph
+//! ends by saying a result embedded in a reply also shows on the workspace
+//! dashboard, whose Outputs grid now tiles only embedded files; every
+//! session is offered `highlight_result` (pre-allowed), which may put one
+//! result at the head of that grid. The three instruction files, the tool
+//! files and `worker_settings.json` change.
+//! Re-blessed 2026-11-30: the documents paragraph asks for spaces in a link's
+//! path as `%20` (CommonMark reads no link around a raw space). The three
+//! instruction files change; the tools and settings do not.
 
 use super::support::*;
 use crate::{lock, AppState};
@@ -85,7 +125,10 @@ async fn set_comms(state: &Arc<AppState>, on: bool) {
         state,
         Method::PUT,
         "/api/v1/settings",
-        Some(serde_json::json!({"agents.communication.enabled": on})),
+        Some(serde_json::json!({
+            "agents.communication.enabled": on,
+            "mastermind.enabled": true,
+        })),
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
@@ -94,6 +137,8 @@ async fn set_comms(state: &Arc<AppState>, on: bool) {
 #[tokio::test]
 async fn worker_mcp_view_is_unchanged() {
     let state = test_state();
+    // The supervised view below needs the Mastermind on (default off).
+    set_comms(&state, true).await;
     let ws = make_workspace(&state, "agent-view").await;
     let worker = inject_agent(&state, "wk");
     lock(&state.session_workspaces).insert(worker.clone(), ws.clone());
@@ -106,7 +151,7 @@ async fn worker_mcp_view_is_unchanged() {
     check("worker_instructions.txt", &instructions_of(&init, &worker));
 
     // Supervised: the same worker once its workspace has a Mastermind —
-    // the same tools, one more clause in the paragraph.
+    // the same tools, whose descriptions (and the paragraph) now name it.
     let mm = inject_agent(&state, "mmk");
     lock(&state.session_workspaces).insert(mm.clone(), ws.clone());
     lock(&state.workspaces)
@@ -120,7 +165,7 @@ async fn worker_mcp_view_is_unchanged() {
         )
         .unwrap();
     check(
-        "worker_tools.json",
+        "supervised_tools.json",
         &pretty(&rpc(&state, &worker, "wk", "tools/list").await),
     );
     let init = rpc(&state, &worker, "wk", "initialize").await;
@@ -136,7 +181,7 @@ async fn worker_mcp_view_is_unchanged() {
         .set_plugin_on(&ws, "mycelium", true)
         .unwrap();
     check(
-        "worker_tools.json",
+        "supervised_tools.json",
         &pretty(&rpc(&state, &worker, "wk", "tools/list").await),
     );
 

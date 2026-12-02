@@ -148,6 +148,32 @@ async fn hook_and_session_ended_reach_a_plugin_that_declared_them() {
     })
     .await;
 
+    // SessionStart reaches it at a start, never after a compaction or a
+    // clear: the event names the hook, not its source, so the plugin would
+    // repeat its line after each one.
+    let start = |source: &'static str| {
+        let (state, sid) = (state.clone(), sid.clone());
+        async move {
+            let (status, answer) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{sid}?key=kh"),
+                Some(json!({"hook_event_name": "SessionStart", "source": source})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    assert!(start("startup")
+        .await
+        .contains("test-platform heard SessionStart"));
+    assert_eq!(start("compact").await, "");
+    assert_eq!(start("clear").await, "");
+
     crate::plugins::runtime::session_ended(&state, &sid);
     let ended = format!("ended {sid}");
     events_until(&state, &ws, |e| e.contains(&ended)).await;

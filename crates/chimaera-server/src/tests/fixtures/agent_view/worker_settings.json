@@ -48,11 +48,12 @@
       {
         "hooks": [
           {
+            "command": "'<RUNTIME>/agents/s-agentview-hook.sh'",
             "timeout": 10,
-            "type": "http",
-            "url": "http://127.0.0.1:4242/api/v1/agent-events/s-agentview?key=KEY"
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "startup|resume|compact|clear"
       }
     ],
     "Stop": [
@@ -114,10 +115,12 @@
   "permissions": {
     "allow": [
       "mcp__chimaera__notify",
+      "mcp__chimaera__highlight_result",
       "mcp__chimaera__document_guide",
       "mcp__chimaera__check_document",
       "mcp__chimaera__open_browser",
       "mcp__chimaera__update_plan",
+      "mcp__chimaera__open_items",
       "mcp__chimaera__browser_snapshot",
       "mcp__chimaera__browser_screenshot",
       "mcp__chimaera__browser_inspect",

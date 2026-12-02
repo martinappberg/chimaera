@@ -15,6 +15,10 @@ import { writable } from "svelte/store";
 export interface Draft {
   text: string;
   images: ImageAttachment[];
+  /** The reply tags the text holds as short forms, each with the whole text
+   *  it stands for (`replyTags.ts`): saved beside the text, so a reloaded
+   *  draft reads exactly as it was left. */
+  tags?: { short: string; whole: string }[];
 }
 
 const drafts = new Map<string, Draft>();
@@ -25,6 +29,11 @@ const drafts = new Map<string, Draft>();
 export const volatileChatDrafts = writable<Set<string>>(new Set());
 
 const STORAGE_PREFIX = "chimaera.chatDraft.";
+/** The tag pairs of a stored draft, beside its text (never counted as a
+ *  draft of their own). */
+const TAGS_PREFIX = "chimaera.chatDraftTags.";
+/** A draft's tags, at most: a handful of open items and quotes. */
+const MAX_TAGS = 16;
 /** Per-draft sessionStorage cap: a paste larger than this survives tab
  *  switches (in-memory) but not a reload — bounded footprint over lost data. */
 const MAX_STORED_TEXT = 64 * 1024;
@@ -45,14 +54,18 @@ function storedKeys(): string[] {
   return keys;
 }
 
+/** The store's current set, mirrored: every keystroke saves, and handing a
+ *  store back even the same Set notifies every subscriber (App, each tab
+ *  strip), so an unchanged answer never reaches it. */
+let volatileNow = new Set<string>();
+volatileChatDrafts.subscribe((current) => (volatileNow = current));
+
 function setVolatile(sessionId: string, volatile: boolean): void {
-  volatileChatDrafts.update((current) => {
-    if (volatile === current.has(sessionId)) return current;
-    const next = new Set(current);
-    if (volatile) next.add(sessionId);
-    else next.delete(sessionId);
-    return next;
-  });
+  if (volatile === volatileNow.has(sessionId)) return;
+  const next = new Set(volatileNow);
+  if (volatile) next.add(sessionId);
+  else next.delete(sessionId);
+  volatileChatDrafts.set(next);
 }
 
 function storeText(sessionId: string, text: string): boolean {
@@ -70,13 +83,17 @@ function storeText(sessionId: string, text: string): boolean {
       sessionStorage.removeItem(key);
       return false;
     }
-    const keys = storedKeys();
+    // A draft already stored keeps its slot: only a new one counts the keys.
+    const keys = sessionStorage.getItem(key) === null ? storedKeys() : [];
     if (keys.length >= MAX_STORED_KEYS && !keys.includes(key)) {
       // Over budget: sessionStorage keeps no age order, so shed arbitrary
       // other drafts — the active one is the one that matters.
       for (const k of keys.filter((k2) => k2 !== key).slice(0, keys.length - MAX_STORED_KEYS + 1)) {
         sessionStorage.removeItem(k);
         const evictedSession = k.slice(STORAGE_PREFIX.length);
+        // Its tag pairs go with it: tag keys exist only beside a stored text,
+        // so the text keys' bound holds them too.
+        sessionStorage.removeItem(TAGS_PREFIX + evictedSession);
         // A loaded draft still exists across chat switches but no longer
         // survives navigation after the bounded persistence layer sheds it.
         if (drafts.has(evictedSession)) setVolatile(evictedSession, true);
@@ -91,13 +108,38 @@ function storeText(sessionId: string, text: string): boolean {
   }
 }
 
+function storeTags(sessionId: string, tags: { short: string; whole: string }[]): void {
+  try {
+    const key = TAGS_PREFIX + sessionId;
+    const value = tags.length === 0 ? null : JSON.stringify(tags.slice(0, MAX_TAGS));
+    // Saved per keystroke, the pairs rarely change: write only when they do.
+    if (sessionStorage.getItem(key) === value) return;
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch {
+    // A tag whose pair is lost reads as the text it shows; nothing else.
+  }
+}
+
+function storedTags(sessionId: string): { short: string; whole: string }[] {
+  try {
+    const raw: unknown = JSON.parse(sessionStorage.getItem(TAGS_PREFIX + sessionId) ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((t): t is { short: string; whole: string } => typeof t?.short === "string" && typeof t?.whole === "string")
+      .slice(0, MAX_TAGS);
+  } catch {
+    return [];
+  }
+}
+
 /** The saved draft for a session (a reload falls back to the stored text). */
 export function loadDraft(sessionId: string): Draft {
   const hit = drafts.get(sessionId);
   if (hit !== undefined) return hit;
   try {
     const text = sessionStorage.getItem(STORAGE_PREFIX + sessionId);
-    if (text !== null && text.length > 0) return { text, images: [] };
+    if (text !== null && text.length > 0) return { text, images: [], tags: storedTags(sessionId) };
   } catch {
     // storage disabled — nothing persisted
   }
@@ -106,12 +148,17 @@ export function loadDraft(sessionId: string): Draft {
 
 /** Write-through on every draft change; an empty draft clears both layers
  *  (so a successful send leaves nothing behind). */
-export function saveDraft(sessionId: string, text: string, images: ImageAttachment[]) {
+export function saveDraft(
+  sessionId: string,
+  text: string,
+  images: ImageAttachment[],
+  tags: { short: string; whole: string }[] = [],
+) {
   if (text.length === 0 && images.length === 0) {
     drafts.delete(sessionId);
     setVolatile(sessionId, false);
   } else {
-    drafts.set(sessionId, { text, images });
+    drafts.set(sessionId, tags.length > 0 ? { text, images, tags } : { text, images });
     // Over budget: Map keeps insertion order, so shed the oldest OTHER draft
     // (the active session is the one that matters). Add-one-evict-one keeps
     // the map bounded at MAX_MEMORY_DRAFTS.
@@ -126,5 +173,8 @@ export function saveDraft(sessionId: string, text: string, images: ImageAttachme
     }
   }
   const textStored = storeText(sessionId, text);
+  // Tags only beside a text that was stored: a pair without its draft is
+  // an orphan key.
+  storeTags(sessionId, textStored && text.length > 0 ? tags : []);
   setVolatile(sessionId, images.length > 0 || !textStored);
 }

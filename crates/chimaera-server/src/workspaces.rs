@@ -666,18 +666,52 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// The daemon setting that turns the Mastermind on (default OFF, the
+/// maintainer's call 2026-11-29: retired, not deleted).
+pub(crate) const MASTERMIND_ENABLED_KEY: &str = "mastermind.enabled";
+
+/// Whether the Mastermind is on. Reads the CACHED settings map: it runs on
+/// MCP and comms hot paths.
+pub(crate) fn mastermind_enabled(state: &crate::AppState) -> bool {
+    mastermind_in(crate::lock(&state.settings).map_cached())
+}
+
+/// [`mastermind_enabled`] of a settings map (the settings paths compare the
+/// map before and after a change, `ledger::mastermind_switched`).
+pub(crate) fn mastermind_in(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.get(MASTERMIND_ENABLED_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The workspace's Mastermind as agents see it: its binding while
+/// `mastermind.enabled` is on, none while it is off. The ONE predicate every
+/// agent-facing use goes through (the MCP tier and instructions, agent
+/// communication's addressing, delivery and wakes, a spawn's role and
+/// permissions). The binding on disk, the routes, the wire fields and the
+/// roster filters read `Workspace::mastermind` directly and never change
+/// with the setting, so turning it on restores the Mastermind whole.
+pub(crate) fn agent_mastermind(
+    state: &crate::AppState,
+    workspace: &Workspace,
+) -> Option<MastermindCfg> {
+    workspace
+        .mastermind
+        .clone()
+        .filter(|_| mastermind_enabled(state))
+}
+
 /// `session_id`'s Mastermind mode when it is `workspace_id`'s bound
-/// Mastermind (`None` otherwise). The one binding lookup every respawn path
-/// shares — the mode (not just the flag) because the codex spawn carries it
-/// in argv.
+/// Mastermind and the Mastermind is on (`None` otherwise). The one binding
+/// lookup every respawn path shares — the mode (not just the flag) because
+/// the codex spawn carries it in argv.
 pub(crate) fn workspace_mastermind_mode(
     state: &crate::AppState,
     workspace_id: &str,
     session_id: &str,
 ) -> Option<MastermindMode> {
-    crate::lock(&state.workspaces)
-        .get(workspace_id)
-        .and_then(|w| w.mastermind)
+    let workspace = crate::lock(&state.workspaces).get(workspace_id)?;
+    agent_mastermind(state, &workspace)
         .filter(|m| m.session_id == session_id)
         .map(|m| m.mode)
 }

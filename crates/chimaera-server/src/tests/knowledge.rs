@@ -485,6 +485,7 @@ fn draft(start_ts: u64, end_ts: u64) -> crate::episodes::Draft {
         prompt: Some("record what you found".into()),
         text: "Recorded it.".into(),
         files: Vec::new(),
+        outputs: Vec::new(),
         tools: 1,
         start_ts,
         end_ts,

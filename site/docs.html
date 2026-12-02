@@ -304,9 +304,8 @@
         </ul>
 
         <h2 id="dashboard">Dashboard &amp; coordination</h2>
-        <p>Open <strong>Dashboard</strong> in the rail (or press <kbd>⌘/Ctrl 0</kbd>) to see <strong>Needs you</strong>, <strong>Since you left</strong>, and the running agents. Answer supported chat permissions inline, or jump into a conversation for a question or review.</p>
+        <p>Open <strong>dashboard</strong> in the rail to see what the workspace already records. <strong>Open</strong> lists what waits on you: permission requests, questions, requests to wake an idle agent, and the choices agents left open for you. Answer a chat&rsquo;s permission request in place, or reply to an open choice from the page. <strong>In progress</strong> shows each running agent and what it is doing now, then any running Slurm jobs. <strong>Recent</strong> lists what finished lately, and <strong>Outputs</strong> shows the figures, reports and documents recent turns produced. With a knowledge extension on, <strong>To-dos</strong> lists the project&rsquo;s open to-dos. A section with nothing to show is left out. A workspace that opens with no tabs lands on the dashboard.</p>
         <p>Agents in the same workspace can see each other’s recent work and exchange messages. Settings → Agents controls communication and whether a message may wake an idle agent. A wake starts a provider turn.</p>
-        <p>Add a <strong>Mastermind</strong> when you want a coordinator. Ask it to brief you, read the workspace’s activity, or help direct work across agents. You choose its authority; the workspace’s attention controls keep decisions visible.</p>
 
         <h2 id="agents">Agents</h2>
         <p>Chimaera launches the agent’s own runtime in your workspace, using that host’s account, environment, project instructions, skills, and configured connections. A local workspace uses your local setup; an SSH workspace uses your setup on the remote host. The launcher detects installed agent CLIs and offers managed install and update flows from their official sources. Choose <strong>Sign in</strong> in the launcher or Settings → Agents, or type <code>/login</code> in chat to open the provider’s sign-in card.</p>
@@ -388,7 +387,7 @@
         </p>
 
         <h2 id="knowledge">History &amp; Knowledge</h2>
-        <p><strong>All sessions</strong> brings together past agent work, its transcript, timing, and recorded file changes. A project can have session history with or without Git. <strong>Timeline</strong> records agent activity, notable commands, messages, and other workspace events; the dashboard uses it for <strong>Since you left</strong>.</p>
+        <p><strong>All sessions</strong> brings together past agent work, its transcript, timing, and recorded file changes. A project can have session history with or without Git. <strong>Timeline</strong> records agent activity, notable commands, messages, and other workspace events; the dashboard’s <strong>Recent</strong> and <strong>Outputs</strong> sections read it.</p>
         <p><strong>Knowledge</strong> appears when an enabled extension provides it, such as Mycelium. It lets you search and browse recorded findings, decisions, conventions, to-dos, and handoffs, follow their source references, and open the underlying files. The provider reads project records; agents create and maintain those records through their own workflows.</p>
         <p>Open <strong>Extensions</strong>, install and enable a knowledge provider for the workspace, and follow its setup instructions. See <a href="https://github.com/martinappberg/chimaera/blob/main/docs/features/timeline-and-knowledge.md">Timeline and Knowledge</a> for the sources and views.</p>
 

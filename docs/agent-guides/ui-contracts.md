@@ -26,7 +26,7 @@ color values are only the no-JS fallback.
   active pane among several, the composer's field): a tint, not a frame.
 - Use the four type roles: `--text-xs` (section labels, badges), `--text-sm`
   (tabs, hints), `--text-md` (rows, names, buttons, inputs) and `--text-lg`
-  (body text). `lib/settings/store.svelte.ts:351-355` derives them from
+  (body text). `lib/settings/store.svelte.ts` (`applyAppearance`) derives them from
   `appearance.interfaceFontSize` (11–18 px, default 13.5). Do not hard-code a
   chrome font size. Chat, terminal and editor have their own size settings.
 - Use `--ui-font`, `--name-font`, `--file-font`, `--mono` and
@@ -56,11 +56,11 @@ are also checked on `--bg`, `--rail-bg` and `--row-active` (`--muted` on
 `--row-active`: 4.0:1).
 
 **Observed.** There are no spacing tokens. Density is one setting,
-`dashboard.cardDensity`, read only by `lib/dashboard/DashboardView.svelte:107`.
+`dashboard.cardDensity`, read only by `lib/dashboard/RunningSection.svelte`.
 Narrow layouts use container queries in Settings (for example
-`lib/settings/SettingsView.svelte:708`) and per-component media queries.
+`@container settings` in `lib/settings/SettingsView.svelte`) and per-component media queries.
 
-**Example** (`lib/shared/ui/Callout.svelte:27`):
+**Example** (`lib/shared/ui/Callout.svelte`, its `<style>`):
 
 ```css
 font-size: var(--text-sm);
@@ -88,7 +88,7 @@ font-size: var(--text-sm);
   show them. `lib/shared/nativeDialogs.test.ts` fails on a new call.
 - Mark a destructive action with `danger`: the `ConfirmDialog` prop or the
   `danger: true` field of a context-menu item
-  (`lib/workspace/FileTree.svelte:846`).
+  (the "Delete…" row items in `lib/workspace/FileTree.svelte`).
 - Keep a dialog open on failure. Pass the reason in `error`.
 - Give a toolbar popup an opener with `aria-haspopup`. `toolbarPopover` places
   the popup, moves focus into it, handles arrow keys, Home and End, and gives
@@ -102,10 +102,11 @@ font-size: var(--text-sm);
 
 **Observed.** `ConfirmDialog` has 9 uses in 6 files. Its focus starts on Cancel
 unless `enterConfirms` is set. `toolbarPopover` does not handle Escape. Its
-hosts pair it with `dismiss` (`lib/chat/ChatView.svelte:2895`,
-`lib/previews/DocIssues.svelte:152`).
+hosts pair it with `dismiss` (the root `use:dismiss` with `keepOpenWithin: ".menu-host"`
+in `lib/chat/ChatView.svelte` closes `ChatHeader`'s pickers;
+`lib/previews/DocIssues.svelte` wraps its own).
 
-**Example** (`App.svelte:5096-5102`):
+**Example** (`App.svelte`, the `$pendingDelete` dialog):
 
 ```svelte
 <ConfirmDialog
@@ -124,7 +125,7 @@ hosts pair it with `dismiss` (`lib/chat/ChatView.svelte:2895`,
 - `modalFocus` (`lib/shared/modalFocus.ts`): Tab containment, restoration to
   the opener on close, stacked modals by `priority`, and modals parked in an
   `inert` keep-alive layer. `modalOpen()` tells App that a modal owns the
-  keyboard, and App's chords stand down (`App.svelte:2144`).
+  keyboard, and App's chords stand down (`onKeydown` in `App.svelte`).
 - `focusOnMount` (`lib/shared/focusOnMount.ts`): initial focus, one microtask
   after mount, so `modalFocus` records the real opener.
 - `returnFocus` (`lib/shared/returnFocus.ts`): the restore half of `modalFocus`
@@ -147,7 +148,8 @@ hosts pair it with `dismiss` (`lib/chat/ChatView.svelte:2895`,
 3. Handle Escape in the component. `modalFocus` does not handle it. Call
    `e.stopPropagation()` so that an outer surface does not also close.
 4. If a button disables itself while it works, hold focus on the dialog, so
-   that Escape still reaches it (`lib/layout/CloseDirtyDialog.svelte:36-40`).
+   that Escape still reaches it (the `saving` `$effect` in
+   `lib/layout/CloseDirtyDialog.svelte`).
 5. Read chords through `matchAction`. Do not compare `e.key` with a modifier by
    hand for a rebindable action.
 
@@ -167,7 +169,7 @@ trapped, so App's chords and every other pane stay usable.
 3. While the dialog's action runs, ignore the cancel in `onDismiss`. `dismiss`
    still swallows the Escape.
 
-**Example** (`lib/layout/CloseDirtyDialog.svelte:68` and `:90`):
+**Example** (`lib/layout/CloseDirtyDialog.svelte`, the `.dialog` element and its save button):
 
 ```svelte
 use:modalFocus
@@ -181,20 +183,20 @@ use:modalFocus
 - `SlowLoad.svelte`: a `role="status"` line that shows only after 800 ms. Put
   it in an `{#await}` pending branch.
 - `lib/layout/Pane.svelte`: every pane surface renders inside a
-  `<svelte:boundary>` (`:671-676`). A render error shows `viewCrash` with
-  "try again" (the boundary `reset`) and "reload window". A failed lazy chunk
-  shows `loadFailure` with "retry" (`:340-346`).
+  `<svelte:boundary>` (in each `.layer`). A render error shows the `viewCrash`
+  snippet with "try again" (the boundary `reset`) and "reload window". A failed
+  lazy chunk shows the `loadFailure` snippet with "retry" and "reload window".
 - Settings writes: `lib/settings/settingsWriter.ts` `SavePhase`
   (`idle | pending | inflight | failed | rejected`). Settings shows an
   "unsaved" button only for `failed` or `rejected`; a press calls
-  `flushSettings()` (`lib/settings/SettingsView.svelte:255-260`).
+  `flushSettings()` (the `.unsaved` button in `lib/settings/SettingsView.svelte`).
 - Editor saves: `lib/previews/buffers.svelte.ts` `SaveState`
   (`idle | saving | retrying | offline | failed`) and `Conflict`
   (`deleted` or `changed`, for a disk change under unsaved edits).
 - Connection: `lib/net/reconnect.ts` (`Reconnector`, `retryDelayMs`) and
   `lib/net/poll.ts` (`startVisibilityPoll`). App shows a `role="status"` reconnect
   strip, or a `role="alertdialog"` with retry when reconnect fails
-  (`App.svelte:5223-5297`).
+  (`App.svelte`: `.reconnect-status`, `.reconnect-panel`).
 
 **Contract.** A surface that loads shows each state in words. Do not flash a
 loading line for a fast load. Show an error with the reason and one recovery
@@ -202,10 +204,11 @@ action (retry, reload or dismiss). Show a stale or conflicting state; do not
 replace the user's text without asking.
 
 **Observed.** Previews write their own loading and error text (for example
-`lib/previews/PdfView.svelte:1700`). `SlowLoad` has two uses, both in
-`App.svelte`.
+`.file-loading` and `.file-error` in `lib/previews/PdfView.svelte`). `SlowLoad`
+has five uses: two in `App.svelte`, two in `lib/plugins/ui/WebNode.svelte` and
+one in `lib/shared/embed/HtmlBody.svelte`.
 
-**Example** (`lib/layout/Pane.svelte:671-676`):
+**Example** (`lib/layout/Pane.svelte`, inside each `.layer`):
 
 ```svelte
 <svelte:boundary onerror={(e) => console.error("pane view failed", e)}>
@@ -243,10 +246,10 @@ replace the user's text without asking.
   not trap the user.
 - App defers its automatic asset reload, and the native Reload Window, while
   `dirtyFiles` or `volatileChatDrafts` is not empty, unless the transition is
-  forced (`lib/layout/assetGate.svelte.ts:61-62`). App installs a `beforeunload` guard while
-  `dirtyFiles` is not empty (`App.svelte:2518-2531`).
+  forced (`installAssetGate` in `lib/layout/assetGate.svelte.ts`). App installs a `beforeunload` guard while
+  `dirtyFiles` is not empty (`App.svelte`, the "beforeunload guard" effect).
 
-**Example** (`App.svelte:5127-5135`):
+**Example** (`App.svelte`, the `windowClose.prompt` dialog):
 
 ```svelte
 <CloseDirtyDialog
@@ -266,7 +269,7 @@ replace the user's text without asking.
 
 - `lib/shared/visibility.ts`: `pageVisible`, a store that is `true` while the
   document is visible.
-- The `html.app-hidden` root class (`App.svelte:1104-1107`). Each infinite
+- The `html.app-hidden` root class (`App.svelte` toggles it from `$pageVisible`). Each infinite
   animation pauses itself with a `:global(html.app-hidden)` rule beside it.
 - `lib/shared/asyncDisposer.ts`: `asyncDisposer(promise)` turns an async
   unlisten (Tauri `listen()`) into a synchronous teardown.
@@ -303,7 +306,7 @@ replace the user's text without asking.
    while parked on the reveal (`viewSignal`, `onDiskVersion`), not into the
    parked layer.
 
-**Example** (`lib/settings/UpdatesStatus.svelte:65-70`):
+**Example** (`lib/settings/UpdatesStatus.svelte`, the "checked 2h ago" ticker):
 
 ```ts
 $effect(() => {
@@ -324,22 +327,23 @@ $effect(() => {
   neither `aria-label` nor `title` (92 such buttons, all named).
 - Announcements: there is no shared announcer. Surfaces use `role="status"`
   (75 lines), `role="alert"` (33) and `aria-live` (22) directly. The chat
-  transcript is `role="log"` (`lib/chat/ChatView.svelte:2953-2957`).
+  transcript is `role="log"` (`.transcript` in `lib/chat/ChatView.svelte`).
 - Contrast: see [section 1](#1-theme-tokens-type-roles-density-and-layout).
 - Reduced motion: 85 `prefers-reduced-motion` blocks. `app.css` defines the
   shared `rise`, `pulse` and `label-pulse` keyframes; each component that uses
   one adds its own `prefers-reduced-motion` override on the animated element.
 - Zoom: `appearance.interfaceFontSize` scales the chrome. `fontChord`
-  (`lib/shared/keys.ts:556`) steps the text size of a focused terminal or
-  markdown pane. Everywhere else, browser zoom keeps working
-  (`App.svelte:2145-2149`).
+  (`lib/shared/keys.ts`) steps the text size of a focused terminal or
+  markdown pane, and zooms an HTML or browser page shown in its own native
+  view. Everywhere else, browser zoom keeps working (`onKeydown` in
+  `App.svelte`).
 
 **Contract.** Give every control an accessible name. Announce a transient
 outcome with `role="status"` and `aria-live="polite"`. Add a
 `prefers-reduced-motion` override for every new animation, and an
 `html.app-hidden` pause for an infinite one.
 
-**Example** (`App.svelte:5169`):
+**Example** (`App.svelte`, `.flash-chip`):
 
 ```svelte
 <div class="flash-chip" role="status" aria-live="polite">{flash.text}</div>
@@ -359,7 +363,7 @@ outcome with `role="status"` and `aria-live="polite"`. Add a
   (`lib/shared/agentNames.ts`) only before the catalog arrives or for an agent
   that the catalog no longer lists. An unknown id stays verbatim.
 
-**Example** (`lib/chat/EffortPopover.svelte:22`, each level as the agent
+**Example** (`lib/chat/EffortPopover.svelte`, each level as the agent
 reports it):
 
 ```svelte
@@ -374,23 +378,23 @@ These are proposals, not current behavior. None of them is built.
    breakpoints. Components use literal pixel values and their own queries.
 2. **Radio groups.** `Segmented` has `role="radiogroup"` but no arrow-key
    navigation; each option is its own Tab stop
-   (`lib/shared/Segmented.svelte:31-45`). Four other `role="radiogroup"`
+   (`.seg-btn` in `lib/shared/Segmented.svelte`). Four other `role="radiogroup"`
    elements do the same.
 3. **Tab strips.** `tabNavigation` has three consumers (`lib/layout/PaneTabs.svelte`,
    `lib/chat/ModsWorkbench.svelte`, `lib/previews/MarkdownView.svelte`). Ten other tab
    lists in eight files handle keys ad hoc or not at all:
-   `lib/settings/SettingsView.svelte:268`, `lib/plugins/ui/PluginFileGate.svelte:148`,
-   `lib/plugins/ui/UiNode.svelte:367`, `lib/previews/XlsxView.svelte:130`,
-   `lib/previews/BoardView.svelte:474`, `lib/previews/HtmlView.svelte:125`,
-   `lib/previews/ParquetView.svelte:142`, `lib/previews/FileView.svelte:289`, `:300`
-   and `:311`.
+   `lib/settings/SettingsView.svelte` (`.tabs`), `lib/plugins/ui/PluginFileGate.svelte` (`.switch`),
+   `lib/plugins/ui/UiNode.svelte` (`.tabbar`), `lib/previews/XlsxView.svelte` (`.sheets`),
+   `lib/previews/BoardView.svelte` (`.pages`), `lib/previews/HtmlView.svelte` (`.toggle`),
+   `lib/previews/ParquetView.svelte` (`.switch`), and the deck, diagram and board
+   view switches in `lib/previews/FileView.svelte`.
 4. **Pane-local overlays.** `lib/previews/CompareView.svelte` is a
    `role="dialog"` layer over one editor, not a window modal, so it does not
    use `modalFocus` (that would hold focus and stand App's chords down for
    every other pane). It handles Escape but does not return focus on close.
    It could adopt the pane-local dialog contract (section 3).
 5. **Escape.** Each dialog handles Escape itself on its backdrop (for example
-   `lib/shared/ConfirmDialog.svelte:52-56`). A shared helper could own it.
+   the `.backdrop` `onkeydown` in `lib/shared/ConfirmDialog.svelte`). A shared helper could own it.
 6. **Preview states.** No shared loading, empty or error component exists for
    previews (section 4).
 7. **Announcements.** No shared live-region announcer exists (section 7).
@@ -400,7 +404,7 @@ These are proposals, not current behavior. None of them is built.
    `resizeKeydown` (`lib/shared/resizeDrag.ts`); the others can adopt it. A fix
    needs a live check.
 9. **Recents.** "Archive all" is available only from the Recents context menu
-   (`App.svelte:4389-4398`).
+   (`.recents-head` in `App.svelte`).
 10. **Native zoom.** This review did not check whole-window zoom in the native
     app.
 
@@ -442,7 +446,8 @@ Recurring reasons:
 | `lib/chat/PlanApprovalCard.svelte:88` | no_noninteractive_element_interactions | keep | Card keys. |
 | `lib/chat/PlanApprovalCard.svelte:139` | no_noninteractive_element_interactions | removed (stale) | `role="dialog"` with a key handler does not warn. |
 | `lib/chat/PlanApprovalCard.svelte:154` | no_noninteractive_tabindex | removed (stale) | `tabindex="-1"` does not warn. |
-| `lib/dashboard/AgentCard.svelte:337` | no_static_element_interactions, click_events_have_key_events | keep | Wrapper only stops propagation to the card's open handler. |
+| `lib/dashboard/AgentCard.svelte:337` | no_static_element_interactions, click_events_have_key_events | removed (file deleted 2026-11-29) | The rebuilt dashboard has no agent card. |
+| `lib/dashboard/OutputTile.svelte:47` | click_events_have_key_events, no_static_element_interactions | keep (added 2026-11-29) | An Outputs tile's preview is a mouse target that opens the file; the tile's name button is the keyboard path. |
 | `lib/knowledge/EntryBody.svelte:126` | click_events_have_key_events, no_static_element_interactions | keep | Delegation. |
 | `lib/knowledge/KnowledgeView.svelte:334` | no_static_element_interactions | keep | Delegation for chips and view keys. |
 | `lib/layout/CloseDirtyDialog.svelte:60` | click_events_have_key_events | keep (trimmed) | Dialog panel; unused `no_static_element_interactions` removed. |

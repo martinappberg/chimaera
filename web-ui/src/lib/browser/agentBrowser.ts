@@ -30,6 +30,7 @@ import { writable, type Readable } from "svelte/store";
 import type { NativeViewNav, ViewRect } from "../net/native";
 import type { NativeViewEvent } from "../shared/paneViewBridge";
 import { parseAgentBrowserOpen } from "./agentOpen";
+import { appOriginOf } from "./appOrigin";
 import { pageAddress } from "./frameLocation";
 import { targetLabel } from "./proxy";
 import type { BrowserEventMsg, BrowserPage, BrowserReply, BrowserRequest } from "../net/browserWire";
@@ -363,19 +364,34 @@ export class AgentBrowserChannel {
     this.host.send({ type: "browser_reply", rid: req.rid, ok: true, result: result ?? {} });
   }
 
+  /** A page URL an agent's own view may be sent to. */
+  private ownPageUrl(url: string): boolean {
+    if (url.startsWith("/")) return !url.startsWith("//") && !url.startsWith("/\\");
+    try {
+      const u = new URL(url);
+      // The shell holds it to this window's own port.
+      return appOriginOf(u) !== null && u.username === "" && u.password === "";
+    } catch {
+      return false;
+    }
+  }
+
   private async run(req: BrowserRequest): Promise<unknown> {
     const f = req.fields;
     switch (req.op) {
       case "open": {
         const view = this.ownId(req);
         const url = f.url;
-        // Same-origin only (`/proxy/{id}…` minted by the daemon): never an
-        // absolute URL the page view would leave this daemon for.
-        if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//")) {
+        // This daemon's pages only (`/proxy/{id}…` or a `/raw/` file on this
+        // origin, or an app origin on this window's port, all minted by the
+        // daemon): never an absolute URL the page view would leave it for.
+        if (typeof url !== "string" || !this.ownPageUrl(url)) {
           throw new Refusal("missing or foreign page url");
         }
-        const width = size(f.width, "width");
-        const height = size(f.height, "height");
+        // A re-point of a page this window already shows may keep its size.
+        const known = this.own.get(view);
+        const width = f.width === undefined && known !== undefined ? known.width : size(f.width, "width");
+        const height = f.height === undefined && known !== undefined ? known.height : size(f.height, "height");
         const ok = await this.host.native.show(
           view,
           url,
@@ -384,7 +400,6 @@ export class AgentBrowserChannel {
           true,
         );
         if (!ok) throw new Refusal("this window can't host an agent page (pane views need the macOS app)");
-        const known = this.own.get(view);
         if (known !== undefined) {
           known.url = url;
           known.width = width;

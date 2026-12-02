@@ -134,6 +134,10 @@ export function pluginSource(refs: PluginRefs, name: string, root: string | null
     id: `plugin:${refs.plugin}`,
     shapes: refs.shapes,
     root,
+    // Everything `lookup` answers from: the daemon sends a `references/1`
+    // frame on every publish, and an unchanged one must not re-link every
+    // transcript (shared/references.ts).
+    stamp: JSON.stringify([name, root, [...refs.byId], [...refs.viewShapes]]),
     lookup: (id, kind) => {
       const all = refs.byId.get(id) ?? [];
       // The id's own kind when it has that one; any of its kinds otherwise.
@@ -195,7 +199,8 @@ async function refresh(): Promise<void> {
       registered.delete(pid);
     }
   }
-  // Registering replaces a source in place: one registry update each.
+  // Registering replaces a source in place: one registry update each, and
+  // none for a plugin whose ids didn't change (`pluginSource`'s stamp).
   for (const [pid, r] of refs) registered.set(pid, registerReferenceSource(pluginSource(r, names.get(pid) ?? pid, root)));
 }
 

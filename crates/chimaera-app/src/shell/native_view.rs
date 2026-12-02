@@ -24,8 +24,10 @@
 //!
 //! Security: a view's main frame loads only its owner's daemon origin, under
 //! `/raw/` (a ticketed file, served with a sandbox CSP) or `/proxy/` (the
-//! browser pane's reverse proxy). A proxied app's root-form navigation is
-//! put back under its `/proxy/{id}`; a clicked link anywhere else goes to the
+//! browser pane's reverse proxy, path mode), or an app origin of that daemon
+//! (`http://<label>.localhost:<the owner's port>`, any path: the app owns
+//! them all there). A proxied app's root-form navigation on the daemon
+//! origin is put back under its `/proxy/{id}`; a clicked link anywhere else goes to the
 //! user's browser through `open_external`'s rules, and a script's own
 //! navigation away is just cancelled. The view is not a Tauri web view, so
 //! it has no IPC at all.
@@ -50,7 +52,7 @@ mod drive;
 #[cfg(target_os = "macos")]
 mod mac;
 
-use super::{daemon_navigation_allowed, lock};
+use super::{app_navigation_allowed, daemon_navigation_allowed, lock};
 
 /// What a page asks for: the pane's rect in CSS px.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -205,15 +207,16 @@ fn proxy_base(url: &str) -> Option<String> {
 }
 
 /// The pure part of the policy: `same_origin` = `url` is on the owner's
-/// daemon origin; `asked` = the URL the page last asked the view for.
-fn decide(asked: &str, same_origin: bool, url: &tauri::Url) -> Policy {
+/// daemon origin; `app_origin` = `url` is an app origin of that daemon;
+/// `asked` = the URL the page last asked the view for.
+fn decide(asked: &str, same_origin: bool, app_origin: bool, url: &tauri::Url) -> Policy {
     // The only non-daemon document a view's main frame may hold: its own
     // empty start. A page's `blob:`/`data:` frames are subframes (allowed
     // there); a top-level one would be a script navigating away.
     if url.as_str() == "about:blank" {
         return Policy::Allow;
     }
-    if same_origin && view_path_allowed(url) {
+    if (same_origin && view_path_allowed(url)) || app_origin {
         return Policy::Allow;
     }
     // A proxied app built for `/` navigating its whole document to a
@@ -242,7 +245,12 @@ fn main_frame_policy(app: &AppHandle, label: &str, url: &tauri::Url) -> Policy {
             None => return Policy::HandOff(url.clone()),
         }
     };
-    decide(&asked, daemon_navigation_allowed(app, &owner, url), url)
+    decide(
+        &asked,
+        daemon_navigation_allowed(app, &owner, url),
+        app_navigation_allowed(app, &owner, url),
+        url,
+    )
 }
 
 /// Whether an agent's own view may load `url` in a subframe: inline
@@ -250,8 +258,10 @@ fn main_frame_policy(app: &AppHandle, label: &str, url: &tauri::Url) -> Policy {
 /// daemon files and proxied apps. Anything else would let an agent frame
 /// the open web (`<iframe src=https://…>`) and read it by screenshot; a
 /// user's pane keeps letting a page frame what it likes.
-fn agent_subframe(url: &tauri::Url, same_origin: bool) -> bool {
-    matches!(url.scheme(), "about" | "data" | "blob") || (same_origin && view_path_allowed(url))
+fn agent_subframe(url: &tauri::Url, same_origin: bool, app_origin: bool) -> bool {
+    matches!(url.scheme(), "about" | "data" | "blob")
+        || (same_origin && view_path_allowed(url))
+        || app_origin
 }
 
 /// `agent_subframe` for view `label`, against its owner's origin.
@@ -264,7 +274,11 @@ fn agent_subframe_allowed(app: &AppHandle, label: &str, url: &tauri::Url) -> boo
         Some(view) => view.owner.clone(),
         None => return false,
     };
-    agent_subframe(url, daemon_navigation_allowed(app, &owner, url))
+    agent_subframe(
+        url,
+        daemon_navigation_allowed(app, &owner, url),
+        app_navigation_allowed(app, &owner, url),
+    )
 }
 
 /// A link the user clicked lets that URL out to their browser this long.
@@ -346,7 +360,9 @@ pub(super) fn native_view_show(
         .map_err(|e| e.to_string())?
         .join(&url)
         .map_err(|_| "not a URL".to_string())?;
-    if !daemon_navigation_allowed(&app, &owner, &parsed) || !view_path_allowed(&parsed) {
+    let daemon_page =
+        daemon_navigation_allowed(&app, &owner, &parsed) && view_path_allowed(&parsed);
+    if !daemon_page && !app_navigation_allowed(&app, &owner, &parsed) {
         return Err("a pane view shows only this daemon's files and proxied apps".into());
     }
     tracing::debug!(%label, path = parsed.path(), ?rect, "native view: show");
@@ -680,11 +696,21 @@ mod tests {
             "data:text/html,x",
             "blob:http://127.0.0.1:9/1-2",
         ] {
-            assert!(agent_subframe(&url(ok), false), "{ok}");
+            assert!(agent_subframe(&url(ok), false, false), "{ok}");
         }
-        assert!(agent_subframe(&url("http://127.0.0.1:9/proxy/p1/w"), true));
+        assert!(agent_subframe(
+            &url("http://127.0.0.1:9/proxy/p1/w"),
+            true,
+            false
+        ));
         assert!(agent_subframe(
             &url("http://127.0.0.1:9/raw/t-1/f.html"),
+            true,
+            false
+        ));
+        assert!(agent_subframe(
+            &url("http://a0123456789abcdef01234567.localhost:9/w"),
+            false,
             true
         ));
         for bad in [
@@ -694,7 +720,7 @@ mod tests {
             ("javascript:alert(1)", false),
             ("file:///etc/hosts", false),
         ] {
-            assert!(!agent_subframe(&url(bad.0), bad.1), "{}", bad.0);
+            assert!(!agent_subframe(&url(bad.0), bad.1, false), "{}", bad.0);
         }
     }
 
@@ -788,36 +814,60 @@ mod tests {
         let report = "http://127.0.0.1:9/raw/t-1/r.html";
         // Its own kind of page stays.
         assert_eq!(
-            decide(report, true, &url("http://127.0.0.1:9/raw/t-1/fig/a.html")),
+            decide(
+                report,
+                true,
+                false,
+                &url("http://127.0.0.1:9/raw/t-1/fig/a.html")
+            ),
             Policy::Allow
         );
         assert_eq!(
-            decide(app, true, &url("http://127.0.0.1:9/proxy/p1/tree")),
+            decide(app, true, false, &url("http://127.0.0.1:9/proxy/p1/tree")),
             Policy::Allow
         );
-        assert_eq!(decide(report, false, &url("about:blank")), Policy::Allow);
         assert_eq!(
-            decide(report, false, &url("data:text/html,x")),
+            decide(report, false, false, &url("about:blank")),
+            Policy::Allow
+        );
+        assert_eq!(
+            decide(report, false, false, &url("data:text/html,x")),
             Policy::HandOff(url("data:text/html,x"))
         );
         // A proxied app's root-form document goes back under its prefix…
         assert_eq!(
-            decide(app, true, &url("http://127.0.0.1:9/lab/tree/x?y=1")),
+            decide(app, true, false, &url("http://127.0.0.1:9/lab/tree/x?y=1")),
             Policy::Rescue(url("http://127.0.0.1:9/proxy/p1/lab/tree/x?y=1"))
         );
         // …a report's does not (it has no app to put it under).
         assert_eq!(
-            decide(report, true, &url("http://127.0.0.1:9/api/v1/x")),
+            decide(report, true, false, &url("http://127.0.0.1:9/api/v1/x")),
+            Policy::HandOff(url("http://127.0.0.1:9/api/v1/x"))
+        );
+        // An app origin of the owner's daemon is the app's, any path (its
+        // own `/api/v1` included); another app's is followed there.
+        let own = "http://a0123456789abcdef01234567.localhost:9/lab";
+        for to in [
+            "http://a0123456789abcdef01234567.localhost:9/api/v1/x",
+            "http://a0123456789abcdef01234567.localhost:9/",
+            "http://afedcba9876543210fedcba98.localhost:9/tree",
+        ] {
+            assert_eq!(decide(own, false, true, &url(to)), Policy::Allow, "{to}");
+        }
+        // A root-form path on the daemon origin is not an app origin page:
+        // the daemon's own, handed out like any link.
+        assert_eq!(
+            decide(own, true, false, &url("http://127.0.0.1:9/api/v1/x")),
             Policy::HandOff(url("http://127.0.0.1:9/api/v1/x"))
         );
         // The web is never loaded in a view.
         assert_eq!(
-            decide(app, false, &url("https://example.com/")),
+            decide(app, false, false, &url("https://example.com/")),
             Policy::HandOff(url("https://example.com/"))
         );
         // Another daemon's origin is not this one's.
         assert_eq!(
-            decide(app, false, &url("http://127.0.0.1:10/proxy/p1/x")),
+            decide(app, false, false, &url("http://127.0.0.1:10/proxy/p1/x")),
             Policy::HandOff(url("http://127.0.0.1:10/proxy/p1/x"))
         );
     }

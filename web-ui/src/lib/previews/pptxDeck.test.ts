@@ -4,6 +4,7 @@ import type { PresentationData } from "@aiden0z/pptx-renderer";
 import {
   absoluteTarget,
   isOwnerFile,
+  loadDeck,
   NOTES_PART_MAX,
   readNotesParts,
   readSlideIds,
@@ -172,5 +173,14 @@ describe("a slide by its own id", () => {
     expect(slideIndex(d, { slideId: 999 })).toBeNull();
     expect(slideIndex(d, { slide: 4 })).toBeNull();
     expect(slideIndex(d, { slide: 0 })).toBeNull();
+  });
+});
+
+describe("loadDeck", () => {
+  it("stops a superseded read after the unzip, before the model is built", async () => {
+    const bytes = await deck([small("first")]);
+    const ctl = new AbortController();
+    ctl.abort();
+    await expect(loadDeck(bytes, ctl.signal)).rejects.toMatchObject({ name: "AbortError" });
   });
 });

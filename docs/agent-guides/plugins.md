@@ -517,7 +517,9 @@ fn lines(cx: &Context) -> Vec<Value> {
 ```
 
 `INSTRUCTIONS` is in the same file (the paragraph an agent gets at
-`initialize`). Note what the plugin does not do: cap its state or the hint
+`initialize`). A `SessionStart` hook reaches a plugin when a Claude session
+starts or resumes, never after a compaction or a `/clear`: the event names the
+hook, not its source, so the line would otherwise repeat after each one. Note what the plugin does not do: cap its state or the hint
 line, or fill in which workspace a line belongs to. The host does (state is
 per plugin and workspace, 64 KiB; a hook line ≤ 1 KiB); `keep_newest` is the
 plugin's own choice of how much to keep.
@@ -533,7 +535,7 @@ cannot speak for another.
 
 ## What agents read of your guidance
 
-The paragraph `instructions()` returns is the only thing that tells an agent your tools exist before it reaches for something generic, so write it for what agents really read. Measured on 2026-11-28: Claude Code (2.1.331) keeps the first 4096 characters of an MCP server's instructions and drops the rest; Codex (0.164.0) shows the instructions only as the start of each chimaera tool's description and usually prints the first 160 characters. In sixteen Claude chat runs where the PowerPoint plugin's paragraph did not reach the agent, it mostly loaded a generic skill or unpacked the deck by hand, and one run passed its task; with a paragraph that led, all sixteen passed (the plugin's `tests/evals/RESULTS.md`).
+The paragraph `instructions()` returns is the only thing that tells an agent your tools exist before it reaches for something generic, so write it for what agents really read. Measured on 2026-11-28: Claude Code (2.1.331) keeps the first 4096 characters of an MCP server's instructions and drops the rest; Codex (0.164.0) shows the instructions only as the start of each chimaera tool's description and usually prints the first 160 characters. In sixteen Claude chat runs where the PowerPoint plugin's paragraph did not reach the agent, it mostly loaded a generic skill or unpacked the deck by hand, and one run passed its task; with a paragraph that led, all sixteen passed (`tests/evals/RESULTS.md` in the PowerPoint plugin's repository).
 
 The host therefore puts active plugins' paragraphs first, inside a budget that is theirs alone (`plugins/lead.rs`):
 
@@ -1112,8 +1114,9 @@ bundles found nothing; it runs as the engine's headless browser (its own
 process group, a node-local profile, never on a login node), not as a job, so
 the job limits above don't apply to it. The card's Can list says so. The
 first-party [Chromium plugin](https://github.com/martinappberg/chimaera-plugin-chromium)
-is the example: a manifest, an empty component and `scripts/pin.sh`, which
-pins a Chrome for Testing version's four downloads by sha256 and size.
+is the example: its repository holds a manifest, an empty component and a
+`pin.sh` script, which pins a Chrome for Testing version's four downloads by
+sha256 and size.
 
 ### Web views (API 0.3)
 

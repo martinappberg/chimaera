@@ -75,7 +75,10 @@ which the free plans still have. Once available, the host's account-specific cat
   hit is cached for the daemon's life, a miss for 90 s (`launcher::MISS_TTL`, so a catalog read
   with uninstalled agents doesn't pay the login-shell probe each time) — the launcher's own
   refresh, a runnable explicit path and a landed managed install see past it, and a changed path
-  setting forgets every miss (`forget_misses`). `model`/`resume` are
+  setting forgets every miss (`forget_misses`). The catalog's own `?refresh=true` (the launcher on
+  every open, Settings → Agents on show) looks again at most once a minute per agent
+  (`launcher::CATALOG_REFRESH_EVERY`); Check, Retry, an install's check and Extensions' re-check
+  look at once. `model`/`resume` are
   charset-validated (`safe_arg` refuses flag-shaped/control-byte values). The launcher env scrubs
   the daemon's own `CLAUDE_CODE_*`/`CLAUDE_AGENT_*` markers so a spawned claude doesn't think it's
   a nested child. Terminal `resume` is accepted for Claude, Codex and Antigravity
@@ -189,7 +192,7 @@ which the free plans still have. Once available, the host's account-specific cat
   gets an accent one-click update; your own install gets quiet information (chimaera never
   touches an install it doesn't own). The menu paints instantly from the window's last-known
   catalog and re-detects in the background; only a window that has never seen a catalog shows
-  the pulse. The Mastermind dock still offers Claude Code and Codex and starts on whichever of
+  the pulse. The Mastermind dock (while `mastermind.enabled` is on) still offers Claude Code and Codex and starts on whichever of
   them is the launcher default. Home has no agent list of its own.
 
 ## Managed runtimes — install / update / theming shims
@@ -525,7 +528,7 @@ which the free plans still have. Once available, the host's account-specific cat
   (needs_permission only: a permission, plan approval, or question blocking the agent), alive-gated
   because a crashed chat driver stays registered (alive:false, errored) until deleted. Finished and
   waiting-for-input sessions are news, not a number: they wear the unread mark (bold name + accent
-  dot, see [notifications.md](notifications.md)). The dashboard's attention lane stays the broader
+  dot, see [notifications.md](notifications.md)). The dashboard's Open section blocks on the broader
   `needsAttention` (needs_permission | idle_prompt | errored). Chimaera owns renaming for **all** session kinds (only claude has an
   in-TUI `/rename`); the pin outranks every derived name on every surface. Kill drops the row locally
   even if the DELETE fails (already-gone/unreachable), and **tombstones** the id until a daemon
@@ -551,6 +554,21 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Key behaviors.** Settings/mcp files are written 0600 (they embed the secret). Attention state
   is **Claude-only for TUIs**. In chat mode protocol events provide the richer state; Claude
   chat still receives hooks for context, agent-message delivery and transcript integration.
+  `SessionStart` is a **command** hook (matcher `startup|resume|compact|clear`): Claude Code never runs
+  an `http` SessionStart hook, so the generated `<id>-hook.sh` posts the hook input with `curl`
+  (the key read from a 0600 header file, never argv or the URL; `curl -q --noproxy '*'`, so a
+  `.curlrc` or a cluster node's proxy settings can't reroute or garble it) and prints the daemon's
+  answer; it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster
+  context at start and resume and again after a compaction or a `/clear`, active plugins'
+  SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
+  (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. SessionStart sets
+  no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
+  one (Claude runs it as a subagent of its own), and a background subagent's can come after the
+  session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
+  158 ms at a first start (beside Claude's own startup work), 20 ms at `/compact`, about 10 ms
+  warm, and showed no error in the terminal. The session's files live in a private runtime folder
+  (`agents::ensure_agents_dir`) and are removed when the session ends (`recents::retire`); a view
+  switch keeps them.
 - **Antigravity terminals: the statusLine.** agy has no hooks to wire per session, but its
   statusLine command receives JSON that names the conversation (`conversation_id`, empty until
   the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`
@@ -652,11 +670,11 @@ which the free plans still have. Once available, the host's account-specific cat
   a chip on the markdown toolbar.
 - **How it's used.** For sessions with Chimaera MCP integration (all five chat providers, Claude terminals
   and eligible Codex terminals), the chimaera MCP server's
-  `initialize` instructions carry a six-line documents paragraph, `document_guide` (no args)
+  `initialize` instructions carry a short documents paragraph (embed and link by relative path, run `check_document`, cite files workspace-relative; a result embedded in a reply also shows on the workspace dashboard), `document_guide` (no args)
   returns the full guide, and `check_document {path}` returns a readable report (a relative path
   resolves against the session's cwd, then its workspace root). Both are read-only and
   pre-approved for native Claude/Codex sessions (`mcp::ALWAYS_ALLOWED_TOOLS`, beside `notify`,
-  `open_browser` and `update_plan`); ACP providers retain their native approval behavior. In the preview, a quiet
+  `highlight_result`, `open_browser`, `update_plan` and `open_items`); ACP providers retain their native approval behavior. In the preview, a quiet
   **"N issues"** chip appears on the markdown toolbar when the document has errors or warnings
   (red with any error, amber otherwise; notes only appear in its popover); clicking an issue
   reveals its line in reading, live or source. For agents launched **outside** Chimaera,

@@ -119,7 +119,7 @@ login node up to three agents are asked side by side
 
 - **What & when.** Opt-in capabilities that change what the UI or the agents get, off by
   default. The first-party ones are WASM plugins in their own repositories at the releases
-  `plugins/plugins.lock` pins: **Mycelium** (fills Knowledge and "Where things stand"; adds
+  `plugins/plugins.lock` pins: **Mycelium** (fills Knowledge and the dashboard's To do rows and Open asks; adds
   `knowledge_search` · `knowledge_get` for every agent here), **LaTeX** and **Typst**
   ([below](#programs-and-tools-the-privileged-tier)), and **PowerPoint** (`render_slides` shows
   agents their slides, `deck_read` gives every slide and shape a stable id with its animation
@@ -388,6 +388,10 @@ login node up to three agents are asked side by side
     daemon-wide (the least recently used idle slot goes), dropped after 10 min idle or when the
     switch flips. In-flight and queued calls retain their slot; when every slot is busy, new
     instances are refused until one is free. A reset instance still counts until its call ends.
+  - **Guest code never runs on the daemon's async workers:** every call runs on two `plugin-guest`
+    threads (`runtime::on_guest_threads`), while what its host functions start stays on the
+    daemon's runtime, so a busy plugin can't hold up chat streams; a cancelled call keeps its slot
+    until its instance is gone (`in_slot`).
   - **Per-call deadlines:** 5 s (30 s for `knowledge`), enforced on a 100 ms epoch tick, plus an
     outer timeout for a host call stuck on a slow filesystem. **Memory:** 64 MiB of linear
     memory across all memories in an instance, 65,536 table elements across its tables,

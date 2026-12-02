@@ -22,9 +22,12 @@
     onOpen: () => void;
     /** Makes the frame a handle on the file (drag, right-click). */
     grip?: Attachment<HTMLElement>;
+    /** A thumbnail (the dashboard's Outputs tile): the page as wide as the
+     *  box, top-aligned, its bottom clipped by the host. Opt-in. */
+    thumbnail?: boolean;
   }
 
-  let { url, page, region, compact, active, onOpen, grip }: Props = $props();
+  let { url, page, region, compact, active, onOpen, grip, thumbnail = false }: Props = $props();
 
   const MAX_H = 560;
   const TILE_H = 200;
@@ -43,7 +46,8 @@
     if (crop !== null) return { w: (pageSize.w * 100) / crop.width, h: (pageSize.h * 100) / crop.height };
     return pageSize;
   });
-  const maxH = $derived(compact ? TILE_H : MAX_H);
+  // A thumbnail is bound by the box's width alone (the host clips its height).
+  const maxH = $derived(thumbnail ? Number.MAX_SAFE_INTEGER / 4 : compact ? TILE_H : MAX_H);
   const frameMax = $derived(Math.max(1, Math.round((maxH * frame.w) / frame.h)));
 
   /** The open document, kept per URL so a sharper redraw reuses it (a new
@@ -147,7 +151,7 @@
   });
 </script>
 
-<div class="pdf-body" class:tile={compact} bind:clientWidth={boxW}>
+<div class="pdf-body" class:tile={compact} class:thumbnail bind:clientWidth={boxW}>
   <button
     class="frame"
     title="open in a pane"
@@ -183,6 +187,16 @@
     align-items: center;
     justify-content: center;
     min-height: 0;
+  }
+  .pdf-body.thumbnail {
+    align-items: flex-start;
+    padding: 0;
+    overflow: hidden;
+  }
+  .thumbnail .frame {
+    max-height: none;
+    border-radius: 0;
+    box-shadow: none;
   }
   .frame {
     position: relative;

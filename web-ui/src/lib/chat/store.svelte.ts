@@ -16,6 +16,14 @@ import { agentMessageFromEvent, isAgentOrigin, parseAgentText, type AgentMessage
 import type { AgentEvent, ChatSessionInfo, SeqEvent } from "./chatWs";
 import { parseCapabilities, type ChatCapabilities } from "./capabilities";
 import { agentProductName } from "../shared/agentNames";
+import {
+  openTurnSummary,
+  parseClosedItems,
+  parseOpenItems,
+  type ClosedOpenItem,
+  type OpenItem,
+  type OpenTurnSummary,
+} from "./openItems";
 
 /** Names a reply may use that still cover their files (a reply listing
  *  thirty outputs covers thirty); resolve candidates from shell text stay
@@ -136,6 +144,7 @@ const TRANSCRIPT_EVENTS = new Set([
   "turn_cause",
   // "goal" is deliberately absent: a Codex goal reports its token count
   // every few seconds; only the lines it adds touch the transcript.
+  // "open_items" likewise: a restated list adds no line.
   "truncated",
   "mode_switch",
   "forked",
@@ -446,6 +455,16 @@ export type ChatBlock = BlockIdentity &
       title: string | null;
       tone: "plain" | "done" | "warn";
     }
+  | ({
+      /** What a turn did to the agent's open items, closing the turn after
+       *  its answer (and its "written this turn" line): the items it left
+       *  open or reworded, how many earlier ones still wait, and what it
+       *  settled. Built by the reducer at the turn's close from the list at
+       *  its start and end (`openTurnSummary`), so replay rebuilds it. */
+      kind: "open_turn";
+      /** The journal seq of the event that closed the turn. */
+      seq: number;
+    } & OpenTurnSummary)
   | {
       /** Work that ran beside the conversation just ended — a subagent
        *  (with its report), a background command, or a monitor watch.
@@ -677,6 +696,32 @@ export class ChatStore {
    *  pinned (folded) while this holds; the next turn that starts without
    *  touching it means the agent moved on, and the card lets it go. */
   planTouched = $state(false);
+  /** The agent's open items (`open_items`, a level-set): notes on what it
+   *  decided for the user and left open. Ends with the chat. */
+  openItems = $state<OpenItem[]>([]);
+  /** Bumped when a turn's open-items block is added or the transcript is
+   *  rebuilt: what a lookup of those blocks (`openMarkerUids`) re-reads on,
+   *  with `trimmedCount`, instead of on every chunk. */
+  openMarkerVersion = $state(0);
+  /** The running turn's open items: the list at its start and what it
+   *  closed so far. Null between turns. */
+  private openTurn: { start: OpenItem[]; closed: ClosedOpenItem[]; startedMs: number; known: boolean } | null = null;
+  /** Whether `openItems` is the whole truth: false from a journal that
+   *  begins after a cut (compaction, a `truncated` marker) until the next
+   *  `open_items` level-set restates the list. A turn begun on an unknown
+   *  baseline tells raised items by their stamps (`openTurnSummary`). */
+  private openBaselineKnown = true;
+  /** The questions of every open item this chat's journal has named, open or
+   *  closed: a sent line in a reply tag's form is drawn as its pill only for
+   *  one of these (`replyTags.ts` `sentTagSegments`). Bounded. */
+  readonly openQuestions = new Set<string>();
+  /** Items the agent settled with its decision, by id (the newest record):
+   *  a Reply to one on an old turn-end block says what it went with. */
+  openSettled = $state.raw<ReadonlyMap<string, ClosedOpenItem>>(new Map());
+  /** Journal time of the running turn's start (0 between turns). */
+  get turnStartMs(): number {
+    return this.running ? (this.turnStartedAt ?? 0) : 0;
+  }
   initialized = $state(false);
   startupDetail = $state<string | null>(null);
   model = $state<string | null>(null);
@@ -1094,6 +1139,12 @@ export class ChatStore {
     // whatever is genuinely current.
     this.plan = [];
     this.planTouched = false;
+    this.openItems = [];
+    this.openTurn = null;
+    this.openBaselineKnown = true;
+    this.openQuestions.clear();
+    this.openSettled = new Map();
+    this.openMarkerVersion += 1;
     this.backgroundTasks = [];
     this.wakeup = null;
     this.jobs = [];
@@ -1129,6 +1180,9 @@ export class ChatStore {
 
   apply(entry: SeqEvent, live = false): void {
     if (entry.seq <= this.lastSeq) return;
+    // A journal that does not start at its first entry was cut (compacted):
+    // the open items standing before the cut are not in it.
+    if (this.lastSeq === 0 && entry.seq > 1) this.openBaselineKnown = false;
     this.lastSeq = entry.seq;
     if (this.hydrating && this.lastSeq >= this.replayHead) this.hydrating = false;
     if (this.catchingUp && this.lastSeq >= this.replayHead) {
@@ -1482,6 +1536,8 @@ export class ChatStore {
       }
       case "turn_started":
         this.turnStartedAt = entry.ts;
+        // A record opened between turns (an old journal) carries over.
+        this.openTurn ??= { start: this.openItems, closed: [], startedMs: entry.ts, known: this.openBaselineKnown };
         this.running = true;
         this.planTouched = false;
         this.activity = { kind: "waiting", detail: "starting" };
@@ -1701,6 +1757,28 @@ export class ChatStore {
         // is not this turn's work.
         if (planSteps(next) !== planSteps(this.plan)) this.planTouched = true;
         this.plan = next;
+        break;
+      }
+      case "open_items": {
+        // LEVEL-SET, like plan: the whole list each time, plus what this
+        // call closed (`closed`, additive). Nothing is drawn here: the turn's
+        // close writes one block of what the turn did (`closeOpenTurn`). A
+        // call outside a turn (an old journal) opens the record, so the next
+        // close still accounts for it.
+        const next = parseOpenItems(ev.items);
+        this.openTurn ??= { start: this.openItems, closed: [], startedMs: entry.ts, known: this.openBaselineKnown };
+        const closed = parseClosedItems(ev.closed);
+        this.openTurn.closed.push(...closed);
+        if (this.openTurn.closed.length > 64) this.openTurn.closed.splice(0, this.openTurn.closed.length - 64);
+        this.noteOpenQuestions([...next, ...closed]);
+        if (closed.some((c) => c.decided)) {
+          const settled = new Map(this.openSettled);
+          for (const c of closed) if (c.decided) settled.set(c.id, c);
+          while (settled.size > 64) settled.delete(settled.keys().next().value!);
+          this.openSettled = settled;
+        }
+        this.openItems = next;
+        this.openBaselineKnown = true;
         break;
       }
       case "permission_request": {
@@ -1974,6 +2052,7 @@ export class ChatStore {
           }),
         );
         this.turnStartedAt = null;
+        this.closeOpenTurn(entry.seq);
         break;
       }
       case "turn_aborted": {
@@ -2001,6 +2080,7 @@ export class ChatStore {
           );
         }
         this.turnStartedAt = null;
+        this.closeOpenTurn(entry.seq);
         // A deliberate stop (Esc / stop chip) is not an error state: the
         // wire's `interrupted` flag is the drivers' structural signal
         // (claude's free-text result string never reliably said so); the
@@ -2020,6 +2100,7 @@ export class ChatStore {
         break;
       }
       case "truncated":
+        this.openBaselineKnown = false;
         this.notice("earlier history was trimmed (the agent's own transcript keeps it)", "info");
         break;
       case "mode_switch":
@@ -2048,6 +2129,9 @@ export class ChatStore {
         this.pendingSends = [];
         this.editing.clear();
         this.backgroundTasks = [];
+        // The source agent's open items are its own notes, not the branch's.
+        this.openItems = [];
+        this.openTurn = null;
         // A portable target received the old conversation as one hidden
         // primer. Its copied source UUIDs/turn ids do NOT exist in the fresh
         // native session, so they must remain display-only. The server applies
@@ -2112,6 +2196,7 @@ export class ChatStore {
           // died with the process too.
           this.reconcileOpenTools();
           this.backgroundTasks = [];
+          this.closeOpenTurn(entry.seq);
         }
         break;
       case "exited":
@@ -2123,6 +2208,7 @@ export class ChatStore {
         this.activityLine = null;
         this.reconcileOpenTools();
         this.exited = { status: (ev.status as number | null) ?? null };
+        this.closeOpenTurn(entry.seq);
         // Background tasks are the CLI's children — they died with it (the
         // CLI SIGTERMs its tracked shells on exit). So did its Remote Control
         // bridge (the driver journals the Off first; this covers old journals).
@@ -2131,6 +2217,9 @@ export class ChatStore {
         // Nothing resumes a dead process on its own.
         this.wakeup = null;
         this.jobs = [];
+        // Open items are KEPT across an exit: the daemon carries a resumed
+        // chat's list (seeded back on resume, nothing journaled), and the
+        // view hides the card while the chat is exited.
         // The reply route for any pending ask died with the process. The
         // driver drains resolutions before Exited, so this is usually a
         // no-op — it covers old journals recorded before that fix.
@@ -2379,6 +2468,31 @@ export class ChatStore {
     const idx = this.toolIndex.get(id);
     const block = idx !== undefined ? this.blocks[idx] : undefined;
     return block !== undefined && block.kind === "tool" ? block : null;
+  }
+
+  /** Questions as `openItemTag` writes them (whitespace folded), so a sent
+   *  line matches; past the cap the oldest go. */
+  private noteOpenQuestions(items: readonly { question: string }[]): void {
+    for (const item of items) {
+      const question = item.question.replace(/\s+/g, " ").trim();
+      this.openQuestions.delete(question);
+      this.openQuestions.add(question);
+      if (this.openQuestions.size > 256) this.openQuestions.delete(this.openQuestions.values().next().value!);
+    }
+  }
+
+  /** Close the running turn's open-items record: one block of what the turn
+   *  did to them (`openTurnSummary`), none when it did nothing. Every kind
+   *  of close calls this (completed, aborted, a fatal error, exit). */
+  private closeOpenTurn(seq: number): void {
+    const turn = this.openTurn;
+    this.openTurn = null;
+    if (turn === null) return;
+    const summary = openTurnSummary(turn.start, this.openItems, turn.closed, turn.startedMs, turn.known);
+    if (summary === null) return;
+    this.blocks.push(this.stamp({ kind: "open_turn", seq, ...summary }));
+    this.openMarkerVersion += 1;
+    this.touchTranscript();
   }
 
   /** Also the client's own channel for local notices (usage summaries,

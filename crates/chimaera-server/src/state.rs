@@ -167,7 +167,9 @@ pub(crate) struct AppState {
     pub(crate) browser_opens: crate::browser_open::BrowserOpens,
     /// Agent binaries resolved via the login shell (with `--version`),
     /// cached per agent for the daemon's lifetime;
-    /// `GET /api/v1/agents?refresh=true` bypasses and refills it.
+    /// `GET /api/v1/agents?refresh=true` refills it at most once per
+    /// `launcher::CATALOG_REFRESH_EVERY` per agent (the launcher sends it on
+    /// every open); `check=true`, a Retry and an install's check always do.
     pub(crate) agent_bins: Mutex<HashMap<agents::AgentKind, launcher::AgentDetection>>,
     /// Recent detection MISSES (the reason, whether the login shell couldn't
     /// answer, and when), served only to the catalog read
@@ -326,6 +328,7 @@ impl AppState {
         let (chat, chat_signals_rx) = chat::new_manager(data_dir.join("chat"));
         let plugin_catalog = plugins::Catalog::load(data_dir.join("plugins"));
         let plugin_guard = plugins::trust::Guard::load(&plugin_catalog);
+        let proxies = proxy::ProxyStore::new(&data_dir, &hostname);
         AppState {
             token,
             started: Instant::now(),
@@ -374,7 +377,7 @@ impl AppState {
             browsers: crate::agent_browser::Browsers::new(),
             events_preauth: std::sync::atomic::AtomicUsize::new(0),
             tickets: Mutex::new(fs::TicketStore::default()),
-            proxies: Mutex::new(proxy::ProxyStore::default()),
+            proxies: Mutex::new(proxies),
             quickopen: Mutex::new(quickopen::QuickOpenCache::default()),
             git: git::GitService::new(),
             compute: compute::ComputeService::new(),

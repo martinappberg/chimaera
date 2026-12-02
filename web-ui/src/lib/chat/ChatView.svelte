@@ -17,6 +17,7 @@
   } from "./paths";
   import { agentCatalog, listAgents } from "../workspace/launcher";
   import { getSignIn, needsSignIn } from "../workspace/agentSignIn";
+  import { chatSendBlocked } from "./sendBlocked";
   import AgentSignInCard from "../workspace/AgentSignInCard.svelte";
   import LimitCard from "./LimitCard.svelte";
   import { canSwitchAccount, limitNotice } from "./limitCard";
@@ -88,6 +89,10 @@
   import type { PendingElicitation } from "./elicitation";
   import PlanApprovalCard from "./PlanApprovalCard.svelte";
   import PlanCard from "./PlanCard.svelte";
+  import OpenCard from "./OpenCard.svelte";
+  import OpenTurnBlock from "./OpenTurnBlock.svelte";
+  import { openMarkerUids, TRIMMED_REASON, type OpenItem } from "./openItems";
+  import { openItemReveal } from "./openReveal.svelte";
   import { planShows } from "./planCard";
   import { openSettingsAt } from "../settings/jump";
   import { ACCOUNT_USAGE_IN_CHAT, getAgentUsage, type AgentUsage } from "../settings/agentUsage";
@@ -115,9 +120,9 @@
   import { pageVisible } from "../shared/visibility";
   import { liveClock } from "../shared/liveClock.svelte";
   import { sameFile } from "../workspace/sameFile.svelte";
-  import ReferenceChip from "../shared/ReferenceChip.svelte";
   import { activeSelection, clearSelection, setSelection } from "../shared/reference";
-  import { quotableRange, quoteChipPosition } from "./quoteSelection";
+  import SelectionReply from "./SelectionReply.svelte";
+  import { insertReplyTags, openItemTag, quoteTag } from "./replyTags";
   import { get } from "svelte/store";
   import { skillBlocksForText, type ComposerCommand } from "./composer";
   import { imageToAttachment, type ImageAttachment } from "./images";
@@ -1295,6 +1300,13 @@
     const index = store.blocks.findIndex((block) => block.uid === uid);
     if (index < 0 || !visible || transcriptEl === null) return null;
     atBottom = false;
+    // A jump is newer intent than a follow still queued (a first mount's
+    // land-at-bottom is forced, so it would ignore `atBottom` and undo this).
+    forceFollow = false;
+    if (followFrame !== null) {
+      cancelAnimationFrame(followFrame);
+      followFrame = null;
+    }
     pagingTranscript = true;
     const page = pageAround(index, store.blocks.length);
     const tail = page.end >= store.blocks.length;
@@ -1308,6 +1320,17 @@
     }
     afterPaging();
     return row;
+  }
+
+  /** Put `el` in the middle of the visible transcript (as far as the
+   *  transcript can scroll), as a jump to an open item lands: the line is
+   *  where the eye is, not at an edge under the pinned cards. */
+  function centerInTranscript(el: HTMLElement): void {
+    if (transcriptEl === null) return;
+    const view = transcriptEl.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    transcriptEl.scrollTop += box.top + box.height / 2 - (view.top + view.height / 2);
+    pinReadingAnchor();
   }
 
   function revealEarlier() {
@@ -1406,12 +1429,16 @@
   // sessions stick to the bottom, otherwise jump back to where the user was
   // reading. Guarded so it never re-fires mid-stream and fights the autoscroll.
   let didRestore = false;
+  /** The restore below has landed: an open-item reveal waits for it, or a
+   *  first mount's land-at-bottom overrides the line it just scrolled to. */
+  let restored = $state(false);
   $effect(() => {
     const el = transcriptEl;
     if (el === null || didRestore || store.hydrating || !renderReady) return;
     didRestore = true;
     const saved = chatScroll(chatId);
     void tick().then(() => {
+      restored = true;
       if (transcriptEl === null) return;
       if (saved.atBottom) {
         scrollToBottom();
@@ -2642,9 +2669,11 @@
   let pinnedWakeup = $state.raw<ScheduledWakeup | null>(null);
   let pinnedJobs = $state.raw<ScheduledJob[]>([]);
   let pinnedGoal = $state.raw<GoalInfo | null>(null);
+  let pinnedOpen = $state.raw<OpenItem[]>([]);
   $effect(() => {
     if (!visible) {
       untrack(() => {
+        pinnedOpen = $state.snapshot(store.openItems);
         pinnedWakeup = $state.snapshot(store.wakeup);
         pinnedJobs = $state.snapshot(store.jobs);
         pinnedGoal = $state.snapshot(store.goal);
@@ -2670,6 +2699,7 @@
     pinnedWakeup = store.wakeup;
     pinnedJobs = store.jobs;
     pinnedGoal = store.goal;
+    pinnedOpen = store.openItems;
   });
   /** What resumes this agent on its own — nothing does in a dead process. */
   const aheadGoal = $derived(store.exited === null && goalLive(pinnedGoal) ? pinnedGoal : null);
@@ -2686,6 +2716,77 @@
     }
     return { count: (aheadWakeup !== null ? 1 : 0) + aheadJobs.length, at, from };
   });
+  /** The agent's open items: none in a dead chat. */
+  const openShown = $derived(store.exited === null ? pinnedOpen : []);
+  /** Each item's first and latest transcript line, re-read only when such
+   *  lines are added or trimmed (not on every chunk). */
+  const openMarkers = $derived.by(() => {
+    void store.openMarkerVersion;
+    void store.trimmedCount;
+    const items = openShown;
+    return untrack(() => openMarkerUids(store.blocks, items));
+  });
+  const openReveal = openItemReveal({
+    sessionId: () => (readOnly ? null : session.id),
+    shown: () => visible && transcriptEl !== null,
+    hydrating: () => store.hydrating || !restored,
+    markers: () => openMarkers,
+    trimmed: () => store.trimmedCount > 0,
+    // Raised (or, for "latest", changed) by the turn still running: no
+    // block yet, so the live end.
+    pending: (id, which) => {
+      const item = openShown.find((i) => i.id === id);
+      return item !== undefined && inRunningTurn(item, which);
+    },
+    toEnd: scrollToBottom,
+    reveal: revealFindMessage,
+    center: centerInTranscript,
+    notice: (text) => store.notice(text, "info"),
+  });
+  /** Why a link into the transcript cannot go: its turn's block was
+   *  trimmed, or never written here (raised before this journal). While
+   *  the turn that raised it runs, the link goes to the live end. */
+  function inRunningTurn(item: OpenItem, which: "first" | "latest"): boolean {
+    const since = store.turnStartMs;
+    return since > 0 && (which === "first" ? item.raisedMs : item.updatedMs) >= since - 1_000;
+  }
+  function openJumpReason(item: OpenItem, which: "first" | "latest"): string | null {
+    if (openMarkers.get(item.id)?.[which] !== undefined || inRunningTurn(item, which)) return null;
+    return store.trimmedCount > 0 ? TRIMMED_REASON : "Raised before this chat's history here.";
+  }
+  /** A turn-end block's Reply: what the item is NOW — still open (its
+   *  current pick), or settled with a decision (what the agent went with).
+   *  One the agent dropped has no Reply (`turnItemReplyable`). */
+  // The same item, not just the same id: an id the agent reused for a new
+  // question (a new raise stamp) is a different item, and this block's
+  // item is gone.
+  // A record without a raise stamp is matched by its question instead.
+  const sameItem = (a: { id: string; raisedMs: number; question: string }, b: { id: string; raisedMs: number; question: string }) =>
+    a.id === b.id && (a.raisedMs > 0 && b.raisedMs > 0 ? a.raisedMs === b.raisedMs : a.question === b.question);
+  function turnItemNow(item: OpenItem): { question: string; pick: string; settled?: "decided" } | null {
+    const current = store.openItems.find((i) => sameItem(i, item));
+    if (current !== undefined) return current;
+    const settled = store.openSettled.get(item.id);
+    return settled !== undefined && sameItem(settled, item)
+      ? { question: settled.question, pick: settled.pick, settled: "decided" }
+      : null;
+  }
+  /** Reply to every item of a turn-end block that can still be answered,
+   *  each as it is now, in the block's order. */
+  function replyToTurnItems(items: OpenItem[]): void {
+    replyToOpen(items.map(turnItemNow).filter((i) => i !== null));
+  }
+  function turnItemReplyable(item: OpenItem): boolean {
+    const settled = store.openSettled.get(item.id);
+    return store.openItems.some((i) => sameItem(i, item)) || (settled !== undefined && sameItem(settled, item));
+  }
+  /** "N more still open from earlier" opens the pinned Open card. */
+  let openShowRequest = $state(0);
+  /** Reply to open items: each item's tag on a new line of this view's
+   *  draft, the caret after the first (`replyTags.ts`). */
+  function replyToOpen(items: { question: string; pick: string; settled?: "decided" | "dropped" }[]) {
+    insertReplyTags(session.id, items.map(openItemTag), { view: quoteOwner });
+  }
   /** Live while visible: it has to flip in the same render as `agentBusy`
    *  (both change at `turn_started`), or a retiring card unfolds for a frame
    *  and its outro freezes it that way. The snapshot while hidden. */
@@ -2697,6 +2798,7 @@
   const pinnedWork = $derived(workParts({
     goal: aheadGoal !== null,
     plan: showPlan,
+    open: openShown.length > 0,
     agents: pinnedAgents.length > 0,
     background: pinnedBackgroundTasks.length > 0,
     schedule: aheadScheduled.count > 0,
@@ -3043,101 +3145,38 @@
     return () => clearTimeout(timer);
   });
 
-  // --- context bridge: quoting a passage of this transcript -----------------
-  // A selection here is published like a file view's, and the chip (or the
-  // reference chord) quotes it into THIS view's composer. The chip floats on
-  // the chat root, not in the column: the reading anchor binary-searches the
-  // column's children as a vertical stack, which a floating child would
-  // break. A chat that can't take a message offers no quote.
+  // --- context bridge: replying to a passage of this transcript ------------
+  // A selection here is published like a file view's; the reply box at it
+  // (`SelectionReply`) or the reference chord puts its quote tag in THIS
+  // view's composer. The box floats on the chat root, not in the column: the
+  // reading anchor binary-searches the column's children as a vertical
+  // stack, which a floating child would break. A chat that can't take a
+  // message offers no box.
   const quoteOwner = {};
-  let quoteChip = $state<{ x: number; y: number } | null>(null);
   /** Nothing to type into (and so nothing to quote into): a read-only
    *  subagent view, or a session that ended, degraded or failed. */
-  const composerDisabled = $derived(
-    readOnly || store.exited !== null || store.degraded || store.fatalError !== null || preflightSignIn,
-  );
+  const composerDisabled = $derived(chatSendBlocked(store, { readOnly, signInNeeded }));
   const incompatibleRuntime = $derived(/GLIBC_[\d.]+[^\n]*not found/.test(store.fatalError ?? ""));
 
-  function dropQuote(): void {
-    quoteChip = null;
-    clearSelection(quoteOwner);
-  }
-
-  /** The chip's rendered box once shown; before that, an estimate from the
-   *  chat font (its label is `--text-xs`, fifteen mono glyphs). */
-  function quoteChipSize(host: HTMLElement): { width: number; height: number } {
-    const chip = host.querySelector<HTMLElement>(":scope > .ref-chip");
-    if (chip !== null) return { width: chip.offsetWidth, height: chip.offsetHeight };
-    const xs = Math.max(9, chatFontSize - 2);
-    return { width: Math.ceil(xs * 0.62 * 15 + 26), height: Math.ceil(xs + 12) };
-  }
-
-  function placeQuoteChip(range: Range): void {
-    const host = chatEl;
-    const scroller = transcriptEl;
-    if (host === null || scroller === null) return;
-    const next = quoteChipPosition(range, host, scroller, quoteChipSize(host));
-    if (quoteChip === null || quoteChip.x !== next.x || quoteChip.y !== next.y) quoteChip = next;
-  }
-
-  /** Geometry only: the selection moved (a scroll, a reflow), not what is
-   *  selected. */
-  function reanchorQuoteChip(): void {
-    const column = columnEl;
-    if (quoteChip === null || column === null) return;
-    const range = quotableRange(column);
-    if (range !== null) placeQuoteChip(range);
-  }
-
-  function syncQuoteSelection(): void {
-    const column = columnEl;
-    const range = column !== null ? quotableRange(column) : null;
-    const text = range !== null ? (document.getSelection()?.toString() ?? "") : "";
-    if (range === null || text.trim() === "") {
-      dropQuote();
+  /** The selection reply box's selection, published for the reference
+   *  chord (App quotes it into this view's draft as a tag). A drag fires
+   *  this per tick: publish only a change. */
+  function publishQuote(text: string | null): void {
+    if (text === null) {
+      clearSelection(quoteOwner);
       return;
     }
-    // A drag fires this per tick: publish only a change, so the app's
-    // target resolution and every selection subscriber stay still.
     const current = get(activeSelection);
     if (current?.kind !== "chat" || current.view !== quoteOwner || current.text !== text) {
       setSelection(quoteOwner, { kind: "chat", sessionId: session.id, text, view: quoteOwner });
     }
-    const shown = quoteChip !== null;
-    placeQuoteChip(range);
-    // First show places against an estimate; re-place once the chip has a box.
-    if (!shown) void tick().then(reanchorQuoteChip);
   }
-
-  $effect(() => {
-    const scroller = transcriptEl;
-    const column = columnEl;
-    if (scroller === null || column === null || !visible || composerDisabled) return;
-    // Re-anchor once per frame on a scroll (capturing, so a wide table's own
-    // scroll counts) and on a reflow with none (a pane resize, the column
-    // growing under a streamed reply).
-    let frame = 0;
-    const reanchor = () => {
-      if (frame !== 0 || quoteChip === null) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        reanchorQuoteChip();
-      });
-    };
-    const opts = { capture: true, passive: true } as const;
-    const reflow = new ResizeObserver(reanchor);
-    reflow.observe(scroller);
-    reflow.observe(column);
-    document.addEventListener("selectionchange", syncQuoteSelection);
-    scroller.addEventListener("scroll", reanchor, opts);
-    return () => {
-      document.removeEventListener("selectionchange", syncQuoteSelection);
-      scroller.removeEventListener("scroll", reanchor, opts);
-      reflow.disconnect();
-      if (frame !== 0) cancelAnimationFrame(frame);
-      dropQuote();
-    };
-  });
+  /** A reply typed at a selection: the passage's tag and the words, on a
+   *  new line of this view's draft. */
+  function replyToPassage(passage: string, typed: string): void {
+    const tag = quoteTag(passage);
+    if (tag !== null) insertReplyTags(session.id, [tag], { trailing: typed, view: quoteOwner });
+  }
 </script>
 
 <!-- The outside-dismiss action closes any open header menu / the /mcp panel on
@@ -3413,9 +3452,9 @@
               <div class="bubble">
                 {#if agentKind === "claude" && block.checkpoint?.id}
                   <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: pageSent?.body ?? block.text, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
-                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : (pageSent?.body ?? block.text)} onOpenPath={openProsePath} resolvePaths={prosePaths} />{/snippet}
+                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : (pageSent?.body ?? block.text)} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
                   </ModSite>
-                {:else}<UserText {terminals} {onOpenTerminal} text={pageSent?.body ?? block.text} onOpenPath={openProsePath} resolvePaths={prosePaths} />{/if}
+                {:else}<UserText {terminals} {onOpenTerminal} text={pageSent?.body ?? block.text} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
               </div>
             {/if}
           </div>
@@ -3569,6 +3608,14 @@
             >{#if item.block.detail !== null}<span class="goal-detail">{" · "}{item.block.detail}</span>{/if}</span
           >
         </button>
+      {:else if item.block.kind === "open_turn"}
+        <OpenTurnBlock
+          block={item.block}
+          sourceIndex={item.index}
+          onReply={composerDisabled ? null : replyToTurnItems}
+          canReply={turnItemReplyable}
+          onShowOpen={openShown.length > 0 ? () => (openShowRequest += 1) : null}
+        />
       {:else if item.block.kind === "notice"}
         {@const hook = item.block.tone === "info" ? hookNotice(item.block.text) : null}
         {#if hook}
@@ -3802,6 +3849,7 @@
                     text={send.origin === "page" ? (splitPageMessage(send.text)?.body ?? send.text) : send.text}
                     onOpenPath={openProsePath}
                     resolvePaths={prosePaths}
+                    openQuestions={store.openQuestions}
                   />
                 </div>
               {/if}
@@ -3881,40 +3929,41 @@
     <div class="later-spacer" bind:this={laterSpacerEl} aria-hidden="true"></div>
   </div>
 
-  {#if quoteChip !== null}
-    <ReferenceChip x={quoteChip.x} y={quoteChip.y} quote />
+  {#if visible && !composerDisabled}
+    <!-- Floats on the chat root, never in .column (the reading anchor). -->
+    <SelectionReply column={columnEl} scroller={transcriptEl} host={chatEl} onSelection={publishQuote} onReply={replyToPassage} />
   {/if}
 
-  {#snippet agentsTray(embedded: boolean)}
+  {#snippet agentsTray(embedded: boolean, shown = true)}
     <AgentsTray
       agents={pinnedAgents}
       subagents={store.subagents}
       {modelName}
-      {visible}
+      visible={visible && shown}
       {embedded}
       onOpen={onOpenSubagent}
       onStop={!readOnly && supports("stop_task") ? stopTask : undefined}
     />
   {/snippet}
-  {#snippet backgroundTray(embedded: boolean)}
+  {#snippet backgroundTray(embedded: boolean, shown = true)}
     <!-- Background work (backgrounded Bash / workflows) — stopTask sends the
          native task key the wire gave us; the driver passes it through. -->
     <BackgroundTray
       tasks={pinnedBackgroundTasks}
       {modelName}
-      {visible}
+      visible={visible && shown}
       {embedded}
       onOpen={onOpenSubagent}
       onStop={!readOnly && supports("stop_task") ? stopTask : undefined}
     />
   {/snippet}
-  {#snippet aheadCard(part: "all" | "goal" | "schedule", embedded: boolean)}
+  {#snippet aheadCard(part: "all" | "goal" | "schedule", embedded: boolean, shown = true)}
     <AheadCard
       wakeup={aheadWakeup}
       jobs={aheadJobs}
       goal={aheadGoal}
       running={agentBusy}
-      {visible}
+      visible={visible && shown}
       {part}
       {embedded}
       onStopLoop={stopLoop}
@@ -3927,13 +3976,28 @@
     />
   {/snippet}
 
-  {#snippet planCard(embedded: boolean)}
+  {#snippet planCard(embedded: boolean, shown = true)}
     <PlanCard
       entries={pinnedPlan}
       running={agentBusy && planTouched}
       doing={store.activity?.kind === "tool" ? store.activity.detail : null}
-      {visible}
+      visible={visible && shown}
       {embedded}
+    />
+  {/snippet}
+
+  {#snippet openCard(embedded: boolean, shown = true)}
+    <OpenCard
+      items={openShown}
+      visible={visible && shown}
+      {embedded}
+      {readOnly}
+      onReply={(item) => replyToOpen([item])}
+      onReplyAll={replyToOpen}
+      onJump={(item, which) => openReveal.jump({ openItem: item.id, which })}
+      jumpDisabledReason={openJumpReason}
+      hasBlock={(item) => openMarkers.get(item.id)?.latest !== undefined}
+      showRequest={openShowRequest}
     />
   {/snippet}
 
@@ -3946,14 +4010,17 @@
       agents={pinnedAgents}
       tasks={pinnedBackgroundTasks}
       goal={aheadGoal}
+      open={openShown}
+      openRequest={openShowRequest}
       scheduled={aheadScheduled}
       {visible}
     >
-      {#snippet agentRows()}{@render agentsTray(true)}{/snippet}
-      {#snippet backgroundRows()}{@render backgroundTray(true)}{/snippet}
-      {#snippet goalRows()}{@render aheadCard("goal", true)}{/snippet}
-      {#snippet scheduleRows()}{@render aheadCard("schedule", true)}{/snippet}
-      {#snippet planRows()}{@render planCard(true)}{/snippet}
+      {#snippet agentRows(shown: boolean)}{@render agentsTray(true, shown)}{/snippet}
+      {#snippet backgroundRows(shown: boolean)}{@render backgroundTray(true, shown)}{/snippet}
+      {#snippet goalRows(shown: boolean)}{@render aheadCard("goal", true, shown)}{/snippet}
+      {#snippet scheduleRows(shown: boolean)}{@render aheadCard("schedule", true, shown)}{/snippet}
+      {#snippet planRows(shown: boolean)}{@render planCard(true, shown)}{/snippet}
+      {#snippet openRows(shown: boolean)}{@render openCard(true, shown)}{/snippet}
     </WorkStrip>
   {:else}
     {#if pinnedAgents.length > 0}
@@ -3964,6 +4031,10 @@
     {/if}
     {#if aheadGoal !== null || aheadScheduled.count > 0}
       {@render aheadCard("all", false)}
+    {/if}
+    <!-- Directly above Tasks, so the task list stays nearest the composer. -->
+    {#if openShown.length > 0}
+      {@render openCard(false)}
     {/if}
     {#if showPlan}
       {@render planCard(false)}
@@ -4198,6 +4269,7 @@
   /* The pinned cards (subagents, background, plan) keep their borders on
      the column's text edges and stack 6px apart. */
   .chat > :global(.plan-card),
+  .chat > :global(.open-card),
   .chat > :global(.ahead.pinned-card),
   .chat > :global(.strip),
   .chat > :global(.tray),
@@ -4207,7 +4279,7 @@
     margin: 6px auto;
     box-sizing: border-box;
   }
-  .chat > :global(:is(.tray, .plan-card, .wake-card, .ahead, .strip) + :is(.tray, .plan-card, .wake-card, .ahead, .strip)) {
+  .chat > :global(:is(.tray, .plan-card, .open-card, .wake-card, .ahead, .strip) + :is(.tray, .plan-card, .open-card, .wake-card, .ahead, .strip)) {
     margin-top: 0;
   }
   .startup-detail {

@@ -14,7 +14,7 @@ Work that resumes an agent on its own, shown in its chat: Claude Code's `/loop` 
 
 ## The folded work strip
 
-- **What & when.** When three or more kinds of work are pinned at once — tasks, subagents, background work, a goal, a schedule — the cards fold into one line, so a busy chat never grows a tower of cards.
+- **What & when.** When three or more kinds of work are pinned at once — tasks, open items, subagents, background work, a goal, a schedule — the cards fold into one line, so a busy chat never grows a tower of cards.
 - **How it's used.** The goal leads the line, otherwise tasks, otherwise the busiest kind. Every category has a text label beside its distinct glyph and count or time: Tasks 1/3, Running 1, Scheduled in 4m. Tasks show the current step when there is room. Running uses an activity icon instead of an hourglass. Each part is a button that opens that kind's rows under the line, one at a time; the goal's part opens straight to its detail.
 - **Background agents.** An agent that continues after the parent reply counts under Running alongside commands and other detached work. For example, one command plus one background agent shows Running 2; expanding it identifies each kind and keeps the agent conversation link and individual stop controls. Agents still working within the parent turn use the Agents category.
 - **Key behaviors.** It folds at three kinds and unfolds only when one kind is left, so it doesn't flip as subagents come and go. Tasks participate in both the folding threshold and the strip itself. Rows inside it are the cards' own (`embedded`), with their stop and cancel actions. A narrow strip scrolls horizontally, keeping every category reachable without stacking.
@@ -28,9 +28,9 @@ Work that resumes an agent on its own, shown in its chat: Claude Code's `/loop` 
 ## Rail, dashboard and notifications
 
 - A chat between loop ticks keeps a calm idle glyph (never "done") with a small clock after its name; the tooltip says "next in 4m · <reason>". Closing it asks first, because that ends the loop.
-- The dashboard's Now line and agent cards read "wakes in 4m · <reason>"; the chat is not counted as finished.
+- The dashboard's Running section reads "wakes in 4m · <reason>" on the agent's card or row, ticking while the dashboard is shown.
 - The turn-end "done" notification is held while anything is scheduled, so a loop notifies once, when its last tick ends with nothing left. Each tick still marks the chat unread.
-- **Where it lives.** `scheduledWake`, `dotState`, `dotTitle`, `isBusy` in `workspace/sessions.ts`; `WakeRing.svelte` in the rail (`App.svelte`) and `AgentCard.svelte` / `NowLine.svelte`; the row's `next_wake` / `goal` from `ChatInfo` (`chimaera-agent/src/lib.rs`), the hold in `notices.rs`.
+- **Where it lives.** `scheduledWake`, `dotState`, `dotTitle`, `isBusy` in `workspace/sessions.ts`; `WakeRing.svelte` in the rail (`App.svelte`) and `runningPhrase` in `dashboard/running.ts`; the row's `next_wake` / `goal` from `ChatInfo` (`chimaera-agent/src/lib.rs`), the hold in `notices.rs`.
 
 ## Restarts
 

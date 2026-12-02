@@ -183,7 +183,7 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   `/compact` rides its own CLI catalog as prompt text. Manual and automatic compaction on either
   agent normalize to one journaled lifecycle: while history is being summarized the live status
   reads **"compacting context"** with an indeterminate progress track (no invented percentage),
-  the dashboard carries the same now-line, and completion becomes a quiet transcript notice
+  and completion becomes a quiet transcript notice
   (including Claude's pre-summary token count when reported) that says whose it was: "context
   auto-compacted · N tokens summarized" when the agent compacted on its own, "context compacted · …"
   when you asked. Reconnect/replay restores an active compaction instead of falling back to a
@@ -397,7 +397,7 @@ unused week reads 0%); an
   shows for an agent that reports neither (Cursor). Subscription usage (`/usage`, `/cost`, the
   meter) shows **percentages, never dollars**.
 - **Where.** `ChatHeader.svelte`, `UsageMeter.svelte`, `EffortPopover.svelte`, `UsagePanel.svelte`,
-  `../shared/UsageBars.svelte` + `../shared/usage.ts` (levels, reset wording, the headline); store fields fed by
+  `web-ui/src/lib/shared/UsageBars.svelte` + `web-ui/src/lib/shared/usage.ts` (levels, reset wording, the headline); store fields fed by
   `model_switched`/`effort_state`/`mode_changed`/`rate_limit`/`context_usage`/`remote_control`
   events. Commands `set_model`/`set_effort`/`set_mode`/`set_thinking`/`set_ultracode`/`get_usage`/
   `set_remote_control`.
@@ -457,8 +457,15 @@ unused week reads 0%); an
   now requested (`turn/start.summary: "auto"`, unless the user's config sets its own).
 - **File references are links.** A path in agent prose, in inline code (the whole span, or the
   paths inside a command like `cat results/x.csv`), in a markdown link target
-  (`[x](src/a.rs#L10)`, `%20` escapes), or in your own message becomes a link once the daemon
-  confirms it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
+  (`[x](src/a.rs#L10)`, `%20` escapes, or spaces as written: chat reads
+  `[summary](notes/Gayoso 2026 — model.md)` and `![plot](figs/run 2.png)` as a link and an embed
+  when the target is plainly a file, with an extension, though CommonMark does not; prose in
+  brackets and web addresses stay text; documents stay strict and `document_guide` asks for
+  `%20`), or in your own message becomes a link once the daemon
+  confirms it. A link or embed whose target is a local `file:` URL (`[x](file:///tmp/run/x.png)`,
+  `file://localhost/…`), as agents other than Claude write them (Antigravity does), is the
+  absolute path it names; the daemon resolves an absolute path inside the workspace or outside
+  it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
   `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
   the candidates resolve against the session's live cwd, its spawn cwd and the workspace root,
@@ -591,20 +598,27 @@ unused week reads 0%); an
   button the app made runs anything, never one an agent's raw HTML forged. Nothing runs without the
   click, and a block still streaming has no button (`chat/runCommand.ts`; App's `runOnce`).
 - **Quote part of a reply back to the agent.** Select any text in the transcript — a sentence of a
-  reply, a few table rows, a line of tool output — and a quiet **`>` quote in reply** chip appears at
-  the selection's end (the context bridge's chip; the chord `⇧⌘R` / `Ctrl+Shift+R` does the same).
-  It quotes the selection into **this chat's own** composer as a Markdown blockquote — lines kept,
-  so a table stays rows of cells; control characters become spaces, blank-line runs fold, capped
-  at 8 KB — on its own paragraph after anything already drafted, with the caret below it for the
-  question. Never sent by itself, and never to another agent: a chat that can't take a message
-  (exited, degraded) offers no chip, and one whose agent stopped shows it disabled. A chat mounted
-  twice (the Mastermind dock and a pane) quotes into the composer under the selection. A sent message shows its quoted lines (`>`-led) muted, markers kept, so the
-  question stands apart. Copying a passage and pasting it into a *terminal* agent tags it
-  ` [from <chat> reply] ` (copy provenance). Where: `ChatView.svelte` (publishes the selection,
-  floats `shared/ReferenceChip.svelte` on the chat root — not in the column, whose children the
-  reading anchor walks as a stack; the DOM helpers are `quoteSelection.ts`), `shared/reference.ts` (`ChatSelection`, `composeChatQuote`,
-  `quoteRuns`), `App.svelte` (`refTargetSession`, `referenceSelection`), `composerBus.ts` (the
-  `block` placement) + `composer.ts` (`draftWithInsert`), `UserText.svelte`.
+  reply, a few table rows, a line of tool output — and only a small round comment icon ("Reply to
+  this") appears at the selection's end, in the gutter when there is room
+  (`SelectionReply.svelte`; it replaced the earlier "`>` quote in reply" chip). It covers nothing
+  and changes nothing about the selection, so copying and Shift+arrows work as before. A click (or
+  Enter / Space on it) opens a small reply box there: the passage, "Reply here" and the return
+  hint. Enter puts the passage into **this chat's own** draft as a quote tag (`“⟨first words⟩…`,
+  a pill like an open item's [reply tag](#open-items)) with the typed words after it, on a new
+  line; it never sends. The chord `⇧⌘R` / `Ctrl+Shift+R` puts the same tag in without the box. On
+  send the tag expands to a Markdown blockquote of the passage — lines kept, so a table stays rows
+  of cells; control characters become spaces, blank-line runs fold, capped at 8 KB
+  (`composeChatQuote`). Never sent by itself, and never to another agent: a chat that can't take
+  a message (exited, degraded, read-only) offers no icon. Escape, a press elsewhere or a new
+  selection removes it; Escape from the box gives the selection back. A sent message shows its
+  quoted lines (`>`-led) muted, markers kept, so the question stands apart. Copying a passage and
+  pasting it into a *terminal* agent tags it ` [from <chat> reply] ` (copy provenance). Where:
+  `SelectionReply.svelte` (floats on the chat root — not in the column, whose children the
+  reading anchor walks as a stack), `replyTags.ts` (the tag forms and their expansion on send),
+  `ChatView.svelte` (publishes the selection), `quoteSelection.ts` (the DOM helpers),
+  `shared/reference.ts` (`ChatSelection`, `composeChatQuote`, `quoteRuns`), `App.svelte`
+  (`refTargetSession`, `referenceSelection`), `composerBus.ts` + `composer.ts`
+  (`draftWithInsert`), `UserText.svelte`.
 - **Hydration + history window.** A fresh attach folds replay into the reducer behind one quiet
   "loading recent conversation" state until the advertised journal `head` arrives; it then mounts
   the newest 64 blocks bottom-anchored in one paint, rather than visibly growing from the oldest
@@ -649,8 +663,8 @@ unused week reads 0%); an
   remains independent on the daemon's session event bus, so none of this pauses the agent.
 - **Where.** `ChatView.svelte` (`renderItems`), `store.svelte.ts` (the `blocks` reducer),
   `AgentMessageMeta.svelte`, `Markdown.svelte`, `UserText.svelte`, `chatPool.ts`, and
-  `layout/Pane.svelte`; timestamp formatting and refresh boundaries live in `../shared/time.ts`, and
-  clipboard writes use `../shared/clipboard.ts`.
+  `layout/Pane.svelte`; timestamp formatting and refresh boundaries live in `web-ui/src/lib/shared/time.ts`, and
+  clipboard writes use `web-ui/src/lib/shared/clipboard.ts`.
 - **Untrusted output.** Everything the model emits is attacker-influenced — see
   [rules/web-ui.md](../../.claude/rules/web-ui.md). Tool-card bodies/diffs render as plain `<pre>`
   (no `{@html}`).
@@ -775,8 +789,9 @@ unused week reads 0%); an
   only on the live app-server connection (`thread/read`, through the driver). Antigravity, Grok
   and Cursor report no subagents on their ACP wires, so they show neither. PROTOCOL.md Pass 42.
 - **The task list is the plan card, whichever tool spells it.** Every plan source — Claude's `TodoWrite` or its incremental `TaskCreate`/`TaskUpdate`/`TaskList` family, chimaera's `update_plan`, Codex's built-in `update_plan`, an ACP agent's plan — arrives as the one `plan` level-set, and none leaves bookkeeping rows in the transcript. The Task family carries more than a checklist, so its rows can show **who owns a step** (`@name`) and **what blocks it** (a dashed checkbox and "after #1": a blocked task is still `todo`), plus a muted detail line when the task's description says more than its subject. Blockers are filtered to ones still open, so finishing a dependency visibly unblocks its dependents. The in-progress summary prefers the agent's own present-continuous `activeForm` ("Running tests"). Plans without these fields render without them.
-- **Chats are asked to keep a plan card, each in its own runtime's words.** The chimaera MCP server's `initialize` instructions ask a chat for the card on any request that edits files or runs more than one command, and the wording depends on the runtime and surface (`mcp.rs` `task_list_instructions(kind, chat)`, `plan_tool_for`). A **Claude chat** is offered chimaera's `update_plan` tool (a whole-list level-set of `{content, status}` steps that the daemon journals as the normalized `plan` event) and asked to use it: Claude Code offers no TaskCreate/TaskUpdate under `-p` (probed on 2.1.300). A **Codex chat** uses its built-in `update_plan`, explicitly enabled by the driver through `config: {"tools.update_plan.enabled": true}` on thread start, resume and fork. The native tool defaults to disabled; an app-server launch flag alone did not expose it in the live probe. No second MCP task tool is offered (PROTOCOL.md Pass 48). `update_plan` also takes `{advance: true}` — finish the step in progress, start the next — against a bounded per-session copy of the plan, and every reply names the step now in progress and how many remain, so keeping the card current costs one small call per step. The plan paragraph leads chimaera's instructions (directly after active plugins' guidance, which has a budget of its own: [plugins](plugins.md)) so it always falls within the first 4096 characters Claude Code keeps. An **Antigravity chat** is offered the same `update_plan` and the same paragraph (it has no plan tool of its own; its calls draw no row). The other **ACP chats** are told what their runtime really has (live-probed, PROTOCOL.md Pass 45) and are not offered chimaera's tool: a **Cursor chat** is pointed at its built-in TodoWrite, whose list reaches the client as `cursor/update_todos` and draws the card (`acp.rs` folds `merge: true` by id, answers the documented `accepted` outcome, and hides the agent's own `Update TODOs` rows); a **Grok chat** at its `todo_write`, which arrives as the ACP `plan` update (its `todo_write` rows are hidden too). A **terminal session** of any kind gets neither: its own task list renders in the terminal. `update_plan` stays in `mcp::ALWAYS_ALLOWED_TOOLS` (Claude `permissions.allow`; Codex and the ACP chats `mcp_auto_approve`), harmless where the tool isn't listed, and the Claude driver hides its `mcp__chimaera__update_plan` call row (`claude.rs` `CHIMAERA_PLAN_TOOL`). A plan written as a file or prose draws nothing.
-- **Pre-allowed chimaera tools are silent on every chat runtime.** `mcp::ALWAYS_ALLOWED_TOOLS` (`notify`, the document tools, `open_browser`, `update_plan`, the agent browser's read tools plus `browser_navigate`/`browser_show`/`browser_close`) and an active plugin's tools raise no permission card: Claude through the generated `permissions.allow`, Codex through `SpawnSpec.mcp_auto_approve` (its app-server elicits every MCP call), and since Pass 45 the ACP chats (Antigravity, Grok, Cursor) through the same `mcp_auto_approve`, which `chat.rs` sets for them and the ACP driver answers at the `session/request_permission` with the offered allow-once option. Each agent names an MCP call in its own live-captured shape, and the driver pre-approves only an exact match — one server, a listed tool, the title agreeing with the structured fields — so a shell command, another server, an unlisted tool such as `list_terminals`, or a reworded frame still asks. The agent keeps no standing grant (never allow-always), so what runs silently is exactly the daemon's list. **Verified live (2026-10-15, Pass 45)** in this worktree's isolated daemon, one turn each asking for `notify`, `open_browser` and `list_terminals`: a Cursor chat and a Grok chat each journaled three tool rows and exactly one `permission_request` — `list_terminals` — with `notify` and `open_browser` run unasked; the same Cursor turn then drew three `plan` level-sets from its TodoWrite (`alpha`/`beta`: todo → done/todo → done/done) and a kept chat showed the card with 1/3 done, the second step in flight and no `Update TODOs` rows; Grok's `todo_write` drew its `plan` (`alpha` done, `beta` todo). An Antigravity chat (its managed package copied into the isolated daemon's own root) did the same: three rows, one ask for `list_terminals`. `just chat-smoke-acp` passed for all three (the Cursor case now asks through a shell command: Cursor applies its own file edits without a permission request, and only a command outside its allowlist asks).
+- **Chats are asked to keep a plan card, each in its own runtime's words.** The chimaera MCP server's `initialize` instructions ask a chat for the card on any request that edits files or runs more than one command, and the wording depends on the runtime and surface (`mcp.rs` `task_list_instructions(kind, chat)`, `plan_tool_for`). A **Claude chat** is offered chimaera's `update_plan` tool (a whole-list level-set of `{content, status}` steps that the daemon journals as the normalized `plan` event) and asked to use it: Claude Code offers no TaskCreate/TaskUpdate under `-p` (probed on 2.1.300). A **Codex chat** uses its built-in `update_plan`, explicitly enabled by the driver through `config: {"tools.update_plan.enabled": true}` on thread start, resume and fork. The native tool defaults to disabled; an app-server launch flag alone did not expose it in the live probe. No second MCP task tool is offered (PROTOCOL.md Pass 48). `update_plan` also takes `{advance: true}` — finish the step in progress, start the next — against a bounded per-session copy of the plan, and every reply names the step now in progress and how many remain, so keeping the card current costs one small call per step. Every runtime's paragraph asks for steps of a few words, no explanations, and for the whole list to be sent again, revised, when the work changes; the finish rule asks the agent to update the list itself before its final reply (completed only for finished work, in_progress only for work still running, pending for the rest). The plan paragraph leads chimaera's instructions (directly after active plugins' guidance, which has a budget of its own: [plugins](plugins.md)) so it always falls within the first 4096 characters Claude Code keeps. An **Antigravity chat** is offered the same `update_plan` and the same paragraph (it has no plan tool of its own; its calls draw no row). The other **ACP chats** are told what their runtime really has (live-probed, PROTOCOL.md Pass 45) and are not offered chimaera's tool: a **Cursor chat** is pointed at its built-in TodoWrite, whose list reaches the client as `cursor/update_todos` and draws the card (`acp.rs` folds `merge: true` by id, answers the documented `accepted` outcome, and hides the agent's own `Update TODOs` rows); a **Grok chat** at its `todo_write`, which arrives as the ACP `plan` update (its `todo_write` rows are hidden too). A **terminal session** of any kind gets neither: its own task list renders in the terminal. `update_plan` stays in `mcp::ALWAYS_ALLOWED_TOOLS` (Claude `permissions.allow`; Codex and the ACP chats `mcp_auto_approve`), harmless where the tool isn't listed, and the Claude driver hides its `mcp__chimaera__update_plan` call row (`claude.rs` `CHIMAERA_PLAN_TOOL`). A plan written as a file or prose draws nothing.
+- **A compacted chat gets its plan back.** A compaction's summary keeps no MCP tool state, and a long Claude chat whose context was compacted stopped updating its card. When a chat's context is compacted (automatically or by `/compact`) and its plan still has a step not completed, the agent is handed a short note, invisible in the transcript and starting no turn: every step with its tool status word (`completed`, `in_progress`, `pending`; each cut to 80 characters, the oldest completed steps folded past about 1.5 KB) and how to keep the card current (`chimaera_agent::model::plan_reanchor_note`). A **Claude chat** gets it as the answer of its `SessionStart` `compact` command hook (the plan `update_plan` last drew, `mcp::PLANS`), with the line to load the tool through ToolSearch should the model think it unloaded; a **Codex chat** through the driver's `thread/inject_items` right after the `contextCompaction` item completes (Codex's own last plan), together with the cluster developer note, which a compaction drops too. No plan, or every step completed: no note. The ACP chats get none (no compaction signal reaches the driver), and a daemon restart forgets the plan (PROTOCOL.md Pass 69).
+- **Pre-allowed chimaera tools are silent on every chat runtime.** `mcp::ALWAYS_ALLOWED_TOOLS` (`notify`, `highlight_result`, the document tools, `open_browser`, `update_plan`, `open_items`, the agent browser's read tools plus `browser_navigate`/`browser_show`/`browser_close`) and an active plugin's tools raise no permission card: Claude through the generated `permissions.allow`, Codex through `SpawnSpec.mcp_auto_approve` (its app-server elicits every MCP call), and since Pass 45 the ACP chats (Antigravity, Grok, Cursor) through the same `mcp_auto_approve`, which `chat.rs` sets for them and the ACP driver answers at the `session/request_permission` with the offered allow-once option. Each agent names an MCP call in its own live-captured shape, and the driver pre-approves only an exact match — one server, a listed tool, the title agreeing with the structured fields — so a shell command, another server, an unlisted tool such as `list_terminals`, or a reworded frame still asks. The agent keeps no standing grant (never allow-always), so what runs silently is exactly the daemon's list. **Verified live (2026-10-15, Pass 45)** in this worktree's isolated daemon, one turn each asking for `notify`, `open_browser` and `list_terminals`: a Cursor chat and a Grok chat each journaled three tool rows and exactly one `permission_request` — `list_terminals` — with `notify` and `open_browser` run unasked; the same Cursor turn then drew three `plan` level-sets from its TodoWrite (`alpha`/`beta`: todo → done/todo → done/done) and a kept chat showed the card with 1/3 done, the second step in flight and no `Update TODOs` rows; Grok's `todo_write` drew its `plan` (`alpha` done, `beta` todo). An Antigravity chat (its managed package copied into the isolated daemon's own root) did the same: three rows, one ask for `list_terminals`. `just chat-smoke-acp` passed for all three (the Cursor case now asks through a shell command: Cursor applies its own file edits without a permission request, and only a command outside its allowlist asks).
 - **Pinned work.** Tasks, subagents and background work distinguish what the agent plans to do,
   who is working, and what continues in the background. Only non-empty cards render. Three or more
   kinds, including goals and schedules, fold into one labelled [work strip](loops-and-goals.md#the-folded-work-strip),
@@ -794,8 +809,9 @@ unused week reads 0%); an
   turn completion never marks tasks done by inference. A completed plan
   folds away when the agent moves on without changing it; a new plan replaces it. The heading toggles
   the list at any time. Completion ticks and fold motion respect visibility and reduced motion.
-  The workspace dashboard continues to show live tasks first and finished ones as a count, preserving work in
-  flight. **A subagent's task list is its own**: its `Task*` calls never reach the parent stream, so
+  The workspace dashboard's Running section shows each chat's progress as `done/total` and the step in
+  progress, from the session row's `plan` (`{done, total, current?, next?}`, `null` without a plan; folded in
+  `ChatInfo.plan`, cleared on exit, seeded again on a resume). **A subagent's task list is its own**: its `Task*` calls never reach the parent stream, so
   they cannot appear in the parent's plan (verified live) — the subagent surfaces as its Agent row
   and tray entry instead. Where the two connect is `owner`: a task claimed by a teammate shows
   `@name`, which is the same identity `TaskStop` accepts.
@@ -900,6 +916,133 @@ unused week reads 0%); an
   marker + markdown) / `permission_resolved`, `question_request` / `question_resolved`,
   `background_tasks` (level-set + one-shot `closed` verdicts). Wire facts:
   `crates/chimaera-agent/PROTOCOL.md` pass 8 and "Claude: subagents + queueing truth".
+
+## Open items
+
+- **What & when.** What waits on the user while the agent keeps working: a choice it would
+  otherwise have asked about, with its recommendation. Only the question and the recommended pick
+  are required; the agent adds, when it helps, what depends on the choice, why it recommends the
+  pick, and the other options (up to five, each a name and an optional note). Nothing forces a
+  shape: a simple choice stays one line. A
+  recommendation is not a decision: the agent carries on with what does not depend on the choice,
+  and answering is an ordinary reply. Permissions and direct questions keep their own cards.
+  Design record:
+  [docs/design/dashboard-redesign-plan.md](../design/dashboard-redesign-plan.md#open-items).
+- **How it's used.** Nothing to set up. The agent calls the chimaera MCP tool `open_items` on its
+  own, and the chat shows:
+  - **The Open card**, pinned above Tasks in the pinned-card recipe (`OpenCard.svelte`). It stays
+    folded to one line — "Open · ⟨first question⟩ · n" — and never opens itself or takes focus; a
+    user's toggle holds until the list empties. Unfolded, its heading is the diamond, "Open", the
+    count, **Reply to all** and the fold control, and the card grows with its items: there is no
+    inner scroll box. Past half the chat pane the card scrolls as a whole. Each item is one line
+    in the chat's body type (`OpenItemRow.svelte`): the question, then the pick led by a small
+    "Recommended" tag, drawn like a reply tag (a faint accent tint). A click opens that item in place: the reason and why as
+    one paragraph cut at two lines, the other options by name on one muted line, then quiet links:
+    **Reply** · **more** · "asked at 5:46 PM" (· "changed at …" once its text changed). **more**
+    shows only when the row hides something and jumps to the block where the agent laid it all
+    out. One item is open at a time. With three or more kinds of pinned work, the card folds
+    into the [work strip](loops-and-goals.md#the-folded-work-strip) as its own kind ("Open", after
+    the goal and Tasks).
+  - **"Left open for you" at the end of the answer** (`OpenTurnBlock.svelte`). When a turn ends,
+    its answer closes with a block in the answer's own type, after the "Written this turn" line:
+    the label "Left open for you", then each item the turn raised or reworded: the question in
+    bold with why it matters, then the recommendation as an ordinary sentence led by a small
+    "Recommended" tag (the reply tag's look), the pick in bold, ": " and the reason, then "Other options" as a short list
+    (each name, ": " and its note) when the agent named any, and a quiet **Reply**. A short item
+    is just the question and the recommendation. When older items still wait, the label adds "N more from earlier", which
+    unfolds the pinned card; when two or more of the block's items can still be answered, it adds **Reply to all**. Nothing is drawn mid-turn, and the tool call itself draws no row.
+  - **A decided item** — a choice the agent says it made itself — is one muted line with a tick in
+    that block: "⟨question⟩ Went with ⟨pick⟩." It does not join the list.
+  - **An item answered or no longer applicable** simply leaves the list. No line marks it; the
+    block that raised it stays in the transcript as its trace.
+  - **Reply tags.** **Reply** (on a row or in the block) and **Reply to all** put one tag per item
+    into the composer on a new line, the caret after the first (`replyTags.ts`,
+    `insertReplyTags`). A tag shows as a pill (`◇ ⟨question⟩`), moves and deletes as one unit, and
+    typing at it goes after it; the user's own words follow it. On send each tag expands to a
+    quoted line, so the agent reads the question and its recommendation (`> ⟨question⟩ (you
+    recommended: ⟨pick⟩)`). The sent bubble draws the tag again as a pill, with the user's words
+    after it (`UserText.svelte`). A saved draft keeps its tags across a reload (`drafts.ts`). A
+    subagent's read-only view has no Reply.
+  - **Replying to a selection** (`SelectionReply.svelte`). Select text in an answer and only a
+    small round comment icon ("Reply to this") appears at the end of the selection; it covers
+    nothing and changes nothing about the selection. A click (or Enter / Space on it) opens a
+    reply box there with the passage and "Reply here". Enter puts the passage as a quote tag
+    (`“⟨first words⟩…`) and the typed words on a new line of this chat's draft; it never sends.
+    Escape, a click elsewhere or a new selection removes the icon.
+  - **The links** scroll the transcript to the "Left open for you" block of the turn that raised
+    the item ("asked at") or the newest block that lists it ("changed at"), and mark it for a
+    moment, like Find (`openReveal.svelte.ts`). While that turn is still running there is no block
+    yet, and the link goes to the live end. When the block was trimmed from a long chat, the link
+    is disabled and says "Earlier history has been trimmed."
+  - **From the dashboard.** The dashboard's Open section shows one line per chat with open items,
+    unfolding to the same rows, with its own reply box ([dashboard.md](dashboard.md#open)). Its
+    links open the chat and ask it to scroll to the block once it is shown and replayed
+    (`chatReveal.ts` `requestChatReveal`, dropped after `REVEAL_WAIT_MS`); a trimmed block turns
+    into the same notice.
+- **Where it lives.** Daemon `crates/chimaera-server/src/mcp.rs` (`open_items`, `parse_open_item`,
+  `settle_open_items`, `open_items_tool_def`, `OPEN_ITEMS_INSTRUCTIONS`, `OPEN_ITEMS`,
+  `SETTLED_ITEMS`, `forget_open_items`, `open_items_enabled`); engine
+  `crates/chimaera-agent/src/model.rs` (`AgentEvent::OpenItems`, `OpenItem`, `ClosedItem`, the
+  `OPEN_ITEMS_CAP` / `OPEN_ITEMS_DECIDED_CAP` / `OPEN_ITEMS_CLOSED_CAP` / `OPEN_ITEM_*` caps),
+  `lib.rs` (`ChatInfo.open_items`, folded from the event, cleared on `Exited`, seeded on a
+  resume), `journal.rs` (`reopened()` keeps the last list); the row field in
+  `crates/chimaera-server/src/chat.rs`. UI `web-ui/src/lib/chat/` (`openItems.ts`,
+  `OpenCard.svelte`, `OpenItemRow.svelte`, `OpenTurnBlock.svelte`, `OpenGlyph.svelte`, `RecommendedTag.svelte`,
+  `replyTags.ts`, `SelectionReply.svelte`, `ReplyBox.svelte`, `UserText.svelte`,
+  `openReveal.svelte.ts`, `chatReveal.ts`, the reducer in `store.svelte.ts`, `workStrip.ts`).
+  Wire: the chat event `{"type":"open_items","items":[{id, question, pick, why?, because?,
+  options?: [{name, note?}], raised_ms, updated_ms}], "closed"?:[{id, question, pick, because?,
+  options?, decided, raised_ms}]}` and the session row's `open_items` (the standing items, `null` when
+  empty).
+- **Key behaviors.**
+  - **Nothing steers agents to settle items.** The tool and the instructions ask for a
+    recommendation and say to send the list without an item once it is answered (in the user's
+    words, however they put it) or no longer applies; they never tell an agent to decide on the
+    user's behalf. Items leave the list the way tasks leave a task list. The instructions, which
+    sit right after the chat's plan paragraph (the opening every runtime reads; Codex shows little
+    else), read: "when your reply leaves the user choices to make, put each in the open_items TOOL
+    from the chimaera MCP server, with your recommendation, instead of listing them in your text,
+    and carry on with what does not depend on them; send the list without one once it is answered
+    or no longer applies."
+  - **One tool, the whole list.** `open_items {items}` replaces the last list; `[]` clears it. At
+    most 5 open items, plus at most 5 sent with `"state": "decided"` in the same call. `id` ≤ 40
+    characters, `question` ≤ 120, `pick` ≤ 80, `why` / `because` ≤ 240 each; `options` at most 5,
+    each a bare name or `{name, note?}` (name ≤ 80 on one line, note ≤ 160), never the pick itself.
+    Only `id`, `question` and `pick` are required. `id`, `question` and `pick` are one line of plain text: a line break,
+    a control character or an invisible formatting character (bidi embeddings, overrides and
+    isolates, U+061C, the zero-width space, the left-to-right and right-to-left marks,
+    U+2060–U+2064, the BOM; `mcp.rs` `is_invisible_format`) is refused. The zero-width joiner and
+    non-joiner are allowed: scripts and emoji need them. The prose fields have that formatting
+    stripped and their whitespace folded to single spaces; another control character there is
+    refused. Unknown fields, another `state` and repeated ids are refused. Each refusal names the
+    field, so the agent rewrites it.
+  - **Closing.** An `id` the next call leaves out closes: the event's `closed` records it with
+    `decided: false`, and its `pick` stays the last recommendation, never shown as the outcome. An
+    item sent with `state: "decided"` is recorded with `decided: true` and the pick it went with,
+    and is not kept in the list; the same decision restated is recorded once (`SETTLED_ITEMS`, per
+    chat, forgotten on a restart). `closed` is a record of that event only, at most 10, and never
+    state.
+  - **Daemon stamps.** `raised_ms` is when the daemon first saw an `id` in the chat's list;
+    `updated_ms` moves only when that item's text changes. A call that changes nothing journals
+    nothing. The daemon journals the list through `ChatManager::annotate`; no driver emits the
+    event. The reducer snapshots the list when a turn starts, gathers `closed`, and appends the
+    turn's block when the turn ends (completed, aborted, failed or exited), none when the turn
+    raised, reworded and settled nothing; replay rebuilds the same blocks.
+  - **Every chat, never a terminal.** Every chat runtime is offered the tool and the instructions
+    sentence. A terminal session is refused (it has no card). The tool is in
+    `mcp::ALWAYS_ALLOWED_TOOLS`, so it never raises a permission card. The Claude, Codex and ACP
+    (Antigravity, Grok) drivers hide its call row; Cursor names an MCP call only on a later
+    update, so its row still draws, titled "Noted open items" (`toolLabels.ts` `isOpenItemsCall`).
+  - **Opt-out.** Settings → Agents → **Open items** (`agents.openItems.enabled`, daemon scope,
+    default on). Off: new sessions are not offered the tool, and a running session's call is
+    refused at once ("mention the choice in your reply instead"); a running session keeps the tool
+    listed until it restarts.
+  - **The list ends with its chat.** The card hides while the chat is exited, and the row's
+    `open_items` clears on exit. A daemon restart or a relaunch that resumes the conversation
+    brings the list back with its stamps. A fork and a fresh conversation in an old journal start
+    with none (the spawn journals an empty list when the journal still held one).
+
+**Verified live (2026-11-29, the same run):** `open_items` through a chat's MCP endpoint: a first call, a reworded item ("Updated · …" for that item only), an identical call (nothing journaled), `[]`, and every refusal (a sixth item, a missing field, over-long text, a duplicate id, line breaks and control characters, a terminal session, the setting off); no tool row for the stand-in claude's own `mcp__chimaera__open_items` calls; the folded card, one row open at a time, rows 26 px with and without hover; "raised" and "updated" links landing on their lines, also from the dashboard into a long chat that was not open yet; Reply quoting the question; after a daemon restart with a real resume the card and the roster kept the same items and stamps and a reworded item drew exactly one "Updated" line; a fork and a fresh conversation started with none; a symlink out of the workspace and files under `.venv` and `node_modules` stayed out of an episode's outputs. Not exercised live: Slurm job rows (no scheduler on the test machine), the native app's HTML tile, and real agent CLIs calling the tool (covered by the smoke suite). That run exercised the first build, which marked items with transcript lines ("Left open · …", "Updated · …"); the turn-end block described above replaced them.
 
 ## Inline artifacts
 
@@ -1067,7 +1210,7 @@ unused week reads 0%); an
 - **A signed-out agent** shows its sign-in card in place of the startup error (the catalog's
   verdict, re-asked on the failure) and relaunches in place once the CLI confirms the login
   (`POST /sessions/{id}/view {ui:"chat"}` on the dead chat, every agent); a live chat whose turn
-  fails with an auth-shaped error (`chat/authFailure.ts`) re-asks the status command and shows the
+  fails with an auth-shaped error (the `authShapedError` derived in `web-ui/src/lib/chat/ChatView.svelte`: the newest notice the daemon classified as a missing login) re-asks the status command and shows the
   card at its tail with the composer closed, and a landed sign-in relaunches every chat of that
   agent that waited on it (`chat::relaunch_after_sign_in` → `{ui:"chat", relaunch:true}`, resuming
   the native conversation once it had a prompt) — [agents.md › Sign in](agents.md#sign-in). A fatal startup error renders once: the banner, no
@@ -1147,7 +1290,8 @@ unused week reads 0%); an
   (resuming the native conversation, carrying the pinned title and supported controls such as
   Claude Remote Control and ultracode; a turn or background work the restart cut off is handed back to the agent in one
   message tagged **sent by chimaera after a restart**, setting `chat.resumeAfterRestart`,
-  except Mastermind and cluster workspace jobs, which reopen idle). A normally finished Codex chat
+  except Mastermind and cluster workspace jobs, which reopen idle; a bound Mastermind is not
+  respawned at all while `mastermind.enabled` is off, see [dashboard.md](dashboard.md#the-mastermind-panel)). A normally finished Codex chat
   preserves its native thread id in Recents, whose click starts `thread/resume` under a new Chimaera
   session id (see [lifecycle-and-persistence.md](lifecycle-and-persistence.md)).
 - Codex rewind's rollback count only sees turns the chat journal saw (TUI-interleaved turns

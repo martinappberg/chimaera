@@ -44,6 +44,29 @@ pub(super) fn home() -> PathBuf {
     chimaera_core::paths::home_dir().expect("home directory")
 }
 
+/// A stand-in agent binary that stays up whatever its arguments, so its
+/// session is not retired under a test that reads what the spawn wrote (a
+/// session that ends has its runtime files removed). Unix: `exec sleep 600`.
+/// Windows: `cmd.exe`, which runs a command only after `/c` or `/k`, ignores
+/// the rest of its command line, and waits on its console (the session's
+/// PTY) until the session is killed.
+pub(super) fn sleeping_agent(label: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = test_dir(label).join("agent");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let _ = label;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join(r"System32\cmd.exe")
+    }
+}
+
 /// Test state with its workspace registry persisted under a temp dir
 /// (equivalent to pointing data_dir at a temp HOME, without the global
 /// env-var mutation that races across parallel tests).
@@ -69,6 +92,8 @@ pub(super) fn test_state_with_data_dir(port: u16, data_dir: PathBuf) -> Arc<AppS
         config_dir,
     );
     state.agy_settings_path = agy_settings;
+    // As a daemon that holds its port on both loopbacks.
+    crate::lock(&state.proxies).set_app_origins(true);
     Arc::new(state)
 }
 

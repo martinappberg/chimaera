@@ -120,6 +120,67 @@ async fn a_call_dropped_midway_leaves_a_working_plugin_and_no_failure() {
     state.sessions.kill(&sid).ok();
 }
 
+/// The call right after a dropped one waits until the dropped call's
+/// instance is gone (its guest task ends at the guest's next yield, after
+/// the caller left): one plugin in one workspace never has two instances,
+/// so a retry never meets the instance cap or the shared memory budget
+/// half spent by a dying instance.
+#[tokio::test]
+async fn a_call_after_a_dropped_one_never_runs_beside_its_instance() {
+    let (state, ws, sid) = fixture_workspace("host-redropped", "k11").await;
+    mcp_tool_call(&state, &sid, "k11", "echo", serde_json::json!({})).await;
+    let cut = tokio::time::timeout(
+        Duration::from_millis(250),
+        mcp_tool_call(&state, &sid, "k11", "loop", serde_json::json!({})),
+    )
+    .await;
+    assert!(cut.is_err(), "the loop must still be running when dropped");
+    let (is_err, text) = mcp_tool_call(&state, &sid, "k11", "echo", serde_json::json!({})).await;
+    assert!(!is_err, "{text}");
+    let (now, peak) = crate::plugins::runtime::stores_for_tests("test-fixture", &ws);
+    assert_eq!((now, peak), (1, 1), "instances of one slot at once");
+    let m = crate::plugins::manifest(&state, "test-fixture").unwrap();
+    assert_eq!(state.plugin_runtime.fault(&m, &ws), None);
+    state.sessions.kill(&sid).ok();
+}
+
+/// A guest burning CPU never runs on the caller's thread: the daemon's few
+/// async workers carry every chat stream, and a guest polled there holds
+/// one for a whole epoch tick (100 ms) at a time. The test runtime has one
+/// thread, so a timer beside the loop keeps its pace only if the guest
+/// runs elsewhere.
+#[tokio::test]
+async fn a_busy_guest_leaves_the_callers_thread_free() {
+    let (state, _ws, sid) = fixture_workspace("host-busy", "k10").await;
+    state
+        .plugin_runtime
+        .set_budget_for_tests(Duration::from_millis(800));
+    mcp_tool_call(&state, &sid, "k10", "echo", serde_json::json!({})).await;
+    let looping = mcp_tool_call(&state, &sid, "k10", "loop", serde_json::json!({}));
+    let pacing = async {
+        let (mut ticks, mut worst) = (0u32, Duration::ZERO);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(600) {
+            let before = Instant::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            worst = worst.max(before.elapsed());
+            ticks += 1;
+        }
+        (ticks, worst)
+    };
+    let ((is_err, text), (ticks, worst)) = tokio::join!(looping, pacing);
+    assert!(is_err && text.contains("budget"), "{text}");
+    // Sharing the thread, the timer would wake once a tick: about 6 times.
+    // Windows' timer runs at about 15.6 ms, so a 5 ms sleep takes that long
+    // and 600 ms holds at most ~38 ticks there; 15 still tells the two apart.
+    let floor = if cfg!(windows) { 15 } else { 30 };
+    assert!(
+        ticks >= floor,
+        "{ticks} ticks in 600 ms, the worst gap {worst:?}"
+    );
+    state.sessions.kill(&sid).ok();
+}
+
 #[tokio::test]
 async fn linear_memory_is_capped_per_instance() {
     let (state, _ws, sid) = fixture_workspace("host-memory", "k3").await;

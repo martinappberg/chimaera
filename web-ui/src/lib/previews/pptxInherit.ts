@@ -281,14 +281,31 @@ function carried(f: Fragment, from: "layout" | "master", mapRel: MapRel | undefi
  *  rectangle, as PowerPoint draws it. */
 const RECT = `<a:prstGeom xmlns:a="${A_URI}" prst="rect"><a:avLst/></a:prstGeom>`;
 
+/** Whether one element about to be written parses on its own (the viewer
+ *  asks a browser's parser, which is stricter than the scanner). */
+export type AcceptFragment = (xml: string) => boolean;
+
 /**
  * `slideXml` with every shape property its placeholders leave unsaid taken
  * from `layout`'s placeholder of the same `idx`, else from `master`'s of its
  * kind (`placeholderLooks` of each part). A property the slide states,
  * `a:noFill` included, stays the slide's. Returns the same string when there
  * is nothing to add or the slide can't be read.
+ *
+ * `accept` sees every element written, as written: one it refuses leaves
+ * the whole slide as written. Each element carries its own namespace
+ * declarations and goes in between two of the slide's elements, so a slide
+ * that parsed still parses when every element written parses alone; asking
+ * of each (a few hundred bytes, the same few for every slide of a layout)
+ * rather than of the whole slide spares a second parse of every slide drawn.
  */
-export function inheritLooks(slideXml: string, layout: readonly PlaceholderLook[], master: readonly PlaceholderLook[], mapRel?: MapRel): string {
+export function inheritLooks(
+  slideXml: string,
+  layout: readonly PlaceholderLook[],
+  master: readonly PlaceholderLook[],
+  mapRel?: MapRel,
+  accept?: AcceptFragment,
+): string {
   if (slideXml.length > INHERIT_CAPS.part) return slideXml;
   if (!layout.some(hasParts) && !master.some(hasParts)) return slideXml;
   let root: XmlEl;
@@ -299,6 +316,8 @@ export function inheritLooks(slideXml: string, layout: readonly PlaceholderLook[
     throw e;
   }
   const splices: Splice[] = [];
+  /** Each element written, for `accept`. */
+  const written: string[] = [];
   for (const p of placeholders(slideXml, root)) {
     const spPr = child(p.shape, NS_P, "spPr");
     if (spPr === undefined) continue;
@@ -321,6 +340,7 @@ export function inheritLooks(slideXml: string, layout: readonly PlaceholderLook[
     const drawn = add.some((a) => a.part === "fill" || a.part === "ln");
     if (drawn && !own.has("geom") && !add.some((a) => a.part === "geom")) add.unshift({ part: "geom", xml: RECT });
     if (add.length > 0) {
+      for (const a of add) written.push(a.xml);
       if (spPr.selfClosing) {
         // `<p:spPr/>` opens to hold them.
         const open = slideXml.slice(spPr.start, spPr.end).replace(/\s*\/>$/, ">");
@@ -344,12 +364,16 @@ export function inheritLooks(slideXml: string, layout: readonly PlaceholderLook[
     if (child(p.shape, NS_P, "style") === undefined) {
       const style = take("style");
       // `p:style` follows `p:spPr` in a shape and in a picture alike.
-      if (style !== null) splices.push({ start: spPr.end, end: spPr.end, text: style });
+      if (style !== null) {
+        splices.push({ start: spPr.end, end: spPr.end, text: style });
+        written.push(style);
+      }
     }
   }
   if (splices.length === 0) return slideXml;
   let added = 0;
   for (const s of splices) if ((added += s.text.length) > INHERIT_CAPS.added) return slideXml;
+  if (accept !== undefined && !written.every(accept)) return slideXml;
   return applySplices(slideXml, splices);
 }
 

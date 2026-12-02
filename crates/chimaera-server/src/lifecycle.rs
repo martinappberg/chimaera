@@ -226,10 +226,51 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
 
     // `state.clone()` (not a move) so the post-serve ledger snapshot + handoff
     // below still own it after graceful shutdown returns.
-    axum::serve(listener, app(state.clone()))
-        .with_graceful_shutdown(shutdown_signal(state.clone()))
-        .await
-        .context("server error")?;
+    let router = app(state.clone());
+    // The same port on IPv6 loopback: browsers try `[::1]` first for an app
+    // origin's `*.localhost` name, and any other process holding that port
+    // there would receive the app's enter ticket. App origins go on only when
+    // no other process can (a routable bind serves windows by name: path mode).
+    // The twin drains on the main listener's signal (or once it is gone).
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let twin = if cfg.routable_bind {
+        None
+    } else {
+        match loopback_v6_twin(port).await {
+            V6Twin::Held(v6) => {
+                crate::lock(&state.proxies).set_app_origins(true);
+                let router = router.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(err) = axum::serve(v6, router)
+                        .with_graceful_shutdown(async move {
+                            let _ = stop_rx.wait_for(|stop| *stop).await;
+                        })
+                        .await
+                    {
+                        tracing::warn!(%err, "the [::1] listener stopped");
+                    }
+                }))
+            }
+            V6Twin::NoIpv6 => {
+                crate::lock(&state.proxies).set_app_origins(true);
+                None
+            }
+            V6Twin::Taken => None,
+        }
+    };
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown({
+            let state = state.clone();
+            async move {
+                shutdown_signal(state).await;
+                let _ = stop_tx.send(true);
+            }
+        })
+        .await;
+    if let Some(twin) = twin {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), twin).await;
+    }
+    served.context("server error")?;
 
     // Graceful stop = planned: flush the ledger (the reconciler's last write
     // may be a few seconds stale) and leave a handoff so a successor within
@@ -864,6 +905,33 @@ fn bind_host(routable: bool) -> &'static str {
         "0.0.0.0"
     } else {
         "127.0.0.1"
+    }
+}
+
+/// What binding `[::1]:port` beside the loopback listener found.
+enum V6Twin {
+    Held(TcpListener),
+    /// No IPv6 loopback here: nothing can answer `[::1]` either.
+    NoIpv6,
+    /// Another process holds the port there; it would answer app origins
+    /// (`proxy::app_origin`) for clients that try `[::1]` first.
+    Taken,
+}
+
+async fn loopback_v6_twin(port: u16) -> V6Twin {
+    match TcpListener::bind(("::1", port)).await {
+        Ok(listener) => V6Twin::Held(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            tracing::warn!(
+                port,
+                "another process holds [::1]:{port}; browser panes stay on the daemon's own origin"
+            );
+            V6Twin::Taken
+        }
+        Err(err) => {
+            tracing::debug!(%err, "no [::1] listener (no IPv6 loopback here)");
+            V6Twin::NoIpv6
+        }
     }
 }
 

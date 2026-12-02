@@ -7,6 +7,7 @@
   import { composeAgentPathReference } from "../shared/reference";
   import {
     composerHeightForContent,
+    isPureInsertion,
     type ManualComposerHeight,
   } from "./composerHeight";
   import AttachmentStrip from "./AttachmentStrip.svelte";
@@ -34,10 +35,13 @@
   import { uploadChips } from "./uploadChips";
   import {
     collapseUploadMentions,
+    draftTags,
     expandUploadMentions,
+    renameTags,
     tokenSpans,
     type UploadTokens,
   } from "./uploadTokens";
+  import { adoptTags, tagLines } from "./replyTags";
   import {
     draftWithInsert,
     slashChoices as choicesForSlash,
@@ -53,6 +57,7 @@
     agentLabel,
     agentMatches,
     agentReference,
+    agentStatus,
     collapseAgentMentions,
     mentionableAgents,
     mentionChoices,
@@ -157,6 +162,8 @@
    *  the whole mention goes back into every text that leaves the composer —
    *  the send, a copy, and the saved draft. */
   const uploadTokens: UploadTokens = new Map();
+  // A saved draft keeps its reply tags short, their pairs beside it.
+  adoptTags(savedDraft.tags ?? [], uploadTokens);
   function collapseMentions(text: string, context = ""): string {
     const files = collapseUploadMentions(text, uploadTokens, context);
     const shells = collapseTerminalMentions(files, terminals, uploadTokens, context);
@@ -203,10 +210,10 @@
   // loop, no timer.
   $effect(() => persistDraft());
   function persistDraft(): void {
-    const text = expandUploadMentions(draft, uploadTokens);
+    const text = expandUploadMentions(draft, uploadTokens, true);
     const imgs = $state.snapshot(images);
     if (sessionId === null) return;
-    saveDraft(sessionId, text, imgs);
+    saveDraft(sessionId, text, imgs, draftTags(draft, uploadTokens));
   }
   let el = $state<HTMLTextAreaElement | null>(null);
   let nativeSuggestion = $state("");
@@ -239,14 +246,18 @@
   function editNative(by: "person" | "app", preserveDecorations = false, key?: NativeComposerKey): void {
     const revision = ++nativeRevision;
     if (nativeTimer) { clearTimeout(nativeTimer); nativeTimer = null; }
-    if (!preserveDecorations) nativeDecorations = [];
+    // A fresh [] is a new value every keystroke: dependents would re-run.
+    if (!preserveDecorations && !(Array.isArray(nativeDecorations) && nativeDecorations.length === 0)) nativeDecorations = [];
     if (!onNativeEdit || !visible || disabled || nativeComposing) return;
     const text = draft, cursor = by === "app" ? caret : el?.selectionStart ?? caret;
     const selectionEnd = el?.selectionEnd ?? cursor;
     lastNativeText = text;
     nativeTimer = setTimeout(() => {
       nativeTimer = null;
-      void onNativeEdit!({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
+      // The prop can go away while the timer waits (the chat's mods detach).
+      const edit = onNativeEdit;
+      if (!edit) return;
+      void edit({ subtype: "ui_prompt_edit", text, cursor, by, ...(key ? { key } : {}) }).then((result) => {
         // App edits only synchronize Claude's previous-box state. Its ack has
         // no decoration runs and must not erase the fill the app just painted.
         if (by === "app") return;
@@ -358,10 +369,15 @@
       host.appendChild(measurer);
     }
     // Voice, dictation and mod state change the padding after the clone is made.
-    measurer.className = t.className;
-    measurer.placeholder = t.placeholder;
-    measurer.style.width = `${t.offsetWidth}px`;
-    measurer.style.height = "auto";
+    // Written only when they differ: the twin is a positioned layer, and in
+    // WebKit any style change on one re-walks the page's compositing layers
+    // (`updateCompositingLayersAfterStyleChange`), a cost that grows with
+    // every long transcript the window holds.
+    if (measurer.className !== t.className) measurer.className = t.className;
+    if (measurer.placeholder !== t.placeholder) measurer.placeholder = t.placeholder;
+    const width = `${t.offsetWidth}px`;
+    if (measurer.style.width !== width) measurer.style.width = width;
+    if (measurer.style.height !== "auto") measurer.style.height = "auto";
     measurer.value = t.value;
     // +2: 1px border × 2, box-sizing is border-box.
     return measurer.scrollHeight + 2;
@@ -390,18 +406,44 @@
   // Autosize from rendered height, not "\n" count — soft-wrapped pastes
   // grow the box too. A manual resize reserves (or contracts) space without
   // locking the box: further content growth still expands it to the pane cap.
+  //
+  // Per keystroke this is one layout and no style write: text inserted into
+  // a non-empty draft, with nothing removed, can only grow it, so while it
+  // still fits the box keeps its height, and once it overflows the live
+  // field's own scrollHeight is the content height. The twin measures only
+  // what can shrink the content or change the fit — a deletion, a
+  // replacement (even a longer one: pasting one line over four), a new
+  // width, cap or grip height — and the placeholder's height (an empty draft).
+  let sizedFor: { text: string; chosen: ManualComposerHeight | null; max: number; width: number } | null = null;
   $effect(() => {
-    void draft;
+    const text = draft;
     const t = el;
-    if (t === null) return;
+    if (t === null) {
+      sizedFor = null;
+      return;
+    }
     const chosen = manualHeight;
-    const contentHeight = naturalComposerHeight(t);
-    t.style.height = `${composerHeightForContent(
-      contentHeight,
-      chosen,
-      COMPOSER_MIN_HEIGHT,
-      maxComposerHeight(),
-    )}px`;
+    const max = maxComposerHeight();
+    const width = t.clientWidth;
+    const last = sizedFor;
+    const grew =
+      last !== null &&
+      last.text.length > 0 &&
+      last.chosen === chosen &&
+      last.max === max &&
+      last.width === width &&
+      isPureInsertion(last.text, text);
+    sizedFor = { text, chosen, max, width };
+    let contentHeight: number;
+    if (grew) {
+      if (t.scrollHeight <= t.clientHeight) return;
+      contentHeight = t.scrollHeight + 2;
+    } else {
+      contentHeight = naturalComposerHeight(t);
+    }
+    const height = `${composerHeightForContent(contentHeight, chosen, COMPOSER_MIN_HEIGHT, max)}px`;
+    if (t.style.height === height && last !== null) return;
+    t.style.height = height;
     currentHeight = t.getBoundingClientRect().height;
   });
 
@@ -468,12 +510,19 @@
     if (sessionId === null) return;
     return registerComposer(
       sessionId,
-      (inserted, placement, image) => {
+      (inserted, placement, image, extra) => {
         if (image !== undefined) addImage(image);
         if (inserted !== "") {
-          const text = collapseMentions(inserted, draft);
+          // Reply tags: the short forms this composer gives them; lines built
+          // from those, or only the tag spans of a carried draft renamed.
+          const tags = extra?.tags ?? [];
+          const finals = adoptTags(tags, uploadTokens);
+          const tagged = extra?.build !== undefined ? tagLines(finals, extra.build.trailing) : renameTags(inserted, tags, finals);
+          const text = collapseMentions(tagged, draft);
           draft = draftWithInsert(draft, text, placement);
-          focusAt(draft.length);
+          // After the first line's words (a reply tag's answer), else the end.
+          const firstLine = text.indexOf("\n");
+          focusAt(extra?.caret === "firstLine" && firstLine >= 0 ? draft.length - text.length + firstLine : draft.length);
         } else {
           el?.focus();
         }
@@ -734,8 +783,13 @@
     void draft;
     const token = atToken();
     if (token === null || token.text.length < 2 || workspaceId === null) {
-      fileToken = null;
-      fileMatches = [];
+      // Most keystrokes land here: a fresh [] would re-run the popover's
+      // dependents every time. Untracked: this effect must not re-run when
+      // a lookup it started answers.
+      untrack(() => {
+        if (fileToken !== null) fileToken = null;
+        if (fileMatches.length > 0) fileMatches = [];
+      });
       return;
     }
     fileToken = token;
@@ -1139,7 +1193,7 @@
           <span class="pop-ptr" aria-hidden="true">❯</span>
           <SessionGlyph kind="agent" agentKind={a.agentKind} size={16} />
           <span class="terminal-choice">
-            <span class="terminal-choice-top"><span>{agentLabel(a, $mentionableAgents)}</span>{#if a.status}<span class="terminal-state">{a.status}</span>{/if}</span>
+            <span class="terminal-choice-top"><span>{agentLabel(a, $mentionableAgents)}</span>{#if $agentStatus.get(a.id)}<span class="terminal-state">{$agentStatus.get(a.id)}</span>{/if}</span>
           </span>
         </button>
       {/each}

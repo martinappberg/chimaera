@@ -1,7 +1,7 @@
 /** Terminal references keep session identity on the wire and readable names in the UI. */
 import { termReference } from "../workspace/agentLinks";
 import { basename, rootOf } from "../shared/paths";
-import { tokenSpans, type UploadTokens } from "./uploadTokens";
+import { tokenSpansOnce, type UploadTokens } from "./uploadTokens";
 
 export interface TerminalOption {
   id: string;
@@ -91,7 +91,7 @@ export function collapseTerminalMentions(
       let suffix = 0;
       while (
         (tokens.has(short) && tokens.get(short) !== whole) ||
-        tokenSpans(`${context}\n${text}`, new Map([[short, whole]])).length > 0
+        tokenSpansOnce(`${context}\n${text}`, new Map([[short, whole]])).length > 0
       ) {
         short = `@term:\u201c${name} · ${terminal.id}${suffix++ ? ` ${suffix}` : ""}\u201d`;
       }

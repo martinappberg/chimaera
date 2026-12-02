@@ -102,6 +102,17 @@ export class DeckEdits {
     return rec !== null;
   }
 
+  /**
+   * The view shows a version on disk this history isn't attached to yet
+   * (its whole-file read waits for the next press of edit). A clean history
+   * drops its undo and redo now, as the rebase onto that version would:
+   * undone before it, a saved step would come back as an edit reverting
+   * the newer version.
+   */
+  superseded(): void {
+    if (this.core?.forgetSteps() === true) this.sync();
+  }
+
   /** Load `part` so edits to it apply at once (call before a gesture). */
   async ensure(part: string): Promise<string | null> {
     const c = this.core;
@@ -114,10 +125,21 @@ export class DeckEdits {
     }
   }
 
+  /** The view couldn't read the file's bytes to hand them over: before the
+   *  history exists that leaves the deck read-only, after it the history
+   *  stays on the version it has (a save then meets the hash check). */
+  unreadable(reason: string): void {
+    if (this.ready) this.error = reason;
+    else this.blocked = reason;
+  }
+
   /**
    * The view loaded a version of the file: `bytes` hashing to `hash` (null
-   * when this page can't hash, which leaves the deck read-only). Serialized,
-   * so two quick disk versions rebase in order.
+   * when this page can't hash, which leaves the deck read-only). The view
+   * reads the whole file only for this, pinned to the version it shows, and
+   * keeps none of it: the history's part reader holds these bytes until the
+   * next version replaces them. Serialized, so two quick disk versions
+   * rebase in order.
    */
   attach(bytes: ArrayBuffer, hash: string | null): Promise<void> {
     const run = this.attachChain.then(() => this.attachNow(bytes, hash));

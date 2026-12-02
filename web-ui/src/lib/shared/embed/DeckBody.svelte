@@ -152,6 +152,15 @@
     margin: 0 auto;
     aspect-ratio: 16 / 9;
     overflow: hidden;
+    /* A layout island, as each `.thumb` in `PptxView` is: pptx-renderer fits
+       every text box by writing a style and reading its size, once at the
+       draw and again two frames later, and each read is a forced layout.
+       Without this, in WebKit each read laid out the transcript around the
+       slide (a streaming reply keeps it dirty). The box's size comes from
+       its width and the ratio, never its content, so the size containment a
+       skipped frame gets cannot change it. WebKit before 18 ignores this
+       declaration and keeps only `PptxSlideEmbed`'s `contain`. */
+    content-visibility: auto;
     border-radius: 4px;
     background: color-mix(in srgb, var(--fg) 5%, transparent);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--edge) 80%, transparent);

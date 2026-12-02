@@ -13,7 +13,7 @@ PTYs, files and artifacts, git review/history, workspace context, and extensions
 Claude Code and Codex use their native structured protocols; Antigravity, Grok
 Build and Cursor CLI use the shared ACP v1 adapter. All five support chat and conversation-copy
 forks. Native terminal/chat switching and the Mastermind role are currently
-limited to Claude/Codex. See [the agent map](../../crates/chimaera-agent/AGENTS.md)
+limited to Claude/Codex; the Mastermind is off unless `mastermind.enabled` is set. See [the agent map](../../crates/chimaera-agent/AGENTS.md)
 and [the server map](../../crates/chimaera-server/AGENTS.md).
 
 Views can disconnect without stopping daemon-owned work while the host and daemon
@@ -936,6 +936,8 @@ inside it, not a separate system. It is core, not a plugin, because everything t
 message *arrive* is daemon privilege a sandboxed plugin must never have: the live roster, a
 hook's `additionalContext`, a chat send or steer, a billed wake. One switch
 (`agents.communication.enabled`, default on) turns all of it off, the Mastermind included.
+Since 2026-11-29 the Mastermind also has its own switch, `mastermind.enabled`, default off
+([dashboard.md](../features/dashboard.md#the-mastermind-panel)).
 
 - **Record first, then the cheapest carrier that starts no turn.** A message is a Timeline
   `note` with a `delivery` field (its seq is its id); then claude hears it on its next hook
@@ -1089,7 +1091,7 @@ current daemon's resource budget.
     carries, else the spawn folder) to its checkout and reads the branch from `HEAD`, recomputing
     only on a folder change or an epoch move; the row's additive `git` field replaces the
     client's longest-root guess. By the maintainer's call the branch shows above the chat input
-    and on dashboard cards, never on the rail. The tracker also keeps session anchors
+    and (until the 2026-11-29 dashboard rebuild) on dashboard cards, never on the rail. The tracker also keeps session anchors
     (`git/anchor.rs`) and locks a managed worktree while an agent runs in it. `repo=` scopes
     the routes to any of the workspace's repositories or their worktrees; history (`git/history.rs`:
     log, show, `rev=` diffs, "Changes on this branch") is read-only like the rest.

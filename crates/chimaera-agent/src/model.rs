@@ -91,6 +91,29 @@ pub const PLAN_DESC_MAX: usize = 500;
 /// Bound on a plan entry's `blocked_by` list. Ids are tiny ("1", "2"); this
 /// only stops a hostile stream from growing the set without end.
 pub const PLAN_BLOCKED_CAP: usize = 16;
+/// Bound on a chat's open items (`AgentEvent::OpenItems`): a glance list the
+/// agent restates whole, so the list size is the event size. The daemon's
+/// `open_items` tool refuses a longer list rather than shedding one.
+pub const OPEN_ITEMS_CAP: usize = 5;
+/// An open item's `id`: the agent's own stable name for it.
+pub const OPEN_ITEM_ID_MAX: usize = 40;
+/// An open item's `question`, one line.
+pub const OPEN_ITEM_QUESTION_MAX: usize = 120;
+/// An open item's `pick`: what the agent is going with.
+pub const OPEN_ITEM_PICK_MAX: usize = 80;
+/// An open item's `why` and `because`, a sentence or two each.
+pub const OPEN_ITEM_TEXT_MAX: usize = 240;
+/// Bound on an open item's `options`: the alternatives to `pick` the agent
+/// names, none when there are none.
+pub const OPEN_ITEM_OPTIONS_CAP: usize = 5;
+/// An option's `name`, one line, like `pick`.
+pub const OPEN_ITEM_OPTION_NAME_MAX: usize = 80;
+/// An option's `note`: what choosing it would mean, a short sentence.
+pub const OPEN_ITEM_OPTION_NOTE_MAX: usize = 160;
+/// Items one `open_items` call may settle with `state: "decided"`.
+pub const OPEN_ITEMS_DECIDED_CAP: usize = 5;
+/// Bound on [`AgentEvent::OpenItems`]'s `closed` record.
+pub const OPEN_ITEMS_CLOSED_CAP: usize = 10;
 /// Per-workflow bound on stored per-agent entries — exactly the client's
 /// dot-row budget (`DOTS_MAX` in BackgroundTray), so nothing is journaled
 /// that never paints. A workflow can spawn up to 1000 agents lifetime; the
@@ -836,6 +859,22 @@ pub enum AgentEvent {
         /// A job's schedule in the agent's words ("Every 10 minutes").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<String>,
+    },
+    /// What waits on the user while the agent keeps working: choices it
+    /// would otherwise have asked about, each with its recommendation
+    /// (`pick`). Notes, never blocking. Journal-only: the DAEMON appends it
+    /// (`ChatManager::annotate`) from the agent's `open_items` MCP tool; no
+    /// driver emits it. LEVEL-SET: `items` is the whole standing list (empty
+    /// = none), consumers replace. At most [`OPEN_ITEMS_CAP`] items, each
+    /// field capped (`OPEN_ITEM_*`), checked by the tool before the event is
+    /// built. `closed` is a record of THIS event only — what the call settled
+    /// ([`ClosedItem`]) — never state: folds and replays use `items`.
+    /// APPENDED last: additive.
+    OpenItems {
+        items: Vec<OpenItem>,
+        /// At most [`OPEN_ITEMS_CLOSED_CAP`]; omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed: Vec<ClosedItem>,
     },
 }
 
@@ -1869,6 +1908,70 @@ pub enum PlanStatus {
     Done,
 }
 
+/// One entry of [`AgentEvent::OpenItems`]: a `question` and the agent's
+/// recommendation (`pick`), each one line. The rest is what the agent chose
+/// to add, each omitted when empty: `why` what depends on the choice,
+/// `because` why it recommends `pick`, `options` the other choices (at most
+/// [`OPEN_ITEM_OPTIONS_CAP`], never `pick` itself). `raised_ms` is when the
+/// daemon first saw this `id` in the chat's list; `updated_ms` when any of
+/// its text last changed (equal to `raised_ms` until then). Both are daemon
+/// stamps (epoch ms), never the agent's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenItem {
+    pub id: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub pick: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub because: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<OpenOption>,
+    pub raised_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// One alternative to an open item's `pick`: its `name` (one line, at most
+/// [`OPEN_ITEM_OPTION_NAME_MAX`]) and, when the agent gave one, a `note` on
+/// what choosing it would mean (at most [`OPEN_ITEM_OPTION_NOTE_MAX`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenOption {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One entry of [`AgentEvent::OpenItems`]'s `closed`: an item this event
+/// settled. `decided` = the agent went with `pick` itself (it sent the item
+/// with `state: "decided"`); `false` = the item left the list without a
+/// decision (dropped: answered, or no longer mattering). `raised_ms` is the
+/// standing item's when the id was open before, else the event's time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosedItem {
+    pub id: String,
+    pub question: String,
+    pub pick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
+    /// The item's other choices, as the card showed them; omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<OpenOption>,
+    pub decided: bool,
+    pub raised_ms: u64,
+}
+
+impl OpenItem {
+    /// Same text, stamps aside: whether an update leaves `updated_ms` alone.
+    pub fn same_text(&self, other: &OpenItem) -> bool {
+        self.id == other.id
+            && self.question == other.question
+            && self.why == other.why
+            && self.pick == other.pick
+            && self.because == other.because
+            && self.options == other.options
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PermissionOption {
     pub id: String,
@@ -1995,6 +2098,74 @@ pub fn truncate_label(text: &str, max: usize) -> String {
         return text.to_string();
     }
     format!("{}…", &text[..floor_char_boundary(text, max)])
+}
+
+/// A step's text in [`plan_reanchor_note`].
+pub const PLAN_NOTE_STEP_MAX: usize = 80;
+/// The whole note: the oldest completed steps fold into one count line,
+/// then the last steps are cut, until it fits.
+pub const PLAN_NOTE_MAX: usize = 1500;
+
+/// What an agent is told of its plan card right after its context was
+/// compacted: a long chat's summary keeps no MCP tool state, and an agent
+/// that lost its plan stopped updating the card. Each step with its tool
+/// status word, so the agent can resend the list as it is, then `rule`, the
+/// runtime's words for keeping it. `None` when no step is left to do.
+pub fn plan_reanchor_note(entries: &[PlanEntry], rule: &str) -> Option<String> {
+    if !entries.iter().any(|e| e.status != PlanStatus::Done) {
+        return None;
+    }
+    let lines: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let status = match e.status {
+                PlanStatus::Done => "completed",
+                PlanStatus::InProgress => "in_progress",
+                PlanStatus::Todo => "pending",
+            };
+            let content = e.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!(
+                "{}. {status}: {}",
+                i + 1,
+                truncate_label(&content, PLAN_NOTE_STEP_MAX)
+            )
+        })
+        .collect();
+    let mut shown: Vec<usize> = (0..entries.len()).collect();
+    let (mut folded, mut cut) = (0usize, 0usize);
+    loop {
+        let mut note = String::from(
+            "Plan card (your context was just compacted; this is the card the user sees):\n",
+        );
+        if folded > 0 {
+            note.push_str(&format!("({folded} completed steps not shown)\n"));
+        }
+        for &i in &shown {
+            note.push_str(&lines[i]);
+            note.push('\n');
+        }
+        if cut > 0 {
+            note.push_str(&format!("({cut} more steps)\n"));
+        }
+        note.push_str(rule);
+        if note.len() <= PLAN_NOTE_MAX || shown.len() <= 1 {
+            return Some(note);
+        }
+        match shown
+            .iter()
+            .position(|&i| entries[i].status == PlanStatus::Done)
+        {
+            Some(at) => {
+                shown.remove(at);
+                folded += 1;
+            }
+            None => {
+                shown.pop();
+                cut += 1;
+            }
+        }
+    }
 }
 
 /// Cap every string leaf of a permission/approval input preview so a giant
@@ -2781,5 +2952,73 @@ mod slash_catalog_tests {
         );
         assert!(serde_json::to_string(&escaped).unwrap().len() <= SLASH_CATALOG_BUDGET);
         assert!(escaped.len() < SLASH_COMMANDS_CAP);
+    }
+}
+
+#[cfg(test)]
+mod plan_note_tests {
+    use super::{plan_reanchor_note, PlanEntry, PlanStatus, PLAN_NOTE_MAX, PLAN_NOTE_STEP_MAX};
+
+    fn step(content: &str, status: PlanStatus) -> PlanEntry {
+        PlanEntry {
+            content: content.into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_plan_or_a_finished_one_says_nothing() {
+        assert_eq!(plan_reanchor_note(&[], "rule"), None);
+        let done = [step("a", PlanStatus::Done), step("b", PlanStatus::Done)];
+        assert_eq!(plan_reanchor_note(&done, "rule"), None);
+    }
+
+    #[test]
+    fn every_step_is_listed_with_its_tool_status_then_the_rule() {
+        let plan = [
+            step("Read the driver", PlanStatus::Done),
+            step("Wire the  compact\nhook", PlanStatus::InProgress),
+            step("Add ingest tests", PlanStatus::Todo),
+        ];
+        let note = plan_reanchor_note(&plan, "Keep it current.").unwrap();
+        assert_eq!(
+            note,
+            "Plan card (your context was just compacted; this is the card the user sees):\n\
+             1. completed: Read the driver\n\
+             2. in_progress: Wire the compact hook\n\
+             3. pending: Add ingest tests\n\
+             Keep it current."
+        );
+    }
+
+    #[test]
+    fn a_long_step_is_cut_and_a_long_plan_folds_its_oldest_completed_steps() {
+        let long = "x".repeat(200);
+        let one = plan_reanchor_note(&[step(&long, PlanStatus::Todo)], "r").unwrap();
+        assert!(one.contains(&format!("1. pending: {}…", "x".repeat(PLAN_NOTE_STEP_MAX))));
+
+        let mut plan: Vec<PlanEntry> = (0..20)
+            .map(|i| step(&format!("{i:02}{long}"), PlanStatus::Done))
+            .collect();
+        plan.extend((20..32).map(|i| step(&format!("{i:02}{long}"), PlanStatus::Todo)));
+        plan[20].status = PlanStatus::InProgress;
+        let note = plan_reanchor_note(&plan, &"r".repeat(230)).unwrap();
+        assert!(note.len() <= PLAN_NOTE_MAX, "{}", note.len());
+        assert!(note.contains("completed steps not shown)"), "{note}");
+        // The newest completed steps and the one in progress stay.
+        assert!(note.contains("21. in_progress: 20x"), "{note}");
+        assert!(!note.contains("1. completed: 00x"), "{note}");
+
+        // All pending and still too long: the last steps are cut instead.
+        let pending: Vec<PlanEntry> = (0..32)
+            .map(|i| step(&format!("{i:02}{long}"), PlanStatus::Todo))
+            .collect();
+        let note = plan_reanchor_note(&pending, "r").unwrap();
+        assert!(note.len() <= PLAN_NOTE_MAX, "{}", note.len());
+        assert!(
+            note.contains("1. pending: 00x") && note.contains("more steps)"),
+            "{note}"
+        );
     }
 }

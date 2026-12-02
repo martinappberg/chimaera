@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHUNK_FAST_START,
   CHUNK_MAX,
   CHUNK_MIN,
   CHUNK_START,
   CHUNK_TARGET_MS,
+  FAST_LINK_RTT_MS,
+  LINK_MEMORY_MS,
   STALL_MS,
   UploadCancelled,
   humanBytes,
@@ -454,5 +457,159 @@ describe("humanBytes", () => {
     expect(humanBytes(64 * 1024 * 1024)).toBe("64 MB");
     expect(humanBytes(3.2 * 1024 * 1024 * 1024)).toBe("3.2 GB");
     expect(humanBytes(1536)).toBe("1.5 KB");
+  });
+});
+
+describe("the piece size the link last carried", () => {
+  const upload = (io: UploadIo, size: number = SIZE) =>
+    uploadChunked({ dir: "/remote" }, new Blob([pattern(size)]), "data.bin", {}, io);
+
+  it("starts the next upload where the last one settled, not at the start of the ramp", async () => {
+    const host = new FakeHost();
+    const io = host.io();
+    await upload(io);
+    const first = host.chunks().map((req) => req.bytes!);
+    expect(first[0]).toBe(CHUNK_START);
+    host.seen = [];
+    await upload(io);
+    const second = host.chunks().map((req) => req.bytes!);
+    // The largest whole piece that took at most the target, straight away.
+    const met = first.slice(0, -1).filter((bytes) => (bytes / host.rate) * 1000 + host.rttMs <= CHUNK_TARGET_MS);
+    expect(second[0]).toBe(met.at(-1));
+    expect(second.length).toBeLessThan(first.length);
+    // Another page (another transport) knows nothing of it.
+    host.seen = [];
+    await upload(host.io());
+    expect(host.chunks()[0].bytes).toBe(CHUNK_START);
+  });
+
+  it("stays within the host's own piece limit", async () => {
+    const host = new FakeHost();
+    host.rate = 50_000_000;
+    const io = host.io();
+    await upload(io, 32 * 1024 * 1024);
+    const request = io.request;
+    io.request = async (path, init, timeout, signal) => {
+      const res = await request(path, init, timeout, signal);
+      if (path !== "/uploads") return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, chunk_max: 100_000 }), { status: res.status });
+    };
+    host.seen = [];
+    await upload(io);
+    expect(host.chunks()[0].bytes).toBe(100_000);
+  });
+
+  it("ramps from the start again after a failed attempt, or once the memory is old", async () => {
+    const host = new FakeHost();
+    const io = host.io();
+    await upload(io);
+    // The second upload's begin goes unanswered once: the link dropped.
+    host.fault = (req) => (req.kind === "begin" && req.nth === 2 ? 502 : undefined);
+    host.seen = [];
+    await upload(io);
+    expect(host.chunks()[0].bytes).toBe(CHUNK_START);
+    // Its pieces measured the link again; the third upload uses them…
+    host.fault = () => undefined;
+    host.seen = [];
+    await upload(io);
+    expect(host.chunks()[0].bytes).toBeGreaterThan(CHUNK_START);
+    // …unless they are too old to trust.
+    host.clock += LINK_MEMORY_MS + 1;
+    host.seen = [];
+    await upload(io);
+    expect(host.chunks()[0].bytes).toBe(CHUNK_START);
+  });
+
+  it("shrinks the memory when the link slows down", async () => {
+    const host = new FakeHost();
+    const io = host.io();
+    await upload(io);
+    host.rate = 100_000;
+    host.seen = [];
+    await upload(io, 2 * 1024 * 1024);
+    host.seen = [];
+    await upload(io, 2 * 1024 * 1024);
+    const [firstPiece] = host.chunks().map((req) => req.bytes!);
+    expect((firstPiece / host.rate) * 1000 + host.rttMs).toBeLessThanOrEqual(CHUNK_TARGET_MS);
+  });
+});
+
+describe("the first piece on a fast link", () => {
+  const withRtt = (host: FakeHost, rtt: number | null): UploadIo => ({ ...host.io(), rttMs: () => rtt });
+
+  it("starts big on a local or LAN link, so a few MB go in two pieces", async () => {
+    const host = new FakeHost();
+    host.rate = 400_000_000;
+    host.rttMs = 1;
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(7 * 1024 * 1024)]), "a.pdf", {}, withRtt(host, 2));
+    const pieces = host.chunks().map((req) => req.bytes!);
+    expect(pieces[0]).toBe(CHUNK_FAST_START);
+    expect(pieces).toHaveLength(2);
+    expect(Math.max(...pieces.map((b) => (b / host.rate) * 1000 + host.rttMs))).toBeLessThan(CHUNK_TARGET_MS);
+  });
+
+  it("ramps from the start over a tunnel, or before the link was measured", async () => {
+    for (const rtt of [FAST_LINK_RTT_MS + 1, 60, null]) {
+      const host = new FakeHost();
+      await uploadChunked({ dir: "/remote" }, new Blob([pattern(200_000)]), "a", {}, withRtt(host, rtt));
+      expect(host.chunks()[0].bytes).toBe(CHUNK_START);
+    }
+  });
+
+  it("prefers what the link last carried", async () => {
+    const host = new FakeHost();
+    host.rate = 1_000_000;
+    const io = withRtt(host, 2);
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(SIZE)]), "a", {}, io);
+    host.seen = [];
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(SIZE)]), "a", {}, io);
+    // 2 MB took two seconds on this 1 MB/s link: the measured size wins,
+    // about the target's worth.
+    expect(host.chunks()[0].bytes).toBeLessThan(CHUNK_FAST_START);
+    expect((host.chunks()[0].bytes! / host.rate) * 1000 + host.rttMs).toBeLessThan(CHUNK_TARGET_MS * 1.05);
+  });
+});
+
+describe("a piece that gets no answer", () => {
+  it("is sent again at half the size, so a fast start on a slow link still lands", async () => {
+    const host = new FakeHost();
+    host.rate = 400_000_000;
+    host.rttMs = 1;
+    // A low round trip, but the 2 MB first piece never gets through.
+    host.fault = (req) => (req.kind === "chunk" && req.bytes === CHUNK_FAST_START ? "lost" : undefined);
+    const source = pattern(3 * 1024 * 1024);
+    const io: UploadIo = { ...host.io(), rttMs: () => 2 };
+    await uploadChunked({ dir: "/remote" }, new Blob([source]), "a.pdf", {}, io);
+
+    expect(await sum(host.landed!)).toBe(await sum(source));
+    const [first, second] = host.chunks();
+    expect(first).toMatchObject({ offset: 0, bytes: CHUNK_FAST_START });
+    expect(second).toMatchObject({ offset: 0, bytes: CHUNK_FAST_START / 2 });
+  });
+
+  it("never halves below the smallest piece", async () => {
+    const host = new FakeHost();
+    host.fault = (req) => (req.kind === "chunk" && req.nth <= 4 ? "lost" : undefined);
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(100_000)]), "a", {}, host.io());
+    expect(host.chunks().slice(0, 5).map((req) => req.bytes)).toEqual([CHUNK_START, CHUNK_MIN, CHUNK_MIN, CHUNK_MIN, CHUNK_MIN]);
+    expect(host.landed).not.toBeNull();
+  });
+
+  it("forgets the remembered size", async () => {
+    const host = new FakeHost();
+    const io = host.io();
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(SIZE)]), "a", {}, io);
+    // A short file (one partial piece, which is never remembered) whose
+    // piece is lost once: the memory is gone afterwards.
+    let lost = false;
+    host.fault = (req) => (req.kind === "chunk" && !lost ? ((lost = true), "lost") : undefined);
+    host.seen = [];
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(20_000)]), "b", {}, io);
+    expect(host.chunks().map((req) => req.bytes)).toEqual([20_000, 20_000]);
+    host.fault = () => undefined;
+    host.seen = [];
+    await uploadChunked({ dir: "/remote" }, new Blob([pattern(SIZE)]), "c", {}, io);
+    expect(host.chunks()[0].bytes).toBe(CHUNK_START);
   });
 });

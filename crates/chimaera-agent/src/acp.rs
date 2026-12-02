@@ -423,6 +423,8 @@ struct Row {
 const CHOICE_QUESTION_ID: &str = "q1";
 /// The chimaera MCP server's name in every agent's `mcpServers` entry.
 const CHIMAERA_SERVER: &str = "chimaera";
+/// The daemon's open-items tool (`chimaera-server` `mcp.rs`): its calls draw no row.
+const CHIMAERA_OPEN_ITEMS_TOOL: &str = "open_items";
 pub struct AcpMapper {
     native: String,
     model: Option<String>,
@@ -1503,13 +1505,23 @@ impl AcpMapper {
     }
     /// Calls that draw no row: the agent's own plan bookkeeping (Cursor's
     /// `updateTodos`, Grok's `kind: "plan"` tool), chimaera's `update_plan`
-    /// (the daemon journals that plan itself, as for claude), and an
-    /// Antigravity question, whose card is its row.
+    /// and `open_items` (the daemon journals the plan and the items itself,
+    /// as for claude; the card is the whole surface), and an Antigravity
+    /// question, whose card is its row. Cursor opens every MCP call as
+    /// "MCP: tool" and names it only on a later update, so its `open_items`
+    /// row still draws.
     fn hidden_call(&self, update: &Value) -> bool {
         if update["rawInput"]["_toolName"] == "updateTodos"
             || update["_meta"]["x.ai/tool"]["kind"] == "plan"
         {
             return true;
+        }
+        // grok 1.0.46 opens an MCP call as its `use_tool` tool with
+        // `rawInput.tool_name: "<server>__<tool>"` (Pass 45).
+        if self.kind == GROK.kind {
+            return update["_meta"]["x.ai/tool"]["kind"] == "use_tool"
+                && update["rawInput"]["tool_name"]
+                    == format!("{CHIMAERA_SERVER}__{CHIMAERA_OPEN_ITEMS_TOOL}");
         }
         if self.kind != ANTIGRAVITY.kind {
             return false;
@@ -1522,11 +1534,15 @@ impl AcpMapper {
         // `agy acp` names an MCP call `mcp_<server>_<tool>`; agy-acp 1.4.5
         // carries `_meta.mcp {server, tool}` (Pass 45, Pass 62).
         let mcp = &update["_meta"]["mcp"];
-        let plan = name == format!("mcp_{CHIMAERA_SERVER}_update_plan")
-            || (update["_meta"]["is_mcp_tool_call"] == true
-                && mcp["server"] == CHIMAERA_SERVER
-                && mcp["tool"] == "update_plan");
-        name == "ask_question" || interaction || plan
+        let own = ["update_plan", CHIMAERA_OPEN_ITEMS_TOOL]
+            .iter()
+            .any(|tool| {
+                name == format!("mcp_{CHIMAERA_SERVER}_{tool}")
+                    || (update["_meta"]["is_mcp_tool_call"] == true
+                        && mcp["server"] == CHIMAERA_SERVER
+                        && mcp["tool"] == *tool)
+            });
+        name == "ask_question" || interaction || own
     }
     /// The file an Antigravity row is about, as the row should name it:
     /// workspace-relative under the session's folder, else the file's name
@@ -4509,6 +4525,38 @@ mod tests {
         // Another server's update_plan, or chimaera's notify, still draws.
         let step = m.on_frame(&update(json!({"sessionUpdate":"tool_call","toolCallId":"n","name":"mcp_chimaera_notify","kind":"other","title":"Run mcp_chimaera_notify","status":"in_progress"})));
         assert_eq!(tool_row(&step).0, "mcp_chimaera_notify");
+    }
+    /// Chimaera's `open_items` draws no row on Antigravity (both MCP-call
+    /// shapes) or Grok (its `use_tool` shape): the daemon journals the
+    /// items, and the Open card is the whole surface.
+    #[test]
+    fn chimaera_open_items_calls_draw_no_row() {
+        let mut m = agy_cli();
+        send(&mut m, "go");
+        for frame in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"o","name":"mcp_chimaera_open_items","kind":"other","title":"Run mcp_chimaera_open_items","status":"in_progress","rawInput":{"items":[]}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"o2","kind":"other","title":"chimaera_open_items","status":"pending","_meta":{"mcp":{"server":"chimaera","tool":"open_items"},"is_mcp_tool_call":true}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"o","status":"completed"}),
+        ] {
+            let step = m.on_frame(&update(frame));
+            assert!(step.events.is_empty(), "{:?}", step.events);
+        }
+        let mut m = mapper();
+        m.kind = GROK.kind;
+        let id = "call-open-items-1";
+        let opened = m.on_frame(&update(json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"use_tool","kind":"other","status":"pending",
+            "rawInput":{"tool_name":"chimaera__open_items","tool_input":{"items":[]}},
+            "_meta":{"x.ai/tool":{"version":1,"name":"use_tool","kind":"use_tool","namespace":"grok_build","label":"Use Tool","read_only":false}}})));
+        assert!(opened.events.is_empty(), "{:?}", opened.events);
+        let done = m.on_frame(&update(json!({"sessionUpdate":"tool_call_update","toolCallId":id,"title":"chimaera__open_items","kind":"other","status":"completed"})));
+        assert!(done.events.is_empty() && m.hidden_calls.is_empty());
+        // Grok's other chimaera tools still draw.
+        let step = m.on_frame(&update(json!({"sessionUpdate":"tool_call","toolCallId":"n","title":"use_tool","rawInput":{"tool_name":"chimaera__notify","tool_input":{}},
+            "_meta":{"x.ai/tool":{"kind":"use_tool"}}})));
+        assert!(matches!(
+            step.events.first(),
+            Some(AgentEvent::ToolCall { .. })
+        ));
     }
     #[test]
     fn agy_acp_mcp_calls_are_pre_approved_in_their_own_shape() {

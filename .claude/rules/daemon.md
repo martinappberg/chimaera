@@ -31,6 +31,7 @@ criterion in every placement. Depth + module map:
   - `/agent-events/{id}`, `/mcp/{id}`: after the `route_layer`; the per-session key (`?key=` or Bearer), because claude's hooks/MCP can't know the daemon token.
   - `/raw/{ticket}`, `/download/{ticket}`: a single-path ticket from bearer-authed `POST /fs/ticket` (10 min TTL), because `<iframe>`/`<img>`/`<a href>` can't send headers.
   - `/proxy/{id}` data plane: the unguessable id pinned to one host:port is the capability; mint/list/revoke/health under `/api/v1/proxy` need the bearer.
+  - App origins (`<label>.localhost`, `proxy::app_origin::route`, the router's outermost layer): the same id, carried in a host-only cookie its `/.chimaera/enter` sets. Nothing of the daemon answers on such a host; never add a route there.
   - Fallback: embedded UI assets, unauthenticated; its proxy rescue serves only a live proxy id (Referer/cookie).
   - Plugin host imports are not routes: `plugins/hostfns.rs` scopes each call to its workspace and the manifest's `[access]`.
 - **The daemon↔UI wire is a stable public interface.** Core structs (`SessionInfo`,

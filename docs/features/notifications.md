@@ -69,7 +69,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 
 - **What & when.** Every session that has the chimaera MCP server (all five chat providers, Claude
   terminals and eligible Codex terminals) can call `notify(message, title?)` — "ping me when the job finishes" now works. The
-  tool description and the MCP instructions steer agents to use it only for news the user
+  tool description steers agents to use it only for news the user
   asked for or would want while away: turn ends and permission asks are already automatic.
 - **Where it lives.** `mcp.rs` (`notify_tool_def`, `notify`, `ALWAYS_ALLOWED_TOOLS`),
   `notices.rs::push_agent_notice`.
@@ -78,7 +78,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
   elicitations), the ACP chats (Antigravity, Grok, Cursor) via the same `mcp_auto_approve`,
   answered by the ACP driver at the permission request in each agent's live-captured shape
   (PROTOCOL.md Pass 45).
-  `ALWAYS_ALLOWED_TOOLS` also holds the read-only document tools, `open_browser`, `update_plan` and the agent browser's read and own-page tools. Rate-limited per session (one per 5s, 20 per hour; the refusal text tells the
+  `ALWAYS_ALLOWED_TOOLS` also holds the read-only document tools, `open_browser`, `update_plan`, `open_items` and the agent browser's read and own-page tools. Rate-limited per session (one per 5s, 20 per hour; the refusal text tells the
   agent why). An agent message supersedes the automatic `done`/`input` notice for the same
   session for 2 minutes, so "notify me when done" pings once, in the agent's words. With
   "Messages from Agents" off, the tool answers that the user turned it off.
@@ -156,7 +156,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 - **Unread is the news cue.** A session whose turn finished (or ended waiting for input)
   while it wasn't focused wears a bold full-ink name plus a small accent dot — on the rail
   row (in the close button's slot), the pane tab (the dot becomes × on hover), the focus-strip
-  chip, and the dashboard card (see [dashboard.md](dashboard.md) for the unread rules).
+  chip, and the agent's card or row in the dashboard's Running section ([dashboard.md](dashboard.md#running)).
 - **Window wayfinding.** macOS's Window menu (and the Dock icon's menu) list every window by
   its title, which carries the `(N)` approval prefix; the tray names each workspace window
   with its count. See [native-app.md](native-app.md).

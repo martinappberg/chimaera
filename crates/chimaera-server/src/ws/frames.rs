@@ -362,6 +362,66 @@ pub(crate) mod samples {
                 objective: "all tests pass".to_string(),
                 status: "active".to_string(),
             }),
+            plan: rich.then(|| chimaera_agent::PlanBrief {
+                done: 2,
+                total: 5,
+                current: Some("Run the test suite".to_string()),
+                next: Some("Write the report".to_string()),
+                steps: [
+                    (
+                        "Read the failing tests",
+                        chimaera_agent::model::PlanStatus::Done,
+                    ),
+                    ("Fix the parser", chimaera_agent::model::PlanStatus::Done),
+                    (
+                        "Run the test suite",
+                        chimaera_agent::model::PlanStatus::InProgress,
+                    ),
+                    ("Write the report", chimaera_agent::model::PlanStatus::Todo),
+                    ("Open the PR", chimaera_agent::model::PlanStatus::Todo),
+                ]
+                .into_iter()
+                .map(|(text, status)| chimaera_agent::PlanStep {
+                    text: text.to_string(),
+                    status,
+                })
+                .collect(),
+            }),
+            open_items: if rich {
+                vec![chimaera_agent::model::OpenItem {
+                    id: "batch-correction".to_string(),
+                    question: "Which batch correction?".to_string(),
+                    why:
+                        "Batches 1 and 2 still separate by donor, so clusters would follow donors."
+                            .to_string(),
+                    pick: "Harmony".to_string(),
+                    because: "It keeps the rare populations apart and runs on CPU in minutes."
+                        .to_string(),
+                    options: vec![
+                        chimaera_agent::model::OpenOption {
+                            name: "scVI".to_string(),
+                            note: Some(
+                                "Mixes better, but needs a GPU job of about two hours.".to_string(),
+                            ),
+                        },
+                        chimaera_agent::model::OpenOption {
+                            name: "ComBat".to_string(),
+                            note: Some(
+                                "Fast, but flattens real differences between conditions."
+                                    .to_string(),
+                            ),
+                        },
+                        chimaera_agent::model::OpenOption {
+                            name: "Leave uncorrected".to_string(),
+                            note: None,
+                        },
+                    ],
+                    raised_ms: 1_700_000_000_000,
+                    updated_ms: 1_700_000_300_000,
+                }]
+            } else {
+                Vec::new()
+            },
             // Never serialized: a rich row proves it stays off the wire.
             conversation_auto_compact: rich.then_some(false),
             steers_running: false,

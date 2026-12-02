@@ -24,17 +24,23 @@ function lines(text: string): string[] {
   return out;
 }
 
-/** The changed lines of `oldText` → `newText`, with `context` unchanged lines
- *  around each change and longer unchanged runs collapsed to a gap. */
-export function diffLines(oldText: string, newText: string, context = 2): DiffRow[] {
-  const a = lines(oldText);
-  const b = lines(newText);
+/** How many lines `a` and `b` share at the start, and then at the end. */
+function common(a: readonly string[], b: readonly string[]): { head: number; tail: number } {
   let head = 0;
   while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
   let tail = 0;
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
     tail += 1;
   }
+  return { head, tail };
+}
+
+/** The changed lines of `oldText` → `newText`, with `context` unchanged lines
+ *  around each change and longer unchanged runs collapsed to a gap. */
+export function diffLines(oldText: string, newText: string, context = 2): DiffRow[] {
+  const a = lines(oldText);
+  const b = lines(newText);
+  const { head, tail } = common(a, b);
   const midA = a.slice(head, a.length - tail);
   const midB = b.slice(head, b.length - tail);
 
@@ -114,4 +120,31 @@ export function diffStat(rows: readonly DiffRow[]): { added: number; removed: nu
     else if (row.kind === "del") removed += 1;
   }
   return { added, removed };
+}
+
+/**
+ * "+3 −1" without the diff, in linear time: an edit row's header and a
+ * run's total need only the size, and a chat that opens with many large
+ * edits computed every quadratic table at once. The common head and tail
+ * are trimmed as `diffLines` does; in the middle, a line counts as kept as
+ * often as it occurs on both sides. That equals `diffStat(diffLines(…))`
+ * unless lines moved within the middle: a moved line is kept here, where
+ * the opened diff shows it removed and added (two swapped lines read
+ * "+0 −0" here, "+1 −1" there). Past the diff's 250k-cell bound, where the
+ * opened diff shows the whole middle replaced, this is the closer count.
+ */
+export function changeSize(oldText: string, newText: string): { added: number; removed: number } {
+  const a = lines(oldText);
+  const b = lines(newText);
+  const { head, tail } = common(a, b);
+  const left = new Map<string, number>();
+  for (let i = head; i < a.length - tail; i += 1) left.set(a[i], (left.get(a[i]) ?? 0) + 1);
+  let added = 0;
+  for (let j = head; j < b.length - tail; j += 1) {
+    const n = left.get(b[j]) ?? 0;
+    if (n > 0) left.set(b[j], n - 1);
+    else added += 1;
+  }
+  const kept = b.length - tail - head - added;
+  return { added, removed: a.length - tail - head - kept };
 }

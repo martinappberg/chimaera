@@ -57,15 +57,47 @@ fn wrapped(inner: Value, href: &str) -> Value {
     json!({"r": inner, "f": {"t": "Demo", "u": href, "h": false}})
 }
 
+/// Where a page sent to `url` lands: a path on the window's daemon origin
+/// (`127.0.0.1:9`), an app origin's URL as is, or an app origin's enter URL
+/// at its `to` (the redirect a browser follows).
+fn landed(url: &str) -> String {
+    if !url.starts_with("http") {
+        return format!("http://127.0.0.1:9/{}", url.trim_start_matches('/'));
+    }
+    let Some((origin, query)) = url.split_once("/.chimaera/enter?") else {
+        return url.to_string();
+    };
+    let (query, hash) = query.split_once('#').unwrap_or((query, ""));
+    let to = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("to="))
+        .unwrap_or("%2F");
+    let mut path = Vec::new();
+    let bytes = to.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            path.push(u8::from_str_radix(&to[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            path.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let hash = if hash.is_empty() {
+        String::new()
+    } else {
+        format!("#{hash}")
+    };
+    format!("{origin}{}{hash}", String::from_utf8(path).unwrap())
+}
+
 /// Answer one request the way the window + shell would.
 fn answer(model: &StdMutex<PageModel>, req: &Value) -> Result<Value, String> {
     let mut page = model.lock().unwrap();
     match req["op"].as_str().unwrap_or_default() {
         "open" => {
-            page.href = format!(
-                "http://127.0.0.1:9/{}",
-                req["url"].as_str().unwrap().trim_start_matches('/')
-            );
+            page.href = landed(req["url"].as_str().unwrap());
             Ok(json!({}))
         }
         "nav" | "close" | "state" => Ok(json!({})),
@@ -89,7 +121,7 @@ fn answer(model: &StdMutex<PageModel>, req: &Value) -> Result<Value, String> {
                         json!({"m": null, "r": "complete", "u": href, "t": "Demo", "s": 200})
                     } else if body.contains("location.assign") {
                         let url = action["args"]["url"].as_str().unwrap_or("/");
-                        page.href = format!("http://127.0.0.1:9{url}");
+                        page.href = landed(url);
                         json!(true)
                     } else if body.contains("__chimaeraR") {
                         let inner = if body.contains("__snap.snapshot(") {
@@ -308,6 +340,99 @@ async fn agent_on(state: &Arc<AppState>, label: &str) -> (String, String) {
     let agent = inject_agent(state, "ab");
     lock(&state.session_workspaces).insert(agent.clone(), ws.clone());
     (agent, ws)
+}
+
+#[tokio::test]
+async fn a_window_on_app_origins_gets_its_pages_there() {
+    let state = quiet_state().await;
+    let (agent, ws) = agent_on(&state, "ab-origin").await;
+    let (addr, server) = serve(&state).await;
+    let window = connect_window(addr, &ws, &[]).await;
+    window
+        .send(
+            json!({"type": "browser_hello", "app_engine": true, "visible": true, "focused": true,
+                     "width": 1440, "height": 900, "tabs": [], "app_port": 59342}),
+        )
+        .await;
+    for _ in 0..100 {
+        let socket = state.browsers.channel.choose(Some(&ws));
+        if socket.is_some_and(|s| state.browsers.channel.app_port(s) == Some(59342)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let r = tool(
+        &state,
+        &agent,
+        "browser_navigate",
+        json!({"url": "http://localhost:5173/app?x=1"}),
+    )
+    .await;
+    let text = text_of(&r);
+    assert!(!is_error(&r), "{text}");
+    // Reported in the agent's terms: no label, no ticket.
+    assert!(
+        text.contains("Loaded http://localhost:5173/app?x=1"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(".localhost:59342") && !text.contains("p-"),
+        "{text}"
+    );
+    let open = window.ops("open");
+    let url = open[0]["url"].as_str().unwrap();
+    let id = crate::proxy::mint(&state, "localhost", 5173).await.unwrap();
+    let label = crate::proxy::label_of(&state, &id).unwrap();
+    assert_eq!(
+        url,
+        format!("http://{label}.localhost:59342/.chimaera/enter?t={id}&to=/app%3Fx%3D1")
+    );
+
+    // On the app's origin already: the next page is a plain navigation there.
+    let r = tool(
+        &state,
+        &agent,
+        "browser_navigate",
+        json!({"url": "http://localhost:5173/other"}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let assigned = window
+        .ops("drive")
+        .into_iter()
+        .filter_map(|r| r["action"]["args"]["url"].as_str().map(str::to_string))
+        .next_back()
+        .unwrap();
+    assert_eq!(assigned, format!("http://{label}.localhost:59342/other"));
+
+    // Onto another app: the shell loads it, never a script in the current
+    // page (which would see the other app's ticket go by).
+    let drives = window.ops("drive").len();
+    let r = tool(
+        &state,
+        &agent,
+        "browser_navigate",
+        json!({"url": "http://localhost:5174/"}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let opens = window.ops("open");
+    assert_eq!(opens.len(), 2, "{opens:?}");
+    let other = crate::proxy::mint(&state, "localhost", 5174).await.unwrap();
+    let other_label = crate::proxy::label_of(&state, &other).unwrap();
+    assert_eq!(
+        opens[1]["url"],
+        format!("http://{other_label}.localhost:59342/.chimaera/enter?t={other}&to=/")
+    );
+    assert!(opens[1].get("width").is_none(), "{:?}", opens[1]);
+    let assigns_since = window.ops("drive")[drives..]
+        .iter()
+        .filter(|r| r["action"]["args"]["url"].is_string())
+        .count();
+    assert_eq!(assigns_since, 0);
+    drop(window);
+    server.abort();
 }
 
 #[tokio::test]
@@ -1257,6 +1382,57 @@ async fn console_text_names_proxied_urls_in_the_agents_terms() {
     assert_eq!(
         crate::agent_browser::app_engine::map_text(&state, other),
         other
+    );
+}
+
+#[tokio::test]
+async fn app_origin_urls_read_in_the_agents_terms_without_the_ticket() {
+    use crate::agent_browser::app_engine::{map_href, map_text, target_in};
+    let state = quiet_state().await;
+    let id = crate::proxy::mint(&state, "127.0.0.1", 47321)
+        .await
+        .expect("loopback mints");
+    let label = crate::proxy::label_of(&state, &id).unwrap();
+    let origin = format!("http://{label}.localhost:59342");
+    assert_eq!(
+        map_href(&state, &format!("{origin}/lab/tree?x=1#c"), None),
+        "http://127.0.0.1:47321/lab/tree?x=1#c"
+    );
+    // An enter URL (its ticket in the query) reads as where it goes.
+    let enter = format!("{origin}/.chimaera/enter?t={id}&to=%2Flab%3Ftoken%3Dabc#cell");
+    let mapped = map_href(&state, &enter, None);
+    assert_eq!(mapped, "http://127.0.0.1:47321/lab?token=abc#cell");
+    assert!(!mapped.contains(&id));
+    assert_eq!(
+        target_in(&state, &format!("{origin}/notebooks/a.ipynb")).map(|t| t.url()),
+        Some("http://127.0.0.1:47321/notebooks/a.ipynb".to_string())
+    );
+    let trace = format!("Uncaught Error: boom\n@{origin}/app.js:3:9 and {enter} (\"{origin}\")");
+    let text = map_text(&state, &trace);
+    assert_eq!(
+        text,
+        "Uncaught Error: boom\n@http://127.0.0.1:47321/app.js:3:9 and http://127.0.0.1:47321/lab?token=abc#cell (\"http://127.0.0.1:47321/\")"
+    );
+    assert!(!text.contains(&id));
+    // A label no session has is left as it is.
+    let other = "http://a000000000000000000000000.localhost:1/x";
+    assert_eq!(map_text(&state, other), other);
+    assert_eq!(map_href(&state, other, None), other);
+    // A dead label's enter URL never shows its ticket.
+    let stale =
+        "http://a000000000000000000000000.localhost:1/.chimaera/enter?t=p-0123&to=%2Fx%3Fy%3D1";
+    assert_eq!(
+        map_href(&state, stale, None),
+        "http://a000000000000000000000000.localhost:1/x?y=1"
+    );
+    let fallback = crate::agent_browser::TargetUrl {
+        host: "localhost".into(),
+        port: 5173,
+        path: "/".into(),
+    };
+    assert_eq!(
+        map_href(&state, stale, Some(&fallback)),
+        "http://localhost:5173/x?y=1"
     );
 }
 

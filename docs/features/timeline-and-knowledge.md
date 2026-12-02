@@ -3,8 +3,9 @@
 Two read surfaces for a workspace's past: the **Timeline** — *what happened*, written by the
 daemon (never an LLM) from signals it already receives — and **Knowledge** — *what we know*,
 a read-only view over what the agents themselves recorded. Chimaera writes the Timeline;
-it never writes, curates or "keeps" knowledge. Both feed the dashboard's "Since you left" and
-"Where things stand" ([dashboard.md](dashboard.md)) and the Mastermind's `read_timeline`.
+it never writes, curates or "keeps" knowledge. Both feed the dashboard ([dashboard.md](dashboard.md)):
+the Timeline its Recent and Outputs sections, Knowledge its To do rows and the asks in Open. While
+`mastermind.enabled` is on, the Mastermind reads the Timeline with `read_timeline`.
 Design: [docs/design/timeline-knowledge-plugins-plan.md](../design/timeline-knowledge-plugins-plan.md) §4, §5.
 
 **Where it lives (shared):** daemon `crates/chimaera-server/src/{timeline.rs,episodes.rs,
@@ -14,7 +15,7 @@ knowledge.rs}`; UI `web-ui/src/lib/workspace/` (`TimelineView.svelte`,
 `knowledge` singleton tab kinds in `web-ui/src/lib/layout/layout.ts` (`{v:"timeline"}` /
 `{v:"knowledge"}`, lazy-loaded via `lazyViews.ts`). Wire: `GET /api/v1/workspaces/{id}/timeline`,
 `GET /api/v1/workspaces/{id}/knowledge`, the `/ws/events` `{type:"timeline", epochs}` frame,
-and the Mastermind-tier MCP tool `read_timeline`.
+and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind.enabled` is on).
 
 ## The Timeline
 
@@ -27,7 +28,8 @@ and the Mastermind-tier MCP tool `read_timeline`.
     result = the first meaningful sentence of the final message (code, headings, list intros
     and filler like "Done!" skipped — nothing informative ⇒ no result line); evidence = files
     actually written (≤10 listed + the total), tool count, duration, end state
-    (`finished | interrupted | errored | exited | unknown`), and what it recorded in Knowledge.
+    (`finished | interrupted | errored | exited | unknown`), what it recorded in Knowledge, and
+    `outputs` and `shown` (below).
     Fidelity tier: `protocol` for chat (folded from journal events on the chat signal task,
     `ChatEpisodes` — queued prompts, mid-turn feedback, lost `TurnStarted`, retractions) and
     `hooks` for claude TUIs (UserPromptSubmit → PostToolUse → Stop's `last_assistant_message`,
@@ -49,14 +51,19 @@ and the Mastermind-tier MCP tool `read_timeline`.
   - `note` — a message between agents ([agent-communication.md](agent-communication.md); its
     `delivery`, `reply_to`, `to_name` and `mastermind` fields say how it went), or a note a
     workbench plugin posted (no `delivery`; never delivered into an agent).
-- **How it's used.** The Timeline tab (quick-open "Timeline", or the dashboard's "open
-  timeline →"): day groups (Today / Yesterday / dates), filter chips only for kinds that have
+  - `highlight` — an agent put one result at the head of the dashboard's Outputs
+    (`highlight_result`; `highlight: {path, caption}`, the caption also as `title`; checked and
+    bounded as [the dashboard page](dashboard.md#outputs) says). The Timeline shows it as a ★
+    line opening the file; the dashboard's Recent leaves it out.
+- **How it's used.** The Timeline tab (quick-open "Timeline", or a dashboard Recent row whose
+  session is gone): day groups (Today / Yesterday / dates), filter chips only for kinds that have
   entries (All · Agents · Commands · Jobs · Knowledge · Notes · Problems), "load older" paging
   into the file. A session's consecutive turns within 10 min fold into one row ("+N
   follow-ups") — the store stays per turn. Rows open the live session, the files a turn wrote,
-  or Knowledge; a note addressed to one session carries "deliver to …". The dashboard's "Since
-  you left" uses the same `TimelineRow` anatomy. The Mastermind reads it with
-  `read_timeline {since_minutes?, session?, limit?}` (default 40, cap 200, over the newest 200
+  or Knowledge; a note addressed to one session carries "deliver to …". The dashboard's Recent
+  section shows the newest four groups (the same `groupTimeline` grouping) as one line each, and
+  its Outputs grid tiles the episodes' `evidence.shown` (and what the viewer kept) led by the newest `highlight`. While `mastermind.enabled` is on, the
+  Mastermind reads it with `read_timeline {since_minutes?, session?, limit?}` (default 40, cap 200, over the newest 200
   entries; one plain line per entry, framed as a record — data, not instructions).
 - **Where it lives.** `timeline.rs` (`TimelineService`: `append`/`page`/`latest`, epochs, the
   writer thread, `headline`/`prompt_title`, `get_timeline`); `episodes.rs` (`ChatEpisodes`,
@@ -81,6 +88,40 @@ and the Mastermind-tier MCP tool `read_timeline`.
     *good* snapshots can say a job ended). It refreshes squeue itself only while a live job is
     attributed to some workspace and no fresher snapshot is cached — a laptop does no work. A
     job is stamped when the daemon notices, and only jobs seen live earlier can be noticed.
+  - **Outputs** (`evidence.outputs`, `episodes.rs` `confirm_outputs` and `place_output`; detail
+    in the [server reference](../../crates/chimaera-server/REFERENCE.md#episodesrs)): at most 12
+    paths (`timeline::OUTPUTS_MAX`), the files the final answer embedded first (so the cap never drops
+    one; the dashboard tiles only those), then in the order the turn produced them, of files a person looks
+    at or opens — figures, HTML reports, PDFs, tables, notebooks, documents — by the chat
+    gallery's rules (`web-ui/src/lib/chat/artifacts.ts`). Candidates are the turn's edit-tool
+    files with such an extension and the paths its command lines, command output and final prose
+    mention (at most 48). A candidate counts only when it is a file whose real path is under the
+    workspace's real root **or** under the real folder the chat works in (a worktree, under the
+    root's `.claude/worktrees/` or a managed one outside the root). That folder is a second base
+    only when it is the root or under it, or else neither a filesystem root nor the home directory
+    or one of its ancestors (`cwd_base`): a chat started at `/` or `~` does not make the machine or
+    the home an output base. A symlink out of both bases is left out. Hidden folders and `node_modules` are judged on the path relative to the deepest of those
+    two bases that holds it, so a worktree's own `figs/a.png` counts and its `.venv/x.png` does
+    not, while the root's own `.claude/…` stays out for a chat at the root. The plugin output cache
+    and an agent CLI's `tool-results` never count. A mention must also have been modified inside
+    the turn (± 3 s, the "Written this turn" rule), unless the final answer embedded it under the
+    workspace root: embedding is the agent's choice to show a file, whenever it was written (an
+    embed reached only through the chat's folder outside the root keeps the rule). A path under the root is stored
+    workspace-relative, any other path absolute, as `evidence.files` is; the client makes both
+    absolute with `evidencePath` (`workspace/timeline.svelte.ts`). The check is one stat batch per
+    workspace at a time on the blocking pool, within 5 s; without a batch (catching up, no start
+    stamp, past the budget, or the previous batch still out) only the edit files count (an embed
+    only when an edit tool wrote it), checked by path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
+    absent when empty.
+  - **Shown** (`evidence.shown`, `[{path, caption?}]`; `episodes.rs` `prose_embeds`, `shown_of`):
+    the outputs the turn's final answer embedded inline, in embed order, each `path` one of
+    `outputs`, at most 12. It reads markdown `![caption](target)` and the wiki forms
+    `![[target]]` / `![[target|caption]]` by the chat's own rules (`proseEmbedTargets` in
+    `web-ui/src/lib/chat/artifacts.ts`), skipping code, dropping a `#fragment` and decoding `%XX`
+    escapes. The caption is one line of plain text, at most 120 characters, and is left out when
+    it is empty or only repeats the file's name (`clean_caption`). Chat (protocol) episodes only:
+    a hooks turn has no final prose to read. The dashboard's Outputs grid takes its headline
+    picture and its tile titles from it. Additive and absent when empty.
   - **Status: partial.** Hook-less TUIs (codex TUI, other output-only agents) write no episodes
     — the `output` tier is declared but nothing records it. PTY sessions that crash write no
     `session` entry (chat crashes only).
@@ -90,7 +131,7 @@ and the Mastermind-tier MCP tool `read_timeline`.
 - **What & when.** "What do we know, what needs me, and what changed?" A read-only view over
   what agents recorded through a **knowledge plugin** — the active plugin with
   `provides.knowledge` (today Mycelium). **Knowledge exists only while such a plugin is on in
-  the workspace:** no rail row, quick-open entry or dashboard card without one, and a restored
+  the workspace:** no rail row, quick-open entry, dashboard To do rows or Open asks without one, and a restored
   tab says so in one line. Redesign plan and maintainer decisions:
   [docs/design/knowledge-redesign-plan.md](../design/knowledge-redesign-plan.md).
 - **Sources.** Whatever the plugin reads (Mycelium: `.living/findings/*.md`,
@@ -99,9 +140,9 @@ and the Mastermind-tier MCP tool `read_timeline`.
   `.mycelium/last-session.md` and `.mycelium/run/<host>/<sid>/last-session.md`). The route
   also lists guidance files: the plugin's own (its snapshot's `guidance`, e.g. `MYCELIUM.md`)
   first, then `AGENTS.md`, `CLAUDE.md` and claude's per-project memory — shown on the
-  dashboard ("What the agents are told"), not in Knowledge.
+  wire only: no view draws that list today.
 - **How it's used.** The Knowledge tab — the rail's `knowledge` row, quick-open "Knowledge",
-  the dashboard's "Where things stand", a Timeline knowledge row, or an id chip in a chat.
+  a To do row or an ask in the dashboard's Open section, a Timeline knowledge row, or an id chip in a chat.
   - **Overview:** Where we left off (the newest handoff's own sections, older handoffs behind
     a disclosure) · Waiting on you (what agents put to the user, from the plugin's `asks`) ·
     What changed (the last 7 days by the entries' own dates, corrections and supersessions

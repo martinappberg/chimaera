@@ -579,8 +579,9 @@ fn observe(
             seen.insert(id.clone(), record.state);
             continue;
         };
-        // So is a correction of a stale reading (a resumed idle chat read
-        // Running from its SessionStart hook until its Init): no turn ended.
+        // So is a correction of a stale reading (a resumed idle chat that
+        // read Running from before its process until its Init): no turn
+        // ended.
         // Only while the record still reads the corrected state — a change
         // since (a failed process, a permission asked by a queued turn) is
         // an edge as usual.
@@ -888,8 +889,8 @@ mod tests {
         );
     }
 
-    /// A resumed idle chat reads Running from its SessionStart hook until
-    /// its Init corrects it to Finished. That correction is a baseline: no
+    /// A resumed idle chat that reads a stale Running until its Init
+    /// corrects it to Finished. That correction is a baseline: no
     /// turn ended, so it never becomes a "finished" notice (review R4 S2).
     /// A real turn end still does.
     #[test]

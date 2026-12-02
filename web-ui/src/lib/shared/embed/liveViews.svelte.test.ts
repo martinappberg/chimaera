@@ -57,4 +57,14 @@ describe("a card's visible part", () => {
     expect(overlap(card, { x: 0, y: 440, width: 800, height: 300 })).toBeNull();
     expect(overlap(card, { x: 0, y: 439.5, width: 800, height: 300 })).toBeNull();
   });
+
+  it("finds a page's newest still at any width (the dashboard's thumbnail)", () => {
+    const url = "/raw/t-thumb/report.html?x=1";
+    expect(liveViews.anyStill(url)).toBeNull();
+    liveViews.keepStill(url, { src: "data:a", width: 640, height: 360 });
+    liveViews.keepStill("/raw/t-thumb/other.html", { src: "data:o", width: 640, height: 360 });
+    liveViews.keepStill(url, { src: "data:b", width: 480, height: 360 });
+    expect(liveViews.anyStill(url)?.src).toBe("data:b");
+    expect(liveViews.anyStill(null)).toBeNull();
+  });
 });

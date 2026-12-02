@@ -2957,18 +2957,51 @@ fn start_wait_script(manifest_path: &str, ticks: u32) -> String {
 /// locally free, else an OS-assigned free port.
 fn pick_local_port(requested: Option<u16>, remote_port: u16) -> anyhow::Result<u16> {
     if let Some(port) = requested {
+        if !v6_loopback_free(port) {
+            // The window's browser panes (app origins on `*.localhost`) may
+            // reach that process instead of the tunnel.
+            anyhow::bail!(
+                "local port {port} is in use on [::1] by another process; pick another --local-port"
+            );
+        }
         return Ok(port);
     }
-    if std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok() {
+    if loopback_free(remote_port) {
         return Ok(remote_port);
     }
     ephemeral_port()
 }
 
+/// A local port free on IPv4 loopback and, where the host has IPv6, on
+/// `[::1]` too. `ssh -L <port>:…` with no bind address listens on both, and a
+/// browser looks on `[::1]` first for an app origin's `*.localhost` name (the
+/// daemon's browser-pane proxy): a port another process holds there would
+/// hand that process the app's enter ticket.
 fn ephemeral_port() -> anyhow::Result<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .context("failed to find a free local port")?;
-    Ok(listener.local_addr()?.port())
+    for _ in 0..16 {
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .context("failed to find a free local port")?;
+            listener.local_addr()?.port()
+        };
+        if v6_loopback_free(port) {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("failed to find a local port free on both loopbacks")
+}
+
+/// [`ephemeral_port`]'s test for a given port.
+fn loopback_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && v6_loopback_free(port)
+}
+
+/// Free on `[::1]`, or no IPv6 loopback here (nothing to hold it).
+fn v6_loopback_free(port: u16) -> bool {
+    match std::net::TcpListener::bind(("::1", port)) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::AddrInUse,
+    }
 }
 
 /// A long-lived ssh child holding (or registering) a `-L` forward, with the
@@ -3557,6 +3590,23 @@ async fn tunnel_proven(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_port_is_never_one_held_on_ipv6_loopback() {
+        // Something holds a port on [::1] only (where browsers look first for
+        // `*.localhost`): it is not offered as a tunnel's local end.
+        let Ok(held) = std::net::TcpListener::bind(("::1", 0)) else {
+            return; // no IPv6 loopback on this host
+        };
+        let port = held.local_addr().unwrap().port();
+        assert!(!super::loopback_free(port));
+        assert!(!super::v6_loopback_free(port));
+        let picked = super::ephemeral_port().unwrap();
+        assert_ne!(picked, port);
+        assert!(super::loopback_free(picked));
+        // Asked for by name, it is refused rather than half-held.
+        assert!(pick_local_port(Some(port), 1).is_err());
+    }
 
     /// The probe and start-wait frame the manifest on BOTH sides and print
     /// the pid they tested: noise around the frame (an echoing ~/.bashrc) is
@@ -4506,7 +4556,14 @@ mod tests {
         let held = holder.local_addr().unwrap().port();
         let picked = pick_local_port(None, held).unwrap();
         assert_ne!(picked, held, "held port must not be picked");
-        assert_eq!(pick_local_port(Some(4321), held).unwrap(), 4321);
+        // An explicit port is taken as given (one this test knows is free).
+        let free = {
+            let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        if v6_loopback_free(free) {
+            assert_eq!(pick_local_port(Some(free), held).unwrap(), free);
+        }
     }
 
     /// The full reuse/update/attach-outdated policy, with session counts a

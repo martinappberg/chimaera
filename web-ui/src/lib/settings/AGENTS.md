@@ -58,12 +58,21 @@ generically), then **Context** — `agents.autoCompact` (Claude's auto-compact f
 sessions; daemon-read: Agent default writes nothing, On/Off write the value; a chat's own
 switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 50–90%; Claude's
 `--settings` env and Codex's thread config, from a session's next start or resume) — then **Agent communication** — `agents.communication.enabled`,
-`agents.communication.wakes` and `agents.communication.freeSubagents` — as ordinary
-`SettingRow`s under their own subheading (`SettingsView`, every
-`agents.communication.*` row). The schema has no "show only when" yet, so the
+`agents.communication.wakes` and `agents.communication.freeSubagents`, plus
+`agents.openItems.enabled` (agents note decisions and open questions) and
+`mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
+(`SettingsView` `isCommsDef`). Rows in the Agents category render only through
+these named blocks, so a new Agents row must be added to one of them. The schema has no "show only when" yet, so the
 wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chromium the
 [agent browser](../../../../docs/features/agent-browser.md) launches when no app window is connected; empty finds one on the host, else a plugin's, such as the Chromium plugin's download)
 sits between Context and Agent communication; `SettingsView` picks it out by id (`isBrowserDef`).
+
+**The Mastermind is retired behind `mastermind.enabled`** (default off, daemon-read),
+its code kept for a later return: off, `App.svelte` mounts no panel (even one a window
+remembered open), reports the chrome unavailable (so `layout/PaneTabs` draws no icon),
+lets the ⌘J chord pass through, drops the Quick Open entry and hands the dashboard no
+Mastermind; Settings hides the `keys.mastermind` row (`gates.ts` `settingRowHidden`).
+Rosters keep filtering out a bound Mastermind session either way.
 
 ## File map
 
@@ -87,6 +96,7 @@ sits between Context and Agent communication; `SettingsView` picks it out by id 
 | `UpdatesStatus.svelte` | The Updates section's status block: app / daemon / agents, each up to date, available, or couldn't check (with why), plus "check now". Reads `workspace/update.svelte.ts`; the auto-check switch below it is a schema row. |
 | `NotificationStatus.svelte` | The Notifications section's status line: whether the OS (native) or browser will show alerts, with Allow / Open System Settings / Send test. The switches below it are ordinary schema rows. |
 | `SettingRow.svelte` | One schema-driven control. |
+| `gates.ts` | `settingRowHidden`: rows that only mean something while their feature is on (the `keys.mastermind` row while `mastermind.enabled` is off). Never hides a feature's own switch. |
 | `SettingsJson.svelte` | The raw-JSON editor (validates against the schema; wraps through `previews/wrap.ts` like every editor). |
 
 ## Invariants / gotchas
@@ -99,8 +109,8 @@ sits between Context and Agent communication; `SettingsView` picks it out by id 
   so importing it mutates document styles. Intentional, but be aware of import-order
   sensitivity during any restructure. Interface chrome consumes the shared `--text-*`
   scale; chat overrides it locally, while terminal/editor keep content-specific settings.
-  Defaults: interface 13.5 px (`--text-xs/sm/md/lg` = 11.5/12.5/13.5/15.5, mirrored as
-  `app.css` fallbacks), chat 14 px at line height 1.6, rendered Markdown 14 px.
+  Defaults: interface 14 px (`--text-xs/sm/md/lg` = 12/13/14/16, mirrored as
+  `app.css` fallbacks), chat 14.5 px at line height 1.6, rendered Markdown 14 px.
 - **Reading Width (`chat.contentWidth`) is the column width**, not a cap on 48em:
   `ChatView`'s `--chat-column` and `MarkdownView`/`mdLive`'s `--doc-measure` use it
   directly (default 680, the desktop app's column). Wrapping it in a `min()` with an em measure

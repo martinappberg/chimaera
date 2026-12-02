@@ -285,6 +285,7 @@
       "page": "docs/features/browser-pane.md",
       "paths": [
         "crates/chimaera-server/src/proxy.rs",
+        "crates/chimaera-server/src/proxy/**",
         "crates/chimaera-server/src/browser_open.rs",
         "web-ui/src/lib/browser/**",
         "web-ui/src/lib/terminal/urlLinks.ts"
@@ -415,7 +416,8 @@
       "name": "The workspace dashboard",
       "page": "docs/features/dashboard.md",
       "paths": [
-        "web-ui/src/lib/dashboard/**"
+        "web-ui/src/lib/dashboard/**",
+        "web-ui/src/lib/chat/ReplyBox.svelte"
       ],
       "maps": [
         "web-ui/src/lib/dashboard/AGENTS.md"
