@@ -2402,10 +2402,7 @@ mod tests {
             confirmed.outputs,
             ["other/new.png", "other/edited_old.png", "figs/old.png"].map(|p| {
                 if p.starts_with("other/") {
-                    std::fs::canonicalize(cwd.join(p))
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
+                    chimaera_core::paths::wire_path(&std::fs::canonicalize(cwd.join(p)).unwrap())
                 } else {
                     p.to_string()
                 }
