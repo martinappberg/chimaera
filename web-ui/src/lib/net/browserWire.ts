@@ -90,6 +90,10 @@ export interface BrowserHello {
   /** Plugins' web nodes shown on screen here: they answer their plugin's
    *  calls (`web_call`, `plugins/ui/webCalls.ts`). */
   web_views?: HelloWebView[];
+  /** The port this window reaches the daemon on, sent when its pane views
+   *  take app origins: the daemon then loads an agent's pages on
+   *  `http://<label>.localhost:<port>` instead of `/proxy/{id}`. */
+  app_port?: number;
 }
 
 /** One plugin web node a window shows (a file view's file is
@@ -116,6 +120,7 @@ export function sameHello(a: BrowserHello | null, b: BrowserHello): boolean {
   return (
     a !== null &&
     a.app_engine === b.app_engine &&
+    a.app_port === b.app_port &&
     a.visible === b.visible &&
     a.focused === b.focused &&
     a.width === b.width &&

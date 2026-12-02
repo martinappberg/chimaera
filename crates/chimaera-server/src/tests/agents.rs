@@ -485,12 +485,12 @@ async fn create_agent_without_claude_is_409_with_hint() {
 #[tokio::test]
 async fn create_agent_spawns_command_with_generated_settings() {
     let state = test_state_with_port(45678);
-    // A stand-in "claude": exits immediately, but exercises the whole
-    // spawn path (settings generation, id pre-pick, record registration).
+    // A stand-in "claude" that stays up, exercising the whole spawn path
+    // (settings generation, id pre-pick, record registration).
     preset_agent(
         &state,
         agents::AgentKind::Claude,
-        Ok(quick_exit_bin()),
+        Ok(sleeping_agent("agent-spawn-bin")),
         None,
     );
     let root = test_dir("agent-spawn");
@@ -526,7 +526,7 @@ async fn create_agent_spawns_command_with_generated_settings() {
         .get(&id)
         .map(|r| r.key.clone())
         .expect("agent record registered");
-    let url = settings["hooks"]["SessionStart"][0]["hooks"][0]["url"]
+    let url = settings["hooks"]["Stop"][0]["hooks"][0]["url"]
         .as_str()
         .unwrap()
         .to_string();
@@ -534,7 +534,192 @@ async fn create_agent_spawns_command_with_generated_settings() {
         url,
         format!("http://127.0.0.1:45678/api/v1/agent-events/{id}?key={key}")
     );
-    std::fs::remove_file(&settings_path).ok();
+    state.sessions.kill(&id).ok();
+}
+
+/// A session's runtime files (settings, MCP config, hook and statusline
+/// scripts, the key's header) go when its identity ends, and not before.
+#[tokio::test]
+async fn ended_session_removes_its_runtime_files() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(sleeping_agent("runtime-files-bin")),
+        None,
+    );
+    let ws_id = make_workspace(&state, "runtime-files").await;
+    let (status, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws_id, "kind": "agent"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let id = session["id"].as_str().unwrap().to_string();
+    let runtime = state.runtime_dir();
+    let written: Vec<PathBuf> = agents::session_file_paths(&runtime, &id)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
+    for want in [
+        agents::settings_path(&runtime, &id),
+        agents::mcp_config_path(&runtime, &id),
+        agents::hook_script_path(&runtime, &id),
+        agents::statusline_header_path(&runtime, &id),
+    ] {
+        assert!(written.contains(&want), "{} not written", want.display());
+    }
+    // Alive across the watcher's polls: nothing is removed.
+    tokio::time::sleep(agents::poll_interval() * 3).await;
+    assert!(written.iter().all(|p| p.exists()));
+
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written.iter().any(|p| p.exists()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left behind: {:?}",
+            written.iter().filter(|p| p.exists()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!lock(&state.agents).contains_key(&id));
+}
+
+/// Wait until every path is gone (removal runs on the blocking pool).
+async fn gone_eventually(paths: &[PathBuf]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while paths.iter().any(|p| p.exists()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left behind: {:?}",
+            paths.iter().filter(|p| p.exists()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A chat switched to the terminal and back keeps its identity, so its
+/// runtime files stay; closing it then removes them.
+// Its chat runs on `write_fake_claude`, an sh stand-in: Unix-only.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_switch_keeps_the_runtime_files() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("switch-files-fake")),
+        Some("9.9.9-fake"),
+    );
+    let ws = make_workspace(&state, "switch-files").await;
+    let (status, row) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["id"].as_str().unwrap().to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !state.chat.get(&id).is_some_and(|c| c.alive) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fake handshakes");
+    let runtime = state.runtime_dir();
+    let kept = [
+        agents::settings_path(&runtime, &id),
+        agents::mcp_config_path(&runtime, &id),
+        agents::hook_script_path(&runtime, &id),
+        agents::statusline_header_path(&runtime, &id),
+    ];
+    assert!(kept.iter().all(|p| p.exists()), "written at spawn");
+
+    for ui in ["term", "chat"] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            &format!("/api/v1/sessions/{id}/view"),
+            Some(serde_json::json!({"ui": ui})),
+        )
+        .await;
+        assert!(status.is_success(), "switch to {ui}: {status} {body}");
+        // Past the watcher's polls and the old process's reap.
+        tokio::time::sleep(agents::poll_interval() * 4).await;
+        assert!(
+            lock(&state.agents).contains_key(&id),
+            "still the same session"
+        );
+        assert!(
+            kept.iter().all(|p| p.exists()),
+            "after the switch to {ui}: {:?}",
+            kept.iter().filter(|p| !p.exists()).collect::<Vec<_>>()
+        );
+    }
+
+    let (status, _) = request(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    gone_eventually(&kept).await;
+}
+
+/// A terminal whose process never starts leaves no runtime files behind:
+/// here its id is already taken (a resurrection reuses ids), so the PTY
+/// spawn fails after the files were written.
+#[tokio::test]
+async fn a_failed_spawn_removes_its_runtime_files() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(sleeping_agent("failed-spawn-bin")),
+        None,
+    );
+    let ws_id = make_workspace(&state, "failed-spawn").await;
+    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
+    let taken = inject_silent_agent(&state, "k");
+    let spec = crate::spawn::SpawnSpec {
+        workspace,
+        id: Some(taken.clone()),
+        name: None,
+        cwd: None,
+        cols: None,
+        rows: None,
+        theme: "dark".to_string(),
+        title_hint: None,
+        prelude: None,
+        kind: crate::spawn::SpawnKind::Agent {
+            kind: agents::AgentKind::Claude,
+            model: None,
+            resume: None,
+        },
+        started_by: crate::history::StartedBy::You,
+    };
+    let failed = crate::spawn::spawn_session(&state, spec).await;
+    assert!(
+        matches!(failed, Err(crate::spawn::SpawnFailure::Internal(_))),
+        "the id is taken"
+    );
+    let runtime = state.runtime_dir();
+    gone_eventually(&agents::session_file_paths(&runtime, &taken)).await;
+    state.sessions.kill(&taken).ok();
 }
 
 #[tokio::test]
@@ -1082,7 +1267,7 @@ async fn claude_theme_fills_gap_in_generated_settings() {
     preset_agent(
         &state,
         agents::AgentKind::Claude,
-        Ok(quick_exit_bin()),
+        Ok(sleeping_agent("theme-bin")),
         None,
     );
     let ws_id = make_workspace(&state, "theme-root").await;
@@ -1094,7 +1279,7 @@ async fn claude_theme_fills_gap_in_generated_settings() {
             .join("agents")
             .join(format!("{id}-settings.json"));
         let value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        std::fs::remove_file(&path).ok();
+        state.sessions.kill(id).ok();
         value
     };
 
@@ -1112,7 +1297,7 @@ async fn claude_theme_fills_gap_in_generated_settings() {
     let value = generated_settings(&session);
     assert_eq!(value["theme"], "light");
     assert_eq!(
-        value["hooks"]["SessionStart"][0]["hooks"][0]["type"], "http",
+        value["hooks"]["Stop"][0]["hooks"][0]["type"], "http",
         "the theme merges into the SAME file the hooks ride"
     );
 
@@ -2207,15 +2392,64 @@ async fn agent_events_rejects_bad_key_and_unknown_session() {
     state.sessions.kill(&id).ok();
 }
 
+/// The cluster context rides the session's own SessionStart: once at a
+/// start, again after a compaction or a clear (which lose it), never for a
+/// subagent's hook, and not again at the next prompt once delivered.
+#[tokio::test]
+async fn the_cluster_context_rides_session_start_once_and_after_a_lost_context() {
+    let state = test_state();
+    state.compute.assume_login_node();
+    let id = inject_agent(&state, "kc");
+    let context = |payload: serde_json::Value| {
+        let (state, id) = (state.clone(), id.clone());
+        async move {
+            let (status, out) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{id}?key=kc"),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+            out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let start =
+        |source: &str| serde_json::json!({"hook_event_name": "SessionStart", "source": source});
+    let login_node = "shared login node";
+
+    // A subagent's SessionStart takes nothing of the session's.
+    let mut sub = start("startup");
+    sub["agent_id"] = "sub-1".into();
+    sub["agent_type"] = "Explore".into();
+    assert_eq!(context(sub).await, "");
+    assert!(!lock(&state.agents)[&id].compute_ctx_delivered);
+
+    assert!(context(start("startup")).await.contains(login_node));
+    assert!(lock(&state.agents)[&id].compute_ctx_delivered);
+    assert_eq!(context(start("resume")).await, "");
+    assert_eq!(
+        context(serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"})).await,
+        ""
+    );
+    assert!(context(start("compact")).await.contains(login_node));
+    assert!(context(start("clear")).await.contains(login_node));
+    state.sessions.kill(&id).ok();
+}
+
 #[tokio::test]
 async fn agent_events_state_transitions() {
     let state = test_state();
     let id = inject_agent(&state, "k");
 
     let cases = [
+        // A start is not a turn: the session stays as it was.
         (
             serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
-            "running",
+            "unknown",
         ),
         (
             serde_json::json!({
@@ -2242,6 +2476,32 @@ async fn agent_events_state_transitions() {
             "running",
         ),
         (serde_json::json!({"hook_event_name": "Stop"}), "finished"),
+        // A `/compact` on the idle session (captured, claude 2.1.332): its
+        // compaction fork's typeless SubagentStop, then the `compact`
+        // SessionStart, and no Stop. The session stays finished, as it does
+        // for a background subagent's stop after the Stop.
+        (
+            serde_json::json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": "aeed33fa446d963dd",
+                "agent_type": "",
+                "stop_hook_active": false,
+                "last_assistant_message": "<analysis>",
+            }),
+            "finished",
+        ),
+        (
+            serde_json::json!({"hook_event_name": "SessionStart", "source": "compact"}),
+            "finished",
+        ),
+        (
+            serde_json::json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": "a7a00b4632c568637",
+                "agent_type": "general-purpose",
+            }),
+            "finished",
+        ),
         (
             serde_json::json!({"hook_event_name": "StopFailure", "error_type": "rate_limit"}),
             "rate_limited",

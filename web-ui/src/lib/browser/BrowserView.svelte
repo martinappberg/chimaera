@@ -1,9 +1,12 @@
 <script lang="ts">
   /**
-   * The browser pane: a live web app (Jupyter, marimo, Streamlit…) in an
-   * iframe on the daemon's reverse proxy — same origin, so it works through
-   * the ssh tunnel exactly like the rest of the workbench (localhost on the
-   * remote is one click away from the laptop).
+   * The browser pane: a live web app (Jupyter, marimo, Streamlit…) through
+   * the daemon's reverse proxy, on the same port as the workbench, so it works
+   * through the ssh tunnel exactly like the rest of it (localhost on the
+   * remote is one click away from the laptop). The page sits on the app's own
+   * origin (`appOrigin.ts`: it owns every path there, and can't reach this
+   * window) where this window can use one, else under `/proxy/{id}` on this
+   * origin (path mode).
    *
    * The tab persists only the TARGET; the proxy session is minted here on
    * demand and re-minted whenever it expires, so daemon restarts heal
@@ -47,6 +50,8 @@
   } from "../shared/reference";
   import { PINNED } from "../shared/keys";
   import { inAppPath, onRootForm, pageAddress, proxySessionOf } from "./frameLocation";
+  import { ENTER_PATH, appOriginOf, enterUrl, framePathOf } from "./appOrigin";
+  import { appOriginsKnownToReach, hasEntered, noteEntered, withAppOrigin } from "./appOriginRuntime";
   import {
     ConfirmRequired,
     isLoopbackHost,
@@ -54,10 +59,12 @@
     parseAddress,
     browserTitles,
     probeNodes,
+    proxyByLabel,
     proxyHealth,
     proxyTarget,
     setBrowserTitle,
     targetLabel,
+    type ProxySession,
   } from "./proxy";
   import { verifiedSessions } from "./verifiedSessions";
 
@@ -119,6 +126,8 @@
   /** `/proxy/{id}` once minted (the iframe URL base). */
   let base = $state<string | null>(null);
   let proxyId = $state<string | null>(null);
+  /** The app's own origin when the page is on it, else null (path mode). */
+  let origin = $state<string | null>(null);
   let iframeSrc = $state<string | null>(null);
   let iframeEl = $state<HTMLIFrameElement | null>(null);
   /** The live in-app location (address display); falls back to the tab's. */
@@ -265,11 +274,44 @@
     draft ?? (host === "" ? "" : `${targetLabel(host, port)}${livePath ?? path}`),
   );
 
+  /** A frame on an app origin is cross-origin, so it may run scripts on its
+   *  own origin; everything a page does stays allowed except moving this
+   *  window (top navigation). Never on a same-origin frame (path mode),
+   *  where scripts plus same-origin would undo the sandbox. */
+  const FRAME_SANDBOX =
+    "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads";
+
   /** Serial number guarding async flows against target changes mid-flight. */
   let epoch = 0;
 
-  /** The page's URL under a proxy session's `base`. */
-  const srcAt = (b: string): string => `${b}${path.startsWith("/") ? path : `/${path}`}`;
+  /** Take on a proxy session (its id, path-mode base, app origin). */
+  function useSession(s: ProxySession): void {
+    proxyId = s.id;
+    base = s.base;
+    origin = s.origin;
+  }
+
+  /** Where the pane loads `p` from scratch: on the app's own origin through
+   *  the enter URL (it brings the ticket), or straight to the path once this
+   *  window's page has been there with this ticket (a moved pane, a reload)
+   *  or the page is a hand-over's (the agent's view entered it); else under
+   *  path mode's base. Straight to the path is also what lets a remounted
+   *  view take its live page back without a reload (`paneView` compares it
+   *  with the page's own URL). */
+  function entryUrl(s: { id: string; base: string; origin: string | null }, p: string): string {
+    const at = p.startsWith("/") ? p : `/${p}`;
+    if (s.origin === null) return `${s.base}${at}`;
+    const there = hasEntered(native ? "view" : "frame", s.origin, s.id) || (native && adoptable !== undefined);
+    return there ? `${s.origin}${at}` : enterUrl(s.origin, s.id, at);
+  }
+
+  /** Where the pane goes to `p` in the app it already shows (its origin's
+   *  cookie is set by then). */
+  function inAppUrl(p: string): string | null {
+    const at = p.startsWith("/") ? p : `/${p}`;
+    if (origin !== null) return `${origin}${at}`;
+    return base === null ? null : `${base}${at}`;
+  }
 
   async function connect(): Promise<void> {
     const mine = ++epoch;
@@ -280,17 +322,22 @@
     degraded = false;
     // A target this window just reached (this pane remounted by a move, or
     // the same app reopened): show its page at once, and re-check behind it.
-    const known = verifiedSessions.recent(host, port);
+    // One on an app origin only where this kind of page is known to work
+    // there (it may have been decided for a view, and this pane is a frame).
+    const recent = verifiedSessions.recent(host, port);
+    const known =
+      recent !== null && (recent.origin === null || appOriginsKnownToReach(native ? "view" : "frame")) ? recent : null;
     if (known !== null) {
-      proxyId = known.id;
-      base = known.base;
-      iframeSrc = srcAt(known.base);
+      useSession(known);
+      iframeSrc = entryUrl(known, path);
       phase = { kind: "ready" };
     } else {
       phase = { kind: "connecting" };
     }
     try {
-      const session = await mintProxy(host, port, confirmed);
+      // A native pane view is a page of its own (the app origin's name
+      // resolving is enough); a frame also needs this window's ping.
+      const session = await withAppOrigin(await mintProxy(host, port, confirmed), native ? "view" : "frame");
       if (mine !== epoch) return;
       const health = await proxyHealth(session.id);
       if (mine !== epoch) return;
@@ -298,8 +345,7 @@
         verifiedSessions.forget(host, port);
         // As before: the session stays the pane's (the node hunt and a
         // retry use it).
-        proxyId = session.id;
-        base = session.base;
+        useSession(session);
         phase = {
           kind: "unreachable",
           detail: health.detail ?? `nothing is listening on ${targetLabel(host, port)}`,
@@ -308,10 +354,9 @@
       }
       verifiedSessions.remember(host, port, session);
       // Already showing this session's page: nothing to change.
-      if (known !== null && known.id === session.id && known.base === session.base) return;
-      proxyId = session.id;
-      base = session.base;
-      iframeSrc = srcAt(session.base);
+      if (known !== null && known.id === session.id && known.origin === session.origin) return;
+      useSession(session);
+      iframeSrc = entryUrl(session, path);
       phase = { kind: "ready" };
     } catch (e) {
       if (mine !== epoch) return;
@@ -333,13 +378,39 @@
 
   /** A re-point this view asked for itself: the target effect takes the
    *  page as it is instead of starting over. */
-  let following: { host: string; port: number; id: string; path: string; title: string } | null = null;
+  let following: {
+    host: string;
+    port: number;
+    id: string;
+    origin: string | null;
+    path: string;
+    title: string;
+  } | null = null;
   let followSeq = 0;
 
   function followPage(u: URL, title: string): void {
     // A load this pane started is still settling: a late report from the
     // page it left is not a navigation.
     if (viewLoading) return;
+    const app = appOriginOf(u);
+    if (app !== null) {
+      if (app.origin === origin) return;
+      const inApp = `${u.pathname}${u.search}${u.hash}`;
+      const mine = ++followSeq;
+      void proxyByLabel(app.label).then((found) => {
+        if (mine !== followSeq || found === null || base === null) return;
+        const session = { id: found.id, base: `/proxy/${found.id}`, label: app.label, origin: app.origin };
+        if (found.host === host && found.port === port) {
+          // The same app on a fresh session: just its id changes.
+          useSession(session);
+          notePage(inApp, title);
+          return;
+        }
+        following = { host: found.host, port: found.port, id: found.id, origin: app.origin, path: inApp, title };
+        onRetarget(found.host, found.port, inApp, true);
+      });
+      return;
+    }
     const session = proxySessionOf(u);
     if (session === null || session.id === proxyId) return;
     const mine = ++followSeq;
@@ -347,12 +418,11 @@
       if (mine !== followSeq || target === null || base === null) return;
       if (target.host === host && target.port === port) {
         // The same app on a fresh session: just its id changes.
-        proxyId = session.id;
-        base = `/proxy/${session.id}`;
+        useSession({ id: session.id, base: `/proxy/${session.id}`, origin: null });
         notePage(session.path, title);
         return;
       }
-      following = { ...target, id: session.id, path: session.path, title };
+      following = { ...target, id: session.id, origin: null, path: session.path, title };
       onRetarget(target.host, target.port, session.path, true);
     });
   }
@@ -366,8 +436,7 @@
       following = null;
       followSeq += 1;
       if (f !== null && f.host === host && f.port === port && phase.kind === "ready") {
-        proxyId = f.id;
-        base = `/proxy/${f.id}`;
+        useSession({ id: f.id, base: `/proxy/${f.id}`, origin: f.origin });
         livePath = f.path;
         draft = null;
         nodeHits = [];
@@ -376,7 +445,7 @@
         unpublish();
         // The view is already there: `paneView` sees the page's own URL and
         // only takes note of it.
-        iframeSrc = `${base}${f.path}`;
+        iframeSrc = inAppUrl(f.path);
         const t = f.title.trim();
         setBrowserTitle(tabId, t.length > 0 ? t : null);
         return;
@@ -394,7 +463,10 @@
       // connect() sets them fresh once the new session is minted (codex R4).
       base = null;
       proxyId = null;
+      origin = null;
       iframeSrc = null;
+      frameTrail = [];
+      frameAt = -1;
       pageSel = null;
       unpublish();
       // `moved` is intentionally NOT reset here — an auto-move sets it right
@@ -417,7 +489,7 @@
     untrack(() => {
       if (phase.kind !== "ready" || base === null || livePath === null) return;
       if (p === livePath) return;
-      iframeSrc = `${base}${p.startsWith("/") ? p : `/${p}`}`;
+      iframeSrc = inAppUrl(p);
     });
   });
 
@@ -526,7 +598,21 @@
     } catch {
       return;
     }
-    if (u.origin !== location.origin) return;
+    if (u.origin !== location.origin) {
+      // A page on an app origin: this app's (its own path is the app's), or
+      // another app the page went to (follow it). The enter redirect is
+      // passing through (its query holds the ticket: never record it).
+      const app = appOriginOf(u);
+      if (app === null || u.pathname === ENTER_PATH) return;
+      if (app.origin !== origin) {
+        followPage(u, page.title);
+        return;
+      }
+      viewRootForm = false;
+      if (proxyId !== null) noteEntered("view", app.origin, proxyId);
+      notePage(`${u.pathname}${u.search}${u.hash}`, page.title);
+      return;
+    }
     const inApp = inAppPath(u, b);
     if (inApp === null) {
       followPage(u, page.title);
@@ -536,6 +622,65 @@
     notePage(inApp, page.title);
   }
 
+  // A frame on the app's own origin is cross-origin: the pane can't read
+  // where it is. A load the pane started itself is where it sent the frame;
+  // one the frame made on its own asks the daemon, which remembers the last
+  // frame navigation a person made there (never an app's own subframes).
+  // The pane keeps its own trail for back and forward (a frame's history
+  // isn't reachable across origins either). No live title there.
+  let frameTrail: string[] = [];
+  let frameAt = -1;
+  let frameStepping = false;
+  /** The in-app path of the load the pane itself started, until it fires. */
+  let frameExpect: string | null = null;
+  $effect(() => {
+    const src = iframeSrc;
+    const o = untrack(() => origin);
+    frameExpect = o !== null && src !== null ? framePathOf(src, o) : null;
+  });
+  function onFrameLoad(): void {
+    if (origin === null) {
+      readIframeState();
+      return;
+    }
+    const id = proxyId;
+    if (id === null) return;
+    const mine = frameExpect;
+    frameExpect = null;
+    if (mine !== null) {
+      framePage(id, mine);
+      return;
+    }
+    void proxyHealth(id).then((h) => {
+      if (proxyId !== id || origin === null) return;
+      const doc = h.ok ? (h.document ?? null) : null;
+      if (doc === null || doc.startsWith(ENTER_PATH)) return;
+      framePage(id, doc);
+    });
+  }
+  function framePage(id: string, doc: string): void {
+    if (origin !== null) noteEntered("frame", origin, id);
+    if (frameStepping) {
+      frameStepping = false;
+    } else if (frameTrail[frameAt] !== doc) {
+      frameTrail = [...frameTrail.slice(0, frameAt + 1), doc].slice(-50);
+      frameAt = frameTrail.length - 1;
+    }
+    notePage(doc, "");
+  }
+  /** Load `url` in the frame, even when it is the URL it already has. */
+  function loadFrame(url: string): void {
+    frameExpect = origin !== null ? framePathOf(url, origin) : null;
+    if (iframeEl !== null && iframeSrc === url) iframeEl.src = url;
+    else iframeSrc = url;
+  }
+  function stepFrame(by: -1 | 1): void {
+    const next = frameAt + by;
+    if (origin === null || next < 0 || next >= frameTrail.length) return;
+    frameAt = next;
+    frameStepping = true;
+    loadFrame(`${origin}${frameTrail[next]}`);
+  }
   function readIframeState(): void {
     const win = syncLocation();
     if (win === null) return;
@@ -569,7 +714,7 @@
   // writes `livePath` — tracking it would loop the effect.
   // A native view reports its own location changes (onViewPage): no poll.
   $effect(() => {
-    if (native || !visible || !$pageVisible || phase.kind !== "ready") return;
+    if (native || origin !== null || !visible || !$pageVisible || phase.kind !== "ready") return;
     untrack(() => syncLocation());
     const t = setInterval(syncLocation, 5000);
     return () => clearInterval(t);
@@ -664,6 +809,10 @@
       control.nav("back");
       return;
     }
+    if (origin !== null) {
+      stepFrame(-1);
+      return;
+    }
     try {
       iframeEl?.contentWindow?.history.back();
     } catch {
@@ -674,6 +823,10 @@
   function forward(): void {
     if (native) {
       control.nav("forward");
+      return;
+    }
+    if (origin !== null) {
+      stepFrame(1);
       return;
     }
     try {
@@ -698,6 +851,14 @@
       else control.nav("reload");
       return;
     }
+    if (origin !== null && proxyId !== null && base !== null) {
+      // Cross-origin: the frame's own reload isn't reachable; load its last
+      // known page again through the enter URL, which renews a cookie the
+      // frame may have lost (a navigation the pane starts shows its URL to
+      // no page).
+      loadFrame(enterUrl(origin, proxyId, livePath ?? path));
+      return;
+    }
     try {
       iframeEl?.contentWindow?.location.reload();
     } catch {
@@ -712,6 +873,10 @@
     if (base === null) return;
     // Through the shell in the native app — a bare window.open goes nowhere
     // there (the navigation guard admits only the daemon origin).
+    if (origin !== null && proxyId !== null) {
+      openInSystemBrowser(enterUrl(origin, proxyId, livePath ?? path));
+      return;
+    }
     openInSystemBrowser(`${location.origin}${base}${livePath ?? path}`);
   }
 
@@ -730,8 +895,9 @@
     // A deliberate address is the user moving on — drop any auto-move note.
     moved = null;
     if (parsed.host === host && parsed.port === port) {
-      if (base !== null && phase.kind === "ready") {
-        iframeSrc = `${base}${parsed.path}`;
+      const to = inAppUrl(parsed.path);
+      if (to !== null && phase.kind === "ready") {
+        iframeSrc = to;
       } else {
         onNavigate(parsed.path);
         void connect();
@@ -935,7 +1101,12 @@
           // along instead of reloading it.
           keep: `browser:${tabId}`,
           shown: visible && phase.kind === "ready",
-          onFallback: () => (native = false),
+          onFallback: () => {
+            native = false;
+            // A frame takes an app origin only once this window's ping says
+            // so: decide again for the frame.
+            if (origin !== null) void connect();
+          },
           onLoading: (l) => {
             viewLoading = l;
             // A load under way means the page is no longer the crashed one.
@@ -982,11 +1153,12 @@
       <iframe
         class="frame"
         class:hidden={phase.kind !== "ready"}
+        sandbox={origin !== null ? FRAME_SANDBOX : undefined}
         src={iframeSrc}
         title={targetLabel(host, port)}
         allow="clipboard-read; clipboard-write; fullscreen"
         bind:this={iframeEl}
-        onload={readIframeState}
+        onload={onFrameLoad}
       ></iframe>
     {/if}
   </div>

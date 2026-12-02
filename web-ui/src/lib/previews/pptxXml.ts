@@ -71,11 +71,61 @@ function fail(msg: string): never {
   throw new PptxXmlError(msg);
 }
 
-const NAME_END = /[\s/>]/;
+/** The scanner's whitespace: exactly what `/\s/` matches (ECMAScript's
+ *  WhiteSpace and LineTerminator, as `String.prototype.trim` strips), read
+ *  as a code unit so no character is tested through a regex. */
+export function isSpace(c: number): boolean {
+  if (c <= 32) return c === 32 || (c >= 9 && c <= 13);
+  if (c < 0xa0) return false;
+  return (
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
+const SLASH = 47;
+const GT = 62;
+const EQ = 61;
+
+/** Whether the end tag text `xml[from, to)`, trimmed, is the name at `at` of length `len`. */
+function endNames(xml: string, from: number, to: number, at: number, len: number): boolean {
+  while (from < to && isSpace(xml.charCodeAt(from))) from++;
+  while (to > from && isSpace(xml.charCodeAt(to - 1))) to--;
+  if (to - from !== len) return false;
+  for (let k = 0; k < len; k++) if (xml.charCodeAt(from + k) !== xml.charCodeAt(at + k)) return false;
+  return true;
+}
 
 /** Parse `xml` into an offset-carrying element tree; returns the root. */
 export function scan(xml: string): XmlEl {
+  return scanTo(xml, Infinity);
+}
+
+/**
+ * `scan`'s root holding only its own children, each with no children of
+ * its own. Everything below them is checked exactly as `scan` checks it, so
+ * it throws for the same parts, but no element is built for it: a caller
+ * that reads only the root's children (a slide's timing extract, at every
+ * deck version for every slide) does not pay for the shapes' tree.
+ */
+export function scanTop(xml: string): XmlEl {
+  return scanTo(xml, 1);
+}
+
+/** The scanner: elements down to depth `keep` (the root is 0) are built;
+ *  deeper ones are only matched, their names held as offsets. */
+function scanTo(xml: string, keep: number): XmlEl {
   const stack: XmlEl[] = [];
+  /** Open elements below `keep`: where each name starts and its length. */
+  const deepAt: number[] = [];
+  const deepLen: number[] = [];
   let root: XmlEl | null = null;
   let i = 0;
   const n = xml.length;
@@ -101,9 +151,15 @@ export function scan(xml: string): XmlEl {
       continue;
     }
     if (xml.startsWith("<!", lt)) fail("a DOCTYPE or declaration is not supported");
-    if (xml[lt + 1] === "/") {
+    if (xml.charCodeAt(lt + 1) === SLASH) {
       const gt = xml.indexOf(">", lt);
       if (gt < 0) fail("unterminated end tag");
+      // Deeper open elements always stand above the built ones.
+      if (deepAt.length > 0) {
+        if (!endNames(xml, lt + 2, gt, deepAt.pop()!, deepLen.pop()!)) fail(`mismatched end tag </${xml.slice(lt + 2, gt).trim()}>`);
+        i = gt + 1;
+        continue;
+      }
       const qname = xml.slice(lt + 2, gt).trim();
       const top = stack.pop();
       if (top === undefined || top.qname !== qname) fail(`mismatched end tag </${qname}>`);
@@ -113,40 +169,56 @@ export function scan(xml: string): XmlEl {
       continue;
     }
     // Start or empty tag.
+    const built = deepAt.length === 0 && stack.length <= keep;
     let j = lt + 1;
-    while (j < n && !NAME_END.test(xml[j]!)) j++;
-    const qname = xml.slice(lt + 1, j);
-    if (qname === "") fail("empty tag name");
-    const attrs: XmlAttr[] = [];
+    for (; j < n; j++) {
+      const c = xml.charCodeAt(j);
+      if (c === SLASH || c === GT || isSpace(c)) break;
+    }
+    if (j === lt + 1) fail("empty tag name");
+    const nameEnd = j;
+    const attrs: XmlAttr[] | null = built ? [] : null;
     let selfClosing = false;
     for (;;) {
-      while (j < n && /\s/.test(xml[j]!)) j++;
+      while (j < n && isSpace(xml.charCodeAt(j))) j++;
       if (j >= n) fail("unterminated start tag");
-      const c = xml[j];
-      if (c === ">") {
+      const c = xml.charCodeAt(j);
+      if (c === GT) {
         j++;
         break;
       }
-      if (c === "/") {
-        if (xml[j + 1] !== ">") fail("stray / in tag");
+      if (c === SLASH) {
+        if (xml.charCodeAt(j + 1) !== GT) fail("stray / in tag");
         selfClosing = true;
         j += 2;
         break;
       }
       const ns = j;
-      while (j < n && !/[\s=/>]/.test(xml[j]!)) j++;
-      const aname = xml.slice(ns, j);
-      while (j < n && /\s/.test(xml[j]!)) j++;
-      if (xml[j] !== "=") fail(`attribute ${aname} without a value`);
+      for (; j < n; j++) {
+        const a = xml.charCodeAt(j);
+        if (a === EQ || a === SLASH || a === GT || isSpace(a)) break;
+      }
+      const nsEnd = j;
+      while (j < n && isSpace(xml.charCodeAt(j))) j++;
+      if (xml.charCodeAt(j) !== EQ) fail(`attribute ${xml.slice(ns, nsEnd)} without a value`);
       j++;
-      while (j < n && /\s/.test(xml[j]!)) j++;
+      while (j < n && isSpace(xml.charCodeAt(j))) j++;
       const q = xml[j];
-      if (q !== '"' && q !== "'") fail(`unquoted attribute ${aname}`);
+      if (q !== '"' && q !== "'") fail(`unquoted attribute ${xml.slice(ns, nsEnd)}`);
       const vEnd = xml.indexOf(q, j + 1);
       if (vEnd < 0) fail("unterminated attribute value");
-      attrs.push({ qname: aname, valueStart: j + 1, valueEnd: vEnd });
+      attrs?.push({ qname: xml.slice(ns, nsEnd), valueStart: j + 1, valueEnd: vEnd });
       j = vEnd + 1;
     }
+    if (attrs === null) {
+      if (!selfClosing) {
+        deepAt.push(lt + 1);
+        deepLen.push(nameEnd - lt - 1);
+      }
+      i = j;
+      continue;
+    }
+    const qname = xml.slice(lt + 1, nameEnd);
     const parent = stack[stack.length - 1] ?? null;
     let scope = parent?.scope ?? new Map<string, string>();
     for (const a of attrs) {

@@ -97,6 +97,10 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # kills an app that opens the microphone (voice dictation) without one.
   MIC_USAGE="$(plutil -extract NSMicrophoneUsageDescription raw "$ROOT/crates/chimaera-app/Info.plist")"
   plutil -insert NSMicrophoneUsageDescription -string "$MIC_USAGE" "$DEV_PLIST"
+  # The bundle's App Transport Security exception: browser panes load each
+  # app on `<label>.localhost`, which ATS blocks over http without it.
+  ATS_XML="$(plutil -extract NSAppTransportSecurity xml1 -o - "$ROOT/crates/chimaera-app/Info.plist")"
+  plutil -insert NSAppTransportSecurity -xml "$ATS_XML" "$DEV_PLIST"
   # Seal the wrapper as a real (ad-hoc) bundle signature. The linker's own
   # signature covers only the executable ("Info.plist=not bound"), and
   # macOS's notification center refuses such a bundle outright — no prompt,

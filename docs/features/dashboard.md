@@ -42,8 +42,8 @@ The landing surface of a workspace. It gathers what the workspace already record
     first: a chevron, the chat's name, its first question muted, the count in mono. With twelve
     items across five chats the section is five lines. A click unfolds the chat's items in place
     on a tinted ground, with a quiet **Reply to all** beside the line. Each item is a
-    `chat/OpenItemRow.svelte` in body type: the question, then "Recommended:" (muted) and the
-    pick in the accent text colour. A click opens one item at a time: the reason and why cut at two
+    `chat/OpenItemRow.svelte` in body type: the question, then the pick led by a small
+    "Recommended" tag, drawn like a reply tag (a faint accent tint). A click opens one item at a time: the reason and why cut at two
     lines, the other options by name, then quiet links: **Reply** · **more** · "asked at 5:46 PM"
     (· "changed at …"); **more** opens the chat at the block where the agent laid it all out. A link asks the chat to scroll
     to the "Left open for you" block that lists the item (`chat/chatReveal.ts`
@@ -68,9 +68,9 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 - **What & when.** Who is working now, under the small label "In progress" (the task list's
   step-in-hand ring as its mark). Absent when nothing runs.
-- **How it's used.** Live agent sessions in creation order (`running.ts` `runningAgents`), never re-ranked by activity, never the Mastermind. A click opens the live session.
-  - **Cards** for three agents or fewer (`CARDS_MAX`), or always with `dashboard.cardDensity: "comfortable"`. A card is a header (the state dot from the rail's `dotState`, the name — bold while unread — and `done/total` from the row's `plan`), the goal line when the chat has one (`GoalGlyph`, the objective, `goalStatusWord`), then a mini task list drawn with the Tasks card's marks (`running.ts` `cardSteps`): "N done", the step in progress with what the agent is doing beside it when that says more than the step, the next step (`plan.next`), and "N more". Without a plan, the phrase stands on its own line. A footer reads "N files changed · branch" (`cardFooter`); the branch shows beside changed files, or alone when it differs from the workspace's checkout. A chat with nothing to say is one line, and an idle chat shows no status line. A card also carries the same-file notice ([session-history.md](session-history.md#two-sessions-one-file)).
-  - **Rows** for more agents, or always with `dashboard.cardDensity: "compact"`: dot, name, the same phrase muted, the goal glyph, `done/total`, in creation order. Only agents with no phrase (idle or finished) fold: every agent with something to say always shows, idle ones fill the places left up to ten (`ROWS_MAX`), and the rest fold into one row, "N more idle" (`running.ts` `foldRunning`, `foldLabel`), never a single agent behind it.
+- **How it's used.** Live agent sessions, never the Mastermind, whoever did something latest first (`running.ts` `byActivity`): the agents working now (`isBusy`, or stopped within the last 20 s, `WORKING_GRACE_MS`, so a terminal agent whose output flickers keeps its row still; the section re-orders when that grace ends, one timer while the page is seen, `ActivityClock.graceEndAfter`) lead in the order they started, so a working row never moves under the pointer; then the rest, by the newest of the session's last Timeline entry (a turn's end, a message, a highlight; `lastTimelineActivity`), the moment this page saw it start or stop working (`ActivityClock`, a memo the section keeps while it is mounted, since a turn's episode lands a moment after the turn), and its start; creation order breaks ties. The roster carries no activity stamp of its own.
+  - **Rows**, one per agent (`dashboard.cardDensity` `auto` or `compact`): the state dot, the name, what it is doing muted in the rest of the width (the phrase below: the step in progress while it works), the goal glyph, and, when the chat keeps a task list, `done/total` with a chevron. The row opens the chat; `done/total` is its own button (`aria-expanded`) that unfolds the chat's task list under the row on a tinted ground, in the Tasks card's marks (done, the step in progress with what the agent is doing beside it, to do; a list to assistive tech, each step's status in visually hidden words), from the row's `plan.steps` (`planStepRows`; the first 16 steps, "N more" past them; an older daemon's row falls back to `cardSteps`). Any chat unfolds, working or idle; which rows are unfolded lasts while the page is open. An idle chat with nothing to say is one quiet line (the name in regular weight). Only agents with no phrase (idle or finished) fold: every agent with something to say always shows, idle ones fill the places left up to ten (`ROWS_MAX`), the most recent first, and the rest fold into one row, "N more idle" (`running.ts` `foldRunning`, `foldLabel`), never a single agent behind it.
+  - **Cards** only with `dashboard.cardDensity: "comfortable"`, in the same order. A card is a header (the state dot from the rail's `dotState`, the name — bold while unread — and `done/total` from the row's `plan`), the goal line when the chat has one (`GoalGlyph`, the objective, `goalStatusWord`), then a mini task list drawn with the Tasks card's marks (`running.ts` `cardSteps`): "N done", the step in progress with what the agent is doing beside it when that says more than the step, the next step (`plan.next`), and "N more". Without a plan, the phrase stands on its own line. A footer reads "N files changed · branch" (`cardFooter`); the branch shows beside changed files, or alone when it differs from the workspace's checkout. A chat with nothing to say is one line. A card also carries the same-file notice ([session-history.md](session-history.md#two-sessions-one-file)).
   - Then running Slurm jobs (name in mono, time left) and one quiet terminals line ("2 terminals · 1 running a command").
 - **Key behaviors.** The phrase (`runningPhrase`) comes from the rail's vocabulary, never a state of its own: "needs permission", "waiting on you", "agent error", "rate limited", "wakes in 4m · ⟨reason⟩" ([loops-and-goals.md](loops-and-goals.md#rail-dashboard-and-notifications)), "no output for a while" for a stalled claim, else while the session works the plan's step in progress, then its `now_line` or `status_detail`. A chat that is simply idle or finished has no phrase; the hollow dot says so. Unread uses the shared rules (`workspace/unread.svelte.ts`; [notifications.md](notifications.md)).
 
@@ -88,23 +88,45 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 ## Outputs
 
-- **What & when.** The files recent turns produced that a person looks at or opens — figures, HTML
-  reports, PDFs, tables, notebooks, documents — as a grid of up to nine tiles (`outputs.ts`
-  `OUTPUTS_GRID_MAX`). The daemon records them on each Timeline episode as `evidence.outputs`, and
-  the ones the turn embedded in its answer, with their captions, as `evidence.shown`
-  ([timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)). No agent tool places
-  anything here, and nobody has to choose a tile.
-- **How it's used.** Kept tiles first, then the rest newest first, each path once
-  (`deriveOutputs`). A tile is a preview (`EmbedCard` with `compact`, `thumbnail` and no chrome)
-  flush with the card's top and sides at one 4:3 shape, then a caption. A click opens the file in
-  a pane (`ctrl.openFileFrom`). **Keep** and **Remove** sit on a backing at the preview's
-  top-right, shown on hover or focus by `visibility` (always on touch). Until the file resolves,
-  the preview is a quiet skeleton in the card's tone.
-- **The headline tile.** One picture leads (`pickHeadline`, placed first by `arrangeOutputs`): the
-  picture kept most recently, else the newest picture an agent embedded in its answer
-  (`evidence.shown`), else the newest picture. Only a picture can lead. It spans two by two when
-  the grid has three columns; every other tile keeps one size and its order. Without a picture
-  every tile is the same size.
+- **What & when.** The results agents put in front of the user, as a grid of up to nine tiles
+  (`outputs.ts` `OUTPUTS_GRID_MAX`): the files a turn's answer embedded inline, with their captions
+  (`evidence.shown` on each Timeline episode; [timeline-and-knowledge.md](timeline-and-knowledge.md#the-timeline)),
+  whenever a file under the workspace root was written (a figure a command made, or one from an
+  earlier turn; one reached only through the chat's folder outside the root must have been written
+  that turn) — still only a viewable file under the workspace or the chat's folder, outside hidden
+  folders and `node_modules`, confirmed on disk (an embed no edit tool wrote waits for that check),
+  and the one an agent may highlight (`highlight_result`, below). A file a turn merely wrote or
+  edited (`evidence.outputs` without being shown) is not a tile: a chat that edits the project's
+  docs or code puts nothing here. Nobody has to choose a tile.
+- **Highlighting a result.** Every session but the bound Mastermind has the chimaera tool
+  `highlight_result {path, caption}` (pre-allowed, like `notify`). Its description is worded as permission ("When a result is worth
+  the user's attention — a key figure or finding — you may put it on the workspace dashboard"),
+  and no instruction paragraph mentions it, so no agent is steered into making outputs. The daemon
+  checks the file as an output is checked (`episodes.rs` `place_highlight`, off the reactor within
+  5 s): a file a person views (a figure, report, PDF, table, notebook or document), whose real path
+  is under the workspace root or the chat's folder, outside hidden folders and `node_modules`; the
+  caption is one line of at most 120 characters that says more than the file name. It appends a
+  Timeline entry of kind `highlight` (`highlight: {path, caption}`, the caption also as its
+  `title`), at most six per chat an hour; a repeat of the workspace's newest highlight appends
+  nothing and tells the agent only that nothing changed (a removal is per browser, so a repeat never
+  brings back a highlight the user removed). Nothing else is stored: the grid resolves the path when it draws and drops a missing
+  file. Recent leaves highlights to this grid; the Timeline shows each as a ★ line.
+- **How it's used.** The newest highlight first, then kept tiles, then the rest newest first, each
+  path once (`deriveOutputs`); a path kept before this rule still shows as kept. A tile is a preview
+  (`EmbedCard` with `compact`, `thumbnail` and no chrome) flush with the card's top and sides at
+  one 4:3 shape, then a caption. A click opens the file in a pane (`ctrl.openFileFrom`). **Keep**
+  and **Remove** sit on a backing at the preview's top-right, shown on hover or focus by
+  `visibility` (always on touch). Until the file resolves, the preview is a quiet skeleton in the
+  card's tone.
+- **The headline tile.** One tile leads (`pickHeadline`, placed first by `arrangeOutputs`): the
+  newest highlight still on the grid, whatever its kind; else the newest picture an agent embedded
+  in its answer; else the picture kept most recently. It spans two by two when the grid has three
+  columns; every other tile keeps one size and its order. Without one every tile is the same size.
+  A highlight the user removed stays out of the lead even when a later turn shows the file again;
+  a newer highlight is new information, and removing the lead lets the next highlight still on the
+  grid lead. Like every tile, it comes from the Timeline the page holds: the newest 100 entries when
+  the page loads, plus everything since, so a highlight older than that leads no more after a
+  reload.
 - **Captions.** A tile the agent embedded with a caption takes that caption as its title
   (semibold; larger on the headline), over a muted line with the path in the file face, the
   producing chat and the age. Otherwise the title is the file name, over the chat and the age. The
@@ -127,7 +149,8 @@ The landing surface of a workspace. It gathers what the workspace already record
   disk change) and left out when missing. Keep and Remove are per browser profile and per
   workspace in localStorage (`chimaera.dashboard.outputs.<wsId>`, each list at most 50, every
   access wrapped). A kept path stays after its episode rotates out of the Timeline window. Remove
-  hides the version that was showing; a newer episode that produces the path again brings it back.
+  hides the version that was showing; a newer episode or highlight that shows the path again brings
+  it back.
   Nothing is stored on the daemon, so nothing can go stale against the files.
 
 ## The Mastermind panel
@@ -230,8 +253,8 @@ The landing surface of a workspace. It gathers what the workspace already record
 - **Shows work, never starts it.** The only turns the dashboard causes are the user's own Allow / Deny / Wake / Continue clicks. Nothing on the dashboard or the Mastermind panel starts an agent turn on its own (Brief me, the suggestion chips and the inbox chip are each one click, one turn).
 - **Status must be honest** (design spine): Running derives from the same `agent_state`/`dotState` vocabulary as the rail (`running.ts` reuses `scheduledWake` and `isBusy`), and a dot never shows confident green from a liveness-only signal. A to-do's status and a goal's status show as written.
 - **Composes, never owns, state.** The sections read the client stores; a daemon without the Timeline or Knowledge route leaves those sections out rather than showing a spinner. The stores refetch off their `/ws/events` epoch nudges (`timeline`, `comms`) and stay quiet while hidden; the minute clock for ages ticks only while the page is visible.
-- **Bounded.** Open shows every blocking row and one line per chat, six lines before "N more"; Running cards up to three agents and ten rows (only idle agents fold); To do three; Recent four; Outputs nine. The warm chat stores are capped at `RICH_LANE_MAX` and released on unmount (`releaseChat`, never `disposeChat`).
-- **Hover never shifts layout.** Outputs' Keep/Remove swap by `visibility`; an open item's row is one line tall, hover or not.
+- **Bounded.** Open shows every blocking row and one line per chat, six lines before "N more"; Running ten rows (only idle agents fold), each task list its first 16 steps; To do three; Recent four; Outputs nine. The warm chat stores are capped at `RICH_LANE_MAX` and released on unmount (`releaseChat`, never `disposeChat`).
+- **Hover never shifts layout.** Outputs' Keep/Remove swap by `visibility`; an open item's row and a Running row are one line tall, hover or not.
 
 ## How to extend it
 
@@ -240,9 +263,11 @@ The landing surface of a workspace. It gathers what the workspace already record
 
 ## Acceptance checks
 
-- `npm --prefix web-ui run check` and `npm --prefix web-ui run test` (the section suites `open.test.ts`, `running.test.ts`, `todo.test.ts`, `recent.test.ts`, `outputs.test.ts`; `chat/openItems.test.ts`; `settings/gates.test.ts`; `net/wireFixtures.test.ts` for the row and episode fields).
-- `cargo test -p chimaera-server` for `evidence.outputs` (`episodes.rs` tests) and the Mastermind switch (`tests/mastermind.rs`).
-- Live, with **verify-app**: an empty workspace lands on the blank state; a chat that asks a permission shows in Open and is answered there; a chat that calls `open_items` shows one line in Open that unfolds to its items, a reply from the reply box reaches the chat, and the links open the chat at the item's block; a turn that writes a figure adds an Outputs tile; Keep and Remove survive a reload; `mastermind.enabled` off hides every Mastermind entry point, on brings a bound one back.
+- `npm --prefix web-ui run check` and `npm --prefix web-ui run test` (the section suites `open.test.ts`, `running.test.ts`, `todo.test.ts`, `recent.test.ts`, `outputs.test.ts`; `chat/openItems.test.ts`; `settings/gates.test.ts`; `net/wireFixtures.test.ts` for the row and episode fields, including `plan.steps`).
+- `cargo test -p chimaera-server` for `evidence.outputs` (`episodes.rs` tests), `highlight_result` (`tests/mcp.rs` `highlight_result_names_one_checked_file_on_the_timeline`: the refusals, a symlink and a `../` out of the workspace, the Mastermind) and the Mastermind switch (`tests/mastermind.rs`); `cargo test -p chimaera-agent` for `plan.steps` (`PlanBrief`).
+- Live, with **verify-app**: an empty workspace lands on the blank state; a chat that asks a permission shows in Open and is answered there; a chat that calls `open_items` shows one line in Open that unfolds to its items, a reply from the reply box reaches the chat, and the links open the chat at the item's block; a turn that embeds a figure in its answer adds an Outputs tile and one that only writes or edits files adds none; `highlight_result` makes its file the lead tile; Running lists working chats first, then by their latest turn, and a row's `done/total` unfolds its task list; Keep and Remove survive a reload; `mastermind.enabled` off hides every Mastermind entry point, on brings a bound one back.
+
+**Verified live (2026-11-30, a throwaway daemon and stand-in Claude chats, nothing billed):** a git repo with tracked `README.md` and `docs/*.md`; eight chats that edited seven tracked docs, wrote an untracked `report.md`, edited `src/model.py`, wrote `plot.png` and embedded it with a caption then called `highlight_result` on it, embedded `figs/loss.png` later, and kept plans in different states (two still working). The origin/main build tiled all eleven files (the docs, the report, both plots); this build tiles only `plot.png` (the 2×2 lead, its caption as the title, though the loss plot is newer) and `figs/loss.png`. Removing the lead put the loss plot in the lead. Running listed the two working chats first, then the idle ones by their latest turn (not their creation order); a new turn in the oldest chat moved it up while the page stayed open; `done/total` unfolded a working chat's and an idle chat's task lists, also from the keyboard (`aria-expanded` true); a row's box was the same with and without hover. The Timeline showed the highlight as a ★ line; Recent left it out. Light and dark.
 
 **Verified live (2026-11-29, a throwaway daemon and stand-in agents, nothing billed):** the blank state, a three-chat day and a seventeen-chat day in light and dark, down to a 420 px pane with no horizontal scroll; Allow and Deny on a real permission request answered from the Open section (the turn continued and wrote its file; denied wrote none); Keep, Remove, a removed file returning after a later turn rewrote it and a deleted file dropping out; To do rows and asks from Mycelium 0.2.1 installed from the locked build; two columns at 900 px; the Mastermind's entry points gone with the setting off and back with it on, a bound Mastermind not respawned across four restarts while off, stopped when switched off while live and restored when switched on. The page was then polished against the approved sketch on realistic demo workspaces (three chats, twelve chats, a new project) and re-shot in light and dark after a daemon restart that restored every chat's task list, goal and open items.
 
@@ -334,4 +359,12 @@ _Captured 2026-11-29 from the maintainer during the design session (his own word
 - **Open items:** "they have like open items that need to be settled (or decisions)"; "what is really important there is traceability, like one should be able to go back to where that open item was mentioned (in the actual chat transcript)"; agents "explain that poorly the why and the how so that needs to be included in open decisions"; "the recommendation is really good, and it should say why it recommends it too"; no settle buttons: "this is not a control board in that sense I feel. We don't want too many moving parts!"; and agents must not get anxious about them: "we don't want them to go crazy being like 'oh something is open! not sure what to do' at LEAST not more than what is already in regular chat. So try to occam's razor this ... the task list is for instance a really good example of what works well".
 - **Not starting work from the dashboard:** "Maybe we hold off with starting things here for now and LATER in another PR we would have like 'suggested tasks / nested session chats' but should then come as a separate feature".
 - **The Mastermind:** "we should retire the mastermind because I am certain nobody uses that"; "mastermind should be retired but actually doesnt need to be deleted ! I have plans later for mastermind being the entrypoint for when you want to consolidate many projects into the PRO workflow and have like a mobile app".
+- **How settled it is:** Not captured.
+
+### Outputs that agents chose to show, and In progress by latest activity — why (2026-11-30)
+_The maintainer's own words on a screenshot of the first build, whose Outputs grid was full of the docs one chat had edited. Design record: decision 7 and "The page" in [docs/design/dashboard-redesign-plan.md](../design/dashboard-redesign-plan.md)._
+
+- **Outputs:** "what are all these files? they just put a bunch of .md files up there that really make no sense? that needs much better calibration? Why show those." Then: "Dashboard files was supposed to be a suggestion to put something interesting, like an interesting result for the project or something?? not all, it should be a suggestion for agents to put I guess?"
+- **Highlighting:** agents "should also be allowed to like highlight something big that is cool maybe? as a suggestion. Like we don't want to steer too much and like force outputs … like a dashboard needs to be something you want to see."
+- **In progress:** "one probably wants to be able to expand the todo in progress of current chats, and just have 'idle' ones that you can expand. So it sorts after whoever did something latest if that makes sense."
 - **How settled it is:** Not captured.

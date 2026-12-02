@@ -328,6 +328,7 @@ impl AppState {
         let (chat, chat_signals_rx) = chat::new_manager(data_dir.join("chat"));
         let plugin_catalog = plugins::Catalog::load(data_dir.join("plugins"));
         let plugin_guard = plugins::trust::Guard::load(&plugin_catalog);
+        let proxies = proxy::ProxyStore::new(&data_dir, &hostname);
         AppState {
             token,
             started: Instant::now(),
@@ -376,7 +377,7 @@ impl AppState {
             browsers: crate::agent_browser::Browsers::new(),
             events_preauth: std::sync::atomic::AtomicUsize::new(0),
             tickets: Mutex::new(fs::TicketStore::default()),
-            proxies: Mutex::new(proxy::ProxyStore::default()),
+            proxies: Mutex::new(proxies),
             quickopen: Mutex::new(quickopen::QuickOpenCache::default()),
             git: git::GitService::new(),
             compute: compute::ComputeService::new(),

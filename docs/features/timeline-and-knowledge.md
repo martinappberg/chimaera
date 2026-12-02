@@ -51,6 +51,10 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   - `note` — a message between agents ([agent-communication.md](agent-communication.md); its
     `delivery`, `reply_to`, `to_name` and `mastermind` fields say how it went), or a note a
     workbench plugin posted (no `delivery`; never delivered into an agent).
+  - `highlight` — an agent put one result at the head of the dashboard's Outputs
+    (`highlight_result`; `highlight: {path, caption}`, the caption also as `title`; checked and
+    bounded as [the dashboard page](dashboard.md#outputs) says). The Timeline shows it as a ★
+    line opening the file; the dashboard's Recent leaves it out.
 - **How it's used.** The Timeline tab (quick-open "Timeline", or a dashboard Recent row whose
   session is gone): day groups (Today / Yesterday / dates), filter chips only for kinds that have
   entries (All · Agents · Commands · Jobs · Knowledge · Notes · Problems), "load older" paging
@@ -58,7 +62,7 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   follow-ups") — the store stays per turn. Rows open the live session, the files a turn wrote,
   or Knowledge; a note addressed to one session carries "deliver to …". The dashboard's Recent
   section shows the newest four groups (the same `groupTimeline` grouping) as one line each, and
-  its Outputs grid reads the episodes' `evidence.outputs` and `evidence.shown`. While `mastermind.enabled` is on, the
+  its Outputs grid tiles the episodes' `evidence.shown` (and what the viewer kept) led by the newest `highlight`. While `mastermind.enabled` is on, the
   Mastermind reads it with `read_timeline {since_minutes?, session?, limit?}` (default 40, cap 200, over the newest 200
   entries; one plain line per entry, framed as a record — data, not instructions).
 - **Where it lives.** `timeline.rs` (`TimelineService`: `append`/`page`/`latest`, epochs, the
@@ -86,7 +90,8 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     job is stamped when the daemon notices, and only jobs seen live earlier can be noticed.
   - **Outputs** (`evidence.outputs`, `episodes.rs` `confirm_outputs` and `place_output`; detail
     in the [server reference](../../crates/chimaera-server/REFERENCE.md#episodesrs)): at most 12
-    paths (`timeline::OUTPUTS_MAX`), in the order the turn produced them, of files a person looks
+    paths (`timeline::OUTPUTS_MAX`), the files the final answer embedded first (so the cap never drops
+    one; the dashboard tiles only those), then in the order the turn produced them, of files a person looks
     at or opens — figures, HTML reports, PDFs, tables, notebooks, documents — by the chat
     gallery's rules (`web-ui/src/lib/chat/artifacts.ts`). Candidates are the turn's edit-tool
     files with such an extension and the paths its command lines, command output and final prose
@@ -99,12 +104,14 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     two bases that holds it, so a worktree's own `figs/a.png` counts and its `.venv/x.png` does
     not, while the root's own `.claude/…` stays out for a chat at the root. The plugin output cache
     and an agent CLI's `tool-results` never count. A mention must also have been modified inside
-    the turn (± 3 s, the "Written this turn" rule). A path under the root is stored
+    the turn (± 3 s, the "Written this turn" rule), unless the final answer embedded it under the
+    workspace root: embedding is the agent's choice to show a file, whenever it was written (an
+    embed reached only through the chat's folder outside the root keeps the rule). A path under the root is stored
     workspace-relative, any other path absolute, as `evidence.files` is; the client makes both
     absolute with `evidencePath` (`workspace/timeline.svelte.ts`). The check is one stat batch per
     workspace at a time on the blocking pool, within 5 s; without a batch (catching up, no start
-    stamp, past the budget, or the previous batch still out) only the edit files count, checked by
-    path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
+    stamp, past the budget, or the previous batch still out) only the edit files count (an embed
+    only when an edit tool wrote it), checked by path alone. A claude TUI (hooks) turn records its edit files only. The field is additive and
     absent when empty.
   - **Shown** (`evidence.shown`, `[{path, caption?}]`; `episodes.rs` `prose_embeds`, `shown_of`):
     the outputs the turn's final answer embedded inline, in embed order, each `path` one of

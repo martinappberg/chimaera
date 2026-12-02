@@ -68,7 +68,7 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   session; one-way, pre-allowed like `notify`) — see [browser-pane.md](browser-pane.md#agent-opened-panes-open_browser) — and
   the agent browser's `browser_*` tools (see and drive a page of the agent's own, or a browser pane the user shares by the same
   chain link) — see [agent-browser.md](agent-browser.md).
-  A Claude chat is also offered `update_plan`, the plan card's source there (Codex and ACP chats keep their own plan tools, terminals get none) — see [chat-mode.md](chat-mode.md). Every chat is offered `open_items` while `agents.openItems.enabled` is on (terminals get none) — see [chat-mode.md](chat-mode.md#open-items). `mcp::ALWAYS_ALLOWED_TOOLS` pre-allows `notify`, `document_guide`, `check_document`, `open_browser`, `update_plan`, `open_items`, and the agent browser's read tools plus `browser_navigate`, `browser_show` and `browser_close` for native Claude/Codex sessions. Every tool that only reads (`list_terminals`, `read_terminal`, the document tools, the workspace and agent readers, the agent browser's read tools) carries the MCP annotation `readOnlyHint` (`mcp::READ_ONLY_TOOLS`), so Claude Code retries one whose connection dropped mid-call and lets plan mode call it; `run_in_terminal` carries none, so a dropped call is never typed twice, and `read_messages` says it is not idempotent (it settles what it shows).
+  A Claude chat is also offered `update_plan`, the plan card's source there (Codex and ACP chats keep their own plan tools, terminals get none) — see [chat-mode.md](chat-mode.md). Every chat is offered `open_items` while `agents.openItems.enabled` is on (terminals get none) — see [chat-mode.md](chat-mode.md#open-items). Every session is offered `highlight_result`, which may put one result at the head of the dashboard's Outputs — see [dashboard.md](dashboard.md#outputs). `mcp::ALWAYS_ALLOWED_TOOLS` pre-allows `notify`, `highlight_result`, `document_guide`, `check_document`, `open_browser`, `update_plan`, `open_items`, and the agent browser's read tools plus `browser_navigate`, `browser_show` and `browser_close` for native Claude/Codex sessions. Every tool that only reads (`list_terminals`, `read_terminal`, the document tools, the workspace and agent readers, the agent browser's read tools) carries the MCP annotation `readOnlyHint` (`mcp::READ_ONLY_TOOLS`), so Claude Code retries one whose connection dropped mid-call and lets plan mode call it; `run_in_terminal` carries none, so a dropped call is never typed twice, and `read_messages` says it is not idempotent (it settles what it shows).
 - **Where it lives.** `mcp.rs` (`mcp`, `tool_defs`, `list_terminals`/`run_in_terminal`/`read_terminal`,
   `autolink_mentions`, `resolve_terminal`). The same server gives every session the document
   tools `document_guide` and `check_document`; see
@@ -81,7 +81,13 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   point is granting a not-yet-linked terminal); the mention arriving through the `UserPromptSubmit`
   hook (TUI) or the protocol input (chat) **is** the consent. MCP is stateless streamable-HTTP
   (plain JSON, no SSE). Dead-session edges are pruned at read time so the `/ws/events` snapshot dedup
-  doesn't flap.
+  doesn't flap. Chimaera's own `initialize` text carries the rules an agent needs before it picks
+  a tool (Claude Code loads a tool's description only once the agent chose it): what
+  `@term:NAME` means, that work needing a linked shell's environment (modules, envs, a cluster
+  over ssh) runs there rather than in the agent's own shell, and that the agent cannot link a
+  terminal itself (it asks the user). A drag-link sends the agent no note; that sentence and
+  `list_terminals` are how it finds out. How to use the shell (read it first, one command at a
+  time, long jobs through the shell's own facilities) is in `run_in_terminal`'s description.
 - **Beyond the leash.** `tools/list` and the call gate are computed per call. While **agent
   communication** is on (default), every agent also gets `workspace_agents` / `read_agent` /
   `message_agent` / `read_messages` and a paragraph naming its session

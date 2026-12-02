@@ -552,11 +552,11 @@ fn apply_chat_event(state: &Arc<AppState>, id: &str, ev: &AgentEvent) {
         return;
     };
     let next = match ev {
-        // Claude's SessionStart hook reads as Running and always lands
-        // before this Init: an `http` hook blocks the `initialize` answer
-        // (claude.rs `await_initialize`). A process with no turn in flight
-        // and no send waiting is idle — without this a resumed idle
-        // conversation reads "running" until its next turn ends. No turn
+        // A stale Running (one the record kept from before this process,
+        // a view switch's terminal, say) is corrected here. A process with
+        // no turn in flight and no send waiting is idle — without this a
+        // resumed idle conversation reads "running" until its next turn
+        // ends. No turn
         // ended, so the notice feed is told to take the correction as a
         // baseline, never a "finished" edge.
         AgentEvent::Init { .. }
@@ -1322,6 +1322,17 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
+        // The reused settings name the SessionStart hook script and its
+        // header file: written again, since a scrub may have taken them
+        // alone (the hook would fail at every start and compaction).
+        let hook = crate::lock(&state.agents).get(id).map(|record| {
+            (
+                state.runtime_dir(),
+                id.to_string(),
+                record.key.clone(),
+                state.port,
+            )
+        });
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1329,7 +1340,14 @@ async fn resolve_respawn_inputs(
             if !(probe_settings.exists() && probe_mcp.exists()) {
                 return false;
             }
-            match crate::agents::refresh_settings_compaction(&probe_settings, compaction) {
+            let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
+                .and_then(|()| match &hook {
+                    Some((runtime, id, key, port)) => {
+                        crate::agents::write_hook_script(runtime, id, key, *port).map(|_| ())
+                    }
+                    None => Ok(()),
+                });
+            match refreshed {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, path = %probe_settings.display(), "settings file unusable; regenerating");
@@ -3512,34 +3530,16 @@ pub(crate) enum ChatSpawnFailure {
 }
 
 /// A failed fork seed must leave no visible session and no partial runtime
-/// identity behind. All paths are per-request fresh-session artifacts; async
-/// removal keeps file I/O off the reactor. The journal writer's partial-file
-/// guard independently rolls back an incomplete JSONL seed.
-async fn cleanup_failed_fork_seed(
-    runtime: PathBuf,
-    id: &str,
-    settings: Option<PathBuf>,
-    mcp_config: Option<PathBuf>,
-) {
-    let mut paths = vec![crate::agents::fork_context_path(&runtime, id)];
-    if let Some(path) = settings {
-        paths.push(path);
-        let script = crate::agents::statusline_script_path(&runtime, id);
-        paths.push(script.with_extension("stamp"));
-        paths.push(script.with_extension("conv"));
-        paths.push(script);
-        paths.push(crate::agents::statusline_header_path(&runtime, id));
-    }
-    if let Some(path) = mcp_config {
-        paths.push(path);
-    }
-    for path in paths {
-        if let Err(error) = tokio::fs::remove_file(&path).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%error, path = %path.display(), "fork seed cleanup failed");
-            }
-        }
-    }
+/// identity behind. All paths are per-request fresh-session artifacts
+/// (`agents::session_file_paths`), removed off the reactor. The journal
+/// writer's partial-file guard independently rolls back an incomplete JSONL
+/// seed.
+async fn cleanup_failed_fork_seed(state: &Arc<AppState>, id: &str) {
+    let (runtime, id) = (state.runtime_dir_later(), id.to_string());
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::agents::remove_session_files(&runtime(), &id);
+    })
+    .await;
 }
 
 /// Spawn a fresh structured chat session in `workspace`, returning the same
@@ -3648,8 +3648,6 @@ pub(crate) async fn spawn_fresh_chat_at(
         }
     }
     let mastermind = spec.mastermind;
-    let cleanup_settings = settings.clone();
-    let cleanup_mcp_config = mcp_config.clone();
     let recipe = ChatRecipe {
         workspace_root: root,
         workspace_id: workspace.id.clone(),
@@ -3690,13 +3688,7 @@ pub(crate) async fn spawn_fresh_chat_at(
             Err(error) => Some(anyhow::anyhow!(error)),
         };
         if let Some(error) = error {
-            cleanup_failed_fork_seed(
-                state.runtime_dir(),
-                &id,
-                cleanup_settings,
-                cleanup_mcp_config,
-            )
-            .await;
+            cleanup_failed_fork_seed(state, &id).await;
             return Err(ChatSpawnFailure::Internal(error));
         }
     }
@@ -3724,6 +3716,8 @@ pub(crate) async fn spawn_fresh_chat_at(
         Err(err) => {
             crate::lock(&state.agents).remove(&id);
             crate::lock(&state.session_workspaces).remove(&id);
+            // A chat that never started takes its files too.
+            crate::agents::remove_session_files_later(state.runtime_dir_later(), &id);
             Err(ChatSpawnFailure::Internal(err))
         }
     }
@@ -3845,7 +3839,7 @@ pub(crate) async fn spawn_chat_session(
     // Read before the no-await stretch below: a cluster job's startup
     // commands (the outermost prelude scope) and, for codex, the cluster
     // context it gets as a developer note once its thread opens (claude's
-    // rides the hook carrier). Both are None off-cluster without any I/O.
+    // rides its SessionStart command hook). Both are None off-cluster without any I/O.
     let startup = crate::environment::job_startup().await;
     let codex_cluster_context = if recipe.kind == AgentKind::Codex {
         state.compute.agent_context().await
@@ -4734,8 +4728,9 @@ mod tests {
     }
 
     /// Codex elicits every MCP call; the driver answers the prompt-free
-    /// tools (`mcp::ALWAYS_ALLOWED_TOOLS`: notify, the read-only document
-    /// tools, open_browser, update_plan, open_items) for every session.
+    /// tools (`mcp::ALWAYS_ALLOWED_TOOLS`: notify, highlight_result, the
+    /// read-only document tools, open_browser, update_plan, open_items) for
+    /// every session.
     #[test]
     fn chat_consent_pre_approves_the_prompt_free_tools_for_every_session() {
         use crate::workspaces::MastermindMode;
@@ -4745,6 +4740,7 @@ mod tests {
             worker.tools,
             Some(vec![
                 "notify".to_string(),
+                "highlight_result".to_string(),
                 "document_guide".to_string(),
                 "check_document".to_string(),
                 "open_browser".to_string(),
@@ -5999,11 +5995,11 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Claude's SessionStart hook (Running) lands before the handshake's
-    /// Init. A resumed conversation with no turn reads idle at its Init; a
-    /// repeated Init during a turn leaves it running.
+    /// A record that reads Running before the handshake's Init: a resumed
+    /// conversation with no turn reads idle at its Init; a repeated Init
+    /// during a turn leaves it running.
     #[tokio::test]
-    async fn a_session_start_hook_before_init_leaves_an_idle_chat_idle() {
+    async fn a_running_reading_before_init_leaves_an_idle_chat_idle() {
         use chimaera_agent::driver::SpawnSpec;
 
         let nonce = std::time::SystemTime::now()
@@ -6045,10 +6041,8 @@ mod tests {
             remote_control_auto_enable: false,
             remote_control: None,
         };
-        // The SessionStart hook, as `agents::ingest` maps it.
         let hooked = |state: &AppState| {
-            crate::lock(&state.agents).get_mut(id).unwrap().state =
-                crate::agent_state::map_event("SessionStart", &serde_json::Value::Null).unwrap();
+            crate::lock(&state.agents).get_mut(id).unwrap().state = AgentState::Running;
         };
         hooked(&state);
         apply_chat_event(&state, id, &init());

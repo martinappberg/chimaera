@@ -34,9 +34,20 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
   `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),
   `read_messages {all?}` (the inbox).
-- **How it's used.** Agents use them on their own; the MCP instructions give each agent its
-  own session id and say when to message (a finding another needs, a blocker, a heads-up, a
-  question) and when not (progress chatter). The UI names the calls in words — "Message to
+- **How it's used.** Agents use them on their own. The MCP instructions' comms paragraph
+  (`comms::instructions`) leads with what no tool description can say, most important first:
+  the agent's own session id; that other agents' messages are coordination within the user's
+  own workspace, often on the user's behalf, so the agent acts on a reasonable request and asks
+  the user first only before something destructive or far from its work (the maintainer's call,
+  2026-11-30: agents must not refuse to coordinate); that the workspace Mastermind the user
+  appointed may direct its work, where there is one; that the harness's
+  own agent tools never reach this workspace's agents, and the `@agent:ID` convention. It sits
+  right after chimaera's terminal and page rules and before the documents paragraph, so behind
+  a plugin lead Claude Code's 4096-character window keeps it (`mcp::tests`). When to message
+  (a finding another needs, a blocker, a heads-up, a question), when not (progress chatter,
+  thanks), that a message can wake an idle agent at the user's cost, to try `read_agent`
+  first, and that durable findings belong in the project's knowledge are in `message_agent`'s
+  description, which Claude Code loads when the agent picks the tool. The UI names the calls in words — "Message to
   analyst", "Listed agents" — from the drivers' titles, which carry the target
   (`message_agent (chimaera) → s-…`, `chimaera.message_agent → s-…`).
 - **Key behaviors.** Pre-allowed for workers (claude `permissions.allow`; codex and the ACP
@@ -90,7 +101,8 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 - **How it's used.**
   - **Claude, chat or terminal:** the next hook that fires answers with it as
     `additionalContext` — at its next step (PostToolUse), with the user's next prompt
-    (UserPromptSubmit), or at start. A hook fired inside one of its subagents never carries it
+    (UserPromptSubmit); never at SessionStart, whose answer could time out after the
+    message was settled read. A hook fired inside one of its subagents never carries it
     (it would be read there and never by the agent it was sent to). A chat session also journals an `agent_message` event so
     its transcript shows the message where the agent read it.
   - **Claude chat waiting on a subagent:** a turn blocked on a foreground subagent has no
@@ -323,7 +335,8 @@ _Captured 2026-09-29/30 from the maintainer, in the design conversation that pro
   kept between them: **Ask me** is the default again ("I think it should be"), Always "should
   have no caps", and the first Wake or Continue offers Within limits or Always — "a very easy
   not too distracting option". Agents are told not to send thanks or acknowledgements, as a
-  brief instruction not to spam each other.
+  brief instruction not to spam each other (since 2026-11-30 in `message_agent`'s
+  description).
 - **How settled it is (intended vs provisional):** the calls above are the maintainer's.
   The mechanics — the carriers, the caps, the tool names, the header format — are how it
   works now.

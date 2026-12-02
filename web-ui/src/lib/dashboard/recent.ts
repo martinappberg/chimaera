@@ -44,6 +44,8 @@ export function recentRows(
 ): RecentRow[] {
   const rows = new Map<string, RecentRow>();
   for (const g of groupTimeline(entries, badStatus)) {
+    // A highlighted result leads Outputs; a line here would say it twice.
+    if (g.kind === "highlight") continue;
     const headline = groupHeadline(g, nameOf);
     const key = `${g.kind}\u0000${g.bad ? 1 : 0}\u0000${headline}`;
     const row = rows.get(key);

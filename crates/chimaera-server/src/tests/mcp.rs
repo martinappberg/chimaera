@@ -39,7 +39,7 @@ async fn mcp_handshake_auth_and_tool_listing() {
     assert_eq!(status, StatusCode::ACCEPTED);
 
     // tools/list names the three linked-terminal tools, the two document
-    // tools, notify, open_browser, the agent browser's sixteen, and agent
+    // tools, notify, highlight_result, open_browser, the agent browser's sixteen, and agent
     // communication's four — and no update_plan for a terminal session.
     let (status, out) = mcp_post(
         &state,
@@ -64,6 +64,7 @@ async fn mcp_handshake_auth_and_tool_listing() {
             "document_guide",
             "check_document",
             "notify",
+            "highlight_result",
             "open_browser",
             "browser_navigate",
             "browser_snapshot",
@@ -344,6 +345,44 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     assert_eq!(entries[2]["status"], "todo");
     assert_eq!(entries[2]["id"], "3");
 
+    // A compaction (the SessionStart command hook, source `compact`) hands
+    // the plan back as context; a start, a resume, a clear or a subagent's
+    // hook does not.
+    let hook = |payload: serde_json::Value| {
+        let (state, sid, key) = (state.clone(), sid.clone(), key.clone());
+        async move {
+            let (status, out) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{sid}?key={key}"),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+            out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let compact = serde_json::json!({"hook_event_name": "SessionStart", "source": "compact"});
+    let note = hook(compact.clone()).await;
+    assert!(
+        note.starts_with("Plan card (your context was just compacted")
+            && note.contains("1. completed: Read the config\n2. in_progress: Run the tests\n")
+            && note.contains("ToolSearch select:mcp__chimaera__update_plan"),
+        "{note}"
+    );
+    for payload in [
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "resume"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "clear"}),
+        serde_json::json!({"hook_event_name": "SessionStart", "source": "compact",
+            "agent_id": "sub-1", "agent_type": "Explore"}),
+    ] {
+        assert_eq!(hook(payload.clone()).await, "", "{payload}");
+    }
+
     // `advance` steps that plan on and journals the new level-set.
     let (is_error, text) = mcp_tool_call(
         &state,
@@ -364,6 +403,8 @@ async fn update_plan_journals_a_plan_level_set_for_chats_only() {
     )
     .await;
     assert_eq!((is_error, text.as_str()), (false, "All 3 steps done."));
+    // A finished plan is nothing to hand back.
+    assert_eq!(hook(compact.clone()).await, "");
     let (is_error, text) = mcp_tool_call(
         &state,
         &sid,
@@ -671,7 +712,10 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     };
     assert_eq!(
         row["plan"],
-        serde_json::json!({"done": 1, "total": 2, "current": "Fit"})
+        serde_json::json!({"done": 1, "total": 2, "current": "Fit", "steps": [
+            {"text": "Load", "status": "done"},
+            {"text": "Fit", "status": "in_progress"},
+        ]})
     );
     assert_eq!(row["open_items"].as_array().unwrap().len(), 2);
     assert_eq!(row["open_items"][0]["pick"], "scVI");
@@ -850,4 +894,210 @@ async fn open_items_journals_a_stamped_level_set_for_chats_only() {
     .await;
     assert!(is_error && text.contains("terminal session"), "{text}");
     state.sessions.kill(&tui).ok();
+}
+
+/// `highlight_result`: offered to every session, pre-allowed, checked as an
+/// output is (a viewable file under the workspace or the session's folder,
+/// outside hidden folders, not through a symlink or a `../` out of both),
+/// written as a `highlight` Timeline entry; a repeat of the newest is a
+/// no-op, the bound Mastermind gets none, and a session a handful an hour.
+#[tokio::test]
+async fn highlight_result_names_one_checked_file_on_the_timeline() {
+    let state = test_state();
+    let root = test_dir("mcp-highlight-ws");
+    std::fs::create_dir_all(root.join("figs")).unwrap();
+    std::fs::create_dir_all(root.join(".venv")).unwrap();
+    std::fs::write(root.join("figs/plot.png"), b"png").unwrap();
+    std::fs::write(root.join("figs/other.png"), b"png").unwrap();
+    std::fs::write(root.join("a.py"), b"print(1)").unwrap();
+    std::fs::write(root.join(".venv/x.png"), b"png").unwrap();
+    let elsewhere = test_dir("mcp-highlight-elsewhere");
+    std::fs::write(elsewhere.join("far.png"), b"png").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(elsewhere.join("far.png"), root.join("figs/leak.png")).unwrap();
+    let (status, ws) = request(
+        &state,
+        Method::POST,
+        "/api/v1/workspaces",
+        Some(serde_json::json!({"root": root.to_string_lossy()})),
+    )
+    .await;
+    assert!(status.is_success(), "{ws}");
+    let ws = ws["id"].as_str().unwrap().to_string();
+    let sid = inject_agent(&state, "hl-key");
+    crate::lock(&state.session_workspaces).insert(sid.clone(), ws.clone());
+
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        "hl-key",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let tool = out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "highlight_result")
+        .cloned()
+        .unwrap_or_else(|| panic!("no highlight_result: {out}"));
+    assert_eq!(
+        tool["annotations"],
+        serde_json::json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true})
+    );
+    assert!(crate::mcp::ALWAYS_ALLOWED_TOOLS.contains(&"highlight_result"));
+    // Permission, never an instruction: the opening says nothing of it.
+    let (_, out) = mcp_post(
+        &state,
+        &sid,
+        "hl-key",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
+    let text = out["result"]["instructions"].as_str().unwrap();
+    assert!(!text.contains("highlight"), "{text}");
+
+    let abs = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let call = |path: String, caption: &str| {
+        let state = state.clone();
+        let sid = sid.clone();
+        let caption = caption.to_string();
+        async move {
+            mcp_tool_call(
+                &state,
+                &sid,
+                "hl-key",
+                "highlight_result",
+                serde_json::json!({"path": path, "caption": caption}),
+            )
+            .await
+        }
+    };
+    let refusals = [
+        (abs("a.py"), "Fit", "isn't a file a person views"),
+        (abs(".venv/x.png"), "Fit", "isn't in this workspace's files"),
+        (abs("figs/missing.png"), "Fit", "no file at"),
+        (
+            elsewhere.join("far.png").to_string_lossy().into_owned(),
+            "Fit",
+            "isn't in this workspace's files",
+        ),
+        (abs("figs/plot.png"), "plot.png", "caption"),
+        (abs("figs/plot.png"), "   ", "caption"),
+    ];
+    // A relative path that climbs out of the session's folder (`../`), and
+    // (unix) a symlink inside the workspace whose file lies outside it.
+    let cwd = crate::mcp::session_cwd(&state, &sid).unwrap();
+    assert!(!elsewhere.starts_with(&cwd) && !elsewhere.starts_with(&root));
+    let climb = format!(
+        "../{}/far.png",
+        elsewhere.file_name().unwrap().to_string_lossy()
+    );
+    assert!(
+        cwd.join(&climb).exists(),
+        "the escape must name a real file"
+    );
+    let mut refusals = refusals.to_vec();
+    refusals.push((climb, "Fit", "isn't in this workspace's files"));
+    #[cfg(unix)]
+    refusals.push((
+        abs("figs/leak.png"),
+        "Fit",
+        "isn't in this workspace's files",
+    ));
+    for (path, caption, said) in refusals {
+        let (is_error, text) = call(path.clone(), caption).await;
+        assert!(is_error && text.contains(said), "{path}: {text}");
+    }
+    let highlights = |state: &Arc<crate::AppState>| {
+        let state = state.clone();
+        let ws = ws.clone();
+        async move {
+            state
+                .timeline
+                .in_memory(&ws)
+                .await
+                .into_iter()
+                .filter(|e| e.kind == crate::timeline::Kind::Highlight)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(highlights(&state).await.is_empty());
+
+    let (is_error, text) = call(abs("figs/plot.png"), "  Loss falls\nafter warm-up ").await;
+    assert!(!is_error, "{text}");
+    let got = highlights(&state).await;
+    assert_eq!(got.len(), 1);
+    let h = got[0].highlight.clone().unwrap();
+    assert_eq!(h.path, "figs/plot.png");
+    assert_eq!(h.caption.as_deref(), Some("Loss falls after warm-up"));
+    assert_eq!(got[0].title.as_deref(), Some("Loss falls after warm-up"));
+    assert_eq!(got[0].sid.as_deref(), Some(sid.as_str()));
+    let wire = serde_json::to_value(&*got[0]).unwrap();
+    assert_eq!(wire["kind"], "highlight");
+    assert_eq!(
+        wire["highlight"],
+        serde_json::json!({"path": "figs/plot.png", "caption": "Loss falls after warm-up"})
+    );
+
+    // The same again appends nothing, and never claims it is showing (the
+    // user may have removed it, which the daemon can't see).
+    let (is_error, text) = call(abs("figs/../figs/plot.png"), "Loss falls after warm-up").await;
+    assert!(
+        !is_error && text.starts_with("Nothing changed") && text.contains("stays removed"),
+        "{text}"
+    );
+    assert_eq!(highlights(&state).await.len(), 1);
+
+    // The workspace's bound Mastermind is neither offered the tool nor let
+    // through, whatever the setting.
+    let mm = inject_agent(&state, "hl-mm");
+    crate::lock(&state.session_workspaces).insert(mm.clone(), ws.clone());
+    crate::lock(&state.workspaces)
+        .set_mastermind(
+            &ws,
+            Some(crate::workspaces::MastermindCfg {
+                session_id: mm.clone(),
+                mode: crate::workspaces::MastermindMode::Ask,
+                agent: "claude".to_string(),
+            }),
+        )
+        .unwrap();
+    let (_, out) = mcp_post(
+        &state,
+        &mm,
+        "hl-mm",
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    )
+    .await;
+    assert!(
+        !out["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "highlight_result"),
+        "{out}"
+    );
+    let (is_error, text) = mcp_tool_call(
+        &state,
+        &mm,
+        "hl-mm",
+        "highlight_result",
+        serde_json::json!({"path": abs("figs/other.png"), "caption": "Mine"}),
+    )
+    .await;
+    assert!(is_error && text.contains("Mastermind"), "{text}");
+    assert_eq!(highlights(&state).await.len(), 1);
+    state.sessions.kill(&mm).ok();
+
+    // A handful an hour: five more, then a refusal.
+    for i in 0..5 {
+        let (is_error, text) = call(abs("figs/other.png"), &format!("Take {i}")).await;
+        assert!(!is_error, "{text}");
+    }
+    let (is_error, text) = call(abs("figs/plot.png"), "One more").await;
+    assert!(is_error && text.contains("last hour"), "{text}");
+    assert_eq!(highlights(&state).await.len(), 6);
+    state.sessions.kill(&sid).ok();
 }

@@ -99,8 +99,13 @@ export class FileEntry {
   seenAllStaleEpoch = 0;
   /** The token this window's last in-app save landed (`noteWrite`). */
   private writtenMtime: string | null = null;
-  /** In-flight guard so concurrent mtime probes don't double-fetch. */
-  private loading = { mtime: false };
+  /** The file's size the probe that learned `mtime` saw (`X-File-Size`):
+   *  a hint for a view that reads a package by range (a `.pptx` deck), never
+   *  a promise — the file may have changed since, and for a `.gz` the
+   *  daemon sends a slice's size, not the file's. */
+  size: number | null = null;
+  /** The mtime probe in flight, joined rather than repeated. */
+  private mtimeProbe: Promise<void> | null = null;
   /** Raw consumers must await the same ticket mint, not merely suppress duplicates. */
   private rawLoad: Promise<void> | null = null;
   /** In-flight payload loads. Every ensure* joins its slot's promise — a bare
@@ -118,8 +123,9 @@ export class FileEntry {
 
   /** `changed`: the caller probed because the disk changed (`revalidate`), so
    *  even a first token may postdate the payloads a view already read. */
-  private adoptMtime(m: string | null, changed = false): void {
+  private adoptMtime(m: string | null, changed = false, size: number | null = null): void {
     if (m === null) return;
+    if (size !== null) this.size = size;
     untrack(() => {
       if (this.mtime !== m && (changed || this.mtime !== null)) this.changes += 1;
     });
@@ -130,15 +136,31 @@ export class FileEntry {
   /** Seed the invalidation token for preview kinds whose payload endpoint does
    *  not carry X-Mtime (rendered markdown/tables, tickets, spreadsheets). */
   async ensureMtime(): Promise<void> {
-    if (untrack(() => this.mtime !== null) || this.loading.mtime) return;
-    this.loading.mtime = true;
-    try {
-      this.adoptMtime((await fsFile(this.path, 0, 1)).mtime);
-    } catch {
-      // The payload request owns the visible error; metadata is best-effort.
-    } finally {
-      this.loading.mtime = false;
+    if (untrack(() => this.mtime !== null)) return;
+    if (this.mtimeProbe !== null) return this.mtimeProbe;
+    this.mtimeProbe = (async () => {
+      try {
+        const c = await fsFile(this.path, 0, 1);
+        this.adoptMtime(c.mtime, false, c.size);
+      } catch {
+        // The payload request owns the visible error; metadata is best-effort.
+      } finally {
+        this.mtimeProbe = null;
+      }
+    })();
+    return this.mtimeProbe;
+  }
+
+  /** The file's size as last probed (`size`), waiting up to `waitMs` for
+   *  an mtime probe still in flight rather than starting one. */
+  async knownSize(waitMs: number): Promise<number | null> {
+    const probe = this.mtimeProbe;
+    if (probe !== null) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([probe, new Promise<void>((r) => (timer = setTimeout(r, waitMs)))]);
+      clearTimeout(timer);
     }
+    return this.size;
   }
 
   /** Run `work` once per slot: concurrent callers join the in-flight promise,
@@ -172,7 +194,7 @@ export class FileEntry {
       try {
         const c = await fsFile(this.path);
         this.chunk = c;
-        this.adoptMtime(c.mtime);
+        this.adoptMtime(c.mtime, false, c.size);
       } catch (e) {
         this.chunkError = e instanceof Error ? e.message : "failed to load file";
       }
@@ -322,13 +344,14 @@ export class FileEntry {
    */
   async revalidate(): Promise<void> {
     try {
-      const probed = (await fsFile(this.path, 0, 1)).mtime;
+      const probe = await fsFile(this.path, 0, 1);
+      const probed = probe.mtime;
       if (probed === null || probed === this.mtime) return;
       await this.refreshPayloads();
       // Raw-ticket consumers such as PdfView remount on `changes`. Publish it
       // only after refreshed payloads land, so the remount cannot reuse the old
       // still-fresh ticket in the gap between these two operations.
-      this.adoptMtime(probed, true);
+      this.adoptMtime(probed, true, probe.size);
     } catch {
       return; // unreachable/deleted — leave content; the tab-prune path handles death
     } finally {
@@ -345,6 +368,8 @@ export class FileEntry {
   noteWrite(mtime: string | null): void {
     this.missing = false;
     const known = untrack(() => this.mtime);
+    // The saved file's size is not known here; the next probe learns it.
+    if (mtime !== known) this.size = null;
     if (mtime !== null) this.mtime = mtime;
     this.writtenMtime = mtime;
     // Count the change only once the saved payloads land, as `revalidate`

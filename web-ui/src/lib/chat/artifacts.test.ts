@@ -154,6 +154,21 @@ describe("prose embeds", () => {
     ]);
   });
 
+  it("reads a local file: URL as the path it names, as the chat renders it", () => {
+    const texts = [
+      "![plot](file:///tmp/run/plot.png) ![s](file://localhost/d/deck.pptx#slide=3)",
+      "![far](file://server/share/x.png) ![win](file:///C:/x.png)",
+    ];
+    // Another host's stays out; a drive's is the drive path, as a Windows
+    // host's agent means it.
+    expect(proseEmbedTargets(texts)).toEqual(["/tmp/run/plot.png", "/d/deck.pptx", "C:/x.png"]);
+    expect([...proseCovered(["/tmp/run/plot.png"], proseEmbedTargets(texts))]).toEqual(["/tmp/run/plot.png"]);
+    expect(artifactMentions(["[plot.png](file:///tmp/run/plot.png) and file://server/x.png"])).toEqual([
+      "plot.png",
+      "/tmp/run/plot.png",
+    ]);
+  });
+
   it("tells whether a written name refers to a file", () => {
     expect(namesFile("figs/umap.png", "/home/me/proj/figs/umap.png")).toBe(true);
     expect(namesFile("./figs/umap.png", "figs/umap.png")).toBe(true);
@@ -197,7 +212,7 @@ describe("artifactMentions", () => {
       artifactMentions([
         "see https://example.com/a.png and file:///x/b.pdf, .cache/c.png, ./d.png, ../e.pdf, d.png d.png, main.rs",
       ]),
-    ).toEqual(["./d.png", "../e.pdf", "d.png"]);
+    ).toEqual(["/x/b.pdf", "./d.png", "../e.pdf", "d.png"]);
     const many = Array.from({ length: 40 }, (_, i) => `f${i}.png`).join(" ");
     expect(artifactMentions([many], 5)).toHaveLength(5);
   });
@@ -274,13 +289,14 @@ describe("chipLabels", () => {
 });
 
 describe("Windows-host paths", () => {
-  it("mentions drive paths in wire form, URLs still skipped", () => {
+  it("mentions drive paths in wire form, other URLs still skipped", () => {
     expect(
       artifactMentions([
         "Saved C:/Users/me/proj/figs/umap.png and C:\\Users\\me\\proj\\report.html; see https://x.org/a.png",
       ]),
     ).toEqual(["C:/Users/me/proj/figs/umap.png", "C:/Users/me/proj/report.html"]);
-    expect(artifactMentions(["file:///C:/x/a.png"])).toEqual([]);
+    // A local `file:` URL on a drive names that drive path.
+    expect(artifactMentions(["file:///C:/x/a.png"])).toEqual(["C:/x/a.png"]);
   });
 
   it("matches a drive path exactly and a relative name by suffix", () => {

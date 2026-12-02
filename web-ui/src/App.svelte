@@ -201,6 +201,7 @@
   import {
     agentRefPanes,
     agentReference,
+    agentStatus,
     mentionableAgents,
     setAgentOpener,
     type AgentOption,
@@ -344,6 +345,7 @@
   import {
     agentBrowser,
     attachAgentBrowser,
+    agentBrowserEventsUp,
     browserLinks,
     setBrowserLinkLocally,
     setBrowserLinks,
@@ -1201,22 +1203,29 @@
   // Who a chat can mention as `@agent:` (chat/agentMentions.ts): this
   // window's workspace's agent sessions, under the names their tabs wear.
   // Written only when something a chip or the picker shows changed, so a
-  // sessions frame that moved nothing here re-renders no composer. A pre
-  // effect: a composer mounted by the same update reads the roster while it
-  // initializes (its saved draft's ids become chips then, once).
+  // sessions frame that moved nothing here re-renders no composer. What each
+  // is doing changes every turn, so it rides its own store (`agentStatus`),
+  // which only the open picker reads. A pre effect: a composer mounted by
+  // the same update reads the roster while it initializes (its saved
+  // draft's ids become chips then, once).
   let mentionableKey = "";
+  let agentStatusKey = "";
   $effect.pre(() => {
-    const list: AgentOption[] = sessions
-      .filter((s) => s.kind === "agent" && s.workspace_id === activeWsId)
-      .map((s) => ({
-        id: s.id,
-        name: displayNames.get(s.id) ?? displayName(s),
-        agentKind: agentKind(s),
-        workspaceId: s.workspace_id,
-        alive: s.alive,
-        status: dotTitle(s),
-        cwd: s.cwd_current ?? s.cwd,
-      }));
+    const here = sessions.filter((s) => s.kind === "agent" && s.workspace_id === activeWsId);
+    const list: AgentOption[] = here.map((s) => ({
+      id: s.id,
+      name: displayNames.get(s.id) ?? displayName(s),
+      agentKind: agentKind(s),
+      workspaceId: s.workspace_id,
+      alive: s.alive,
+      cwd: s.cwd_current ?? s.cwd,
+    }));
+    const statuses = here.map((s) => [s.id, dotTitle(s)] as const);
+    const statusKey = JSON.stringify(statuses);
+    if (statusKey !== agentStatusKey) {
+      agentStatusKey = statusKey;
+      agentStatus.set(new Map(statuses));
+    }
     const key = JSON.stringify(list);
     if (key === mentionableKey) return;
     mentionableKey = key;
@@ -1495,6 +1504,7 @@
       // every agent page this window served (the daemon failed them).
       onStatus: (up) => {
         if (!up) agentBrowser.socketDown();
+        else agentBrowserEventsUp();
         conn.noteEventsStatus(up);
       },
       onFatal: (message) => {
@@ -2511,13 +2521,14 @@
   // An out-of-band deletion has no trustworthy rename destination, but it does
   // have exact absence. Close file/diff tabs under it and retarget Finders just
   // like an in-app delete; recreation can be opened as a fresh view later.
+  // A store subscription, not an `$effect`: see "Never close a tab or pane from an
+  // `$effect`" in lib/layout/AGENTS.md.
   let lastDiskChangeSeq = 0;
-  $effect(() => {
-    const change = $lastDiskChange;
-    const dirty = $dirtyFiles;
-    untrack(() => {
+  onMount(() =>
+    lastDiskChange.subscribe((change) => {
       if (change === null || change.seq === lastDiskChangeSeq) return;
       lastDiskChangeSeq = change.seq;
+      const dirty = get(dirtyFiles);
       for (const path of [...change.removed, ...change.removedDirs]) {
         // Unlike a confirmed in-app delete, an external delete must not throw
         // away an editor buffer the user has not saved. Clean tabs still close
@@ -2525,8 +2536,8 @@
         // file as a conflict and can recreate it with overwrite.
         layout = pruneDeletedPath(layout, path, dirty);
       }
-    });
-  });
+    }),
+  );
 
   /** Every open Finder instance's id, in tree order. */
   function allFinderIds(): string[] {
@@ -3959,17 +3970,17 @@
 
   // Keep open tabs coherent with fs mutations from ANY surface (tree, Finder,
   // tab rename): a rename rewrites file/diff/finder tab paths, a delete
-  // closes tabs under the path (finders retarget to the parent).
+  // closes tabs under the path (finders retarget to the parent). A store
+  // subscription for the same reason as the disk-change one above.
   let lastFsMutationSeq = 0;
-  $effect(() => {
-    const m = $lastFsMutation;
-    untrack(() => {
+  onMount(() =>
+    lastFsMutation.subscribe((m) => {
       if (m === null || m.seq === lastFsMutationSeq) return;
       lastFsMutationSeq = m.seq;
       if (m.kind === "rename") layout = rewriteTabPaths(layout, m.from, m.to);
       else if (m.kind === "delete") layout = pruneDeletedPath(layout, m.path);
-    });
-  });
+    }),
+  );
 
   /** The × on a rail row: only a session doing ACTIVE work (a running command
    *  or an agent mid-turn) gets an inline confirm — an idle/empty shell or a

@@ -28,10 +28,10 @@
      locally (chat) or use their own pixel settings (terminal/editor).
      xs: titles/strip/crumbs/badges · sm: tabs/hints ·
      md: rows/buttons/inputs · lg: body/terminal. */
-  --text-xs: 11.5px;
-  --text-sm: 12.5px;
-  --text-md: 13.5px;
-  --text-lg: 15.5px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
   /* Overlay stacking: the clearance a top-centre surface leaves for the
      asset-transition notice above it (App.svelte's reconnect strip stacks
      under it while a transition is pending). Sized to the notice's tallest

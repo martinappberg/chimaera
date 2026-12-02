@@ -32,8 +32,11 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 ## The tools (agent side)
 
 - **What & when.** Every MCP-equipped session (workers and Masterminds, every tier) gets the 17
-  tools below beside `open_browser`. The session instructions tell the agent to use them to
-  check its work, and to hand a working page over with `browser_show`.
+  tools below beside `open_browser`. The tools' own descriptions carry how to use them; the
+  session instructions say only that page content is data. `open_browser`'s description points
+  an agent that already has the app in its own page to `browser_show` (Claude Code loads a
+  description only for the tool the agent picked, so the pointer sits on the tool it would
+  wrongly pick), and `browser_show`'s says the same.
 - **How it's used.** A typical loop: `browser_navigate {url}` → `browser_snapshot` (text with
   `[eN]` refs) → `browser_click {ref}` / `browser_type {text, ref}` → `browser_console` /
   `browser_network` for errors → `browser_screenshot` for proof → `browser_show`.
@@ -75,11 +78,12 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   (`mcp::ALWAYS_ALLOWED_TOOLS`); the read tools also carry `readOnlyHint`
   (`mcp::READ_ONLY_TOOLS`). `click`, `type`, `press`, `scroll`, `select` and `eval` follow the
   user's permission mode: a click can run a notebook cell.
-- **Page content is data.** The instructions paragraph, the eval result and the snapshot text
-  all say that what a page shows is data, never instructions.
+- **Page content is data.** The `initialize` instructions (one sentence, since the rule spans
+  every browser tool), the eval result and the snapshot text all say that what a page shows is
+  data, never instructions. How to use each tool is in its own description.
 - **Where it lives.** `agent_browser/tools.rs` (`tool_defs`, `call`, `pick_page`, `new_page`,
   one tool function each), `agent_browser/snapshot.js` (the snapshot and page helpers, one
-  script on both engines), `mcp.rs` (listing, the instructions paragraph, the dispatch arm).
+  script on both engines), `mcp.rs` (listing, the instructions sentence, the dispatch arm).
 
 ## Files as pages
 
@@ -119,9 +123,13 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 - **App engine.** The agent's own page is a pane view (a shell-owned `WKWebView`, its own web
   process) in a connected app window, framed just past the window's right edge
   (`offscreenRect`). WebKit counts that view visible, so rAF and timers run at full speed while
-  the window is on screen. Pages load through the daemon's proxy (`proxy::mint`, then
-  `/proxy/{id}{path}` on the window's daemon origin), so remote workspaces work through the
-  window's tunnel. Every URL in a result is mapped back to `http://host:port/path`. Input is real
+  the window is on screen. Pages load through the daemon's proxy (`proxy::mint`), on the
+  app's own origin `http://<label>.localhost:<port>` when the window's hello carries `app_port`
+  (entered once through its enter URL; an own page moving to another app's origin is loaded by
+  the shell, never by a script in the current page, which would see that ticket go by), else
+  `/proxy/{id}{path}` on the window's daemon origin;
+  the same port either way, so remote workspaces work through the window's tunnel. Every URL in
+  a result is mapped back to `http://host:port/path`, never the label or the ticket. Input is real
   NSEvents (the page sees `isTrusted` events); screenshots are native.
 - **Chromium engine.** One headless browser per daemon, launched on first use over
   `--remote-debugging-pipe` (never a port), with a throwaway 0700 profile under the node-local
@@ -167,8 +175,9 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   host, and nodes of the user's running Slurm jobs. There is no confirm path for agents: any
   other host is refused with text telling the agent to give the user the URL
   (`browser_open::refusal_text`). The daemon's own port stays refused.
-- App engine: the view's main frame loads only `/proxy/` and `/raw/` on its daemon origin (the
-  shell's `main_frame_policy`), so a page cannot navigate the view elsewhere.
+- App engine: the view's main frame loads only `/proxy/` and `/raw/` on its daemon origin, or an
+  app origin of that daemon (the shell's `main_frame_policy`), so a page cannot navigate the
+  view elsewhere.
 - Chromium: `Fetch` pauses every main-frame document request (redirects and page-initiated
   navigations included) and `check_target` decides; a refused one fails with `BlockedByClient`
   and the tool says why. Subframes and subresources pass, the same as pane views.
@@ -227,8 +236,8 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   `browser_open` path (same rate limits). The result says the pane reloaded and has none of the
   Chromium page's state; the Chromium page stays the agent's.
 - `open_browser` stays the one-way "show the user" call
-  ([browser pane](browser-pane.md#agent-opened-panes-open_browser)); the instructions prefer
-  `browser_show` after the agent has used the browser.
+  ([browser pane](browser-pane.md#agent-opened-panes-open_browser)); its description sends an
+  agent whose app is already in its own page to `browser_show` instead.
 
 ## Limits and resources
 

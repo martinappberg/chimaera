@@ -217,7 +217,7 @@ const DEFS = {
     description:
       "The rail, file tree, tabs, dashboard, dialogs and this page. Chat, Terminal and Editor have their own sizes.",
     type: "number",
-    default: 13.5,
+    default: 14,
     min: 11,
     max: 18,
     step: 0.5,
@@ -374,7 +374,7 @@ const DEFS = {
     title: "Agent Card Density",
     category: "Dashboard",
     description:
-      "Whether running agents show as cards or rows. Auto shows cards for up to three agents.",
+      "Whether running agents show as cards or rows. Auto and Compact show one row each that unfolds to its task list; Comfortable shows a card each.",
     type: "enum",
     default: "auto",
     options: [
@@ -450,7 +450,7 @@ const DEFS = {
     description:
       "The whole chat surface: transcript, composer, tool cards and trays.",
     type: "number",
-    default: 14,
+    default: 14.5,
     min: 11,
     max: 24,
     step: 0.5,

@@ -1,26 +1,28 @@
 <script lang="ts">
   import OpenGlyph from "./OpenGlyph.svelte";
+  import RecommendedTag from "./RecommendedTag.svelte";
   import { afterColon, asSentence, settledLine, type OpenItem, type OpenTurnSummary } from "./openItems";
 
   /**
    * What a turn left open for the user, at the end of its answer and in
    * exactly the answer's type: a quiet label ("Left open for you", and
    * "N more from earlier" when older items still wait), then per item the
-   * question in bold with its context, the recommendation standing out (an
-   * accent rule, "Recommended", the pick in bold, the reason after it), the
-   * other options when the agent named any (each a name and its note), and a
-   * quiet Reply. A short item — a question and a pick — is just those two
-   * lines; nothing empty is drawn. An item the agent settled with its
-   * decision is one muted line with a tick; one it only dropped is not
-   * mentioned (the block that raised it is its trace). Agent text is plain
-   * text here.
+   * question in bold with its context, the recommendation as a plain
+   * sentence led by a small "Recommended" tag (the reply tag's look; the pick
+   * in bold, the reason after it), the other options when the agent named
+   * any (each a name and its note), and a quiet Reply ("Reply to all" by
+   * the label once two can be answered). A short item — a
+   * question and a pick — is just those two lines; nothing empty is drawn.
+   * An item the agent settled with its decision is one muted line with a
+   * tick; one it only dropped is not mentioned (the block that raised it is
+   * its trace). Agent text is plain text here.
    */
   interface Props {
     block: OpenTurnSummary & { uid: number };
     sourceIndex: number;
-    /** Reply to an item (its tag into the composer); none in a read-only
-     *  view. */
-    onReply?: ((item: OpenItem) => void) | null;
+    /** Reply to items (their tags into the composer, in order): one item's
+     *  Reply, or "Reply to all"; none in a read-only view. */
+    onReply?: ((items: OpenItem[]) => void) | null;
     /** Whether an item can still be answered (gone once the agent dropped
      *  it); the host looks it up when asked, so a Reply never sends an old
      *  pick. */
@@ -29,6 +31,8 @@
     onShowOpen?: (() => void) | null;
   }
   let { block, sourceIndex, onReply = null, canReply = () => true, onShowOpen = null }: Props = $props();
+  /** The items a Reply can still answer; "Reply to all" once there are two. */
+  const replyable = $derived(onReply ? block.open.map((o) => o.item).filter((item) => canReply(item)) : []);
 </script>
 
 <div class="open-turn" data-block-index={sourceIndex} data-block-uid={block.uid}>
@@ -44,17 +48,19 @@
           <span>{block.earlier} more from earlier</span>
         {/if}
       {/if}
+      {#if replyable.length > 1}
+        <span aria-hidden="true">·</span>
+        <button type="button" class="link" onclick={() => onReply?.(replyable)}>Reply to all</button>
+      {/if}
     </div>
     {#each block.open as { item } (item.id)}
       <div class="item" data-open-item={item.id}>
         <p><span class="q">{item.question}</span>{#if item.why !== ""}{" "}{asSentence(item.why)}{/if}</p>
         {#if item.pick !== ""}
-          <div class="rec">
-            <span class="tag">Recommended</span>
-            <span class="said"
-              ><b>{item.pick}</b>{#if item.because !== ""}: {asSentence(afterColon(item.because))}{/if}</span
-            >
-          </div>
+          <p>
+            <RecommendedTag />
+            <b>{item.pick}</b>{#if item.because !== ""}: {asSentence(afterColon(item.because))}{/if}
+          </p>
         {/if}
         {#if item.options.length > 0}
           <div class="optlbl">{item.options.length === 1 ? "Other option" : "Other options"}</div>
@@ -66,7 +72,7 @@
         {/if}
         {#if onReply && canReply(item)}
           <div>
-            <button type="button" class="link" aria-label="Reply: {item.question}" onclick={() => onReply?.(item)}>Reply</button>
+            <button type="button" class="link" aria-label="Reply: {item.question}" onclick={() => onReply?.([item])}>Reply</button>
           </div>
         {/if}
       </div>
@@ -83,7 +89,7 @@
 <style>
   /* Exactly the answer's type: its size, line height and ink; the question
      and the pick bold. The labels and the links a size down and muted; the
-     recommendation alone in the accent. */
+     recommendation's tag alone carries the accent, as a tint. */
   .open-turn {
     display: flex;
     flex-direction: column;
@@ -95,8 +101,9 @@
   }
   .lbl {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 7px;
+    gap: 2px 7px;
     margin-top: 6px;
     color: var(--muted);
     font-size: 0.86em;
@@ -118,32 +125,12 @@
   .q {
     font-weight: 600;
   }
-  /* The recommendation stands out: a rule and a label in the accent (its
-     text tone, which holds contrast in both themes), the pick bold. */
-  .rec {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    padding: 2px 0 2px 12px;
-    border-left: 2px solid var(--accent);
-    min-width: 0;
-  }
-  .tag {
-    flex: none;
-    color: var(--accent-text);
-    font-size: 0.86em;
-    font-weight: 500;
-  }
-  .said {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
   b {
     font-weight: 600;
   }
+  /* Close under the recommendation, so the item reads as one unit. */
   .optlbl {
-    padding-left: 14px;
-    margin-bottom: -2px;
+    margin: -2px 0 -4px;
     color: var(--muted);
     font-size: 0.86em;
   }
@@ -152,7 +139,7 @@
     flex-direction: column;
     gap: 2px;
     margin: 0;
-    padding: 0 0 0 14px;
+    padding: 0 0 0 2px;
     list-style: none;
   }
   .opts li {

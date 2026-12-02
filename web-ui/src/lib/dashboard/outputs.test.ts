@@ -16,6 +16,7 @@ import {
   type PrefStorage,
 } from "./outputs";
 
+/** An episode whose answer showed every file it produced. */
 function ep(seq: number, outputs: string[], sid = "s1", name = "chat"): TimelineEntry {
   return {
     seq,
@@ -23,8 +24,15 @@ function ep(seq: number, outputs: string[], sid = "s1", name = "chat"): Timeline
     kind: "episode",
     sid,
     name,
-    evidence: { files: [], files_n: 0, tools: 0, outputs },
+    evidence: { files: [], files_n: 0, tools: 0, outputs, shown: outputs.map((path) => ({ path })) },
   };
+}
+
+/** An episode that wrote files without showing any of them. */
+function written(seq: number, outputs: string[]): TimelineEntry {
+  const e = ep(seq, outputs);
+  e.evidence = { files: [], files_n: 0, tools: 0, outputs };
+  return e;
 }
 
 const none = { keep: [], remove: [] };
@@ -57,6 +65,19 @@ describe("deriveOutputs", () => {
       ["gone.pdf", true, null],
       ["new.png", false, 5],
     ]);
+  });
+
+  it("tiles only what an answer showed; a file merely written or edited is not a result", () => {
+    const docs = written(2, ["docs/ui-contracts.md", "README.md", "src/app.py", "out/report.md"]);
+    const plot = { ...ep(3, ["plot.png"]), evidence: { files: [], files_n: 0, tools: 0, outputs: ["plot.png", "notes.md"], shown: [{ path: "plot.png", caption: "Loss" }] } };
+    const tiles = deriveOutputs([docs, plot], none);
+    expect(tiles.map((t) => [t.path, t.caption])).toEqual([["plot.png", "Loss"]]);
+    expect(deriveOutputs([docs], none)).toEqual([]);
+  });
+
+  it("keeps a kept file that was only written, with its episode", () => {
+    const tiles = deriveOutputs([written(4, ["data.csv", "x.md"])], { keep: ["data.csv"], remove: [] });
+    expect(tiles.map((t) => [t.path, t.kept, t.seq, t.shown])).toEqual([["data.csv", true, 4, false]]);
   });
 
   it("caps the grid", () => {
@@ -212,27 +233,26 @@ describe("the headline", () => {
   it("carries whether a tile was shown and its newest caption", () => {
     const tiles = deriveOutputs(
       [shown(1, ["a.png"], [{ path: "a.png", caption: "old" }]), shown(2, ["b.png"], [{ path: "a.png", caption: "UMAP after Harmony" }])],
-      none,
+      { keep: ["b.png"], remove: [] },
     );
     const a = tiles.find((t) => t.path === "a.png")!;
     expect([a.shown, a.caption]).toEqual([true, "UMAP after Harmony"]);
+    // Kept, never shown: a tile with no caption.
     const b = tiles.find((t) => t.path === "b.png")!;
     expect([b.shown, b.caption]).toEqual([false, null]);
   });
 
-  it("is the most recently kept picture, over a shown one and the newest", () => {
-    const entries = [ep(1, ["kept.png", "old-kept.png"]), shown(2, ["shown.png"], [{ path: "shown.png" }]), ep(3, ["newest.png"])];
-    const prefs = { keep: ["kept.png", "old-kept.png"].reverse(), remove: [] };
-    // keep is oldest first: "kept.png" was kept last.
-    const tiles = deriveOutputs(entries, prefs);
-    expect(pickHeadline(tiles, prefs.keep, isPicture)?.path).toBe("kept.png");
+  it("is the newest shown picture, over a kept one", () => {
+    const entries = [shown(1, ["s1.png"], [{ path: "s1.png" }]), shown(2, ["s2.png"], [{ path: "s2.png" }]), written(3, ["kept.png"])];
+    const prefs = { keep: ["kept.png"], remove: [] };
+    expect(pickHeadline(deriveOutputs(entries, prefs), prefs.keep, isPicture)?.path).toBe("s2.png");
   });
 
-  it("is the newest shown picture when nothing is kept, else the newest picture", () => {
-    const tiles = deriveOutputs([shown(1, ["s1.png"], [{ path: "s1.png" }]), shown(2, ["s2.png"], [{ path: "s2.png" }]), ep(3, ["n.png"])], none);
-    expect(pickHeadline(tiles, [], isPicture)?.path).toBe("s2.png");
-    const plain = deriveOutputs([ep(1, ["a.png"]), ep(2, ["b.png"])], none);
-    expect(pickHeadline(plain, [], isPicture)?.path).toBe("b.png");
+  it("is the most recently kept picture when no picture was shown", () => {
+    const entries = [written(1, ["kept.png", "old-kept.png"]), shown(2, ["r.pdf"], [{ path: "r.pdf" }])];
+    // keep is oldest first: "kept.png" was kept last.
+    const prefs = { keep: ["old-kept.png", "kept.png"], remove: [] };
+    expect(pickHeadline(deriveOutputs(entries, prefs), prefs.keep, isPicture)?.path).toBe("kept.png");
   });
 
   it("is never a non-picture, even kept or shown", () => {
@@ -263,5 +283,57 @@ describe("parseShown", () => {
       evidence: { files: [], files_n: 0, tools: 0, shown: [{ path: "a.png", caption: " UMAP " }, "b.png", { path: 3 }, { caption: "x" }, null, { path: "c.png", caption: 4 }] },
     });
     expect(e?.evidence?.shown).toEqual([{ path: "a.png", caption: "UMAP" }, { path: "b.png" }, { path: "c.png" }]);
+  });
+});
+
+describe("a highlighted result", () => {
+  const isPicture = (p: string) => p.endsWith(".png");
+  function hl(seq: number, path: string, caption = "Key result"): TimelineEntry {
+    return { seq, ts: seq * 1000, kind: "highlight", sid: "s1", name: "chat", title: caption, highlight: { path, caption } };
+  }
+
+  it("is a tile with the agent's caption, and leads whatever its kind", () => {
+    const entries = [ep(1, ["a.png"]), hl(2, "report.pdf", "The fit, written up"), ep(3, ["b.png"])];
+    const tiles = deriveOutputs(entries, none);
+    const r = tiles.find((t) => t.path === "report.pdf")!;
+    expect([r.shown, r.caption, r.highlighted]).toEqual([true, "The fit, written up", 2]);
+    expect(pickHeadline(tiles, [], isPicture)?.path).toBe("report.pdf");
+  });
+
+  it("the newest highlight wins, over a kept picture too", () => {
+    const entries = [hl(1, "old.png"), hl(2, "new.png"), ep(3, ["kept.png"])];
+    const prefs = { keep: ["kept.png"], remove: [] };
+    expect(pickHeadline(deriveOutputs(entries, prefs), prefs.keep, isPicture)?.path).toBe("new.png");
+  });
+
+  it("is never cut by the cap", () => {
+    const many = Array.from({ length: 12 }, (_, i) => ep(i + 10, [`f${i}.png`]));
+    const tiles = deriveOutputs([hl(1, "lead.png"), ...many], none, 4);
+    expect(tiles[0].path).toBe("lead.png");
+    expect(tiles).toHaveLength(4);
+  });
+
+  it("drops out when the viewer removes it, and stays out of the lead if a turn shows the file again", () => {
+    const prefs = removeOutput(none, "lead.png", 2000);
+    expect(deriveOutputs([hl(2, "lead.png")], prefs)).toEqual([]);
+    const again = deriveOutputs([hl(2, "lead.png"), ep(3, ["lead.png"]), ep(4, ["x.png"])], prefs);
+    expect(again.find((t) => t.path === "lead.png")?.highlighted).toBeNull();
+    expect(pickHeadline(again, [], isPicture)?.path).toBe("x.png");
+    // A newer highlight is new information.
+    expect(pickHeadline(deriveOutputs([hl(5, "lead.png")], prefs), [], isPicture)?.path).toBe("lead.png");
+  });
+
+  it("falls to the next highlight when the newest one's file is gone from the grid", () => {
+    const tiles = deriveOutputs([hl(1, "older.png"), hl(2, "missing.png")], none);
+    // The section drops tiles whose file no longer resolves.
+    const fitting = tiles.filter((t) => t.path !== "missing.png");
+    expect(pickHeadline(fitting, [], isPicture)?.path).toBe("older.png");
+  });
+
+  it("parses tolerantly", () => {
+    const e = parseEntry({ seq: 1, ts: 1, kind: "highlight", highlight: { path: "a.png", caption: " Loss " } });
+    expect(e?.highlight).toEqual({ path: "a.png", caption: "Loss" });
+    expect(parseEntry({ seq: 1, ts: 1, kind: "highlight", highlight: { path: 4 } })?.highlight).toBeUndefined();
+    expect(parseEntry({ seq: 1, ts: 1, kind: "highlight" })?.kind).toBe("highlight");
   });
 });

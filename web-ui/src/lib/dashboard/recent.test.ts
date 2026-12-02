@@ -67,6 +67,12 @@ describe("recentRows", () => {
     expect(foldCountLabel(rows[0])).toBe("");
   });
 
+  it("leaves a highlight to Outputs", () => {
+    const highlight = { seq: 9, ts: 9 * 3_600_000, kind: "highlight", sid: "a", title: "Loss", highlight: { path: "p.png", caption: "Loss" } };
+    const rows = recentRows([ep(1, "a", "Plot the UMAP"), highlight], names);
+    expect(rows.map((r) => r.headline)).toEqual(["Plot the UMAP"]);
+  });
+
   it("keeps the newest one's age and the highest seq for the new dot", () => {
     const [row] = recentRows([ep(1, "a", restart), ep(5, "b", restart)], names);
     expect(row.group.ts).toBe(5 * 3_600_000);

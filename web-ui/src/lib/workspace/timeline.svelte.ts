@@ -16,7 +16,7 @@
 import { api, ApiError } from "../net/api";
 import { isAbsolute, joinPath } from "../shared/paths";
 
-export type TimelineKind = "episode" | "command" | "job" | "session" | "knowledge" | "note";
+export type TimelineKind = "episode" | "command" | "job" | "session" | "knowledge" | "note" | "highlight";
 export type EpisodeEnd = "finished" | "interrupted" | "errored" | "exited" | "unknown";
 export type EpisodeTier = "protocol" | "hooks";
 
@@ -136,6 +136,9 @@ export interface TimelineEntry {
   job?: TimelineJob;
   knowledge?: TimelineKnowledge;
   note?: TimelineNote;
+  /** A `highlight` entry's file and the agent's caption: the result it put
+   *  at the head of the dashboard's Outputs (`highlight_result`). */
+  highlight?: TimelineShown;
 }
 
 interface TimelinePage {
@@ -189,6 +192,18 @@ export function parseEntry(raw: unknown): TimelineEntry | null {
   if (typeof r.seq !== "number" || typeof r.ts !== "number" || typeof r.kind !== "string") {
     return null;
   }
+  if ("highlight" in r) {
+    // A path becomes a tile and a file open, the caption text: as `shown`.
+    const [highlight] = parseShown([r.highlight]);
+    const { highlight: _raw, ...rest } = r;
+    const e = parseEvidence(rest);
+    return highlight !== undefined ? { ...e, highlight } : e;
+  }
+  return parseEvidence(r);
+}
+
+/** `parseEntry`'s evidence half: an episode's `outputs` and `shown`. */
+function parseEvidence(r: Record<string, unknown>): TimelineEntry {
   const ev = r.evidence as Record<string, unknown> | undefined;
   if (typeof ev === "object" && ev !== null && ("outputs" in ev || "shown" in ev)) {
     // Paths render as tiles and become file opens, captions as text: only

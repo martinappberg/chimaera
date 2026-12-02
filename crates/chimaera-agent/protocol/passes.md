@@ -2189,3 +2189,74 @@ No CLI behavior was probed: this changes the daemon's own event and tool.
 ### Gate (Pass 67)
 
 - Hermetic: `mcp::tests::open_items_settle_into_the_closed_record` (incl. a decided item keeping the standing options), `an_item_needs_only_its_question_and_pick` (a short item serialises without `why`, `because` or `options`; `otherwise` refused), `open_item_options_are_names_or_named_notes` (strings and objects; each refusal), `the_open_items_sentence_follows_the_plan_paragraph`, `tests::mcp::open_items_journals_a_stamped_level_set_for_chats_only` (incl. a restated decision recorded once, an option equal to the pick and an 11-item call refused), and the `open_items` / `open_items_closed` cases of `tests/wire_contract.rs` (chat-events fixture: an item with `why`, `because` and three options, one without a note, and a short item of only a question and its pick); the row fixtures (`session-rows`, `chat-socket`, `events-bus`) carry the same options.
+
+## Pass 68 — 2026-11-30: what a Claude chat reads of chimaera's MCP text (claude 2.1.332)
+
+Six Sonnet chats on an isolated daemon with the PowerPoint plugin on (the plugin repo's eval harness, `--ask`), each transcript read.
+
+### Observed
+
+- The server's `initialize` instructions arrive as one `mcp_instructions_delta` attachment block (`## chimaera\n…`), cut at 4096 characters with `… [truncated]`. With origin/main's text and PowerPoint 0.3.1 on, the cut fell inside the browser paragraph, so the documents paragraph and the whole agent-communication paragraph never reached the model.
+- MCP tools are deferred: before its first chimaera call each chat ran `ToolSearch select:mcp__chimaera__…` naming the tools it then called (`list_terminals,run_in_terminal,read_terminal`; `browser_navigate,browser_snapshot,browser_screenshot`; `check_document`). A tool's description is read only after the agent chose that tool.
+- Not always even then: asked to tell another agent something, a chat called `workspace_agents` and then `message_agent` with no `ToolSearch` at all; the first call guessed its argument (`message` for `text`) and got `missing required argument: text` with the input schema (not the description) appended, and the second call succeeded. A rule a quick call must follow (no thanks or acknowledgements) stays in the instructions too.
+
+### Adopted
+
+- Chimaera's own instructions carry only rules needed before a tool is picked; a rule for choosing between two tools sits on the description of the one chosen wrongly (`open_browser` → `browser_show`). The agent-communication paragraph leads with the session id, how to take another agent's message (coordination within the user's workspace: act on a reasonable request, ask the user before something destructive) and the harness disambiguation, and sits before the documents paragraph (`mcp::initialize_result`; `chimaeras_own_text_fits_claude_codes_window`).
+
+## Pass 69 — 2026-11-30: the plan card after a compaction (claude 2.1.332, codex 0.164.0)
+
+Probed in a temp folder with throwaway settings and MCP configs (`--setting-sources project`, `--strict-mcp-config`): Claude with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=40000` under `-p --input-format stream-json` (4 haiku runs), Codex app-server with `model_auto_compact_token_limit=21000` (4 runs, model `gpt-6.1-sol`).
+
+### Observed
+
+- **Claude, auto compaction:** `status:"compacting"`, then `hook_started` / `hook_response` for `SessionStart:compact`, then `status:null, compact_result:"success"`, then `compact_boundary {trigger:"auto", …, pre_compact_discovered_tools:[…]}`, the synthetic summary frame and the reply. `PreCompact {trigger:"auto"}` and `PostCompact {trigger:"auto", compact_summary}` fire too. The hook's `additionalContext` reached the model (it quoted a nonce). Manual `/compact` runs the same hook between the compacting and success statuses.
+- **Claude, HTTP SessionStart hooks never run:** an `http` hook for `SessionStart` received nothing at startup, auto or manual compaction, while `PostToolUse` arrived. The binary filters `http` hooks out for `SessionStart` and `Setup` ("Skipping HTTP hook — HTTP hooks are not supported for SessionStart"). Chimaera's generated `SessionStart` entry had been `http`, so it never fired, in chats or terminals: a Claude chat in a cluster job never received its cluster context, and plugins' and agent communication's SessionStart lines never ran.
+- **Claude:** MCP server instructions survive compaction. A deferred tool loaded before it stays callable without ToolSearch (`pre_compact_discovered_tools` names it), but the model said it would need ToolSearch first.
+- **Codex:** native `update_plan` needs `tools.update_plan.enabled` (the driver sets it). Auto compaction ran mid-turn as a `contextCompaction` item pair; the plan survived this short run's remote compaction. A developer item injected at thread start was gone after compaction (twice). One injected right after `contextCompaction` completed was followed mid-turn; one injected between turns, in the next turn.
+
+### Adopted
+
+- Claude: the generated `--settings` `SessionStart` entry is a command hook, matcher `startup|resume|compact|clear`, running `<id>-hook.sh` (`agents::write_hook_script`): `curl -q --noproxy '*' -sf` (no `.curlrc`, no proxy from the environment) posts the hook input to `/agent-events/{id}` with the key from the 0600 header file, prints the answer, and exits 0 printing nothing when the daemon is away. `SessionStart` no longer maps to an agent state (`agent_state::map_event`): it fires for idle sessions at start and resume. Plugins hear it at a start or resume only; waiting agent messages never ride it; a subagent's gets nothing; `/clear` gets the cluster context again.
+- Claude: on `SessionStart` `compact` (the session's own, not a subagent's) the ingest answers the cluster context again and, in a chat whose plan has a step not completed, the plan note: each step with its tool status word (cut to 80 bytes), the oldest completed steps folded past 1500 bytes, then how to keep it current, including `ToolSearch select:mcp__chimaera__update_plan`.
+- Codex: when a compaction completes, one `thread/inject_items` developer item carries the spawn's `developer_note` and the plan note of the last `turn/plan/updated` list (Codex's own rule line).
+- The plan paragraph asks for steps of a few words and the whole list revised when the work changes; the finish rule is shorter (Claude's plan text, paragraph plus finish rule, 1044 → 754 characters).
+
+### Not adopted (recorded for later)
+
+- ACP (Antigravity, Grok, Cursor): no compaction frame reaches the driver, so nothing is re-injected; a probe of `usage_update.used` around an auto compaction comes first.
+- A PostToolUse fallback carrier for the plan note, should the command hook prove unreliable.
+- The plan is held in memory (`mcp::PLANS`, the Codex driver's last plan): a daemon restart forgets it.
+
+### Gate (Pass 69)
+
+- Hermetic: `model::plan_note_tests`, `codex::tests::a_completed_compaction_injects_the_developer_note_and_the_plan_again`, `agents::tests::settings_file_embeds_hook_url`, `tests::mcp::update_plan_journals_a_plan_level_set_for_chats_only` (the compaction hook answers), `tests::agents::agent_events_state_transitions`.
+- A Claude terminal (TUI, haiku) on an isolated daemon through start, a turn, `/compact` and a resume after a daemon restart: Claude's debug log shows the hook at `SessionStart:startup` (158 ms, status 0), `compact` (20 ms) and `resume` (306 ms, the daemon just booted), each answering `{}`; the terminal showed only Claude's own "Running SessionStart hooks…" progress, no error. With `http_proxy` / `ALL_PROXY` pointing at a dead port the hook still answered, where a plain curl failed.
+- Live smoke subset (claude 2.1.332, codex 0.164.0): `claude_hooks_fire_alongside_stream_json` (now with the SessionStart command hook: its POST arrived at startup with the Bearer header and `source:"startup"`), `claude_manual_compaction_emits_status_lifecycle`, `codex_fork_rollback_and_compact_surface`, `driver_codex_developer_note_reaches_fresh_and_resumed_threads`, `codex_native_plan_updates_through_completion`, both `driver_stack_end_to_end_*`: all passed.
+- Live through an isolated daemon (agent paths set to wrappers adding `CLAUDE_CODE_AUTO_COMPACT_WINDOW=40000` / `-c model_auto_compact_token_limit=21000`): a haiku Claude chat with a 3-step `update_plan` plan compacted twice mid-turn; the transcript holds the hook's plan note each time, and the agent advanced the card to all completed across two turns; a manual `/compact` with every step completed added no note. A Codex chat (gpt-6.1-sol) compacted five times in one turn; its rollout holds the injected plan note after the two compactions with a step left and none after the rest, and its plan reached all completed.
+
+## Pass 70 — 2026-11-30: what a compaction looks like from outside (claude 2.1.332, grok 1.0.70, agy acp 1.5.18, cursor 2026.10.14)
+
+Claude: a command hook logging every event in a throwaway `--settings`, `-p --resume … "/compact"` and an `Agent` call (3 haiku runs, $0.065). ACP: a raw ACP client over stdio in a temp workspace (initialize → authenticate → `session/new`), cheapest model: Grok `grok-4.7-build-fast` (3 billed turns, ≈ $0.08 by its `costUsdTicks`), `agy acp` `gemini-3.8-flash` (3 sessions on the free tier), Cursor handshake only (no turn) plus its bundle.
+
+### Observed
+
+- **Claude:** `/compact` fires `PreCompact {trigger:"manual"}`, then a `SubagentStop` with `agent_id` set and `agent_type: ""` (its `last_assistant_message` is the compaction summary, its `agent_transcript_path` under `subagents/`; no `SubagentStart` came before it), then `SessionStart {source:"compact"}` and `PostCompact`, and no `Stop`. A subagent the agent started fires `SubagentStart` and `SubagentStop`, both with `agent_type` named (`general-purpose`); its `SubagentStop` may come after the parent's `Stop`.
+- **Grok 1.0.70:** `/compact` ends with `_x.ai/session_notification {update: {sessionUpdate: "auto_compact_completed", tokens_before, tokens_after, summary_preview}}` (the manual command reports the auto kind); `_x.ai/session/info` then counts `compactionCount: 1`. The binary also has `auto_compact_started {tokens_used, context_window, percentage}`, `auto_compact_failed`, `auto_compact_cancelled` and `compaction_checkpoint`. Grok hands its own task list back after a compaction (binary: "This is your task list from before the conversation was compacted"): after `/compact` the model listed its `todo_write` list exactly. `GROK_CONFIG` `{"session":{"auto_compact_threshold_percent":3}}` left the reported threshold at 80, so no automatic compaction was run.
+- **Cursor 2026.10.14:** the ACP command list has no compaction command; the ACP presenter (`presentInteractionUpdate`) forwards only text, tool and thinking updates and drops the internal `summary_started` / `summary_completed` updates; `summarizeAction` is sent by the TUI alone. Nothing on the ACP wire marks a summarization. Its task list is its own (`updateTodos`, read back with `readTodos`).
+- **agy acp 1.5.18:** `/compact` sent no frame but `usage_update`, and `used` rose (10621 → 12244) before falling a little on the next turn (10801), so a drop in `used` does not mark it. `AGY_CLI_AUTO_COMPACT_OVERRIDE` at 11000, 12000 and 25000 never started an automatic compaction, even at 34,756 used. `agy acp` now has a plan tool of its own, `update_steps` (`args.steps [{title, status}]`, `kind: "other"`, title "Run update_steps"), which the model called unprompted; its list survived `/compact`.
+
+### Adopted
+
+- Claude: `SubagentStop` maps to no agent state (`agent_state::map_event`), so neither a `/compact` nor a background subagent finishing after the session's `Stop` leaves an idle terminal reading "running"; a subagent that hands work back is followed by the session's own tool hooks. `PreCompact` and `PostCompact` (not wired) map to no state either, so wiring them would not bring it back.
+- ACP: nothing is sent after a compaction. Grok does it itself; Cursor and Antigravity give no signal.
+
+### Not adopted (recorded for later)
+
+- Grok's `auto_compact_*` notifications as a chat compaction status (the usage meter could show it).
+- How an `agy acp` chat shows `update_steps` beside Chimaera's `update_plan` (Pass 45's "Antigravity has no plan tool" no longer holds for `agy acp`).
+
+### Gate (Pass 70)
+
+- Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
+- Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.

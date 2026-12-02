@@ -31,6 +31,9 @@ type FsMutationInput =
   | { kind: "rename"; from: string; to: string }
   | { kind: "delete"; path: string };
 
+/** Never call it from inside an `$effect`: App's subscriber closes tabs and
+ *  panes with it (layout/AGENTS.md, "Never close a tab or pane from an
+ *  `$effect`"). */
 function notify(mutation: FsMutationInput): void {
   seq += 1;
   lastFsMutation.set({ ...mutation, seq });

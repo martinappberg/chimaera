@@ -58,9 +58,38 @@ function tokenRe(tokens: Iterable<string>): RegExp {
  *  pattern, so the shared `g` state is never touched.) */
 const compiled = new WeakMap<UploadTokens, { size: number; re: RegExp }>();
 
-/** Every short form in `text`, in order. */
-export function tokenSpans(text: string, tokens: UploadTokens): TokenSpan[] {
+/** The last few scans, newest first. One keystroke asks about the same two
+ *  texts (the draft before and after it) six to eight times — the field's
+ *  edit shaping, the pills, the saved draft, the `@` completion — so the
+ *  draft is scanned about once per keystroke. A map only gains short forms,
+ *  so its size says whether a scan is current. */
+const recent: { text: string; tokens: UploadTokens; size: number; spans: readonly TokenSpan[] }[] = [];
+const RECENT_MAX = 4;
+
+/** Every short form in `text`, in order. Shared between callers: never
+ *  mutate the answer. */
+export function tokenSpans(text: string, tokens: UploadTokens): readonly TokenSpan[] {
   if (tokens.size === 0 || !mayHoldTokens(text)) return [];
+  const known = recent.findIndex((r) => r.tokens === tokens && r.size === tokens.size && r.text === text);
+  if (known >= 0) {
+    const [entry] = recent.splice(known, 1);
+    recent.unshift(entry);
+    return entry.spans;
+  }
+  const spans = Object.freeze(scanSpans(text, tokens));
+  recent.unshift({ text, tokens, size: tokens.size, spans });
+  if (recent.length > RECENT_MAX) recent.length = RECENT_MAX;
+  return spans;
+}
+
+/** `tokenSpans` for a one-off map (a single short form checked once): left
+ *  out of the cache, where it could only push the draft's own scans out. */
+export function tokenSpansOnce(text: string, tokens: UploadTokens): readonly TokenSpan[] {
+  if (tokens.size === 0 || !mayHoldTokens(text)) return [];
+  return scanSpans(text, tokens);
+}
+
+function scanSpans(text: string, tokens: UploadTokens): TokenSpan[] {
   let hit = compiled.get(tokens);
   if (hit === undefined || hit.size !== tokens.size) {
     hit = { size: tokens.size, re: tokenRe(tokens.keys()) };
@@ -165,7 +194,7 @@ export function expandUploadMentions(text: string, tokens: UploadTokens, keepTag
  * end, since what is typed next answers it; a selection grows to take every
  * short form it touches whole.
  */
-export function snapRange(spans: TokenSpan[], start: number, end: number): [number, number] {
+export function snapRange(spans: readonly TokenSpan[], start: number, end: number): [number, number] {
   let a = start;
   let b = end;
   for (const span of spans) {
@@ -222,7 +251,7 @@ export function keepsTokens(text: string, from: number, to: number, insert: stri
  * there.
  */
 function lostTokens(
-  old: TokenSpan[],
+  old: readonly TokenSpan[],
   text: string,
   from: number,
   to: number,
