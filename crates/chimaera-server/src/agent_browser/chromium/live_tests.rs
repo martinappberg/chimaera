@@ -40,11 +40,10 @@ const PAGE: &str = r#"<!doctype html>
 
 type Hits = Arc<std::sync::Mutex<Vec<String>>>;
 
-/// 100 ms polls for a closed browser's tree and profile to go. Windows
-/// gives 150 s, past the exit watcher's `PROFILE_RM_PATIENCE`: the job
-/// empties at once, but Windows closes a terminated process's files only
-/// once it has torn it down, which took up to a minute on a loaded host.
-const GONE_POLLS: u32 = if cfg!(windows) { 1500 } else { 50 };
+/// 100 ms polls for a closed browser's process tree to go. Windows gives
+/// 20 s: Chrome's own shutdown there took 0.2 to 3 s after `Browser.close`.
+/// The profiles are checked after both trees ([`super::tests::profiles_removed`]).
+const GONE_POLLS: u32 = if cfg!(windows) { 200 } else { 50 };
 
 /// A tiny HTTP/1.1 server on all loopback names: `/` the page, `/next` a
 /// second page, `/framed` a frame, `/slow` after 1.2 s, `/redirect` to a
@@ -877,19 +876,14 @@ async fn drives_a_real_chromium() {
     );
     let mut gone = false;
     for _ in 0..GONE_POLLS {
-        if !tree.alive() && !profile.exists() {
+        if !tree.alive() {
             gone = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        gone,
-        "the process tree and the profile are gone after the reap (tree alive: {}, profile \
-         left: {})",
-        tree.alive(),
-        profile.exists()
-    );
+    assert!(gone, "the process tree is gone after the reap");
+    let reaped = profile;
 
     // A new Open relaunches; shutdown kills the tree at once.
     c.act(
@@ -923,13 +917,8 @@ async fn drives_a_real_chromium() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(gone, "shutdown killed the process tree");
-    for _ in 0..if cfg!(windows) { GONE_POLLS } else { 30 } {
-        if !profile.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!profile.exists(), "shutdown removed the profile");
+    // Both profiles at once (Unix: a hard check, as the trees are).
+    super::tests::profiles_removed(&[reaped, profile], Duration::from_secs(5), &data).await;
     assert!(matches!(
         c.act(
             &state,
