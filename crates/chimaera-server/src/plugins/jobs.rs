@@ -717,7 +717,7 @@ async fn resolve(
         let bin = super::toolchain::installed_bin(state, &m.id, tool)
             .await
             .ok_or_else(|| format!("{tool} is not installed: install it first"))?;
-        let exe = bin.join(program);
+        let exe = super::toolchain::tool_program(&bin, program).await;
         return Ok((exe, Some((tool.to_string(), bin))));
     }
     let name = program.to_string();
@@ -754,7 +754,7 @@ async fn resolve(
     }
     for t in providers {
         if let Some(bin) = super::toolchain::installed_bin(state, &m.id, &t.id).await {
-            let exe = bin.join(program);
+            let exe = super::toolchain::tool_program(&bin, program).await;
             if tokio::fs::metadata(&exe).await.is_ok() {
                 return Ok((exe, Some((t.id.clone(), bin))));
             }
@@ -1353,7 +1353,7 @@ async fn setup_step(
         env.iter().filter(|(k, _)| k != "PATH").cloned().collect();
     job_env.push(("PATH".into(), prepend_path(bin, &path)));
     job_env.push(("TERM".into(), "dumb".into()));
-    let exe = bin.join(program);
+    let exe = super::toolchain::tool_program(bin, program).await;
     if tokio::fs::metadata(&exe).await.is_err() {
         return Err(format!("{program} is not in the tool's folder"));
     }
