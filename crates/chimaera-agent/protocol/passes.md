@@ -2281,7 +2281,7 @@ The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.
 
 ### Not adopted (recorded for later)
 
-- `claude_hooks_fire_alongside_stream_json` stays `cfg(unix)`: on Windows the daemon writes the SessionStart hook as a `.ps1` run by `powershell.exe -File`, which this suite does not cover live.
+- `claude_hooks_fire_alongside_stream_json` stays `cfg(unix)`: its hook is a `#!/bin/sh` script calling curl. The daemon's own Windows hook command is not covered live by this suite.
 - The Codex test `driver_codex_send_now_answers_every_waiting_message` still asks for `python3`; Codex was not run on Windows.
 - Whether claude ever exits on its own after stdin closes on Windows (it outlived the 3 s grace twice) was not measured past the grace.
 
