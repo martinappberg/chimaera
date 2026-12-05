@@ -138,6 +138,11 @@ Rosters keep filtering out a bound Mastermind session either way.
   which, with the daemon's reason); clicking it re-sends now.
 - **UI quality is an acceptance criterion.** Use the theme tokens; light and dark
   both hold.
+- **A row whose control wraps to several lines is not on the shared grid.** The
+  theme-card rows are a wrapping flex row (text, then the cards full width below):
+  WebKit kept a grid row at its height from the previous width after a container
+  query moved the tracks, and the cards' last line ran over the next row
+  (`SettingRow.svelte`, `.row:has(.cards)`).
 - **Setup survives a missed catalog refresh.** `workspace/agentSetup.ts` remembers
   each pending operation in the window's session storage before POST, replacing
   its ID when it joins existing work. Clear it only after showing the result;
