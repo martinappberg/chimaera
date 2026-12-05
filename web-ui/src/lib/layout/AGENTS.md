@@ -18,6 +18,7 @@ Orientation for coding agents. This area owns the in-window layout tree (row/col
 | `railState.ts` | Sidebar width and FILES section size per window, in localStorage, clamped on read; keeps the newest 16 windows. |
 | `windowPersistence.ts` | The window's view-state persistence: `stateKey`/`wsKey`, the pure `buildViewBlob` (the exact PUT body: v, ws, layout, surfaces, then dt/origin), `pickRestoreBlob` + `restoreFromBlob` (boot's own-key → bare-window-key → `ws_` mirror precedence; a detached window takes only its own), `pruneDeadFiles`, and `createViewPersistence`, the controller behind App's persist effect, boot and workspace switch. It never holds the layout: App lends getters and the setters it defines. |
 | `railResize.ts` | `createRailResize`: the rail's FILES divider and width-handle drags (pointer capture, rAF throttle, Escape/cancel restores, `railState.ts` clamps) and the double-click width reset, over App's getters/setters. |
+| `railPeek.svelte.ts` | `RailPeek`: focus mode's rail shown over the stage from the strip's workspace name. The open/close state machine only (hover intent, the leave grace, holds, `used`); App owns the elements, the `.peek` styles and what counts as a hold. |
 | `tabScroll.ts` | Pure tab-strip scroll arithmetic (reveal a clipped tab, edge fades). |
 | `assetTransition.ts` | The `assetTransition` store: when the window must load a new interface (build change, moved connection, failed chunk, manual reload) and when navigation is safe. |
 | `assetGate.svelte.ts` | `installAssetGate()`: the effects that carry out an `assetTransition` — the `vite:preloadError` report, the navigation (deferred while `dirtyFiles` or `volatileChatDrafts` is non-empty unless forced), the hidden-window retry catch-up, the timer cleanup, and the Reload Window claim. App calls it once, before its `beforeunload` guard effect. |
@@ -50,6 +51,7 @@ Tests: `*.test.ts` beside the modules.
 - **A cross-window move is sender-removes-on-ack.** The sender drops its tabs only after an ok-ack. A lost or refused ack leaves the tabs in place (`crossWindow.ts` header).
 - **The browser has no cross-window drag.** Only the native shell knows window geometry (`crossWindow.ts` header).
 - **The surface manifest never carries file contents.** It sends paths, session ids, and singleton names; at most one entry is `focused` (`surfaces.ts` header). The `surfaces` key is additive on the wire.
+- **The peeked rail never takes space.** While `RailPeek.open` the collapsed rail is `position: absolute` over the stage, so a hover cannot move the layout; closed it is width 0, as focus mode always had it, and now also `inert` (a sized but hidden rail would put its rows under `dnd.ts`'s geometry-based link targets). A drag that leaves the peek moves the rail off-screen with a transform instead of hiding it: the dragged row holds the pointer capture.
 - **Never lose an edit on close.** The native shell never closes on a failed save; only an explicit Don't save discards (`windowClose.svelte.ts` header).
 
 ## Checks

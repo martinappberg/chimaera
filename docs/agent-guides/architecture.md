@@ -347,8 +347,9 @@ files from the tree/palette). Any asymmetry is a bug.
   surface, window-wide.
 
 **Discoverability rules** (from first real use, 2026-07-06): every mode needs a mouse exit:
-clicking the workspace name in the strip leaves focus mode (tooltip "show sidebar ⌘B") — a
-mode you can only exit via a chord is a trap.
+the sidebar button in the strip leaves focus mode (tooltip "show sidebar ⌘B"), and the
+workspace name beside it peeks the rail without leaving — a mode you can only exit via a
+chord is a trap.
 
 **Polish inventory (author, 2026-07-06 — standing micro-interaction rules for every build):**
 
@@ -376,9 +377,11 @@ debounced, never mid-drag).
 
 **Focus mode.** Cmd/Ctrl+B collapses the rail to nothing; what remains is the **session
 strip** (the tmux-style bottom bar already specced in the interaction model — this is its
-first shipped increment): workspace name, one compact chip per session with state dot, the
-focused one inverted, aggregate "N need you", host label. So even fully collapsed, the window
-always says where you are — and the strip is precisely what scales to many windows later.
+first shipped increment): workspace name with an agent count, a chip only for an agent with
+news (at work, finished and not looked at, or waiting on you), "N awaiting approval", host
+label. Hovering the name peeks the real rail over the stage. So even fully collapsed, the
+window always says where you are and what changed — see the
+[focus strip](../features/workbench.md#focus-strip).
 Zoom + focus mode together = one terminal, edge to edge, still one glance from total context.
 
 **Layout persistence.** The layout tree is part of daemon-owned per-window view state (the
@@ -516,7 +519,7 @@ codex launch did not work in the field.
   Recents before removing the registry entry. Live
   conversations never appear; resuming one moves it out (older claude CLIs fork a new
   session id per resume, 2.1.283 keeps it — records track `resumed_from`, and a resumed-then-ended conversation
-  supersedes its ancestor entry). The section order also defines the focus-mode strip order.
+  supersedes its ancestor entry). The agents' order also defines the focus-mode strip's chip order.
   Mod+1–9 focuses numbered panes; session lookup lives in the rail and Quick Open.
 
 Server surface: `GET /api/v1/agents` (installed/version/models/install-hint per agent),

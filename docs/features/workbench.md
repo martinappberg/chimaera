@@ -249,8 +249,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   focus mode with **no rail and no way to reveal one** (the sidebar affordances are absent,
   the focus-mode chord is gated, and boot heals a blob persisted rail-open; re-attach is the
   way back to the full workbench). Its slim strip shows only its own things: workspace label
-  (inert), re-attach, host, and an attention badge scoped to the sessions THIS window shows —
-  never the workspace-wide roster. In the macOS titlebar overlay, the entire strip's
+  (inert: no agent count, no rail peek), re-attach, host, and the "N awaiting approval" button
+  scoped to the sessions THIS window shows — never the workspace-wide roster, and no chips. In the macOS titlebar overlay, the entire strip's
   non-interactive area drags the window, including padding and gaps; buttons stay clickable.
   It titles itself after its tab, never writes the `ws_`
   layout mirror (a partial layout must not poison the workspace window's restore fallback),
@@ -292,9 +292,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
 - **What & when.** Focus one pane or hide the rail for a distraction-free / max-width view;
   move focus and tabs by keyboard.
 - **How it's used.** Zoom a pane: bar button, double-click a tab, or `Mod2+Enter` (a "restore"
-  badge appears). Focus mode (hide the left rail): `Mod+B` keeps sessions reachable through
-  a slim strip of the rail's top-level rows (an agent's chip stands for its threads: lit while
-  one of them is focused, marked when one has output not looked at). `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
+  badge appears). Focus mode (hide the left rail): `Mod+B`; the [focus strip](#focus-strip)
+  takes the rail's place. `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
   the neighbor — or, when there is no pane in that direction, **auto-splits a new one** on that
   side (capped at `MAX_PANES` and a minimum pane size); `Mod+1–9` focuses that numbered pane;
   `⌘+`/`⌘−`/`⌘0` bump or reset one pane's terminal/markdown font, and zoom an HTML or browser
@@ -340,6 +339,69 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   pane move, DOM focus follows to the pane's terminal/composer or, for a document or workbench
   view, to the pane root, so typing never lands in the pane you just left. Per-pane font override
   is persisted per pane.
+
+## Focus strip
+
+- **What & when.** The one bar a focus-mode window keeps: where you are, and what changed
+  while the rail was hidden. It says nothing about a session that has nothing new.
+- **How it's used.** At rest it shows the sidebar button, the workspace name with a small
+  agent count (the agents the rail lists; threads are not counted), and the host. A **chip**
+  appears only for an agent with news, in the rail's order:
+  - **at work** — its mark breathes and its name is muted (a turn is running, or background
+    work outlives an idle turn);
+  - **finished, not looked at** — its name in full ink with the unread dot;
+  - **waiting on you** — amber: a permission, a plan approval or a question
+    (`needsApproval`), or a wake request from another agent.
+
+  An agent's chip speaks for its threads too. When a thread carries the news, the chip opens
+  that thread and its tooltip names it; otherwise it opens the agent. Terminals get no chip.
+  The chip of the agent in the focused pane wears the rail's active-row wash.
+  **Hover or press the workspace name** to peek the real rail over the stage without leaving
+  focus mode. The peek closes when something is picked from it, on Escape, on a press
+  outside it, or when the pointer leaves. The sidebar button (or `Mod+B`) docks the rail for
+  good. **"N awaiting approval"** is a button: it opens the first waiting session, as the
+  rail lists them. A remote window keeps its latency badge beside the host.
+- **Where it lives.** `web-ui/src/App.svelte` (the `<footer class="strip">` markup, the
+  `.strip`/`.chip` styles, the rail's `.peek` styles and the peek's wiring),
+  `web-ui/src/lib/workspace/stripChips.ts` (pure: which agents get a chip, what it says and
+  which session it opens; `foldMark` in `threads.ts` stays the rule for what an agent's
+  threads report), `web-ui/src/lib/layout/railPeek.svelte.ts` (`RailPeek`: the open/close
+  state machine). No daemon route and no wire change: unread is per window
+  (`workspace/unread.svelte.ts`), the rest is the session roster.
+- **Key behaviors.**
+  - **Nothing moves under the pointer.** The peeked rail is drawn out of flow over the stage,
+    at the rail's own width; chips and buttons have a fixed height and only tint on hover.
+  - **Hover has intent.** The peek opens 140 ms after the pointer rests on the name and closes
+    240 ms after it leaves both the name and the rail. A press opens it at once; from the
+    keyboard, Enter on the name toggles it, focus moves into the rail, and Escape returns
+    focus to the name.
+  - **Escape closes the peek and goes no further.** Passed on, the same press would also
+    interrupt a chat's running turn. A terminal program gets its next Escape.
+  - **What the rail opened holds it.** A context menu, the new-agent launcher, the New thread
+    card, a dialog or an inline rename keeps the peek open wherever the pointer goes, and
+    takes Escape first; the peek closes after they do. A tab that opens meanwhile does not
+    close a held peek.
+  - **Touch has no hover.** A tap on the name opens the peek; a pick or a press outside closes
+    it. Only a mouse leaving closes it.
+  - **A drag out of the peek slides the rail away** so the stage's drop spots show, and brings
+    it back when the drag returns to the left edge. The rail is moved, never hidden: the
+    dragged row holds the pointer capture.
+  - **A native pane view stands down under the peek.** The peeked rail carries `data-overlay`
+    and the collapsed rail is `inert`, which is what `shared/paneView.ts` watches.
+  - **The titlebar overlay.** In the macOS app the strip is the titlebar while the rail is
+    hidden: it sits above the panes, clears the traffic lights, and every part that is not a
+    button drags the window. The peeked rail hangs below it.
+  - **A detached solo window** has no chips and no peek (see
+    [Detach & cross-window moves](#detach--cross-window-moves)).
+- **How to extend it.** A new kind of news is a `ChipNews` value in `stripChips.ts` with its
+  rank and a `.chip.<news>` style; keep it to states that end. A new hold is one more term in
+  App's `railPeekHeld` and in the effect beside it that calls `settle`.
+- **Acceptance checks.** `npm --prefix web-ui run test -- src/lib/workspace/stripChips.test.ts
+  src/lib/layout/railPeek.svelte.test.ts`. Live (**verify-app**), in light and dark: a calm
+  workspace shows no chip; one agent at work, one finished off-screen, one waiting and one
+  with a finished thread show four chips; hovering the name, each chip and the count changes
+  no element's box; the peek closes on a pick, Escape and pointer leave; a row dragged out of
+  the peek drops on the stage; a detached window shows no chips.
 
 ## Layout & rail persistence
 
@@ -448,6 +510,20 @@ _Intent pending — drafted from the maintainer's request, 2026-09-06; questionn
 - **Pending.** The fit sizing (vs a shrink-then-scroll hybrid), the 180px cap, the overflow
   count, and the quiet active underline have not been confirmed with the maintainer — capture
   via **capture-feature-intent** when available.
+
+### Focus strip — why it is quiet
+_Intent pending — drafted from the maintainer's request, 2026-12-04; questionnaire not yet run._
+
+- **Problem it solves (from the request).** "A quiet bar that only speaks when something
+  changed." The strip used to carry one chip per session, idle or not, and the focused one
+  was an inverted block whose mark could not be seen.
+- **Asked for.** No chip per idle session; a chip only for a top-level session with news; an
+  agent's threads roll up into its chip; hovering or clicking the workspace name peeks the
+  real rail without leaving focus mode; "hover must never shift layout"; "N awaiting
+  approval" opens the first waiting session. Taste: "fewer labels, show don't tell".
+- **Pending.** That terminals get no chip, that a wake request counts as waiting, the agent
+  mark beside the count, and the hover timings were chosen while building it and have not
+  been confirmed with the maintainer.
 
 ### Find in the current pane — why it exists
 _Captured 2026-10-01 (from the maintainer)._
