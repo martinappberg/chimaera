@@ -203,6 +203,14 @@ describe("Windows menu chords run in the page", () => {
     expect(menuChord(ev("е", "KeyT"), false)).toBe("new-terminal");
     expect(menuChord(ev("ц", "KeyW"), false)).toBe("close-view");
     expect(menuChord(ev("Е", "KeyT", { shiftKey: true }), false)).toBe("new-agent");
+    // Dvorak types "w" on the Comma key: Close View, never Settings, and the terminal's.
+    expect(menuChord(ev("w", "Comma"), false)).toBe("close-view");
+    expect(menuChord(ev("w", "Comma"), true)).toBeNull();
+  });
+
+  it("stays out of an IME composition", () => {
+    expect(menuChord(ev("Process", "KeyT"), false)).toBeNull();
+    expect(menuChord(ev("t", "KeyT", { isComposing: true }), false)).toBeNull();
   });
 
   it("takes the comma by character or by place", () => {

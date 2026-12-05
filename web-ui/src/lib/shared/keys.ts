@@ -546,15 +546,21 @@ export type MenuChord = "close-view" | "new-terminal" | "new-agent" | "settings"
  * keystrokes from the native menu, so the page runs its accelerators itself.
  * VS Code's split: in a terminal the shell keeps Ctrl+W (delete word) and
  * Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, no shell needs, so they win
- * there too. A letter is the one typed when it is Latin (the menu follows the
- * layout too), else the key's place, so non-Latin layouts still reach it.
+ * there too. The key is the one typed when it is a Latin letter or "," (the menu
+ * follows the layout too), else the key's place, so non-Latin layouts still
+ * reach it. Nothing fires mid-composition (IME).
  */
 export function menuChord(e: KeyboardEvent, inTerminal: boolean): MenuChord | null {
-  if (!e.ctrlKey || e.metaKey || e.altKey) return null;
-  if (e.key === "," || e.code === "Comma") return e.shiftKey ? null : "settings";
-  const letter = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase();
-  if (letter === "t") return e.shiftKey ? "new-agent" : inTerminal ? null : "new-terminal";
-  if (letter === "w" && !e.shiftKey && !inTerminal) return "close-view";
+  if (!e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key === "Process") return null;
+  // The character typed decides first: Dvorak types "w" on the Comma key.
+  const key = /^[a-z,]$/i.test(e.key)
+    ? e.key.toLowerCase()
+    : e.code === "Comma"
+      ? ","
+      : /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase();
+  if (key === ",") return e.shiftKey ? null : "settings";
+  if (key === "t") return e.shiftKey ? "new-agent" : inTerminal ? null : "new-terminal";
+  if (key === "w" && !e.shiftKey && !inTerminal) return "close-view";
   return null;
 }
 

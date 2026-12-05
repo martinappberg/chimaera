@@ -334,8 +334,8 @@ app-build` (never the root `cargo`).
   (`menuChord` in `shared/keys.ts`, then the same `runMenuAction` a click runs in `App.svelte`). A
   page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
   Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
-  Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and the app quits with
-  Alt+F4. On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
+  Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
+  item (Alt+F4 closes a window, as in VS Code). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
   from a terminal there. The Windows path is unit-tested and compile-checked only so far.
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too

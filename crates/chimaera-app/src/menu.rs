@@ -9,7 +9,8 @@
 //! focus, so the page runs these accelerators itself (`menuChord` in web-ui's
 //! keys.ts; a focused terminal keeps Ctrl+W/Ctrl+T). There New Window and Quit
 //! carry no accelerator: Ctrl+Shift+N is the page's New Empty Pane, Ctrl+Q
-//! belongs to shells (zsh push-line), and Windows quits with Alt+F4.
+//! belongs to shells (zsh push-line), and Quit is the File menu's item (Alt+F4
+//! closes a window, as in VS Code).
 
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, Wry};
