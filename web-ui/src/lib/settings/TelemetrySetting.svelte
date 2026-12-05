@@ -10,6 +10,8 @@
    * The block under the switch is the bridge's own serialization of the
    * body, so it is literally what would be sent. An env opt-out wins over
    * the switch: it then reads off, looks disabled, and says which variable.
+   * A dev build without the debug flag (`dev_locked`) is shown the same way:
+   * it shares the release app's data dir and must not choose for it.
    * The row's id `setting-telemetry` is the deep link the Home notice's
    * "See what's sent" opens (`openSettingsAt("telemetry")`).
    */
@@ -29,7 +31,8 @@
     void telemetryState().then((s) => (info = s));
   });
 
-  const on = $derived(info !== null && info.enabled && info.env_override === null);
+  const locked = $derived(info !== null && (info.env_override !== null || info.dev_locked));
+  const on = $derived(info !== null && info.enabled && !locked);
 
   async function toggle(next: boolean): Promise<void> {
     error = null;
@@ -47,11 +50,11 @@
     {#if info !== null}
       <div class="text">
         <div class="title">Count this install as active</div>
-        <p class="desc">Once a day the app sends its version and operating system. No ID.</p>
+        <p class="desc">Once a day the app sends its version, operating system and CPU type, marked if it is the first this week or month. No ID.</p>
         {#if info.env_override !== null}
           <p class="note">Turned off by {info.env_override}</p>
-        {:else if info.dev_build}
-          <p class="note">A development build never sends it.</p>
+        {:else if info.dev_locked}
+          <p class="note">Development builds never send</p>
         {/if}
         <pre class="payload" aria-label="What a ping sends">{info.payload}</pre>
         <button class="link" onclick={() => openInSystemBrowser(DOC_URL)}>Read more ↗</button>
@@ -61,7 +64,7 @@
         <Switch
           {on}
           label="Count this install as active"
-          disabled={info.env_override !== null}
+          disabled={locked}
           onToggle={(next) => void toggle(next)}
         />
       </div>

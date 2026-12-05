@@ -277,6 +277,9 @@ export interface TelemetryState {
   payload: string;
   endpoint: string;
   dev_build: boolean;
+  /** A dev build without CHIMAERA_TELEMETRY_DEBUG: it never sends, and the
+   *  set/answer commands leave the stored state untouched. */
+  dev_locked: boolean;
 }
 
 /** Null in a browser and in a remote host's window (the shell refuses). */

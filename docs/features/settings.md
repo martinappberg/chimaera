@@ -95,7 +95,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Count this install as active** (`TelemetrySetting.svelte`, after the `update.autoCheck` switch; native
   app, local windows only) — the switch for the anonymous active-install count, with the exact JSON a
   ping would carry shown beneath it and a link to `TELEMETRY.md`. An environment opt-out
-  (`DO_NOT_TRACK`, `CHIMAERA_TELEMETRY`) shows it off and disabled with the reason. The state lives in the
+  (`DO_NOT_TRACK`, `CHIMAERA_TELEMETRY`) shows it off and disabled with the reason, as does a dev build
+  without `CHIMAERA_TELEMETRY_DEBUG` ("Development builds never send"). Its line says what is sent: the
+  version, operating system and CPU type, marked if it is the first this week or month; no ID. The state lives in the
   app, not in the daemon's settings. See [telemetry](telemetry.md).
 
 ## Activity

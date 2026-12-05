@@ -40,7 +40,7 @@
   <section class="telemetry-notice" aria-labelledby="telemetry-notice-title">
     <div class="copy">
       <h3 id="telemetry-notice-title">Chimaera counts active installs</h3>
-      <p>Once a day the app sends its version and operating system — no ID, nothing about you or your work.</p>
+      <p>Once a day the app sends its version, operating system and CPU type, marked if it is the first this week or month. No ID, nothing about you or your work.</p>
       <button class="link" onclick={() => openSettingsAt("telemetry")}>See what's sent</button>
     </div>
     <div class="actions">

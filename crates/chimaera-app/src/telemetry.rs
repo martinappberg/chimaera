@@ -25,6 +25,13 @@
 //! never by a daemon on any host (this module lives in the app crate only).
 //! `CHIMAERA_TELEMETRY_DEBUG=1` prints the exact body to stderr instead of
 //! sending it, in dev builds too.
+//!
+//! A dev build shares the release app's data dir, so without the debug flag
+//! it never records an answer either: the notice and the switch are the
+//! release app's to answer (`choice_locked`).
+//!
+//! Every read and write of `telemetry.json` runs on a blocking thread, never
+//! on the main thread or the async reactor.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +49,9 @@ const USER_AGENT: &str = "chimaera-app";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The first attempt waits out startup (daemon ensure, window restore).
 const INITIAL_DELAY: Duration = Duration::from_secs(30);
+/// Later attempts, so an app left open for days counts on each of them. An
+/// attempt on a day already counted reads memory only and sends nothing.
+const PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
 
 const ENV_DNT: &str = "DO_NOT_TRACK";
 const ENV_SWITCH: &str = "CHIMAERA_TELEMETRY";
@@ -227,6 +237,13 @@ pub enum Reason {
     AlreadyToday,
 }
 
+/// A dev build without the debug flag never sends, and it shares the release
+/// app's data dir, so it must not answer the notice or move the switch for
+/// it: the choice commands then leave the stored state untouched.
+pub fn choice_locked(dev_build: bool, debug: Option<&str>) -> bool {
+    dev_build && !debug_flag(debug)
+}
+
 pub fn decide(i: Inputs<'_>) -> Decision {
     if let Some(var) = env_override(i.dnt, i.switch) {
         return Decision::Skip(Reason::EnvOptOut(var));
@@ -342,28 +359,38 @@ pub struct View {
     pub payload: String,
     pub endpoint: &'static str,
     pub dev_build: bool,
+    /// A dev build without `CHIMAERA_TELEMETRY_DEBUG`: it never sends, and
+    /// the switch is not offered (`choice_locked`).
+    pub dev_locked: bool,
 }
 
+/// Blocking: may read `telemetry.json`. Callers run it off the reactor.
 pub fn view(app: &AppHandle) -> View {
     let version = app.package_info().version.to_string();
     let dev_build = chimaera_core::is_dev_build();
     let env_off = env_override(env(ENV_DNT).as_deref(), env(ENV_SWITCH).as_deref());
-    let debug = debug_flag(env(ENV_DEBUG).as_deref());
+    let dev_locked = choice_locked(dev_build, env(ENV_DEBUG).as_deref());
     with_state(|state| View {
         enabled: state.enabled,
         // Owed only where a ping could follow: a dev build shows it only
         // when the debug flow is being tested.
-        notice_pending: !state.notice_answered && env_off.is_none() && (!dev_build || debug),
+        notice_pending: !state.notice_answered && env_off.is_none() && !dev_locked,
         env_override: env_off,
         payload: Payload::new(&version, state.last_ping_day(), Day::today()).to_json(),
         endpoint: ENDPOINT,
         dev_build,
+        dev_locked,
     })
 }
 
 /// The Settings switch. Setting it is an informed choice, so it also
-/// answers the notice.
+/// answers the notice. In a locked dev build it changes nothing and returns
+/// the current state. Blocking: callers run it off the reactor.
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> View {
+    let dev_build = chimaera_core::is_dev_build();
+    if choice_locked(dev_build, env(ENV_DEBUG).as_deref()) {
+        return view(app);
+    }
     with_state(|state| {
         state.enabled = enabled;
         state.notice_answered = true;
@@ -383,11 +410,17 @@ pub fn answer_notice(app: &AppHandle, keep_on: bool) -> View {
 // ---------------------------------------------------------------------------
 // Sending
 
-/// The first attempt, shortly after startup and off its path.
-pub fn spawn_startup(app: AppHandle) {
+/// The count's own schedule: shortly after startup, then every `PERIOD`.
+/// Deliberately not the update watch's loop: that one never runs in a dev
+/// build (so the debug flow could not be tested) and is about updates, so
+/// gating it later must not silently stop the count.
+pub fn spawn_schedule(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(INITIAL_DELAY).await;
-        tick(&app).await;
+        loop {
+            tick(&app).await;
+            tokio::time::sleep(PERIOD).await;
+        }
     });
 }
 
@@ -395,10 +428,34 @@ fn spawn_tick(app: AppHandle) {
     tauri::async_runtime::spawn(async move { tick(&app).await });
 }
 
-/// One attempt: decide, then send at most once. Called after startup and on
-/// every periodic update check, so a long-running app counts on later days.
-/// Quiet: a failure is a debug log and leaves the last-success date as it
-/// was, so the next attempt tries again. Never loops on its own.
+/// The decision and the body for an attempt now, from the stored state and
+/// the environment as they are at this moment. Blocking: may read
+/// `telemetry.json`.
+fn current(version: &str, today: Day) -> (Decision, Payload, bool) {
+    let (dnt, switch, debug) = (env(ENV_DNT), env(ENV_SWITCH), env(ENV_DEBUG));
+    with_state(|state| {
+        let last = state.last_ping_day();
+        let decision = decide(Inputs {
+            dev_build: chimaera_core::is_dev_build(),
+            notice_answered: state.notice_answered,
+            enabled: state.enabled,
+            dnt: dnt.as_deref(),
+            switch: switch.as_deref(),
+            debug: debug.as_deref(),
+            sent_today: last == Some(today),
+        });
+        (
+            decision,
+            Payload::new(version, last, today),
+            debug_flag(debug.as_deref()),
+        )
+    })
+}
+
+/// One attempt: decide, then send at most once. Called by the schedule and
+/// when the switch is turned on. Quiet: a failure is a debug log and leaves
+/// the last-success date as it was, so the next attempt tries again. Never
+/// loops on its own.
 pub async fn tick(app: &AppHandle) {
     if IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -416,24 +473,17 @@ pub async fn tick(app: &AppHandle) {
 
     let today = Day::today();
     let version = app.package_info().version.to_string();
-    let (dnt, switch, debug) = (env(ENV_DNT), env(ENV_SWITCH), env(ENV_DEBUG));
-    let (decision, payload) = with_state(|state| {
-        let last = state.last_ping_day();
-        let decision = decide(Inputs {
-            dev_build: chimaera_core::is_dev_build(),
-            notice_answered: state.notice_answered,
-            enabled: state.enabled,
-            dnt: dnt.as_deref(),
-            switch: switch.as_deref(),
-            debug: debug.as_deref(),
-            sent_today: last == Some(today),
-        });
-        (decision, Payload::new(&version, last, today))
-    });
+    let decided = {
+        let version = version.clone();
+        tauri::async_runtime::spawn_blocking(move || current(&version, today)).await
+    };
+    let Ok((decision, payload, debug)) = decided else {
+        return;
+    };
     let body = payload.to_json();
     match decision {
         Decision::Skip(reason) => {
-            if debug_flag(debug.as_deref()) {
+            if debug {
                 eprintln!("chimaera telemetry (debug): not sending ({reason:?})");
             }
         }
@@ -441,15 +491,25 @@ pub async fn tick(app: &AppHandle) {
             eprintln!("chimaera telemetry (debug): would POST {ENDPOINT} {body}");
         }
         Decision::Send => {
-            let sent = tauri::async_runtime::spawn_blocking(move || post(&body))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match sent {
-                Ok(()) => with_state(|state| {
+            let sent = tauri::async_runtime::spawn_blocking(move || {
+                // The switch or the environment may have changed since the
+                // decision (Settings, a notice answer): ask again right
+                // before the request goes out.
+                let (again, _, _) = current(&version, today);
+                if again != Decision::Send {
+                    return Err(format!("no longer sending ({again:?})"));
+                }
+                post(&body)?;
+                with_state(|state| {
                     state.last_ping = Some(today.to_iso());
                     persist(state);
-                }),
-                Err(err) => tracing::debug!("active ping not sent: {err}"),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(err) = sent {
+                tracing::debug!("active ping not sent: {err}");
             }
         }
     }
@@ -741,6 +801,29 @@ mod tests {
         ];
         for (i, want) in table {
             assert_eq!(decide(*i), *want, "{i:?}");
+        }
+    }
+
+    #[test]
+    fn a_dev_build_records_a_choice_only_under_the_debug_flag() {
+        // A release build always may; a dev build shares the release app's
+        // data dir, so only the debug flow may answer for it.
+        assert!(!choice_locked(false, None));
+        assert!(!choice_locked(false, Some("1")));
+        assert!(choice_locked(true, None));
+        assert!(choice_locked(true, Some("")));
+        assert!(choice_locked(true, Some("0")));
+        assert!(choice_locked(true, Some("false")));
+        assert!(!choice_locked(true, Some("1")));
+        assert!(!choice_locked(true, Some("yes")));
+        // Locked is exactly where the decision skips for the dev build.
+        for debug in [None, Some("0"), Some("1")] {
+            let skipped = decide(Inputs {
+                dev_build: true,
+                debug,
+                ..inputs()
+            }) == Decision::Skip(Reason::DevBuild);
+            assert_eq!(skipped, choice_locked(true, debug), "{debug:?}");
         }
     }
 
