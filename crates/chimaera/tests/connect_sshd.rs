@@ -6,9 +6,15 @@
 //! and the remote side of `connect` is POSIX `sh`. The server listens on
 //! `127.0.0.1` with a key made for the test, and is gone when the test ends.
 //!
+//! The "remote" account is the current user with a home inside the test's
+//! folder: every session goes through a small forced command that sets
+//! `$HOME` and starts there, so nothing is read from or written to the real
+//! home, and a session with no command (what `ssh -N` over a ControlMaster
+//! opens) ends the same way on every machine instead of with whatever the
+//! account's login shell returns.
+//!
 //! Without a usable `sshd` the tests skip. `CHIMAERA_SSHD_E2E=1` (CI) makes
-//! that a failure, and turns on the ControlMaster case: `scp` writes under
-//! the account's real home, which only a throwaway machine should allow.
+//! that a failure.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +38,22 @@ fn on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
+}
+
+/// The sftp server `scp` talks to. It has to be the program, not sshd's
+/// built-in one: a forced command cannot start that.
+fn find_sftp_server() -> Option<PathBuf> {
+    [
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
+        "/usr/lib/ssh/sftp-server",
+        "/usr/lib/misc/sftp-server",
+        "/opt/homebrew/libexec/sftp-server",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
 }
 
 /// sshd insists on being started by its absolute path, and is rarely on a
@@ -66,9 +88,9 @@ struct Sshd {
 }
 
 impl Sshd {
-    /// `None` = no usable sshd here (the reason is printed). `own_home`
-    /// gives the remote side a `$HOME` inside the test's folder.
-    fn start(name: &str, own_home: bool) -> Option<Sshd> {
+    /// `None` = no usable sshd here (the reason is printed). `sftp`: the
+    /// case copies with `scp`, so the server must offer sftp.
+    fn start(name: &str, sftp: bool) -> Option<Sshd> {
         let unusable = |why: &str| -> Option<Sshd> {
             assert!(
                 !required(),
@@ -110,24 +132,43 @@ impl Sshd {
             .local_addr()
             .unwrap()
             .port();
-        let remote_home = if own_home {
-            let home = file("home");
-            std::fs::create_dir_all(&home).unwrap();
-            home
-        } else {
-            PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-        };
+        let remote_home = file("home");
+        std::fs::create_dir_all(&remote_home).unwrap();
+        // Every session, whatever it asked for. A command runs as sshd would
+        // run it, only with the test's home; no command at all reads its
+        // input to the end and succeeds.
+        let session = file("session.sh");
+        std::fs::write(
+            &session,
+            format!(
+                "#!/bin/sh\nHOME='{home}'; export HOME; cd \"$HOME\" || exit 1\n\
+                 if [ -z \"${{SSH_ORIGINAL_COMMAND+x}}\" ]; then exec cat >/dev/null; fi\n\
+                 exec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+                home = remote_home.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = format!(
             "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nPidFile {pid}\n\
              AuthorizedKeysFile {keys}\nPubkeyAuthentication yes\nPasswordAuthentication no\n\
              KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\n\
-             Subsystem sftp internal-sftp\n",
+             ForceCommand {session}\n",
             host_key = file("host_key").display(),
             pid = file("sshd.pid").display(),
             keys = file("authorized_keys").display(),
+            session = session.display(),
         );
-        if own_home {
-            config.push_str(&format!("SetEnv HOME={}\n", remote_home.display()));
+        match find_sftp_server() {
+            // `-d`: relative paths start in the test's home, as they start in
+            // the account's home on a real host.
+            Some(server) => config.push_str(&format!(
+                "Subsystem sftp {} -d {}\n",
+                server.display(),
+                remote_home.display()
+            )),
+            None if sftp => return unusable("no sftp-server program is installed"),
+            None => {}
         }
         std::fs::write(file("sshd_config"), config).unwrap();
         let user = run(std::process::Command::new("id").arg("-un"))
@@ -373,7 +414,7 @@ async fn answers(connect: &Connect) -> bool {
 /// the daemon start and the tunnel; a second connect finds everything there.
 #[tokio::test]
 async fn connect_over_the_relay_signs_in_once_and_reaches_the_daemon() {
-    let Some(server) = Sshd::start("r", true) else {
+    let Some(server) = Sshd::start("r", false) else {
         return;
     };
     let before = server.logins();
@@ -424,15 +465,11 @@ fn first_token(server: &Sshd) -> String {
 }
 
 /// The same flow over the ControlMaster, which the relay must not have
-/// disturbed. Only where [`REQUIRE_ENV`] says the machine is a throwaway:
-/// `scp` lands under the account's real home.
+/// disturbed: `scp` for the binary, an `ssh -N -L` handed to the master for
+/// the tunnel.
 #[tokio::test]
 async fn connect_over_the_controlmaster_still_reaches_the_daemon() {
-    if !required() {
-        eprintln!("skipping: {REQUIRE_ENV} is not set (this case writes under the real home)");
-        return;
-    }
-    let Some(server) = Sshd::start("c", false) else {
+    let Some(server) = Sshd::start("c", true) else {
         return;
     };
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_chimaera"));
