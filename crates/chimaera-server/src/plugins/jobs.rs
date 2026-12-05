@@ -482,6 +482,15 @@ pub(crate) async fn warm_env(state: &Arc<AppState>, ws: &str) {
     }
 }
 
+/// The user asked to look again (Extensions' re-check): a job's next start
+/// captures its environment afresh, as sessions do. Windows only, where the
+/// lock is never held across a capture; on Unix it is, and clearing it
+/// would make the re-check wait out a running login shell.
+#[cfg(windows)]
+pub(crate) async fn forget_envs(state: &AppState) {
+    state.plugin_platform.jobs.envs.lock().await.clear();
+}
+
 async fn login_env_cached(
     state: &Arc<AppState>,
     ws: Option<&str>,
@@ -499,11 +508,21 @@ async fn login_env_cached(
         }
     };
     let key = format!("{}\u{0}{prelude_text}", crate::launcher::login_shell());
-    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    let envs = state.plugin_platform.jobs.envs.lock().await;
     if let Some(c) = envs.get(&key).filter(|c| c.at.elapsed() < ENV_TTL) {
         return Ok(c.env.clone());
     }
+    // Windows: the PowerShell run is already one per prelude and folder,
+    // shared by whoever asks (`environment::powershell`), so this lock need
+    // not be held across it, and a hung prelude must not hold every other
+    // workspace's job start behind it. (Unix keeps it: the lock is what
+    // makes concurrent starts share one login shell.)
+    #[cfg(windows)]
+    drop(envs);
     let env = Arc::new(capture_env(state, ws).await?);
+    #[cfg(windows)]
+    let envs = state.plugin_platform.jobs.envs.lock().await;
+    let mut envs = envs;
     envs.retain(|_, c| c.at.elapsed() < ENV_TTL);
     envs.insert(
         key,
@@ -517,8 +536,10 @@ async fn login_env_cached(
 
 /// Windows has no login shell to ask: the daemon's own environment is the
 /// one its terminals and agents get, with what the PowerShell prelude set
-/// laid over it, so it is a job's too. A prelude that did not apply adds
-/// nothing, as for a session.
+/// laid over it, so it is a job's too. A prelude that did not apply is an
+/// error, as a login shell that failed is on Unix: never kept as the job
+/// environment, so the next start tries again (after the capture's own
+/// retry wait).
 #[cfg(windows)]
 async fn capture_env(
     state: &Arc<AppState>,
@@ -545,7 +566,9 @@ async fn capture_env(
         return Err("the daemon has no environment".into());
     }
     let prelude = crate::agent_probe::ProbePrelude::write(state, ws).await;
-    if let Some(applied) = prelude.path().and_then(crate::environment::applied_prelude) {
+    if let Some(path) = prelude.path() {
+        let applied = crate::environment::applied_prelude(path)
+            .ok_or("the environment prelude did not apply (the daemon log says why)")?;
         applied.apply_to(&mut env);
     }
     Ok(env)

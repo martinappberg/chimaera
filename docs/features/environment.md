@@ -23,9 +23,10 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
 
 - **What & when.** The same scopes and the same editor; the text is PowerShell
   (`$env:FOO = "bar"`, `$env:Path = "C:\tools;" + $env:Path`, `conda activate env`). Before
-  a new terminal, agent (TUI or chat), extension action, agent-plugin install, sign-in, agent
-  probe or plugin job starts, the daemon runs the composed prelude in one PowerShell and lays
-  the **environment variables** it leaves over that spawn. Functions, aliases and the prompt
+  a new terminal, agent (TUI or chat), extension action, sign-in, agent probe or plugin job
+  starts, the daemon runs the composed prelude in one PowerShell and lays the **environment
+  variables** it leaves over that spawn. (Agent-plugin installs are not available on Windows
+  yet, [native app](native-app.md); their script runs `/bin/bash`.) Functions, aliases and the prompt
   stay in that PowerShell. `module load` is Linux/HPC only; Settings → Environment says so on
   Windows (`GET /api/v1/environment` answers `"shell": "powershell"` there, `"posix"`
   elsewhere) and shows PowerShell examples.
@@ -61,13 +62,24 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
   PowerShell a module search of several seconds; a `throw` never reaches the second dump, so the
   prelude applies nothing; `exit` leaves only the dot-sourced prelude, so what ran before it
   applies. A failed prelude is logged with its reason and exit code only, never its output, and
-  the spawn starts without it; a hang costs its 30 seconds once, then spawns go on without it for
-  a minute. A capture is reused for 30
-  minutes while the PowerShell, the working directory and the text stand; an edit is another
-  text, and Extensions' re-check runs it afresh. Captured values are secrets: kept in memory,
-  never logged.
-- **Working directory.** A session's prelude runs in the session's directory; a probe's in the
-  home folder.
+  the spawn starts without it; spawns go on without it for a minute after a quick failure, five
+  minutes after a hang (which costs its 30 seconds each try). A plugin job whose prelude failed
+  does not start, as on Unix when the login shell fails. A capture is reused for 30 minutes
+  while the PowerShell, the folder and the text stand; an edit is another text, and Extensions'
+  re-check runs it afresh (plugin jobs' cached environment included). Captured values are
+  secrets: kept in memory, never logged. If the shell cannot be put in a Job Object the prelude
+  is not run at all (nothing could end what it starts).
+- **One run per prelude, shared.** Each prelude and folder has at most one run under way, on a
+  task of its own: every spawn asking meanwhile waits on that one PowerShell, a spawn that is
+  abandoned (a client gone) leaves it to finish and be kept, and preludes for other folders or
+  texts run beside it (up to four PowerShells at once). A hung prelude in one workspace never
+  holds up another's terminals.
+- **Working directory.** A session's prelude runs from its workspace root, not the terminal's
+  own folder: a relative `. .\env.ps1` resolves there, and restoring several terminals of a
+  workspace after a restart costs one run. (On Unix the prelude is sourced by each session's own
+  shell, in that session's starting folder.) A probe's runs from the home folder. Paths reach
+  the capturing shell in its environment, never spliced into its script, so a folder named
+  `O’Brien` needs no quoting.
 
 ## The prelude model
 
@@ -180,3 +192,12 @@ _Captured 2026-07-15 (from the maintainer; drafted from his design-session words
 - **Do not change:** never parse or interpret prelude text — tool-agnosticism is the
   product decision. The host ⊕ workspace ⊕ launch concatenation model and everything else
   are deliberate-today additions, open to improvement.
+
+### Windows PowerShell preludes (capture mode, the `conda` function) — _Intent pending_
+_Shipped with #472. The maintainer's why has not been captured yet — run
+**capture-feature-intent** for this entry._ Derived note, not intent: on Windows this feature
+does what the entry above calls deferred or out of scope. It runs in capture mode (the prelude
+runs once and only its environment variables reach sessions), and it carries one tool-specific
+piece: the lazy `conda` function behind `conda shell.powershell hook`. The prelude text is
+still never parsed. Whether those departures are settled, and why, is the maintainer's call
+and is still to be captured.

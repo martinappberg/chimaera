@@ -446,7 +446,8 @@ const PRELUDE_EXT: &str = if cfg!(windows) { "ps1" } else { "sh" };
 /// (call it once they are all in, before `api::spawn_env_remove`). Unix:
 /// nothing to do — `api::session_env` names the file in `CHIMAERA_PRELUDE`
 /// and the session's own shell sources it. Windows: the prelude runs in
-/// PowerShell from `cwd` (captured once and reused, `powershell`), and what
+/// PowerShell from `cwd`, the workspace root for a session (captured once
+/// and reused, `powershell`), and what
 /// it set joins `env`; the file has done its work and goes. A prelude that
 /// failed adds nothing: the spawn starts without it.
 pub(crate) async fn overlay_prelude(
@@ -463,10 +464,10 @@ pub(crate) async fn overlay_prelude(
         let captured = match powershell::applied(path) {
             Some(env) => Some(env),
             None => {
-                let captured = powershell::captured(path, cwd).await;
-                let path = path.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || remove_prelude_path(&path)).await;
-                captured
+                // The file has done its work once the capture has its text;
+                // it goes even when this spawn is abandoned mid-capture.
+                let _remove = RemoveOnDrop(path.to_path_buf());
+                powershell::captured(path, cwd).await
             }
         };
         if let Some(captured) = captured {
@@ -475,6 +476,24 @@ pub(crate) async fn overlay_prelude(
     }
     #[cfg(unix)]
     let _ = (prelude, cwd, env);
+}
+
+/// A prelude file removed when this is dropped, off the reactor when there
+/// is one.
+#[cfg(windows)]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.0);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(move || remove_prelude_path(&path));
+            }
+            Err(_) => remove_prelude_path(&path),
+        }
+    }
 }
 
 /// Run a probe's prelude file (from the home folder) and keep what it set
@@ -501,6 +520,13 @@ pub(crate) fn applied_prelude(path: &Path) -> Option<Arc<powershell::PreludeEnv>
 #[cfg(windows)]
 pub(crate) fn forget_applied(path: &Path) {
     powershell::unregister(path);
+}
+
+/// Tests: how many probe preludes under `dir` still have what they applied
+/// kept.
+#[cfg(all(test, windows))]
+pub(crate) fn applied_under(dir: &Path) -> usize {
+    powershell::applied_under(dir)
 }
 
 /// The user asked to look again: a Windows prelude runs afresh at the next
@@ -543,6 +569,43 @@ fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf>
             None
         }
     }
+}
+
+/// How long a prelude file sits untouched before the startup sweep takes
+/// it. One serves a spawn or a probe (seconds to minutes); the margin keeps
+/// it off a file another daemon sharing this runtime dir is using.
+const STALE_PRELUDE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The most entries one sweep reads in the preludes folder.
+const PRELUDE_SWEEP_MAX: usize = 10_000;
+
+/// Remove the prelude files (`*.ps1` / `*.sh`, plain files) under
+/// `runtime`'s preludes folder untouched for [`STALE_PRELUDE_AGE`]: what a
+/// crash or kill left there, where on Windows no OS scrub ever comes
+/// (`agents::sweep_runtime_files_at_start` calls it). Returns how many went.
+/// Blocking.
+pub(crate) fn sweep_stale_preludes(runtime: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(runtime.join("preludes")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.take(PRELUDE_SWEEP_MAX).flatten() {
+        let ours = Path::new(&entry.file_name())
+            .extension()
+            .is_some_and(|ext| ext == PRELUDE_EXT);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_PRELUDE_AGE);
+        if ours && meta.is_file() && stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Best-effort removal of a session's prelude file (session teardown).
@@ -759,6 +822,30 @@ pub(crate) async fn patch_environment(State(state): State<Arc<AppState>>, body: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The startup sweep takes prelude files a crash left, once stale, and
+    /// nothing else in the folder.
+    #[test]
+    fn stale_prelude_files_are_swept_and_nothing_else() {
+        let runtime = chimaera_core::test_support::temp_path(format!(
+            "chimaera-prelude-sweep-{}",
+            std::process::id()
+        ));
+        let dir = runtime.join("preludes");
+        std::fs::create_dir_all(dir.join(format!("folder.{PRELUDE_EXT}"))).unwrap();
+        let left = dir.join(format!("s-crashed.{PRELUDE_EXT}"));
+        let other = dir.join("notes.txt");
+        std::fs::write(&left, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let now = std::time::SystemTime::now();
+        assert_eq!(sweep_stale_preludes(&runtime, now), 0, "a fresh file stays");
+        let later = now + STALE_PRELUDE_AGE + std::time::Duration::from_secs(60);
+        assert_eq!(sweep_stale_preludes(&runtime, later), 1);
+        assert!(!left.exists());
+        assert!(other.exists());
+        assert!(dir.join(format!("folder.{PRELUDE_EXT}")).is_dir());
+        assert_eq!(sweep_stale_preludes(&runtime.join("absent"), later), 0);
+    }
 
     #[test]
     fn effective_concatenates_in_scope_order_and_skips_empties() {

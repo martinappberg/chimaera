@@ -346,23 +346,29 @@ impl ProbePrelude {
     pub(crate) async fn write(state: &Arc<AppState>, workspace: Option<&str>) -> Self {
         let state = Arc::clone(state);
         let workspace = workspace.map(str::to_string);
-        let path = tokio::task::spawn_blocking(move || {
-            crate::environment::materialize_probe_prelude(&state, workspace.as_deref())
+        // The guard is made where the file is: if this future is dropped
+        // before the write lands, the finished task's output (the guard) is
+        // dropped with it, and the file goes.
+        let prelude = tokio::task::spawn_blocking(move || {
+            ProbePrelude(crate::environment::materialize_probe_prelude(
+                &state,
+                workspace.as_deref(),
+            ))
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or(ProbePrelude(None));
         // Windows runs it here, once per prelude text (reused after), for
-        // `base_command` to lay over each command.
+        // `base_command` to lay over each command. Dropped mid-run, the
+        // guard forgets what was registered and removes the file.
         #[cfg(windows)]
-        if let Some(path) = &path {
+        if let Some(path) = prelude.path() {
             crate::environment::apply_probe_prelude(path).await;
         }
         // Every probe holds one of these before it builds its command, so
         // this is where the login shell's environment is made ready for
         // `base_command`.
         crate::shell_env::ready().await;
-        ProbePrelude(path)
+        prelude
     }
 
     /// No prelude file: a probe whose environment is reused needs none.
@@ -1417,7 +1423,10 @@ pub(crate) async fn refresh_probes(state: &AppState) {
     crate::shell_env::invalidate();
     // And, on Windows, what the PowerShell prelude sets (it may compute it).
     #[cfg(windows)]
-    crate::environment::forget_captures();
+    {
+        crate::environment::forget_captures();
+        crate::plugins::jobs::forget_envs(state).await;
+    }
     // "Check again" means the agents too: a cached detection miss must not
     // outlive the user's explicit ask.
     crate::launcher::forget_misses(state);

@@ -546,3 +546,48 @@ async fn environment_prelude_answers_from_the_cache_while_the_read_is_stalled() 
         Some("ml fresh")
     );
 }
+
+/// A probe abandoned while its Windows prelude runs (a client gone, a
+/// timeout) leaves nothing behind: no applied values kept in memory, no
+/// `probe-*.ps1` left in the runtime dir.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_probe_dropped_mid_prelude_leaves_nothing_behind() {
+    let data_dir = test_dir("env-probe-dropped");
+    let state = test_state_with_data_dir(0, data_dir.clone());
+    let (status, _) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/environment",
+        Some(serde_json::json!({"host": {"text": "Start-Sleep -Seconds 2\n$env:DROPPED = '1'"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let preludes = state.runtime_dir().join("preludes");
+    let probe_files = || {
+        std::fs::read_dir(&preludes)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("probe-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let write = crate::agent_probe::ProbePrelude::write(&state, None);
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(500), write).await;
+    assert!(
+        dropped.is_err(),
+        "the prelude ran before the probe was dropped"
+    );
+    // The file goes off the reactor, a moment after the drop.
+    for _ in 0..100 {
+        if probe_files() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(probe_files(), 0, "the dropped probe's prelude file stayed");
+    assert_eq!(crate::environment::applied_under(&preludes), 0);
+}

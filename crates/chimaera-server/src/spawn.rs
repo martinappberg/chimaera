@@ -93,7 +93,10 @@ pub(crate) async fn spawn_session(
         startup.as_deref(),
     );
     let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
-    crate::environment::overlay_prelude(prelude.as_deref(), &cwd, &mut env).await;
+    // Windows runs the prelude from the workspace root, not this session's
+    // `cwd` (a restored terminal's last folder): one capture serves every
+    // session of the workspace (`environment::powershell`).
+    crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let mut opts = chimaera_pty::SpawnOpts {
         cwd,

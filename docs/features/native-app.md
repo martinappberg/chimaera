@@ -309,7 +309,8 @@ app-build` (never the root `cargo`).
   `//server/share/`); the folder picker's root lists the drives ("This PC").
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
-  untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
+  untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
+  untouched for an hour. It runs before restore, so a restored session writes any it lacks.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
   PowerShell command), agent-plugin installs from Extensions, `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:

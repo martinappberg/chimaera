@@ -33,9 +33,15 @@
 //! its arguments to the real command. Nothing runs unless the prelude calls
 //! `conda`; the prelude text itself is never read.
 //!
-//! A capture is reused while its inputs stand (the shell, the working
-//! directory, the prelude's text), up to [`KEEP`]; a failed one for
-//! [`FAILED_RETRY`], so a hung prelude costs its budget once, not per spawn.
+//! A capture is reused while its inputs stand (the shell, the folder, the
+//! prelude's text), up to [`KEEP`]; a failed one for [`FAILED_RETRY`], one
+//! that ran out of time for [`TIMEOUT_RETRY`], so a hung prelude costs its
+//! budget once, not per spawn. Each key has at most one run under way, on a
+//! task of its own that every spawn asking meanwhile shares; runs for other
+//! keys go on beside it (up to [`AT_ONCE`] PowerShells). The folder is the
+//! workspace root for sessions (the home folder for probes), not each
+//! terminal's current directory: that is where a relative `. .\env.ps1`
+//! resolves, and restoring ten terminals then costs one run, not ten.
 //!
 //! **Values are the user's secrets** (a prelude may export a token): held in
 //! memory only, never logged; [`PreludeEnv`]'s `Debug` prints counts, a
@@ -44,6 +50,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,8 +68,17 @@ const OUTPUT_CAP: usize = 512 * 1024;
 const KEEP: Duration = Duration::from_secs(30 * 60);
 /// How long a failed capture sends spawns on without the prelude.
 const FAILED_RETRY: Duration = Duration::from_secs(60);
-/// Captures kept (one per prelude text and working directory in use).
+/// The same after a capture that ran out of [`BUDGET`]: a prelude stuck on an
+/// unreachable proxy would otherwise hold each spawn for the whole budget
+/// about once a minute.
+const TIMEOUT_RETRY: Duration = Duration::from_secs(5 * 60);
+/// Captures kept (one per prelude text and folder in use).
 const KEPT_MAX: usize = 16;
+/// Captures under way at once (distinct keys); past it a spawn starts
+/// without its prelude rather than queue an unbounded number of runs.
+const RUNNING_MAX: usize = 16;
+/// PowerShells running at once; further runs wait for one to end.
+const AT_ONCE: usize = 4;
 /// The composed prelude file: four 32 KB scopes and their headers fit.
 const PRELUDE_READ_CAP: u64 = 256 * 1024;
 
@@ -246,44 +262,50 @@ fn markers(nonce: &str) -> [String; 3] {
     ["start", "mid", "end"].map(|m| format!("chimaera-prelude-{nonce}-{m}"))
 }
 
-/// A PowerShell single-quoted literal.
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
+/// The prelude file the capturing shell dot-sources, handed over in its
+/// environment rather than spliced into the script: no path then needs
+/// PowerShell quoting, whose single quote has five spellings (`'` and
+/// U+2018–U+201B), and a name like `O’Brien` can't end a literal early.
+const RUN_VAR: &str = "CHIMAERA_PRELUDE_RUN";
+/// The conda executable the lazy `conda` function calls, handed over the
+/// same way.
+const CONDA_VAR: &str = "CHIMAERA_PRELUDE_CONDA";
 
 /// The script the capturing PowerShell runs: dump, prelude (dot-sourced, its
-/// output discarded), dump. `conda`: the lazy `conda` function's executable.
-fn script(prelude: &Path, conda: Option<&Path>, nonce: &str) -> String {
+/// output discarded), dump. `conda`: offer the lazy `conda` function. The
+/// two hand-over variables leave the environment before the first dump.
+fn script(conda: bool, nonce: &str) -> String {
     let [start, mid, end] = markers(nonce);
-    let mut s = String::from(
+    let mut s = format!(
         "$ErrorActionPreference = 'Continue'\n\
          $ProgressPreference = 'SilentlyContinue'\n\
-         function __chimaera_env {\n\
+         $__chimaera_file = $env:{RUN_VAR}\n\
+         $global:__chimaera_conda = $env:{CONDA_VAR}\n\
+         Remove-Item -Path Env:{RUN_VAR}, Env:{CONDA_VAR} -ErrorAction SilentlyContinue\n\
+         function __chimaera_env {{\n\
          \x20 $b = New-Object System.Text.StringBuilder\n\
-         \x20 foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) {\n\
+         \x20 foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) {{\n\
          \x20   [void]$b.Append($e.Key).Append('=').Append($e.Value).Append([char]0)\n\
-         \x20 }\n\
+         \x20 }}\n\
          \x20 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($b.ToString()))\n\
-         }\n",
+         }}\n",
     );
-    if let Some(conda) = conda {
-        s.push_str(&format!(
-            "function global:conda {{\n\
+    if conda {
+        s.push_str(
+            "function global:conda {\n\
              \x20 Remove-Item -Path Function:\\conda -ErrorAction SilentlyContinue\n\
-             \x20 $__chimaera_hook = & {} shell.powershell hook | Out-String\n\
-             \x20 if ($__chimaera_hook) {{ Invoke-Expression $__chimaera_hook }}\n\
+             \x20 $__chimaera_hook = & $global:__chimaera_conda shell.powershell hook | Out-String\n\
+             \x20 if ($__chimaera_hook) { Invoke-Expression $__chimaera_hook }\n\
              \x20 conda @args\n\
-             }}\n",
-            quoted(&conda.to_string_lossy())
-        ));
+             }\n",
+        );
     }
     s.push_str(&format!(
         "$__chimaera_before = __chimaera_env\n\
-         $null = . {}\n\
+         $null = . $__chimaera_file\n\
          [Console]::Out.Write(\"`n{start}`n\" + $__chimaera_before + \"`n{mid}`n\" + (__chimaera_env) + \"`n{end}`n\")\n\
          [Console]::Out.Flush()\n\
          exit 0\n",
-        quoted(&prelude.to_string_lossy())
     ));
     s
 }
@@ -335,6 +357,11 @@ fn parse(bytes: &[u8], nonce: &str) -> Option<PreludeEnv> {
 #[derive(Debug)]
 enum Failure {
     Start(std::io::ErrorKind),
+    /// The shell could not be put in a Job Object, so nothing would end a
+    /// process the prelude starts: it is ended at once instead.
+    Uncontained(std::io::ErrorKind),
+    /// The run's own copy of the prelude file could not be written.
+    Write(std::io::ErrorKind),
     Timeout,
     TooLarge,
     /// The prelude threw (or the shell exited) before the second dump.
@@ -345,6 +372,10 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Start(kind) => write!(f, "PowerShell did not start ({kind})"),
+            Self::Uncontained(kind) => {
+                write!(f, "its process tree could not be contained ({kind})")
+            }
+            Self::Write(kind) => write!(f, "its file could not be written ({kind})"),
             Self::Timeout => write!(f, "it ran past {} seconds", BUDGET.as_secs()),
             Self::TooLarge => write!(f, "it printed more than {OUTPUT_CAP} bytes"),
             Self::Stopped(Some(code)) => write!(f, "it stopped early (exit code {code})"),
@@ -397,7 +428,7 @@ fn capture_blocking(
         "Bypass",
         "-EncodedCommand",
     ])
-    .arg(encoded(&script(prelude, conda, &nonce)))
+    .arg(encoded(&script(conda.is_some(), &nonce)))
     .current_dir(cwd)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
@@ -408,12 +439,25 @@ fn capture_blocking(
     for name in crate::api::spawn_env_remove(&[]) {
         cmd.env_remove(name);
     }
+    cmd.env(RUN_VAR, prelude);
+    match conda {
+        Some(conda) => cmd.env(CONDA_VAR, conda),
+        None => cmd.env_remove(CONDA_VAR),
+    };
     let mut child = cmd.spawn().map_err(|e| Failure::Start(e.kind()))?;
-    let tree = chimaera_core::proc::ProcessTree::adopt(child.id()).ok();
-    let Some(stdout) = child.stdout.take() else {
-        if let Some(tree) = &tree {
-            tree.kill();
+    // Without the job, ending the shell at the deadline would leave a
+    // process the prelude started holding stdout open, and the reader
+    // thread blocked on it for good: such a prelude is not run at all.
+    let tree = match chimaera_core::proc::ProcessTree::adopt(child.id()) {
+        Ok(tree) => tree,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Failure::Uncontained(err.kind()));
         }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        tree.kill();
         let _ = child.kill();
         let _ = child.wait();
         return Err(Failure::Stopped(None));
@@ -444,9 +488,7 @@ fn capture_blocking(
     // started on purpose outlives a shell that exits by itself, as one an
     // rc starts outlives that shell on Unix.
     if found.is_err() || wait_briefly(&mut child).is_none() {
-        if let Some(tree) = &tree {
-            tree.kill();
-        }
+        tree.kill();
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -496,38 +538,83 @@ fn key(shell: &str, cwd: &Path, text: &str) -> Key {
     hash.finalize().into()
 }
 
-struct Kept {
-    at: Instant,
-    /// None: the capture failed.
-    env: Option<Arc<PreludeEnv>>,
+/// How a capture ended, as kept for the spawns after it.
+#[derive(Clone)]
+enum Outcome {
+    Env(Arc<PreludeEnv>),
+    /// Quick to find out again: it threw, printed too much, did not start.
+    Failed,
+    /// It used its whole budget, which every spawn waiting on a retry would
+    /// pay again: retried less often.
+    TimedOut,
 }
 
-#[derive(Default)]
+impl Outcome {
+    fn env(&self) -> Option<Arc<PreludeEnv>> {
+        match self {
+            Self::Env(env) => Some(Arc::clone(env)),
+            Self::Failed | Self::TimedOut => None,
+        }
+    }
+
+    /// How long it serves.
+    fn keep(&self) -> Duration {
+        match self {
+            Self::Env(_) => KEEP,
+            Self::Failed => FAILED_RETRY,
+            Self::TimedOut => TIMEOUT_RETRY,
+        }
+    }
+}
+
+struct Kept {
+    at: Instant,
+    outcome: Outcome,
+}
+
+/// A capture under way: its waiters see `Some` when it ends.
+type Running = tokio::sync::watch::Receiver<Option<Option<Arc<PreludeEnv>>>>;
+
 struct Captures {
     kept: Mutex<HashMap<Key, Kept>>,
-    /// One capture at a time: spawns racing on the same prelude share it.
-    capturing: tokio::sync::Mutex<()>,
+    /// One capture per key at a time, each owned by its own task: unrelated
+    /// preludes never wait on each other, spawns racing on one prelude share
+    /// its PowerShell, and a caller that goes away (a client disconnect)
+    /// leaves the run to finish and be kept rather than start a second.
+    running: Mutex<HashMap<Key, Running>>,
+    /// PowerShells running at once, across keys (each is tens of MB).
+    at_once: Arc<tokio::sync::Semaphore>,
+    /// Bumped by [`forget`]: a capture that began before the re-check still
+    /// answers its waiters, but is not kept.
+    generation: AtomicU64,
     /// A probe's prelude file → what it applied (`agent_probe::ProbePrelude`
     /// holds the entry for its own life), for command builders that get only
     /// the file's path and can't await.
     applied: Mutex<HashMap<PathBuf, Arc<PreludeEnv>>>,
 }
 
+impl Default for Captures {
+    fn default() -> Self {
+        Captures {
+            kept: Mutex::default(),
+            running: Mutex::default(),
+            at_once: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
+            generation: AtomicU64::new(0),
+            applied: Mutex::default(),
+        }
+    }
+}
+
 impl Captures {
     fn lookup(&self, key: &Key) -> Option<Option<Arc<PreludeEnv>>> {
         let kept = crate::lock(&self.kept);
         let kept = kept.get(key)?;
-        let limit = if kept.env.is_some() {
-            KEEP
-        } else {
-            FAILED_RETRY
-        };
-        (kept.at.elapsed() < limit).then(|| kept.env.clone())
+        (kept.at.elapsed() < kept.outcome.keep()).then(|| kept.outcome.env())
     }
 
-    fn store(&self, key: Key, env: Option<Arc<PreludeEnv>>) {
+    fn store(&self, key: Key, outcome: Outcome) {
         let mut kept = crate::lock(&self.kept);
-        kept.retain(|_, k| k.at.elapsed() < KEEP);
+        kept.retain(|_, k| k.at.elapsed() < k.outcome.keep());
         while kept.len() >= KEPT_MAX && !kept.contains_key(&key) {
             let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.at).map(|(k, _)| *k) else {
                 break;
@@ -538,18 +625,105 @@ impl Captures {
             key,
             Kept {
                 at: Instant::now(),
-                env,
+                outcome,
             },
         );
     }
+
+    /// What `run`, the capture for `key`, leaves: kept from before, the one
+    /// under way joined, or a new one started on its own task. Lock order:
+    /// `running`, then `kept`; [`Captures::finish`] takes them one at a time.
+    async fn get<F>(self: &Arc<Self>, key: Key, run: F) -> Option<Arc<PreludeEnv>>
+    where
+        F: FnOnce() -> Result<PreludeEnv, Failure> + Send + 'static,
+    {
+        if let Some(hit) = self.lookup(&key) {
+            return hit;
+        }
+        let mut waiter = {
+            let mut running = crate::lock(&self.running);
+            // A run may have ended between the look and the lock.
+            if let Some(hit) = self.lookup(&key) {
+                return hit;
+            }
+            match running.get(&key) {
+                // A run whose task is gone (it panicked) is replaced.
+                Some(waiter) if waiter.has_changed().is_ok() => waiter.clone(),
+                _ if running.len() >= RUNNING_MAX && !running.contains_key(&key) => {
+                    tracing::warn!(
+                        "too many environment preludes are being captured at once; \
+                         this session starts without its prelude"
+                    );
+                    return None;
+                }
+                _ => {
+                    let (tx, waiter) = tokio::sync::watch::channel(None);
+                    running.insert(key, waiter.clone());
+                    tokio::spawn(Arc::clone(self).finish(key, run, tx));
+                    waiter
+                }
+            }
+        };
+        let ended = waiter.wait_for(Option::is_some).await.ok()?.clone();
+        ended.flatten()
+    }
+
+    /// One run for `key`, on its own task: run, keep, tell the waiters.
+    async fn finish<F>(
+        self: Arc<Self>,
+        key: Key,
+        run: F,
+        tx: tokio::sync::watch::Sender<Option<Option<Arc<PreludeEnv>>>>,
+    ) where
+        F: FnOnce() -> Result<PreludeEnv, Failure> + Send + 'static,
+    {
+        let generation = self.generation.load(Ordering::Acquire);
+        let started = Instant::now();
+        let result = match Arc::clone(&self.at_once).acquire_owned().await {
+            Ok(permit) => tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                run()
+            })
+            .await
+            .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        let outcome = match result {
+            Ok(Ok(env)) => {
+                tracing::debug!(
+                    ms = started.elapsed().as_millis() as u64,
+                    "environment prelude captured"
+                );
+                Outcome::Env(Arc::new(env))
+            }
+            Ok(Err(reason)) => {
+                tracing::warn!(%reason, "the environment prelude did not apply; sessions start without it");
+                if matches!(reason, Failure::Timeout) {
+                    Outcome::TimedOut
+                } else {
+                    Outcome::Failed
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "the environment prelude capture did not finish");
+                Outcome::Failed
+            }
+        };
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.store(key, outcome.clone());
+        }
+        crate::lock(&self.running).remove(&key);
+        tx.send_replace(Some(outcome.env()));
+    }
 }
 
-static CAPTURES: LazyLock<Captures> = LazyLock::new(Captures::default);
+static CAPTURES: LazyLock<Arc<Captures>> = LazyLock::new(Arc::default);
 
 /// The environment the prelude in `prelude` leaves when run from `cwd`:
-/// reused while it stands, else captured now (bounded; one at a time). None
-/// when the file is gone or the capture failed — the spawn then starts
-/// without the prelude, as a failed prelude file write does on Unix.
+/// reused while it stands, else captured (bounded; one run per prelude and
+/// folder, shared by every spawn that asks meanwhile). None when the file is
+/// gone or the capture failed — the spawn then starts without the prelude,
+/// as a failed prelude file write does on Unix.
 #[cfg(windows)]
 pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEnv>> {
     let path = prelude.to_path_buf();
@@ -559,48 +733,31 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
             .ok()
             .flatten()?;
     let key = key(&shell, cwd, &text);
-    if let Some(hit) = CAPTURES.lookup(&key) {
-        return hit;
-    }
-    let _one = CAPTURES.capturing.lock().await;
-    if let Some(hit) = CAPTURES.lookup(&key) {
-        return hit;
-    }
-    let started = Instant::now();
-    let (prelude, cwd) = (prelude.to_path_buf(), cwd.to_path_buf());
-    let result = tokio::task::spawn_blocking(move || {
-        let conda = find_conda(
-            std::env::var_os("CONDA_EXE"),
-            std::env::var_os("PATH").as_deref(),
-            &conda_roots(),
-        );
-        capture_blocking(&shell, &prelude, &cwd, conda.as_deref(), BUDGET)
-    })
-    .await;
-    let env = match result {
-        Ok(Ok(env)) => {
-            tracing::debug!(
-                ms = started.elapsed().as_millis() as u64,
-                "environment prelude captured"
+    let dir = prelude.parent()?.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    CAPTURES
+        .get(key, move || {
+            // A copy of its own: the caller's file goes when the caller is
+            // done with it, which may be before this run ends (a caller that
+            // went away, or one that joined another caller's run).
+            let copy = dir.join(format!("capture-{}.ps1", chimaera_core::generate_token()));
+            std::fs::write(&copy, &text).map_err(|e| Failure::Write(e.kind()))?;
+            let conda = find_conda(
+                std::env::var_os("CONDA_EXE"),
+                std::env::var_os("PATH").as_deref(),
+                &conda_roots(),
             );
-            Some(Arc::new(env))
-        }
-        Ok(Err(reason)) => {
-            tracing::warn!(%reason, "the environment prelude did not apply; sessions start without it");
-            None
-        }
-        Err(err) => {
-            tracing::warn!(%err, "the environment prelude capture did not finish");
-            None
-        }
-    };
-    CAPTURES.store(key, env.clone());
-    env
+            let found = capture_blocking(&shell, &copy, &cwd, conda.as_deref(), BUDGET);
+            super::remove_prelude_path(&copy);
+            found
+        })
+        .await
 }
 
 /// The user asked to look again (Extensions' re-check): the next spawn runs
 /// the prelude afresh — it may compute values.
 pub(crate) fn forget() {
+    CAPTURES.generation.fetch_add(1, Ordering::AcqRel);
     crate::lock(&CAPTURES.kept).clear();
 }
 
@@ -614,6 +771,15 @@ pub(crate) fn unregister(path: &Path) {
 
 pub(crate) fn applied(path: &Path) -> Option<Arc<PreludeEnv>> {
     crate::lock(&CAPTURES.applied).get(path).cloned()
+}
+
+/// Tests: how many applied entries are for files under `dir`.
+#[cfg(all(test, windows))]
+pub(crate) fn applied_under(dir: &Path) -> usize {
+    crate::lock(&CAPTURES.applied)
+        .keys()
+        .filter(|p| p.starts_with(dir))
+        .count()
 }
 
 #[cfg(test)]
@@ -718,24 +884,180 @@ mod tests {
     }
 
     #[test]
-    fn the_script_quotes_paths_and_offers_conda_only_when_found() {
-        let without = script(Path::new(r"C:\Users\O'Brien\p.ps1"), None, "n");
-        assert!(without.contains(r"$null = . 'C:\Users\O''Brien\p.ps1'"));
+    fn the_script_carries_no_path_and_offers_conda_only_when_found() {
+        let without = script(false, "n");
+        // Paths arrive in the environment, so none needs quoting.
+        assert!(without.contains(&format!("$__chimaera_file = $env:{RUN_VAR}")));
+        assert!(without.contains("$null = . $__chimaera_file"));
         assert!(!without.contains("function global:conda"));
-        let with = script(
-            Path::new(r"C:\p.ps1"),
-            Some(Path::new(r"C:\mini'conda\Scripts\conda.exe")),
-            "n",
-        );
-        assert!(with.contains(r"& 'C:\mini''conda\Scripts\conda.exe' shell.powershell hook"));
-        // The function stands ready before the first dump, so it is never
-        // mistaken for something the prelude set.
-        assert!(with.find("function global:conda") < with.find("$__chimaera_before"));
+        let with = script(true, "n");
+        assert!(with.contains("& $global:__chimaera_conda shell.powershell hook"));
+        // The hand-over variables leave before the first dump, and the
+        // function stands ready before it, so neither is mistaken for
+        // something the prelude set.
+        let before = with.find("$__chimaera_before = ").unwrap();
+        assert!(with.find("Remove-Item -Path Env:").unwrap() < before);
+        assert!(with.find("function global:conda").unwrap() < before);
         // UTF-16LE, as -EncodedCommand reads it.
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded("é"))
             .unwrap();
         assert_eq!(decoded, vec![0xE9, 0x00]);
+    }
+
+    fn one_var(value: &str) -> PreludeEnv {
+        PreludeEnv {
+            vars: pairs(&[("V", value)]),
+            path: None,
+        }
+    }
+
+    /// Wait (up to 10 s) until `count` reaches `n`; whether it did.
+    fn wait_count(count: &(Mutex<usize>, std::sync::Condvar), n: usize) -> bool {
+        let (lock, cv) = count;
+        let guard = crate::lock(lock);
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(10), |c| *c < n)
+            .unwrap();
+        *guard >= n
+    }
+
+    fn bump(count: &(Mutex<usize>, std::sync::Condvar)) {
+        *crate::lock(&count.0) += 1;
+        count.1.notify_all();
+    }
+
+    /// Two preludes (two keys) run side by side: each run waits until both
+    /// have started, which only happens if neither waits on the other.
+    #[tokio::test]
+    async fn captures_of_different_preludes_run_side_by_side() {
+        let captures = Arc::new(Captures::default());
+        let started = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let run = |v: &'static str| {
+            let started = Arc::clone(&started);
+            move || {
+                bump(&started);
+                if wait_count(&started, 2) {
+                    Ok(one_var(v))
+                } else {
+                    Err(Failure::Timeout)
+                }
+            }
+        };
+        let (a, b) = tokio::join!(
+            captures.get([1; 32], run("a")),
+            captures.get([2; 32], run("b")),
+        );
+        assert_eq!(a.expect("a ran beside b").vars, pairs(&[("V", "a")]));
+        assert_eq!(b.expect("b ran beside a").vars, pairs(&[("V", "b")]));
+    }
+
+    /// Spawns racing on one prelude share one run; the next is answered
+    /// from what it kept.
+    #[tokio::test]
+    async fn spawns_asking_for_one_prelude_share_its_run() {
+        let captures = Arc::new(Captures::default());
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run = || {
+            let runs = Arc::clone(&runs);
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(one_var("x"))
+            }
+        };
+        let (a, b, c) = tokio::join!(
+            captures.get([3; 32], run()),
+            captures.get([3; 32], run()),
+            captures.get([3; 32], run()),
+        );
+        assert!(a.is_some() && b.is_some() && c.is_some());
+        assert!(captures.get([3; 32], run()).await.is_some());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A caller that goes away mid-run (a client disconnect) leaves the run
+    /// to finish and be kept: no second PowerShell for the same prelude.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_leaves_the_run_to_finish() {
+        let captures = Arc::new(Captures::default());
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let run = || {
+            let (runs, started, release) = (
+                Arc::clone(&runs),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                bump(&started);
+                wait_count(&release, 1);
+                Ok(one_var("kept"))
+            }
+        };
+        let caller = tokio::spawn({
+            let captures = Arc::clone(&captures);
+            let run = run();
+            async move { captures.get([4; 32], run).await }
+        });
+        let probe = Arc::clone(&started);
+        assert!(tokio::task::spawn_blocking(move || wait_count(&probe, 1))
+            .await
+            .unwrap());
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // Asked again while it still runs: joined, not started anew.
+        let again = tokio::spawn({
+            let captures = Arc::clone(&captures);
+            let run = run();
+            async move { captures.get([4; 32], run).await }
+        });
+        bump(&release);
+        let env = again.await.unwrap().expect("the first run's result");
+        assert_eq!(env.vars, pairs(&[("V", "kept")]));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A prelude that ran out of time is tried again only after
+    /// [`TIMEOUT_RETRY`], one that failed fast after [`FAILED_RETRY`].
+    #[test]
+    fn a_timed_out_capture_waits_longer_before_a_retry() {
+        assert!(TIMEOUT_RETRY >= 4 * FAILED_RETRY);
+        let captures = Captures::default();
+        let Some(two_minutes_ago) = Instant::now().checked_sub(Duration::from_secs(120)) else {
+            return;
+        };
+        for (key, outcome) in [([5; 32], Outcome::Failed), ([6; 32], Outcome::TimedOut)] {
+            crate::lock(&captures.kept).insert(
+                key,
+                Kept {
+                    at: two_minutes_ago,
+                    outcome,
+                },
+            );
+        }
+        assert!(
+            captures.lookup(&[5; 32]).is_none(),
+            "a fast failure retries"
+        );
+        assert!(
+            matches!(captures.lookup(&[6; 32]), Some(None)),
+            "a timeout is still waited out"
+        );
+    }
+
+    /// A run that ran out of time is kept as one (and so waited out longer).
+    #[tokio::test]
+    async fn a_timeout_is_kept_as_one() {
+        let captures = Arc::new(Captures::default());
+        assert!(captures
+            .get([7; 32], || Err(Failure::Timeout))
+            .await
+            .is_none());
+        let kept = crate::lock(&captures.kept);
+        assert!(matches!(kept[&[7; 32]].outcome, Outcome::TimedOut));
     }
 
     #[test]
@@ -801,14 +1123,20 @@ mod tests {
         path
     }
 
+    /// Every character PowerShell takes for a single quote: `'` and
+    /// U+2018–U+201B. A folder named with them must not end a literal.
+    #[cfg(windows)]
+    const QUOTES: &str = "'\u{2018}\u{2019}\u{201A}\u{201B}";
+
     /// The real thing, in Windows PowerShell: a prelude's variable and PATH
     /// entry come back, its output and errors don't stop it, and what
-    /// PowerShell sets for itself stays out.
+    /// PowerShell sets for itself stays out. Its folder's name holds every
+    /// single-quote character.
     #[cfg(windows)]
     #[test]
     fn a_prelude_runs_and_leaves_its_environment() {
         let dir = chimaera_core::test_support::temp_path(format!(
-            "chimaera-prelude-capture-{}",
+            "chimaera-prelude-capture-O{QUOTES}Brien-{}",
             std::process::id()
         ));
         let prelude = prelude_file(
@@ -861,7 +1189,7 @@ mod tests {
     #[test]
     fn conda_activate_goes_through_the_powershell_hook() {
         let dir = chimaera_core::test_support::temp_path(format!(
-            "chimaera-prelude-conda-{}",
+            "chimaera-prelude-conda-{QUOTES}-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
