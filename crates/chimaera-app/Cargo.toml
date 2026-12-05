@@ -102,9 +102,13 @@ notify-rust = "4.18"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
 # Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
 # owns, made from the window's own environment, its events and its DevTools
-# protocol. Must stay the webview2-com (and the `windows` it is built on) that
-# tauri and wry link: the controller and environment cross between them.
+# protocol. And the paths of the files a page posts to the shell at a drop
+# (`shell/webview_drop.rs`): WebView2's web-message event and its
+# `ICoreWebView2File`. Must stay the webview2-com (and the `windows` and
+# windows-core it is built on) that tauri and wry link: the controller and
+# environment cross between them, and nothing new enters the build.
 webview2-com = "0.39"
+windows-core = "0.62"
 # The clip-box child window a pane view sits in, the window subclass that
 # follows moves and DPI changes, and the types webview2-com's API takes.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
