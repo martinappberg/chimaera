@@ -138,13 +138,16 @@ app-build` (never the root `cargo`).
   as an outer position and inner size in logical pixels. A logical position alone names no monitor
   where monitors differ in scale (tao reads it at the first scale whose monitor contains the result,
   so a window on a 150% secondary could reopen on a 100% primary), so Windows also saves the outer
-  position in physical pixels (`physical_x`/`physical_y`) and moves a reopened window there; macOS,
+  position in physical pixels (`physical_x`/`physical_y`) and moves a reopened window there when that
+  frame would touch a present monitor (else the system's placement stands); macOS,
   Linux and older builds use the logical fields. On Windows a maximized window is saved as
   `maximized` with its frame from before and the work-area origin of the monitor it is maximized on
   (`maximized_on`: Win+Shift+Arrow moves it without changing that frame), and a minimized one's
   off-screen frame is never saved. Every window Windows opens is fitted onto one monitor's work area,
   the taskbar excluded, before it is maximized again (`shell::track_geometry`,
-  `restore::place_on_screen`, `windows::fit_to_work_area`): a window maximized on a monitor that is
+  `restore::place_on_screen`, `windows::fit_to_work_area`, `windows::settle_after_move`): the window
+  moves first and is sized from where it landed, since a monitor of another scale rescales it, so it
+  keeps its size across scales and only ever shrinks to fit; a window maximized on a monitor that is
   still there goes back to it, a frame from a monitor that is gone lands on the primary one, one from
   a larger monitor shrinks, a window stretched across two monitors comes back on the one it overlaps
   most, and the first window fits a small screen. macOS and Linux save every frame as before: their

@@ -318,7 +318,6 @@ pub(super) fn open_shell_window(
         // AND tunneled-remote windows by construction (a bare local path means
         // nothing on a remote host). Disabling it hands HTML5 dnd back to the UI.
         .disable_drag_drop_handler()
-        .inner_size(1280.0, 840.0)
         .min_inner_size(680.0, 440.0);
     // The workbench already carries its workspace identity in the rail and
     // pane tabs, so a separate title row only repeats context and steals
@@ -391,12 +390,20 @@ pub(super) fn open_shell_window(
 /// In order:
 /// - the saved physical position, when tao's reading of the logical one
 ///   landed elsewhere (it converts at the first scale whose monitor contains
-///   the result, so on mixed scales it can pick the wrong monitor);
+///   the result, so on mixed scales it can pick the wrong monitor) and the
+///   frame there would touch a present monitor (`on_a_work_area`); else
+///   tao's placement stands and the fit handles it;
 /// - `inner_size` (logical) again: the window is created before the app
 ///   menu is attached, so the menu bar took its height out of the size, and
 ///   a saved window came back one menu bar shorter at every launch;
 /// - the fit, onto the monitor a maximized window was last on when that
-///   monitor is still there (`restore_areas`).
+///   monitor is still there (`restore_areas`): move to the fitted position,
+///   measure again, and size only from that second measure
+///   (`settle_after_move`), since a move onto a monitor of another scale
+///   rescales the window in between.
+///
+/// These moves happen on a visible window for now: when a new window is
+/// shown is another change's.
 ///
 /// The placed frame and state go to the registry here, not through the
 /// Moved/Resized handler: the windows launch restore opens during setup get
@@ -409,48 +416,72 @@ fn place_on_screen(
     record: &WindowRecord,
     inner_size: (f64, f64),
 ) {
-    use crate::windows::{fit_to_work_area, restore_areas};
-    // A move onto a monitor of another scale changes the title and menu
-    // bars and the invisible borders with it, so each pass measures again
-    // after its move before sizing; one more pass corrects what the rescale
-    // shifted. Bounded: a pass that finds the frame fitted stops.
-    const FIT_PASSES: usize = 3;
-    if let (Some(x), Some(y)) = (record.physical_x, record.physical_y) {
-        if window
-            .outer_position()
-            .is_ok_and(|pos| (pos.x, pos.y) != (x, y))
-        {
+    use crate::windows::{fit_to_work_area, on_a_work_area, restore_areas, settle_after_move};
+    // Bounded: a pass that finds the frame fitted stops, and the second
+    // only re-checks the first.
+    const FIT_PASSES: usize = 2;
+    let all_areas = work_areas(window);
+    let tao_placed = window.outer_position().ok();
+    // Whether the window moved since it was last measured: a failed
+    // measure after a move must not leave it wherever that move put it.
+    let mut unmeasured_move = false;
+    if let (Some(x), Some(y), Some(now)) = (record.physical_x, record.physical_y, measure(window)) {
+        let at = crate::windows::ScreenRect {
+            x: x + (now.visible.x - now.outer.x),
+            y: y + (now.visible.y - now.outer.y),
+            ..now.visible
+        };
+        if (now.outer.x, now.outer.y) != (x, y) && on_a_work_area(at, &all_areas) {
             let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+            unmeasured_move = true;
         }
     }
     // After the move: a logical size converts at the monitor it is now on.
     let _ = window.set_size(tauri::LogicalSize::new(inner_size.0, inner_size.1));
     let areas = restore_areas(
-        &work_areas(window),
+        &all_areas,
         record.maximized.then_some(record.maximized_on).flatten(),
     );
     for _ in 0..FIT_PASSES {
-        let Some(placed) = measure(window) else {
+        let Some(before) = measure(window) else {
+            if unmeasured_move {
+                put_somewhere_visible(window, &all_areas, tao_placed);
+            }
             break;
         };
-        let Some(fit) = fit_to_work_area(placed.visible, &areas) else {
+        let Some(fit) = fit_to_work_area(before.visible, &areas) else {
             break;
         };
+        // Position only: `fit`'s size is in the pixels of the monitor the
+        // window is leaving.
         let _ = window.set_position(tauri::PhysicalPosition::new(
-            fit.x - (placed.visible.x - placed.outer.x),
-            fit.y - (placed.visible.y - placed.outer.y),
+            fit.x - (before.visible.x - before.outer.x),
+            fit.y - (before.visible.y - before.outer.y),
         ));
-        let Some(moved) = measure(window) else {
+        let Some(after) = measure(window) else {
+            put_somewhere_visible(window, &all_areas, tao_placed);
+            break;
+        };
+        let Some(settled) = settle_after_move(before.visible, after.visible, &areas) else {
             break;
         };
         // Only the visible frame's size changes: the bars and borders keep
-        // theirs, as measured on the monitor the window is now on.
-        let width = moved.inner_width + fit.width - moved.visible.width;
-        let height = moved.inner_height + fit.height - moved.visible.height;
-        let _ = window.set_size(tauri::PhysicalSize::new(
-            u32::try_from(width.max(1)).unwrap_or(1),
-            u32::try_from(height.max(1)).unwrap_or(1),
+        // theirs, as measured on the monitor the window is now on. Shrink
+        // first, in place: the position is already on the area, so that
+        // only pulls the frame in, and the move after it stays on the area.
+        if (settled.width, settled.height) != (after.visible.width, after.visible.height) {
+            let width = after.inner_width + settled.width - after.visible.width;
+            let height = after.inner_height + settled.height - after.visible.height;
+            let _ = window.set_size(tauri::PhysicalSize::new(
+                u32::try_from(width.max(1)).unwrap_or(1),
+                u32::try_from(height.max(1)).unwrap_or(1),
+            ));
+        }
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            settled.x - (after.visible.x - after.outer.x),
+            settled.y - (after.visible.y - after.outer.y),
         ));
+        unmeasured_move = true;
     }
     // Read back before maximizing: these getters queue behind the moves
     // above (off the main thread too), so this is the normal frame placed.
@@ -480,6 +511,24 @@ fn place_on_screen(
     }
     if record.maximized {
         let _ = window.maximize();
+    }
+}
+
+/// A window that moved and then could not be measured goes where it is
+/// certainly seen: the primary monitor's work-area origin, else where tao
+/// put it.
+#[cfg(windows)]
+fn put_somewhere_visible(
+    window: &tauri::WebviewWindow,
+    areas: &[crate::windows::ScreenRect],
+    tao_placed: Option<tauri::PhysicalPosition<i32>>,
+) {
+    let target = areas
+        .first()
+        .map(|primary| tauri::PhysicalPosition::new(primary.x, primary.y))
+        .or(tao_placed);
+    if let Some(target) = target {
+        let _ = window.set_position(target);
     }
 }
 

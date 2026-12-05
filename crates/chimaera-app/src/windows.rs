@@ -9,8 +9,10 @@
 //! not a lookalike. Closing a window removes its record (macOS convention:
 //! a deliberately closed window stays closed); quitting keeps them all.
 //!
-//! Geometry is stored in logical pixels so a restore lands correctly on
-//! monitors with different scale factors.
+//! Geometry is stored in logical pixels, which give a window its size on any
+//! monitor, but a logical position names no monitor where monitors differ in
+//! scale; Windows also stores the physical position (`physical_x`), which
+//! the restore prefers.
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -311,19 +313,66 @@ pub fn fit_to_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<Scree
     if areas.iter().any(|area| area.contains(&frame)) {
         return None;
     }
-    let area = areas
+    target_area(frame, areas).map(|area| clamp_into(frame, area))
+}
+
+/// The second half of a fit, after the window moved where
+/// `fit_to_work_area(before, areas)` said: where it must go to lie wholly on
+/// that same area, judged by `after`, its frame as it stands after the move,
+/// or `None` when it already does.
+///
+/// `before` and the fit are in the pixels of the monitor the window was on.
+/// A move onto a monitor of another scale makes Windows rescale the window
+/// (WM_DPICHANGED), so `after` is in the new monitor's pixels and keeps the
+/// window's logical size; sizing to the fit's numbers would shrink it on a
+/// larger scale and grow it on a smaller one. So the size comes from `after`
+/// alone and is only ever reduced, to fit the area it is on now.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn settle_after_move(
+    before: ScreenRect,
+    after: ScreenRect,
+    areas: &[ScreenRect],
+) -> Option<ScreenRect> {
+    let area = target_area(before, areas)?;
+    (!area.contains(&after)).then(|| clamp_into(after, area))
+}
+
+/// Whether any of `frame` lies on one of `areas`: by the fit's own rule a
+/// frame touching an area is fitted onto it, so a saved position there is
+/// worth restoring. One on no area would put the window off every screen.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn on_a_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> bool {
+    areas.iter().any(|area| area.overlap(&frame) > 0)
+}
+
+/// The area `fit_to_work_area` puts `frame` on: one that holds it whole,
+/// else the one it overlaps most, else the first.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn target_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<&ScreenRect> {
+    areas
         .iter()
-        .filter(|area| area.overlap(&frame) > 0)
-        .max_by_key(|area| area.overlap(&frame))
-        .or_else(|| areas.first())?;
+        .find(|area| area.contains(&frame))
+        .or_else(|| {
+            areas
+                .iter()
+                .filter(|area| area.overlap(&frame) > 0)
+                .max_by_key(|area| area.overlap(&frame))
+        })
+        .or_else(|| areas.first())
+}
+
+/// `frame` shrunk to `area` where it is larger, then moved the least that
+/// puts it wholly on it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clamp_into(frame: ScreenRect, area: &ScreenRect) -> ScreenRect {
     let width = frame.width.min(area.width);
     let height = frame.height.min(area.height);
-    Some(ScreenRect {
+    ScreenRect {
         x: frame.x.clamp(area.x, area.x + area.width - width),
         y: frame.y.clamp(area.y, area.y + area.height - height),
         width,
         height,
-    })
+    }
 }
 
 /// The work areas a restored window may land on, the primary monitor's
@@ -544,6 +593,69 @@ mod tests {
             fit_to_work_area(rect(1800, 100, 1000, 800), &areas),
             Some(rect(1920, 100, 1000, 800))
         );
+    }
+
+    #[test]
+    fn a_window_moved_onto_a_larger_scale_keeps_the_size_windows_gave_it() {
+        // Normal frame 1000x700 on a 100% primary, maximized on a 150%
+        // right-hand 4K monitor: the fit moves it there in the primary's
+        // pixels, and Windows rescales it to 1500x1050 on arrival.
+        let right = rect(1920, 0, 3840, 2100);
+        let areas = restore_areas(&[rect(0, 0, 1920, 1040), right], Some((1920, 0)));
+        let before = rect(200, 100, 1000, 700);
+        let fit = fit_to_work_area(before, &areas).unwrap();
+        assert_eq!(fit, rect(1920, 100, 1000, 700));
+        let after = rect(1920, 100, 1500, 1050);
+        assert_eq!(
+            settle_after_move(before, after, &areas),
+            None,
+            "not back to 1000 px"
+        );
+        // Rescaled past that monitor's edge: moved back on, and shrunk
+        // only as far as that monitor's own work area.
+        let small_right = rect(1920, 0, 1920, 1040);
+        let before = rect(200, 100, 1500, 900);
+        let after = rect(1920, 100, 2250, 1350);
+        assert_eq!(
+            settle_after_move(before, after, &[small_right]),
+            Some(small_right)
+        );
+    }
+
+    #[test]
+    fn a_window_moved_onto_a_smaller_scale_never_grows_back() {
+        // Saved 1500x1050 on a 150% monitor that is gone; it lands on the
+        // 100% primary and Windows rescales it to 1000x700.
+        let primary = rect(0, 0, 1920, 1040);
+        let areas = [primary, rect(-3840, 0, 3840, 2100)];
+        let before = rect(6000, 200, 1500, 1050);
+        let fit = fit_to_work_area(before, &areas).unwrap();
+        assert_eq!(fit, rect(420, 0, 1500, 1040));
+        let after = rect(420, 0, 1000, 693);
+        assert_eq!(
+            settle_after_move(before, after, &areas),
+            None,
+            "stays 1000 px"
+        );
+        // Same scale: the move alone fitted it.
+        assert_eq!(settle_after_move(before, fit, &areas), None);
+    }
+
+    #[test]
+    fn a_saved_position_counts_only_on_a_present_work_area() {
+        let areas = [rect(0, 0, 1920, 1040), rect(-2560, 0, 2560, 1400)];
+        assert!(on_a_work_area(rect(100, 100, 1000, 700), &areas));
+        assert!(on_a_work_area(rect(-2000, 900, 1000, 700), &areas));
+        assert!(
+            on_a_work_area(rect(1900, 1000, 1000, 700), &areas),
+            "a corner on"
+        );
+        assert!(!on_a_work_area(rect(-30000, 100, 1000, 700), &areas));
+        assert!(
+            !on_a_work_area(rect(1920, 0, 1000, 700), &areas),
+            "edge to edge"
+        );
+        assert!(!on_a_work_area(rect(100, 100, 1000, 700), &[]));
     }
 
     #[test]
