@@ -65,11 +65,27 @@ code, the default on macOS and Linux), `Relay` (the default on Windows), or `Dir
 (one login per call; Windows' behavior before the relay, kept as an escape hatch).
 `CHIMAERA_SSH_TRANSPORT=relay|controlmaster|direct` overrides for the process;
 `"transport": "relay"` on a host's entry in `hosts.json` (the CLI's
-`connect --transport`) overrides per host.
+`connect --transport`) overrides per host. A process reads that entry once per alias, so
+a running app takes a choice the CLI saved at its next start; a build that predates the
+field drops it when it rewrites the file.
 
 A failed relay connection is reported as exit 255 with ssh's own stderr, which is what
 a failed `ssh` gives today, so `fatal_ssh_failure`, the askpass-cancel check and the
-"dropped channel" retries keep working without change.
+"dropped channel" retries keep working without change. A stream the relay refuses on a
+connection that is fine (a command it could not start, too many streams) is not that:
+the call returns status 126 and "the relay on <host> refused the command: <why>", which
+nothing retries as a dropped link.
+
+**Deadlines.** An exec's deadline starts when it is called, as an ssh call's does. A
+call that never prompts (`batch`) gets its connection inside it: the wait behind another
+caller's dial and a dial of its own both count, and it fails with "timed out … waiting
+for the connection". A call that may prompt waits at most its deadline behind another
+caller's dial (a first connect can sit in a sign-in, or send a build, for minutes) and
+then fails the same way; a dial of its own is outside the command's deadline and has
+bounds of its own (the login, a copy that still moves, the relay's start), because a
+command's ten seconds must not cut a password prompt short. A dial given up on by a
+deadline is not a cancelled sign-in: the calls behind it that could have done no better
+get a plain failure, and the next call dials again.
 
 ## Protocol
 
@@ -97,15 +113,42 @@ feature. Today both ends speak version 1.
 **Flow control.** Each stream has a credit window per direction (256 KiB, announced in
 `HELLO`). A sender spends credit per data byte and waits when it has none; the receiver
 returns credit as its consumer takes the bytes. A receiver therefore never buffers more
-than one window per stream, and the reader task never waits on a slow consumer.
+than one window per stream, and the reader task never waits on a slow consumer: it
+keeps reading whatever the consumers do, because the `WINDOW` and `PONG` frames in the
+same pipe are what every other stream, and the check that the link is alive, wait for.
 
-**No head-of-line blocking from a copy.** The writer takes control frames first, then
-frames of interactive streams (`exec`, `tcp`), then frames of bulk streams (`put`), and
-the bulk queue holds one 16 KiB frame at a time. A copy can have at most one window
+**A copy ahead of a keystroke.** The writer takes control frames first, then frames of
+interactive streams (`exec`, `tcp`), then frames of bulk streams (`put`), and the bulk
+queue holds one 16 KiB frame at a time. A copy can have at most one window
 unacknowledged, so a keystroke waits behind at most 256 KiB of copy data already inside
-ssh, not behind the whole file. The price is copy throughput of one window per round
-trip (2.5 MiB/s at 100 ms). The test for this copies through a link throttled to
-1 MiB/s while echoing on another stream, and bounds the echo's worst round trip.
+ssh, not behind the whole file. That is not nothing on a slow uplink: about two seconds
+at 130 KB/s, a quarter second at 1 MiB/s. Interactive streams are not given a way past
+bytes ssh already holds; the bound is the window. The price is copy throughput of one
+window per round trip (2.5 MiB/s at 100 ms). The test for this copies through a link
+throttled to 1 MiB/s while echoing on another stream, and holds the echo's worst round
+trip to a fraction of the copy's own time.
+
+**Where a `tcp` stream may go.** sshd connects where a `-L` asks unless the site's
+`sshd_config` says otherwise (`AllowTcpForwarding`, `PermitOpen`, `DisableForwarding`).
+The relay is a process of the user's and those settings do not reach it, so it must not
+be a forwarder to anywhere. It connects to what chimaera itself opens and resets any
+other `tcp` stream with a message that says so:
+
+- the relay machine's own loopback (`localhost`, `127.0.0.0/8`, `::1`), ports 1024 and
+  up: the user's daemon;
+- port 22 of any host: the sshd of a login or compute node, as the first leg of an ssh
+  that then authenticates there (what `ssh node` typed on the login node reaches);
+- ports 1024 and up on a node that one of this account's job-hosts runs on, as the
+  cluster folder's `j/<job>/host.json` records it (the newest 100 jobs; the relay finds
+  the folder from its own install path and re-reads it at most every two seconds for a
+  node it does not know): a job's job-host and the workspaces' daemons it starts.
+
+On a site that turns ssh forwarding off, the relay still carries these three, where a
+ControlMaster's `-L` would be refused: that is a difference in behavior, kept to the
+connections chimaera needs to work at all. The client's side of the compute-node hop is
+a listener on `127.0.0.1` for the node ssh to dial. It takes one connection and closes
+(a second dial is refused by the OS), and ends with that connection, so the port is not
+another local user's way to the node for longer than the ssh takes to dial it.
 
 **Only the client opens streams**, and only three kinds exist. The relay has no stream
 that listens, binds or accepts.
@@ -118,12 +161,15 @@ remote command). It prints one marked line and then becomes the relay:
 1. If `<home>/bin/chimaera relay --probe` answers with a protocol range that meets the
    client's, print `ready` and `exec` it.
 2. Else try `<home>/bin/chimaera-relay` the same way (see 3).
-3. Else print `need <uname -sm>`, read a size line and exactly that many bytes from
-   stdin into a temp file, check its size and that it answers `relay --probe`, rename it
-   into place, print `ready` and `exec` it. The destination is `bin/chimaera` when the
-   host has none (so the connect that follows finds its binary already installed), and
-   `bin/chimaera-relay` when an older daemon binary is there: the daemon's own
-   reuse/update decision is not touched by the relay.
+3. Else print `need <uname -sm> <bin|side>`, read a size line and exactly that many
+   bytes from stdin into a temp file, check its size and that it answers
+   `relay --probe`, rename it into place, print `ready` and `exec` it. The destination
+   is `bin/chimaera` when the host has none (`bin`: the connect that follows finds its
+   binary already installed), and `bin/chimaera-relay` when an older daemon binary is
+   there (`side`): the daemon's own reuse/update decision is not touched by the relay.
+   The last word is how the client knows which. Only a `bin` install lets the connect
+   skip its own deploy; after a `side` install the old build is still what a daemon
+   would be started from, so the connect deploys as if nothing had been sent.
 
 The client sends nothing until it reads `ready`, so the shell can never swallow frame
 bytes, and noise an echoing rc file prints before the marker is skipped. The binary sent
@@ -147,9 +193,18 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   it.
 - No timers and no polling: it sleeps in `read` while idle. One thread.
 - Memory: at most 256 streams, each with one 256 KiB window, and at most 16 MiB
-  received but not yet consumed across all of them: past that the relay stops reading
-  the connection until a consumer catches up. A peer that sends past its window is cut
-  off.
+  received but not yet consumed across all of them. A data frame that would pass that
+  ceiling resets its own stream ("too much undelivered data is waiting on this
+  connection"); the reader does not stop, so the other streams' credit and the ping
+  keep flowing. A peer that sends past its window is cut off. Control frames waiting
+  for the writer (`OPEN`, `OPENED`, `RESET`, `WINDOW`, `PING`, `PONG`) are counted too:
+  each is owed for something bounded, so a healthy connection stays far below the
+  limit, and at 8192 queued the peer is taken to be sending without reading and the connection ends.
+- Where it connects: its own host's unprivileged loopback ports, any host's port 22,
+  and unprivileged ports on the nodes this account's jobs run on (see *Where a `tcp`
+  stream may go*).
+- A `put` is written beside its target and renamed over it when complete; a copy cut
+  short removes its own file and leaves the target as it was.
 - It exits when its stdin closes and hangs up the process groups it started. A daemon
   started through it has left the group (`serve --daemonize`) and keeps running.
 - It runs commands through the login shell, as sshd does, and as the same user: it
@@ -186,13 +241,22 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
 - `crates/chimaera-remote/src/relay/`: frames, version agreement in both skew
   directions, exec/tcp/put over in-process pipes, the credit window, the stream limit,
   a copy against interactive traffic on a throttled link, refusal of any stream kind
-  that would listen, a second `HELLO`, and the relay ending when its input closes. The
-  bootstrap script runs under a real `sh` on Unix.
+  that would listen, a second `HELLO`, and the relay ending when its input closes;
+  where a `tcp` stream may go and the refusal of anywhere else, a copy that takes its
+  name only when whole, a stream reset at the receive ceiling while a ping is still
+  answered, and a peer cut off for never reading its answers. The bootstrap script runs
+  under a real `sh` on Unix, and (in `lib.rs`, with the other remote scripts) under
+  every installed login shell behind a profile that prints first.
 - `crates/chimaera-remote/src/transport.rs`: the same calls the connect flow makes,
   against an in-process relay: one connection for concurrent calls, a dropped
-  connection reading as a dropped ssh, forwards, upload, the attached-job child.
+  connection reading as a dropped ssh, forwards, upload, the attached-job child; an
+  exec's deadline behind its own and another caller's dial, a refusal reading as 126,
+  the single-use hop listener, a build sent beside an older binary not counting as
+  installed, and (Windows) a held ssh ending with the job that owns it.
 - `crates/chimaera/tests/relay_process.rs`: the real `chimaera relay` process over its
   stdin and stdout, on every platform.
 - `crates/chimaera/tests/connect_sshd.rs` (Unix; the Linux CI job): `chimaera connect`
   end to end against a local sshd, over the relay (one sign-in per connect, counted in
-  sshd's log) and over the ControlMaster.
+  sshd's log; the account's sessions print a greeting on stdout first; a host that
+  holds an older binary ends up with this build where the daemon starts) and over the
+  ControlMaster.

@@ -113,9 +113,13 @@ file copy, a port forward or a long-lived command and never build an ssh command
   hosts prompt once per call.
 
 **Choosing.** `chimaera connect <host> --transport relay|controlmaster|direct` saves the choice
-on the host (`"transport"` in `hosts.json`, shared with the app; `default` forgets it). The
+on the host (`"transport"` in `hosts.json`, the file the app reads too; `default` forgets it).
+Each process reads a host's choice once: an app that is already running keeps the transport it
+started with, and takes a choice the CLI saved the next time it starts. The
 `CHIMAERA_SSH_TRANSPORT` environment variable overrides it for one process. Asking for
-`controlmaster` on Windows gets `direct`.
+`controlmaster` on Windows gets `direct`. A build from before the relay does not know the
+field and drops it when it next saves the host list (as an older build drops `login_serve`):
+the host is back on its platform's default until the choice is made again.
 
 **What the relay is.** `chimaera relay` is a hidden subcommand of the same binary. It serves the
 one ssh that started it and nothing else: it listens on no socket (the protocol has no stream
@@ -130,13 +134,17 @@ no chimaera, or one too old to relay for this client, the script asks for one an
 sends it over the same connection — the release asset `connect` would deploy (sha256 verified)
 or `--binary` — so a first connect is still one sign-in. An older daemon binary is left in
 place and the relay copy goes beside it (`bin/chimaera-relay`): replacing a daemon's binary
-stays the connect flow's decision. Both ends announce the protocol versions they speak and
-settle on the newest one they share.
+stays the connect flow's decision. The script says which of the two places it used, and only a
+build that became `bin/chimaera` itself counts as the connect's binary in place: beside an older
+one, the connect still installs its own before it starts a daemon from there. Both ends
+announce the protocol versions they speak and settle on the newest one they share.
 
 **How long a copy may take.** Sending the binary, like any copy over the relay, has no limit
 on its whole duration: it fails only once nothing has moved for two minutes, and the log says
 how far it has come every half minute. A dev build sends its file once: the fresh start's own
-redeploy is skipped when this connection's start just put that very file there.
+redeploy is skipped when this connection's start just put that very file at the daemon's own
+path. A copy (`put`) is written to a file of its own beside the target and takes the target's
+name once every byte is there, so one cut short leaves what was there untouched.
 
 **The ssh that ships with Windows and its stdin.** Everything the client sends rides the one
 ssh's stdin. Windows' own `ssh.exe` reads an ordinary piped stdin on a new thread per read, a
@@ -147,14 +155,40 @@ environment variable the port's programs pass their children. The relay's ssh is
 same way (`ssh_stdin.rs`): 4–9 MB/s on that loopback. An ssh that does not know the variable
 ignores it. What ssh writes back was never slow (6 MB/s through an ordinary pipe).
 
-**What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the same deadlines and
-output caps as an ssh call). The binary copy (`put`). The tunnel to the daemon, the direct
-forward to a compute node, and the first leg of an ssh into a compute node (`tcp`: a local
-listener in the client whose connections become streams the relay dials out for — the node
-ssh checks the node's host key under its own name, with no `ProxyCommand`). An attached job's
-`srun` (a long-lived `exec`; the relay hangs it up when its stream or the connection ends).
-Each stream has its own flow-control window and interactive streams are written before file
-copies, so a large copy does not hold up a terminal.
+**What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the output caps of an
+ssh call). The binary copy (`put`). The tunnel to the daemon, the direct forward to a compute
+node, and the first leg of an ssh into a compute node (`tcp`: a local listener in the client
+whose connections become streams the relay dials out for — the node ssh checks the node's host
+key under its own name, with no `ProxyCommand`). An attached job's `srun` (a long-lived `exec`;
+the relay hangs it up when its stream or the connection ends). Each stream has its own
+flow-control window and interactive streams are written before file copies, so a keystroke
+never waits behind the rest of a copy: only behind what the copy had already put on the link,
+at most one 256 KiB window (about two seconds on a 130 KB/s uplink, unnoticeable on a fast
+one).
+
+**A command's deadline** counts from the call, as an ssh call's does. A background call that
+never prompts gets its connection inside its deadline too (the wait behind another caller's
+sign-in, and a dial of its own). A call that may prompt waits at most its deadline behind
+somebody else's sign-in or binary copy, then fails as timed out; a sign-in of its own is not
+cut short by the command's few seconds and is bounded separately (the login, a copy that
+still moves, the relay's start).
+
+**Where the relay connects.** sshd honors a site's forwarding settings (`AllowTcpForwarding`,
+`PermitOpen`, `DisableForwarding`); the relay is a process of the user's that those do not
+reach, so it is deliberately not a port forwarder to anywhere. It connects only to: the login
+host's own loopback on unprivileged ports (the user's daemon); port 22 of any host (a login or
+compute node's sshd, where the ssh that follows still authenticates); and unprivileged ports on
+the nodes this account's own jobs run on, as the cluster folder's `j/<job>/host.json` names
+them (a job-host and its workspaces). Anything else is refused with a message that says so,
+and the connection goes on. On a site with ssh forwarding turned off the relay therefore still
+carries those three, which `ssh -L` there would not. On the client, the listener a compute-node
+ssh dials as its first leg is on `127.0.0.1`, takes that one connection and closes: it is not
+a way to the node for anything else on the machine.
+
+**A refused stream is not a dropped connection.** When the relay says no to one command (it
+could not start it, too many streams are open), the call returns exit status 126 and "the relay
+on <host> refused the command: …", not ssh's 255, so nothing retries or reports it as an
+unreachable host.
 
 **When it drops.** The relay holds no state. A dropped connection fails every stream at once
 and closes the forwards (their local listeners go with it, so nothing keeps accepting on a
@@ -176,6 +210,9 @@ the sign-in was cancelled, so none of them opens a prompt in its place.
 every minute keeps it, as it keeps a ControlMaster). *Disconnect* closes the tunnel and leaves
 the connection to that timer, so a reconnect within it does not sign in again. Quitting the
 app closes every connection: no ssh of the app's and no `chimaera relay` on a host outlives it.
+On Windows that holds for an app that is killed or crashes as well: each ssh the transport
+holds is in a job the system ends with the app, together with anything that ssh started (a
+`ProxyCommand`, a `ProxyJump`'s own ssh).
 
 **Limits.** The relay connection belongs to the process that opened it: the app signs in once
 per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command
