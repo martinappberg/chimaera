@@ -950,9 +950,12 @@ pub(crate) async fn relay_conn_with(
             conn.touch();
             return Ok(Arc::clone(conn));
         }
+        // With what ssh or the relay said as it went: a relay that ended
+        // itself says why on its stderr, and nowhere else.
+        let reason = conn.lost(&conn.client.closed_reason().unwrap_or_default());
         tracing::info!(
             "the relay connection to {host} ended ({}); connecting again",
-            conn.client.closed_reason().unwrap_or_default()
+            reason.lines().collect::<Vec<_>>().join("; ")
         );
     }
     slot.conn = None;

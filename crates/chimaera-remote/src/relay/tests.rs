@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::client::{Client, StreamError};
-use super::frame::{read_frame, Frame, Hello, Kind, Reset, MAX_DATA, WINDOW};
+use super::frame::{read_frame, Frame, Hello, Kind, Open, Reset, MAX_DATA, WINDOW};
 use super::mux::MAX_STREAMS;
 use super::server::{serve, serve_with};
 
@@ -602,6 +602,55 @@ async fn a_relay_that_tries_to_open_a_stream_ends_the_connection() {
         .await
         .unwrap();
     assert!(why.contains("tried to open a stream"), "{why}");
+}
+
+/// The relay ends a connection whose stream ids go backwards ("stream id N is
+/// not new"). Streams opened at the same instant from different threads (a
+/// page load through a forward, a poll beside a click) must therefore reach
+/// it in id order: taking an id and queueing its OPEN is one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_opened_at_once_from_several_threads_arrive_in_id_order() {
+    const THREADS: usize = 8;
+    const EACH: usize = 500;
+    let ((cr, cw), relay_side) = pipe();
+    let (client, mut raw) = tokio::join!(
+        async { Client::connect(cr, cw).await.unwrap() },
+        Raw::hello(relay_side)
+    );
+    let client = std::sync::Arc::new(client);
+    let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let openers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let client = std::sync::Arc::clone(&client);
+            let start = std::sync::Arc::clone(&start);
+            tokio::task::spawn_blocking(move || {
+                start.wait();
+                for _ in 0..EACH {
+                    // Dropped at once; its RESET follows its OPEN.
+                    let _ = client.mux().open(&Open::Tcp {
+                        host: "127.0.0.1".into(),
+                        port: 9,
+                    });
+                }
+            })
+        })
+        .collect();
+    let (mut last, mut opens) = (0, 0);
+    while opens < THREADS * EACH {
+        let frame = raw.next().await.expect("the client hung up");
+        if frame.kind == Kind::Open {
+            assert!(
+                frame.stream > last,
+                "stream {} reached the relay after stream {last}",
+                frame.stream
+            );
+            last = frame.stream;
+            opens += 1;
+        }
+    }
+    for opener in openers {
+        opener.await.unwrap();
+    }
 }
 
 #[tokio::test]

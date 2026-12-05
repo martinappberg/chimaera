@@ -102,7 +102,11 @@ struct Shared {
     streams: Mutex<HashMap<u32, Entry>>,
     pings: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     next_ping: AtomicU64,
-    next_stream: AtomicU32,
+    /// The next stream id (client side). Held from taking an id until its
+    /// `OPEN` is queued: the relay ends a connection whose stream ids arrive
+    /// out of order, and two threads opening at once would otherwise race
+    /// from the counter to the queue.
+    next_stream: Mutex<u32>,
     /// `Some(why)` once the connection has ended.
     closed: watch::Sender<Option<String>>,
     /// Credit a new stream gets for sending, from the peer's `HELLO`.
@@ -163,7 +167,7 @@ impl Mux {
             streams: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
             next_ping: AtomicU64::new(1),
-            next_stream: AtomicU32::new(1),
+            next_stream: Mutex::new(1),
             closed,
             peer_window: theirs.window,
             chunk: ours.frame.min(theirs.frame) as usize,
@@ -189,12 +193,6 @@ impl Mux {
 
     /// Open a stream (client side). The caller waits for [`Event::Opened`].
     pub(crate) fn open(&self, open: &Open) -> Result<Stream, String> {
-        let id = self.shared.next_stream.fetch_add(1, Ordering::Relaxed);
-        if id == 0 || id == u32::MAX {
-            let why = "the relay connection ran out of stream ids".to_string();
-            self.shared.shut(why.clone());
-            return Err(why);
-        }
         let payload = serde_json::to_vec(open).unwrap_or_default();
         if payload.len() > super::frame::MAX_CONTROL as usize {
             return Err(format!(
@@ -202,7 +200,16 @@ impl Mux {
                 payload.len()
             ));
         }
+        let mut next = lock(&self.shared.next_stream);
+        let id = *next;
+        if id == u32::MAX {
+            let why = "the relay connection ran out of stream ids".to_string();
+            self.shared.shut(why.clone());
+            return Err(why);
+        }
         let stream = self.shared.register(id, Class::of(open))?;
+        *next = id + 1;
+        // Queued under the id's lock, on the one queue that keeps its order.
         let _ = self.shared.ctrl.send(Frame::new(Kind::Open, id, payload));
         Ok(stream)
     }
