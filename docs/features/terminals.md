@@ -233,13 +233,21 @@ official `@xterm/addon-search`; shared routing is described in
 
 - **What & when.** Select and copy terminal text; optionally copy-on-select; agent "copy"
   commands reach the system clipboard; pastes are surfaced so an agent composer can source-tag them.
-- **How it's used.** Drag to select → Cmd+C (macOS) / Ctrl+Shift+C (else). With
+- **How it's used.** Drag to select → Cmd+C (macOS) / Ctrl+Shift+C (else). Paste: Cmd+V on
+  macOS; Ctrl+V or Ctrl+Shift+V on Windows (Windows Terminal's defaults); Ctrl+Shift+V on Linux and
+  other platforms, where bare Ctrl+V stays the ^V control character. With
   `terminal.copyOnSelect`, selecting copies immediately. When a terminal owns a selection the pane
   bar grows a quiet "@ reference" action (`⇧⌘R` / `Ctrl+Shift+R`) that sends the selection into a
   target agent.
 - **Where it lives.** `termPoolRuntime.ts` (`registerTerminalClipboard`), `web-ui/src/lib/shared/reference.ts`,
   `PaneTabs.svelte`.
-- **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY. OSC 52
+- **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY — except
+  Ctrl+V on Windows, which pastes there. A paste chord is the browser's own paste
+  (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves
+  the default alone), so it goes through xterm's paste path (bracketed paste when the program asked
+  for it), the image-paste upload and the copy-provenance listener; before this, Ctrl+V on Windows
+  sent ^V, which only PowerShell's PSReadLine turned into a paste. The Windows menu's Edit → Paste
+  accelerator never sees the key (WebView2 gives it to the page), so a paste happens once. OSC 52
   *writes* are honored (a remote agent's only path back to the Mac clipboard), but rejected before
   decode above 1.4M base64 characters (about 1 MiB decoded); OSC 52 *reads* are silently swallowed
   so a process can't exfiltrate the clipboard over the PTY.

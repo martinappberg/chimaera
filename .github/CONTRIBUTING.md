@@ -31,6 +31,34 @@ prerequisites; running the daemon itself requires no plugin build.
 A `justfile` wraps the common flows: `just check`, `just serve`, `just dev-ui`,
 `just app-build`, `just release-linux` (static musl builds via cargo-zigbuild).
 
+### Line endings on Windows
+
+`.gitattributes` checks every text file out with LF (`* text=auto eol=lf`),
+whatever `core.autocrlf` says: shell scripts break on CRLF, and the wire
+fixtures and the scripts the daemon embeds are compared byte for byte. A clone
+made before that file existed keeps its CRLF copies, because Git rewrites only
+the files a checkout changes and reports the rest as clean. To check, list the
+tracked files whose working copy has CRLF:
+
+```sh
+git ls-files --eol | grep w/crlf
+```
+
+Two fixtures are committed with CRLF in them
+(`web-ui/src/lib/previews/pptxPlay.maskmove.fixture.xml`, and
+`web-ui/src/lib/previews/fixtures/pptx-timing/cases/text-markup.xml`, mixed),
+so they show up there in a fresh clone too; anything else needs rewriting. Commit or stash your work first, because this rewrites
+every tracked file and discards uncommitted edits to them:
+
+```sh
+git rm -r -q --cached .
+git reset -q --hard
+```
+
+Run it in each worktree, or make a fresh clone instead. Don't use
+`git add --renormalize .` for this: it changes only the index, never the
+working copy, and here it would stage those two fixtures as LF.
+
 ### Dev loop
 
 In a worktree, use **chimaerad-isolated** from `.claude/launch.json` after the

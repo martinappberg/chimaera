@@ -5,7 +5,7 @@
   import { openInSystemBrowser } from "../shared/urlOpen";
   import {
     agentCatalog, agentRechecks, listAgents, pollAgents, recheckAgent, uninstallAgent,
-    versionNumber, type AgentInfo,
+    versionNumber, watchCatalogOnFocus, type AgentInfo,
   } from "../workspace/launcher";
   import { openAgentSetup, type SetupAction } from "../workspace/agentSetup";
   import { needsSignIn } from "../workspace/agentSignIn";
@@ -92,6 +92,13 @@
   }
   $effect(() => {
     if (visible && $pageVisible) untrack(() => { void load(); });
+  });
+  // A window that only lost focus never goes hidden on Windows, so the effect
+  // above misses an agent installed in another terminal meanwhile. The store
+  // re-reads the catalog on focus; the cards render it, and the path inputs
+  // are left alone (syncInputs runs only from load()).
+  $effect(() => {
+    if (visible) return watchCatalogOnFocus();
   });
 
   async function save(a: AgentInfo): Promise<void> {

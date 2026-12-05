@@ -236,6 +236,7 @@
         "web-ui/src/lib/chat/NewThreadPopover.svelte",
         "web-ui/src/lib/chat/ThreadOptions.svelte",
         "web-ui/src/lib/chat/threadOptions.ts",
+        "web-ui/src/lib/workspace/catalogFocus.ts",
         "web-ui/src/lib/shared/SessionGlyph.svelte"
       ],
       "maps": [
