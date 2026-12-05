@@ -140,6 +140,25 @@ impl ProcessTree {
             windows::terminate_job(&self.job);
         }
     }
+
+    /// Whether any process of the tree still runs. Unix: a signal-0 probe of
+    /// the group (EPERM still means alive). Windows: the job's active process
+    /// count, which covers every process ever started in it, grandchildren
+    /// whose parent already exited included.
+    pub fn alive(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None) {
+                Ok(()) => true,
+                Err(nix::errno::Errno::EPERM) => true,
+                Err(_) => false,
+            }
+        }
+        #[cfg(windows)]
+        {
+            windows::job_active(&self.job)
+        }
+    }
 }
 
 /// Resource limits for a whole tree, applied by [`ProcessTree::limit`].
@@ -270,8 +289,9 @@ mod windows {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_TIME,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY,
@@ -408,6 +428,24 @@ mod windows {
         unsafe { TerminateJobObject(job.0, 1) };
     }
 
+    pub(super) fn job_active(job: &OwnedHandle) -> bool {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job handle is open; `info` is the struct this class
+        // fills and outlives the call.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        // A job that can't be asked is reported alive: callers wait or kill
+        // on `true`, and neither is wrong for a tree that is already gone.
+        ok == 0 || info.ActiveProcesses > 0
+    }
+
     pub(super) fn pid_alive(pid: u32) -> bool {
         let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
             return false;
@@ -502,9 +540,20 @@ mod tests {
         }
         let mut child = cmd.spawn().expect("spawn");
         let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        assert!(tree.alive());
         tree.kill();
         let status = child.wait().expect("wait");
         assert!(!status.success());
+        // Windows: ping, cmd's child, is in the job too; the job empties
+        // once both are gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tree.alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tree outlived its kill"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

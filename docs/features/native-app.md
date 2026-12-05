@@ -20,7 +20,10 @@ app-build` (never the root `cargo`).
 
 - **What & when.** One executable, three roles selected by argv: default = the Tauri shell;
   `--daemon` = a headless `chimaera_server::run` (**the .app *is* the daemon** — unix only, see
-  the Windows section); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay.
+  the Windows section); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay. Checked before
+  all three, `agent-hook …` is the status line and SessionStart hook command the daemon names in
+  its sessions' settings (`chimaera_server::run_agent_hook`): the daemon's command is its own
+  executable, which here is the app's.
 - **Where it lives.** `main.rs` (dispatch order is load-bearing), `daemon.rs::run_headless`,
   `askpass.rs`.
 - **Key behaviors.** `--askpass` must stay lightweight — it must never spawn a daemon or window. The
@@ -325,6 +328,18 @@ app-build` (never the root `cargo`).
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC").
+- **Status line and SessionStart hook.** Both run the daemon's own executable (`agent-hook`):
+  the app's GUI-subsystem exe or `chimaera.exe`, either of which hands stdin and stdout through
+  Git Bash, `cmd.exe` and PowerShell alike (checked live). The command is one string all three
+  read the same: forward slashes, a UNC folder as `//server/share/…`, and `!`, `%` and `$`
+  quoted in place. A few paths can't be written that way, and the agent then runs without a
+  Chimaera status line and SessionStart hook (the daemon logs why): a `$` that another quoted
+  character follows (`my$(x)`, `a$ b`), two `%` in one folder name (`50%off%`, which `cmd.exe`
+  would read as a variable), a backtick or a double quote, a device path (`\\.\…`), or a path
+  that isn't valid Unicode. A `!` is safe unless `cmd.exe` delayed expansion is switched on in
+  the registry. When you have a `statusLine` of your own, Windows keeps it and Chimaera's is
+  left out (which shell the agent runs yours through can't be known, so Chimaera never re-runs
+  it), so that session's row shows no usage.
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days. It runs before restore, so a restored session writes any it lacks.

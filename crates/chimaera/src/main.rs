@@ -127,6 +127,15 @@ enum Command {
         #[arg(long)]
         cluster_dir: Option<PathBuf>,
     },
+    /// The status line and SessionStart hook command a session's agent runs
+    /// (`chimaera_server::run_agent_hook` parses the rest): stdin to the
+    /// daemon, its answer to stdout. Its argument shapes are load-bearing:
+    /// running agents keep the line an older daemon wrote.
+    #[command(hide = true, disable_help_flag = true)]
+    AgentHook {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -319,6 +328,12 @@ fn browse(
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    // `agent-hook` runs on every status line repaint: no logging, no
+    // runtime, nothing but its one loopback request.
+    if let Command::AgentHook { args } = cli.command {
+        std::process::exit(chimaera_server::run_agent_hook(args));
+    }
+
     // Detach BEFORE the async runtime exists. `fork` is only safe while the
     // process is single-threaded, and the tokio runtime spawns worker threads —
     // so the parent must exit (inside `detach`) before we build the runtime.
@@ -480,6 +495,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         },
         Command::JobHost { job_dir } => chimaera_server::run_job_host(job_dir).await,
         Command::Browse { .. } => unreachable!("browse returns before the runtime starts"),
+        Command::AgentHook { .. } => unreachable!("agent-hook exits before the runtime starts"),
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List => plugin::list().await,
             PluginCmd::Add {
@@ -536,6 +552,31 @@ mod tests {
             }
             _ => panic!("expected connect"),
         }
+    }
+
+    /// `agent-hook` hands every argument after it, flags included, to the
+    /// server's own parser untouched, and stays out of `--help`.
+    #[test]
+    fn agent_hook_passes_its_arguments_through() {
+        let line = [
+            "chimaera",
+            "agent-hook",
+            "statusline",
+            "--port",
+            "4242",
+            "--session",
+            "s-1",
+            "--header",
+            "/run/a b/s-1-statusline.hdr",
+            "--passthrough",
+            "my-line --help",
+        ];
+        match Cli::try_parse_from(line).unwrap().command {
+            Command::AgentHook { args } => assert_eq!(args, line[2..]),
+            _ => panic!("expected agent-hook"),
+        }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("agent-hook"), "{help}");
     }
 
     /// Dev-ness is the build's property, not a flag — the old `--dev`

@@ -44,6 +44,7 @@ rustix = { version = "1", features = ["fs"] }
 # major (0.61).
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -62,6 +63,10 @@ cap-std = "4"
 cap-fs-ext = "4"
 # Directory junctions: Windows' unprivileged stand-in for a directory symlink.
 junction = "1"
+# Windows: a socket configured before it connects (`agent_hook`: a refused
+# loopback connect fails at once instead of retrying its SYN for 2 s);
+# already in the graph through hyper-util and tokio.
+socket2 = "0.6"
 # canonicalize without the Windows `\\?\` verbatim prefix (a no-op on Unix).
 dunce = "1"
 open = "5"
