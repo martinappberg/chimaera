@@ -439,7 +439,10 @@ fn startup_failures_are_explained() {
         "Creating shared memory in /dev/shm/.org.chromium.Chromium.x failed",
         &CdpError::Timeout,
     );
-    assert!(msg.contains("within 20 s"));
+    assert!(
+        msg.contains(&format!("within {} s.", LAUNCH.as_secs())),
+        "{msg}"
+    );
     assert!(msg.contains("/dev/shm"));
     let msg = explain_startup(
         exe,
@@ -647,6 +650,14 @@ async fn a_windows_browser_leaves_no_process_behind() {
         );
         eprintln!("job empty after {:?}", t0.elapsed());
     }
+    // The production deadline (`LAUNCH`): a launch this test can't make is
+    // one an agent couldn't either. The time is printed to show the margin.
+    async fn launch(exe: &Path, root: impl FnOnce() -> PathBuf + Send + 'static) -> Arc<Browser> {
+        let t0 = Instant::now();
+        let b = Browser::launch(exe, root).await.expect("launch");
+        eprintln!("launched after {:?} (deadline {LAUNCH:?})", t0.elapsed());
+        b
+    }
     let launched = |b: &Arc<Browser>| {
         let tree = b.tree.clone().expect("the browser runs in a job");
         assert!(tree.alive() && chimaera_core::proc::pid_alive(b.pid));
@@ -654,7 +665,7 @@ async fn a_windows_browser_leaves_no_process_behind() {
         (tree, b.pid, b.profile.clone())
     };
 
-    let b = Browser::launch(&exe, root_later()).await.expect("launch");
+    let b = launch(&exe, root_later()).await;
     let (tree, pid, closed) = launched(&b);
 
     let stale = root.join("browser-0123456789abcdef");
@@ -679,7 +690,7 @@ async fn a_windows_browser_leaves_no_process_behind() {
     gone(&tree, pid).await;
 
     let c = Chromium::with_profile_root(Some(root.clone()));
-    let b = Browser::launch(&exe, root_later()).await.expect("launch");
+    let b = launch(&exe, root_later()).await;
     let (tree, pid, killed) = launched(&b);
     *lock(&c.browser) = Some(b);
     drop(c);
