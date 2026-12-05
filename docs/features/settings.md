@@ -48,7 +48,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 
 - **The schema is the contract.** Every typed row, default, range, category, JSON completion, and
   validation message derives from `schema.ts`; default values remain sparse (choosing a default
-  deletes that key). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
+  deletes that key). A retired choice still in a settings file reads as the one it became
+  (`aliases`: **Agents may wake each other**'s old `auto`, "Within limits", shows as Always). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another

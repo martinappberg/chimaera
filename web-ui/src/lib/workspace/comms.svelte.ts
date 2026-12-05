@@ -19,12 +19,11 @@ import { api, ApiError } from "../net/api";
 import { flushSettings, setSetting, settingsSaveRejection } from "../settings/store.svelte";
 import { dotState, dotTitle, type Session } from "./sessions";
 
-/** "auto" is Within limits; "always" wakes with no caps. */
-export type WakePolicy = "never" | "ask" | "auto" | "always";
+/** A stored "auto" (the retired "Within limits") reads as "always". */
+export type WakePolicy = "never" | "ask" | "always";
 
-/** A message that would start a turn in an idle agent, waiting on the user:
- *  the "Ask me" policy, a thread that hit its hop limit, or a workspace whose
- *  agents used their wakes since the user last stepped in. */
+/** A message that would start a turn in an idle agent, waiting on the user
+ *  (the "Ask me" policy). */
 export interface WakeRequest {
   id: string;
   to_sid: string;
@@ -37,7 +36,7 @@ export interface WakeRequest {
   message: number;
   /** That message's text (the card shows one clamped line). */
   text: string;
-  /** "ask" | "hop_limit" | "unattended", verbatim; anything else reads as "ask". */
+  /** "ask", verbatim (the one reason the daemon still sends). */
   reason: string;
   created_ms: number;
 }
@@ -85,7 +84,7 @@ export function parseComms(raw: unknown): CommsSnapshot {
       created_ms: num(o.created_ms),
     });
   }
-  const wakes = r.wakes === "never" || r.wakes === "auto" || r.wakes === "always" ? r.wakes : "ask";
+  const wakes = r.wakes === "never" ? "never" : r.wakes === "always" || r.wakes === "auto" ? "always" : "ask";
   return { enabled: r.enabled !== false, wakes, unread, wake_requests: wakeRequests };
 }
 
@@ -140,21 +139,6 @@ class CommsStore {
 }
 
 export const commsStore = new CommsStore();
-
-/** How a wake request asks, by its reason — the one wording the idle
- *  agent's bar and the Needs-you card share. `cont`: past a limit the
- *  question is whether to let them keep going (Continue, not Wake). */
-export function wakeAsk(reason: string): { cont: boolean; words: string; title: string } | { cont: false; words: null; title: null } {
-  if (reason === "hop_limit")
-    return { cont: true, words: "back and forth", title: "these two agents have woken each other several times — continue?" };
-  if (reason === "unattended")
-    return {
-      cont: true,
-      words: "agents kept going",
-      title: "agents here have woken each other many times since you last stepped in — Continue lets them keep going",
-    };
-  return { cont: false, words: null, title: null };
-}
 
 /** The wake request waiting on the user for `sid`'s inbox, or null (the
  *  daemon keeps at most one per agent). */
@@ -331,35 +315,21 @@ export async function wake(wid: string, wake: boolean): Promise<void> {
   if (failure !== null) throw failure;
 }
 
-/** A wake request's "from now on" picks, by its reason: under Ask me the
- *  policy can loosen to Within limits or Always; past a limit only Always
- *  is looser. The wake bar and the Needs-you card share them. */
-export function loosenChoices(reason: string): { policy: "auto" | "always"; label: string; detail: string }[] {
-  const always = {
-    policy: "always" as const,
-    label: wakeAsk(reason).cont ? "Always continue" : "Always wake",
-    detail: "From now on every message wakes its agent, with no limits",
-  };
-  if (wakeAsk(reason).cont) return [always];
-  return [
-    {
-      policy: "auto",
-      label: "Wake within limits",
-      detail: "From now on agents wake each other without asking, up to 20 times",
-    },
-    always,
-  ];
-}
+/** A wake request's "from now on" pick: Always is the one policy looser
+ *  than Ask me. The wake bar and the Needs-you card share it. */
+export const WAKE_ALWAYS = {
+  label: "Always wake",
+  detail: "From now on every message wakes its agent without asking",
+} as const;
 
 /**
- * Wake this request's agent, then loosen the wake policy from now on. The
- * wake goes first so it is the user's own (it starts the workspace's round
- * over and is never held by a cap); the setting then makes the daemon let
- * go of every other request the new policy no longer asks about. The
- * policy changes even when this wake was refused, since the user asked
- * for it from now on.
+ * Wake this request's agent, then switch the wake policy to Always. The
+ * wake goes first so it is the user's own; the setting then makes the
+ * daemon let go of every other waiting request. The policy changes even
+ * when this wake was refused, since the user asked for it from now on.
  */
-export async function wakeFromNowOn(wid: string, policy: "auto" | "always"): Promise<void> {
+export async function wakeFromNowOn(wid: string): Promise<void> {
+  const policy = "always";
   let refused: unknown = null;
   try {
     await wake(wid, true);

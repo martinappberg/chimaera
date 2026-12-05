@@ -10,7 +10,10 @@ repo-root [AGENTS.md](../../../../AGENTS.md). The chat surface next door is
 **`schema.ts` is the single source of truth.** Every setting — its key, type,
 default, label, and grouping — is declared there once; the form (`SettingRow`,
 `AgentsSettings`) and the raw editor (`SettingsJson`) both derive from it. Add a
-setting by adding it to the schema, not by hand-wiring a control.
+setting by adding it to the schema, not by hand-wiring a control. A retired
+enum value a settings file may still hold is an entry in that setting's
+`aliases` (`sanitize` reads it as the option it became; the daemon must read it
+the same way): `agents.communication.wakes` keeps `auto` → `always`.
 
 `chat.codexSteering` is launch-scoped: its Agent default preserves the native
 Codex configuration; the Next step / Immediate choices override only newly

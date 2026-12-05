@@ -204,20 +204,17 @@ is not moved to the background: its result may be what the next step needs.
 
 - **What & when.** A message to an idle chat agent may start a turn — billed — only as
   Settings → Agents → **Agents may wake each other** says: **Ask me** (default: a wake
-  request, every time), **Within limits** (it wakes, inside the caps; stored `auto`), **Always**
-  (it wakes on every message, with no caps; the 10-posts-a-minute limit still holds), **Never**
-  (it waits for the agent's next turn or the user's hand-over). One exception: an agent and its
-  threads ([agents.md](agents.md#threads--conversations-under-an-agent)) are one piece of work,
-  so a message inside such a group (thread to parent, parent to thread, thread to a sibling
-  thread) wakes as under **Always** unless the setting is **Never** (`comms.rs`
-  `policy_between`); it still counts toward the workspace's wakes and passes the
-  10-posts-a-minute limit.
+  request, every time), **Always** (it wakes on every message; a stored `auto`, the retired
+  "Within limits", reads as Always), **Never** (it waits for the agent's next turn or the
+  user's hand-over). One exception: an agent and its threads
+  ([agents.md](agents.md#threads--conversations-under-an-agent)) are one piece of work, so a
+  message inside such a group (thread to parent, parent to thread, thread to a sibling thread)
+  wakes as under **Always** unless the setting is **Never** (`comms.rs` `policy_between`).
 - **How it's used.** A wake request shows where the user looks: a bar above the idle agent's
-  own composer — the sender, the message on one line, **Leave** · **Wake** (**Continue** past a
-  limit; `WakeRequestBar`) with a chevron beside it that wakes it "from now on": **Wake within
-  limits** or **Always wake** under Ask me, **Always continue** past a limit (`loosenChoices`;
-  it sets the policy, and a looser policy lets go of every request it no longer asks about, so
-  the other held agents wake too)
+  own composer — the sender, the message on one line, **Leave** · **Wake** (`WakeRequestBar`)
+  with a chevron beside it whose one entry, **Always wake**, wakes it "from now on"
+  (`WAKE_ALWAYS`; it sets the policy to Always, which lets go of every waiting request, so the
+  other waiting agents wake too)
   — an attention-colored glyph on its rail row, tab and focus-strip chip ("analyst sent a
   message — wake it?"), a "Message waiting" notification (`notifications.needsYou`; a click
   opens the agent), and a card in the dashboard's Open section ("analyst wants to wake reviewer:
@@ -228,22 +225,17 @@ is not moved to the background: its result may be what the next step needs.
   policy then. The user can also hand an agent its inbox (`POST /comms/deliver`, the
   Mastermind panel's inbox chip) or one Timeline message (`POST /timeline/{seq}/deliver`); a
   prompt the user types carries waiting messages too (claude's UserPromptSubmit hook).
-- **Key behaviors.** Caps: a fresh message wakes the same reader at most once per sender per 3
-  minutes (per pair, so a coordinator handing work to three idle agents wakes all three), 4
-  wakes per conversation (a reply chain; a reply isn't held to the 3 minutes — a quick second
-  question's answer would otherwise sit unread), and 20 agent wakes in a workspace since the
-  user last stepped in there — a prompt in one of its chats (the send at the socket) or Claude
-  terminals (their UserPromptSubmit; a chat's own UserPromptSubmit also fires for a wake, so it
-  doesn't count, and a Codex terminal's prompt never reaches the daemon), a Wake or Continue,
-  or a hand-over starts a new round. Time alone never
-  refills it: a loop left running overnight costs one round, while a coordinator's busy
-  afternoon never meets it as long as the user is there. Past a cap nothing is left unseen: a
-  message inside the 3 minutes wakes its reader once they have passed (the sender is told
-  "chimaera wakes it again in 2 min"); past the round the user is asked once — one
-  notification however many agents wait, each request saying "agents kept going" — and one
-  **Continue** lets every held agent go on and starts a new round; past the conversation's
-  limit the user is asked "X and Y have been going back and forth — let them continue?"
-  (Continue resets it). A wake
+- **Key behaviors.** No count ever holds a wake back. What paces agents is the post window:
+  each session sends at most 10 messages a minute (`take_post_slot`, shared with plugins'
+  Timeline notes), and the 11th is refused with "too many messages this minute — batch them
+  into one". Instead of a cap the sender is warned: chimaera counts the wakes in each
+  conversation (a fresh message and the replies that join it), and from the 4th,
+  `message_agent`'s answer adds "This conversation has woken an agent N times now: wrap it up
+  unless you have something new to add." — the message is still delivered and still wakes. The
+  count starts over when the user steps in: a prompt in one of the workspace's chats (the send
+  at the socket) or Claude terminals (their UserPromptSubmit; a chat's own UserPromptSubmit
+  also fires for a wake, so it doesn't count, and a Codex terminal's prompt never reaches the
+  daemon), a Wake, or a hand-over. A wake
   starts with a line saying why ("[chimaera delivered this while you were idle: it answers a
   question you asked]"). Terminal agents are never woken, whatever the policy. Wake requests
   are one per reader (a notification only for a new one), at most 16 per workspace, and vanish
@@ -260,7 +252,7 @@ is not moved to the background: its result may be what the next step needs.
   subagent has it moved to the background first, as for a peer's message), ACP workers queue it for the next turn, and an idle worker starts a turn —
   gated by the Mastermind's own ask-first/auto mode, not the wake policy; to a claude
   terminal the hook carrier. Messages to it (`to: "mastermind"`) wake an auto-mode Mastermind
-  within the caps and wait in the panel's inbox in ask-first mode.
+  and wait in the panel's inbox in ask-first mode.
 - **Off by default.** All of the above holds only while `mastermind.enabled` is on (Settings →
   Agents → **Mastermind**, daemon scope, default off). Every agent-facing use reads the binding
   through one predicate, `crates/chimaera-server/src/workspaces.rs` `agent_mastermind`, which
@@ -280,8 +272,8 @@ is not moved to the background: its result may be what the next step needs.
 
 - **What & when.** Settings → Agents → **Agents can see and message each other**
   (`agents.communication.enabled`, default on), **Agents may wake each other**
-  (`agents.communication.wakes`: `never` · `ask` · `auto` (Within limits) · `always`, default
-  `ask`; a PUT that loosens it releases the requests it no longer asks about,
+  (`agents.communication.wakes`: `never` · `ask` · `always`, default `ask`; a stored `auto`
+  reads as `always`; a PUT that switches it to Always releases every waiting request,
   `comms::policy_changed`) and **Messages may
   move a waiting subagent to the background** (`agents.communication.freeSubagents`, default
   off; Claude chats — see Delivery).
@@ -305,9 +297,9 @@ woke it; the switch off in Settings refused a running agent's `message_agent` at
 emptied its tool list to the base six, and the Mastermind panel showed its off banner.
 Later the same day: asked in plain words, a sonnet chat and an opus chat each put a question
 to the codex chat through `workspace_agents` / `read_agent` / `message_agent` and were woken
-by its answers; two haiku chats in a counting relay under **Within limits**
-woke each other four times (a reply within the 3 minutes included), the fifth asked the user,
-**Continue** gave four more; a codex **terminal** read its inbox with `read_messages` when
+by its answers; two haiku chats in a counting relay under the then "Within limits" policy
+(retired 2026-12-04) woke each other four times, the fifth asked the user, **Continue** gave
+four more; a codex **terminal** read its inbox with `read_messages` when
 prompted and answered with `message_agent`, pre-approved, which woke the asker; a codex chat,
 asked in plain words, started a conversation itself (`workspace_agents` → `read_agent` →
 `message_agent`) and read the haiku's answer, steered into its still-running turn.
@@ -370,8 +362,17 @@ _Captured 2026-09-29/30 from the maintainer, in the design conversation that pro
   not too distracting option". Agents are told not to send thanks or acknowledgements, as a
   brief instruction not to spam each other (since 2026-11-30 in `message_agent`'s
   description).
+- **No caps on agent messages (2026-12-04).** The maintainer: "There should be NO CAPS anymore
+  on agent messages I feel, just some thing where we pace them slightly so that they can't send
+  like 10msg a second or something (or some other smart caps)"; "I mean the caps I dont see the
+  point ? if so the agent should be warned instead if it is capped"; "just so things dont get
+  stuck for no reason (especially within sessions that have threads etc.)". So the per-pair
+  gap, the per-conversation limit and the unattended budget are gone, and Within limits with
+  them: the post window paces agents, and a conversation that keeps waking agents gets its
+  sender a warning instead of a stop. Settings changed with it, alongside threads: "feel like
+  settings need to work with these new stuff too and the threads".
 - **How settled it is (intended vs provisional):** the calls above are the maintainer's.
-  The mechanics — the carriers, the caps, the tool names, the header format — are how it
+  The mechanics — the carriers, the pace, the tool names, the header format — are how it
   works now.
 - **Deliberately open / where it may go:** a per-workspace "off here" override (later, if
   someone needs it); visibility across workspaces (not in v1).

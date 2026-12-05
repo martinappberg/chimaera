@@ -24,8 +24,9 @@
 //! - codex (and other hook-less) terminals: the inbox only (`read_messages`).
 //!
 //! An idle chat reader is woken — a real, billed turn — only as the user's
-//! wake policy (`agents.communication.wakes`) says, inside the caps below;
-//! a reply to a question the reader asked (`expect_reply`) wakes it without
+//! wake policy (`agents.communication.wakes`) says, and no count ever holds
+//! a wake back: the per-session post window paces senders, and a
+//! conversation that keeps waking agents gets its sender a warning; a reply to a question the reader asked (`expect_reply`) wakes it without
 //! asking the user. The Mastermind's own messages carry direction and wake
 //! a chat worker the way its old `message_agent` did (gated by its own ask/auto
 //! mode, not by the policy). Nothing ever types into a terminal agent.
@@ -33,7 +34,7 @@
 //! Talking isn't commanding: a peer's message reaches its reader framed as
 //! information and quoted; only the Mastermind's reads as direction.
 //!
-//! State: rate, wake and request windows in memory; per-workspace read state
+//! State: the post window, conversation wake counts and requests in memory; per-workspace read state
 //! in `<data_dir>/workspace/<ws>/comms.json` (capped JSON, atomic rewrite),
 //! so a restart neither re-delivers nor loses a message.
 
@@ -76,32 +77,13 @@ pub(crate) const TOOLS: [&str; 4] = [
 pub(crate) const SEND_TOOL: &str = "message_agent";
 
 /// Posts per session per minute — a looping agent can't flood the Timeline
-/// (shared with plugins' Timeline appends).
+/// (shared with plugins' Timeline appends). The only pace on agent wakes:
+/// nothing an agent sends is held back by a count (the maintainer's call,
+/// 2026-12-04: caps left agents stuck for no reason).
 const POSTS_PER_MINUTE: usize = 10;
-/// A fresh message (no `reply_to`) wakes the same reader at most this often
-/// per sender, one conversation (a reply chain) at most `THREAD_WAKES_MAX`
-/// times, and a workspace's agents at most `UNATTENDED_WAKES_MAX` times
-/// between two of the user's own actions there — agents messaging each
-/// other can't become a billed loop. A reply is bounded by its
-/// conversation, not the gap: a second question within the gap would
-/// otherwise leave its answer unread beside an asker waiting for it. Past a
-/// cap nothing is silently stranded: a message inside the gap wakes its
-/// reader once the gap has passed, and past the conversation's or the
-/// unattended limit the user is asked. Short under test, so the deferred
-/// wake can be watched.
-const WAKE_GAP: Duration = if cfg!(test) {
-    Duration::from_secs(5)
-} else {
-    Duration::from_secs(180)
-};
-/// Agent wakes a workspace's agents may make on their own since the user
-/// last stepped in there (a prompt to any of its agents, a Wake or Continue,
-/// a hand-over): past it the user is asked once, and Continue gives another
-/// round. It bounds what a loop left running overnight costs, where a rate
-/// per hour refilled forever and still stopped a busy coordinator's second
-/// round.
-const UNATTENDED_WAKES_MAX: usize = 20;
-const THREAD_WAKES_MAX: usize = 4;
+/// Wakes in one conversation (a reply chain) from which `message_agent`'s
+/// answer warns the sender; the message is still delivered and still wakes.
+const WAKE_WARN_AT: usize = 4;
 /// Conversations whose wake counts are kept (oldest forgotten first).
 const THREADS_TRACKED: usize = 512;
 /// What one hook answer carries at most; the rest waits for the next.
@@ -129,14 +111,11 @@ const READ_BYTES_MAX: usize = 16 * 1024;
 const AWAITING_MAX: usize = 64;
 
 /// What may start a turn in an idle agent (`agents.communication.wakes`).
-/// `Auto` is "Within limits" (the caps below, then the user is asked);
-/// `Always` wakes on every message with no caps — the posting rate limit
-/// is all that bounds it.
+/// `Always` wakes on every message; the post window is all that paces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WakePolicy {
     Never,
     Ask,
-    Auto,
     Always,
 }
 
@@ -145,7 +124,6 @@ impl WakePolicy {
         match self {
             WakePolicy::Never => "never",
             WakePolicy::Ask => "ask",
-            WakePolicy::Auto => "auto",
             WakePolicy::Always => "always",
         }
     }
@@ -153,8 +131,9 @@ impl WakePolicy {
     fn from_setting(value: Option<&str>) -> Self {
         match value {
             Some("never") => WakePolicy::Never,
-            Some("auto") => WakePolicy::Auto,
-            Some("always") => WakePolicy::Always,
+            // A stored "auto" (the retired "Within limits") reads as Always:
+            // it woke agents on their own, which is what Always now does.
+            Some("always" | "auto") => WakePolicy::Always,
             _ => WakePolicy::Ask,
         }
     }
@@ -172,7 +151,7 @@ pub(crate) fn enabled(state: &AppState) -> bool {
 
 /// Default `ask` (the maintainer's call, 2026-10-23, #344, reversing
 /// 2026-10-15's `auto`): the request shows in the idle agent's own chat,
-/// whose bar also switches the policy to Within limits or Always.
+/// whose bar also switches the policy to Always.
 pub(crate) fn wake_policy(state: &AppState) -> WakePolicy {
     policy_in(crate::lock(&state.settings).map_cached())
 }
@@ -237,9 +216,8 @@ pub(crate) struct WakeRequest {
     /// The newest message it covers.
     pub(crate) message: u64,
     pub(crate) text: String,
-    /// "ask" (the wake policy asks first) | "hop_limit" (a conversation
-    /// used its wakes; continuing is the user's call) | "unattended" (the
-    /// workspace's agents used their wakes since the user last stepped in).
+    /// "ask" (the wake policy asks first), the one reason left; kept on the
+    /// wire so clients that know others read it as before.
     pub(crate) reason: &'static str,
     pub(crate) created_ms: u64,
     #[serde(skip)]
@@ -249,16 +227,8 @@ pub(crate) struct WakeRequest {
 #[derive(Default)]
 struct CommsState {
     posts: HashMap<String, VecDeque<Instant>>,
-    /// Per (sender, reader): when the sender last woke that reader with a
-    /// fresh message. Per pair, so a coordinator handing out work to three
-    /// idle agents wakes all three.
-    woke_at: HashMap<(String, String), Instant>,
-    /// Per (workspace, reader): a wake held back by the gap is scheduled
-    /// (one timer per reader, however many messages wait behind it).
-    deferred: HashSet<(String, String)>,
-    /// Per workspace: agent wakes since the user last stepped in.
-    unattended: HashMap<String, usize>,
-    /// Per (workspace, thread root): wakes so far, with insertion order for
+    /// Per (workspace, conversation root): wakes since the user last stepped
+    /// in there, for the sender's warning, with insertion order for
     /// forgetting the oldest.
     thread_wakes: HashMap<(String, u64), usize>,
     thread_order: VecDeque<(String, u64)>,
@@ -315,8 +285,6 @@ impl Comms {
     pub(crate) fn forget_session(&self, sid: &str) {
         let mut st = crate::lock(&self.inner);
         st.posts.remove(sid);
-        st.woke_at.retain(|(from, to), _| from != sid && to != sid);
-        st.deferred.retain(|(_, reader)| reader != sid);
         st.in_flight.retain(|_, f| f.reader != sid);
         st.awaiting.retain(|(_, reader), _| reader != sid);
         let mut touched = Vec::new();
@@ -337,11 +305,9 @@ impl Comms {
         let mut st = crate::lock(&self.inner);
         st.inboxes.remove(ws);
         st.requests.remove(ws);
-        st.unattended.remove(ws);
         st.epochs.remove(ws);
         st.dirty.remove(ws);
         st.awaiting.retain(|(w, _), _| w != ws);
-        st.deferred.retain(|(w, _)| w != ws);
         st.last_message.remove(ws);
         st.in_flight.retain(|_, f| f.ws != ws);
         st.thread_wakes.retain(|(w, _), _| w != ws);
@@ -445,116 +411,31 @@ pub(crate) fn take_post_slot(state: &AppState, sid: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Which cap held a wake back.
-#[derive(Debug, PartialEq)]
-enum Capped {
-    /// The conversation used its wakes: continuing is the user's call.
-    Conversation,
-    /// The workspace's agents used their wakes since the user last stepped
-    /// in: the user is asked whether they keep going.
-    Unattended,
-    /// This sender woke this reader moments ago: the wake waits this long.
-    Gap(Duration),
-}
-
 impl CommsState {
-    /// Record a wake of `reader` by `sender` in `ws` (conversation `thread`)
-    /// if every cap allows one now.
-    fn claim_wake(
-        &mut self,
-        sender: &str,
-        reader: &str,
-        ws: &str,
-        thread: Option<(String, u64)>,
-    ) -> Result<(), Capped> {
-        if let Some(key) = &thread {
-            if self.thread_wakes.get(key).copied().unwrap_or(0) >= THREAD_WAKES_MAX {
-                return Err(Capped::Conversation);
-            }
-        }
-        self.woke_at.retain(|_, t| t.elapsed() < WAKE_GAP);
-        let pair = (sender.to_string(), reader.to_string());
-        if thread.is_none() {
-            if let Some(t) = self.woke_at.get(&pair) {
-                return Err(Capped::Gap(WAKE_GAP.saturating_sub(t.elapsed())));
-            }
-        }
-        if self.unattended.get(ws).copied().unwrap_or(0) >= UNATTENDED_WAKES_MAX {
-            return Err(Capped::Unattended);
-        }
-        self.record_wake(sender, reader, ws, thread);
-        Ok(())
-    }
-
-    /// [`Self::claim_wake`] under `policy`: Always checks no cap and only
-    /// counts the wake.
-    fn claim_wake_under(
-        &mut self,
-        policy: WakePolicy,
-        sender: &str,
-        reader: &str,
-        ws: &str,
-        thread: Option<(String, u64)>,
-    ) -> Result<(), Capped> {
-        if policy == WakePolicy::Always {
-            self.record_wake(sender, reader, ws, thread);
-            return Ok(());
-        }
-        self.claim_wake(sender, reader, ws, thread)
-    }
-
-    /// Count a wake with no cap checked (the Always policy), so
-    /// [`Self::release_wake`] undoes either kind alike and a switch back to
-    /// Within limits starts from what the agents really did.
-    fn record_wake(&mut self, sender: &str, reader: &str, ws: &str, thread: Option<(String, u64)>) {
-        *self.unattended.entry(ws.to_string()).or_insert(0) += 1;
-        // The gap is a fresh message's: a reply neither checks nor sets it.
-        match thread {
-            Some(key) => self.count_thread_wake(key),
-            None => {
-                // Pruned here too: under Always `claim_wake` never runs.
-                self.woke_at.retain(|_, t| t.elapsed() < WAKE_GAP);
-                self.woke_at
-                    .insert((sender.to_string(), reader.to_string()), Instant::now());
-            }
-        }
-    }
-
-    fn count_thread_wake(&mut self, key: (String, u64)) {
+    /// Count a wake in conversation `key`; the count it reached.
+    fn count_thread_wake(&mut self, key: (String, u64)) -> usize {
         let count = self.thread_wakes.entry(key.clone()).or_insert(0);
         if *count == 0 {
-            self.thread_order.push_back(key);
+            self.thread_order.push_back(key.clone());
         }
         *count += 1;
+        let reached = *count;
         while self.thread_order.len() > THREADS_TRACKED {
             if let Some(old) = self.thread_order.pop_front() {
                 self.thread_wakes.remove(&old);
             }
         }
+        reached
     }
 
-    /// Undo the wake `claim_wake` just recorded (the send failed).
-    fn release_wake(
-        &mut self,
-        sender: &str,
-        reader: &str,
-        ws: &str,
-        thread: Option<&(String, u64)>,
-    ) {
-        if let Some(used) = self.unattended.get_mut(ws) {
-            *used = used.saturating_sub(1);
-        }
-        match thread {
-            Some(key) => {
-                if let Some(count) = self.thread_wakes.get_mut(key) {
-                    *count = count.saturating_sub(1);
-                }
-            }
-            None => {
-                self.woke_at
-                    .remove(&(sender.to_string(), reader.to_string()));
-            }
-        }
+    fn thread_wakes(&self, key: &(String, u64)) -> usize {
+        self.thread_wakes.get(key).copied().unwrap_or(0)
+    }
+
+    /// The user stepped in: `ws`'s conversations start counting again.
+    fn forget_thread_wakes(&mut self, ws: &str) {
+        self.thread_wakes.retain(|(w, _), _| w != ws);
+        self.thread_order.retain(|(w, _)| w != ws);
     }
 
     /// The reader's unsettled messages, oldest first (a steer in flight is
@@ -650,14 +531,10 @@ impl CommsState {
     }
 
     /// Ask the user about a wake: one request per reader (a newer message
-    /// updates it; a hop-limit reason sticks). True for a new request — the
-    /// one that is announced.
+    /// updates it). True for a new request — the one that is announced.
     fn request(&mut self, ws: &str, mut req: WakeRequest) -> bool {
         let list = self.requests.entry(ws.to_string()).or_default();
         let fresh = if let Some(old) = list.iter_mut().find(|r| r.to_sid == req.to_sid) {
-            if old.reason == "hop_limit" {
-                req.reason = "hop_limit";
-            }
             req.id = old.id.clone();
             *old = req;
             false
@@ -828,7 +705,7 @@ impl Reader {
                 WakePolicy::Ask => {
                     "a message asks the user to wake it (a reply it asked for wakes it)"
                 }
-                WakePolicy::Auto | WakePolicy::Always => "a message wakes it",
+                WakePolicy::Always => "a message wakes it",
             },
         }
     }
@@ -1063,13 +940,12 @@ fn same_group(state: &AppState, a: &str, b: &str) -> bool {
     pa.as_deref() == Some(b) || pb.as_deref() == Some(a) || (pa.is_some() && pa == pb)
 }
 
-/// The wake policy between two sessions. Asking before a wake, and the caps
-/// on wakes, are for conversations the user keeps apart: an agent and its
-/// threads are one piece of work (the maintainer's call, 2026-12-04), so
-/// unless the policy is "Never" a message inside a group wakes an idle chat
-/// as under "Always": no question, no cap, only counted. What paces it is
-/// the per-session post window every message passes (`take_post_slot`). The
-/// flag says the group rule decided, for the words.
+/// The wake policy between two sessions. Asking before a wake is for
+/// conversations the user keeps apart: an agent and its threads are one
+/// piece of work (the maintainer's call, 2026-12-04), so unless the policy
+/// is "Never" a message inside a group wakes an idle chat as under "Always",
+/// without a wake request. The flag says the group rule decided, for the
+/// words.
 fn policy_between(
     state: &AppState,
     policy: WakePolicy,
@@ -1304,29 +1180,22 @@ enum Plan {
     Free(Vec<String>),
     /// `SendIfRunning` into the running turn (codex chat).
     Steer,
-    /// Start a turn now (policy + caps allowed it); the words say why.
+    /// Start a turn now (the policy allowed it); the words say why.
     Wake(&'static str),
-    /// Start a turn once this sender's gap for the reader has passed.
-    Later(Duration),
     /// The Mastermind's direction as an ordinary send (queued if busy).
     Direct,
     /// Ask the user (Needs you).
-    Request(&'static str),
+    Request,
     /// Wait in the inbox; the words say why.
     Inbox(&'static str),
 }
 
-/// Whether a message may wake an idle chat reader, and the caps allow it.
-#[allow(clippy::too_many_arguments)]
+/// Whether a message may wake an idle chat reader.
 fn decide_idle(
-    st: &mut CommsState,
     policy: WakePolicy,
-    sender: &str,
-    ws: &str,
     reader: &Reader,
     mastermind_auto: bool,
     reply_wake: bool,
-    thread: Option<(String, u64)>,
 ) -> Plan {
     if policy == WakePolicy::Never {
         return Plan::Inbox("the user doesn't let agents wake each other");
@@ -1335,42 +1204,25 @@ fn decide_idle(
         if !mastermind_auto {
             return Plan::Inbox("the Mastermind reads it when the user hands it over");
         }
-        // A reply is bounded by its conversation here too, not the gap.
-        // Past a limit its panel's inbox shows what waits.
-        return match st.claim_wake(sender, &reader.sid, ws, thread) {
-            Ok(()) => Plan::Wake("the user lets the Mastermind act on its own"),
-            Err(Capped::Gap(after)) => Plan::Later(after),
-            Err(Capped::Conversation) => {
-                Plan::Inbox("this conversation woke the Mastermind enough for now")
-            }
-            Err(Capped::Unattended) => Plan::Inbox(
-                "the agents here have woken each other enough since the user last stepped in",
-            ),
-        };
+        return Plan::Wake("the user lets the Mastermind act on its own");
     }
-    if policy == WakePolicy::Ask && !reply_wake {
-        return Plan::Request("ask");
+    if reply_wake {
+        return Plan::Wake("it answers a question you asked");
     }
-    match st.claim_wake_under(policy, sender, &reader.sid, ws, thread) {
-        Ok(()) if reply_wake => Plan::Wake("it answers a question you asked"),
-        Ok(()) => Plan::Wake(WAKE_ALLOWED),
-        Err(Capped::Gap(after)) => Plan::Later(after),
-        Err(Capped::Conversation) => Plan::Request("hop_limit"),
-        Err(Capped::Unattended) => Plan::Request("unattended"),
+    if policy == WakePolicy::Ask {
+        return Plan::Request;
     }
+    Plan::Wake(WAKE_ALLOWED)
 }
 
 /// The plan for one reader of a message from `sender`.
-#[allow(clippy::too_many_arguments)]
 fn plan_for(
-    st: &mut CommsState,
     policy: WakePolicy,
     sender: &Reader,
     reader: &Reader,
     broadcast: bool,
     mastermind_auto: bool,
     reply_wake: bool,
-    thread: Option<(String, u64)>,
 ) -> Plan {
     if !reader.alive {
         return Plan::Inbox("it has exited");
@@ -1397,16 +1249,7 @@ fn plan_for(
         (false, true, false) => Plan::Carrier,
         (false, false, _) => Plan::Inbox("a terminal without hooks"),
         (true, _, false) if broadcast => Plan::Inbox("broadcasts never wake anyone"),
-        (true, _, false) => decide_idle(
-            st,
-            policy,
-            &sender.sid,
-            &sender.ws,
-            reader,
-            mastermind_auto,
-            reply_wake,
-            thread,
-        ),
+        (true, _, false) => decide_idle(policy, reader, mastermind_auto, reply_wake),
     }
 }
 
@@ -1578,34 +1421,22 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
         .iter()
         .map(|r| policy_between(state, policy, &from.sid, &r.sid))
         .collect();
-    let plans: Vec<Plan> = {
-        let mut st = crate::lock(&state.comms.inner);
-        targets
-            .iter()
-            .zip(&between)
-            .map(|(r, &(policy, lifted))| {
-                let plan = plan_for(
-                    &mut st,
-                    policy,
-                    &from,
-                    r,
-                    broadcast,
-                    mastermind_auto,
-                    reply_wake,
-                    thread_key.clone(),
-                );
-                let plan = group_words(plan, lifted);
-                // The user sent this one by hand: an idle chat needs no
-                // second yes from them, whatever the wake setting.
-                let held = matches!(plan, Plan::Request(_) | Plan::Later(_) | Plan::Inbox(_));
-                if by_user && held && r.chat && r.alive && !r.busy && !r.mastermind {
-                    Plan::Wake("the user sent it to you")
-                } else {
-                    plan
-                }
-            })
-            .collect()
-    };
+    let plans: Vec<Plan> = targets
+        .iter()
+        .zip(&between)
+        .map(|(r, &(policy, lifted))| {
+            let plan = plan_for(policy, &from, r, broadcast, mastermind_auto, reply_wake);
+            let plan = group_words(plan, lifted);
+            // The user sent this one by hand: an idle chat needs no
+            // second yes from them, whatever the wake setting.
+            let held = matches!(plan, Plan::Request | Plan::Inbox(_));
+            if by_user && held && r.chat && r.alive && !r.busy && !r.mastermind {
+                Plan::Wake("the user sent it to you")
+            } else {
+                plan
+            }
+        })
+        .collect();
     let delivery = if broadcast {
         "inbox"
     } else {
@@ -1617,8 +1448,8 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             Plan::Steer => "next_step",
             Plan::Direct if targets[0].busy => "next_step",
             Plan::Wake(_) | Plan::Direct => "woke",
-            Plan::Request(_) => "asked",
-            Plan::Carrier | Plan::Inbox(_) | Plan::Later(_) => "inbox",
+            Plan::Request => "asked",
+            Plan::Carrier | Plan::Inbox(_) => "inbox",
         }
     };
     let to_field = if broadcast {
@@ -1655,9 +1486,7 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
         *last = (*last).max(posted.seq);
         if !broadcast {
             for (target, plan) in targets.iter().zip(&plans) {
-                // A held-back wake meets the policy again when its timer
-                // fires, as a missed turn's message does at the turn end.
-                let next_step = matches!(plan, Plan::Steer | Plan::Free(_) | Plan::Later(_))
+                let next_step = matches!(plan, Plan::Steer | Plan::Free(_))
                     || matches!(plan, Plan::Carrier | Plan::Inbox(_) if target.busy && target.chat && target.alive);
                 if next_step {
                     st.await_turn_end(&target.ws, &target.sid, posted.seq);
@@ -1694,6 +1523,10 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
     }
     state.changes.notify_waiters();
     let seq = posted.seq;
+    let wakes_so_far = (!broadcast && delivery == "woke").then(|| {
+        let key = thread_key.clone().unwrap_or((from.ws.clone(), seq));
+        crate::lock(&state.comms.inner).thread_wakes(&key)
+    });
     let mut answer = if broadcast {
         format!(
             "Sent (#{seq}) to everyone here ({} agents). Each can read it from its inbox; broadcasts never start an idle agent.",
@@ -1710,6 +1543,12 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             } else {
                 ", and wakes you if you've gone idle"
             }
+        ));
+    }
+    if let Some(n) = wakes_so_far.filter(|n| *n >= WAKE_WARN_AT) {
+        answer.push_str(&format!(
+            " This conversation has woken an agent {n} times now: wrap it up unless you have \
+             something new to add."
         ));
     }
     text(answer)
@@ -1839,12 +1678,9 @@ async fn execute(
             .await
             {
                 Ok(_) => {
-                    // A conversation's first wake counts toward its limit
-                    // too (a reply's was counted when it was claimed).
-                    if thread.is_none() {
-                        crate::lock(&state.comms.inner)
-                            .count_thread_wake((target.ws.clone(), posted.seq));
-                    }
+                    // A fresh message starts the conversation its replies join.
+                    let key = thread.unwrap_or((target.ws.clone(), posted.seq));
+                    crate::lock(&state.comms.inner).count_thread_wake(key);
                     crate::history::act(
                         state,
                         &target.ws,
@@ -1857,22 +1693,9 @@ async fn execute(
                 }
                 Err(err) => {
                     tracing::warn!(%err, to = %target.sid, "agent message wake not delivered");
-                    crate::lock(&state.comms.inner).release_wake(
-                        &from.sid,
-                        &target.sid,
-                        &target.ws,
-                        thread.as_ref(),
-                    );
                     "it waits in its inbox (it couldn't take the message right now)".into()
                 }
             }
-        }
-        Plan::Later(after) => {
-            defer_wake(state, &target.ws, &target.sid, after);
-            format!(
-                "you woke it moments ago, so chimaera wakes it again {} to read this",
-                soon(after)
-            )
         }
         Plan::Direct => {
             match deliver_all(
@@ -1909,7 +1732,7 @@ async fn execute(
                 Err(err) => format!("delivery failed ({err}); it waits in its inbox"),
             }
         }
-        Plan::Request(reason) => {
+        Plan::Request => {
             let req = WakeRequest {
                 id: format!("w-{}", chimaera_agent::model::fresh_uuid()),
                 to_sid: target.sid.clone(),
@@ -1923,27 +1746,14 @@ async fn execute(
                     .as_ref()
                     .map(|n| timeline::cap(&n.text, 300))
                     .unwrap_or_default(),
-                reason,
+                reason: "ask",
                 created_ms: crate::timeline::now_ms(),
                 thread,
             };
             ask_user(state, &target.ws, req);
-            match reason {
-                "hop_limit" => "you two have gone back and forth enough for now; the user was asked whether to let the conversation continue — until then it waits in its inbox".into(),
-                "unattended" => "agents here have woken each other enough since the user last stepped in; the user was asked whether to let them keep going — until then it waits in its inbox".into(),
-                _ => "it's idle; the user was asked whether to wake it — until then it waits in its inbox".into(),
-            }
+            "it's idle; the user was asked whether to wake it — until then it waits in its inbox"
+                .into()
         }
-    }
-}
-
-/// "in 40 s", "in 3 min": when a held-back wake comes.
-fn soon(after: Duration) -> String {
-    let secs = after.as_secs().max(1);
-    if secs < 60 {
-        format!("in {secs} s")
-    } else {
-        format!("in {} min", secs.div_ceil(60))
     }
 }
 
@@ -2159,45 +1969,16 @@ fn spawn_idle_check(state: &Arc<AppState>, sid: String) {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        idle_check(&state, &sid, "when your turn ended").await;
-    });
-}
-
-/// Run `idle_check` for a reader once `after` has passed: a wake the gap
-/// held back. One timer per reader; messages that come meanwhile wait
-/// behind it. Bounded by the gap itself.
-fn defer_wake(state: &Arc<AppState>, ws: &str, sid: &str, after: Duration) {
-    let key = (ws.to_string(), sid.to_string());
-    if !crate::lock(&state.comms.inner).deferred.insert(key.clone()) {
-        return;
-    }
-    let state = state.clone();
-    tokio::spawn(async move {
-        // A beat past the gap, so the claim made then succeeds.
-        tokio::time::sleep(after + Duration::from_millis(250)).await;
-        crate::lock(&state.comms.inner).deferred.remove(&key);
-        if enabled(&state) {
-            idle_check(&state, &key.1, "while you were idle").await;
-        }
+        idle_check(&state, &sid).await;
     });
 }
 
 /// Put a wake request in front of the user — Needs you, the reader's own
-/// chat, and (once per request) a notification. Past the unattended limit
-/// the user is asked once: one notification however many agents wait
-/// behind it, and one Continue lets them all go on (`post_wake`).
+/// chat, and (once per request) a notification.
 fn ask_user(state: &Arc<AppState>, ws: &str, req: WakeRequest) {
     let announce = req.clone();
     let to_sid = req.to_sid.clone();
-    let fresh = {
-        let mut st = crate::lock(&state.comms.inner);
-        let asked = req.reason == "unattended"
-            && st
-                .requests
-                .get(ws)
-                .is_some_and(|list| list.iter().any(|r| r.reason == "unattended"));
-        st.request(ws, req) && !asked
-    };
+    let fresh = crate::lock(&state.comms.inner).request(ws, req);
     // A send decided under the old policy can land its request just after a
     // looser policy's sweep (`policy_changed`): the policy is read after the
     // insert, so either the sweep sees the request or this sees the policy.
@@ -2209,7 +1990,7 @@ fn ask_user(state: &Arc<AppState>, ws: &str, req: WakeRequest) {
         let list = st.requests.entry(ws.to_string()).or_default();
         let req = list
             .iter()
-            .position(|r| r.to_sid == to_sid && lets_go(policy, r.reason))
+            .position(|r| r.to_sid == to_sid && lets_go(policy))
             .map(|pos| list.remove(pos));
         if req.is_some() {
             bump(&mut st, ws);
@@ -2220,12 +2001,7 @@ fn ask_user(state: &Arc<AppState>, ws: &str, req: WakeRequest) {
     };
     if let Some(req) = late {
         state.changes.notify_waiters();
-        tokio::spawn(release_held(
-            state.clone(),
-            ws.to_string(),
-            vec![req],
-            LOOSENED_WHY,
-        ));
+        tokio::spawn(release_held(state.clone(), ws.to_string(), vec![req]));
         return;
     }
     if fresh {
@@ -2248,38 +2024,25 @@ pub(crate) fn reask_for_tests(state: &Arc<AppState>, ws: &str) {
     }
 }
 
-/// Use up a workspace's unattended wakes (tests drive the limit without
-/// twenty real wakes).
+/// How many wakes conversation `root` in `ws` has counted.
 #[cfg(test)]
-pub(crate) fn use_unattended_wakes_for_tests(state: &AppState, ws: &str) {
-    crate::lock(&state.comms.inner)
-        .unattended
-        .insert(ws.to_string(), UNATTENDED_WAKES_MAX);
-}
-
-/// How many unattended wakes a workspace's agents have used.
-#[cfg(test)]
-pub(crate) fn unattended_wakes_for_tests(state: &AppState, ws: &str) -> usize {
-    crate::lock(&state.comms.inner)
-        .unattended
-        .get(ws)
-        .copied()
-        .unwrap_or(0)
+pub(crate) fn thread_wakes_for_tests(state: &AppState, ws: &str, root: u64) -> usize {
+    crate::lock(&state.comms.inner).thread_wakes(&(ws.to_string(), root))
 }
 
 /// The user acted in `sid`'s workspace — a prompt to one of its agents, a
-/// Wake or Continue, a hand-over: its agents' unattended wakes start over.
+/// Wake, a hand-over: its conversations' wake counts (the sender's warning)
+/// start over.
 pub(crate) fn user_stepped_in(state: &AppState, sid: &str) {
     let Some(ws) = crate::lock(&state.session_workspaces).get(sid).cloned() else {
         return;
     };
-    crate::lock(&state.comms.inner).unattended.remove(&ws);
+    crate::lock(&state.comms.inner).forget_thread_wakes(&ws);
 }
 
-/// A chat reader went idle with messages it never read (its turn ended, or
-/// a held-back wake came due): wake it, ask the user, or leave them,
-/// exactly as a fresh message would. `when` words the wake's why-line.
-async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
+/// A chat reader's turn ended with messages it never read: wake it, ask the
+/// user, or leave them, exactly as a fresh message would.
+async fn idle_check(state: &Arc<AppState>, sid: &str) {
     let Some(reader) = reader(state, sid) else {
         return;
     };
@@ -2355,23 +2118,13 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
         .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
         .is_some_and(|m| m.mode == crate::workspaces::MastermindMode::Auto);
     let (policy, lifted) = policy_between(state, policy, &from.sid, &reader.sid);
-    let plan = {
-        let mut st = crate::lock(&state.comms.inner);
-        let plan = decide_idle(
-            &mut st,
-            policy,
-            &from.sid,
-            &reader.ws,
-            &reader,
-            mastermind_auto,
-            reply.is_some(),
-            thread.clone(),
-        );
-        group_words(plan, lifted)
-    };
+    let plan = group_words(
+        decide_idle(policy, &reader, mastermind_auto, reply.is_some()),
+        lifted,
+    );
     match plan {
         Plan::Wake(reason) => {
-            let why = format!("[chimaera delivered these {when}: {reason}]");
+            let why = format!("[chimaera delivered these when your turn ended: {reason}]");
             match deliver_all(
                 state,
                 &reader,
@@ -2380,37 +2133,25 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
             )
             .await
             {
-                Ok(n) if n > 0 => crate::history::act(
-                    state,
-                    &reader.ws,
-                    &from.sid,
-                    "wake_agent",
-                    Some(&reader.sid),
-                    Some(&trigger_note.text),
-                ),
+                Ok(n) if n > 0 => {
+                    let key = thread.unwrap_or((reader.ws.clone(), trigger.seq));
+                    crate::lock(&state.comms.inner).count_thread_wake(key);
+                    crate::history::act(
+                        state,
+                        &reader.ws,
+                        &from.sid,
+                        "wake_agent",
+                        Some(&reader.sid),
+                        Some(&trigger_note.text),
+                    );
+                }
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(%err, session = %reader.sid, "idle wake not delivered");
-                    crate::lock(&state.comms.inner).release_wake(
-                        &from.sid,
-                        &reader.sid,
-                        &reader.ws,
-                        thread.as_ref(),
-                    );
                 }
             }
         }
-        Plan::Later(after) => {
-            // Still undecided: they meet the policy again when it fires.
-            {
-                let mut st = crate::lock(&state.comms.inner);
-                for e in &unread {
-                    st.await_turn_end(&reader.ws, &reader.sid, e.seq);
-                }
-            }
-            defer_wake(state, &reader.ws, &reader.sid, after);
-        }
-        Plan::Request(reason) => {
+        Plan::Request => {
             let req = WakeRequest {
                 id: format!("w-{}", chimaera_agent::model::fresh_uuid()),
                 to_sid: reader.sid.clone(),
@@ -2420,7 +2161,7 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
                 from_agent: from.agent.clone(),
                 message: trigger.seq,
                 text: timeline::cap(&trigger_note.text, 300),
-                reason,
+                reason: "ask",
                 created_ms: crate::timeline::now_ms(),
                 thread,
             };
@@ -2958,38 +2699,9 @@ pub(crate) async fn post_wake(
     let Some(target) = reader(&state, &req.to_sid) else {
         return fail(StatusCode::CONFLICT, "that agent is gone");
     };
-    // The user approved: the conversation's wake count restarts, the
-    // workspace's agents get a new round of wakes, and a Continue past that
-    // limit lets every agent it held back go on — the user is asked once.
-    let held: Vec<WakeRequest> = {
-        let mut st = crate::lock(&state.comms.inner);
-        if let Some(key) = &req.thread {
-            st.thread_wakes.remove(key);
-        }
-        st.unattended.remove(&id);
-        let held = if req.reason == "unattended" {
-            let list = st.requests.entry(id.clone()).or_default();
-            let (held, keep): (Vec<_>, Vec<_>) = std::mem::take(list)
-                .into_iter()
-                .partition(|r| r.reason == "unattended");
-            *list = keep;
-            held
-        } else {
-            Vec::new()
-        };
-        if !held.is_empty() {
-            bump(&mut st, &id);
-        }
-        held
-    };
-    // Detached: a window that closes mid-answer must neither strand the
-    // held agents (already taken out of the list) nor half-finish a send's
-    // claim, and the click answers once its own agent has the message.
-    if !held.is_empty() {
-        let why = "[chimaera delivered these because the user let the agents in this workspace \
-                   keep going]";
-        tokio::spawn(release_held(state.clone(), id.clone(), held, why));
-    }
+    user_stepped_in(&state, &target.sid);
+    // Detached: a window that closes mid-answer must not half-finish the
+    // send, and the click answers once its agent has the message.
     let why = "[chimaera delivered these because the user approved waking you for messages from \
                other agents in this workspace]";
     let send = {
@@ -3015,22 +2727,18 @@ pub(crate) async fn post_wake(
     }
 }
 
-/// Whether `policy` no longer asks about a request held for `reason`.
-fn lets_go(policy: WakePolicy, reason: &str) -> bool {
-    match policy {
-        WakePolicy::Always => true,
-        WakePolicy::Auto => reason == "ask",
-        WakePolicy::Never | WakePolicy::Ask => false,
-    }
+/// Whether `policy` no longer asks about a waiting request.
+fn lets_go(policy: WakePolicy) -> bool {
+    policy == WakePolicy::Always
 }
 
 const LOOSENED_WHY: &str =
     "[chimaera delivered these because the user now lets agents in this workspace wake each other]";
 
-/// The user loosened the wake policy (Settings, or the wake bar's
-/// "Within limits" / "Always"): the requests it no longer asks about go,
-/// and their agents wake under it. Ask → Within limits lets go of the
-/// plain asks (a limit's Continue still asks); Always lets go of every one.
+/// The user loosened the wake policy to Always (Settings, or the wake bar's
+/// "from now on"): every waiting request goes, and its agent wakes. A
+/// stored "auto" already reads as Always, so a switch between the two
+/// changes nothing here.
 pub(crate) fn policy_changed(state: &Arc<AppState>, before: WakePolicy, after: WakePolicy) {
     if before == after || !enabled(state) {
         return;
@@ -3041,7 +2749,7 @@ pub(crate) fn policy_changed(state: &Arc<AppState>, before: WakePolicy, after: W
         for (ws, list) in st.requests.iter_mut() {
             let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(list)
                 .into_iter()
-                .partition(|r| lets_go(after, r.reason));
+                .partition(|_| lets_go(after));
             *list = keep;
             if !go.is_empty() {
                 out.push((ws.clone(), go));
@@ -3057,78 +2765,34 @@ pub(crate) fn policy_changed(state: &Arc<AppState>, before: WakePolicy, after: W
     }
     state.changes.notify_waiters();
     for (ws, held) in released {
-        tokio::spawn(release_held(state.clone(), ws, held, LOOSENED_WHY));
+        tokio::spawn(release_held(state.clone(), ws, held));
     }
 }
 
-/// Wake agents whose requests the user let go: every other agent the
-/// unattended limit held back after a Continue, or every request a looser
-/// wake policy no longer asks about. Each is an agent wake like any other —
-/// within limits it counts against the round and keeps the pair's gap and
-/// the conversation's limit; under Always it is only counted.
-async fn release_held(state: Arc<AppState>, ws: String, held: Vec<WakeRequest>, why: &'static str) {
+/// Wake agents whose requests a looser wake policy no longer asks about.
+/// Each is an agent wake like any other, counted in its conversation.
+async fn release_held(state: Arc<AppState>, ws: String, held: Vec<WakeRequest>) {
     for other in held {
         let Some(target) = reader(&state, &other.to_sid).filter(|r| r.alive && r.chat) else {
             continue;
         };
-        let policy = wake_policy(&state);
-        let claim = crate::lock(&state.comms.inner).claim_wake_under(
-            policy,
-            &other.from_sid,
-            &target.sid,
-            &ws,
-            other.thread.clone(),
-        );
-        match claim {
-            Ok(()) => {
-                match deliver_all(
-                    &state,
-                    &target,
-                    Some(why),
-                    chimaera_agent::model::ORIGIN_AGENT,
-                )
-                .await
-                {
-                    Ok(n) if n > 0 => crate::history::act(
-                        &state,
-                        &ws,
-                        "you",
-                        "wake_agent",
-                        Some(&target.sid),
-                        None,
-                    ),
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(%err, session = %target.sid, "continued wake not delivered");
-                        crate::lock(&state.comms.inner).release_wake(
-                            &other.from_sid,
-                            &target.sid,
-                            &ws,
-                            other.thread.as_ref(),
-                        );
-                    }
-                }
+        match deliver_all(
+            &state,
+            &target,
+            Some(LOOSENED_WHY),
+            chimaera_agent::model::ORIGIN_AGENT,
+        )
+        .await
+        {
+            Ok(n) if n > 0 => {
+                let key = other.thread.unwrap_or((ws.clone(), other.message));
+                crate::lock(&state.comms.inner).count_thread_wake(key);
+                crate::history::act(&state, &ws, "you", "wake_agent", Some(&target.sid), None);
             }
-            Err(Capped::Gap(after)) => {
-                crate::lock(&state.comms.inner).await_turn_end(&ws, &target.sid, other.message);
-                defer_wake(&state, &ws, &target.sid, after);
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, session = %target.sid, "released wake not delivered");
             }
-            Err(Capped::Conversation) => ask_user(
-                &state,
-                &ws,
-                WakeRequest {
-                    reason: "hop_limit",
-                    ..other
-                },
-            ),
-            Err(Capped::Unattended) => ask_user(
-                &state,
-                &ws,
-                WakeRequest {
-                    reason: "unattended",
-                    ..other
-                },
-            ),
         }
     }
     state.changes.notify_waiters();
@@ -3487,143 +3151,52 @@ mod tests {
     }
 
     #[test]
-    fn wakes_are_capped_per_pair_workspace_and_conversation() {
-        let gap = |r: Result<(), Capped>| matches!(r, Err(Capped::Gap(d)) if d <= WAKE_GAP);
-        let mut st = CommsState::default();
-        assert_eq!(st.claim_wake("a", "r", "w", None), Ok(()));
-        assert!(
-            gap(st.claim_wake("a", "r", "w", None)),
-            "one sender, one wake of a reader per gap"
-        );
-        assert_eq!(
-            st.claim_wake("a", "r2", "w", None),
-            Ok(()),
-            "a coordinator wakes each idle agent it hands work to"
-        );
-        for i in 0..UNATTENDED_WAKES_MAX - 2 {
-            assert_eq!(st.claim_wake(&format!("s{i}"), "r", "w", None), Ok(()));
-        }
-        assert_eq!(
-            st.claim_wake("late", "r", "w", None),
-            Err(Capped::Unattended),
-            "the agents' wakes since the user last stepped in"
-        );
-        assert_eq!(
-            st.claim_wake("late", "r", "other", None),
-            Ok(()),
-            "per workspace"
-        );
-        // Time alone never refills it; the user stepping in does.
-        st.unattended.remove("w");
-        assert_eq!(st.claim_wake("late", "r3", "w", None), Ok(()));
-        // A failed wake gives its share back.
-        st.release_wake("late", "r3", "w", None);
-        assert_eq!(st.unattended["w"], 0);
-
-        let mut st = CommsState::default();
-        let thread = Some(("w".to_string(), 7u64));
-        // One pair going back and forth: the gap doesn't stop a reply,
-        // the conversation's limit does.
-        for i in 0..THREAD_WAKES_MAX {
-            let (sender, reader) = if i % 2 == 0 {
-                ("t-a", "t-b")
-            } else {
-                ("t-b", "t-a")
-            };
-            assert_eq!(
-                st.claim_wake(sender, reader, "w", thread.clone()),
-                Ok(()),
-                "wake {i}"
-            );
-        }
-        assert_eq!(
-            st.claim_wake("t-next", "t-a", "w", thread.clone()),
-            Err(Capped::Conversation),
-            "the conversation used its wakes"
-        );
-        st.release_wake("t-a", "t-b", "w", thread.as_ref());
-        assert_eq!(st.claim_wake("t-next", "t-a", "w", thread), Ok(()));
-
-        // A reply's wake leaves a sender's fresh-message gap alone, claimed
-        // or released.
-        let mut st = CommsState::default();
-        let thread = Some(("w".to_string(), 3u64));
-        assert_eq!(st.claim_wake("r", "x", "w", None), Ok(()));
-        assert_eq!(st.claim_wake("r", "x", "w", thread.clone()), Ok(()));
-        st.release_wake("r", "x", "w", thread.as_ref());
-        assert!(
-            gap(st.claim_wake("r", "x", "w", None)),
-            "the fresh gap outlives a released reply"
-        );
-        // A failed fresh wake gives its gap back.
-        st.release_wake("r", "x", "w", None);
-        assert_eq!(st.claim_wake("r", "x", "w", None), Ok(()));
+    fn a_stored_auto_reads_as_always() {
+        assert_eq!(WakePolicy::from_setting(Some("auto")), WakePolicy::Always);
+        assert_eq!(WakePolicy::from_setting(Some("always")), WakePolicy::Always);
+        assert_eq!(WakePolicy::from_setting(Some("never")), WakePolicy::Never);
+        assert_eq!(WakePolicy::from_setting(None), WakePolicy::Ask);
+        assert_eq!(WakePolicy::Always.as_str(), "always");
+        assert!(lets_go(WakePolicy::Always));
+        assert!(!lets_go(WakePolicy::Ask) && !lets_go(WakePolicy::Never));
     }
 
     #[test]
-    fn past_a_cap_an_idle_reader_is_woken_later_or_the_user_is_asked() {
-        let from = reader("s-a");
-        let to = reader("s-b");
-        let plan = |st: &mut CommsState, policy| {
-            plan_for(st, policy, &from, &to, false, false, false, None)
-        };
+    fn conversation_wakes_are_counted_bounded_and_forgotten_when_the_user_steps_in() {
         let mut st = CommsState::default();
-        assert!(matches!(plan(&mut st, WakePolicy::Auto), Plan::Wake(_)));
-        assert!(
-            matches!(plan(&mut st, WakePolicy::Auto), Plan::Later(d) if d <= WAKE_GAP),
-            "inside the gap: woken once it passes, never left unseen"
-        );
-        let mut st = CommsState::default();
-        for i in 0..UNATTENDED_WAKES_MAX {
-            st.claim_wake(&format!("s{i}"), "elsewhere", "w", None)
-                .unwrap();
+        let key = ("w".to_string(), 7u64);
+        for i in 1..=10 {
+            assert_eq!(st.count_thread_wake(key.clone()), i, "never capped");
         }
-        assert_eq!(
-            plan(&mut st, WakePolicy::Auto),
-            Plan::Request("unattended"),
-            "the agents used their wakes since the user stepped in: the user decides"
-        );
-        assert_eq!(soon(Duration::from_secs(40)), "in 40 s");
-        assert_eq!(soon(Duration::from_secs(170)), "in 3 min");
+        st.count_thread_wake(("other".to_string(), 1));
+        st.forget_thread_wakes("w");
+        assert_eq!(st.thread_wakes(&key), 0);
+        assert_eq!(st.thread_wakes(&("other".to_string(), 1)), 1);
+        for root in 0..(THREADS_TRACKED as u64 + 10) {
+            st.count_thread_wake(("w".to_string(), root));
+        }
+        assert_eq!(st.thread_order.len(), THREADS_TRACKED);
+        assert_eq!(st.thread_wakes.len(), THREADS_TRACKED);
     }
 
     #[test]
     fn busy_acp_readers_keep_messages_until_the_turn_ends() {
         for agent in ["agy", "grok", "extension.future"] {
-            let mut st = CommsState::default();
             let from = reader("s-from");
             let mut to = reader("s-to");
             to.agent = agent.into();
             to.busy = true;
             assert_eq!(
-                plan_for(
-                    &mut st,
-                    WakePolicy::Auto,
-                    &from,
-                    &to,
-                    false,
-                    false,
-                    false,
-                    None
-                ),
+                plan_for(WakePolicy::Always, &from, &to, false, false, false),
                 Plan::Inbox("its current turn is still running")
             );
             assert_eq!(
-                to.reach(WakePolicy::Auto, false),
+                to.reach(WakePolicy::Always, false),
                 "messages wait until its current turn finishes"
             );
             to.busy = false;
             assert!(matches!(
-                plan_for(
-                    &mut st,
-                    WakePolicy::Auto,
-                    &from,
-                    &to,
-                    false,
-                    false,
-                    false,
-                    None
-                ),
+                plan_for(WakePolicy::Always, &from, &to, false, false, false),
                 Plan::Wake(_)
             ));
         }
@@ -3634,23 +3207,13 @@ mod tests {
     /// the message mid-turn, whatever the agent is called.
     #[test]
     fn a_busy_chat_that_steers_reads_messages_at_its_next_step() {
-        let mut st = CommsState::default();
         let from = reader("s-from");
         let mut to = reader("s-to");
         to.agent = "agy".into();
         to.busy = true;
         to.steers = true;
         assert_eq!(
-            plan_for(
-                &mut st,
-                WakePolicy::Never,
-                &from,
-                &to,
-                false,
-                false,
-                false,
-                None
-            ),
+            plan_for(WakePolicy::Never, &from, &to, false, false, false),
             Plan::Steer
         );
         assert_eq!(
@@ -3661,99 +3224,67 @@ mod tests {
 
     #[test]
     fn plans_follow_surface_state_and_policy() {
-        let mut st = CommsState::default();
         let from = reader("s-a");
         let mut to = reader("s-b");
-        let plan = |st: &mut CommsState, to: &Reader, policy, reply| {
-            plan_for(st, policy, &from, to, false, false, reply, None)
-        };
+        let plan = |to: &Reader, policy, reply| plan_for(policy, &from, to, false, false, reply);
         to.busy = true;
-        assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Carrier);
+        assert_eq!(plan(&to, WakePolicy::Ask, false), Plan::Carrier);
         to.agent = "codex".into();
         to.steers = true;
-        assert_eq!(plan(&mut st, &to, WakePolicy::Ask, false), Plan::Steer);
+        assert_eq!(plan(&to, WakePolicy::Ask, false), Plan::Steer);
         to.chat = false;
         assert!(matches!(
-            plan(&mut st, &to, WakePolicy::Auto, false),
+            plan(&to, WakePolicy::Always, false),
             Plan::Inbox(_)
         ));
         to.chat = true;
         to.busy = false;
-        assert!(matches!(
-            plan(&mut st, &to, WakePolicy::Never, true),
-            Plan::Inbox(_)
-        ));
+        assert!(matches!(plan(&to, WakePolicy::Never, true), Plan::Inbox(_)));
+        assert_eq!(plan(&to, WakePolicy::Ask, false), Plan::Request);
         assert_eq!(
-            plan(&mut st, &to, WakePolicy::Ask, false),
-            Plan::Request("ask")
-        );
-        assert_eq!(
-            plan(&mut st, &to, WakePolicy::Ask, true),
+            plan(&to, WakePolicy::Ask, true),
             Plan::Wake("it answers a question you asked"),
             "a reply it asked for"
         );
-        let mut other = CommsState::default();
-        assert!(matches!(
-            plan(&mut other, &to, WakePolicy::Auto, false),
-            Plan::Wake(_)
-        ));
+        // Always: every message wakes, however many came before.
+        for _ in 0..30 {
+            assert_eq!(
+                plan(&to, WakePolicy::Always, false),
+                Plan::Wake(WAKE_ALLOWED)
+            );
+        }
         let mut mm = to.clone();
         mm.mastermind = true;
         assert!(
-            matches!(plan(&mut st, &mm, WakePolicy::Auto, false), Plan::Inbox(_)),
+            matches!(plan(&mm, WakePolicy::Always, false), Plan::Inbox(_)),
             "an ask-first Mastermind waits for the user"
         );
         let mut sender_mm = from.clone();
         sender_mm.mastermind = true;
         assert_eq!(
-            plan_for(
-                &mut st,
-                WakePolicy::Never,
-                &sender_mm,
-                &to,
-                false,
-                false,
-                false,
-                None
-            ),
+            plan_for(WakePolicy::Never, &sender_mm, &to, false, false, false),
             Plan::Direct,
             "the Mastermind's direction isn't the peers' policy"
         );
-        // An auto Mastermind: two quick replies in one conversation both
-        // wake it; the conversation's limit, not the gap, stops them.
-        let mut st = CommsState::default();
-        let thread = Some(("w".to_string(), 5u64));
-        for i in 0..THREAD_WAKES_MAX {
+        // An auto Mastermind: every reply wakes it, with no count.
+        for i in 0..10 {
             assert!(
                 matches!(
-                    plan_for(
-                        &mut st,
-                        WakePolicy::Ask,
-                        &from,
-                        &mm,
-                        false,
-                        true,
-                        true,
-                        thread.clone()
-                    ),
+                    plan_for(WakePolicy::Ask, &from, &mm, false, true, true),
                     Plan::Wake(_)
                 ),
                 "reply {i}"
             );
         }
-        assert!(matches!(
-            plan_for(
-                &mut st,
-                WakePolicy::Ask,
-                &from,
-                &mm,
-                false,
-                true,
-                true,
-                thread
-            ),
-            Plan::Inbox(_)
-        ));
+        // A wake the group rule allowed reads as the group's.
+        assert_eq!(
+            group_words(plan(&to, WakePolicy::Always, false), true),
+            Plan::Wake(WAKE_IN_GROUP)
+        );
+        assert_eq!(
+            group_words(plan(&to, WakePolicy::Always, false), false),
+            Plan::Wake(WAKE_ALLOWED)
+        );
     }
 
     /// Pass 44: a reader blocked on a subagent hears a message now where its
@@ -3776,17 +3307,8 @@ mod tests {
         let mut to = reader("s-b");
         to.busy = true;
         to.wait = Some(waiting(WaitKind::Subagent, "tu-1"));
-        let plan = |st: &mut CommsState, to: &Reader, broadcast: bool| {
-            plan_for(
-                st,
-                WakePolicy::Ask,
-                &from,
-                to,
-                broadcast,
-                false,
-                false,
-                None,
-            )
+        let plan = |_: &mut CommsState, to: &Reader, broadcast: bool| {
+            plan_for(WakePolicy::Ask, &from, to, broadcast, false, false)
         };
         // A claude chat, by default: the subagent is left alone and the
         // sender is told when the message will be read.

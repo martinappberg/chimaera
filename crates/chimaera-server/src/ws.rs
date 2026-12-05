@@ -1010,7 +1010,7 @@ async fn handle_chat(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                             // message can show after replay.
                             let saved = crate::upload::save_send_images(&state, &id, &mut cmd).await;
                             // The user's own prompt: agent communication's
-                            // unattended wakes start over in this workspace.
+                            // conversation wake counts start over here.
                             let prompt = matches!(
                                 cmd,
                                 chimaera_agent::model::AgentCommand::Send { .. }
