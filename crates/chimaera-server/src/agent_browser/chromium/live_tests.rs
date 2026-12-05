@@ -41,11 +41,10 @@ const PAGE: &str = r#"<!doctype html>
 type Hits = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// 100 ms polls for a closed browser's tree and profile to go. Windows
-/// gives 20 s: Chrome's own shutdown there took 0.2 to 3 s after
-/// `Browser.close`, and the profile can only go once the exit is reported
-/// (a process still holding a file blocks its removal); once, after the
-/// kill that follows a 3 s wait, the exit was reported over 12 s later.
-const GONE_POLLS: u32 = if cfg!(windows) { 200 } else { 50 };
+/// gives 150 s, past the exit watcher's `PROFILE_RM_PATIENCE`: the job
+/// empties at once, but Windows closes a terminated process's files only
+/// once it has torn it down, which took up to a minute on a loaded host.
+const GONE_POLLS: u32 = if cfg!(windows) { 1500 } else { 50 };
 
 /// A tiny HTTP/1.1 server on all loopback names: `/` the page, `/next` a
 /// second page, `/framed` a frame, `/slow` after 1.2 s, `/redirect` to a
@@ -177,7 +176,8 @@ async fn drives_a_real_chromium() {
     lock(&state.settings).put(map).unwrap();
 
     let (port, hits) = serve().await;
-    let c = Chromium::new();
+    // Profiles under the test's folder, as the state's own engine does.
+    let c = Chromium::with_profile_root(Some(data.join("run")));
     // The engine refuses while the login-node question is open; the core
     // runs this detection before it asks (tools.rs does).
     let _ = state.compute.detection().await;
@@ -230,6 +230,7 @@ async fn drives_a_real_chromium() {
         )
     };
     assert!(profile.is_dir());
+    assert!(profile.starts_with(&data), "the profile is the test's");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -910,7 +911,9 @@ async fn drives_a_real_chromium() {
             b.profile.clone(),
         )
     };
-    c.shutdown();
+    // The removal thread's handle: the daemon joins it off the reactor
+    // (lifecycle.rs); here the polls below wait instead.
+    drop(c.shutdown());
     let mut gone = false;
     for _ in 0..50 {
         if !tree.alive() {

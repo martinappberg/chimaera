@@ -20,8 +20,11 @@
 //! they are closed right after it. A process the daemon starts with
 //! inheritance on in that window (std's `Command` always asks for it) may
 //! inherit them too; it can't speak the protocol, but the browser's end of
-//! a pipe it holds keeps that pipe open after the browser exits, so
-//! pending calls then time out instead of failing at once.
+//! a pipe it holds keeps that pipe open after the browser exits, so the
+//! daemon's end never reads EOF. That is why the exit the wait thread
+//! reports, not EOF, ends the connection: `Conn::shutdown` fails pending
+//! calls and stops the reader and writer, which drop the server ends, and
+//! the stderr reader stops shortly after.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -211,7 +214,7 @@ fn create_suspended(
             return Err(io::Error::last_os_error());
         }
     }
-    let attrs = AttributeList::new(inherit)?;
+    let mut attrs = AttributeList::new(inherit)?;
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -277,7 +280,7 @@ impl<'a> AttributeList<'a> {
         {
             return Err(io::Error::last_os_error());
         }
-        let list = AttributeList {
+        let mut list = AttributeList {
             buf,
             _handles: handles,
         };
@@ -299,8 +302,9 @@ impl<'a> AttributeList<'a> {
         Ok(list)
     }
 
-    fn ptr(&self) -> *mut core::ffi::c_void {
-        self.buf.as_ptr().cast_mut().cast()
+    /// `&mut self`: the API writes through this pointer.
+    fn ptr(&mut self) -> *mut core::ffi::c_void {
+        self.buf.as_mut_ptr().cast()
     }
 }
 

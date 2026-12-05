@@ -151,7 +151,14 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   daemon handle reaches the browser (`chromium/windows.rs`). The browser starts suspended and
   runs only once it is in a kill-on-close Job Object (`chimaera_core::proc::ProcessTree`), so
   closing its last page, stopping the daemon, or the daemon crashing leaves no `chrome.exe` or
-  `msedge.exe` behind. The browser's stderr is a third pipe, kept for startup diagnostics as on
+  `msedge.exe` process running: every one is ended at once, though Windows may list it a while
+  longer as it tears it down. Until that teardown closes the process's files (up to a minute on a
+  loaded host), Windows refuses to delete them, so after the browser's exit the daemon keeps
+  trying to remove the profile folder for two minutes. A profile it couldn't remove before it
+  exited (or crashed) stays until the next daemon start, which sweeps every `browser-*` profile
+  that no running browser holds. The exit, not the pipe's end, closes the
+  DevTools connection: a process that inherited the pipe handles while the browser started can
+  keep the pipe open. The browser's stderr is a third pipe, kept for startup diagnostics as on
   Unix.
 - **A browser from a plugin (opt-in download).** A plugin's manifest may name one of its
   `[[programs]]` that one of its `[[tools]]` installs as `provides.browser`

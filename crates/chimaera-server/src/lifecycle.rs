@@ -164,6 +164,13 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // does. Before the ledger restores anything: a restored session then
     // writes its files anew instead of losing them mid-sweep.
     crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
+    // The same for headless browser profiles a dying browser kept Windows
+    // from removing; before anything can launch this daemon's browser.
+    state
+        .browsers
+        .chromium
+        .sweep_stale_profiles_at_start()
+        .await;
 
     // A cluster workspace job registers the workspace it was started for
     // (under the cluster's id) before anything — the ledger's resurrection
@@ -287,9 +294,14 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // A relay child (`ssh -N -L`) outlives its parent unless killed — never
     // strand one on a login node.
     proxy::shutdown_relays(&state);
-    // Same for a headless Chromium the agent browser launched (its whole
-    // process group).
-    state.browsers.chromium.shutdown();
+    // Same for a headless Chromium the agent browser launched: its process
+    // group on Unix, its Job Object on Windows (which also dies with this
+    // process, however it exits). Its profile's removal retries for up to a
+    // second on Windows; wait for it off the reactor, or the exit cuts it
+    // short. A profile it still misses goes at the next start's sweep.
+    if let Some(rm) = state.browsers.chromium.shutdown() {
+        let _ = tokio::task::spawn_blocking(move || rm.join()).await;
+    }
 
     // Dead-but-visible chats (a ProtocolError entry the ChatManager keeps in
     // the registry with alive=false) are excluded from the snapshot above, so
