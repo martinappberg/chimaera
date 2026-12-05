@@ -436,8 +436,7 @@ pub(crate) async fn mcp(
             mastermind,
             mastermind_here,
             &plugin_guidance,
-            // Only at initialize: the lookup walks the workspace's agents.
-            (comms_on && method == "initialize")
+            comms_on
                 .then(|| crate::comms::thread_of(&state, &agent_id))
                 .flatten()
                 .as_ref(),

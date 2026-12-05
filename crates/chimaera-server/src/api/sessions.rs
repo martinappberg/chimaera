@@ -109,20 +109,11 @@ struct ThreadParent {
 /// it. `None` when it is not an agent running in that workspace. Each lock
 /// is taken and dropped by itself.
 fn thread_parent(state: &AppState, workspace_id: &str, parent: &str) -> Option<ThreadParent> {
-    let here = crate::lock(&state.session_workspaces)
-        .get(parent)
-        .is_some_and(|ws| ws == workspace_id);
-    if !here {
-        return None;
-    }
-    let (lineage, kind, spawn_cwd) = {
+    let lineage = crate::agents::thread_lineage(state, workspace_id, parent)?;
+    let (kind, spawn_cwd) = {
         let agents = crate::lock(&state.agents);
         let record = agents.get(parent)?;
-        (
-            crate::agent_state::Lineage::under(parent, &record.lineage),
-            record.kind,
-            record.spawn_cwd.clone(),
-        )
+        (record.kind, record.spawn_cwd.clone())
     };
     let cwd = crate::lock(&state.chat_recipes)
         .get(parent)
@@ -224,7 +215,8 @@ pub(crate) async fn create_session(
     // A thread with no folder of its own works where its parent does. A
     // parent folder that no longer passes (a worktree removed under it)
     // leaves the thread at the root rather than refusing it.
-    if body.cwd.is_none() && !body.worktree && body.resume.is_none() {
+    let names_folder = body.cwd.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if !names_folder && !body.worktree && body.resume.is_none() {
         if let Some(dir) = thread.as_ref().and_then(|t| t.cwd.as_ref()) {
             let raw = dir.to_string_lossy().into_owned();
             start_cwd = crate::git::allowed_session_cwd(&state, &workspace, &raw)

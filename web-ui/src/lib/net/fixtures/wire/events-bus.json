@@ -40,7 +40,9 @@
             "mastermind": null,
             "name": "proj",
             "now_line": null,
+            "origin": null,
             "output_active": null,
+            "parent": null,
             "phase": "ready",
             "pid": 4242,
             "renamed": false,
@@ -111,7 +113,9 @@
                 "why": "Batches 1 and 2 still separate by donor, so clusters would follow donors."
               }
             ],
+            "origin": "s-chat1",
             "output_active": null,
+            "parent": null,
             "pending_permission": true,
             "phase": "unknown",
             "pid": null,

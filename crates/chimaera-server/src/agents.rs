@@ -37,6 +37,51 @@ pub(crate) fn fresh_session_id() -> String {
     format!("s-{}", &chimaera_core::generate_token()[..8])
 }
 
+/// The conversations running in `workspace_id`, by origin
+/// (`agent_state::Lineage`), each with the session carrying it: what a
+/// thread's `parent` is resolved against. Lock order as
+/// `session_view::sessions_json`: session_workspaces, then agents.
+pub(crate) fn running_origins(
+    state: &AppState,
+    workspace_id: &str,
+) -> std::collections::HashMap<String, String> {
+    let workspaces = crate::lock(&state.session_workspaces);
+    let agents = crate::lock(&state.agents);
+    agents
+        .iter()
+        .filter(|(id, _)| workspaces.get(*id).is_some_and(|ws| ws == workspace_id))
+        .map(|(id, record)| (record.lineage.origin_of(id).to_string(), id.clone()))
+        .collect()
+}
+
+/// The lineage of a new thread started from the live session `parent_id`
+/// in `workspace_id` (`Lineage::under`); `None` when that is no agent
+/// session there.
+pub(crate) fn thread_lineage(
+    state: &AppState,
+    workspace_id: &str,
+    parent_id: &str,
+) -> Option<crate::agent_state::Lineage> {
+    let here = crate::lock(&state.session_workspaces)
+        .get(parent_id)
+        .is_some_and(|ws| ws == workspace_id);
+    if !here {
+        return None;
+    }
+    let running = running_origins(state, workspace_id);
+    let agents = crate::lock(&state.agents);
+    let parent = &agents.get(parent_id)?.lineage;
+    let grandparent_runs = parent
+        .parent
+        .as_ref()
+        .is_some_and(|above| running.contains_key(above));
+    Some(crate::agent_state::Lineage::under(
+        parent_id,
+        parent,
+        grandparent_runs,
+    ))
+}
+
 /// Fresh per-session hook secret.
 pub(crate) fn fresh_agent_key() -> String {
     chimaera_core::generate_token()[..32].to_string()

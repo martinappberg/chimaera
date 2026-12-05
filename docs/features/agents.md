@@ -530,7 +530,7 @@ which the free plans still have. Once available, the host's account-specific cat
   the roster refetched, so the truth returns. Rail rows are drag sources. Agent rows are drawn in
   groups, each agent with its threads under it
   ([Threads](#threads--conversations-under-an-agent)); `⌃⌘A` and the focus strip follow that
-  drawn order.
+  drawn order, and `⌃⌘A` skips threads a fold hides.
 - **Agent status line (chat sessions).** When claude emits a `post_turn_summary` (its own post-turn
   "where things stand" one-liner, e.g. "workflow launched, 2 agents spawning"), the driver maps it
   to a latest-wins `SessionStatus` event: the chat row's name tooltip includes the line (`status_detail`
@@ -547,19 +547,23 @@ which the free plans still have. Once available, the host's account-specific cat
   - **New thread.** Hover an agent row and click `+`, or right-click the row → **New thread**.
     A fresh conversation starts with the same agent, on the same surface (chat or terminal), in
     the parent's folder, and for a chat on the parent's current model. It opens in the focused pane.
+    A thread's own row has no `+`; its **New thread** is in the context menu and starts a sibling.
   - **A fork is a thread.** Branching a chat at a message ([chat-mode.md](chat-mode.md#view-switch-rewind-and-branch))
     nests the branch under its source, also when the branch goes to another agent.
-  - **Fold.** A row with threads carries a chevron. Folded, it shows the number of running
-    threads; the number turns amber when a hidden thread waits on an approval and accent when a
-    hidden thread has output you have not looked at. The fold is remembered per workspace.
+  - **Fold.** A row with threads carries a chevron at its edge, faint until the row is hovered;
+    the threads ease out of and into the row. Folded, it is a small chip with the number of
+    running threads; the chip turns amber when a hidden thread waits on an approval and accent
+    when a hidden thread has output you have not looked at. The fold is remembered per workspace.
   - **Ended threads.** A thread you close leaves the rail but stays with its parent: the group
     ends in one quiet line, "3 earlier". Click it to list them; click one to pick it back up
-    under the same parent. Right-click → **Archive** hides one.
+    under the same parent. Right-click → **Archive** hides one. `⌃⌘A` steps through the rows as
+    drawn, so it skips the threads a fold hides.
   - **A parent that ends** takes its ended threads with it: its Recents row shows `+3` and
     reopening it brings them back under it. Threads still running become rows of their own until
     then. Archiving the parent's row archives its ended threads too.
 - **Where it lives.** Daemon: `agent_state.rs` (`Lineage`: `origin` + `parent`, on the
-  `AgentRecord`), `api/sessions.rs` (`CreateSession.parent`, `thread_parent`), `chat.rs`
+  `AgentRecord`), `agents.rs` (`thread_lineage`: where a new thread of a session goes;
+  `running_origins`), `api/sessions.rs` (`CreateSession.parent`, `thread_parent`), `chat.rs`
   (`fork_session`), `session_view.rs` (`origin_json` / `parent_json` on every agent row),
   `ledger.rs` (`LedgerAgent.lineage`), `recents.rs` (`RecentEntry.origin` / `parent`,
   `lineage_of`, `nest_threads`), `comms.rs` (`thread_of`, `thread_instructions`). UI:
@@ -573,8 +577,10 @@ which the free plans still have. Once available, the host's account-specific cat
     conversation from Recents mints a new session id and keeps the origin. `parent` is the
     parent's origin, never its live session id, so a parent that was closed and reopened finds
     its threads again. A restart keeps both (the ledger).
-  - **One level.** A thread started from a thread becomes its sibling (`Lineage::under`). The UI
-    also flattens any deeper chain it is handed, and treats a cycle as separate rows.
+  - **One level.** A thread started from a thread becomes its sibling (`Lineage::under`,
+    `agents::thread_lineage`), while their parent is running. A thread whose parent has ended is
+    a row of its own, so a thread started from it goes under it; when the old parent is reopened,
+    the UI flattens the chain and draws both under it. A cycle is drawn as separate rows.
   - **`parent` on create** names a live agent session in the same workspace. Anything else is
     refused with 409 (the row ended under the click), never dropped silently. A shell with a
     `parent` is refused with 400.
@@ -582,13 +588,16 @@ which the free plans still have. Once available, the host's account-specific cat
     so starting one costs the parent no turn and no tokens. With agent communication on, the
     thread's MCP instructions name its parent ("You are a thread of s-… ("title")") and say that
     `read_agent` shows it; `workspace_agents` marks threads for both sides
-    ([agent-communication.md](agent-communication.md#the-tools)). A fork is the way to start with
+    ([agent-communication.md](agent-communication.md#the-tools)). The instructions are written
+    once, when the agent connects: a thread whose parent is not running at that moment (a restart
+    brought the thread back first, or the parent is reopened later) is not told there, and
+    `workspace_agents` still shows the relation. A fork is the way to start with
     the history.
   - **A reopened thread goes back where it was.** `POST /sessions` with `resume` reads the
     conversation's Recents row (`lineage_of`) and restores its origin and parent. A `parent` in
     the request wins over the remembered one.
   - **Recents keeps threads apart.** Ended threads do not count against the 20-row Recents cap
-    (their own cap is 100 per workspace). `GET /recents` leaves `parent` on a row only while that
+    (their own cap is 60 per workspace). `GET /recents` leaves `parent` on a row only while that
     parent is running or is itself a listed conversation; any other thread is listed as a
     conversation of its own.
   - **Every thread is a live agent process** until you close it. A closed thread costs nothing

@@ -14,6 +14,7 @@
   import { paneTabHasKeyboardFocus } from "./lib/shared/tabNavigation";
   import { flip } from "svelte/animate";
   import { fade } from "svelte/transition";
+  import { fold } from "./lib/chat/motion";
   import { runStallDrive, stallDriveSpec } from "./lib/perf/tabSwitchDrive";
   import {
     ApiError,
@@ -875,8 +876,8 @@
   /** The agents as the rail draws them: each one with its threads (running,
    *  and ended ones from Recents) under it (workspace/threads.ts). */
   const agentGroups = $derived(groupAgents(agentSessions, recentsRail.visible));
-  /** Agents in drawn order (a head, then its threads): what the cycle chord
-   *  and the focus strip step through. */
+  /** Agents in drawn order (a head, then its threads): the focus strip's
+   *  chips. */
   const railAgents = $derived(flatOrder(agentGroups));
   const railSessions = $derived([...shellSessions, ...railAgents]);
   const sessionsById = $derived(new Map(sessions.map((s) => [s.id, s])));
@@ -2713,7 +2714,15 @@
       else openPicker();
       return;
     }
-    if (pickerOpen) return;
+    if (pickerOpen) {
+      // Still loading (its chunk is fetched on first open): nothing is on
+      // screen to take Escape, so it is answered here.
+      if (FolderPickerView === null && e.key === "Escape") {
+        intercept();
+        closePicker();
+      }
+      return;
+    }
     if (homeSettingsOpen && e.key === "Escape" && !escapeBelongsElsewhere(e.target)) {
       intercept();
       homeSettingsOpen = false;
@@ -3677,10 +3686,23 @@
   function cycleRail(agents: boolean): void {
     // A detached window has no roster to step through (its chips are gone).
     if (detachedWindow) return;
-    const group = agents ? railAgents : shellSessions;
+    // The agents' rows as shown: a folded group is its head, so the chord
+    // never lands on a row the rail does not draw. From a thread a fold
+    // hides, it steps on from that thread's head.
+    const shown = agentGroups.flatMap((g) =>
+      threadFolds.isFolded(originOf(g.head)) ? [g.head] : [g.head, ...g.threads],
+    );
+    const group = agents ? shown : shellSessions;
+    const hiddenUnder = agents
+      ? agentGroups.find(
+          (g) =>
+            threadFolds.isFolded(originOf(g.head)) &&
+            g.threads.some((t) => t.id === focusedSessionId),
+        )
+      : undefined;
     const next = nextInGroup(
       group.map((s) => s.id),
-      focusedSessionId,
+      hiddenUnder?.head.id ?? focusedSessionId,
     );
     if (next !== null) {
       openSess(next);
@@ -3902,7 +3924,10 @@
    *  thread itself; the daemon settles that and where it runs). Its group
    *  unfolds so the new row is seen. */
   function startThread(parent: Session): void {
-    threadFolds.unfold(parent.parent ?? originOf(parent));
+    const group = agentGroups.find(
+      (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
+    );
+    threadFolds.unfold(originOf(group?.head ?? parent));
     startAgent({ agent: parent.agent_kind ?? "claude", ui: parent.ui ?? "term", parent: parent.id });
   }
 
@@ -4832,16 +4857,27 @@
                   }}>+</button
                 >
               {/if}
+              <button
+                class="close"
+                aria-label="kill session"
+                title="kill session"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  requestKill(s);
+                }}>&times;</button
+              >
               {#if folds && group !== null}
                 {@const mark = folded ? foldMark(group.threads, isUnread) : null}
-                <!-- Always there on a row with threads (never hover-revealed),
-                     so folding moves nothing but the rows it hides. Folded, it
-                     counts the running threads and carries their loudest
-                     state: amber for one waiting on an approval, accent for
-                     one with output not looked at yet. -->
+                <!-- The row's last thing, so it stays put while the hover
+                     actions come and go beside it. Open, it is a faint
+                     chevron (the rows below say the rest). Folded, it counts
+                     the running threads and carries their loudest state:
+                     amber for one waiting on an approval, accent for one
+                     with output not looked at yet. -->
                 <button
                   class="thread-fold"
                   class:folded
+                  class:counted={folded && group.threads.length > 0}
                   class:approval={mark === "approval"}
                   class:news={mark === "unread"}
                   aria-expanded={!folded}
@@ -4856,6 +4892,10 @@
                   onclick={(e) => {
                     e.stopPropagation();
                     threadFolds.toggle(originOf(s));
+                    // A pointer click leaves no focus behind, or the row
+                    // would keep showing its hover actions after the mouse
+                    // has gone (a key press has detail 0 and keeps focus).
+                    if (e.detail > 0) e.currentTarget.blur();
                   }}
                 >
                   {#if folded && group.threads.length > 0}
@@ -4873,15 +4913,6 @@
                   </svg>
                 </button>
               {/if}
-              <button
-                class="close"
-                aria-label="kill session"
-                title="kill session"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  requestKill(s);
-                }}>&times;</button
-              >
             </div>
           {/if}
         {/snippet}
@@ -4998,39 +5029,61 @@
         {#each agentGroups as g (g.head.id)}
           {@const origin = originOf(g.head)}
           {@render sessionRow(g.head, g)}
-          {#if !threadFolds.isFolded(origin)}
-            {#each g.threads as t (t.id)}
-              {@render sessionRow(t, null, true)}
-            {/each}
-            {#if g.earlier.length > 0}
-              <!-- Its ended threads: one quiet line until asked for, then
-                   Recents rows in place (same reopen, same Archive). -->
-              <button
-                class="row thread earlier-fold"
-                aria-expanded={threadFolds.showsEarlier(origin)}
-                title={threadFolds.showsEarlier(origin)
-                  ? "hide ended threads"
-                  : "show ended threads — click one to pick it back up"}
-                onclick={() => threadFolds.toggleEarlier(origin)}
-              >
-                {g.earlier.length} earlier
-              </button>
-              {#if threadFolds.showsEarlier(origin)}
-                {#each g.earlier as r (r.key)}
-                  <button
-                    class="recent-row thread"
-                    title={recentsRail.tooltip(r)}
-                    onclick={() => recentsRail.open(r, g.head.id)}
-                    oncontextmenu={(e) =>
-                      contextMenu.openAt(e, [{ label: "Archive", onSelect: () => void recentsRail.archive(r) }])}
-                  >
-                    <SessionGlyph kind="agent" agentKind={r.kind} size={11} />
-                    <span class="recent-title">{r.title}</span>
-                    <span class="recent-age">{relativeAge(r.lastActive)}</span>
-                  </button>
-                {/each}
+          {#if !threadFolds.isFolded(origin) && g.threads.length + g.earlier.length > 0}
+            <!-- One block under its agent, so it folds as one thing; a thread
+                 that starts or ends eases in or out of it in place. -->
+            <div class="threads" transition:fold>
+              {#each g.threads as t (t.id)}
+                <div class="thread-slot" transition:fold>
+                  {@render sessionRow(t, null, true)}
+                </div>
+              {/each}
+              {#if g.earlier.length > 0}
+                <!-- Its ended threads: one quiet line until asked for, then
+                     Recents rows in place (same reopen, same Archive). -->
+                <button
+                  class="earlier-fold"
+                  class:open={threadFolds.showsEarlier(origin)}
+                  aria-expanded={threadFolds.showsEarlier(origin)}
+                  title={threadFolds.showsEarlier(origin)
+                    ? "hide ended threads"
+                    : "show ended threads — click one to pick it back up"}
+                  onclick={(e) => {
+                    threadFolds.toggleEarlier(origin);
+                    if (e.detail > 0) e.currentTarget.blur();
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                    <path
+                      d="M4 6l4 4 4-4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                  {g.earlier.length} earlier
+                </button>
+                {#if threadFolds.showsEarlier(origin)}
+                  <div class="earlier-list" transition:fold>
+                    {#each g.earlier as r (r.key)}
+                      <button
+                        class="recent-row thread"
+                        title={recentsRail.tooltip(r)}
+                        onclick={() => recentsRail.open(r, g.head.id)}
+                        oncontextmenu={(e) =>
+                          contextMenu.openAt(e, [{ label: "Archive", onSelect: () => void recentsRail.archive(r) }])}
+                      >
+                        <SessionGlyph kind="agent" agentKind={r.kind} size={11} />
+                        <span class="recent-title">{r.title}</span>
+                        <span class="recent-age">{relativeAge(r.lastActive)}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
               {/if}
-            {/if}
+            </div>
           {/if}
         {/each}
         <!-- One split button: the main surface starts the saved default
@@ -6552,29 +6605,49 @@
 
   /* --- Threads: agents started from the one above them --- */
 
-  /* One step in, with a hairline dropping from the parent's glyph (its
-     centre: the row's 8px inset + half the 11px glyph) past its threads, so
-     the group reads as one thing without a box around it. */
-  .row.thread,
-  .recent-row.thread {
+  /* One block under its agent: a hairline drops from the agent's glyph (its
+     centre: the row's 8px inset + half the 11px glyph) and the rows sit one
+     step in, their hover and active fills included, so the line is never
+     crossed and the group reads as one thing without a box around it. */
+  .threads {
     position: relative;
-    padding-left: 26px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
-  .row.thread::before,
-  .recent-row.thread::before {
+  .threads::before {
     content: "";
     position: absolute;
     left: 13px;
-    /* Bridge the list's 1px gap so the line runs unbroken. */
-    top: -1px;
-    bottom: 0;
+    top: 0;
+    bottom: 5px;
     width: 1px;
+    border-radius: 1px;
     background: var(--edge);
     pointer-events: none;
   }
+  .earlier-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .row.thread,
+  .recent-row.thread,
+  .earlier-fold {
+    margin-left: 18px;
+  }
+  /* A little tighter than its agent's row: the same type, less air. */
+  .row.agent-row.thread {
+    height: calc(var(--text-md) * 1.3 + 9px);
+  }
+  .recent-row.thread {
+    --recent-row-h: 26px;
+    width: calc(100% - 18px);
+  }
 
-  /* The fold on a row that has threads: in flow and always shown, so it
-     never moves the name on hover. */
+  /* The fold on a row that has threads: in flow at the row's edge, so
+     neither folding nor hovering moves the name or the fold itself. */
   .thread-fold {
     appearance: none;
     border: none;
@@ -6582,38 +6655,60 @@
     flex: none;
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 2px;
-    margin-right: -5px;
-    padding: 2px 1px;
+    box-sizing: border-box;
+    min-width: 16px;
+    height: 16px;
+    margin-right: -4px;
+    padding: 0 3px;
+    border-radius: 999px;
     font: inherit;
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
     line-height: 1;
     color: var(--muted);
     cursor: pointer;
-    transition: color 0.12s ease;
+    opacity: 0.45;
+    transition:
+      opacity 0.12s ease,
+      color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .row:hover .thread-fold,
+  .row:focus-within .thread-fold,
+  .thread-fold.folded {
+    opacity: 1;
   }
   .thread-fold:hover {
     color: var(--fg);
   }
-  .thread-fold svg {
-    transition: transform 0.14s ease;
+  .thread-fold svg,
+  .earlier-fold svg {
+    flex: none;
+    transition: transform var(--motion-fold, 0.18s) var(--ease-fold, ease);
   }
-  .thread-fold.folded svg {
+  .thread-fold.folded svg,
+  .earlier-fold:not(.open) svg {
     transform: rotate(-90deg);
   }
-  /* Folded, the count speaks for the threads it hides. */
+  /* Folded, the count speaks for the threads it hides: one quiet chip. */
+  .thread-fold.counted {
+    padding: 0 4px 0 6px;
+    background: color-mix(in srgb, var(--fg) 7%, transparent);
+  }
   .thread-fold.approval {
     color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
     font-weight: 600;
   }
   .thread-fold.news {
     color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
     font-weight: 600;
   }
 
-  /* "New thread": shown with the close button, on the far side of the fold
-     so the fold sits by the row's edge while nothing is hovered. */
+  /* "New thread": shown with the close button, beside the fold. */
   .row-add {
     appearance: none;
     border: none;
@@ -6639,25 +6734,30 @@
     color: var(--fg);
   }
 
-  /* "3 earlier": a group's ended threads, one quiet line until opened. */
+  /* "3 earlier": a group's ended threads, one quiet line until opened. Its
+     chevron stands where the rows' glyphs do. */
   .earlier-fold {
     appearance: none;
     border: none;
     background: none;
     flex: none;
-    width: 100%;
-    padding-top: 3px;
-    padding-bottom: 3px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    width: calc(100% - 18px);
+    height: 22px;
+    padding: 0 8px 0 9px;
+    border-radius: 5px;
     font: inherit;
     font-size: var(--text-xs);
     text-align: left;
     color: var(--muted);
+    cursor: pointer;
+    transition: color 0.12s ease;
   }
   .earlier-fold:hover {
     color: var(--fg);
-  }
-  .recent-row.thread {
-    --recent-row-h: 26px;
   }
 
   /* An ended conversation's ended threads, kept with its Recents row. */

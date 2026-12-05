@@ -80,18 +80,22 @@ export class RecentsRail {
     return this.recents.filter((r) => r.title === "" || !liveTitles.has(r.title));
   });
 
-  /** `visible`, split into the list's own rows and the ended threads kept
-   *  with them. */
-  readonly #rows = $derived.by(() => splitRecents(this.visible, this.#deps.agents()));
+  /** Every ended conversation, split into the list's own rows and the ended
+   *  threads kept with them. Split BEFORE the live-title filter: a parent row
+   *  that filter hides must take its threads with it, not leave them to turn
+   *  up in the list as conversations of their own. */
+  readonly #rows = $derived.by(() => splitRecents(this.recents, this.#deps.agents()));
+  readonly #shown = $derived(new Set(this.visible.map((r) => r.key)));
+  readonly #top = $derived(this.#rows.top.filter((r) => this.#shown.has(r.key)));
 
   /** The rows of the Recents list. */
   get top(): RecentConvo[] {
-    return this.#rows.top;
+    return this.#top;
   }
 
   /** The ended threads kept with row `r`. */
   under(r: RecentConvo): RecentConvo[] {
-    return this.#rows.under.get(r.key) ?? [];
+    return (this.#rows.under.get(r.key) ?? []).filter((t) => this.#shown.has(t.key));
   }
 
   /** Monotone fetch counter: a slow early /recents response must not

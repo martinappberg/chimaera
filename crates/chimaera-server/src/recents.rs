@@ -32,7 +32,8 @@ const CAP_PER_WORKSPACE: usize = 20;
 /// Ended THREADS kept per workspace, apart from the cap above: they show
 /// under their parent, not in the Recents list, so a parent with a dozen
 /// finished threads must not push every other conversation out of it.
-const THREADS_CAP_PER_WORKSPACE: usize = 100;
+/// With the cap above it is what bounds the file (`MAX_RECENTS_BYTES`).
+const THREADS_CAP_PER_WORKSPACE: usize = 60;
 
 /// One ended agent conversation.
 #[derive(Clone, Debug)]
@@ -179,11 +180,12 @@ fn cap_rows(list: &mut Vec<RecentEntry>) {
 }
 
 /// Read cap for `recents.json`. The format bounds each workspace to
-/// `CAP_PER_WORKSPACE` (20) rows of a title, two PATH_MAX paths and at most
-/// `SUPERSEDES_CAP` ancestor ids — a few KiB per row at worst, ~100 KiB per
-/// workspace — so 8 MiB holds far more workspaces than anyone keeps. A file
-/// past it is corruption: it loads empty and the next push replaces it.
-pub(crate) const MAX_RECENTS_BYTES: usize = 8 * 1024 * 1024;
+/// `CAP_PER_WORKSPACE` + `THREADS_CAP_PER_WORKSPACE` (80) rows of a title,
+/// two PATH_MAX paths and at most `SUPERSEDES_CAP` ancestor ids — a few KiB
+/// per row at worst, ~400 KiB per workspace, where a real row is a few
+/// hundred bytes — so 16 MiB holds far more workspaces than anyone keeps. A
+/// file past it is corruption: it loads empty and the next push replaces it.
+pub(crate) const MAX_RECENTS_BYTES: usize = 16 * 1024 * 1024;
 
 type RecentsMap = HashMap<String, Vec<RecentEntry>>;
 
@@ -609,21 +611,15 @@ pub(crate) async fn list_recents(
         )
             .into_response();
     };
+    // The conversations running here, by origin: an ended thread of one of
+    // them is listed under it.
+    let running: std::collections::HashSet<String> =
+        crate::agents::running_origins(&state, &query.workspace_id)
+            .into_keys()
+            .collect();
     // A conversation is "live" through either identity: the transcript its
     // hooks report, or the ancestor id it was resumed from (older claude CLIs
     // forked a new session id per resume, and hooks may not have fired yet).
-    // The conversations running here, by origin: an ended thread of one of
-    // them is listed under it. Lock order as `sessions_json`:
-    // session_workspaces, then agents.
-    let running: std::collections::HashSet<String> = {
-        let workspaces = crate::lock(&state.session_workspaces);
-        let agents = crate::lock(&state.agents);
-        agents
-            .iter()
-            .filter(|(id, _)| workspaces.get(*id) == Some(&query.workspace_id))
-            .map(|(id, record)| record.lineage.origin_of(id).to_string())
-            .collect()
-    };
     let (live, exclude): (std::collections::HashSet<String>, Vec<PathBuf>) = {
         let agents = crate::lock(&state.agents);
         (

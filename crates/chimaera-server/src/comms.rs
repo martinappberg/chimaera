@@ -2445,20 +2445,14 @@ pub(crate) struct ThreadOf {
 /// conversation of its own, and for a thread whose parent has ended.
 pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
     let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
-    // Lock order as `sessions_json`: session_workspaces, then agents.
-    let parent_sid = {
-        let workspaces = crate::lock(&state.session_workspaces);
-        let agents = crate::lock(&state.agents);
-        let parent = agents.get(sid)?.lineage.parent.clone()?;
-        agents
-            .iter()
-            .find(|(id, record)| {
-                id.as_str() != sid
-                    && workspaces.get(*id) == Some(&ws)
-                    && record.lineage.origin_of(id) == parent
-            })
-            .map(|(id, _)| id.clone())?
-    };
+    let parent = crate::lock(&state.agents)
+        .get(sid)?
+        .lineage
+        .parent
+        .clone()?;
+    let parent_sid = crate::agents::running_origins(state, &ws)
+        .remove(&parent)
+        .filter(|parent_sid| parent_sid != sid)?;
     let name = crate::session_view::display_name_now(state, &parent_sid)
         .unwrap_or_else(|| parent_sid.clone());
     Some(ThreadOf {
@@ -2468,7 +2462,9 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
 }
 
 /// What a thread is told about where it came from, after the paragraph
-/// above. It starts with none of its parent's conversation (the maintainer's
+/// above. Said once, at its MCP `initialize`: a thread whose parent is not
+/// running then (a restart brought the thread back first; the parent was
+/// reopened later) is not told, and `workspace_agents` still shows it. It starts with none of its parent's conversation (the maintainer's
 /// call, 2026-12-04: no summary is copied in, so starting a thread costs the
 /// parent nothing); `read_agent` is how it looks when it needs to.
 pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {

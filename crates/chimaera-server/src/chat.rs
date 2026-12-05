@@ -3365,8 +3365,9 @@ pub(crate) async fn fork_session(
             fork: Some(bootstrap),
             started_by: crate::history::StartedBy::Session(id.clone()),
             // A fork is a thread of its source (of the source's parent when
-            // the source is a thread itself).
-            lineage: crate::agent_state::Lineage::under(&id, &source_record.lineage),
+            // the source is a thread itself). A source that is not listed
+            // among the workspace's agents gets a conversation of its own.
+            lineage: crate::agents::thread_lineage(&state, &workspace_id, &id).unwrap_or_default(),
         },
     )
     .await

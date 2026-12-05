@@ -241,17 +241,16 @@ pub(crate) struct Lineage {
 
 impl Lineage {
     /// The lineage of a new thread under the session `parent_id`, whose own
-    /// lineage is `parent`: the parent's origin, or the parent's parent when
-    /// it is a thread itself.
-    pub(crate) fn under(parent_id: &str, parent: &Lineage) -> Lineage {
+    /// lineage is `parent`. One level: started from a thread, it becomes
+    /// that thread's sibling, but only while `grandparent_runs` (the
+    /// thread's own parent is a running conversation). A thread whose parent
+    /// has ended is drawn as a row of its own, and what is started from it
+    /// must land under it, not beside a row that is not there.
+    pub(crate) fn under(parent_id: &str, parent: &Lineage, grandparent_runs: bool) -> Lineage {
+        let above = parent.parent.clone().filter(|_| grandparent_runs);
         Lineage {
             origin: None,
-            parent: Some(
-                parent
-                    .parent
-                    .clone()
-                    .unwrap_or_else(|| parent.origin_of(parent_id).to_string()),
-            ),
+            parent: Some(above.unwrap_or_else(|| parent.origin_of(parent_id).to_string())),
         }
     }
 
@@ -260,7 +259,7 @@ impl Lineage {
         self.origin.as_deref().unwrap_or(id)
     }
 
-    /// The store shape (the ledger and Recents): only what is set.
+    /// The store shape (the ledger and Recents); unset reads back as unset.
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({ "origin": self.origin, "parent": self.parent })
     }
@@ -965,11 +964,15 @@ mod tests {
     #[test]
     fn lineage_under_keeps_threads_one_level_deep() {
         let top = Lineage::default();
-        let thread = Lineage::under("s-top", &top);
+        let thread = Lineage::under("s-top", &top, false);
         assert_eq!(thread.parent.as_deref(), Some("s-top"));
         assert_eq!(thread.origin_of("s-thread"), "s-thread");
-        let sibling = Lineage::under("s-thread", &thread);
+        let sibling = Lineage::under("s-thread", &thread, true);
         assert_eq!(sibling.parent.as_deref(), Some("s-top"));
+        // Its parent has ended: the thread is a row of its own, and what is
+        // started from it goes under it.
+        let under_orphan = Lineage::under("s-thread", &thread, false);
+        assert_eq!(under_orphan.parent.as_deref(), Some("s-thread"));
 
         let reopened = Lineage {
             origin: Some("s-first".into()),
@@ -977,7 +980,9 @@ mod tests {
         };
         assert_eq!(reopened.origin_of("s-second"), "s-first");
         assert_eq!(
-            Lineage::under("s-second", &reopened).parent.as_deref(),
+            Lineage::under("s-second", &reopened, false)
+                .parent
+                .as_deref(),
             Some("s-first")
         );
         assert_eq!(Lineage::from_json(Some(&thread.to_json())), thread);

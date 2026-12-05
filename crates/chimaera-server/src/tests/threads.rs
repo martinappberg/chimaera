@@ -166,7 +166,7 @@ async fn an_ended_thread_stays_with_its_parent() {
         None,
     );
     lock(&state.agents).get_mut("s-thr").unwrap().lineage =
-        agent_state::Lineage::under("s-par", &agent_state::Lineage::default());
+        agent_state::Lineage::under("s-par", &agent_state::Lineage::default(), false);
 
     recents::retire_with_resume(
         &state,
@@ -312,7 +312,7 @@ async fn a_reopened_thread_goes_back_under_its_parent() {
         None,
     );
     lock(&state.agents).get_mut("s-thr").unwrap().lineage =
-        agent_state::Lineage::under("s-par", &agent_state::Lineage::default());
+        agent_state::Lineage::under("s-par", &agent_state::Lineage::default(), false);
     recents::retire_with_resume(
         &state,
         "s-thr",
@@ -345,4 +345,37 @@ async fn a_reopened_thread_goes_back_under_its_parent() {
     assert_eq!(row["origin"], "s-thr", "{row}");
     assert_eq!(row["parent"], "s-other", "{row}");
     state.sessions.kill(row["id"].as_str().unwrap()).ok();
+}
+
+/// One level, as the rail draws it: started from a thread, a new thread is
+/// its sibling while their parent runs, and goes under the thread itself
+/// once the parent has ended (the thread is then a row of its own).
+#[tokio::test]
+async fn a_thread_started_from_a_thread_lands_where_the_rail_shows_it() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-orphan").await;
+    let other = make_workspace(&state, "threads-orphan-other").await;
+    let plant = |sid: &str, ws: &str, parent: Option<&str>| {
+        plant_agent_record(&state, sid, ws, agents::AgentKind::Codex, Some(sid), None);
+        lock(&state.agents).get_mut(sid).unwrap().lineage.parent = parent.map(str::to_string);
+    };
+    plant("s-par", &ws, None);
+    plant("s-thr", &ws, Some("s-par"));
+    plant("s-orphan", &ws, Some("s-gone"));
+    plant("s-away", &other, None);
+
+    let parent_of = |sid: &str| agents::thread_lineage(&state, &ws, sid).map(|l| l.parent);
+    assert_eq!(parent_of("s-par"), Some(Some("s-par".into())));
+    assert_eq!(parent_of("s-thr"), Some(Some("s-par".into())), "a sibling");
+    assert_eq!(
+        parent_of("s-orphan"),
+        Some(Some("s-orphan".into())),
+        "its parent is not running: under the row that was clicked"
+    );
+    assert_eq!(parent_of("s-away"), None, "another workspace's session");
+    assert_eq!(parent_of("s-nobody"), None);
+
+    // The parent ends: its thread is the row now, so the next one goes under it.
+    lock(&state.agents).remove("s-par");
+    assert_eq!(parent_of("s-thr"), Some(Some("s-thr".into())));
 }
