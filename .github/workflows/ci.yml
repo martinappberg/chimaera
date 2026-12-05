@@ -147,9 +147,15 @@ jobs:
       # Check mode: a committed daemon↔UI wire fixture (web-ui/src/lib/net/
       # fixtures/wire) that no longer matches what the Rust shapes serialize
       # fails its test instead of being rewritten (crates/chimaera-wire-fixtures).
+      # crates/chimaera/tests/connect_sshd.rs runs `chimaera connect` end to
+      # end over each ssh transport against an sshd it starts itself, as the
+      # runner user on the loopback. This only makes sure the server binary is
+      # there; CHIMAERA_SSHD_E2E below turns a missing one into a failure.
+      - run: test -x /usr/sbin/sshd || (sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server)
       - run: cargo test --workspace
         env:
           CHIMAERA_WIRE_FIXTURES: check
+          CHIMAERA_SSHD_E2E: "1"
       # The plugin-lock decision end to end: the chimaera CLI this commit
       # builds reads the manifests, plugin-lock.mjs decides on its answer
       # (the node job runs the rest of that suite without a binary).

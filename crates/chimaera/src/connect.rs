@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context};
 use chimaera_remote::hosts::{normalize_alias, HostsStore};
-use chimaera_remote::{connect, ClusterHost, ConnectOpts, Phase};
+use chimaera_remote::{connect, ClusterHost, ConnectOpts, Phase, TransportKind};
 
 pub async fn run(
     host: &str,
@@ -11,6 +11,7 @@ pub async fn run(
     no_open: bool,
     update_daemon: bool,
     login_node: bool,
+    transport: Option<&str>,
 ) -> anyhow::Result<()> {
     // The alias `connect` dials, so the saved entry read and stamped here is
     // the same one the app shows ("ssh cluster" typed here is "cluster").
@@ -23,6 +24,20 @@ pub async fn run(
             "dev build: targeting the isolated ~/.chimaera-dev daemon on {host} \
              (the real ~/.chimaera daemon is left untouched)"
         );
+    }
+    // The transport is per host and shared with the app, like the override
+    // below. It is chosen before anything dials: the first ssh call decides
+    // whether there is a ControlMaster to raise.
+    if let Some(choice) = transport {
+        let kind = TransportKind::parse(choice);
+        if let Err(e) = HostsStore::load_default().set_transport(host, kind) {
+            tracing::debug!("could not remember the transport for {host}: {e}");
+            chimaera_remote::set_host_transport(host, kind);
+        }
+    }
+    let kind = chimaera_remote::transport_kind(host);
+    if kind != TransportKind::platform_default() || transport.is_some() {
+        tracing::info!("ssh transport for {host}: {}", kind.as_str());
     }
     // The login-node override is per host and shared with the app: a flag
     // given here is remembered, and one set in the app applies here too.
