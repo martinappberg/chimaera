@@ -185,7 +185,8 @@ pub(crate) fn install_command(kind: AgentKind) -> &'static str {
 }
 
 /// Each vendor's official native-Windows install command, for a PowerShell
-/// prompt (the Windows login shell). The managed installs are POSIX-only.
+/// prompt (the Windows login shell): what a row shows a user who installs
+/// the agent themself instead of through the managed install.
 pub(crate) fn windows_install_command(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "irm https://claude.ai/install.ps1 | iex",
@@ -582,10 +583,11 @@ pub(crate) fn forget_misses(state: &AppState) {
 
 /// The managed install of `bin` under the managed bin dir, if present and
 /// executable — detection's last fallback when the login shell and the
-/// well-known prefixes all miss.
+/// well-known prefixes all miss. Unix answers the activation link itself;
+/// Windows, where the activation is a pointer file, the package's own
+/// executable (`runtimes::activation`). Blocking.
 pub(crate) fn managed_fallback(bin: &str, managed_bin: &Path) -> Option<PathBuf> {
-    let path = managed_bin.join(bin);
-    is_executable(&path).then_some(path)
+    crate::runtimes::activation::resolve(managed_bin, bin)
 }
 
 /// Whether `path` is a regular executable file (symlinks followed — a
@@ -1329,9 +1331,6 @@ pub(crate) async fn list_agents(
             if let Some(sign_in) = crate::agent_auth::descriptor(&state, kind) {
                 row.insert("sign_in".into(), sign_in);
             }
-            if let Some(status) = crate::runtimes::installation_status(&state, kind) {
-                row.insert("installation".into(), status);
-            }
             if let Some(setup) = crate::agent_setup::summary(&state, kind) {
                 row.insert("setup".into(), setup);
             }
@@ -1369,11 +1368,11 @@ pub(crate) async fn list_agents(
                 // Resolved from the user's explicit agents.<id>.path setting.
                 row.insert("explicit".into(), json!(true));
             }
-            // Whether POST /agents/{id}/install has a curated managed
-            // install for this agent (gemini needs a node runtime: phase 2).
+            // Whether POST /agents/{id}/setup has a managed install for
+            // this agent (gemini needs a node runtime: phase 2).
             row.insert(
                 "managed_install".into(),
-                json!(crate::runtimes::install_script(kind, &state.managed_root).is_some()),
+                json!(crate::runtimes::install::supported(kind)),
             );
             // The agent's own catalog (from the newest chat Init of this
             // kind) beats the curated fallback: it is account-specific and

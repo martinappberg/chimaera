@@ -114,7 +114,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   card under the row (the same card a chat shows; [agents.md › Sign in](agents.md#sign-in)) — the
   card follows the login and the row refreshes when the CLI confirms it. Antigravity's chat setup
   installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
-  Installation progress follows a retained daemon result from the terminal's actual exit status, with bounded polling only while
+  Installation progress follows the daemon's retained setup result (the install runs inside the
+  daemon, never in a terminal), with bounded polling only while
   Settings is visible. Re-checking and saving another row preserve unfinished path edits.
   The agent menu's **agent settings →** opens this panel; it is where every agent is set up and
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor

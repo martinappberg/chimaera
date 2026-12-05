@@ -194,12 +194,11 @@ async fn session_kind_defaults_to_shell_and_round_trips() {
 /// Every chimaera session carries CHIMAERA_SESSION / CHIMAERA_THEME /
 /// CHIMAERA_SHIMS and the shim-dir PATH prefix — asserted through a
 /// real daemon-spawned session's own environment (`/usr/bin/env` in the
-/// PTY; the install spawn path shares `session_env` with POST
-/// /sessions, and a user shell's rc can stall for a minute on this
-/// machine, so the deterministic command is the honest probe).
-// Unix-only: it checks the `:` PATH form and drives a managed-install
-// session, which Windows doesn't offer; `windows_spawn_path_lists_with_semicolons`
-// covers the Windows PATH form.
+/// PTY; a command session shares `session_env` with POST /sessions, and
+/// a user shell's rc can stall for a minute on this machine, so the
+/// deterministic command is the honest probe).
+// Unix-only: it checks the `:` PATH form and runs `/usr/bin/env`;
+// `windows_spawn_path_lists_with_semicolons` covers the Windows PATH form.
 #[cfg(unix)]
 #[tokio::test]
 async fn session_env_reaches_spawned_session() {
@@ -246,20 +245,32 @@ async fn session_env_reaches_spawned_session() {
     );
     assert_eq!(api::spawn_path("/s", "/usr/bin:/bin"), "/s:/usr/bin:/bin");
 
-    // Through a real spawn: a stub install session dumps its env into
+    // Through a real spawn: a command session dumps its env into
     // the pane (kept alive so the snapshot — scrollback included — is
     // stable). Grid rows wrap at the pane width, so matching happens on
     // the de-wrapped text.
     let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Claude,
-        &workspace,
-        "install",
-        "/usr/bin/env; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub env session spawned");
+    let sid = agents::fresh_session_id();
+    let env = api::session_env(&state, &sid, "dark", None);
+    let env_remove = api::spawn_env_remove(&env);
+    state
+        .sessions
+        .spawn(chimaera_pty::SpawnOpts {
+            cwd: workspace.root.clone(),
+            name: Some("env".to_string()),
+            cols: 80,
+            rows: 24,
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "/usr/bin/env; sleep 30".to_string(),
+            ]),
+            id: Some(sid.clone()),
+            env,
+            env_remove,
+            scrollback: lock(&state.settings).scrollback_lines(),
+        })
+        .expect("env session spawned");
     let needles = [
         format!("CHIMAERA_SESSION={sid}"),
         "CHIMAERA_THEME=dark".to_string(),

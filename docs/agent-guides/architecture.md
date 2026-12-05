@@ -631,8 +631,9 @@ keeps auth in the user's HOME (~/.claude + keychain, ~/.codex/auth.json, ~/.gemi
 and managed binaries run as the user with their HOME + login-shell env, so login flows
 are identical regardless of who installed the binary. Design:
 - Daemon downloads OFFICIAL artifacts only (hardcoded curated sources, HTTPS, never
-  sudo) into `~/.chimaera/agents/<agent>/<version>/` with a `bin/` symlink swap; spawn
-  prefers the user's own PATH install, falls back to managed.
+  sudo) into `~/.chimaera/agents/<agent>/<version>/` with a `bin/` symlink swap (on
+  Windows a pointer file; the installer is Rust in the daemon on every platform, not a
+  shell script); spawn prefers the user's own PATH install, falls back to managed.
 - Phase 1 needs NO bundled runtime: claude (official installer, self-contained), codex
   (GitHub release binaries), agy (single Go binary) — only gemini-cli truly needs node.
   Phase 2 (if wanted): an official node runtime under `~/.chimaera/runtimes/` (the

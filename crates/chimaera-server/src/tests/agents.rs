@@ -789,8 +789,8 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     assert_eq!(claude["latest_version"], "2.1.207");
     assert_eq!(claude["latest_checked_at"], 1_000);
     assert_eq!(claude["update_available"], true);
-    // Windows rows carry the vendor's PowerShell command; the managed
-    // installs are POSIX-only.
+    // Windows rows carry the vendor's PowerShell command, for a user who
+    // would rather install it themself.
     let posix = cfg!(unix);
     assert!(claude["install"]["command"]
         .as_str()
@@ -841,7 +841,7 @@ async fn agents_endpoint_lists_catalog_with_installed_and_missing() {
     assert_eq!(cursor["name"], "Cursor CLI");
     assert_eq!(cursor["version"], "2026.10.14-941492e");
     assert_eq!(cursor["update_available"], true);
-    assert_eq!(cursor["managed_install"], posix);
+    assert_eq!(cursor["managed_install"], true);
     assert_eq!(cursor["view_switchable"], false);
     assert_eq!(cursor["models"], serde_json::json!([]));
     assert_eq!(
@@ -905,344 +905,75 @@ async fn agent_launcher_endpoints_without_token_are_401() {
     }
 }
 
-/// POST /api/v1/agents/{id}/install: the pinned contract — 404 unknown
-/// agent id, 404 unknown workspace, 400 for gemini (no phase-1 managed
-/// install), and the session mechanics (ordinary kind-"shell" session
-/// with streaming output, one install per agent = 409, watcher cleanup)
-/// driven with a stub script so the test never hits the network.
-// Managed installs run a bash script and are POSIX-only.
-#[cfg(unix)]
+/// Installing and updating are `POST /agents/{id}/setup`'s, a bounded job
+/// that runs the daemon's own installer on every platform. Its gates,
+/// which never reach the network: 404 unknown agent or workspace, 400 for
+/// the retired Gemini (no managed installer), 400 for an update of a copy
+/// that is not Chimaera's. The terminal-session verbs that used to install
+/// (`POST /agents/{id}/install` and `/update`) are gone; DELETE still
+/// uninstalls.
 #[tokio::test]
-async fn install_endpoint_contract_and_session_mechanics() {
+async fn setup_route_gates_and_the_retired_terminal_install_verbs() {
     let state = test_state();
     let ws_id = make_workspace(&state, "install-root").await;
+    let setup = |agent: &str, workspace: &str, action: &str| {
+        let (state, uri) = (state.clone(), format!("/api/v1/agents/{agent}/setup"));
+        let body = serde_json::json!({
+            "workspace_id": workspace, "action": action, "request_id": "req-0001",
+        });
+        async move { request(&state, Method::POST, &uri, Some(body)).await }
+    };
 
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/nope/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
+    let (status, body) = setup("nope", &ws_id, "install").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    let (status, _) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/install",
-        Some(serde_json::json!({"workspace_id": "w-00000000"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/gemini/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("Choose Antigravity"),
-        "{body}"
-    );
-
-    // Stubbed install session: streams like any pane, shows up as a
-    // pinned-name shell in the workspace, and blocks a second install.
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo stub-install-output; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub install spawned");
-    let entry = session_entry(&state, &sid).await;
-    assert_eq!(entry["kind"], "shell");
-    assert_eq!(entry["display_name"], "install codex");
-    assert_eq!(entry["renamed"], true);
-    assert_eq!(entry["workspace_id"].as_str().unwrap(), ws_id);
-
-    // Installer output streams into the ordinary pane pipeline.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let att = state.sessions.attach(&sid).expect("attach install pane");
-        if String::from_utf8_lossy(&att.snapshot).contains("stub-install-output") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "install output never reached the pane"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-
-    // Same agent again while running: 409. Another agent: fine.
-    let err = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo second".to_string(),
-    )
-    .await
-    .expect_err("second install must conflict");
-    assert_eq!(err.status(), StatusCode::CONFLICT);
-    let other = runtimes::start_install(
-        &state,
-        agents::AgentKind::Antigravity,
-        &workspace,
-        "install",
-        "echo other; sleep 30".to_string(),
-    )
-    .await
-    .expect("other agent installs in parallel");
-
-    // Kill the codex install; the watcher re-detects and clears the
-    // slot, so a fresh install may start.
-    state.sessions.kill(&sid).unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    while lock(&state.installs).contains_key(&agents::AgentKind::Codex) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "install watcher never cleared the slot"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let again = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo again; sleep 30".to_string(),
-    )
-    .await
-    .expect("slot free after the session ended");
-    state.sessions.kill(&again).ok();
-    state.sessions.kill(&other).ok();
-}
-
-// Managed installs run a bash script and are POSIX-only.
-#[cfg(unix)]
-#[tokio::test]
-async fn installer_result_survives_the_terminal_disappearing() {
-    let state = test_state();
-    let ws = make_workspace(&state, "install-result").await;
-    let workspace = lock(&state.workspaces).get(&ws).unwrap();
-    for code in [0, 7] {
-        let sid = runtimes::start_install(
-            &state,
-            agents::AgentKind::Grok,
-            &workspace,
-            "install",
-            format!("sleep 0.1; exit {code}"),
-        )
-        .await
-        .unwrap();
-        let status = runtimes::installation_status(&state, agents::AgentKind::Grok).unwrap();
-        assert_eq!(status["session_id"], sid);
-        assert_eq!(status["running"], true);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let status = runtimes::installation_status(&state, agents::AgentKind::Grok).unwrap();
-            if status["running"] == false {
-                assert!(state.sessions.get(&sid).is_none());
-                assert_eq!(status["session_id"], sid);
-                assert_eq!(status["exit_status"], code);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "installer result never settled"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let (_, list) = request(&state, Method::GET, "/api/v1/agents", None).await;
-        let row = list
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["id"] == "grok")
-            .unwrap();
-        assert_eq!(row["installation"]["exit_status"], code);
-    }
-}
-
-/// POST /api/v1/agents/{id}/update: managed-only. 404 unknown agent /
-/// unknown workspace; 400 when nothing is installed; 400 when the resolved
-/// binary is the user's own (chimaera never touches a binary it doesn't
-/// own). Session mechanics ride the same `start_install` slot as installs —
-/// driven with a stub script so the test never hits the network; the pane
-/// name says "update", and a running update 409s BOTH endpoints.
-// Managed installs run a bash script and are POSIX-only.
-#[cfg(unix)]
-#[tokio::test]
-async fn update_endpoint_is_managed_only_and_shares_the_install_slot() {
-    let state = test_state();
-    let ws_id = make_workspace(&state, "update-root").await;
-
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/nope/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
+    let (status, body) = setup("codex", "w-00000000", "install").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    // Nothing installed → 400 pointing at install.
-    preset_agent(
-        &state,
-        agents::AgentKind::Codex,
-        Err("not found".to_string()),
-        None,
-    );
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = setup("gemini", &ws_id, "install").await;
     assert!(
-        body["error"].as_str().unwrap().contains("not installed"),
-        "{body}"
+        status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
+        "{status} {body}"
     );
 
-    // The user's own binary → 400 naming whose it is.
+    // The user's own binary is never updated or reinstalled.
     preset_agent(
         &state,
         agents::AgentKind::Codex,
         Ok(PathBuf::from("/usr/local/bin/codex")),
         Some("codex-cli 0.144.1"),
     );
-    let (status, body) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("your own install"),
-        "{body}"
-    );
+    for action in ["update", "reinstall"] {
+        let (status, body) = setup("codex", &ws_id, action).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("its own copy"),
+            "{body}"
+        );
+    }
+    assert!(state.sessions.list().is_empty(), "an install is no session");
 
-    // A managed binary passes the gate; an unknown workspace still 404s.
-    let managed_bin = runtimes::managed_bin_dir(&state.managed_root).join("codex");
-    preset_agent(
-        &state,
-        agents::AgentKind::Codex,
-        Ok(managed_bin),
-        Some("codex-cli 0.144.1"),
-    );
-    let (status, _) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": "w-00000000"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // No catalog row offers a terminal install any more.
+    let (_, list) = request(&state, Method::GET, "/api/v1/agents", None).await;
+    for row in list.as_array().unwrap() {
+        assert!(row.get("installation").is_none(), "{row}");
+        assert_eq!(row["managed_install"], row["id"] != "gemini", "{row}");
+    }
 
-    // The session mechanics, stubbed (the endpoint's OK path would run the
-    // real network-bound script; live verification covers it): the pane is
-    // named for what it does, and the one-per-agent slot 409s both verbs.
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "update",
-        "echo stub-update; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub update spawned");
-    let entry = session_entry(&state, &sid).await;
-    assert_eq!(entry["kind"], "shell");
-    assert_eq!(entry["display_name"], "update codex");
-    let (status, _) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/update",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "update blocks update");
-    let (status, _) = request(
-        &state,
-        Method::POST,
-        "/api/v1/agents/codex/install",
-        Some(serde_json::json!({"workspace_id": ws_id})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "update blocks install");
-    state.sessions.kill(&sid).ok();
-}
-
-/// A same-agent POST racing the spawn window must 409, not overwrite:
-/// the reservation is inserted before `SessionManager::spawn` registers
-/// the session, so a fresh reservation with no visible session is still
-/// busy; only one past the grace window is reclaimable.
-// Managed installs run a bash script and are POSIX-only.
-#[cfg(unix)]
-#[tokio::test]
-async fn install_reservation_blocks_the_spawn_registration_race() {
-    let state = test_state();
-    let ws_id = make_workspace(&state, "install-race").await;
-    let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-
-    // A fresh reservation whose session is not yet registered — the
-    // exact in-spawn window.
-    lock(&state.installs).insert(
-        agents::AgentKind::Codex,
-        ("s-notyet00".to_string(), std::time::Instant::now()),
-    );
-    let err = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo racer".to_string(),
-    )
-    .await
-    .expect_err("a fresh reservation must read as busy");
-    assert_eq!(err.status(), StatusCode::CONFLICT);
-
-    // The same dead reservation past the grace window: stale, reclaimed.
-    lock(&state.installs).insert(
-        agents::AgentKind::Codex,
+    for (uri, expected) in [
         (
-            "s-notyet00".to_string(),
-            std::time::Instant::now()
-                - (runtimes::INSTALL_RESERVATION_GRACE + std::time::Duration::from_secs(1)),
+            "/api/v1/agents/codex/install",
+            StatusCode::METHOD_NOT_ALLOWED,
         ),
-    );
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Codex,
-        &workspace,
-        "install",
-        "echo reclaimed; sleep 30".to_string(),
-    )
-    .await
-    .expect("a stale reservation is reclaimable");
-    assert_eq!(
-        lock(&state.installs)
-            .get(&agents::AgentKind::Codex)
-            .map(|(s, _)| s.clone()),
-        Some(sid.clone()),
-        "the reclaim installed its own reservation"
-    );
-    state.sessions.kill(&sid).ok();
+        ("/api/v1/agents/codex/update", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            uri,
+            Some(serde_json::json!({"workspace_id": ws_id})),
+        )
+        .await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
 }
 
 /// The scheme theme fills the gap in the generated claude settings —
@@ -1372,24 +1103,23 @@ async fn agents_rows_flag_managed_installs() {
             .clone()
     };
 
-    // The user's own claude: installed, not managed.
-    // Managed installs are POSIX-only: a Windows row never offers one.
-    let posix = cfg!(unix);
+    // The user's own claude: installed, not managed. Every platform,
+    // Windows included, offers the managed install.
     let claude = row("claude");
     assert_eq!(claude["installed"], true);
     assert!(!claude.as_object().unwrap().contains_key("managed"));
-    assert_eq!(claude["managed_install"], posix);
+    assert_eq!(claude["managed_install"], true);
     // The managed codex: flagged per the pinned API contract.
     let codex = row("codex");
     assert_eq!(codex["installed"], true);
     assert_eq!(codex["managed"], true);
-    assert_eq!(codex["managed_install"], posix);
+    assert_eq!(codex["managed_install"], true);
     assert!(
         list.iter().all(|a| a["id"] != "gemini"),
         "legacy Gemini must not reappear in the new-agent picker"
     );
-    assert_eq!(row("grok")["managed_install"], posix);
-    assert_eq!(row("agy")["managed_install"], posix);
+    assert_eq!(row("grok")["managed_install"], true);
+    assert_eq!(row("agy")["managed_install"], true);
 
     // Sign-in (additive): the CLI's own verdict, unknown for a preset path
     // that runs no status command, null when not installed; every row says

@@ -585,7 +585,13 @@ struct Budget {
     /// `max_file`, and no path over `PACK_DEPTH_MAX` components.
     data: bool,
     max_file: u64,
+    /// Asked before every entry and every chunk: true ends the unpack with
+    /// [`UNPACK_STOPPED`] (an agent install the user cancelled).
+    stopped: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
+
+/// The refusal of an unpack that was told to stop.
+pub(crate) const UNPACK_STOPPED: &str = "the unpack was stopped";
 
 impl Budget {
     fn new(max_bytes: u64, max_entries: usize) -> Budget {
@@ -597,10 +603,19 @@ impl Budget {
             links: Vec::new(),
             data: false,
             max_file: u64::MAX,
+            stopped: None,
+        }
+    }
+
+    fn running(&self) -> Result<(), String> {
+        match &self.stopped {
+            Some(stopped) if stopped() => Err(UNPACK_STOPPED.into()),
+            _ => Ok(()),
         }
     }
 
     fn entry(&mut self) -> Result<(), String> {
+        self.running()?;
         self.entries += 1;
         if self.entries > self.max_entries {
             return Err(format!("more than {} entries", self.max_entries));
@@ -646,6 +661,7 @@ fn write_entry(
         if n == 0 {
             break;
         }
+        budget.running()?;
         written += n as u64;
         if written > budget.max_file {
             return Err(format!(
@@ -887,6 +903,25 @@ pub(crate) fn unpack(
         name,
         Budget::new(max_bytes, max_entries),
     )
+}
+
+/// [`unpack`] for an archive that is not a single program, with a way to
+/// stop it: `stopped` is asked before every entry and every chunk, and a
+/// true answer ends the unpack with [`UNPACK_STOPPED`]. What it wrote so far
+/// stays at `dest` for the caller to remove (blocking).
+pub(crate) fn unpack_until(
+    archive: &Path,
+    kind: &str,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<u64, String> {
+    let budget = Budget {
+        stopped: Some(stopped),
+        ..Budget::new(max_bytes, max_entries)
+    };
+    unpack_with(archive, kind, dest, "", budget)
 }
 
 /// Unpack a data pack's `archive` (`kind`: tar, tar.gz, tar.xz, zip) into
