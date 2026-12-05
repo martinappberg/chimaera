@@ -1085,9 +1085,10 @@ unused week reads 0%); an
     words (no bubble when you gave none). The daemon wrote that block
     ([agents.md](agents.md#threads--conversations-under-an-agent)); it is other conversations' text, so it is never rendered
     as markdown.
-  - **A waiting report.** When a thread this chat's agent proposed finishes a turn, a plain
-    line above the composer names it, says "finished" and shows its answer, with **Leave** ·
-    **Wake** (the wake bar without its attention tint;
+  - **A waiting report.** A finished turn of a thread this chat's agent proposed starts the
+    chat with the thread's answer. When the user holds reports (the setting off, or wakes on
+    Never), a plain line above the composer names the thread, says "finished" and shows its
+    answer, with **Leave** · **Wake** (the wake bar without its attention tint;
     [agent-communication.md](agent-communication.md#a-proposed-threads-report)).
   - **Send to parent.** In a thread's chat, each agent reply has a send-to-parent action next to
     copy. It hands the reply to the parent as a message from the thread

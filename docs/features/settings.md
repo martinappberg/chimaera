@@ -30,7 +30,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   cache within two seconds (one off-reactor poll), `GET /settings` and a new window's first
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
-  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `mastermind.enabled`, `notifications.*`,
+  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `agents.threads.reportsWake`, `mastermind.enabled`, `notifications.*`,
   `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
@@ -79,7 +79,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
   `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
   one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
-  ([chat-mode.md](chat-mode.md#open-items)), `agents.threads.enabled` (default on) turns threads
+  ([chat-mode.md](chat-mode.md#open-items)), `agents.threads.reportsWake` (default on) lets a suggested thread's finished turn start the agent that suggested it (off, the answer waits for Wake), `agents.threads.enabled` (default on) turns threads
   on: conversations started under an agent and shown under it in the rail, the `suggest_thread`
   card, the composer's thread button and send to parent; off, the rail is flat and nothing new
   nests, while what is already nested keeps its record

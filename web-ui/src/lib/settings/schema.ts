@@ -95,6 +95,7 @@ export type SettingsMap = {
   "agents.communication.freeSubagents": boolean;
   "agents.openItems.enabled": boolean;
   "agents.threads.enabled": boolean;
+  "agents.threads.reportsWake": boolean;
   "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
@@ -309,6 +310,15 @@ const DEFS = {
     category: "Agents",
     description:
       "Conversations can be started under an agent and are shown under it in the sidebar. Agents may suggest one for a side task.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
+  },
+  "agents.threads.reportsWake": {
+    title: "A suggested thread reports back by itself",
+    category: "Agents",
+    description:
+      "When a thread an agent suggested finishes a turn, its answer starts that agent so it can carry on — a turn billed to your account. Off: the answer waits on the agent until you click Wake. Threads you start yourself never report.",
     type: "boolean",
     default: true,
     scope: "daemon",

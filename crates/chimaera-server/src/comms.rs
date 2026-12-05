@@ -174,6 +174,40 @@ pub(crate) fn free_subagents(state: &AppState) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether a proposed thread's report starts its idle parent by itself
+/// (`agents.threads.reportsWake`, default on).
+pub(crate) const REPORTS_WAKE_KEY: &str = "agents.threads.reportsWake";
+
+/// Whether a report from a thread its parent proposed starts that parent
+/// when it is idle. On by default (the maintainer's call, 2026-12-05: "it
+/// should be automatic (because it was started by the parent) only if it is
+/// stil nested below the parent", "you could have it as a setting", "default
+/// on"). Off, or with the wake setting on Never, the report waits on the
+/// parent as a quiet mark until the user clicks Wake; "Always" starts the
+/// parent whatever this says.
+pub(crate) fn report_goes(state: &AppState, policy: WakePolicy) -> bool {
+    let on = crate::lock(&state.settings)
+        .map_cached()
+        .get(REPORTS_WAKE_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    policy == WakePolicy::Always || (on && policy != WakePolicy::Never)
+}
+
+/// Why a report started its parent, as the delivered message says it.
+const REPORT_WAKE: &str = "a thread you proposed finished a turn";
+
+/// The conversation a thread's reports to one parent are counted under
+/// (`thread_wakes`): a report answers nothing, so by message it would start
+/// a new count each time and a loop of reports would never reach the
+/// warning. The top bit keeps it apart from a message's seq.
+fn report_key(from: &str, to: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (from, to).hash(&mut hasher);
+    hasher.finish() | (1 << 63)
+}
+
 /// The refusal every comms tool gives while the feature is off.
 pub(crate) const OFF: &str =
     "agent communication is off in this Chimaera (Settings → Agents), so agents can't see or \
@@ -1460,14 +1494,15 @@ fn report_answer(text: &str) -> &str {
 /// started themselves is not reported: they go back and forth in it, and
 /// "Send to parent" hands up the reply they mean ([`post_to_parent`]).
 ///
-/// Nobody chose to send a report, so it starts no turn: a parent mid-turn
-/// reads it at its next step, an idle one with the user's next prompt, and
-/// until then it shows on the parent as waiting ([`REASON_REPORT`]: Wake
-/// reads everything waiting in one turn). Only under the wake setting
-/// "Always" does it start the parent at once. (Asked on #480, 2026-12-05:
-/// the maintainer first wanted every thread to report and wake its parent,
-/// then took the issue author's view: delegated threads only, read at the
-/// parent's next turn, "a subtle badge on the parent".)
+/// A parent mid-turn reads it at its next step; an idle one is started for
+/// it ([`report_goes`]: the parent delegated the work, so its answer is the
+/// parent's to act on). With `agents.threads.reportsWake` off, or wakes on
+/// Never, it starts no turn and shows on the parent as waiting
+/// ([`REASON_REPORT`]: Wake reads everything waiting in one turn). (Asked on
+/// #480, 2026-12-05. The issue author wanted delegated threads only, read at
+/// the parent's next turn with "a subtle badge on the parent"; the
+/// maintainer kept "delegated only" and made starting the parent the
+/// default, with the author's way as the setting.)
 ///
 /// Not reported: a turn with no answer, an interim end ([`turn_is_final`]),
 /// and a turn in which the thread already messaged its parent itself. The
@@ -1677,9 +1712,10 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, sent:
     let between: Vec<(WakePolicy, bool)> = targets
         .iter()
         .map(|r| match sent {
-            // No group rule for a report, and "Never" holds it like "Ask
-            // me" does: below, the ask becomes the quiet waiting mark.
-            Sent::Report if policy == WakePolicy::Always => (WakePolicy::Always, false),
+            // A report starts its parent unless the user holds reports
+            // (`report_goes`); held, the ask below becomes the quiet
+            // waiting mark.
+            Sent::Report if report_goes(state, policy) => (WakePolicy::Always, false),
             Sent::Report => (WakePolicy::Ask, false),
             _ => policy_between(state, policy, &from.sid, &r.sid),
         })
@@ -1700,6 +1736,10 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, sent:
                 // A report waits where the user sees it, and moves nobody's
                 // subagent to be read sooner.
                 (Sent::Report, Plan::Request) => Plan::Waiting,
+                // Held reports wait whoever reads them (a Mastermind
+                // acting on its own would otherwise be started).
+                (Sent::Report, Plan::Wake(_)) if policy == WakePolicy::Ask => Plan::Waiting,
+                (Sent::Report, Plan::Wake(_)) => Plan::Wake(REPORT_WAKE),
                 (Sent::Report, Plan::Free(_)) => Plan::Carrier,
                 (_, plan) => plan,
             }
@@ -1937,7 +1977,26 @@ async fn execute(
             }
         }
         Plan::Wake(reason) => {
-            let why = format!("[chimaera delivered this while you were idle: {reason}]");
+            // A fresh message starts the conversation its replies join; a
+            // thread's reports to one parent are one conversation.
+            let report = posted.note.as_ref().is_some_and(|n| n.report);
+            let key = if report {
+                (target.ws.clone(), report_key(&from.sid, &target.sid))
+            } else {
+                thread.unwrap_or((target.ws.clone(), posted.seq))
+            };
+            // Nobody sent a report, so the warning a sender would get goes
+            // to the one it keeps starting.
+            let so_far = crate::lock(&state.comms.inner).thread_wakes(&key) + 1;
+            let why = if report && so_far >= WAKE_WARN_AT {
+                format!(
+                    "[chimaera delivered this while you were idle: {reason}. This thread's \
+                     reports have started you {so_far} times since the user last stepped in: \
+                     wrap it up unless there is something new to do.]"
+                )
+            } else {
+                format!("[chimaera delivered this while you were idle: {reason}]")
+            };
             match deliver_all(
                 state,
                 target,
@@ -1947,8 +2006,6 @@ async fn execute(
             .await
             {
                 Ok(_) => {
-                    // A fresh message starts the conversation its replies join.
-                    let key = thread.unwrap_or((target.ws.clone(), posted.seq));
                     crate::lock(&state.comms.inner).count_thread_wake(key);
                     crate::history::act(
                         state,
@@ -2357,13 +2414,14 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
     }
     // A thread's report it never read waits as it would have for an idle
     // reader; only the other messages meet the policy.
-    let (reports, unread): (Vec<Arc<Entry>>, Vec<Arc<Entry>>) = if lets_go(wake_policy(state)) {
-        (Vec::new(), unread)
-    } else {
-        unread
-            .into_iter()
-            .partition(|e| e.note.as_ref().is_some_and(|n| n.report))
-    };
+    let (reports, unread): (Vec<Arc<Entry>>, Vec<Arc<Entry>>) =
+        if report_goes(state, wake_policy(state)) {
+            (Vec::new(), unread)
+        } else {
+            unread
+                .into_iter()
+                .partition(|e| e.note.as_ref().is_some_and(|n| n.report))
+        };
     if let Some((report, note)) = reports.last().and_then(|e| Some((e, e.note.as_ref()?))) {
         let from = reader_or_ghost(state, &note.from_sid, &reader.ws, note);
         show_waiting(state, &from, &reader, report, None);
@@ -2420,7 +2478,11 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
             .await
             {
                 Ok(n) if n > 0 => {
-                    let key = thread.unwrap_or((reader.ws.clone(), trigger.seq));
+                    let key = if trigger_note.report {
+                        (reader.ws.clone(), report_key(&from.sid, &reader.sid))
+                    } else {
+                        thread.unwrap_or((reader.ws.clone(), trigger.seq))
+                    };
                     crate::lock(&state.comms.inner).count_thread_wake(key);
                     crate::history::act(
                         state,
@@ -2460,8 +2522,8 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
 /// A thread's report waits for the idle chat `target`: one quiet request on
 /// it (the bar above its composer, a mark on its row), which a real ask
 /// outranks. No notification and nothing in Needs you: nothing waits on the
-/// user. A policy that has since become "Always" lets it go at once, as
-/// [`ask_user`] does.
+/// user. Settings that have since stopped holding reports ([`report_goes`])
+/// let it go at once, as [`ask_user`] does for an ask.
 fn show_waiting(
     state: &Arc<AppState>,
     from: &Reader,
@@ -2488,7 +2550,7 @@ fn show_waiting(
     };
     let ws = target.ws.clone();
     crate::lock(&state.comms.inner).request(&ws, req);
-    let late = if enabled(state) && lets_go(wake_policy(state)) {
+    let late = if enabled(state) && report_goes(state, wake_policy(state)) {
         let mut st = crate::lock(&state.comms.inner);
         let list = st.requests.entry(ws.clone()).or_default();
         let req = list
@@ -3272,7 +3334,7 @@ async fn show_unread_report(state: &Arc<AppState>, sid: &str) {
     let Some(target) = reader(state, sid).filter(|r| r.chat && r.alive && !r.busy) else {
         return;
     };
-    if !enabled(state) || lets_go(wake_policy(state)) {
+    if !enabled(state) || report_goes(state, wake_policy(state)) {
         return;
     }
     let unread = unread_now(state, &target).await;
@@ -3306,9 +3368,11 @@ pub(crate) fn policy_changed(state: &Arc<AppState>, before: WakePolicy, after: W
         let mut st = crate::lock(&state.comms.inner);
         let mut out = Vec::new();
         for (ws, list) in st.requests.iter_mut() {
+            // A held report goes with the setting that held it (Never).
+            let reports = report_goes(state, after);
             let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(list)
                 .into_iter()
-                .partition(|_| lets_go(after));
+                .partition(|r| lets_go(after) || (reports && r.reason == REASON_REPORT));
             *list = keep;
             if !go.is_empty() {
                 out.push((ws.clone(), go));

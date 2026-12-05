@@ -889,6 +889,18 @@ async fn start_proposed(state: &Arc<AppState>, ws: &str, parent: &str, title: &s
     thread["id"].as_str().unwrap().to_string()
 }
 
+/// Switch `agents.threads.reportsWake` off: a report waits on its parent.
+async fn hold_reports(state: &Arc<AppState>) {
+    let (status, body) = request(
+        state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.threads.reportsWake": false})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+}
+
 async fn wake_requests(state: &Arc<AppState>, ws: &str) -> Vec<serde_json::Value> {
     let (_, body) = request(
         state,
@@ -917,6 +929,7 @@ async fn a_proposed_thread_reports_its_finished_turn_to_its_parent() {
         Ok(write_fake_claude("threads-report-bin")),
         Some("9.9.9-fake"),
     );
+    hold_reports(&state).await;
     let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
     let p = parent["id"].as_str().unwrap().to_string();
     let t = start_proposed(&state, &ws, &p, "Job 7").await;
@@ -1057,6 +1070,7 @@ async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
         Ok(write_fake_claude("threads-report-wake-bin")),
         Some("9.9.9-fake"),
     );
+    hold_reports(&state).await;
     let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
     let p = parent["id"].as_str().unwrap().to_string();
     let t = start_proposed(&state, &ws, &p, "Job 7").await;
@@ -1161,6 +1175,55 @@ async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
     assert!(comms::send_turn_report(&state, &t2, None, "Job 8 is fine.", now).await);
     journal_lines(&state, &p2, "Job 8 is fine.", 1).await;
     assert!(wake_requests(&state, &ws).await.is_empty());
+}
+
+/// As shipped, a proposed thread's report starts its idle parent: no request
+/// waits and nobody clicks. With the wake setting on Never it waits instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_starts_its_parent_unless_the_user_holds_it() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-report-go").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-report-go-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p = parent["id"].as_str().unwrap().to_string();
+    let t = start_proposed(&state, &ws, &p, "Job 7").await;
+    let now = timeline::now_ms();
+    assert!(comms::send_turn_report(&state, &t, None, "Step 3 needs 16G.", now).await);
+    let got = journal_lines(&state, &p, "Step 3 needs 16G.", 1).await;
+    assert!(
+        got[0]
+            .to_string()
+            .contains("a thread you proposed finished a turn"),
+        "{}",
+        got[0]
+    );
+    assert!(wake_requests(&state, &ws).await.is_empty());
+
+    // Never: nothing starts the parent; the report waits with its mark.
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.communication.wakes": "never"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p2 = parent["id"].as_str().unwrap().to_string();
+    let t2 = start_proposed(&state, &ws, &p2, "Job 8").await;
+    assert!(comms::send_turn_report(&state, &t2, None, "Job 8 is fine.", now).await);
+    let waiting = wake_requests(&state, &ws).await;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0]["reason"], "report");
+    assert_eq!(waiting[0]["to_sid"], p2.as_str());
+    let journal = std::fs::read_to_string(state.chat.journal_dir().join(format!("{p2}.jsonl")))
+        .unwrap_or_default();
+    assert!(!journal.contains("Job 8 is fine."), "{journal}");
 }
 
 /// An agent suggests a thread, the user starts it: the card is journaled,

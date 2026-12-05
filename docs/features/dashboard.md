@@ -37,8 +37,8 @@ The landing surface of a workspace. It gathers what the workspace already record
     **Wake** (its chevron wakes it "from now on") and **Leave in inbox**; past a conversation's
     wake limit, "… have been going back and forth — let them continue?" with **Continue**. A
     refused answer stays as a card in the daemon's words with **Dismiss**. A proposed thread's
-    waiting report ([agent-communication.md](agent-communication.md#a-proposed-threads-report))
-    asks nothing and is not listed.
+    report ([agent-communication.md](agent-communication.md#a-proposed-threads-report))
+    asks nothing and is not listed, also while it is held and waits.
   - **One line per chat with open items** (`open.ts` `openChats`, through `chat/openItems.ts`
     `parseOpenItems`; every live chat of the workspace except the Mastermind), newest activity
     first: a chevron, the chat's name, its first question muted, the count in mono. With twelve

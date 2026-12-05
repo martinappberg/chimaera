@@ -135,10 +135,13 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   card) is delegated work, so when one of its turns finishes the answer goes to the parent
   without anyone sending it. A thread the user started is theirs: nothing is reported, and
   **Send to parent** hands up the reply they mean.
-- **How it's used.** Nothing to do. The parent's rail row shows a small return mark and its
-  chat a plain line above the composer: the thread's name, "finished", the answer on one line,
-  **Leave** · **Wake**. Wake reads everything waiting in one turn; with the wake setting on
-  **Always** (the chevron's "Always wake") the report starts the parent by itself.
+- **How it's used.** Nothing to do: an idle parent is started with the report and carries
+  on. Settings → Agents → **A suggested thread reports back by itself**
+  (`agents.threads.reportsWake`, default on) switches that off; then, and with the wake
+  setting on **Never**, the report waits: the parent's rail row shows a small return mark and
+  its chat a plain line above the composer (the thread's name, "finished", the answer on one
+  line, **Leave** · **Wake**). Wake reads everything waiting in one turn. With the wake setting
+  on **Always** the report starts the parent whatever the switch says.
 - **Where it lives.** `episodes.rs` (`record`: a chat turn that ended `finished`), `comms.rs`
   (`report_turn`, `send_turn_report`, `turn_is_final`, `turn_report`, `Sent::Report`,
   `Plan::Waiting`, `show_waiting`, `REASON_REPORT`), `agent_state.rs` (`Lineage.proposed`),
@@ -154,18 +157,24 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     scheduled for itself (the turn that follows that work is reported), and a turn in which
     the thread already messaged its parent itself. Terminal threads report nothing: their
     turns have no answer text to send.
-  - **It starts no turn.** A parent mid-turn reads it at its next step, as any message (no
-    subagent is moved to the background for it). For an idle chat parent it waits. A Claude
-    parent reads it with the user's next prompt (the hook carrier) or on Wake; a parent on
-    another agent has no such carrier, so there it is read on Wake or when the agent calls
-    `read_messages` (`suggest_thread`'s description says so). Only under **Always** does it
-    start the parent at once. The group rule that lets an agent and its threads wake each other is for messages
-    an agent chose to send, not for this.
-  - **Shown quietly.** The waiting report is a wake request whose `reason` is `"report"`:
+  - **It starts an idle parent.** A parent mid-turn reads it at its next step, as any message
+    (no subagent is moved to the background for it). An idle chat parent is started with it:
+    the delivered message says "a thread you proposed finished a turn". A report it had not
+    read when its turn ended starts it then.
+  - **Held, it waits.** With `agents.threads.reportsWake` off, or wakes on **Never**
+    (`comms::report_goes`), it starts no turn. A Claude parent reads it with the user's next
+    prompt (the hook carrier) or on Wake; a parent on another agent has no such carrier, so
+    there it is read on Wake or when the agent calls `read_messages` (`suggest_thread`'s
+    description says so). A setting that stops holding reports lets the waiting ones go.
+  - **A loop is told.** A thread's reports to one parent count as one conversation
+    (`report_key`): from the fourth that starts the parent since the user last stepped in,
+    the delivered message asks the parent to wrap up unless there is something new to do. The
+    warning a sender would get goes to the parent, because nobody sent a report.
+  - **Shown quietly.** A held report is a wake request whose `reason` is `"report"`:
     one per parent (a newer report updates it), no notification, no card in the dashboard's
     Open section, no attention colour on the glyph. An ask from another agent for the same
     parent takes its place and is announced; a report never replaces an ask, and when that ask
-    is dismissed (Leave) a report still unread gets its mark back (`show_unread_report`). A
+    is dismissed (Leave) a report still unread gets its mark back (`show_unread_report`). A held
     report left unread when the parent's turn ends waits the same way.
   - **The pace still applies.** A report counts as one of the thread's 10 messages a minute
     (the user's own **Send to parent** does not, and is never refused for it);

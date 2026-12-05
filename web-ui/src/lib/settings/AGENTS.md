@@ -65,7 +65,8 @@ switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 5
 `agents.openItems.enabled` (agents note decisions and open questions),
 `agents.threads.enabled` (conversations started under an agent, shown under it
 in the rail; agents may suggest one; `threadsEnabled()` in `store.svelte.ts` is
-the reactive reader the chat uses) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
+the reactive reader the chat uses), `agents.threads.reportsWake` (a suggested
+thread's finished turn starts its parent; off, it waits for Wake) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
 (`SettingsView` `isCommsDef`). Rows in the Agents category render only through
 these named blocks, so a new Agents row must be added to one of them. The schema has no "show only when" yet, so the
 wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chromium the

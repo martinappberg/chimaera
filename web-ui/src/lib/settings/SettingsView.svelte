@@ -166,7 +166,7 @@
    *  Mastermind ride on the same tools, so they sit in that block. */
   const isCommsDef = (d: SettingDef) =>
     d.id.startsWith("agents.communication.") || d.id === "agents.openItems.enabled" ||
-    d.id === "agents.threads.enabled" ||
+    d.id.startsWith("agents.threads.") ||
     d.id === "mastermind.enabled";
   /** Agent-wide session behavior: a titled block of its own. */
   const isContextDef = (d: SettingDef) => d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt";
