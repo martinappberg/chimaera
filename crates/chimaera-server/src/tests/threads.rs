@@ -480,3 +480,242 @@ async fn a_moved_row_keeps_its_parent_and_place() {
     assert_eq!(back.parent.as_deref(), Some(a.as_str()));
     assert_eq!(back.rank, Some(1));
 }
+
+/// The journal lines of chat `sid` holding `needle`, once there are `want`.
+async fn journal_lines(
+    state: &Arc<AppState>,
+    sid: &str,
+    needle: &str,
+    want: usize,
+) -> Vec<serde_json::Value> {
+    let journal = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let content = std::fs::read_to_string(&journal).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = content
+            .lines()
+            .filter(|l| l.contains(needle))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if lines.len() >= want {
+            return lines;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} lines with {needle:?} in {sid}, wanted {want}: {content}",
+            lines.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn tool(
+    state: &Arc<AppState>,
+    sid: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let (status, out) = mcp_post(
+        state,
+        sid,
+        &key_of(state, sid),
+        serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    out["result"].clone()
+}
+
+async fn tool_names(state: &Arc<AppState>, sid: &str) -> Vec<String> {
+    let (_, out) = mcp_post(
+        state,
+        sid,
+        &key_of(state, sid),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    out["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// An agent suggests a thread, the user starts it: the card is journaled,
+/// the thread gets the prompt as its first message, the card is marked with
+/// the thread, and a reply of the thread goes back to the parent on a click.
+/// Another card is dismissed. With threads switched off none of it is there.
+#[tokio::test]
+async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-suggest").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-suggest-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (status, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{parent}");
+    let p = parent["id"].as_str().unwrap().to_string();
+
+    assert!(tool_names(&state, &p)
+        .await
+        .contains(&"suggest_thread".to_string()));
+    assert!(mcp::ALWAYS_ALLOWED_TOOLS.contains(&"suggest_thread"));
+    let out = tool(
+        &state,
+        &p,
+        "suggest_thread",
+        serde_json::json!({"title": "Why did job 7 fail",
+            "prompt": "Read logs/dock_7.err\nand say why it exited 137.",
+            "why": "A side question.", "agent": "claude"}),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+    let card = journal_lines(&state, &p, "\"type\":\"thread_suggestion\"", 1).await;
+    let card = &card[0]["ev"];
+    assert_eq!(card["title"], "Why did job 7 fail");
+    assert_eq!(card["agent"], "claude");
+    assert!(
+        card["prompt"].as_str().unwrap().contains("\n"),
+        "the prompt keeps its lines"
+    );
+    assert!(card.get("started").is_none(), "{card}");
+    let id = card["id"].as_str().unwrap().to_string();
+
+    // Refused: no title, a control character, an unknown agent, an unknown field.
+    for bad in [
+        serde_json::json!({"prompt": "x"}),
+        serde_json::json!({"title": "t", "prompt": "bell\u{7}"}),
+        serde_json::json!({"title": "t", "prompt": "x", "agent": "hal"}),
+        serde_json::json!({"title": "t", "prompt": "x", "extra": 1}),
+    ] {
+        let out = tool(&state, &p, "suggest_thread", bad.clone()).await;
+        assert_eq!(out["isError"], true, "{bad}: {out}");
+    }
+
+    // The user's click: a thread of the parent, with the prompt as its
+    // first message, and the card now names it.
+    let prompt = "Read logs/dock_7.err\nand say why it exited 137.";
+    let (status, thread) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"parent": p, "prompt": prompt, "suggestion": id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let t = thread["id"].as_str().unwrap().to_string();
+    assert_eq!(thread["parent"], p.as_str());
+    let said = journal_lines(&state, &t, "\"type\":\"user_message\"", 1).await;
+    assert!(said[0].to_string().contains("dock_7.err"), "{}", said[0]);
+    let cards = journal_lines(&state, &p, "\"type\":\"thread_suggestion\"", 2).await;
+    assert_eq!(cards[1]["ev"]["id"], id.as_str());
+    assert_eq!(cards[1]["ev"]["started"], t.as_str());
+
+    // A prompt needs a chat.
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "term", "prompt": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Dismissing a card is journaled too.
+    let (status, out) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/sessions/{p}/thread-suggestions/ts-other"),
+        Some(serde_json::json!({"state": "dismissed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let cards = journal_lines(&state, &p, "\"type\":\"thread_suggestion\"", 3).await;
+    assert_eq!(cards[2]["ev"]["closed"], "dismissed");
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/sessions/{p}/thread-suggestions/ts-other"),
+        Some(serde_json::json!({"state": "exploded"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // "Send to parent": the thread's reply reaches the parent as a message
+    // from it, and an idle parent is started for it without a second yes.
+    let (status, out) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/sessions/{t}/to-parent"),
+        Some(serde_json::json!({"text": "Job 7 ran out of memory: ask for 16G."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let got = journal_lines(&state, &p, "ask for 16G", 1).await;
+    assert!(
+        got[0].to_string().contains(&t),
+        "it says who it is from: {}",
+        got[0]
+    );
+    // The parent itself is a thread of nothing.
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/sessions/{p}/to-parent"),
+        Some(serde_json::json!({"text": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Switched off: no tool, no note to the thread, nothing new nested,
+    // nothing sent up. What is nested keeps its record.
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.threads.enabled": false})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert!(!tool_names(&state, &p)
+        .await
+        .contains(&"suggest_thread".to_string()));
+    let out = tool(
+        &state,
+        &p,
+        "suggest_thread",
+        serde_json::json!({"title": "t", "prompt": "x"}),
+    )
+    .await;
+    assert_eq!(out["isError"], true, "{out}");
+    assert!(!instructions(&state, &t)
+        .await
+        .contains("You are a thread of"));
+    let (status, _) = start_chat(&state, &ws, serde_json::json!({"parent": p})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/sessions/{t}/to-parent"),
+        Some(serde_json::json!({"text": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, list) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == t.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        row["parent"],
+        p.as_str(),
+        "the record stays for when it is switched on again"
+    );
+}

@@ -15,11 +15,13 @@ describe("settingRowHidden", () => {
 });
 
 describe("feature switches", () => {
-  it("ship the Mastermind off and open items on, both read by the daemon", () => {
+  it("ship the Mastermind off and open items and threads on, all read by the daemon", () => {
     expect(defaultValue("mastermind.enabled")).toBe(false);
     expect(settingDef("mastermind.enabled")?.scope).toBe("daemon");
     expect(defaultValue("agents.openItems.enabled")).toBe(true);
     expect(settingDef("agents.openItems.enabled")?.scope).toBe("daemon");
+    expect(defaultValue("agents.threads.enabled")).toBe(true);
+    expect(settingDef("agents.threads.enabled")?.scope).toBe("daemon");
   });
 
   it("drops the retired dashboard roster mode", () => {

@@ -25,6 +25,9 @@ export interface RecentsDeps {
   sessions: () => Session[];
   /** The active workspace's agent rows (the rail's roster). */
   agents: () => Session[];
+  /** Whether threads are on; off, every ended conversation is a row of its
+   *  own. */
+  threads: () => boolean;
   /** Start an agent (App's spawn path). */
   startAgent: (spawn: AgentSpawn) => void;
   /** An archived row's managed worktree is no longer in use. */
@@ -84,7 +87,11 @@ export class RecentsRail {
    *  threads kept with them. Split BEFORE the live-title filter: a parent row
    *  that filter hides must take its threads with it, not leave them to turn
    *  up in the list as conversations of their own. */
-  readonly #rows = $derived.by(() => splitRecents(this.recents, this.#deps.agents()));
+  readonly #rows = $derived.by(() =>
+    this.#deps.threads()
+      ? splitRecents(this.recents, this.#deps.agents())
+      : { top: this.recents, under: new Map<string, RecentConvo[]>() },
+  );
   readonly #shown = $derived(new Set(this.visible.map((r) => r.key)));
   readonly #top = $derived(this.#rows.top.filter((r) => this.#shown.has(r.key)));
 

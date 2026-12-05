@@ -382,6 +382,7 @@
     getSetting,
     loadSettings,
     settingsLoaded,
+    threadsEnabled,
   } from "./lib/settings/store.svelte";
   import type { DashCtx } from "./lib/dashboard/dash";
   import { flushViewState, windowKey } from "./lib/layout/viewState";
@@ -435,7 +436,7 @@
   import { sameFile, setSameFileOpener } from "./lib/workspace/sameFile.svelte";
   import { requestSettingsSection, settingsOpen } from "./lib/settings/jump";
   import { setAgentNames } from "./lib/chat/agentNameLookup";
-  import QuickOpen from "./lib/workspace/QuickOpen.svelte";
+  import type QuickOpen from "./lib/workspace/QuickOpen.svelte";
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
@@ -558,6 +559,7 @@
     activeWsId: () => activeWsId,
     sessions: () => sessions,
     agents: () => agentSessions,
+    threads: () => threadsOn,
     startAgent: (spawn) => startAgent(spawn),
     offerWorktreeRemoval: (ws, path, branch) => keptWorktree.offer(ws, path, branch),
   });
@@ -884,9 +886,12 @@
   // The rail and focus-mode strip share the terminal-then-agent order.
   const shellSessions = $derived(wsSessions.filter((s) => s.kind !== "agent"));
   const agentSessions = $derived(wsSessions.filter((s) => s.kind === "agent"));
+  /** Threads can be switched off in Settings: then the rail is a flat list
+   *  (rows still reorder), and nothing offers or starts a thread. */
+  const threadsOn = $derived(threadsEnabled());
   /** The agents as the rail draws them: each one with its threads (running,
    *  and ended ones from Recents) under it (workspace/threads.ts). */
-  const agentGroups = $derived(groupAgents(agentSessions, recentsRail.visible));
+  const agentGroups = $derived(groupAgents(agentSessions, recentsRail.visible, threadsOn));
   /** Agents in drawn order (a head, then its threads): the focus strip's
    *  chips. */
   const railAgents = $derived(flatOrder(agentGroups));
@@ -1017,6 +1022,32 @@
         showFlash("The folder picker couldn't open — reload the window and try again.");
       },
     );
+  });
+  // Quick open is a chord away, never on screen at start: its code loads
+  // once the window is idle (so the first chord finds it there), or with
+  // that first chord if it comes sooner.
+  let QuickOpenView = $state<typeof QuickOpen | null>(null);
+  function loadQuickOpen(): void {
+    if (QuickOpenView !== null) return;
+    import("./lib/workspace/QuickOpen.svelte").then(
+      (m) => {
+        QuickOpenView = m.default;
+      },
+      (err: unknown) => {
+        console.error("Quick open failed to load", err);
+        if (quickOpenOpen) {
+          closeQuickOpen();
+          showFlash("Quick open couldn't open — reload the window and try again.");
+        }
+      },
+    );
+  }
+  $effect(() => {
+    if (quickOpenOpen) loadQuickOpen();
+  });
+  $effect(() => {
+    const idle = setTimeout(loadQuickOpen, 2500);
+    return () => clearTimeout(idle);
   });
   let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
   $effect(() => {
@@ -3642,6 +3673,15 @@
         ]
       : []),
     ...gitQuickOpenCommands(),
+    // Ended conversations, threads included: typed by name, picked back up
+    // where they were (a thread of a running agent goes back under it).
+    ...recentsRail.recents.map((r) => ({
+      id: `recent:${r.key}`,
+      label: r.title,
+      hint: `ended ${relativeAge(r.lastActive)} · reopen`,
+      run: () =>
+        void recentsRail.open(r, agentGroups.find((g) => g.earlier.some((e) => e.key === r.key))?.head.id),
+    })),
     {
       id: "reload-window",
       label: "Reload Window",
@@ -3948,7 +3988,15 @@
       const r = el.getBoundingClientRect();
       return { id: el.dataset.railAgent ?? "", top: r.top, bottom: r.bottom, left: r.left };
     });
-    const spot = railSpotAt(agentGroups, (g) => threadFolds.isFolded(originOf(g.head)), boxes, dragId, x, y);
+    const spot = railSpotAt(
+      agentGroups,
+      (g) => threadFolds.isFolded(originOf(g.head)),
+      boxes,
+      dragId,
+      x,
+      y,
+      threadsOn,
+    );
     if (spot === null) return null;
     return {
       kind: "rail",
@@ -3984,7 +4032,7 @@
   function startThread(
     parent: Session,
     agent: string | null = null,
-    first: { model?: string; prompt?: string; suggestion?: string } = {},
+    first: { model?: string; prompt?: string; suggestion?: string; worktree?: boolean } = {},
   ): void {
     const group = agentGroups.find(
       (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
@@ -4001,14 +4049,6 @@
           ? "chat"
           : "term";
     startAgent({ agent: agent ?? own, ui, parent: parent.id, ...first });
-  }
-
-  /** The other agents a thread of `s` can be started with: installed and
-   *  current, the row's own agent left out ("New thread" is that one). */
-  function threadAgentsFor(s: Session): { id: string; name: string }[] {
-    return (launcher.agents ?? [])
-      .filter((a) => a.installed && !a.outdated && a.id !== (s.agent_kind ?? "claude"))
-      .map((a) => ({ id: a.id, name: a.name }));
   }
 
   /** Flip the workspace's "new agents start in a new worktree" choice:
@@ -4256,7 +4296,7 @@
     },
     startThreadFrom(sessionId, first) {
       const parent = sessions.find((s) => s.id === sessionId);
-      if (parent === undefined || parent.kind !== "agent" || !parent.alive) return;
+      if (parent === undefined || parent.kind !== "agent" || !parent.alive || !threadsOn) return;
       const { agent, ...rest } = first;
       startThread(parent, agent ?? null, rest);
     },
@@ -4876,13 +4916,9 @@
               oncontextmenu={(e) => {
                 const wt = s.kind === "agent" ? (s.managed_worktree ?? null) : null;
                 contextMenu.openAt(e, [
-                  ...(s.kind === "agent" && s.alive
+                  ...(s.kind === "agent" && s.alive && threadsOn
                     ? [
                         { label: "New thread", onSelect: () => startThread(s) },
-                        ...threadAgentsFor(s).map((a) => ({
-                          label: `New thread with ${a.name}`,
-                          onSelect: () => startThread(s, a.id),
-                        })),
                         "separator" as const,
                       ]
                     : []),
@@ -5972,8 +6008,8 @@
   />
 {/if}
 
-{#if quickOpenOpen && activeWsId !== null}
-  <QuickOpen
+{#if quickOpenOpen && activeWsId !== null && QuickOpenView !== null}
+  <QuickOpenView
     workspaceId={activeWsId}
     sessions={wsSessions}
     sessionNames={displayNames}

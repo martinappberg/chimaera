@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import type { AgentInfo } from "../workspace/launcher";
+import { pickThreadAgent, pickThreadModel, threadAgents, threadModelLabel, threadStart } from "./threadOptions";
+
+const agent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo =>
+  ({ id, name: id.toUpperCase(), installed: true, outdated: false, chatCapable: true, models: [], ...extra }) as AgentInfo;
+
+describe("thread options", () => {
+  const agents = threadAgents([
+    agent("claude", { models: [{ id: "opus", label: "Opus" }] }),
+    agent("codex", { models: [{ id: "gpt-5", label: "GPT-5" }] }),
+    agent("grok", { installed: false }),
+    agent("cursor", { outdated: true }),
+    agent("agy", { chatCapable: false }),
+  ]);
+
+  it("offers installed, current, chat-capable agents", () => {
+    expect(agents.map((a) => a.id)).toEqual(["claude", "codex"]);
+  });
+
+  it("falls back to the chat's agent when the suggested one cannot run", () => {
+    expect(pickThreadAgent("codex", "claude", agents)).toBe("codex");
+    expect(pickThreadAgent("grok", "claude", agents)).toBe("claude");
+    expect(pickThreadAgent(null, "claude", agents)).toBe("claude");
+    expect(pickThreadAgent("grok", "claude", [])).toBe("grok");
+  });
+
+  it("keeps a listed model, else sends none", () => {
+    const codex = agents[1];
+    expect(pickThreadModel("gpt-5", codex)).toBe("gpt-5");
+    expect(pickThreadModel("gpt-9", codex)).toBeNull();
+    expect(pickThreadModel(null, codex)).toBeNull();
+  });
+
+  it("labels models in the agent's own words, and what none means", () => {
+    expect(threadModelLabel("gpt-5", agents[1], "claude")).toBe("GPT-5");
+    expect(threadModelLabel(null, agents[0], "claude")).toBe("Same as this chat");
+    expect(threadModelLabel(null, agents[1], "claude")).toBe("Default");
+  });
+
+  it("builds the start request: own agent as null, empty fields left out", () => {
+    expect(threadStart({ agent: "claude", model: null, worktree: false }, "claude", "  ")).toEqual({ agent: null });
+    expect(threadStart({ agent: "codex", model: "gpt-5", worktree: true }, "claude", " do it ", "s1")).toEqual({
+      agent: "codex",
+      model: "gpt-5",
+      prompt: "do it",
+      suggestion: "s1",
+      worktree: true,
+    });
+  });
+});

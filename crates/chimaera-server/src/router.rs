@@ -305,6 +305,14 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/view", post(chat::switch_view))
         .route("/sessions/{id}/rewind", post(chat::rewind_session))
         .route("/sessions/{id}/fork", post(chat::fork_session))
+        .route(
+            "/sessions/{id}/to-parent",
+            post(crate::comms::post_to_parent),
+        )
+        .route(
+            "/sessions/{id}/thread-suggestions/{suggestion}",
+            post(api::close_thread_suggestion),
+        )
         .route("/sessions/{id}/git", get(git::session_git))
         .route("/links", get(links::list_links).put(links::put_link))
         // Browser tabs shared with an agent's browser tools (before the

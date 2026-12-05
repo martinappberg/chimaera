@@ -105,6 +105,7 @@ const OUTDENT_PX = 10;
  * is its first thread; under a group's last thread it stays in the group
  * unless the pointer is out by the rail's edge. Null where a drop means
  * nothing: off the list, on the row itself, or under the row's own threads.
+ * With `nest` false (threads switched off) rows only reorder.
  */
 export function railSpotAt(
   groups: readonly AgentGroup[],
@@ -113,6 +114,7 @@ export function railSpotAt(
   dragId: string,
   x: number,
   y: number,
+  nest = true,
 ): RailSpot | null {
   const first = boxes[0];
   const last = boxes[boxes.length - 1];
@@ -132,8 +134,10 @@ export function railSpotAt(
   const own = group.head.id === dragId;
   if (at >= 0) {
     const open = !isFolded(group) && group.threads.length > 0;
-    if (part < 0.3) return { parent: null, before: above(heads, at), mark: { kind: "top", id: box.id } };
-    if (part > 0.7) {
+    // Threads switched off: a row only ever lands above or below another.
+    const upper = nest ? 0.3 : 0.5;
+    if (part < upper) return { parent: null, before: above(heads, at), mark: { kind: "top", id: box.id } };
+    if (part > 0.7 || !nest) {
       const top = group.threads[0];
       if (open && top !== undefined) {
         if (own) return null;
@@ -168,13 +172,16 @@ const MAX_DEPTH = 4;
  * Group the workspace's live agents (in roster order) under their heads, and
  * hang each head's ended threads on it. Every live agent appears exactly
  * once: as a head, or as a thread of the head its parent chain ends at.
- * Heads, and the threads of each, are in `railOrder`.
+ * Heads, and the threads of each, are in `railOrder`. With `nest` false
+ * (threads switched off) every agent is a head and nothing hangs under it.
  */
 export function groupAgents(
   roster: readonly Session[],
   recents: readonly RecentConvo[],
+  nest = true,
 ): AgentGroup[] {
   const agents = railOrder(roster);
+  if (!nest) return agents.map((head) => ({ head, threads: [], earlier: [] }));
   const byOrigin = new Map<string, Session>();
   for (const s of agents) {
     const origin = originOf(s);

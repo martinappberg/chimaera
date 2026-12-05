@@ -142,6 +142,7 @@ const TRANSCRIPT_EVENTS = new Set([
   "turn_completed",
   "turn_aborted",
   "turn_cause",
+  "thread_suggestion",
   // "goal" is deliberately absent: a Codex goal reports its token count
   // every few seconds; only the lines it adds touch the transcript.
   // "open_items" likewise: a restated list adds no line.
@@ -512,6 +513,25 @@ export type ChatBlock = BlockIdentity &
       endedAtMs: number | null;
       /** The turn was stopped or failed; its files still show. */
       aborted: boolean;
+    }
+  | {
+      /** An agent's suggestion to hand a side task to a new thread (a
+       *  conversation under this one). Upserted by `id` where the first
+       *  `thread_suggestion` landed; a later one fills fields and marks
+       *  `started` (the new thread's origin). Every string is the agent's:
+       *  plain text only. */
+      kind: "thread_suggestion";
+      id: string;
+      title: string;
+      prompt: string;
+      why: string | null;
+      /** The suggesting agent's proposal; the card lets the user change both. */
+      agent: string | null;
+      model: string | null;
+      started: string | null;
+      /** The user answered it another way: "here" (asked this agent to do
+       *  it in this conversation) or "dismissed". */
+      closed: "dismissed" | "here" | null;
     }
   | { kind: "usage"; windows: UsageWindow[] });
 
@@ -1781,6 +1801,9 @@ export class ChatStore {
         this.openBaselineKnown = true;
         break;
       }
+      case "thread_suggestion":
+        this.upsertThreadSuggestion(ev);
+        break;
       case "permission_request": {
         const requestId = (ev.request_id as string) ?? "";
         if (requestId === "") break;
@@ -2657,6 +2680,49 @@ export class ChatStore {
     const artifacts = remainder(out).slice(0, ARTIFACTS_MAX);
     const mentioned = remainder(artifactMentions(shell).filter((m) => !seen.has(m) && !keptByMachinery(m)));
     return { artifacts, mentioned, covered: [...covered] };
+  }
+
+  /** `thread_suggestion`: an upsert by `id`. The first event places the card;
+   *  a later one merges, never blanking a field it leaves empty (the started
+   *  and closed markers may carry an empty title and prompt). Found by a scan from the
+   *  tail rather than an index map: rare, and the cap bounds the walk. */
+  private upsertThreadSuggestion(ev: AgentEvent): void {
+    const text = (value: unknown, cap: number): string =>
+      typeof value === "string" ? value.trim().slice(0, cap) : "";
+    const id = text(ev.id, 256);
+    if (id === "") return;
+    const title = text(ev.title, 120);
+    const prompt = text(ev.prompt, 8000);
+    const why = text(ev.why, 240);
+    const agent = text(ev.agent, 64);
+    const model = text(ev.model, 256);
+    const started = text(ev.started, 256);
+    const closed = ev.closed === "dismissed" || ev.closed === "here" ? ev.closed : null;
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const b = this.blocks[i];
+      if (b.kind !== "thread_suggestion" || b.id !== id) continue;
+      if (title !== "") b.title = title;
+      if (prompt !== "") b.prompt = prompt;
+      if (why !== "") b.why = why;
+      if (agent !== "") b.agent = agent;
+      if (model !== "") b.model = model;
+      if (started !== "") b.started = started;
+      if (closed !== null) b.closed = closed;
+      return;
+    }
+    this.blocks.push(
+      this.stamp({
+        kind: "thread_suggestion",
+        id,
+        title,
+        prompt,
+        why: why === "" ? null : why,
+        agent: agent === "" ? null : agent,
+        model: model === "" ? null : model,
+        started: started === "" ? null : started,
+        closed,
+      }),
+    );
   }
 
   /** Rebuild every id→index map from `blocks` after a non-tail splice

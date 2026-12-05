@@ -45,6 +45,7 @@
             "parent": null,
             "phase": "ready",
             "pid": 4242,
+            "rank": null,
             "renamed": false,
             "rows": 40,
             "stalled": null,
@@ -147,6 +148,7 @@
               ],
               "total": 5
             },
+            "rank": null,
             "remote_control_url": "https://claude.ai/code/session_01X",
             "renamed": false,
             "rows": 0,

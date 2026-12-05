@@ -62,6 +62,11 @@ pub(crate) fn thread_lineage(
     workspace_id: &str,
     parent_id: &str,
 ) -> Option<crate::agent_state::Lineage> {
+    // Switched off, nothing new is nested: a fork, a create or a move that
+    // names a parent gets none.
+    if !crate::mcp::threads_enabled(state) {
+        return None;
+    }
     let here = crate::lock(&state.session_workspaces)
         .get(parent_id)
         .is_some_and(|ws| ws == workspace_id);
@@ -1732,6 +1737,7 @@ mod tests {
                 "mcp__chimaera__open_browser",
                 "mcp__chimaera__update_plan",
                 "mcp__chimaera__open_items",
+                "mcp__chimaera__suggest_thread",
                 "mcp__chimaera__browser_snapshot",
                 "mcp__chimaera__browser_screenshot",
                 "mcp__chimaera__browser_inspect",
@@ -1913,6 +1919,7 @@ mod tests {
                 "mcp__chimaera__open_browser",
                 "mcp__chimaera__update_plan",
                 "mcp__chimaera__open_items",
+                "mcp__chimaera__suggest_thread",
                 "mcp__chimaera__browser_snapshot",
                 "mcp__chimaera__browser_screenshot",
                 "mcp__chimaera__browser_inspect",

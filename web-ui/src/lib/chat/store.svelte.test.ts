@@ -2849,3 +2849,85 @@ describe("ChatStore open items", () => {
     expect(replayed.openItems).toEqual(live.openItems);
   });
 });
+
+describe("thread suggestions", () => {
+  const suggestion = (extra: Record<string, unknown> = {}) => ({
+    type: "thread_suggestion",
+    id: "s1",
+    title: "Profile the parser",
+    prompt: "Measure where parse time goes.",
+    why: "It is a side task",
+    agent: "codex",
+    model: "gpt-5",
+    ...extra,
+  });
+  const cards = (store: ChatStore) => store.blocks.filter((b) => b.kind === "thread_suggestion");
+
+  it("places a card where the first event lands, parsed tolerantly", () => {
+    const store = fold([
+      { type: "turn_started", turn_id: "t" },
+      { type: "message_chunk", turn_id: "t", text: "before" },
+      suggestion({ unknown: 1, why: 7 }),
+      { type: "message_chunk", turn_id: "t", text: "after" },
+    ]);
+    expect(store.unhandledEventTypes.size).toBe(0);
+    expect(store.blocks.map((b) => b.kind)).toEqual(["message", "thread_suggestion", "message"]);
+    expect(cards(store)[0]).toMatchObject({
+      id: "s1",
+      title: "Profile the parser",
+      prompt: "Measure where parse time goes.",
+      why: null,
+      agent: "codex",
+      model: "gpt-5",
+      started: null,
+      closed: null,
+    });
+  });
+
+  it("caps the agent's strings and ignores an event without an id", () => {
+    const store = fold([
+      suggestion({ id: "" }),
+      suggestion({ title: "t".repeat(500), why: "w".repeat(500), prompt: "p".repeat(9000) }),
+    ]);
+    const [card] = cards(store);
+    expect(cards(store)).toHaveLength(1);
+    expect(card).toMatchObject({ title: "t".repeat(120), why: "w".repeat(240), prompt: "p".repeat(8000) });
+  });
+
+  it("updates the card by id in place, never adding a second", () => {
+    const store = fold([
+      suggestion(),
+      { type: "message_chunk", turn_id: "t", text: "between" },
+      suggestion({ title: "Profile the lexer", model: "" }),
+    ]);
+    expect(store.blocks.map((b) => b.kind)).toEqual(["thread_suggestion", "message"]);
+    expect(cards(store)[0]).toMatchObject({ title: "Profile the lexer", model: "gpt-5" });
+  });
+
+  it("merges the started and closed markers without blanking fields", () => {
+    const started = fold([suggestion(), { type: "thread_suggestion", id: "s1", title: "", prompt: "", started: "o-9" }]);
+    expect(cards(started)[0]).toMatchObject({
+      title: "Profile the parser",
+      prompt: "Measure where parse time goes.",
+      why: "It is a side task",
+      started: "o-9",
+      closed: null,
+    });
+    const closed = fold([suggestion(), { type: "thread_suggestion", id: "s1", closed: "dismissed" }, { type: "thread_suggestion", id: "s1", closed: "bogus" }]);
+    expect(cards(closed)[0]).toMatchObject({ title: "Profile the parser", closed: "dismissed" });
+  });
+
+  it("replays to the same transcript, in order", () => {
+    const events = [
+      suggestion(),
+      suggestion({ id: "s2", title: "Second" }),
+      { type: "thread_suggestion", id: "s1", started: "o-1" },
+    ];
+    const live = fold(events);
+    const replayed = new ChatStore();
+    events.forEach((ev, i) => replayed.apply({ seq: i + 1, ts: i, ev } as SeqEvent, false));
+    const shape = (s: ChatStore) => cards(s).map(({ uid: _uid, ...rest }) => rest);
+    expect(shape(replayed)).toEqual(shape(live));
+    expect(cards(live).map((c) => [c.id, c.started])).toEqual([["s1", "o-1"], ["s2", null]]);
+  });
+});

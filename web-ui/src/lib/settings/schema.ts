@@ -91,6 +91,7 @@ export type SettingsMap = {
   "agents.communication.wakes": "never" | "ask" | "auto" | "always";
   "agents.communication.freeSubagents": boolean;
   "agents.openItems.enabled": boolean;
+  "agents.threads.enabled": boolean;
   "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
@@ -297,6 +298,15 @@ const DEFS = {
     default: true,
     scope: "daemon",
     note: "New sessions get the tools; running ones stop at once and keep them listed until they restart.",
+  },
+  "agents.threads.enabled": {
+    title: "Threads",
+    category: "Agents",
+    description:
+      "Conversations can be started under an agent and are shown under it in the sidebar. Agents may suggest one for a side task.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
   },
   // Retired from the UI for now, its code kept: off hides every way in (the
   // panel, the pane-bar icon, the shortcut, Quick Open); the daemon reads it too.

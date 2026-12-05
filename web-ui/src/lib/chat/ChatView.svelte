@@ -3,7 +3,17 @@
   import { agentProductName } from "../shared/agentNames";
   import { onDestroy, setContext, tick, untrack } from "svelte";
   import { runCommandKey, type RunCommand } from "./runCommand";
-  import { displayName, forkSession, rewindSession, renameSession, type Session } from "../workspace/sessions";
+  import {
+    closeThreadSuggestion,
+    displayName,
+    forkSession,
+    rewindSession,
+    renameSession,
+    sendToParent,
+    type Session,
+  } from "../workspace/sessions";
+  import ThreadSuggestionCard from "./ThreadSuggestionCard.svelte";
+  import type { ThreadStart } from "./threadOptions";
   import { fsValidate } from "../previews/files";
   import { openPath, type OpenPathOptions, type PathKind } from "../shared/openPath";
   import type { LinkContext } from "../shared/fileRef";
@@ -155,7 +165,7 @@
   } from "./transcriptWindow";
   import { measureShift, rowsInReach, selectAnchor, type ReadingAnchor } from "./readingAnchor";
   import { HistoryWeights, tailWeights, unfoldedFrom, weightAt } from "./heightModel";
-  import { activeTheme, getSetting, setSetting } from "../settings/store.svelte";
+  import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
 
@@ -194,6 +204,11 @@
     /** Type a shell block from the transcript into this chat's terminal
      *  and run it (the block's Run button; `runCommand.ts`). */
     onRunCommand?: (command: string) => void;
+    /** Start a thread of this chat (a conversation under it): a suggestion
+     *  card's Start thread, or the composer's New thread. */
+    onStartThread?: (first: ThreadStart) => void;
+    /** Open the running thread with this origin; false when none runs. */
+    onOpenThread?: (origin: string) => boolean;
   }
 
   let {
@@ -209,6 +224,8 @@
     subagent,
     onOpenSubagent,
     onRunCommand,
+    onStartThread,
+    onOpenThread,
   }: Props = $props();
 
   // Every Markdown in this transcript reads it; set once, at init, and
@@ -233,6 +250,9 @@
   // svelte-ignore state_referenced_locally
   const readOnly = subagent !== undefined;
   const { store, socket } = acquireChat(chatId);
+  const threadsOn = $derived(threadsEnabled());
+  /** This chat's thread actions: on, writable, and still running. */
+  const threadActions = $derived(threadsOn && !readOnly && store.exited === null);
   const mods = modsFor(socket.nativeUi);
   let composerApi = $state<NativeComposer>();
   let modDockWidth = $state(0);
@@ -1623,6 +1643,37 @@
     }
     if (blocks.length === 0) return false;
     return socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks });
+  }
+
+  /** A thread's reply, sent to the conversation it was started from. The
+   *  daemon's refusal (the parent is not running) is a transcript notice;
+   *  rethrown so the button does not read "sent". */
+  const isThread = $derived(typeof session.parent === "string" && session.parent !== "");
+  async function replyToParent(text: string): Promise<void> {
+    try {
+      await sendToParent(session.id, text);
+    } catch (e) {
+      store.notice(`not sent to the parent conversation: ${e instanceof Error ? e.message : String(e)}`, "error");
+      throw e;
+    }
+  }
+
+  /** A suggested thread done in this conversation instead: a plain message
+   *  naming it, then the suggestion is closed. */
+  async function doSuggestionHere(id: string, title: string): Promise<void> {
+    if (!onSubmit(`Do it here: ${title}`, [])) {
+      store.notice("message not sent — reconnecting", "error");
+      throw new Error("not sent");
+    }
+    await closeSuggestion(id, "here");
+  }
+  async function closeSuggestion(id: string, state: "dismissed" | "here"): Promise<void> {
+    try {
+      await closeThreadSuggestion(session.id, id, state);
+    } catch (e) {
+      store.notice(`suggestion not updated: ${e instanceof Error ? e.message : String(e)}`, "error");
+      throw e;
+    }
   }
 
   // A send made outside the composer (the Mastermind panel's one-click
@@ -3426,8 +3477,10 @@
           <div class="bubble-row">
             <button
               class="message-action fork-btn"
-              title="fork into a new thread from here (this conversation keeps running)"
-              aria-label="fork into a new thread from this message"
+              title={threadsOn
+                ? "fork into a new thread from here (this conversation keeps running)"
+                : "fork from this message into a new session (source keeps running)"}
+              aria-label={threadsOn ? "fork into a new thread from this message" : "fork from this message into a new session"}
               onclick={() => askFork(block, item.index)}
             >
               ⑂
@@ -3536,6 +3589,8 @@
               : "rewind the conversation to here"}
             turnTokens={turn?.tokens ?? null}
             turnDuration={turn?.duration ?? null}
+            threads={threadsOn}
+            onSendToParent={threadActions && isThread ? () => replyToParent(message.text) : undefined}
           />
         </div>
       {:else if item.block.kind === "question"}
@@ -3608,6 +3663,19 @@
             >{#if item.block.detail !== null}<span class="goal-detail">{" · "}{item.block.detail}</span>{/if}</span
           >
         </button>
+      {:else if item.block.kind === "thread_suggestion"}
+        {#if threadsOn}
+          {@const suggestion = item.block}
+          <ThreadSuggestionCard
+            block={suggestion}
+            sourceIndex={item.index}
+            chatAgent={agentKind}
+            onStart={threadActions ? onStartThread : undefined}
+            onHere={threadActions ? () => doSuggestionHere(suggestion.id, suggestion.title) : undefined}
+            onDismiss={threadActions ? () => closeSuggestion(suggestion.id, "dismissed") : undefined}
+            {onOpenThread}
+          />
+        {/if}
       {:else if item.block.kind === "open_turn"}
         <OpenTurnBlock
           block={item.block}
@@ -4065,6 +4133,7 @@
       nativeAt={forkIntent.nativeAt}
       restoreDraft={forkIntent.draft !== null}
       applying={forkIntent.applying}
+      threads={threadsOn}
       onCancel={() => (forkIntent = null)}
       onConfirm={confirmFork}
     />
@@ -4152,6 +4221,7 @@
     {stopConfirm}
     onCycleMode={cycleMode}
     {onSlash}
+    newThread={threadActions && onStartThread ? { chatAgent: agentKind, onStart: onStartThread } : null}
   />
   {/if}
 </div>

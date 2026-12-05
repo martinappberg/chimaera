@@ -92,6 +92,13 @@ pub(crate) struct CreateSession {
     /// Agents only. Old clients never send it.
     #[serde(default)]
     parent: Option<String>,
+    /// The first message, sent as the user's once the chat is up (a thread
+    /// started from a suggestion card or the composer). Chats only, and
+    /// never with `resume`.
+    prompt: Option<String>,
+    /// With `parent`: the id of the parent chat's thread suggestion this
+    /// start answers. Its card is marked started with the new thread.
+    suggestion: Option<String>,
 }
 
 /// What a new thread takes from the session it is started from.
@@ -195,6 +202,31 @@ pub(crate) async fn create_session(
             }
         },
     };
+    // A first message needs a chat to say it in, and a fresh conversation.
+    let prompt = body
+        .prompt
+        .take()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(p) = &prompt {
+        if body.kind != SessionKind::Agent || body.ui.as_deref() != Some("chat") {
+            return bad_request("prompt requires an agent chat (ui \"chat\")".to_string());
+        }
+        if body.resume.is_some() {
+            return bad_request("prompt cannot be combined with resume".to_string());
+        }
+        if p.len() > chimaera_agent::model::THREAD_SUGGESTION_PROMPT_MAX || p.contains('\0') {
+            return bad_request(format!(
+                "prompt exceeds {} bytes or holds a NUL byte",
+                chimaera_agent::model::THREAD_SUGGESTION_PROMPT_MAX
+            ));
+        }
+    }
+    let suggestion = body
+        .suggestion
+        .take()
+        .filter(|s| crate::agent_state::is_lineage_id(s));
+    let suggested_by = suggestion.as_ref().and(body.parent.clone());
     let same_agent = thread.as_ref().is_some_and(|t| {
         crate::agents::AgentKind::parse(body.agent.as_deref().unwrap_or("claude")) == Some(t.kind)
     });
@@ -274,7 +306,13 @@ pub(crate) async fn create_session(
     // must not outlive a spawn that never happened (it is new, clean and
     // empty, so the fenced removal takes it, branch included). One still to
     // be checked out simply never is.
-    let preset_id = setup.as_ref().map(|s| s.id.clone());
+    // A chat that gets a first message is given its id here, so the message
+    // can follow the spawn.
+    let preset_id = setup
+        .as_ref()
+        .map(|s| s.id.clone())
+        .or_else(|| prompt.as_ref().map(|_| crate::agents::fresh_session_id()));
+    let first = prompt.zip(preset_id.clone());
     let response = spawn_requested(
         &state,
         body,
@@ -296,6 +334,33 @@ pub(crate) async fn create_session(
     }
     if let Some(setup) = setup {
         tokio::spawn(setup.finish(Arc::clone(&state), workspace));
+    }
+    if let Some((text, id)) = first {
+        // The user's own first message (no origin: it reads as typed). A
+        // chat still waiting on its worktree keeps it until it starts.
+        let send = chimaera_agent::model::AgentCommand::Send {
+            blocks: vec![chimaera_agent::model::ContentBlock::Text { text }],
+        };
+        if let Err(err) = state.chat.command_as(&id, send, None).await {
+            tracing::warn!(session = %id, %err, "a new thread's first message was not sent");
+        }
+        if let (Some(suggestion), Some(parent)) = (suggestion, suggested_by) {
+            // The card in the parent's chat now shows the thread. A fresh
+            // conversation's origin is its own id.
+            let started = chimaera_agent::model::AgentEvent::thread_suggestion(
+                &suggestion,
+                "",
+                "",
+                None,
+                None,
+                None,
+                Some(&id),
+                None,
+            );
+            if let Err(err) = state.chat.annotate(&parent, started) {
+                tracing::warn!(session = %parent, %err, "a started thread's card was not updated");
+            }
+        }
     }
     response
 }
@@ -785,6 +850,51 @@ async fn spawn_chat_ui(
             crate::lock(&state.session_workspaces).remove(&id);
             internal(err)
         }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CloseSuggestion {
+    state: String,
+}
+
+/// POST /api/v1/sessions/{id}/thread-suggestions/{suggestion} {state} —
+/// settle a thread suggestion of the chat `id` without starting it:
+/// `dismissed` (the user closed its card) or `here` (they asked for the
+/// work in the conversation itself). Journaled, so every window and a
+/// reopened chat show the same card.
+pub(crate) async fn close_thread_suggestion(
+    State(state): State<Arc<AppState>>,
+    Path((id, suggestion)): Path<(String, String)>,
+    Json(body): Json<CloseSuggestion>,
+) -> Response {
+    let fail =
+        |status: StatusCode, msg: &str| (status, Json(json!({"error": msg}))).into_response();
+    if !matches!(body.state.as_str(), "dismissed" | "here") {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "state is \"dismissed\" or \"here\"",
+        );
+    }
+    if !crate::agent_state::is_lineage_id(&suggestion) {
+        return fail(StatusCode::BAD_REQUEST, "not a suggestion id");
+    }
+    if state.chat.get(&id).is_none() {
+        return fail(StatusCode::NOT_FOUND, "no such chat");
+    }
+    let closed = chimaera_agent::model::AgentEvent::thread_suggestion(
+        &suggestion,
+        "",
+        "",
+        None,
+        None,
+        None,
+        None,
+        Some(&body.state),
+    );
+    match state.chat.annotate(&id, closed) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => fail(StatusCode::CONFLICT, "that chat is not running"),
     }
 }
 

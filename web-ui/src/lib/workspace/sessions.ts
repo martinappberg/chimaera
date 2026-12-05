@@ -849,6 +849,23 @@ export async function forkSession(
   );
 }
 
+/** Settle a thread suggestion of the chat `id` without starting it: the user
+ *  dismissed its card, or asked the agent to do the work in the conversation
+ *  itself (`here`). The card then shows that instead of its actions. */
+export async function closeThreadSuggestion(
+  id: string,
+  suggestion: string,
+  state: "dismissed" | "here",
+): Promise<void> {
+  await json<void>(
+    await api(`/sessions/${id}/thread-suggestions/${encodeURIComponent(suggestion)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state }),
+    }),
+  );
+}
+
 /** Hand `text` (a reply of the thread `id`) to the agent it is a thread of,
  *  as a message from it. Rejects with the daemon's reason when that agent is
  *  not running or cannot be reached. */

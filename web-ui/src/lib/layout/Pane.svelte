@@ -435,6 +435,8 @@
           onOpenSubagent={(agentId: string, title: string, newSplit: boolean) =>
             ctrl.openSubagentFrom(node.id, s.id, agentId, title, newSplit)}
           onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, s.id, command)}
+          onStartThread={(first: Parameters<LayoutCtrl["startThreadFrom"]>[1]) => ctrl.startThreadFrom(s.id, first)}
+          onOpenThread={(origin: string) => ctrl.openByOrigin(origin)}
         />
       {:else if viewErrors.chat}
         {@render loadFailure("chat", "chat view")}

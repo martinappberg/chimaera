@@ -745,6 +745,7 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // next `open_items` call stamps from, belong to this process.
     crate::mcp::forget_plan(id);
     crate::mcp::forget_open_items(id);
+    crate::mcp::forget_thread_suggestions(id);
     // A daemon stop ends every live driver on purpose (`stop_all_for_exit`,
     // after the ledger's final flush): those sessions resurrect on the next
     // boot, so nothing here may retire, degrade or reroute them. A dead entry
@@ -4758,6 +4759,7 @@ mod tests {
                 "open_browser".to_string(),
                 "update_plan".to_string(),
                 "open_items".to_string(),
+                "suggest_thread".to_string(),
                 "browser_snapshot".to_string(),
                 "browser_screenshot".to_string(),
                 "browser_inspect".to_string(),

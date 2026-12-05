@@ -1354,6 +1354,67 @@ fn error(t: String) -> Value {
 
 /// `message_agent {to, text, reply_to?, expect_reply?}`.
 pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &Value) -> Value {
+    post_message(state, from_sid, args, false).await
+}
+
+/// How much of a reply "Send to parent" carries: a message is short
+/// (`timeline::TEXT_MAX`), and the rest is one `read_agent` away.
+const TO_PARENT_KEEP: usize = timeline::TEXT_MAX - 160;
+
+#[derive(Deserialize)]
+pub(crate) struct ToParentBody {
+    text: String,
+}
+
+/// POST /api/v1/sessions/{id}/to-parent {text} — the user hands a reply of
+/// the thread `id` to the agent it is a thread of, as a message from the
+/// thread. It travels as any agent message does (a running turn takes it at
+/// its next step, a terminal reads it from its inbox), except that an idle
+/// chat is started without asking: the click is the user's say-so. A reply
+/// longer than a message is cut, with where to read the rest.
+pub(crate) async fn post_to_parent(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ToParentBody>,
+) -> Response {
+    if !crate::mcp::threads_enabled(&state) {
+        return fail(StatusCode::CONFLICT, "threads are switched off in settings");
+    }
+    let Some(parent) = thread_of(&state, &id) else {
+        return fail(
+            StatusCode::CONFLICT,
+            "the conversation this is a thread of is not running",
+        );
+    };
+    let text = body.text.trim();
+    if text.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "nothing to send");
+    }
+    let text = if text.len() > TO_PARENT_KEEP {
+        let mut cut = TO_PARENT_KEEP;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "{}…\n[cut here: read_agent {id} shows the whole reply]",
+            text[..cut].trim_end()
+        )
+    } else {
+        text.to_string()
+    };
+    let out = post_message(&state, &id, &json!({"to": parent.sid, "text": text}), true).await;
+    if out.get("isError").and_then(Value::as_bool) == Some(true) {
+        let why = out["content"][0]["text"]
+            .as_str()
+            .unwrap_or("it could not be sent");
+        return (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// [`message_agent`], or the user's own hand-over of a thread's reply
+/// (`by_user`: an idle chat reader is started without asking).
+async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_user: bool) -> Value {
     if !enabled(state) {
         return error(OFF.into());
     }
@@ -1433,7 +1494,7 @@ pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &
         targets
             .iter()
             .map(|r| {
-                plan_for(
+                let plan = plan_for(
                     &mut st,
                     policy,
                     &from,
@@ -1442,7 +1503,15 @@ pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &
                     mastermind_auto,
                     reply_wake,
                     thread_key.clone(),
-                )
+                );
+                // The user sent this one by hand: an idle chat needs no
+                // second yes from them, whatever the wake setting.
+                let held = matches!(plan, Plan::Request(_) | Plan::Later(_) | Plan::Inbox(_));
+                if by_user && held && r.chat && r.alive && !r.busy && !r.mastermind {
+                    Plan::Wake("you sent it")
+                } else {
+                    plan
+                }
             })
             .collect()
     };
@@ -2442,8 +2511,12 @@ pub(crate) struct ThreadOf {
 
 /// The live session `sid` is a thread of (`agent_state::Lineage`): the agent
 /// in its workspace whose conversation its `parent` names. `None` for a
-/// conversation of its own, and for a thread whose parent has ended.
+/// conversation of its own, for a thread whose parent has ended, and while
+/// threads are switched off (`mcp::THREADS_ENABLED_KEY`).
 pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
+    if !crate::mcp::threads_enabled(state) {
+        return None;
+    }
     let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
     let parent = crate::lock(&state.agents)
         .get(sid)?
@@ -2470,7 +2543,9 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
 pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {
     format!(
         " You are a thread of {} (\"{}\"): a side conversation the user started from \
-         it. You have none of its context; read_agent shows it when you need some.",
+         it. You have none of its context; read_agent shows it when you need some. Unless \
+         you have a worktree of your own you work in its folder, where it may be changing \
+         the same files.",
         parent.sid,
         safe_name(&parent.name),
     )

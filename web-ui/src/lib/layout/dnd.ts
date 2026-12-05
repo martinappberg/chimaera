@@ -211,7 +211,14 @@ export interface LayoutCtrl {
    */
   startThreadFrom(
     sessionId: string,
-    first: { agent?: string | null; model?: string; prompt?: string; suggestion?: string },
+    first: {
+      agent?: string | null;
+      model?: string;
+      prompt?: string;
+      suggestion?: string;
+      /** Give it a worktree of its own instead of the parent's folder. */
+      worktree?: boolean;
+    },
   ): void;
   /**
    * Open the running session whose conversation has this `origin` (a session

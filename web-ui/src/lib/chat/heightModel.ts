@@ -152,6 +152,13 @@ export function blockWeight(
         ) +
         block.settled.length
       );
+    case "thread_suggestion":
+      // Dismissed: one quiet line. Otherwise the label, the title, an
+      // optional why, the folded prompt line, and the action row (or the
+      // quiet "Started" / "Doing it here" line), inside a card's padding.
+      if (block.closed === "dismissed") return 1;
+      if (block.started !== null || block.closed !== null) return textLines(block.title, charsPerLine * 0.9) + 3;
+      return textLines(block.title, charsPerLine * 0.9) + (block.why !== null ? textLines(block.why, charsPerLine * 0.9) : 0) + 4;
     case "wake":
     case "goal":
     case "finished":

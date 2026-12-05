@@ -1764,6 +1764,30 @@ fn chat_events_fixture() {
             },
         ),
         (
+            "thread_suggestion",
+            "the agent proposes a thread (daemon-journaled from its suggest_thread tool), with the agent and model it would use",
+            AgentEvent::thread_suggestion(
+                "ts-1",
+                "Why did job 7 fail",
+                "Job 7 of the docking array exited 137 on node c12. Read logs/dock_7.err and say why, and what to change in submit.sh.",
+                Some("It is a side question; the main run can keep going."),
+                Some("codex"),
+                Some("gpt-5.5-codex"),
+                None,
+                None,
+            ),
+        ),
+        (
+            "thread_suggestion_started",
+            "the user started that thread: the same id again, carrying only the new thread's origin",
+            AgentEvent::thread_suggestion("ts-1", "", "", None, None, None, Some("s-thread0"), None),
+        ),
+        (
+            "thread_suggestion_closed",
+            "a suggestion settled without a thread: the user dismissed its card (or `here`: asked for the work in this conversation)",
+            AgentEvent::thread_suggestion("ts-2", "", "", None, None, None, None, Some("dismissed")),
+        ),
+        (
             "open_items",
             "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick",
             AgentEvent::OpenItems {
@@ -1915,6 +1939,7 @@ fn chat_events_fixture() {
             AgentEvent::Goal { .. } => "goal",
             AgentEvent::TurnCause { .. } => "turn_cause",
             AgentEvent::OpenItems { .. } => "open_items",
+            AgentEvent::ThreadSuggestion { .. } => "thread_suggestion",
         }
     }
     let covered: std::collections::BTreeSet<&str> =
@@ -1947,7 +1972,7 @@ fn chat_events_fixture() {
         .collect();
     assert_eq!(
         covered.len(),
-        59,
+        60,
         "every AgentEvent variant has at least one case"
     );
     pin(
