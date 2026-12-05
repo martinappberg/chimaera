@@ -106,6 +106,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 # nothing new enters the build.
 webview2-com = "0.39"
 windows-core = "0.62"
+# The toast identity (notify/toast_identity.rs): a dev build's Start-menu
+# shortcut carrying its AppUserModelID (IShellLinkW + IPropertyStore, COM
+# interfaces windows-sys has no bindings for) and the process's explicit id.
+# The same windows release tao/wry/WebView2 already link: features only, no
+# new crate in the build.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 # The root workspace's dev profile (see the comment there): file:line debug
 # info for our code, none for dependencies. Here the chimaera crates are path
