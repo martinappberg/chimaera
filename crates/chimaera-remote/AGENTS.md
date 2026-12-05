@@ -31,7 +31,7 @@ proxy's compute-node hop lives in the server's `proxy.rs`.
 
 | Section | Main items |
 |---|---|
-| Transport | `ASKPASS_ALIAS_ENV`, `ASKPASS_CANCELLED`, `multiplexing`, `transport_command` (+ the test-only `FAKE_TRANSPORT`), bounded child output (`CHILD_STDOUT_MAX_BYTES`, `output_bounded`), `control_path`/`control_dir`/`prepare_control_dir`, `ssh_opts`, `learn_ssh_config`, `ssh_cmd`/`scp_cmd`, `interactive_ssh_argv`. |
+| Transport | `ASKPASS_ALIAS_ENV`, `ASKPASS_CANCELLED`, `multiplexing`, `transport_command` (+ the test-only `FAKE_TRANSPORT`), bounded child output (`CHILD_STDOUT_MAX_BYTES`, `output_bounded`), `control_path`/`control_dir`/`prepare_control_dir`, `ssh_opts`, `mac_opts`/`mac_option` (Windows: no umac-128 MAC), `learn_ssh_config`, `ssh_cmd`/`scp_cmd`, `interactive_ssh_argv`. |
 | `// --- Round-robin login nodes` | `Route` (`Alias`/`Node`/`NodeViaAlias`), the `ROUTES` map, `route_of`. |
 | Connect types | `Phase`, `ConnectOpts`, `ClusterHost`, `LoginDaemon`, `RemoteHome`, `Decision` + `update_decision`, `TunnelPhaseError`, `Tunnel`. |
 | Master health | `cancel_master_forward`, `clear_wedged_master`, `bounded_mux_ssh`, `http_alive`, `http_alive_authed`. |
@@ -47,6 +47,8 @@ All state is per process. A relaunch relearns it.
 
 - **ControlMaster sockets.** `control_path` puts them at `data_dir()/cm/%C`. If that path is too long for `sun_path`, `control_dir` uses a short `/tmp/chimaera-<hash>/cm` instead. Both levels of that fallback must be ours and 0700 (`chimaera_core::ensure_private_dir`; a 0755 one we own is tightened); otherwise ssh runs with `ControlPath=none`.
 - **`HOST_KEY_STRICT`.** Per alias, whether the user's `ssh -G` says `StrictHostKeyChecking yes`. Learned by `learn_ssh_config` at each public entry that dials; unlearned = TOFU.
+- **`HOST_MACS`.** Per alias, the effective `MACs` list from the same `ssh -G`. Read only on Windows (`mac_opts`).
+- **Windows ssh never negotiates a umac-128 MAC.** The client Windows ships (OpenSSH_for_Windows 9.5p2) computes `umac-128-etm@openssh.com` and `umac-128@openssh.com` wrongly and dies with "Corrupted MAC on input" before authentication against a server that picks one (no chacha20, aes-ctr first). `mac_opts` adds a `MACs=` option to every ssh and scp on Windows — in `ssh_opts` and in `node_ssh_base`, the one builder with its own list: the host's learned list without the two (so a `MACs` line of the user's keeps its choices), or `MACs=-…` against ssh's default when nothing was learned. A new ssh call that skips `ssh_opts` needs it too.
 - **`ROUTES`.** The learned `Route` per alias. Tunnels, stops, session counts, compute tunnels and wedge checks all read it.
 - **`SCHEDULERS`.** The scheduler the last detecting probe found per host.
 - **Windows has no ControlMaster.** `multiplexing()` is false there: `ssh_opts` emits `ControlMaster=no`/`ControlPath=none`, every call is its own connection (re-auth each time), and the `-O check/exit/cancel` operations return at once.

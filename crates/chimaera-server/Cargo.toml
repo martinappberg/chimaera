@@ -108,6 +108,8 @@ libproc = "0.14"
 # Tests only: temp paths that remove themselves (`chimaera_core::test_support`).
 chimaera-core = { workspace = true, features = ["test-support"] }
 chimaera-wire-fixtures.workspace = true
+# `agent_hook` tests: a port held refusing (bound, never listening).
+socket2.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio-tungstenite = "0.30"
@@ -119,3 +121,4 @@ nix = { workspace = true, features = ["term", "signal", "user"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 junction.workspace = true
+socket2.workspace = true

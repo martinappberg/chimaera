@@ -225,6 +225,7 @@
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",
+        "crates/chimaera-server/src/agent_hook.rs",
         "crates/chimaera-server/src/agent_setup.rs",
         "crates/chimaera-server/src/recents.rs",
         "web-ui/src/lib/workspace/Launcher.svelte",

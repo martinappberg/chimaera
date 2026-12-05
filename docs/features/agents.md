@@ -491,8 +491,8 @@ which the free plans still have. Once available, the host's account-specific cat
   `%USERPROFILE%\.grok\bin\grok.exe`, Antigravity `%LOCALAPPDATA%\agy\bin\agy.exe`, unverified).
   Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
   A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
-  scripts, so a Windows terminal's PATH does not gain the managed folder. Claude's statusline
-  wrapper is a PowerShell script (a user's own `statusLine` is not passed through); Claude MCP
+  scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
+  `statusLine` is not passed through Chimaera's status line command (theirs stays in charge); Claude MCP
   connector sign-in through a PTY is unsupported (use `/mcp` in a Claude session).
 - **Key behaviors.** Detection runs the registered agents' login shells + version probes concurrently (serial would
   visibly stall the popover), with a 6s timeout and a 64 KiB output cap. A runnable
@@ -575,9 +575,9 @@ which the free plans still have. Once available, the host's account-specific cat
   is **Claude-only for TUIs**. In chat mode protocol events provide the richer state; Claude
   chat still receives hooks for context, agent-message delivery and transcript integration.
   `SessionStart` is a **command** hook (matcher `startup|resume|compact|clear`): Claude Code never runs
-  an `http` SessionStart hook, so the generated `<id>-hook.sh` posts the hook input with `curl`
-  (the key read from a 0600 header file, never argv or the URL; `curl -q --noproxy '*'`, so a
-  `.curlrc` or a cluster node's proxy settings can't reroute or garble it) and prints the daemon's
+  an `http` SessionStart hook, so its command is this binary's hidden `agent-hook session-start`, which
+  posts the hook input straight to the loopback daemon (the key read from a 0600 header file, never
+  argv or the URL; no proxy setting can reroute it) and prints the daemon's
   answer; it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster
   context at start and resume and again after a compaction or a `/clear`, active plugins'
   SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
@@ -594,13 +594,13 @@ which the free plans still have. Once available, the host's account-specific cat
   the first prompt; agy 1.5.18). An agy terminal at 1.5.15 or newer (`AGY_CLI_CHAT_MIN`; `--settings`
   arrived in 1.5.0) starts with `--settings <file>`
   (`agents::write_agy_settings`, mode 0600, "settings for this session only, never saved")
-  whose statusLine is the same throttled wrapper Claude's heartbeat uses — except that a changed
+  whose statusLine is the same throttled `agent-hook statusline` command Claude's heartbeat uses — a changed
   conversation id posts at once, inside the 2 s window too; the ingest keeps the id
   as `AgentRecord::native_id` and the context/model fields as the row's `usage`. It follows a
   `/resume` or `/new` inside the TUI. The user's own statusLine (`~/.gemini/antigravity-cli/settings.json`)
-  still renders through the wrapper with its other keys; with none, `stack_with_default` keeps
+  still renders through that command with its other keys; with none, `stack_with_default` keeps
   agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
-  as it did. A statusLine the wrapper cannot reproduce (not one single-line command) is left in
+  as it did. A statusLine the command cannot reproduce (not one single-line command) is left in
   charge and the id stays unknown. agy's `transcript_path` there is one shared log, not a
   per-conversation file, and is never recorded.
 

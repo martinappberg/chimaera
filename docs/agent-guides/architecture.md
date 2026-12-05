@@ -170,7 +170,9 @@ Sessions run the **real interactive `claude` TUI in a daemon-owned PTY** — the
 mode as an integrated terminal, with Claude Code's own interactive UI and login.
 Billing policy belongs to the provider and must be checked against its current guidance. Chimaerad **never scrapes ANSI for state**; it
 injects Claude Code hooks (`http` type: `Notification(permission_prompt|idle_prompt)`,
-`PermissionRequest`, `Stop`, `StopFailure`, `SessionStart/End` → POST to the daemon) so TUI
+`PermissionRequest`, `Stop`, `StopFailure`, `SessionEnd` → POST to the daemon; `SessionStart`,
+which Claude never runs as `http`, and the status line run the `chimaera agent-hook` command,
+which posts to the same route with the key from a 0600 header file) so TUI
 sessions get reliable needs-attention/finished/errored badges, and rich *read-only* transcript
 rendering comes from the `~/.claude` JSONL. Other interactive TUIs can run in
 PTYs, but Claude's injected-hook attention integration is specific to Claude;
