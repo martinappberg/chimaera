@@ -1,0 +1,16 @@
+# The active-install count's endpoint (README.md beside this file).
+name = "chimaera-active-ping"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# No logs of requests: the Worker keeps only the data point it writes.
+[observability]
+enabled = false
+
+[[analytics_engine_datasets]]
+binding = "ACTIVE"
+dataset = "chimaera_active"
+
+[[routes]]
+pattern = "ping.chimaera.sh"
+custom_domain = true

@@ -627,6 +627,11 @@
         "crates/chimaera-app/src/**",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
+        "web-ui/src/lib/workspace/HomeScreen.svelte",
+        "web-ui/src/lib/workspace/HomeNavigation.svelte",
+        "web-ui/src/lib/workspace/homeGroups.ts",
+        "web-ui/src/lib/shared/project.ts",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
@@ -932,6 +937,32 @@
       ],
       "checks": [
         "cargo test -p chimaera-server",
+        "npm --prefix web-ui run check",
+        "npm --prefix web-ui run test"
+      ]
+    },
+    {
+      "id": "telemetry",
+      "name": "Active-install count (telemetry)",
+      "page": "docs/features/telemetry.md",
+      "paths": [
+        "TELEMETRY.md",
+        "crates/chimaera-app/src/telemetry.rs",
+        "infra/active-ping/**",
+        "web-ui/src/lib/settings/TelemetrySetting.svelte",
+        "web-ui/src/lib/workspace/TelemetryNotice.svelte"
+      ],
+      "maps": [
+        "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/settings/AGENTS.md",
+        "web-ui/src/lib/workspace/AGENTS.md"
+      ],
+      "rules": [
+        ".claude/rules/native-app.md",
+        ".claude/rules/web-ui.md"
+      ],
+      "checks": [
+        "just app-check",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]
