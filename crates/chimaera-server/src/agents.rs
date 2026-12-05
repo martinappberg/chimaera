@@ -161,6 +161,22 @@ pub(crate) fn move_session(
             "a conversation cannot go under its own thread",
         ));
     }
+    // One level: an agent with running threads stays a row of its own (the
+    // maintainer's call, 2026-12-04). Nested, its threads would have to
+    // change parent with it or sit two deep. `order` is the workspace's
+    // live agents.
+    if new_parent.is_some()
+        && order.iter().any(|(sid, _)| {
+            sid != id
+                && agents
+                    .get(sid)
+                    .is_some_and(|r| r.lineage.parent.as_deref() == Some(own_origin.as_str()))
+        })
+    {
+        return Err(MoveError::Refused(
+            "an agent with threads of its own cannot become a thread",
+        ));
+    }
     for (n, (sid, _)) in order.iter().enumerate() {
         if let Some(record) = agents.get_mut(sid) {
             record.lineage.rank = Some(n as i64);

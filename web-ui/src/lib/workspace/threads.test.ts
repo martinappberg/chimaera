@@ -206,14 +206,14 @@ describe("the rail's order and moves", () => {
     expect(moveInRail(rows, "x", { parent: null, before: null })).toBeNull();
   });
 
-  it("a head nested under another brings its threads beside it, and takes them back out", () => {
+  it("an agent with running threads cannot become a thread, and still reorders", () => {
     const rows = [agent("a"), agent("t", { parent: "a" }), agent("b")];
-    const nested = moveInRail(rows, "a", { parent: "b", before: null }) ?? [];
-    expect(groupAgents(nested, []).map((g) => [g.head.id, ...g.threads.map((t) => t.id).sort()])).toEqual([
-      ["b", "a", "t"],
-    ]);
-    const out = moveInRail(nested, "a", { parent: null, before: null }) ?? [];
-    expect(groupAgents(out, []).map((g) => [g.head.id, ...g.threads.map((t) => t.id)])).toEqual([["b"], ["a", "t"]]);
+    expect(moveInRail(rows, "a", { parent: "b", before: null })).toBeNull();
+    const after = moveInRail(rows, "a", { parent: null, before: null }) ?? [];
+    expect(groupAgents(after, []).map((g) => [g.head.id, ...g.threads.map((t) => t.id)])).toEqual([["b"], ["a", "t"]]);
+    // Once its thread has left, it nests like any other row.
+    const alone = moveInRail(rows, "t", { parent: null, before: null }) ?? [];
+    expect(moveInRail(alone, "a", { parent: "b", before: null })).not.toBeNull();
   });
 });
 
@@ -253,6 +253,22 @@ describe("railSpotAt", () => {
     expect(at("b", 3, 0.5)).toBeNull();
     expect(at("a", 1, 0.2)).toBeNull();
     expect(at("a", 0, 0.9)).toBeNull();
+  });
+
+  it("an agent carrying threads only lands above or below a whole group", () => {
+    // Over another agent's middle: a line, never "into".
+    expect(at("a", 3, 0.6)).toEqual({ parent: null, before: "c", mark: { kind: "bottom", id: "b" } });
+    expect(at("a", 3, 0.3)).toEqual({ parent: null, before: "b", mark: { kind: "top", id: "b" } });
+    // b carries a thread too: dragged over a's group it goes below all of it.
+    const both = [...rows, agent("b1", { parent: "b" })];
+    const spot = (n: number, part: number) =>
+      railSpotAt(groupAgents(both, []), open, boxes, "b", 120, 100 + n * 31 + part * 30);
+    expect(spot(0, 0.7)).toEqual({ parent: null, before: "c", mark: { kind: "out", id: "a2" } });
+    expect(spot(0, 0.2)).toEqual({ parent: null, before: "a", mark: { kind: "top", id: "a" } });
+    const c = (n: number, part: number) =>
+      railSpotAt(groupAgents([...rows, agent("c1", { parent: "c" })], []), open, boxes, "c", 120, 100 + n * 31 + part * 30);
+    expect(c(1, 0.5)).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
+    expect(c(0, 0.6)).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
   });
 
   it("a folded head takes a drop below it as a row of its own, and nothing counts off the list", () => {

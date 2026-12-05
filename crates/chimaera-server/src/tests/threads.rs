@@ -473,6 +473,13 @@ async fn a_moved_row_keeps_its_parent_and_place() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
     assert_eq!(rows().await[2], (2, c.clone(), None));
 
+    // An agent with a running thread stays a row of its own: a still has b.
+    let before = rows().await;
+    let (status, out) = place(&a, serde_json::json!({"parent": c})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert!(out.to_string().contains("threads of its own"), "{out}");
+    assert_eq!(rows().await, before);
+
     // The ledger's record keeps the parent and the place.
     let record = lock(&state.agents).get(&b).unwrap().lineage.clone();
     let back = agent_state::Lineage::from_json(Some(&record.to_json()));

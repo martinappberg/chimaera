@@ -69,6 +69,8 @@ export function moveInRail(roster: readonly Session[], id: string, move: RailMov
     const above = typeof target.parent === "string" ? roster.find((s) => originOf(s) === target.parent) : undefined;
     parent = above !== undefined ? originOf(above) : originOf(target);
     if (parent === originOf(moved)) return null;
+    // An agent with running threads stays a row of its own.
+    if (roster.some((s) => s.id !== id && s.parent === originOf(moved))) return null;
   }
   const order = railOrder(roster).filter((s) => s.id !== id);
   const at = move.before === null ? -1 : order.findIndex((s) => s.id === move.before);
@@ -105,7 +107,9 @@ const OUTDENT_PX = 10;
  * is its first thread; under a group's last thread it stays in the group
  * unless the pointer is out by the rail's edge. Null where a drop means
  * nothing: off the list, on the row itself, or under the row's own threads.
- * With `nest` false (threads switched off) rows only reorder.
+ * With `nest` false (threads switched off) rows only reorder, and so does an
+ * agent that has running threads of its own (it cannot become a thread):
+ * over another group it lands above or below the whole group.
  */
 export function railSpotAt(
   groups: readonly AgentGroup[],
@@ -132,6 +136,21 @@ export function railSpotAt(
   const group = at >= 0 ? groups[at] : groups.find((g) => g.threads.some((t) => t.id === box.id));
   if (group === undefined) return null;
   const own = group.head.id === dragId;
+  // The dragged agent carries threads: it only reorders among agents.
+  const carries = (groups.find((g) => g.head.id === dragId)?.threads.length ?? 0) > 0;
+  /** Below the whole of `group`: a line under its last drawn row, one step out. */
+  const belowGroup = (): RailSpot | null => {
+    if (own) return null;
+    const lastThread = isFolded(group) ? undefined : group.threads[group.threads.length - 1];
+    const before = above(heads, groups.indexOf(group) + 1);
+    return lastThread === undefined
+      ? { parent: null, before, mark: { kind: "bottom", id: group.head.id } }
+      : { parent: null, before, mark: { kind: "out", id: lastThread.id } };
+  };
+  if (nest && carries) {
+    if (at >= 0 && part < 0.5) return { parent: null, before: above(heads, at), mark: { kind: "top", id: box.id } };
+    return belowGroup();
+  }
   if (at >= 0) {
     const open = !isFolded(group) && group.threads.length > 0;
     // Threads switched off: a row only ever lands above or below another.
