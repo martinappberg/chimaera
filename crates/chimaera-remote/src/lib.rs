@@ -19,6 +19,7 @@
 pub mod cluster;
 pub mod hosts;
 pub mod relay;
+mod ssh_stdin;
 pub mod transport;
 
 pub use transport::{

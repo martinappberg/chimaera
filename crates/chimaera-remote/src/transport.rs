@@ -36,6 +36,7 @@ use tokio::task::JoinSet;
 use crate::relay::bootstrap::{self, Step};
 use crate::relay::client::{Client, ExecChild, StreamError};
 use crate::relay::frame::Close;
+use crate::ssh_stdin::SshStdin;
 use crate::{
     collect_child_bounded, ephemeral_port, fatal_ssh_failure, host_key_opts, mux_prologue,
     node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward, ssh_base_via,
@@ -970,9 +971,8 @@ const IDLE_CLOSE: Duration = Duration::from_secs(600);
 /// a one-shot ssh gets: it may sit in a password or Duo prompt.
 const LOGIN_SECS: u64 = SSH_ONESHOT_SECS;
 /// How long a copy may go without a byte moving before it is given up on.
-/// The copy as a whole has no bound: the ssh that ships with Windows takes
-/// piped input slowly (a build has gone over at 130 KB/s), and a slow copy
-/// that still moves is not a failed one.
+/// The copy as a whole has no bound: a build has gone over at 130 KB/s,
+/// and a slow copy that still moves is not a failed one.
 const STALL_SECS: u64 = 120;
 /// How long the installed binary may take to check itself and say hello.
 const START_SECS: u64 = 60;
@@ -1165,15 +1165,16 @@ async fn dial(
         .arg("-T")
         .arg(host)
         .arg(sh_wrap(&bootstrap::script(&home.bin_path())))
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
+    // Everything sent to the host goes through this ssh's stdin: it gets
+    // the pipe ssh reads quickly (`ssh_stdin`).
+    let (mut child, stdin) = crate::ssh_stdin::spawn(cmd)
+        .await
         .map_err(|e| DialError::Other(anyhow!("failed to run ssh: {e}")))?;
     let mut stderr = StderrTail::drain(&mut child);
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(mut stdin), Some(stdout)) = (stdin, child.stdout.take()) else {
         return Err(DialError::Other(anyhow!("ssh's pipes were not opened")));
     };
     let mut reader = BufReader::new(stdout);
@@ -1340,7 +1341,7 @@ async fn bounded<T>(
 /// the file was when it was sent.
 async fn send_binary(
     host: &str,
-    stdin: &mut tokio::process::ChildStdin,
+    stdin: &mut SshStdin,
     path: &Path,
 ) -> Result<std::fs::Metadata, Unraised> {
     let failed =
@@ -1348,15 +1349,16 @@ async fn send_binary(
     let file = tokio::fs::File::open(path).await.map_err(failed)?;
     let meta = file.metadata().await.map_err(failed)?;
     let moved = Arc::new(AtomicU64::new(0));
-    let mut file = Counted {
+    let file = Counted {
         inner: file,
         moved: moved.clone(),
     };
+    let mut file = BufReader::with_capacity(64 * 1024, file);
     let copy = async {
         stdin
             .write_all(format!("{}\n", meta.len()).as_bytes())
             .await?;
-        tokio::io::copy(&mut file, stdin).await?;
+        tokio::io::copy_buf(&mut file, stdin).await?;
         stdin.flush().await
     };
     let what = format!("sending {} to {host}", path.display());

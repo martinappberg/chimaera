@@ -134,13 +134,18 @@ stays the connect flow's decision. Both ends announce the protocol versions they
 settle on the newest one they share.
 
 **How long a copy may take.** Sending the binary, like any copy over the relay, has no limit
-on its whole duration: it fails only once nothing has moved for two minutes. The `ssh` that
-ships with Windows takes piped input slowly (a first copy of an 80 MB build to a real host ran
-at 130–220 KB/s, while reading back over the same connection ran at megabytes per second), so
-a first connect from Windows to a host with no chimaera can spend minutes on the row's
-"installing chimaera…" step; the log says how far it has come every half minute. A dev build
-sends its file once: the fresh start's own redeploy is skipped when this connection's start
-just put that very file there.
+on its whole duration: it fails only once nothing has moved for two minutes, and the log says
+how far it has come every half minute. A dev build sends its file once: the fresh start's own
+redeploy is skipped when this connection's start just put that very file there.
+
+**The ssh that ships with Windows and its stdin.** Everything the client sends rides the one
+ssh's stdin. Windows' own `ssh.exe` reads an ordinary piped stdin on a new thread per read, a
+few KiB at a time: 0.13–0.3 MB/s on a loopback sshd with no network in the way (a first copy
+of an 80 MB build to a real host took over eight minutes). Its own `scp` gets megabytes a
+second through the same ssh by handing it a pipe opened for overlapped I/O and saying so in an
+environment variable the port's programs pass their children. The relay's ssh is started the
+same way (`ssh_stdin.rs`): 4–9 MB/s on that loopback. An ssh that does not know the variable
+ignores it. What ssh writes back was never slow (6 MB/s through an ordinary pipe).
 
 **What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the same deadlines and
 output caps as an ssh call). The binary copy (`put`). The tunnel to the daemon, the direct
