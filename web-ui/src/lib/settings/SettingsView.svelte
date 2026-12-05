@@ -25,6 +25,7 @@
   import { workspacePlugins } from "../plugins/store";
   import NotificationStatus from "./NotificationStatus.svelte";
   import UpdatesStatus from "./UpdatesStatus.svelte";
+  import TelemetrySetting from "./TelemetrySetting.svelte";
   import ActivitySettings from "./ActivitySettings.svelte";
   import { settingsJump } from "./jump";
   import { tick, untrack } from "svelte";
@@ -393,6 +394,9 @@
               {#each group.defs as def (def.id)}
                 <SettingRow {def} />
               {/each}
+              <!-- The app's active-install count: native only, app-owned
+                   (not a schema row; the daemon never sends). -->
+              <TelemetrySetting />
             </section>
           {:else}
             <section data-section={group.category}>

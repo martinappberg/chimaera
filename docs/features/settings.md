@@ -98,6 +98,13 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   summary line, "Agents ↓" jumps there). Each says up to date / \<new\> available / couldn't check (with
   the reason) / not checked yet, plus when it last checked and the cadence; "check now" asks every source
   at once. Agents read "up to date" only when every installed agent has comparable versions and a successful latest check. Failed re-checks preserve the known release while displaying the failure; unknown versions never count as current. The Agents and Updates sections share the catalog, so installation and path changes refresh both.
+- **Count this install as active** (`TelemetrySetting.svelte`, after the `update.autoCheck` switch; native
+  app, local windows only) — the switch for the anonymous active-install count, with the exact JSON a
+  ping would carry shown beneath it and a link to `TELEMETRY.md`. An environment opt-out
+  (`DO_NOT_TRACK`, `CHIMAERA_TELEMETRY`) shows it off and disabled with the reason, as does a dev build
+  without `CHIMAERA_TELEMETRY_DEBUG` ("Development builds never send"). Its line says what is sent: the
+  version, operating system and CPU type, marked if it is the first this week or month; no ID. The state lives in the
+  app, not in the daemon's settings. See [telemetry](telemetry.md).
 
 ## Activity
 

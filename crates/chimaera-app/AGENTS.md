@@ -46,7 +46,8 @@ One line each; the full ownership per file is in the
 | `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
-| `menu.rs` · `tray.rs` | The menu bar; the tray status item. |
+| `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
+| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform); the tray status item. |
 
 ## Invariants / gotchas
 
@@ -58,6 +59,9 @@ One line each; the full ownership per file is in the
   ([why](REFERENCE.md#the-single-instance-plugin-stays-first)).
 - **Version stamping matches the literal `0.0.1` sentinel;** a pre-bumped value
   ships the wrong version ([detail](REFERENCE.md#version-stamping)).
+- **The active-install ping never grows silently:** a new `Payload` field means the
+  key-set test, the Worker in `infra/active-ping/`, TELEMETRY.md and a release note
+  change together ([feature](../../docs/features/telemetry.md)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
   ([detail](REFERENCE.md#signing-notarization-and-the-plugin-smoke)).

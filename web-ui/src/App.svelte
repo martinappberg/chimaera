@@ -477,6 +477,7 @@
   let links = $state<Link[]>([]);
   let activeWsId = $state<string | null>(getActiveWorkspaceId());
   let pickerOpen = $state(false);
+  let FolderPickerView = $state<typeof FolderPicker | null>(null);
   let quickOpenOpen = $state(false);
   /** Element focused when the quick-open palette opened; restored on close. */
   let quickOpenRestoreEl: HTMLElement | null = null;
@@ -3143,6 +3144,17 @@
     pickerRestoreEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     refreshWorkspaces();
     pickerOpen = true;
+    // The picker is its own chunk, loaded the first time it opens: it is
+    // on-demand UI that needs the daemon anyway, kept out of the entry.
+    if (FolderPickerView === null) {
+      import("./lib/workspace/FolderPicker.svelte").then(
+        (m) => (FolderPickerView = m.default),
+        () => {
+          closePicker();
+          showFlash("The folder picker couldn't load — reload the window and try again.");
+        },
+      );
+    }
   }
 
   /** Close the picker and put focus back where it was (or on the focused
