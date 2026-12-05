@@ -67,18 +67,31 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
   does not start, as on Unix when the login shell fails. A capture is reused for 30 minutes
   while the PowerShell, the folder and the text stand; an edit is another text, and Extensions'
   re-check runs it afresh (plugin jobs' cached environment included). Captured values are
-  secrets: kept in memory, never logged. If the shell cannot be put in a Job Object the prelude
-  is not run at all (nothing could end what it starts).
+  secrets: kept in memory, never logged. If the shell cannot be put in a Job Object with
+  kill-on-close the prelude is not run at all (nothing could end what it starts).
+- **What a prelude starts ends with the capture.** A prelude is for setting variables: any
+  process it starts is ended when the capture ends, success or not, since it would belong to no
+  session and nothing would stop it. (On Unix a process an rc or prelude starts outlives the
+  shell; Windows does not carry that over.) A daemon killed mid-capture takes the capture with
+  it (the Job Object's kill-on-close); a graceful stop ends every running capture at once rather
+  than wait out its budget, and a spawn waiting on one goes on without the prelude.
 - **One run per prelude, shared.** Each prelude and folder has at most one run under way, on a
   task of its own: every spawn asking meanwhile waits on that one PowerShell, a spawn that is
   abandoned (a client gone) leaves it to finish and be kept, and preludes for other folders or
   texts run beside it (up to four PowerShells at once). A hung prelude in one workspace never
-  holds up another's terminals.
-- **Working directory.** A session's prelude runs from its workspace root, not the terminal's
-  own folder: a relative `. .\env.ps1` resolves there, and restoring several terminals of a
-  workspace after a restart costs one run. (On Unix the prelude is sourced by each session's own
-  shell, in that session's starting folder.) A probe's runs from the home folder. Paths reach
-  the capturing shell in its environment, never spliced into its script, so a folder named
+  holds up another's terminals. A re-check that lands while a run is under way ends that run's
+  claim: it answers the spawns already waiting on it, is not kept, and a spawn after the
+  re-check starts a new run instead of joining it. Past sixteen runs under way a spawn starts
+  without its prelude, reported like a failed prelude (in the daemon log; on Windows neither has
+  an in-app notice yet).
+- **Working directory.** A session's prelude runs from its workspace's own root, for every view
+  of it (terminal or chat) and whether it runs in a worktree checkout or not
+  (`environment::prelude_folder`): one workspace is one capture, a relative `. .\env.ps1`
+  resolves there in every view, and restoring several terminals of a workspace after a restart
+  costs one run. (On Unix the prelude is sourced by each session's own shell, in that session's
+  starting folder.) A probe's runs from the home folder; a sign-in reuses its probe's result, a
+  failed one included, so a hung prelude costs a sign-in one budget, not two. Paths reach the
+  capturing shell in its environment, never spliced into its script, so a folder named
   `O’Brien` needs no quoting.
 
 ## The prelude model

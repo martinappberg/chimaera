@@ -460,9 +460,10 @@ pub(crate) async fn overlay_prelude(
         let Some(path) = prelude else {
             return;
         };
-        // A probe's prelude (`agent_probe::ProbePrelude`) already ran.
-        let captured = match powershell::applied(path) {
-            Some(env) => Some(env),
+        // A probe's prelude (`agent_probe::ProbePrelude`) already ran, and
+        // one that did not apply is not run again under another key.
+        let captured = match powershell::applied_entry(path) {
+            Some(env) => env,
             None => {
                 // The file has done its work once the capture has its text;
                 // it goes even when this spawn is abandoned mid-capture.
@@ -497,17 +498,39 @@ impl Drop for RemoveOnDrop {
 }
 
 /// Run a probe's prelude file (from the home folder) and keep what it set
-/// for [`applied_prelude`] until [`forget_applied`]; nothing is kept when it
-/// did not apply. (Unix needs none of this: the probe's login shell sources
-/// the file.)
+/// for [`applied_prelude`] until [`forget_applied`]. That it did not apply is
+/// kept too, so a later [`overlay_prelude`] of the same file (a sign-in's)
+/// does not run it again from another folder. (Unix needs none of this: the
+/// probe's login shell sources the file.)
 #[cfg(windows)]
 pub(crate) async fn apply_probe_prelude(path: &Path) {
     let cwd = chimaera_core::paths::home_dir()
         .or_else(|| path.parent().map(Path::to_path_buf))
         .unwrap_or_default();
-    if let Some(env) = powershell::captured(path, &cwd).await {
-        powershell::register(path, env);
+    let env = powershell::captured(path, &cwd).await;
+    powershell::register(path, env);
+}
+
+/// The folder a Windows prelude runs from for a session of `workspace_id`:
+/// the workspace's own root, for every view of the session (terminal or
+/// chat) and whether it runs in a worktree checkout or not, so one
+/// workspace is one capture; `fallback` when the workspace is gone. Unix
+/// needs no folder (each session's own shell sources the prelude where it
+/// starts) and gets `fallback` without a lookup.
+pub(crate) fn prelude_folder(state: &AppState, workspace_id: &str, fallback: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(workspace) = crate::lock(&state.workspaces).get(workspace_id) {
+        return workspace.root;
     }
+    let _ = (state, workspace_id);
+    fallback.to_path_buf()
+}
+
+/// The daemon is stopping: end every running prelude capture now, so the
+/// stop never waits out a hung prelude's budget.
+#[cfg(windows)]
+pub(crate) fn end_captures() {
+    powershell::end_all();
 }
 
 /// What [`apply_probe_prelude`] kept for `path`.
@@ -845,6 +868,26 @@ mod tests {
         assert!(other.exists());
         assert!(dir.join(format!("folder.{PRELUDE_EXT}")).is_dir());
         assert_eq!(sweep_stale_preludes(&runtime.join("absent"), later), 0);
+    }
+
+    /// A probe's prelude file whose capture failed (a sign-in's
+    /// `ProbePrelude`) is not run again by the overlay under another folder:
+    /// the failure is what it gets. Had it run, `env` would carry `AGAIN`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_failed_probe_prelude_is_not_run_again_by_the_overlay() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-prelude-failed-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe-failed.ps1");
+        std::fs::write(&path, "\u{FEFF}$env:AGAIN = '1'\n").unwrap();
+        powershell::register(&path, None);
+        let mut env = Vec::new();
+        overlay_prelude(Some(&path), &dir, &mut env).await;
+        powershell::unregister(&path);
+        assert!(env.is_empty(), "the overlay ran the failed prelude again");
     }
 
     #[test]

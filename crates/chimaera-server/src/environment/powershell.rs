@@ -366,6 +366,8 @@ enum Failure {
     TooLarge,
     /// The prelude threw (or the shell exited) before the second dump.
     Stopped(Option<i32>),
+    /// The daemon is stopping (`end_all`): not started, or ended mid-run.
+    DaemonStopping,
 }
 
 impl std::fmt::Display for Failure {
@@ -380,6 +382,7 @@ impl std::fmt::Display for Failure {
             Self::TooLarge => write!(f, "it printed more than {OUTPUT_CAP} bytes"),
             Self::Stopped(Some(code)) => write!(f, "it stopped early (exit code {code})"),
             Self::Stopped(None) => f.write_str("it stopped early"),
+            Self::DaemonStopping => f.write_str("the daemon is stopping"),
         }
     }
 }
@@ -444,18 +447,26 @@ fn capture_blocking(
         Some(conda) => cmd.env(CONDA_VAR, conda),
         None => cmd.env_remove(CONDA_VAR),
     };
+    if STOPPING.load(Ordering::Acquire) {
+        return Err(Failure::DaemonStopping);
+    }
     let mut child = cmd.spawn().map_err(|e| Failure::Start(e.kind()))?;
     // Without the job, ending the shell at the deadline would leave a
     // process the prelude started holding stdout open, and the reader
-    // thread blocked on it for good: such a prelude is not run at all.
-    let tree = match chimaera_core::proc::ProcessTree::adopt(child.id()) {
-        Ok(tree) => tree,
+    // thread blocked on it for good; without kill-on-close, a daemon killed
+    // mid-capture would leave a hung prelude running for good. Either way
+    // the prelude is not run at all.
+    let tree = match chimaera_core::proc::ProcessTree::adopt(child.id())
+        .and_then(|tree| tree.end_with_owner().map(|()| tree))
+    {
+        Ok(tree) => Arc::new(tree),
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(Failure::Uncontained(err.kind()));
         }
     };
+    let _live = LiveTree::enter(Arc::clone(&tree));
     let Some(stdout) = child.stdout.take() else {
         tree.kill();
         let _ = child.kill();
@@ -483,16 +494,58 @@ fn capture_blocking(
             Failure::Stopped(code)
         })
     });
-    // A shell that has printed its dump exits at once; past a short grace,
-    // or after any failure, the whole tree ends. A process the prelude
-    // started on purpose outlives a shell that exits by itself, as one an
-    // rc starts outlives that shell on Unix.
-    if found.is_err() || wait_briefly(&mut child).is_none() {
-        tree.kill();
-        let _ = child.kill();
-        let _ = child.wait();
+    // A shell that has printed its dump exits at once; past a short grace
+    // it is ended. Whatever the prelude started ends with the capture too
+    // (the job's kill-on-close would end it as `tree` drops; this is the
+    // same, said out loud): a prelude is for setting variables, and a
+    // process it left would belong to no session and nothing would stop it.
+    if found.is_ok() {
+        wait_briefly(&mut child);
     }
-    found
+    tree.kill();
+    let _ = child.kill();
+    let _ = child.wait();
+    match found {
+        // `end_all` ended it: the shell's exit code would blame the prelude.
+        Err(_) if STOPPING.load(Ordering::Acquire) => Err(Failure::DaemonStopping),
+        found => found,
+    }
+}
+
+/// Set once the daemon is stopping: no new capture starts.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The capture trees running now, so a stop can end them at once rather
+/// than wait out their budget (a blocking task the runtime's shutdown would
+/// otherwise wait for).
+static LIVE: LazyLock<Mutex<HashMap<u64, Arc<chimaera_core::proc::ProcessTree>>>> =
+    LazyLock::new(Mutex::default);
+static LIVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One running capture's entry in [`LIVE`], gone when the capture ends.
+struct LiveTree(u64);
+
+impl LiveTree {
+    fn enter(tree: Arc<chimaera_core::proc::ProcessTree>) -> Self {
+        let id = LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        crate::lock(&LIVE).insert(id, tree);
+        LiveTree(id)
+    }
+}
+
+impl Drop for LiveTree {
+    fn drop(&mut self) {
+        crate::lock(&LIVE).remove(&self.0);
+    }
+}
+
+/// The daemon is stopping: start no capture, and end the running ones (their
+/// waiting spawns go on without the prelude, the blocking tasks return).
+pub(crate) fn end_all() {
+    STOPPING.store(true, Ordering::Release);
+    for tree in crate::lock(&LIVE).values() {
+        tree.kill();
+    }
 }
 
 /// The shell's exit status within a short grace, if it exits.
@@ -572,8 +625,20 @@ struct Kept {
     outcome: Outcome,
 }
 
-/// A capture under way: its waiters see `Some` when it ends.
-type Running = tokio::sync::watch::Receiver<Option<Option<Arc<PreludeEnv>>>>;
+/// What a run's waiters see: `Some` once it ended (its environment, or
+/// None when it did not apply).
+type Waiter = tokio::sync::watch::Receiver<Option<Option<Arc<PreludeEnv>>>>;
+
+/// A capture under way.
+struct Running {
+    /// Which run: a later run for the same key (after a re-check) replaces
+    /// this entry, and only the run that made an entry removes it.
+    run: u64,
+    /// The [`Captures::generation`] it began in: a spawn of a later one never
+    /// joins it.
+    generation: u64,
+    waiter: Waiter,
+}
 
 struct Captures {
     kept: Mutex<HashMap<Key, Kept>>,
@@ -584,13 +649,20 @@ struct Captures {
     running: Mutex<HashMap<Key, Running>>,
     /// PowerShells running at once, across keys (each is tens of MB).
     at_once: Arc<tokio::sync::Semaphore>,
-    /// Bumped by [`forget`]: a capture that began before the re-check still
-    /// answers its waiters, but is not kept.
+    /// Bumped by [`Captures::forget`] under the `kept` lock: a run that
+    /// began before the re-check still answers its own waiters, but is
+    /// neither kept nor joined.
     generation: AtomicU64,
-    /// A probe's prelude file → what it applied (`agent_probe::ProbePrelude`
-    /// holds the entry for its own life), for command builders that get only
-    /// the file's path and can't await.
-    applied: Mutex<HashMap<PathBuf, Arc<PreludeEnv>>>,
+    /// Run ids, for [`Running::run`].
+    runs: AtomicU64,
+    /// A probe's prelude file → what it applied, None when it did not
+    /// (`agent_probe::ProbePrelude` holds the entry for its own life), for
+    /// command builders that get only the file's path and can't await, and
+    /// so a failed probe capture is not run again under another key.
+    applied: Mutex<HashMap<PathBuf, Option<Arc<PreludeEnv>>>>,
+    /// Tests: how many spawns joined a run under way.
+    #[cfg(test)]
+    joined: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Captures {
@@ -600,20 +672,51 @@ impl Default for Captures {
             running: Mutex::default(),
             at_once: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
             generation: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
             applied: Mutex::default(),
+            #[cfg(test)]
+            joined: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// A run's entry in `running`, removed when its task ends by any path —
+/// finished, panicked, or dropped unfinished by a runtime shutting down — so
+/// a dead run neither counts toward [`RUNNING_MAX`] nor takes joins. Owned
+/// by the run's task from the moment it is spawned.
+struct RunEntry {
+    captures: Arc<Captures>,
+    key: Key,
+    run: u64,
+}
+
+impl Drop for RunEntry {
+    fn drop(&mut self) {
+        let mut running = crate::lock(&self.captures.running);
+        if running.get(&self.key).is_some_and(|r| r.run == self.run) {
+            running.remove(&self.key);
         }
     }
 }
 
 impl Captures {
-    fn lookup(&self, key: &Key) -> Option<Option<Arc<PreludeEnv>>> {
+    /// What is kept for `key` as of `now`: Some(None) is a failure still
+    /// waited out.
+    fn lookup(&self, key: &Key, now: Instant) -> Option<Option<Arc<PreludeEnv>>> {
         let kept = crate::lock(&self.kept);
         let kept = kept.get(key)?;
-        (kept.at.elapsed() < kept.outcome.keep()).then(|| kept.outcome.env())
+        (now.saturating_duration_since(kept.at) < kept.outcome.keep()).then(|| kept.outcome.env())
     }
 
-    fn store(&self, key: Key, outcome: Outcome) {
+    /// Keep `outcome` for `key`, unless a re-check came since the run began
+    /// in `generation`: compared under the `kept` lock, where
+    /// [`Captures::forget`] bumps it, so a re-check can never land between
+    /// the comparison and the store.
+    fn store(&self, key: Key, outcome: Outcome, generation: u64) {
         let mut kept = crate::lock(&self.kept);
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         kept.retain(|_, k| k.at.elapsed() < k.outcome.keep());
         while kept.len() >= KEPT_MAX && !kept.contains_key(&key) {
             let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.at).map(|(k, _)| *k) else {
@@ -630,36 +733,64 @@ impl Captures {
         );
     }
 
-    /// What `run`, the capture for `key`, leaves: kept from before, the one
-    /// under way joined, or a new one started on its own task. Lock order:
-    /// `running`, then `kept`; [`Captures::finish`] takes them one at a time.
+    /// The user asked to look again: nothing kept serves, no run under way
+    /// is joined or kept.
+    fn forget(&self) {
+        let mut kept = crate::lock(&self.kept);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        kept.clear();
+    }
+
+    /// What `run`, the capture for `key`, leaves: kept from before, the run
+    /// under way joined (same generation), or a new one started on its own
+    /// task. Lock order: `running`, then `kept`; nothing else takes both.
     async fn get<F>(self: &Arc<Self>, key: Key, run: F) -> Option<Arc<PreludeEnv>>
     where
         F: FnOnce() -> Result<PreludeEnv, Failure> + Send + 'static,
     {
-        if let Some(hit) = self.lookup(&key) {
+        if let Some(hit) = self.lookup(&key, Instant::now()) {
             return hit;
         }
         let mut waiter = {
             let mut running = crate::lock(&self.running);
             // A run may have ended between the look and the lock.
-            if let Some(hit) = self.lookup(&key) {
+            if let Some(hit) = self.lookup(&key, Instant::now()) {
                 return hit;
             }
+            let generation = self.generation.load(Ordering::Acquire);
             match running.get(&key) {
-                // A run whose task is gone (it panicked) is replaced.
-                Some(waiter) if waiter.has_changed().is_ok() => waiter.clone(),
-                _ if running.len() >= RUNNING_MAX && !running.contains_key(&key) => {
+                // Joined: begun since the last re-check, its task alive.
+                Some(r) if r.generation == generation && r.waiter.has_changed().is_ok() => {
+                    #[cfg(test)]
+                    self.joined.fetch_add(1, Ordering::SeqCst);
+                    r.waiter.clone()
+                }
+                None if running.len() >= RUNNING_MAX => {
+                    // Reported as a prelude that did not apply, in the same
+                    // words, since that is what the session gets.
                     tracing::warn!(
-                        "too many environment preludes are being captured at once; \
-                         this session starts without its prelude"
+                        reason = "too many preludes are being captured at once",
+                        "the environment prelude did not apply; sessions start without it"
                     );
                     return None;
                 }
                 _ => {
+                    let id = self.runs.fetch_add(1, Ordering::Relaxed);
                     let (tx, waiter) = tokio::sync::watch::channel(None);
-                    running.insert(key, waiter.clone());
-                    tokio::spawn(Arc::clone(self).finish(key, run, tx));
+                    running.insert(
+                        key,
+                        Running {
+                            run: id,
+                            generation,
+                            waiter: waiter.clone(),
+                        },
+                    );
+                    let entry = RunEntry {
+                        captures: Arc::clone(self),
+                        key,
+                        run: id,
+                    };
+                    tokio::spawn(Arc::clone(self).finish(entry, generation, run, tx));
                     waiter
                 }
             }
@@ -668,16 +799,17 @@ impl Captures {
         ended.flatten()
     }
 
-    /// One run for `key`, on its own task: run, keep, tell the waiters.
+    /// One run for `entry`'s key, on its own task: run, keep (if no
+    /// re-check came), leave `running`, tell the waiters.
     async fn finish<F>(
         self: Arc<Self>,
-        key: Key,
+        entry: RunEntry,
+        generation: u64,
         run: F,
         tx: tokio::sync::watch::Sender<Option<Option<Arc<PreludeEnv>>>>,
     ) where
         F: FnOnce() -> Result<PreludeEnv, Failure> + Send + 'static,
     {
-        let generation = self.generation.load(Ordering::Acquire);
         let started = Instant::now();
         let result = match Arc::clone(&self.at_once).acquire_owned().await {
             Ok(permit) => tokio::task::spawn_blocking(move || {
@@ -709,10 +841,8 @@ impl Captures {
                 Outcome::Failed
             }
         };
-        if self.generation.load(Ordering::Acquire) == generation {
-            self.store(key, outcome.clone());
-        }
-        crate::lock(&self.running).remove(&key);
+        self.store(entry.key, outcome.clone(), generation);
+        drop(entry);
         tx.send_replace(Some(outcome.env()));
     }
 }
@@ -757,11 +887,11 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
 /// The user asked to look again (Extensions' re-check): the next spawn runs
 /// the prelude afresh — it may compute values.
 pub(crate) fn forget() {
-    CAPTURES.generation.fetch_add(1, Ordering::AcqRel);
-    crate::lock(&CAPTURES.kept).clear();
+    CAPTURES.forget();
 }
 
-pub(crate) fn register(path: &Path, env: Arc<PreludeEnv>) {
+/// What a probe's prelude file applied: `env` None when it did not.
+pub(crate) fn register(path: &Path, env: Option<Arc<PreludeEnv>>) {
     crate::lock(&CAPTURES.applied).insert(path.to_path_buf(), env);
 }
 
@@ -769,8 +899,14 @@ pub(crate) fn unregister(path: &Path) {
     crate::lock(&CAPTURES.applied).remove(path);
 }
 
-pub(crate) fn applied(path: &Path) -> Option<Arc<PreludeEnv>> {
+/// What was registered for `path`: None when nothing was (not a probe's
+/// file, or not run yet), Some(None) when its prelude did not apply.
+pub(crate) fn applied_entry(path: &Path) -> Option<Option<Arc<PreludeEnv>>> {
     crate::lock(&CAPTURES.applied).get(path).cloned()
+}
+
+pub(crate) fn applied(path: &Path) -> Option<Arc<PreludeEnv>> {
+    applied_entry(path).flatten()
 }
 
 /// Tests: how many applied entries are for files under `dir`.
@@ -1008,44 +1144,57 @@ mod tests {
             .unwrap());
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        // Asked again while it still runs: joined, not started anew.
+        // Asked again while it still runs: joined, not started anew. The run
+        // is released only once the new caller has joined it, so this can't
+        // pass through the cache instead.
         let again = tokio::spawn({
             let captures = Arc::clone(&captures);
             let run = run();
             async move { captures.get([4; 32], run).await }
         });
+        assert!(until(|| captures.joined.load(Ordering::SeqCst) == 1).await);
         bump(&release);
         let env = again.await.unwrap().expect("the first run's result");
         assert_eq!(env.vars, pairs(&[("V", "kept")]));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
+    /// Yield to the runtime until `done`, at most a bounded number of turns;
+    /// whether it came true.
+    async fn until(done: impl Fn() -> bool) -> bool {
+        for _ in 0..100_000 {
+            if done() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        done()
+    }
+
     /// A prelude that ran out of time is tried again only after
-    /// [`TIMEOUT_RETRY`], one that failed fast after [`FAILED_RETRY`].
+    /// [`TIMEOUT_RETRY`], one that failed fast after [`FAILED_RETRY`]; the
+    /// clock is the caller's, so this holds on a host booted a moment ago.
     #[test]
     fn a_timed_out_capture_waits_longer_before_a_retry() {
         assert!(TIMEOUT_RETRY >= 4 * FAILED_RETRY);
         let captures = Captures::default();
-        let Some(two_minutes_ago) = Instant::now().checked_sub(Duration::from_secs(120)) else {
-            return;
-        };
+        let at = Instant::now();
         for (key, outcome) in [([5; 32], Outcome::Failed), ([6; 32], Outcome::TimedOut)] {
-            crate::lock(&captures.kept).insert(
-                key,
-                Kept {
-                    at: two_minutes_ago,
-                    outcome,
-                },
-            );
+            crate::lock(&captures.kept).insert(key, Kept { at, outcome });
         }
+        assert!(matches!(captures.lookup(&[5; 32], at), Some(None)));
+        let later = at + Duration::from_secs(120);
         assert!(
-            captures.lookup(&[5; 32]).is_none(),
+            captures.lookup(&[5; 32], later).is_none(),
             "a fast failure retries"
         );
         assert!(
-            matches!(captures.lookup(&[6; 32]), Some(None)),
+            matches!(captures.lookup(&[6; 32], later), Some(None)),
             "a timeout is still waited out"
         );
+        assert!(captures
+            .lookup(&[6; 32], at + TIMEOUT_RETRY + Duration::from_secs(1))
+            .is_none());
     }
 
     /// A run that ran out of time is kept as one (and so waited out longer).
@@ -1058,6 +1207,119 @@ mod tests {
             .is_none());
         let kept = crate::lock(&captures.kept);
         assert!(matches!(kept[&[7; 32]].outcome, Outcome::TimedOut));
+    }
+
+    type Gate = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+    fn gate() -> Gate {
+        Arc::new((Mutex::new(0), std::sync::Condvar::new()))
+    }
+
+    /// A run that says it started, waits for `release`, and leaves `value`.
+    fn gated(
+        started: &Gate,
+        release: &Gate,
+        value: &'static str,
+    ) -> impl FnOnce() -> Result<PreludeEnv, Failure> + Send + 'static {
+        let (started, release) = (Arc::clone(started), Arc::clone(release));
+        move || {
+            bump(&started);
+            if wait_count(&release, 1) {
+                Ok(one_var(value))
+            } else {
+                Err(Failure::Timeout)
+            }
+        }
+    }
+
+    async fn started(gate: &Gate, n: usize) -> bool {
+        let gate = Arc::clone(gate);
+        tokio::task::spawn_blocking(move || wait_count(&gate, n))
+            .await
+            .unwrap()
+    }
+
+    /// A re-check that lands while a run is under way: the run answers its
+    /// own waiter, but what it found is not kept for the spawns after.
+    #[tokio::test]
+    async fn a_recheck_mid_run_keeps_nothing_from_it() {
+        let captures = Arc::new(Captures::default());
+        let (began, release) = (gate(), gate());
+        let waiter = tokio::spawn({
+            let captures = Arc::clone(&captures);
+            let run = gated(&began, &release, "old");
+            async move { captures.get([8; 32], run).await }
+        });
+        assert!(started(&began, 1).await);
+        captures.forget();
+        bump(&release);
+        let env = waiter.await.unwrap().expect("its own waiter is answered");
+        assert_eq!(env.vars, pairs(&[("V", "old")]));
+        assert!(captures.lookup(&[8; 32], Instant::now()).is_none());
+        assert!(crate::lock(&captures.running).is_empty());
+    }
+
+    /// A spawn after a re-check never joins the run that began before it: a
+    /// new run starts, the old one ends for its own waiter, and only the new
+    /// one's result is kept.
+    #[tokio::test]
+    async fn a_spawn_after_a_recheck_never_joins_the_older_run() {
+        let captures = Arc::new(Captures::default());
+        let (old_began, old_release) = (gate(), gate());
+        let (new_began, new_release) = (gate(), gate());
+        let old = tokio::spawn({
+            let captures = Arc::clone(&captures);
+            let run = gated(&old_began, &old_release, "old");
+            async move { captures.get([9; 32], run).await }
+        });
+        assert!(started(&old_began, 1).await);
+        captures.forget();
+        let new = tokio::spawn({
+            let captures = Arc::clone(&captures);
+            let run = gated(&new_began, &new_release, "new");
+            async move { captures.get([9; 32], run).await }
+        });
+        assert!(started(&new_began, 1).await, "a second run started");
+        assert_eq!(captures.joined.load(Ordering::SeqCst), 0);
+        // The old run ends first: it must neither be kept nor take the new
+        // run's place in `running`.
+        bump(&old_release);
+        assert_eq!(old.await.unwrap().unwrap().vars, pairs(&[("V", "old")]));
+        assert!(captures.lookup(&[9; 32], Instant::now()).is_none());
+        assert_eq!(crate::lock(&captures.running).len(), 1);
+        bump(&new_release);
+        assert_eq!(new.await.unwrap().unwrap().vars, pairs(&[("V", "new")]));
+        let kept = captures.lookup(&[9; 32], Instant::now());
+        assert_eq!(kept.flatten().unwrap().vars, pairs(&[("V", "new")]));
+    }
+
+    /// A run whose task is dropped unfinished (its runtime shutting down)
+    /// leaves `running`, so it never counts toward [`RUNNING_MAX`].
+    #[test]
+    fn a_run_dropped_with_its_runtime_leaves_no_entry() {
+        let captures = Arc::new(Captures::default());
+        let (began, release) = (gate(), gate());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let caller = rt.spawn({
+            let captures = Arc::clone(&captures);
+            let run = gated(&began, &release, "never");
+            async move { captures.get([10; 32], run).await }
+        });
+        rt.block_on(async {
+            assert!(started(&began, 1).await);
+        });
+        assert_eq!(crate::lock(&captures.running).len(), 1);
+        drop(caller);
+        rt.shutdown_background();
+        assert!(
+            crate::lock(&captures.running).is_empty(),
+            "a dropped run's entry stayed"
+        );
+        // Let the blocking run end.
+        bump(&release);
     }
 
     #[test]

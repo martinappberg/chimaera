@@ -263,6 +263,11 @@ type TreeSlot = Mutex<Option<Arc<chimaera_core::proc::ProcessTree>>>;
 pub(crate) struct Jobs {
     inner: Mutex<Inner>,
     envs: tokio::sync::Mutex<HashMap<String, Captured>>,
+    /// Bumped by `forget_envs` under the `envs` lock: a capture that began
+    /// before a re-check (Windows, where the lock is let go across it) is
+    /// never put in the cache afterwards.
+    #[cfg(windows)]
+    envs_generation: std::sync::atomic::AtomicU64,
     /// Tests only: each login-environment capture first waits this long.
     #[cfg(all(test, unix))]
     capture_delay_ms: std::sync::atomic::AtomicU64,
@@ -488,7 +493,23 @@ pub(crate) async fn warm_env(state: &Arc<AppState>, ws: &str) {
 /// would make the re-check wait out a running login shell.
 #[cfg(windows)]
 pub(crate) async fn forget_envs(state: &AppState) {
-    state.plugin_platform.jobs.envs.lock().await.clear();
+    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    envs.clear();
+}
+
+/// The jobs cache's generation (read under the `envs` lock by callers).
+#[cfg(windows)]
+fn jobs_generation(state: &AppState) -> u64 {
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .load(std::sync::atomic::Ordering::Acquire)
 }
 
 async fn login_env_cached(
@@ -518,10 +539,20 @@ async fn login_env_cached(
     // workspace's job start behind it. (Unix keeps it: the lock is what
     // makes concurrent starts share one login shell.)
     #[cfg(windows)]
-    drop(envs);
+    let generation = {
+        let generation = jobs_generation(state);
+        drop(envs);
+        generation
+    };
     let env = Arc::new(capture_env(state, ws).await?);
     #[cfg(windows)]
     let envs = state.plugin_platform.jobs.envs.lock().await;
+    // A re-check came while this captured: this caller gets what it asked
+    // for, but nothing stale is kept to serve the next.
+    #[cfg(windows)]
+    if jobs_generation(state) != generation {
+        return Ok(env);
+    }
     let mut envs = envs;
     envs.retain(|_, c| c.at.elapsed() < ENV_TTL);
     envs.insert(
