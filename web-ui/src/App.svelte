@@ -5089,7 +5089,9 @@
                 const wt = s.kind === "agent" ? (s.managed_worktree ?? null) : null;
                 const row = e.currentTarget;
                 contextMenu.openAt(e, [
-                  ...(s.kind === "agent" && s.alive && threadsOn
+                  // On an agent's own row only: a thread's row offers none
+                  // (one level; its chat's thread button starts a sibling).
+                  ...(s.kind === "agent" && s.alive && threadsOn && !thread
                     ? [
                         { label: "New thread…", onSelect: () => openRailThread(s, row) },
                         "separator" as const,

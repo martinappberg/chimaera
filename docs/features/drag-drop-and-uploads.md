@@ -203,6 +203,9 @@ selection references (see [terminals.md](terminals.md)).
   only rewrites `dropSpot` on a logical change (`sameSpot`). `dropFilesOnSession` uploads via
   `uploads.ts::uploadAndInsert` then inserts through `insertUploadedPath`. The bytes go through
   `chunkedUpload.ts::uploadChunked` to the daemon's `upload::chunked` routes (`router.rs`).
+  The transport is its own chunk, off the always-loaded entry: `uploads.ts::loadUploadTransport`
+  fetches it once the window is idle (so an upload begun while the link is down finds it) or
+  with the first upload; a failed load fails that upload on its chip and the next one retries.
 - **How the bytes travel.** In pieces, one at a time: the next piece is sent only after the daemon
   answered the last. A remote window's requests all ride one ssh connection, and a whole file
   handed to it at once filled that connection's send queue for the entire transfer — the terminals,

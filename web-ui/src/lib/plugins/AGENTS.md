@@ -36,7 +36,7 @@ One line each; the full ownership per file is in the
 | `InstalledView.svelte` · `categories.ts` · `NoticeMark.svelte` · `AgentExtensionControls.svelte` | The Plugins segment: categorised cards, **Add from GitHub…**, policy warnings, one folded **Agent plugins** group per installed agent. |
 | `PluginCard.svelte` | One card: a folded row with one primary control and the "…" menu; the `details` snippet; attention callouts; the in-card setup panel; `preview` mode. |
 | `TrustDialog.svelte` | The trust prompt for a `TrustNeeded` 409; a curated ask has no warning or typed name. |
-| `references.ts` | Plugins' `references/1` as sources of the shared id registry. |
+| `references.ts` | Plugins' `references/1` as sources of the shared id registry. Its own chunk: App loads it once a plugin is on in the workspace (`referenceSourceLoader`), and it starts with a full read, so a frame before the load is not lost. |
 | `platform.ts` | The platform's client half: claims, actions, views, Turn on offers, Open with, the platform fetchers and tools, platform frames, opening views. |
 | `ui/` | `ui/1` screens: `UiNode`, `PluginScreen`, `DeckNode` + `deck.ts` (the `slides` node), `PluginTab`, `WebNode` + `webViews.svelte.ts` + `webCalls.ts`, `PluginFileGate` + `FileStatusChip`, `screen.ts`, `icons.ts`. |
 | `editorMarks.ts` | A plugin's `diagnostics/1` as editor marks in `previews/CodeView.svelte`. |

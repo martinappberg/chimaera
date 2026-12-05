@@ -560,8 +560,8 @@ which the free plans still have. Once available, the host's account-specific cat
     unfolds **Agent**, **Model**, **Worktree** and **Context**. Untouched, it starts a fresh
     conversation with the same agent, on the same surface (chat or terminal), in the parent's
     folder, and for a chat on the parent's current model. A first message or Context makes it a
-    chat where the agent can be one. It opens in the focused pane. On a thread's own row it
-    starts a sibling.
+    chat where the agent can be one. It opens in the focused pane. A thread's own row has no
+    such entry (the thread button in its chat starts a sibling).
   - **Context.** Off (the default), the thread starts clean. On, its first message opens with
     where the parent conversation stands: the daemon quotes the parent's last lines (the bounded
     look `read_agent` gives, at most 24 items and 4 kB) ahead of your own first message, and
