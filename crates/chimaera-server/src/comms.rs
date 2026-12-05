@@ -1365,12 +1365,13 @@ pub(crate) async fn post_to_parent(
                 .as_ref()
                 .is_some_and(|n| n.report && n.from_sid == id && reports_reply(&n.text, text))
         });
-        if waits {
-            // Mid-turn it reads the report at its next step, as it would
-            // have read this.
-            if reader.busy {
-                return StatusCode::NO_CONTENT.into_response();
-            }
+        // Mid-turn a claude parent reads the report at its next step (the
+        // hook carrier), as it would have read this. A parent without that
+        // carrier would not: there the click sends the reply as asked.
+        if waits && reader.busy && reader.claude() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        if waits && !reader.busy {
             user_stepped_in(&state, &reader.sid);
             let why = "[chimaera delivered this while you were idle: the user sent it to you]";
             match deliver_all(

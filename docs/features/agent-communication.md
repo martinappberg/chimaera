@@ -123,8 +123,9 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     "[cut here: read_agent ⟨thread id⟩ shows the whole reply]".
   - **Not said twice.** When the reply already waits for the parent as the thread's own
     report ([below](#a-proposed-threads-report)), the click hands that report over (an idle
-    parent starts and reads it; one mid-turn reads it at its next step) and posts no second
-    message (`reports_reply`).
+    parent starts and reads it; a Claude parent mid-turn reads it at its next step) and posts
+    no second message (`reports_reply`). A parent on another agent that is mid-turn has no
+    carrier for the waiting report, so there the reply is sent as asked.
   - **Refused (409)** while threads or agent communication are switched off, and when the parent
     is not running. Empty text is 400.
 
