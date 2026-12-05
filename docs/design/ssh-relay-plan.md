@@ -32,7 +32,7 @@ system `ssh`, so `~/.ssh/config` (ProxyJump, keys, agents, 2FA) applies unchange
 | `-O check` + `ssh host true` + `-O exit` (wedge recovery) | "is the link alive", "drop it" | `ping` with the same bound; drop the connection |
 | `-O cancel -L` | release a forward | drop the listener (it lives in the client process) |
 | `ssh -G` (`learn_ssh_config`, `node_target`) | local config only | unchanged, no connection |
-| Login-node terminal (`interactive_ssh_argv`) | a user-facing ssh in a PTY | its own ssh login (see Limits) |
+| Login-node terminal (`interactive_ssh_argv`) | a user-facing shell in a PTY, with resize | `pty` (protocol 2) through a local bridge; `ssh -t` in a PTY with an older relay (see *Login-node terminals*) |
 | Askpass | one prompt per login | unchanged: the one relay ssh carries `CHIMAERA_ASKPASS_ALIAS` |
 
 The daemon's own hops (the browser-pane proxy's `ssh -N -L` from a login node to a
@@ -95,20 +95,27 @@ payload. Data payloads are at most 16 KiB; control payloads (JSON) at most 64 Ki
 | Type | Direction | Payload |
 |---|---|---|
 | `HELLO` | both, first frame | `{"min","max","window","frame","version","build"}` |
-| `OPEN` | client → relay | `{"kind":"exec"\|"tcp"\|"put", …}` |
+| `OPEN` | client → relay | `{"kind":"exec"\|"tcp"\|"put"\|"pty", …}` (`pty`: protocol 2) |
 | `OPENED` | relay → client | empty |
 | `DATA`, `DATA_ERR` | both | raw bytes (`DATA_ERR` is an exec's stderr) |
 | `EOF` | both | the sender's half is finished |
-| `CLOSE` | relay → client | `{"code"}` or `{"signal"}` (an exec), `{"bytes"}` (a put): the stream ended |
+| `CLOSE` | relay → client | `{"code"}` or `{"signal"}` (an exec or pty), `{"bytes"}` (a put): the stream ended |
 | `RESET` | both | `{"reason"}`: abort now |
 | `WINDOW` | both | `u32` credit |
 | `PING` / `PONG` | both | 8 opaque bytes |
+| `RESIZE` | client → relay, protocol 2 | `{"cols","rows"}`: a `pty` stream's new size |
 
 **Versions.** Each side sends `HELLO` with the range it speaks; both use
 `min(max_a, max_b)` and fail with a plain message when the ranges do not meet. The
 `HELLO` layout and the frame header never change. Unknown JSON fields are ignored and an
 unknown stream `kind` is answered with `RESET`, so a newer client can probe for a
-feature. Today both ends speak version 1.
+feature. Version 2 added the `pty` stream kind and the `RESIZE` frame; both ends speak
+1–2. A frame type the agreed version does not have ends the connection (a version-1
+relay would read `RESIZE` as a protocol error), so the client never sends `RESIZE`, and
+never opens a `pty`, on a connection that agreed on 1: it answers the caller at once
+that the relay has no terminals, without asking. A relay that agreed on 1 and is sent a
+`pty` `OPEN` anyway (an older client never sends one) resets that stream and keeps
+serving.
 
 **Flow control.** Each stream has a credit window per direction (256 KiB, announced in
 `HELLO`). A sender spends credit per data byte and waits when it has none; the receiver
@@ -118,7 +125,7 @@ keeps reading whatever the consumers do, because the `WINDOW` and `PONG` frames 
 same pipe are what every other stream, and the check that the link is alive, wait for.
 
 **A copy ahead of a keystroke.** The writer takes control frames first, then frames of
-interactive streams (`exec`, `tcp`), then frames of bulk streams (`put`), and the bulk
+interactive streams (`exec`, `tcp`, `pty`), then frames of bulk streams (`put`), and the bulk
 queue holds one 16 KiB frame at a time. A copy can have at most one window
 unacknowledged, so a keystroke waits behind at most 256 KiB of copy data already inside
 ssh, not behind the whole file. That is not nothing on a slow uplink: about two seconds
@@ -162,8 +169,54 @@ a listener on `127.0.0.1` for the node ssh to dial. It takes one connection and 
 (a second dial is refused by the OS), and ends with that connection, so the port is not
 another local user's way to the node for longer than the ssh takes to dial it.
 
-**Only the client opens streams**, and only three kinds exist. The relay has no stream
+**Only the client opens streams**, and only four kinds exist (`pty` from protocol 2). The relay has no stream
 that listens, binds or accepts.
+
+## Login-node terminals
+
+The cluster page's login-node terminal is a daemon session (a local PTY the app's
+terminal pane shows). Over the ControlMaster and Direct transports its program is
+`ssh -t <host>`, as it always was. Over the relay, it rides the host's relay
+connection instead, so opening it asks for nothing:
+
+- **On the relay** (`relay/pty.rs`, Unix): a `pty` stream opens a pseudo-terminal at
+  the size in its `OPEN` and starts the user's login shell on it (`-<shell>` as its
+  `argv[0]`, in a session of its own with the pty as its controlling terminal, in the
+  home directory, with `TERM` from the `OPEN` when it is a plain terminfo name and
+  `xterm-256color` otherwise). `DATA` is typed into it; `RESIZE` sets its size (the
+  kernel sends `SIGWINCH`); its output comes back as `DATA` (a pty has one output
+  stream: no `DATA_ERR`). When the shell exits, the output still in the pty is sent
+  (within the exec drain bound) and `CLOSE` carries its status. A `RESET` from the
+  client, or the connection ending, hangs the session up (`SIGHUP` to its process
+  group, then the pty's master closes, which hangs up anything left on it). The stream
+  is interactive and has its two windows like any other; no buffer grows past them. A
+  relay on Windows (not something chimaera deploys) resets a `pty` stream.
+- **In the app** (`terminal_bridge.rs`): the daemon owns the terminal's PTY, the app
+  owns the relay connection, and they are separate processes. When the app opens the
+  terminal it starts a one-use endpoint: a listener on `127.0.0.1` (port chosen by the
+  OS) and a ticket file in the runtime dir (`terminal-tickets/<32 hex>`, 0600 on Unix)
+  that holds a 256-bit token. The session's program is the app's own executable with
+  `--relay-terminal <port> <ticket>` (on Windows behind `cmd.exe /d /c`: a release
+  build is a GUI program, so the bridge attaches to the console `cmd` was given by
+  the ConPTY). argv carries the port and the ticket's name, never the token: the bridge
+  reads the file, removes it, and presents the token in its first message, with the
+  terminal's size. The endpoint compares it in constant time, closes its listener at the
+  first good one, and only then opens the `pty` stream at that size. The listener and
+  the ticket are gone after 60 s whether or not anything came; while it waits it holds
+  at most 8 connections that have not yet spoken, each for at most 5 s.
+- **The bridge** puts the console in raw mode (VT input on Windows), sends what is typed
+  and each new size (`SIGWINCH` on Unix, the console's buffer-size events on Windows),
+  writes the output, and exits with the remote shell's status (255 with the reason on
+  the terminal when the terminal could not be opened). It starts no runtime, daemon or
+  window. Closing the terminal ends the bridge, the endpoint drops the stream, and the
+  relay hangs the shell up. Typing waits on the stream's window in a task of its own, so
+  a far end that stops reading never stops the output.
+- **Fallback.** The bootstrap uses whatever chimaera the host already has when its range
+  meets the client's, so a host whose chimaera predates protocol 2 keeps answering
+  version 1 until it is updated and the connection is dialed again. The app asks the
+  live connection first (`transport::relay_has_terminals`) and, on version 1, opens the
+  terminal as `ssh -t` (its own sign-in, as before). The same happens when the app's
+  path cannot be passed through `cmd.exe` intact (it holds one of `&<>()@^|%!"`).
 
 ## Bootstrap
 
@@ -245,9 +298,9 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
 - **The connection belongs to one client process.** A ControlMaster outlives the CLI
   command that raised it; a relay does not, so each CLI invocation logs in once. The
   app is one process and logs in once per host.
-- **Login-node terminals** (`interactive_ssh_argv`) stay a plain ssh in a local PTY and
-  log in themselves, with ssh's own prompts in the terminal (a second password and second
-  factor where the host asks for them); a relay-backed PTY stream is follow-up work.
+- **Login-node terminals against an older relay.** A host whose chimaera speaks only
+  protocol 1 gets `ssh -t` in the PTY, with its own sign-in (see *Login-node
+  terminals*). The CLI has no login-node terminal; `ssh <host>` is the user's own.
 - **An attached job has no pty.** Over `ssh -tt` the kernel hangs the job up when the
   session ends. Over the relay, the relay sends the hangup to the command's process
   group when the stream or the connection ends; a relay that is killed outright
@@ -257,7 +310,7 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
 ## Tests
 
 - `crates/chimaera-remote/src/relay/`: frames, version agreement in both skew
-  directions, exec/tcp/put over in-process pipes, the credit window, the stream limit,
+  directions, exec/tcp/put/pty over in-process pipes, the credit window, the stream limit,
   a copy against interactive traffic on a throttled link, refusal of any stream kind
   that would listen, a second `HELLO`, and the relay ending when its input closes;
   where a `tcp` stream may go and the refusal of anywhere else, an unknown node
@@ -266,7 +319,13 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   when whole, a copy cut off with its connection gone by the time the relay returns,
   which staged files a sweep removes and which it leaves, a stream reset at the receive
   ceiling while a ping is still answered, and a peer cut off for never reading its
-  answers. The bootstrap script runs
+  answers. A client never asks a version-1 relay for a terminal (the next frame it sends
+  is the ping that follows), and a version-1 client's `pty` `OPEN` is reset while its
+  other streams work. On Unix, terminals against a real login shell (`/bin/sh` in
+  tests): bytes both ways at the opened size, `TERM`, the shell leading its own session,
+  the exit status; a new size seen by `stty`; hangup when the client drops the stream
+  and when the relay's input closes; more than a window each way; and keystroke echo
+  while a copy runs on a throttled link. The bootstrap script runs
   under a real `sh` on Unix, and (in `lib.rs`, with the other remote scripts) under
   every installed login shell behind a profile that prints first.
 - `crates/chimaera-remote/src/transport.rs`: the same calls the connect flow makes,
@@ -274,7 +333,18 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   connection reading as a dropped ssh, forwards, upload, the attached-job child; an
   exec's deadline behind its own and another caller's dial, a refusal reading as 126,
   the single-use hop listener, a build sent beside an older binary not counting as
-  installed, and (Windows) a held ssh ending with the job that owns it.
+  installed, (Windows) a held ssh ending with the job that owns it, and a terminal
+  carried from the relay connection through the bridge (on Windows the relay's refusal
+  reaching the terminal as the reason).
+- `crates/chimaera-remote/src/terminal_bridge.rs`: the endpoint and the bridge's frame
+  pump: bytes both ways and the exit status, hangup when the bridge goes, only the token
+  getting in and only once, an endpoint nobody comes to removing its ticket, a terminal
+  that cannot be opened saying why, output that keeps flowing while typing waits on the
+  far end, ticket names, and UTF-16 input with a split surrogate pair.
+- `crates/chimaera/tests/relay_terminal.rs`: the real bridge process (`chimaera
+  relay-terminal`) on a real pty, a ConPTY through `cmd.exe /d /c` on Windows: raw
+  input (`^C`, an arrow key, a non-ASCII character), no local echo, a resize reaching
+  the far end, output shown, and the remote status as the bridge's own.
 - `crates/chimaera/tests/relay_process.rs`: the real `chimaera relay` process over its
   stdin and stdout, on every platform, including a copy cut off with the connection
   (no staged file once the process has exited) and a relay killed mid-copy (the next

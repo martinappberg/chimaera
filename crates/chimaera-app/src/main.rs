@@ -33,6 +33,21 @@ fn main() {
         std::process::exit(chimaera_server::run_agent_hook(std::env::args_os().skip(2)));
     }
 
+    // `chimaera-app --relay-terminal <port> <ticket>`: a login-node
+    // terminal's program, run by the local daemon in the terminal's pty (on
+    // Windows through `cmd.exe /c`, whose console it attaches to). It
+    // carries the console to the running app, which holds the host's relay
+    // connection (`chimaera_remote::terminal_bridge`). By the first argument
+    // only, and before the others: it starts no runtime, daemon or window.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == chimaera_remote::terminal_bridge::SUBCOMMAND)
+    {
+        std::process::exit(chimaera_remote::terminal_bridge::run(
+            std::env::args_os().skip(2),
+        ));
+    }
+
     // The other three roles. `--askpass <prompt>` (on Windows: ssh running
     // this exe with the prompt alone) is the tiny SSH_ASKPASS helper ssh runs
     // to prompt for a password / 2FA: it relays to the running app over a

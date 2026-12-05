@@ -361,9 +361,11 @@ app-build` (never the root `cargo`).
   per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
   switch with the installed app
   ([notifications](notifications.md#native-notifications-the-app)).
-- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
-  connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
-  hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
+- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so each host gets one ssh
+  connection running `chimaera relay` instead
+  ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)): commands,
+  copies, tunnels and the cluster page's login-node terminal ride it, and a password/2FA host
+  asks once per app run. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
   with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell. Host
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
@@ -398,8 +400,7 @@ app-build` (never the root `cargo`).
   prelude (preludes are PowerShell there, run once with their variables carried over:
   [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
   plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
-  engine there), and code signing. `connect` has no long-lived ssh
-  connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
+  engine there), and code signing. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `notify/toast_identity.rs` (the AppUserModelID),
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job

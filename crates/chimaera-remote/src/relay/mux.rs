@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
-use super::frame::{read_frame, Close, Frame, Hello, Kind, Open, Reset};
+use super::frame::{read_frame, Close, Frame, Hello, Kind, Open, Reset, Resize};
 
 /// Streams one connection carries at once. A window's UI holds a socket per
 /// open terminal and chat, so this is sized for several busy windows.
@@ -36,6 +36,10 @@ pub(crate) const MAX_STREAMS: usize = 256;
 /// The reader itself never stops: `WINDOW` and `PONG` frames are what the
 /// other streams, and the check that the link is alive, are waiting for.
 pub(crate) const MAX_BUFFERED: usize = 16 * 1024 * 1024;
+
+/// What the relay resets a stream of a kind it does not know with. An older
+/// relay says the same for a kind added after it, so a client can probe.
+pub(crate) const UNSUPPORTED: &str = "this relay does not support that kind of stream";
 
 /// What a stream is reset with at [`MAX_BUFFERED`].
 const OVER_BUFFERED: &str = "too much undelivered data is waiting on this connection";
@@ -66,7 +70,7 @@ pub(crate) enum Role {
 /// How a stream's outgoing data is scheduled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// Commands and tunnel traffic: sent before any bulk frame.
+    /// Commands, terminals and tunnel traffic: sent before any bulk frame.
     Interactive,
     /// File copies: sent when nothing interactive is waiting.
     Bulk,
@@ -76,7 +80,7 @@ impl Class {
     pub(crate) fn of(open: &Open) -> Self {
         match open {
             Open::Put { .. } => Class::Bulk,
-            Open::Exec { .. } | Open::Tcp { .. } => Class::Interactive,
+            Open::Exec { .. } | Open::Tcp { .. } | Open::Pty { .. } => Class::Interactive,
         }
     }
 }
@@ -90,6 +94,9 @@ pub(crate) enum Event {
     Eof,
     Close(Close),
     Reset(String),
+    /// A terminal's new size (relay side, `pty` streams; a relay on Windows
+    /// has no terminals to resize).
+    Resize(#[cfg_attr(not(unix), allow(dead_code))] Resize),
 }
 
 /// The stream is gone: reset, closed, or the connection ended.
@@ -387,7 +394,7 @@ impl Shared {
                 let open: Open = match serde_json::from_slice(&frame.payload) {
                     Ok(open) => open,
                     Err(_) => {
-                        refuse("this relay does not support that kind of stream");
+                        refuse(UNSUPPORTED);
                         return Ok(());
                     }
                 };
@@ -470,6 +477,15 @@ impl Shared {
                     }
                     entry.credit.add_permits(more);
                 }
+            }
+            Kind::Resize => {
+                if self.role != Role::Relay {
+                    return Err("the relay sent RESIZE".into());
+                }
+                let Ok(size) = serde_json::from_slice::<Resize>(&frame.payload) else {
+                    return Err("malformed RESIZE frame".into());
+                };
+                self.deliver(id, Event::Resize(size));
             }
             Kind::Ping => {
                 if frame.payload.len() != 8 {
@@ -621,6 +637,16 @@ impl StreamTx {
     pub(crate) async fn close(&self, close: &Close) {
         if self.shared.remove(self.id) {
             let _ = self.queue(Frame::json(Kind::Close, self.id, close)).await;
+        }
+    }
+
+    /// Tell the relay a terminal's new size (client side). A control frame:
+    /// it may pass keystrokes already queued, which a resize does not care
+    /// about, and it is never held up behind a copy.
+    pub(crate) fn resize(&self, size: Resize) {
+        if lock(&self.shared.streams).contains_key(&self.id) {
+            self.shared
+                .control(Frame::json(Kind::Resize, self.id, &size));
         }
     }
 

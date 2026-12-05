@@ -66,10 +66,13 @@ startup commands, the lease) in `crates/chimaera-server/src/{compute,lifecycle,e
   state; while it still calls the job live, nothing is kept and it is asked again
   later); the workspaces not open
   anywhere; one quiet count of the user's other Slurm jobs. Masthead: Home, Terminal (a
-  terminal-only window, "<host> · login node", running `ssh <host>` over the app's
-  ControlMaster — never listed as a workspace, never restored, its session ends when the
-  window closes; where the host's connection is a relay, as on Windows, that ssh is a
-  connection of its own and asks for the sign-in in the terminal), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
+  terminal-only window, "<host> · login node": the login shell, never listed as a
+  workspace, never restored, its session ends when the window closes. Over the
+  ControlMaster it is `ssh -t <host>` on the app's master; over the relay (as on
+  Windows) a terminal stream on the host's connection, so it asks for no sign-in, resizes
+  with the window and hangs the shell up when the window closes; with a host chimaera too
+  old for that it is an `ssh -t` that signs in itself —
+  [remote connect](remote-connect.md#one-connection-per-host-the-two-transports), [design](../design/ssh-relay-plan.md#login-node-terminals)), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
   cluster shows on the Home row while it runs and ends with a `done` progress event.
 - **Workspaces.** Added with a folder picker (`chimaera browse --dir`: folders only, git
   and already-added marks) — the only browsing outside a workspace window. It types like

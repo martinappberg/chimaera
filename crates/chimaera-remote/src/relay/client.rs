@@ -8,8 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use super::frame::{agree, Close, Hello, Kind, Open};
-use super::mux::{Event, Mux, Role, Stream};
+use super::frame::{agree, Close, Hello, Kind, Open, Resize, PTY_VERSION};
+use super::mux::{Event, Mux, Role, Stream, StreamTx};
 use super::{bridge, handshake};
 
 /// Why a stream did not finish.
@@ -160,7 +160,7 @@ impl Client {
                     })
                 }
                 Some(Event::Reset(why)) => break Err(StreamError::Refused(why)),
-                Some(Event::Opened | Event::Eof) => {}
+                Some(Event::Opened | Event::Eof | Event::Resize(_)) => {}
                 None => break Err(self.lost()),
             }
         };
@@ -199,7 +199,7 @@ impl Client {
                     }
                     Some(Event::Close(close)) => break Ok(close),
                     Some(Event::Reset(why)) => break Err(why),
-                    Some(Event::Opened | Event::Eof) => {}
+                    Some(Event::Opened | Event::Eof | Event::Resize(_)) => {}
                     None => {
                         break Err(mux
                             .closed_reason()
@@ -212,6 +212,71 @@ impl Client {
         Ok(ExecChild {
             stdout: Some(ChanReader::new(out_rx)),
             stderr: Some(ChanReader::new(err_rx)),
+            status,
+            task: AbortOnDrop(task),
+        })
+    }
+
+    /// Whether this connection carries terminals: both ends speak a
+    /// protocol version that has the `pty` stream.
+    pub fn has_terminals(&self) -> bool {
+        self.version >= PTY_VERSION
+    }
+
+    /// Start the remote login shell on a terminal of `cols` × `rows`
+    /// (`TERM` = `term`). On a connection that agreed on a version without
+    /// terminals nothing is sent and the answer is a refusal, as an older
+    /// relay's own would be. Dropping the child hangs the shell up.
+    pub async fn pty(&self, cols: u16, rows: u16, term: &str) -> Result<PtyChild, StreamError> {
+        if !self.has_terminals() {
+            return Err(StreamError::Refused(format!(
+                "the relay on this host speaks relay protocol {}, which has no terminals (they \
+                 need version {PTY_VERSION}, a newer chimaera there)",
+                self.version
+            )));
+        }
+        let mut stream = self
+            .open(&Open::Pty {
+                cols,
+                rows,
+                term: term.to_string(),
+            })
+            .await?;
+        let tx = stream.tx();
+        // Bounded, as a spawned command's output is: a reader that stops
+        // taking output stops the credit, and with it the shell.
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (status_tx, status) = watch::channel(None);
+        let mux = self.mux.clone();
+        let task = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                let ended = loop {
+                    match stream.recv().await {
+                        Some(Event::Data(bytes) | Event::DataErr(bytes)) => {
+                            let n = bytes.len();
+                            let _ = out_tx.send(bytes).await;
+                            tx.grant(n);
+                        }
+                        Some(Event::Close(close)) => break Ok(close),
+                        Some(Event::Reset(why)) => break Err(why),
+                        Some(_) => {}
+                        None => {
+                            break Err(mux
+                                .closed_reason()
+                                .unwrap_or_else(|| "the relay connection ended".to_string()))
+                        }
+                    }
+                };
+                // The output ends before the status is known: a reader
+                // that sees end-of-file finds the status ready.
+                drop(out_tx);
+                let _ = status_tx.send(Some(ended));
+            }
+        });
+        Ok(PtyChild {
+            output: Some(ChanReader::new(out_rx)),
+            input: tx,
             status,
             task: AbortOnDrop(task),
         })
@@ -337,6 +402,86 @@ impl ExecChild {
     /// Hang the command up now.
     pub fn kill(&mut self) {
         self.task.0.abort();
+    }
+}
+
+/// A remote login shell on a terminal of its own, from [`Client::pty`].
+/// Dropping it resets the stream: the relay hangs the shell up.
+pub struct PtyChild {
+    /// The terminal's output (a pty merges stdout and stderr). Ends when
+    /// the stream does.
+    pub output: Option<ChanReader>,
+    input: StreamTx,
+    status: watch::Receiver<Option<Result<Close, String>>>,
+    task: AbortOnDrop,
+}
+
+impl PtyChild {
+    /// Type `bytes`, waiting for credit as needed. An error means the
+    /// stream is gone; [`PtyChild::wait`] says why.
+    pub async fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        self.input
+            .data(Kind::Data, bytes)
+            .await
+            .map_err(|_| "the terminal's stream has ended".to_string())
+    }
+
+    /// The terminal's new size in character cells.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.input.resize(Resize { cols, rows });
+    }
+
+    /// Wait for the shell to end: how it exited, or why the stream failed.
+    pub async fn wait(&mut self) -> Result<Close, String> {
+        match self.status.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().unwrap_or(Ok(Close::default())),
+            Err(_) => Err("the terminal was hung up".to_string()),
+        }
+    }
+
+    /// Hang the shell up now.
+    pub fn kill(&mut self) {
+        self.task.0.abort();
+    }
+
+    /// A handle that types into and resizes this terminal from another task
+    /// (one that may wait for credit while this one reads the output).
+    pub fn input(&self) -> PtyInput {
+        PtyInput(self.input.clone())
+    }
+
+    /// [`PtyChild::wait`] as a future of its own, for a caller that hands
+    /// the child somewhere else to keep it alive.
+    pub fn ended(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Close, String>> + Send + 'static {
+        let mut status = self.status.clone();
+        async move {
+            match status.wait_for(Option::is_some).await {
+                Ok(ended) => ended.clone().unwrap_or(Ok(Close::default())),
+                Err(_) => Err("the terminal was hung up".to_string()),
+            }
+        }
+    }
+}
+
+/// Typing into, and resizing, a [`PtyChild`]'s terminal. It does not keep
+/// the terminal open: that is the child's.
+#[derive(Clone)]
+pub struct PtyInput(StreamTx);
+
+impl PtyInput {
+    /// As [`PtyChild::write`].
+    pub async fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        self.0
+            .data(Kind::Data, bytes)
+            .await
+            .map_err(|_| "the terminal's stream has ended".to_string())
+    }
+
+    /// As [`PtyChild::resize`].
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.0.resize(Resize { cols, rows });
     }
 }
 
