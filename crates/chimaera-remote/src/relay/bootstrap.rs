@@ -51,17 +51,20 @@ fn script_for(bin: &str, min: u16, max: u16) -> String {
          ok() {{ v=$(\"$1\" relay --probe </dev/null 2>/dev/null) || return 1; set -- $v; \
          [ \"$1\" = {PROBE_WORD} ] && [ \"$3\" -ge {min} ] 2>/dev/null && [ \"$2\" -le {max} ] 2>/dev/null; }}; \
          say() {{ printf '\\n%s %s\\n' \"$M\" \"$1\"; }}; \
+         one() {{ printf %s \"$1\" | tr '\\n' ' ' | head -c 200; }}; \
          if ok \"$b\"; then rm -f \"$s\"; say ready; exec \"$b\" relay; fi; \
          if ok \"$s\"; then say ready; exec \"$s\" relay; fi; \
          t=$b; [ -e \"$b\" ] && t=$s; n=$t.new.$$; \
          say \"need $(uname -sm)\"; \
          IFS= read -r z || exit 1; \
          case \"$z\" in ''|*[!0-9]*) say 'fail no chimaera was sent'; exit 1;; esac; \
-         mkdir -p \"${{t%/*}}\" && head -c \"$z\" > \"$n\" || {{ rm -f \"$n\"; say \"fail could not write $t\"; exit 1; }}; \
+         e=$( {{ mkdir -p \"${{t%/*}}\" && head -c \"$z\" > \"$n\"; }} 2>&1 ) \
+         || {{ rm -f \"$n\"; e=$(one \"$e\"); say \"fail could not write $t${{e:+: $e}}\"; exit 1; }}; \
          g=$(wc -c < \"$n\" | tr -d ' '); \
          if [ \"$g\" != \"$z\" ]; then rm -f \"$n\"; say \"fail copied $g of $z bytes\"; exit 1; fi; \
          chmod +x \"$n\"; \
-         if ok \"$n\"; then :; else rm -f \"$n\"; say 'fail the chimaera copied to this host does not run on it'; exit 1; fi; \
+         if ok \"$n\"; then :; else e=$(one \"$(\"$n\" relay --probe </dev/null 2>&1)\"); rm -f \"$n\"; \
+         say \"fail the chimaera copied to this host does not run on it${{e:+: $e}}\"; exit 1; fi; \
          mv -f \"$n\" \"$t\" || {{ rm -f \"$n\"; say \"fail could not install $t\"; exit 1; }}; \
          say ready; exec \"$t\" relay"
     )
@@ -300,6 +303,19 @@ mod tests {
         let out = run(&script_for(bin.to_str().unwrap(), 1, 1), b"\n");
         assert!(out.contains("fail no chimaera was sent"), "{out}");
         assert!(!bin.exists());
+        // Nowhere to write it: the reason the host gave rides the line.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blocker"), "a file, not a folder").unwrap();
+        let under = dir.join("blocker/bin/chimaera");
+        let out = run(&script_for(under.to_str().unwrap(), 1, 1), b"4\njunk");
+        let said = out
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{MARK} fail could not write ")))
+            .unwrap_or_else(|| panic!("{out}"));
+        let (path, why) = said.split_once(": ").unwrap_or_else(|| panic!("{said}"));
+        assert_eq!(path, under.to_str().unwrap());
+        assert!(!why.trim().is_empty(), "{said}");
+        std::fs::remove_file(dir.join("blocker")).unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.join("bin"))
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();

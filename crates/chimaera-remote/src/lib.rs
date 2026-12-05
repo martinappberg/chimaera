@@ -3165,14 +3165,18 @@ const STDERR_TAIL_BYTES: usize = 4096;
 /// hold it after the child exits).
 struct StderrTail {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Every byte that ever arrived, kept or not (written under `buf`'s lock).
+    seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl StderrTail {
     fn drain(child: &mut Child) -> Self {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = child.stderr.take().map(|mut pipe| {
             let buf = std::sync::Arc::clone(&buf);
+            let seen = std::sync::Arc::clone(&seen);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut chunk = [0u8; 1024];
@@ -3181,24 +3185,36 @@ impl StderrTail {
                     buf.extend_from_slice(&chunk[..n]);
                     let over = buf.len().saturating_sub(STDERR_TAIL_BYTES);
                     buf.drain(..over);
+                    seen.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             })
         });
-        StderrTail { buf, task }
+        StderrTail { buf, seen, task }
     }
 
     /// The tail of a forward that has no process to read stderr from.
     fn none() -> Self {
         StderrTail {
             buf: Default::default(),
+            seen: Default::default(),
             task: None,
         }
     }
 
-    /// What has arrived so far, without waiting.
-    fn snapshot(&self) -> String {
+    /// Where the stream stands now, for a later [`Self::since`].
+    fn mark(&self) -> u64 {
+        let _buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        self.seen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What arrived after `mark`, as far as the tail still holds it: a
+    /// connection's later trouble without the banner its login printed.
+    fn since(&self, mark: u64) -> String {
         let buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
-        String::from_utf8_lossy(&buf).into_owned()
+        let seen = self.seen.load(std::sync::atomic::Ordering::Relaxed);
+        let new = usize::try_from(seen.saturating_sub(mark)).unwrap_or(usize::MAX);
+        let start = buf.len().saturating_sub(new);
+        String::from_utf8_lossy(&buf[start..]).into_owned()
     }
 
     /// Everything kept so far, after giving an exited child's last write a

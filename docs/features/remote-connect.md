@@ -147,8 +147,21 @@ and closes the forwards (their local listeners go with it, so nothing keeps acce
 dead link); the daemon and its sessions are untouched. The next call dials again — one prompt —
 and the tunnel is proven with an authenticated request as always. A failure is reported the way
 a failed `ssh` is (exit 255 with ssh's own words), so a refused sign-in, a cancelled prompt and
-a changed host key read the same over both transports. A connection nothing has used for
-10 minutes is closed.
+a changed host key read the same over both transports. When ssh did not fail by itself (a stall,
+a relay that would not start), the reason is chimaera's own and a login banner is never shown
+as it; a relay that cannot be installed says what the host said (a full disk, a binary that
+does not run there).
+
+**Who shares a sign-in.** Calls that arrive while a connection is being raised wait for it and
+share its result. If it fails, they get the same answer and nobody prompts again, with one
+exception: a background call that could not prompt (a poll) never answers for a click that
+can. A connect cancelled half way through its sign-in tells the calls queued behind it that
+the sign-in was cancelled, so none of them opens a prompt in its place.
+
+**How long it stays.** A connection is closed 10 minutes after its last use (a short command
+every minute keeps it, as it keeps a ControlMaster). *Disconnect* closes the tunnel and leaves
+the connection to that timer, so a reconnect within it does not sign in again. Quitting the
+app closes every connection: no ssh of the app's and no `chimaera relay` on a host outlives it.
 
 **Limits.** The relay connection belongs to the process that opened it: the app signs in once
 per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command

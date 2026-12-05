@@ -39,7 +39,8 @@ use crate::{
     collect_child_bounded, ephemeral_port, fatal_ssh_failure, host_key_opts, mux_prologue,
     node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward, ssh_base_via,
     ssh_opts, transport_command, Forward, Phase, RemoteHome, Route, StderrTail, TunnelPhaseError,
-    ASKPASS_ALIAS_ENV, CHILD_STDERR_MAX_BYTES, CHILD_STDOUT_MAX_BYTES, SSH_ONESHOT_SECS,
+    ASKPASS_ALIAS_ENV, ASKPASS_CANCELLED, CHILD_STDERR_MAX_BYTES, CHILD_STDOUT_MAX_BYTES,
+    SSH_ONESHOT_SECS,
 };
 
 /// How chimaera's ssh traffic to a host is carried.
@@ -680,6 +681,10 @@ pub(crate) async fn forward(
 fn dialed(host: &str, conn: Result<Arc<Conn>, DialError>) -> anyhow::Result<Arc<Conn>> {
     match conn {
         Ok(conn) => Ok(conn),
+        // A cancelled sign-in is the user's answer, not an unreachable host.
+        Err(DialError::Ssh(stderr)) if stderr.lines().any(|l| l.trim() == ASKPASS_CANCELLED) => {
+            Err(anyhow!(ASKPASS_CANCELLED))
+        }
         Err(DialError::Ssh(stderr)) => Err(anyhow!(fatal_ssh_failure(host, &stderr)
             .unwrap_or_else(|| format!("could not reach {host}: {}", last_line(&stderr))))),
         Err(DialError::Other(e)) => Err(e),
@@ -786,15 +791,29 @@ pub(crate) struct Conn {
     stderr: StderrTail,
     /// A via-alias route's first leg, held for the connection's life.
     _hop: Option<RelayForward>,
+    /// When a caller last took this connection, or was last seen holding it.
+    last_used: Mutex<Instant>,
+    /// Where ssh's stderr stood when the connection came up: all before it
+    /// is the login's own noise (a banner, a known_hosts note).
+    greeted: u64,
 }
 
 impl Conn {
+    fn touch(&self) {
+        *lock(&self.last_used) = Instant::now();
+    }
+
+    /// How long since anything used the connection.
+    fn idle(&self) -> Duration {
+        lock(&self.last_used).elapsed()
+    }
+
     /// The stderr a caller sees when the connection dropped under it: our
-    /// reason, then whatever ssh itself said (its own line reads last, where
-    /// the failure parsers look).
+    /// reason, then whatever ssh itself said since the connection came up
+    /// (its own line reads last, where the failure parsers look). The
+    /// login's banner is not part of it: it would read as the reason.
     fn lost(&self, why: &str) -> String {
-        let ssh = self.stderr.snapshot();
-        format!("{why}\n{}", ssh.trim())
+        reason_then_ssh(why, &self.stderr.since(self.greeted))
     }
 
     /// End the connection now: every stream fails and the ssh is killed.
@@ -817,7 +836,66 @@ struct Slot {
     conn: Option<Arc<Conn>>,
     /// The last dial's failure, for callers that were already waiting on it:
     /// they get the same answer instead of dialing (and prompting) again.
-    failed: Option<(Instant, String)>,
+    failed: Option<FailedDial>,
+}
+
+/// A dial that ended in an ssh failure.
+struct FailedDial {
+    at: Instant,
+    /// The dial could not prompt (`BatchMode`).
+    batch: bool,
+    /// ssh's stderr, or (`other`) the words of any other failure.
+    text: String,
+    other: bool,
+}
+
+impl FailedDial {
+    /// Whether this failure is also the answer for a caller that asked at
+    /// `asked`. Only for one that was already waiting when it happened, and
+    /// never a no-prompt dial's refusal for a caller that may prompt: on a
+    /// password host that dial is refused where this caller's would ask.
+    fn answers(&self, asked: Instant, batch: bool) -> bool {
+        asked < self.at && (batch || !self.batch)
+    }
+
+    fn of(error: &DialError, batch: bool) -> Self {
+        let (text, other) = match error {
+            DialError::Ssh(stderr) => (stderr.clone(), false),
+            DialError::Other(e) => (format!("{e:#}"), true),
+        };
+        FailedDial {
+            at: Instant::now(),
+            batch,
+            text,
+            other,
+        }
+    }
+
+    fn error(&self) -> DialError {
+        if self.other {
+            DialError::Other(anyhow!("{}", self.text))
+        } else {
+            DialError::Ssh(self.text.clone())
+        }
+    }
+}
+
+/// Marks a slot when its dial is dropped half way (a cancelled connect is a
+/// dropped future): the callers queued behind it are told the sign-in was
+/// cancelled instead of each dialing, and prompting, in its place.
+struct Abandoned<'a> {
+    slot: &'a mut Slot,
+    batch: bool,
+    armed: bool,
+}
+
+impl Drop for Abandoned<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let stderr = format!("the sign-in was abandoned\n{ASKPASS_CANCELLED}");
+            self.slot.failed = Some(FailedDial::of(&DialError::Ssh(stderr), self.batch));
+        }
+    }
 }
 
 type Key = (String, Route);
@@ -869,6 +947,7 @@ pub(crate) async fn relay_conn_with(
     let mut slot = slot.lock().await;
     if let Some(conn) = &slot.conn {
         if conn.client.closed_reason().is_none() {
+            conn.touch();
             return Ok(Arc::clone(conn));
         }
         tracing::info!(
@@ -877,34 +956,44 @@ pub(crate) async fn relay_conn_with(
         );
     }
     slot.conn = None;
-    if let Some((at, stderr)) = &slot.failed {
-        if asked < *at {
-            return Err(DialError::Ssh(stderr.clone()));
+    if let Some(failed) = &slot.failed {
+        if failed.answers(asked, batch) {
+            return Err(failed.error());
         }
     }
     slot.failed = None;
-    match dial(host, route, batch, binary, progress).await {
+    let dialed = {
+        let mut abandoned = Abandoned {
+            slot: &mut slot,
+            batch,
+            armed: true,
+        };
+        let dialed = dial(host, route, batch, binary, progress).await;
+        abandoned.armed = false;
+        dialed
+    };
+    match dialed {
         Ok(conn) => {
             let conn = Arc::new(conn);
             tokio::spawn(close_when_idle(Arc::downgrade(&conn), host.to_string()));
             slot.conn = Some(Arc::clone(&conn));
             Ok(conn)
         }
-        Err(DialError::Ssh(stderr)) => {
-            slot.failed = Some((Instant::now(), stderr.clone()));
-            Err(DialError::Ssh(stderr))
+        Err(error) => {
+            slot.failed = Some(FailedDial::of(&error, batch));
+            Err(error)
         }
-        Err(other) => Err(other),
     }
 }
 
 /// Close a connection nothing has used for [`IDLE_CLOSE`]: a login node
 /// should not carry a process for a window the user closed an hour ago.
-/// "In use" is any handle beyond the registry's own: a running command, a
-/// forward, an attached job.
+/// "In use" is any handle beyond the registry's own (a running command, a
+/// forward, an attached job), and the clock starts at the last use, not at
+/// the last tick that happened to see one: a host polled with a one-second
+/// command every few minutes is in use, as it is to ControlPersist.
 async fn close_when_idle(conn: Weak<Conn>, host: String) {
     const TICK: Duration = Duration::from_secs(30);
-    let mut idle_since: Option<Instant> = None;
     loop {
         tokio::time::sleep(TICK).await;
         let Some(conn) = conn.upgrade() else {
@@ -924,11 +1013,10 @@ async fn close_when_idle(conn: Weak<Conn>, host: String) {
         }
         // The registry's handle and this one.
         if Arc::strong_count(&conn) > 2 {
-            idle_since = None;
+            conn.touch();
             continue;
         }
-        let since = *idle_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= IDLE_CLOSE {
+        if conn.idle() >= IDLE_CLOSE {
             tracing::info!("closing the idle relay connection to {host}");
             conn.close("the relay connection was idle");
             return;
@@ -940,6 +1028,20 @@ async fn close_when_idle(conn: Weak<Conn>, host: String) {
 thread_local! {
     /// Test seam: dial an in-process relay instead of running ssh.
     pub(crate) static TEST_RELAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: how this thread's in-process dials behave.
+    static TEST_DIAL: std::cell::RefCell<TestDial> = std::cell::RefCell::default();
+}
+
+/// What a test makes of its in-process dials.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct TestDial {
+    /// Each dial waits here for a permit: a sign-in the test holds open.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// What a dial that cannot prompt is refused with.
+    refuse_batch: Option<String>,
+    /// How many dials started.
+    dials: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Raise one relay connection: run the one ssh, follow the bootstrap (send
@@ -953,6 +1055,14 @@ async fn dial(
 ) -> Result<Conn, DialError> {
     #[cfg(test)]
     if TEST_RELAY.with(|t| t.get()) {
+        let plan = TEST_DIAL.with(|d| d.borrow().clone());
+        plan.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(gate) = &plan.gate {
+            gate.acquire().await.expect("an open gate").forget();
+        }
+        if let (true, Some(stderr)) = (batch, plan.refuse_batch) {
+            return Err(DialError::Ssh(stderr));
+        }
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         let (their_read, their_write) = tokio::io::split(theirs);
         tokio::spawn(crate::relay::serve(their_read, their_write));
@@ -965,6 +1075,8 @@ async fn dial(
             child: Mutex::new(None),
             stderr: StderrTail::none(),
             _hop: None,
+            last_used: Mutex::new(Instant::now()),
+            greeted: 0,
         });
     }
 
@@ -1009,20 +1121,12 @@ async fn dial(
     };
     let mut reader = BufReader::new(stdout);
 
-    /// How the bootstrap ended, before it is known whose fault it was.
-    enum Failed {
-        /// The connection ended or stalled: ssh's stderr says why.
-        Connection(String),
-        Other(anyhow::Error),
-    }
     let started = async {
-        let mut step = bounded(LOGIN_SECS, bootstrap::next_step(&mut reader))
-            .await
-            .map_err(Failed::Connection)?;
+        let mut step = bounded(LOGIN_SECS, bootstrap::next_step(&mut reader)).await?;
         if let Step::Need { os, arch } = &step {
             let path = crate::resolve_binary_for(host, os, arch, binary, home, progress)
                 .await
-                .map_err(Failed::Other)?;
+                .map_err(Unraised::Other)?;
             progress(Phase::Installing {
                 binary: path.clone(),
             });
@@ -1030,22 +1134,29 @@ async fn dial(
                 "{host} has no chimaera that can relay for this build; sending {}",
                 path.display()
             );
-            bounded(SEND_SECS, send_binary(&mut stdin, &path))
-                .await
-                .map_err(Failed::Connection)?;
-            step = bounded(START_SECS, bootstrap::next_step(&mut reader))
-                .await
-                .map_err(Failed::Connection)?;
+            if let Err(unsent) = bounded(SEND_SECS, send_binary(&mut stdin, &path)).await {
+                // The far end stopped reading. It usually said why first (a
+                // full disk, a quota): that line is the reason, not the pipe.
+                let said =
+                    tokio::time::timeout(Duration::from_secs(5), bootstrap::next_step(&mut reader));
+                return Err(match said.await {
+                    Ok(Ok(Step::Fail(why))) => {
+                        Unraised::Other(anyhow!("could not start the relay on {host}: {why}"))
+                    }
+                    _ => unsent,
+                });
+            }
+            step = bounded(START_SECS, bootstrap::next_step(&mut reader)).await?;
         }
         match step {
             Step::Ready => {}
             Step::Need { .. } => {
-                return Err(Failed::Other(anyhow!(
+                return Err(Unraised::Other(anyhow!(
                     "the relay bootstrap on {host} asked for a binary twice"
                 )))
             }
             Step::Fail(why) => {
-                return Err(Failed::Other(anyhow!(
+                return Err(Unraised::Other(anyhow!(
                     "could not start the relay on {host}: {why}"
                 )))
             }
@@ -1057,12 +1168,12 @@ async fn dial(
         .await
         {
             Ok(Ok(client)) => Ok(client),
-            Ok(Err(why)) => Err(Failed::Other(anyhow!(
+            Ok(Err(why)) => Err(Unraised::Other(anyhow!(
                 "could not start the relay on {host}: {why}"
             ))),
-            Err(_) => Err(Failed::Connection(
-                "the relay did not say hello".to_string(),
-            )),
+            Err(_) => Err(Unraised::Stalled(format!(
+                "the relay on {host} did not answer for {START_SECS}s"
+            ))),
         }
     };
     match started.await {
@@ -1075,19 +1186,34 @@ async fn dial(
             Ok(Conn {
                 client,
                 child: Mutex::new(Some(child)),
+                greeted: stderr.mark(),
                 stderr,
                 _hop: hop,
+                last_used: Mutex::new(Instant::now()),
             })
         }
-        Err(failed) => {
+        Err(unraised) => {
+            // An ssh that failed by itself exits 255 with its reason as its
+            // last line. Anything else it printed is the login's noise.
+            let ssh_failed = match &unraised {
+                Unraised::Ended(_) => {
+                    let exit = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    matches!(exit, Ok(Ok(status)) if status.code() == Some(255))
+                }
+                Unraised::Stalled(_) | Unraised::Other(_) => false,
+            };
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            match failed {
-                Failed::Connection(why) => {
+            match unraised {
+                Unraised::Other(e) => Err(DialError::Other(e)),
+                Unraised::Ended(why) | Unraised::Stalled(why) => {
                     let ssh = stderr.text().await;
-                    Err(DialError::Ssh(format!("{why}\n{}", ssh.trim())))
+                    Err(DialError::Ssh(if ssh_failed {
+                        reason_then_ssh(&why, &ssh)
+                    } else {
+                        ssh_then_reason(&ssh, &why)
+                    }))
                 }
-                Failed::Other(e) => Err(DialError::Other(e)),
             }
         }
     }
@@ -1103,14 +1229,45 @@ fn alias_conn(
     Box::pin(async move { relay_conn(host, &Route::Alias, batch).await })
 }
 
+/// How a dial ended short of a connection, before it is known whose fault
+/// it was.
+enum Unraised {
+    /// The stream ended under the bootstrap. ssh's exit status says whether
+    /// that was ssh failing.
+    Ended(String),
+    /// We stopped waiting.
+    Stalled(String),
+    Other(anyhow::Error),
+}
+
+/// A failed connection's stderr when ssh's own complaint is the reason: the
+/// callers read the last line as why (`ProbeFailure`, `last_line`).
+fn reason_then_ssh(why: &str, ssh: &str) -> String {
+    match ssh.trim() {
+        "" => why.to_string(),
+        ssh => format!("{why}\n{ssh}"),
+    }
+}
+
+/// The same when ssh did not fail by itself: what it printed is a banner
+/// or a note, kept for the parsers that search it but not as the last word.
+fn ssh_then_reason(ssh: &str, why: &str) -> String {
+    match ssh.trim() {
+        "" => why.to_string(),
+        ssh => format!("{ssh}\n{why}"),
+    }
+}
+
 /// `future` under a deadline, with a timeout reading as one more failure.
 async fn bounded<T>(
     secs: u64,
     future: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+) -> Result<T, Unraised> {
     match tokio::time::timeout(Duration::from_secs(secs), future).await {
-        Ok(result) => result,
-        Err(_) => Err(format!("the connection stalled for {secs}s")),
+        Ok(result) => result.map_err(Unraised::Ended),
+        Err(_) => Err(Unraised::Stalled(format!(
+            "the connection stalled for {secs}s"
+        ))),
     }
 }
 
@@ -1179,15 +1336,28 @@ pub(crate) async fn raise(
 /// Close every relay connection to `host` (all routes). The next call dials
 /// again. For the other transports there is nothing to close here.
 pub fn disconnect(host: &str) {
+    close_where(|alias| alias == host, "disconnected");
+}
+
+/// Close every relay connection this process holds, for a process about to
+/// exit. Its ssh children are not ended with it on every platform, and the
+/// relay on the far side lives exactly as long as its ssh: without this a
+/// quit would leave both to notice the closed pipe in their own time.
+pub fn disconnect_all() {
+    close_where(|_| true, "this chimaera is exiting");
+}
+
+fn close_where(matches: impl Fn(&str) -> bool, why: &str) {
     let slots: Vec<_> = lock(&CONNS)
         .iter()
-        .filter(|((alias, _), _)| alias == host)
+        .filter(|((alias, _), _)| matches(alias))
         .map(|(_, slot)| Arc::clone(slot))
         .collect();
     for slot in slots {
+        // A slot mid-dial is skipped: its ssh ends with the dial's future.
         if let Ok(mut slot) = slot.try_lock() {
             if let Some(conn) = slot.conn.take() {
-                conn.close("disconnected");
+                conn.close(why);
             }
         }
     }
@@ -1565,6 +1735,158 @@ mod tests {
             .unwrap();
         assert!(!clear_wedged_relay("healthy-host", &Route::Alias, 5).await);
         assert!(existing("healthy-host", &Route::Alias).is_some());
+    }
+
+    /// Hold this thread's dials at a gate, and count them.
+    fn gated_dials(refuse_batch: Option<&str>) -> TestDial {
+        relay_on();
+        let plan = TestDial {
+            gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            refuse_batch: refuse_batch.map(str::to_string),
+            dials: Arc::default(),
+        };
+        TEST_DIAL.with(|d| *d.borrow_mut() = plan.clone());
+        plan
+    }
+
+    fn ssh_stderr(result: Result<Arc<Conn>, DialError>) -> String {
+        match result {
+            Err(DialError::Ssh(stderr)) => stderr,
+            Err(DialError::Other(e)) => panic!("not an ssh failure: {e:#}"),
+            Ok(_) => panic!("the dial went through"),
+        }
+    }
+
+    #[test]
+    fn a_failed_dial_answers_only_those_who_waited_on_it_and_could_not_have_done_better() {
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let refused = FailedDial::of(&DialError::Ssh("Permission denied".into()), true);
+        let cancelled = FailedDial::of(&DialError::Ssh(ASKPASS_CANCELLED.into()), false);
+        std::thread::sleep(Duration::from_millis(5));
+        let after = Instant::now();
+        // A dial that could not prompt says nothing about one that can.
+        assert!(refused.answers(before, true));
+        assert!(!refused.answers(before, false));
+        // One that could prompt answers everybody who was waiting.
+        assert!(cancelled.answers(before, true));
+        assert!(cancelled.answers(before, false));
+        // Nobody who asks afterwards: that is a new attempt.
+        assert!(!cancelled.answers(after, false));
+        assert!(!refused.answers(after, true));
+        // Any other failure is passed on in its own words.
+        let no_binary = FailedDial::of(&DialError::Other(anyhow!("no build for this host")), false);
+        match no_binary.error() {
+            DialError::Other(e) => assert_eq!(e.to_string(), "no build for this host"),
+            DialError::Ssh(stderr) => panic!("read as ssh's failure: {stderr}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_prompt_dials_refusal_is_not_the_answer_for_a_caller_that_may_prompt() {
+        let plan = gated_dials(Some("u@host: Permission denied (password)."));
+        let host = "batch-then-ask-host";
+        // A background poll dials first and cannot prompt; a click queues
+        // behind it. On a password host only the click's dial can sign in.
+        let poll = relay_conn(host, &Route::Alias, true);
+        let click = relay_conn(host, &Route::Alias, false);
+        let gate = plan.gate.clone().unwrap();
+        let open = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.add_permits(2);
+        };
+        let (poll, click, ()) = tokio::join!(poll, click, open);
+        assert!(ssh_stderr(poll).contains("Permission denied"));
+        assert!(click.is_ok(), "the click was handed the poll's refusal");
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_sign_in_answers_its_waiters_as_cancelled_instead_of_asking_again() {
+        let plan = gated_dials(None);
+        let host = "abandoned-host";
+        let mut first = Box::pin(relay_conn(host, &Route::Alias, false));
+        let mut waiter = Box::pin(relay_conn(host, &Route::Alias, false));
+        // Both are in: the first sits in its sign-in, the second behind it.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("the gate is shut"),
+            _ = &mut waiter => panic!("the gate is shut"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        // The user cancels the connect: its future is dropped mid-dial.
+        drop(first);
+        let stderr = ssh_stderr(waiter.await);
+        assert!(
+            stderr.lines().any(|l| l.trim() == ASKPASS_CANCELLED),
+            "{stderr}"
+        );
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 1, "the waiter dialed");
+        // A later attempt is a new one.
+        plan.gate.as_ref().unwrap().add_permits(1);
+        assert!(relay_conn(host, &Route::Alias, false).await.is_ok());
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn using_a_connection_restarts_its_idle_clock() {
+        relay_on();
+        let host = "idle-clock-host";
+        let conn = relay_conn(host, &Route::Alias, false).await.ok().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(conn.idle() >= Duration::from_millis(300));
+        // A short command between two of the idle timer's looks still counts.
+        let again = relay_conn(host, &Route::Alias, false).await.ok().unwrap();
+        assert!(Arc::ptr_eq(&conn, &again));
+        assert!(
+            conn.idle() < Duration::from_millis(300),
+            "{:?}",
+            conn.idle()
+        );
+    }
+
+    #[test]
+    fn a_lost_connections_reason_is_never_the_logins_banner() {
+        // ssh failed by itself: its line is last, where the parsers read.
+        let failed = reason_then_ssh(
+            "the connection closed before the relay started",
+            "Welcome to the cluster\nssh: connect to host h port 22: Connection refused\n",
+        );
+        assert_eq!(
+            last_line(&failed),
+            "ssh: connect to host h port 22: Connection refused"
+        );
+        // It did not: what it printed is a banner, and ours is the reason.
+        let stalled = ssh_then_reason(
+            "Welcome to the cluster\nAuthorized use only\n",
+            "the connection stalled for 240s",
+        );
+        assert_eq!(last_line(&stalled), "the connection stalled for 240s");
+        assert!(stalled.contains("Authorized use only"));
+        // Nothing from ssh at all leaves no blank line to trip on.
+        assert_eq!(reason_then_ssh("gone", "  \n"), "gone");
+        assert_eq!(ssh_then_reason("", "gone"), "gone");
+    }
+
+    #[test]
+    fn a_cancelled_sign_in_is_reported_as_one_not_as_an_unreachable_host() {
+        let cancelled = dialed(
+            "h",
+            Err(DialError::Ssh(format!(
+                "Welcome\n{ASKPASS_CANCELLED}\nu@h: Permission denied (password)."
+            ))),
+        );
+        assert_eq!(cancelled.err().unwrap().to_string(), ASKPASS_CANCELLED);
+        let down = dialed(
+            "h",
+            Err(DialError::Ssh(
+                "ssh: connect to host h port 22: Connection refused".into(),
+            )),
+        );
+        assert_eq!(
+            down.err().unwrap().to_string(),
+            "could not reach h: ssh: connect to host h port 22: Connection refused"
+        );
     }
 
     /// The daemon-facing calls, unchanged for their callers: over the relay
