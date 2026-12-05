@@ -9,8 +9,10 @@
 //! not a lookalike. Closing a window removes its record (macOS convention:
 //! a deliberately closed window stays closed); quitting keeps them all.
 //!
-//! Geometry is stored in logical pixels so a restore lands correctly on
-//! monitors with different scale factors.
+//! Geometry is stored in logical pixels, which give a window its size on any
+//! monitor, but a logical position names no monitor where monitors differ in
+//! scale; Windows also stores the physical position (`physical_x`), which
+//! the restore prefers.
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -56,6 +58,26 @@ pub struct WindowRecord {
     pub width: Option<f64>,
     #[serde(default)]
     pub height: Option<f64>,
+    /// Windows: the outer position in physical pixels, beside the logical
+    /// one. A logical position names no monitor where monitors differ in
+    /// scale (tao converts it at the first scale whose monitor contains the
+    /// result), so x=1920 on a 150% secondary (logical 1280) reopened on a
+    /// 100% primary. Older builds and macOS/Linux ignore it.
+    #[serde(default)]
+    pub physical_x: Option<i32>,
+    #[serde(default)]
+    pub physical_y: Option<i32>,
+    /// The window was maximized; the frame fields stay its frame from
+    /// before, so restoring it after a relaunch gives back that size. Only
+    /// Windows records it (see `shell::track_geometry`).
+    #[serde(default)]
+    pub maximized: bool,
+    /// Windows: the work-area origin (physical pixels) of the monitor a
+    /// maximized window was on. Win+Shift+Arrow moves a maximized window to
+    /// another monitor without changing its normal frame, which still names
+    /// the old one.
+    #[serde(default)]
+    pub maximized_on: Option<(i32, i32)>,
 }
 
 impl WindowRecord {
@@ -71,6 +93,10 @@ impl WindowRecord {
             y: None,
             width: None,
             height: None,
+            physical_x: None,
+            physical_y: None,
+            maximized: false,
+            maximized_on: None,
         }
     }
 }
@@ -167,15 +193,44 @@ impl WindowRegistry {
         self.items.iter().any(|r| r.id == id && r.compute.is_some())
     }
 
-    /// Update where a window sits (logical pixels). Deferred persistence:
-    /// call `save_if_dirty` on a slow cadence.
-    pub fn set_geometry(&mut self, id: &str, x: f64, y: f64, width: f64, height: f64) {
+    /// Update where a window sits (logical pixels; `physical` is the outer
+    /// position in physical pixels, Windows only) — a frame the window has
+    /// when it is neither maximized nor minimized, so this clears
+    /// `maximized`. Deferred persistence: call `save_if_dirty` on a slow
+    /// cadence.
+    pub fn set_geometry(
+        &mut self,
+        id: &str,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        physical: Option<(i32, i32)>,
+    ) {
         if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
             record.x = Some(x);
             record.y = Some(y);
             record.width = Some(width);
             record.height = Some(height);
+            record.physical_x = physical.map(|(x, _)| x);
+            record.physical_y = physical.map(|(_, y)| y);
+            record.maximized = false;
+            record.maximized_on = None;
             self.dirty = true;
+        }
+    }
+
+    /// Mark a window maximized on the monitor whose work area starts at
+    /// `on`, keeping its last normal frame (what it returns to when
+    /// restored). Deferred persistence, as `set_geometry`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_maximized(&mut self, id: &str, on: Option<(i32, i32)>) {
+        if let Some(record) = self.items.iter_mut().find(|r| r.id == id) {
+            if !record.maximized || record.maximized_on != on {
+                record.maximized = true;
+                record.maximized_on = on;
+                self.dirty = true;
+            }
         }
     }
 
@@ -211,6 +266,124 @@ impl WindowRegistry {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("failed to rename into {}", self.path.display()))?;
         Ok(())
+    }
+}
+
+/// A screen rectangle in physical pixels: a monitor's work area (the screen
+/// minus the taskbar) or a window's outer frame. Windows only, like the fit
+/// below: macOS and the Linux window managers keep windows on screen.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ScreenRect {
+    fn overlap(&self, other: &ScreenRect) -> i64 {
+        let w = (self.x + self.width).min(other.x + other.width) - self.x.max(other.x);
+        let h = (self.y + self.height).min(other.y + other.height) - self.y.max(other.y);
+        if w <= 0 || h <= 0 {
+            0
+        } else {
+            i64::from(w) * i64::from(h)
+        }
+    }
+
+    fn contains(&self, other: &ScreenRect) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x + other.width <= self.x + self.width
+            && other.y + other.height <= self.y + self.height
+    }
+}
+
+/// Where a window's outer `frame` must go to lie wholly on one monitor's
+/// work area, or `None` when it already does (or no monitor is known).
+/// The target is the area the frame overlaps most, else the first area —
+/// the caller lists the primary monitor's first, so a frame saved on a
+/// monitor that is gone lands there. The frame shrinks to the area, never
+/// grows, and keeps as much of its position as fits. A frame across two
+/// monitors goes to the one it overlaps most.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fit_to_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<ScreenRect> {
+    if areas.iter().any(|area| area.contains(&frame)) {
+        return None;
+    }
+    target_area(frame, areas).map(|area| clamp_into(frame, area))
+}
+
+/// The second half of a fit, after the window moved where
+/// `fit_to_work_area(before, areas)` said: where it must go to lie wholly on
+/// that same area, judged by `after`, its frame as it stands after the move,
+/// or `None` when it already does.
+///
+/// `before` and the fit are in the pixels of the monitor the window was on.
+/// A move onto a monitor of another scale makes Windows rescale the window
+/// (WM_DPICHANGED), so `after` is in the new monitor's pixels and keeps the
+/// window's logical size; sizing to the fit's numbers would shrink it on a
+/// larger scale and grow it on a smaller one. So the size comes from `after`
+/// alone and is only ever reduced, to fit the area it is on now.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn settle_after_move(
+    before: ScreenRect,
+    after: ScreenRect,
+    areas: &[ScreenRect],
+) -> Option<ScreenRect> {
+    let area = target_area(before, areas)?;
+    (!area.contains(&after)).then(|| clamp_into(after, area))
+}
+
+/// Whether any of `frame` lies on one of `areas`: by the fit's own rule a
+/// frame touching an area is fitted onto it, so a saved position there is
+/// worth restoring. One on no area would put the window off every screen.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn on_a_work_area(frame: ScreenRect, areas: &[ScreenRect]) -> bool {
+    areas.iter().any(|area| area.overlap(&frame) > 0)
+}
+
+/// The area `fit_to_work_area` puts `frame` on: one that holds it whole,
+/// else the one it overlaps most, else the first.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn target_area(frame: ScreenRect, areas: &[ScreenRect]) -> Option<&ScreenRect> {
+    areas
+        .iter()
+        .find(|area| area.contains(&frame))
+        .or_else(|| {
+            areas
+                .iter()
+                .filter(|area| area.overlap(&frame) > 0)
+                .max_by_key(|area| area.overlap(&frame))
+        })
+        .or_else(|| areas.first())
+}
+
+/// `frame` shrunk to `area` where it is larger, then moved the least that
+/// puts it wholly on it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clamp_into(frame: ScreenRect, area: &ScreenRect) -> ScreenRect {
+    let width = frame.width.min(area.width);
+    let height = frame.height.min(area.height);
+    ScreenRect {
+        x: frame.x.clamp(area.x, area.x + area.width - width),
+        y: frame.y.clamp(area.y, area.y + area.height - height),
+        width,
+        height,
+    }
+}
+
+/// The work areas a restored window may land on, the primary monitor's
+/// first. A window maximized on a monitor that is still there goes back to
+/// that one alone: Win+Shift+Arrow moves a maximized window without
+/// changing its normal frame, which may still name another monitor.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn restore_areas(areas: &[ScreenRect], maximized_on: Option<(i32, i32)>) -> Vec<ScreenRect> {
+    match maximized_on.and_then(|(x, y)| areas.iter().find(|a| a.x == x && a.y == y)) {
+        Some(area) => vec![*area],
+        None => areas.to_vec(),
     }
 }
 
@@ -272,7 +445,7 @@ mod tests {
         let mut record = WindowRecord::new(Some("cluster".into()), Some("ws-1".into()));
         let id = record.id.clone();
         reg.upsert(record.clone());
-        reg.set_geometry(&id, 10.0, 20.0, 1280.0, 840.0);
+        reg.set_geometry(&id, 10.0, 20.0, 1280.0, 840.0, Some((15, 30)));
         reg.save_if_dirty();
         record.ws = Some("ws-2".into());
         reg.set_scope(&id, record.alias.clone(), record.ws.clone());
@@ -284,11 +457,213 @@ mod tests {
         assert_eq!(rows[0].alias.as_deref(), Some("cluster"));
         assert_eq!(rows[0].ws.as_deref(), Some("ws-2"));
         assert_eq!(rows[0].width, Some(1280.0));
+        assert_eq!(
+            (rows[0].physical_x, rows[0].physical_y),
+            (Some(15), Some(30))
+        );
+        assert!(!rows[0].maximized);
 
+        // Maximizing keeps the frame from before and notes the monitor; a
+        // later normal frame clears both.
         let mut loaded = loaded;
+        loaded.set_maximized(&id, Some((1920, 0)));
+        loaded.save_if_dirty();
+        let row = &WindowRegistry::load(path.clone()).list()[0];
+        assert!(row.maximized);
+        assert_eq!(row.maximized_on, Some((1920, 0)));
+        assert_eq!((row.x, row.width), (Some(10.0), Some(1280.0)));
+        assert_eq!(row.physical_x, Some(15));
+        loaded.set_geometry(&id, 30.0, 40.0, 900.0, 700.0, None);
+        loaded.save_if_dirty();
+        let row = &WindowRegistry::load(path.clone()).list()[0];
+        assert!(!row.maximized);
+        assert_eq!(row.maximized_on, None);
+        assert_eq!(row.width, Some(900.0));
+        assert_eq!(row.physical_x, None);
+
         loaded.remove(&id);
         assert!(WindowRegistry::load(path).list().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_record_from_an_older_build_loads_without_the_new_fields() {
+        let row: WindowRecord =
+            serde_json::from_str(r#"{"id":"w-1","alias":null,"ws":null,"width":800.0}"#).unwrap();
+        assert!(!row.maximized);
+        assert_eq!((row.physical_x, row.maximized_on), (None, None));
+    }
+
+    #[test]
+    fn a_window_maximized_on_another_monitor_goes_back_there() {
+        // Maximized, then moved to the right-hand monitor with
+        // Win+Shift+Right: the normal frame still sits on the primary.
+        let primary = rect(0, 0, 1920, 1040);
+        let right = rect(1920, 0, 2560, 1400);
+        let areas = restore_areas(&[primary, right], Some((1920, 0)));
+        assert_eq!(areas, vec![right]);
+        assert_eq!(
+            fit_to_work_area(rect(200, 100, 1000, 700), &areas),
+            Some(rect(1920, 100, 1000, 700))
+        );
+        // That monitor is gone: every area, and the frame stays put.
+        let areas = restore_areas(&[primary], Some((1920, 0)));
+        assert_eq!(areas, vec![primary]);
+        assert_eq!(fit_to_work_area(rect(200, 100, 1000, 700), &areas), None);
+        assert_eq!(restore_areas(&[primary, right], None), vec![primary, right]);
+    }
+
+    #[test]
+    fn a_frame_lands_on_a_monitor_left_of_or_above_the_primary() {
+        // Monitors at negative origins: one left of the primary, one above.
+        let left = rect(-2560, 0, 2560, 1400);
+        let above = rect(0, -1080, 1920, 1040);
+        let areas = [rect(0, 0, 1920, 1040), left, above];
+        assert_eq!(
+            fit_to_work_area(rect(-900, 1200, 1000, 700), &areas),
+            Some(rect(-1000, 700, 1000, 700))
+        );
+        assert_eq!(
+            fit_to_work_area(rect(100, -1200, 1000, 700), &areas),
+            Some(rect(100, -1080, 1000, 700))
+        );
+        // Taller than the monitor above: shrinks to it, top at its top.
+        assert_eq!(
+            fit_to_work_area(rect(100, -1100, 1000, 1100), &[above]),
+            Some(rect(100, -1080, 1000, 1040))
+        );
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_frame_on_screen_stays_where_it_is() {
+        let areas = [rect(0, 0, 1920, 1040)];
+        assert_eq!(fit_to_work_area(rect(100, 50, 1296, 879), &areas), None);
+        assert_eq!(fit_to_work_area(rect(0, 0, 1920, 1040), &areas), None);
+        assert_eq!(fit_to_work_area(rect(0, 0, 100, 100), &[]), None);
+    }
+
+    #[test]
+    fn a_first_window_taller_than_a_small_screen_shrinks_to_its_work_area() {
+        // 1366x768 with a 40 px taskbar; the default 1280x840 window plus
+        // its frame, at the system's default position.
+        let areas = [rect(0, 0, 1366, 728)];
+        assert_eq!(
+            fit_to_work_area(rect(26, 26, 1296, 919), &areas),
+            Some(rect(26, 0, 1296, 728))
+        );
+    }
+
+    #[test]
+    fn a_frame_hanging_off_an_edge_moves_back_on() {
+        let areas = [rect(0, 0, 1920, 1040)];
+        assert_eq!(
+            fit_to_work_area(rect(1500, 600, 800, 600), &areas),
+            Some(rect(1120, 440, 800, 600))
+        );
+        assert_eq!(
+            fit_to_work_area(rect(-8, -8, 1936, 1056), &areas),
+            Some(rect(0, 0, 1920, 1040))
+        );
+    }
+
+    #[test]
+    fn a_frame_from_a_monitor_that_is_gone_lands_on_the_first_area() {
+        // Primary first; the frame sat on a third monitor right of both.
+        let areas = [rect(0, 0, 1920, 1040), rect(-1280, 0, 1280, 984)];
+        assert_eq!(
+            fit_to_work_area(rect(4000, 200, 1000, 700), &areas),
+            Some(rect(920, 200, 1000, 700))
+        );
+    }
+
+    #[test]
+    fn a_frame_across_two_monitors_goes_to_the_one_it_overlaps_most() {
+        let areas = [rect(0, 0, 1920, 1040), rect(1920, 0, 2560, 1400)];
+        assert_eq!(
+            fit_to_work_area(rect(1800, 100, 1000, 800), &areas),
+            Some(rect(1920, 100, 1000, 800))
+        );
+    }
+
+    #[test]
+    fn a_window_moved_onto_a_larger_scale_keeps_the_size_windows_gave_it() {
+        // Normal frame 1000x700 on a 100% primary, maximized on a 150%
+        // right-hand 4K monitor: the fit moves it there in the primary's
+        // pixels, and Windows rescales it to 1500x1050 on arrival.
+        let right = rect(1920, 0, 3840, 2100);
+        let areas = restore_areas(&[rect(0, 0, 1920, 1040), right], Some((1920, 0)));
+        let before = rect(200, 100, 1000, 700);
+        let fit = fit_to_work_area(before, &areas).unwrap();
+        assert_eq!(fit, rect(1920, 100, 1000, 700));
+        let after = rect(1920, 100, 1500, 1050);
+        assert_eq!(
+            settle_after_move(before, after, &areas),
+            None,
+            "not back to 1000 px"
+        );
+        // Rescaled past that monitor's edge: moved back on, and shrunk
+        // only as far as that monitor's own work area.
+        let small_right = rect(1920, 0, 1920, 1040);
+        let before = rect(200, 100, 1500, 900);
+        let after = rect(1920, 100, 2250, 1350);
+        assert_eq!(
+            settle_after_move(before, after, &[small_right]),
+            Some(small_right)
+        );
+    }
+
+    #[test]
+    fn a_window_moved_onto_a_smaller_scale_never_grows_back() {
+        // Saved 1500x1050 on a 150% monitor that is gone; it lands on the
+        // 100% primary and Windows rescales it to 1000x700.
+        let primary = rect(0, 0, 1920, 1040);
+        let areas = [primary, rect(-3840, 0, 3840, 2100)];
+        let before = rect(6000, 200, 1500, 1050);
+        let fit = fit_to_work_area(before, &areas).unwrap();
+        assert_eq!(fit, rect(420, 0, 1500, 1040));
+        let after = rect(420, 0, 1000, 693);
+        assert_eq!(
+            settle_after_move(before, after, &areas),
+            None,
+            "stays 1000 px"
+        );
+        // Same scale: the move alone fitted it.
+        assert_eq!(settle_after_move(before, fit, &areas), None);
+    }
+
+    #[test]
+    fn a_saved_position_counts_only_on_a_present_work_area() {
+        let areas = [rect(0, 0, 1920, 1040), rect(-2560, 0, 2560, 1400)];
+        assert!(on_a_work_area(rect(100, 100, 1000, 700), &areas));
+        assert!(on_a_work_area(rect(-2000, 900, 1000, 700), &areas));
+        assert!(
+            on_a_work_area(rect(1900, 1000, 1000, 700), &areas),
+            "a corner on"
+        );
+        assert!(!on_a_work_area(rect(-30000, 100, 1000, 700), &areas));
+        assert!(
+            !on_a_work_area(rect(1920, 0, 1000, 700), &areas),
+            "edge to edge"
+        );
+        assert!(!on_a_work_area(rect(100, 100, 1000, 700), &[]));
+    }
+
+    #[test]
+    fn a_frame_from_a_larger_monitor_shrinks_to_the_smaller_one() {
+        let areas = [rect(0, 0, 1280, 760)];
+        assert_eq!(
+            fit_to_work_area(rect(200, 100, 2400, 1300), &areas),
+            Some(rect(0, 0, 1280, 760))
+        );
     }
 }
