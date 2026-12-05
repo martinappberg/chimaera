@@ -308,6 +308,22 @@ instead of listing them in your text, and carry on with what does not \
 depend on them; send the list without one once it is answered or no longer \
 applies.";
 
+/// When a chat proposes a thread by itself (`suggest_thread`, offered with
+/// this sentence). Here and not only in the tool's description: Claude Code
+/// loads a description for the tool it already chose, and across eight
+/// ordinary tasks on Sonnet (2026-12-05) no agent proposed a thread without
+/// it. The bar is the maintainer's: work "sufficiently different from the
+/// current work" and substantial ("if the task is huge"); never what the
+/// user asks for after a turn ("it shouldnt just suggest to do that in a new
+/// thread"), never a small one ("should be a subagent first and foremost"),
+/// and a problem merely noticed is mentioned. Each clause answers a card an
+/// earlier wording drew; the measurements are in docs/features/agents.md.
+const THREADS_INSTRUCTIONS: &str = "\n\n\
+Threads: a side task nobody asked for now that is substantial work of its \
+own, apart from the task at hand, you propose with the suggest_thread TOOL \
+(chimaera MCP server). A small one you do yourself or give a subagent; a \
+problem you merely notice, you mention. What the user asks for, you do here.";
+
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
 This session is the workspace's Mastermind: the one agent the user \
@@ -435,6 +451,7 @@ pub(crate) async fn mcp(
             kind,
             chat,
             open_items,
+            chat && threads_enabled(&state),
             comms_on,
             mastermind,
             mastermind_here,
@@ -514,6 +531,7 @@ fn initialize_result(
     kind: Option<crate::agents::AgentKind>,
     chat: bool,
     open_items: bool,
+    suggest_thread: bool,
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
@@ -556,6 +574,13 @@ fn initialize_result(
             OPEN_ITEMS_INSTRUCTIONS.trim_start()
         } else {
             OPEN_ITEMS_INSTRUCTIONS
+        });
+    }
+    if suggest_thread {
+        top.push_str(if top.is_empty() {
+            THREADS_INSTRUCTIONS.trim_start()
+        } else {
+            THREADS_INSTRUCTIONS
         });
     }
     if !top.is_empty() {
@@ -3766,6 +3791,7 @@ mod tests {
                     Some(kind),
                     chat,
                     chat,
+                    chat,
                     false,
                     false,
                     false,
@@ -3781,6 +3807,7 @@ mod tests {
             &json!({}),
             "test-agent",
             Some(AgentKind::Antigravity),
+            true,
             true,
             true,
             false,
@@ -3831,6 +3858,7 @@ mod tests {
                     Some(kind),
                     chat,
                     chat,
+                    chat,
                     true,
                     false,
                     false,
@@ -3850,6 +3878,9 @@ mod tests {
                     let after = after
                         .strip_prefix(OPEN_ITEMS_INSTRUCTIONS)
                         .expect("the open-items sentence follows the plan");
+                    let after = after
+                        .strip_prefix(THREADS_INSTRUCTIONS)
+                        .expect("the threads sentence follows it");
                     assert!(after.starts_with(&format!("\n\n{INSTRUCTIONS}")));
                     // The whole paragraph and the whole plan are inside
                     // what Claude Code keeps.
@@ -3878,6 +3909,7 @@ mod tests {
                     &json!({}),
                     "a",
                     Some(kind),
+                    true,
                     true,
                     true,
                     true,
@@ -3935,6 +3967,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    true,
                     plugins,
                     None,
                 );
@@ -3952,6 +3985,7 @@ mod tests {
             "a",
             Some(KINDS[0]),
             true,
+            false,
             false,
             false,
             false,
@@ -3975,6 +4009,7 @@ mod tests {
                 Some(kind),
                 true,
                 true,
+                true,
                 false,
                 false,
                 false,
@@ -3994,6 +4029,7 @@ mod tests {
             &json!({}),
             "a",
             None,
+            false,
             false,
             false,
             false,
@@ -4045,6 +4081,7 @@ mod tests {
                         &json!({}),
                         "s-0123abcd",
                         Some(kind),
+                        chat,
                         chat,
                         chat,
                         true,
