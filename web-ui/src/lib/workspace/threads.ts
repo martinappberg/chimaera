@@ -28,6 +28,138 @@ export interface AgentGroup {
   earlier: RecentConvo[];
 }
 
+/**
+ * The rail's order: rows the user has placed (`rank`), lowest first, then
+ * the rest in the order given (the roster's: when each was started). One
+ * flat order for the workspace; heads and each head's threads are read out
+ * of it, so a row keeps its place among its siblings wherever it is nested.
+ */
+export function railOrder<T extends Pick<Session, "rank">>(rows: readonly T[]): T[] {
+  const placed = (r: T): r is T & { rank: number } => typeof r.rank === "number";
+  return [
+    ...rows.filter(placed).sort((a, b) => a.rank - b.rank),
+    ...rows.filter((r) => !placed(r)),
+  ];
+}
+
+/** Where a dragged row is dropped. `parent` is the session it goes under
+ *  (null: a row of its own); `before` the session it is placed just above
+ *  among its new siblings (null: after the last of them). */
+export interface RailMove {
+  parent: string | null;
+  before: string | null;
+}
+
+/**
+ * The roster after `id` is moved (the daemon's `agents::move_session` does
+ * the same, so the rail can show the move before the daemon answers): `id`
+ * gets its new parent and is placed just above `before` in the one flat
+ * order, and every row is numbered again. Null when the move is refused:
+ * an unknown row, or one dropped under itself or its own thread.
+ */
+export function moveInRail(roster: readonly Session[], id: string, move: RailMove): Session[] | null {
+  const moved = roster.find((s) => s.id === id);
+  if (moved === undefined) return null;
+  let parent: string | null = null;
+  if (move.parent !== null) {
+    const target = roster.find((s) => s.id === move.parent);
+    if (target === undefined || target.id === id) return null;
+    // One level: dropped on a thread, it goes under that thread's parent,
+    // while that parent is a running row.
+    const above = typeof target.parent === "string" ? roster.find((s) => originOf(s) === target.parent) : undefined;
+    parent = above !== undefined ? originOf(above) : originOf(target);
+    if (parent === originOf(moved)) return null;
+  }
+  const order = railOrder(roster).filter((s) => s.id !== id);
+  const at = move.before === null ? -1 : order.findIndex((s) => s.id === move.before);
+  const placed = { ...moved, parent };
+  if (at < 0) order.push(placed);
+  else order.splice(at, 0, placed);
+  const rank = new Map(order.map((s, n) => [s.id, n]));
+  return roster.map((s) => ({ ...(s.id === id ? placed : s), rank: rank.get(s.id) ?? null }));
+}
+
+/** A drawn rail row's box, in viewport pixels. */
+export interface RailRowBox {
+  id: string;
+  top: number;
+  bottom: number;
+  left: number;
+}
+
+/** A place in the rail under the pointer, and what to light for it: a row
+ *  (`into`) or a line at a row's edge (`out`: at its bottom, one step out). */
+export interface RailSpot extends RailMove {
+  mark: { kind: "into" | "top" | "bottom" | "out"; id: string };
+}
+
+/** How far past the list's ends a drop still counts, in pixels. */
+const RAIL_SLACK = 20;
+/** Left of a last thread's row by more than this, the drop leaves the group. */
+const OUTDENT_PX = 10;
+
+/**
+ * Where the agent `dragId` would go if dropped at (`x`, `y`) over the rail's
+ * agent rows (`boxes`, in drawn order). A head's middle nests under it; its
+ * edges, and a thread's halves, place a line. Under an open head the line
+ * is its first thread; under a group's last thread it stays in the group
+ * unless the pointer is out by the rail's edge. Null where a drop means
+ * nothing: off the list, on the row itself, or under the row's own threads.
+ */
+export function railSpotAt(
+  groups: readonly AgentGroup[],
+  isFolded: (group: AgentGroup) => boolean,
+  boxes: readonly RailRowBox[],
+  dragId: string,
+  x: number,
+  y: number,
+): RailSpot | null {
+  const first = boxes[0];
+  const last = boxes[boxes.length - 1];
+  if (first === undefined || last === undefined) return null;
+  if (y < first.top - RAIL_SLACK || y > last.bottom + RAIL_SLACK) return null;
+  // A gap between rows belongs to the row below it.
+  const box = boxes.find((b) => y < b.bottom) ?? last;
+  const part = Math.min(1, Math.max(0, (y - box.top) / Math.max(1, box.bottom - box.top)));
+  const heads = groups.map((g) => g.head);
+  // The sibling a drop at `from` lands above: never the dragged row itself.
+  const above = (list: readonly Session[], from: number): string | null =>
+    list.slice(from).find((s) => s.id !== dragId)?.id ?? null;
+
+  const at = groups.findIndex((g) => g.head.id === box.id);
+  const group = at >= 0 ? groups[at] : groups.find((g) => g.threads.some((t) => t.id === box.id));
+  if (group === undefined) return null;
+  const own = group.head.id === dragId;
+  if (at >= 0) {
+    const open = !isFolded(group) && group.threads.length > 0;
+    if (part < 0.3) return { parent: null, before: above(heads, at), mark: { kind: "top", id: box.id } };
+    if (part > 0.7) {
+      const top = group.threads[0];
+      if (open && top !== undefined) {
+        if (own) return null;
+        return { parent: group.head.id, before: above(group.threads, 0), mark: { kind: "top", id: top.id } };
+      }
+      return { parent: null, before: above(heads, at + 1), mark: { kind: "bottom", id: box.id } };
+    }
+    if (own) return null;
+    return { parent: group.head.id, before: null, mark: { kind: "into", id: box.id } };
+  }
+  if (own) return null;
+  const index = group.threads.findIndex((t) => t.id === box.id);
+  if (part < 0.5) {
+    return { parent: group.head.id, before: above(group.threads, index), mark: { kind: "top", id: box.id } };
+  }
+  if (index === group.threads.length - 1 && x < box.left - OUTDENT_PX) {
+    const after = groups.indexOf(group) + 1;
+    return { parent: null, before: above(heads, after), mark: { kind: "out", id: box.id } };
+  }
+  return {
+    parent: group.head.id,
+    before: above(group.threads, index + 1),
+    mark: { kind: "bottom", id: box.id },
+  };
+}
+
 /** How far a parent chain is followed before giving up (a cycle guard: the
  *  daemon keeps chains one deep). */
 const MAX_DEPTH = 4;
@@ -36,11 +168,13 @@ const MAX_DEPTH = 4;
  * Group the workspace's live agents (in roster order) under their heads, and
  * hang each head's ended threads on it. Every live agent appears exactly
  * once: as a head, or as a thread of the head its parent chain ends at.
+ * Heads, and the threads of each, are in `railOrder`.
  */
 export function groupAgents(
-  agents: readonly Session[],
+  roster: readonly Session[],
   recents: readonly RecentConvo[],
 ): AgentGroup[] {
+  const agents = railOrder(roster);
   const byOrigin = new Map<string, Session>();
   for (const s of agents) {
     const origin = originOf(s);

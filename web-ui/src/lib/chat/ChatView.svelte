@@ -3426,8 +3426,8 @@
           <div class="bubble-row">
             <button
               class="message-action fork-btn"
-              title="fork from this message into a new session (source keeps running)"
-              aria-label="fork conversation from this message"
+              title="fork into a new thread from here (this conversation keeps running)"
+              aria-label="fork into a new thread from this message"
               onclick={() => askFork(block, item.index)}
             >
               ⑂

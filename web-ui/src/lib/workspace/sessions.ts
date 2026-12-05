@@ -216,6 +216,12 @@ export interface Session {
    */
   parent?: string | null;
   /**
+   * The row's place in the rail once the user has moved rows there (lower is
+   * higher up); null or absent until then, and such rows follow the placed
+   * ones in the order they were started (`threads.ts` `railOrder`).
+   */
+  rank?: number | null;
+  /**
    * The Chimaera-managed worktree folder this session was started in (under
    * ~/.chimaera/worktrees), else null; absent on old daemons.
    */
@@ -627,6 +633,14 @@ export interface AgentSpawn {
    *  nests it under that session and, with no folder of its own, starts it
    *  where the parent works. */
   parent?: string;
+  /** Start on this model (the agent's own id for it). Omitted: a thread of
+   *  the same agent takes its parent's, anything else the agent's default. */
+  model?: string;
+  /** The first message, sent as the user's once the chat is up. Chats only. */
+  prompt?: string;
+  /** With `parent` and `prompt`: the id of the parent's thread suggestion
+   *  this start answers, so its card shows the thread instead of Start. */
+  suggestion?: string;
 }
 
 /**
@@ -709,6 +723,9 @@ export async function createSession(
     if (spawn.resume !== undefined) extras.resume = spawn.resume;
     if (spawn.titleHint !== undefined && spawn.titleHint !== "") extras.title_hint = spawn.titleHint;
     if (spawn.parent !== undefined) extras.parent = spawn.parent;
+    if (spawn.model !== undefined && spawn.model !== "") extras.model = spawn.model;
+    if (spawn.prompt !== undefined && spawn.prompt !== "") extras.prompt = spawn.prompt;
+    if (spawn.suggestion !== undefined) extras.suggestion = spawn.suggestion;
     if (spawn.worktree === true && spawn.resume === undefined && (spawn.cwd ?? "") === "") {
       extras.worktree = true;
     }
@@ -828,6 +845,35 @@ export async function forkSession(
         before_user_id: beforeUserId,
         theme: resolvedTheme(),
       }),
+    }),
+  );
+}
+
+/** Hand `text` (a reply of the thread `id`) to the agent it is a thread of,
+ *  as a message from it. Rejects with the daemon's reason when that agent is
+ *  not running or cannot be reached. */
+export async function sendToParent(id: string, text: string): Promise<void> {
+  await json<void>(
+    await api(`/sessions/${id}/to-parent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }),
+  );
+}
+
+/** Place an agent's rail row: under the session `parent` (null: a row of its
+ *  own), just above the session `before` among the workspace's agents (null:
+ *  after the last). The daemon numbers every row again (`rank`). */
+export async function moveSession(
+  id: string,
+  move: { parent: string | null; before: string | null },
+): Promise<void> {
+  await json<void>(
+    await api(`/sessions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ move }),
     }),
   );
 }

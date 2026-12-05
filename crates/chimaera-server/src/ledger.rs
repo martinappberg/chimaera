@@ -1700,6 +1700,7 @@ mod tests {
         chat.agent.as_mut().unwrap().lineage = crate::agent_state::Lineage {
             origin: Some("s-first".into()),
             parent: Some("s-1".into()),
+            rank: Some(3),
         };
         chat.agent.as_mut().unwrap().carryover = Some(chimaera_agent::Carryover {
             remote_control: true,

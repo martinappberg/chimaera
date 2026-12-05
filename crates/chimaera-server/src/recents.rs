@@ -361,6 +361,7 @@ impl RecentsStore {
             .map(|e| crate::agent_state::Lineage {
                 origin: e.origin.clone(),
                 parent: e.parent.clone(),
+                rank: None,
             })
     }
 

@@ -5,7 +5,15 @@
   import { agentCatalog } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
   import { RecentsRail } from "./lib/workspace/recents.svelte";
-  import { flatOrder, foldMark, groupAgents, originOf, type AgentGroup } from "./lib/workspace/threads";
+  import {
+    flatOrder,
+    foldMark,
+    groupAgents,
+    moveInRail,
+    originOf,
+    railSpotAt,
+    type AgentGroup,
+  } from "./lib/workspace/threads";
   import { ThreadFolds } from "./lib/workspace/threads.svelte";
   import { KeptWorktreeNotice } from "./lib/workspace/worktreeNotice.svelte";
   import { needsAppend, SessionRoster } from "./lib/workspace/sessionRoster";
@@ -44,6 +52,7 @@
     listSessions,
     listWorkspaces,
     renameSession,
+    moveSession,
     setNewInWorktree,
     wantsWorktree,
     worktreeInUse,
@@ -668,6 +677,8 @@
     linkTargetsFor: (tab, linkIntent) => linkTargetsFor(tab, linkIntent),
     linkSessionsFor: (tab, linkIntent) => linkSessionsFor(tab, linkIntent),
     linkBrowser: (tabId, agentId) => linkBrowserTo(tabId, agentId),
+    railTargetAt: (tab, x, y) => railTargetAt(tab, x, y),
+    railDrop: (sessionId, spot) => railDrop(sessionId, spot),
     referenceFileDrop: (paneId, path, kind) => referenceFileDrop(paneId, path, kind),
     referenceCommitDrop: (paneId, tab) => referenceCommitDrop(paneId, tab),
     agentRefTargetsFor: (tab) => agentRefTargetsFor(tab),
@@ -3919,16 +3930,85 @@
     void spawnSession("agent", spawn);
   }
 
+  /** What the rail lights for the drag over it (a rail spot's `mark`). */
+  const railMark = $derived(dropSpot?.kind === "rail" ? dropSpot.mark : null);
+
+  /** The rail's agent list (`nav.sessions`), for a drag's hit test. */
+  let railNav: HTMLElement | undefined = $state();
+
+  /** Where a dragged agent would go in the rail (`threads.ts` `railSpotAt`):
+   *  only for an agent of this workspace, and only over the agent rows. */
+  function railTargetAt(tab: Tab, x: number, y: number): DropSpot | null {
+    if (tab.surface !== "terminal" || railNav === undefined) return null;
+    const dragId = tab.sessionId;
+    if (!agentSessions.some((s) => s.id === dragId)) return null;
+    const nav = railNav.getBoundingClientRect();
+    if (x < nav.left || x > nav.right || y < nav.top || y > nav.bottom) return null;
+    const boxes = [...railNav.querySelectorAll<HTMLElement>("[data-rail-agent]")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { id: el.dataset.railAgent ?? "", top: r.top, bottom: r.bottom, left: r.left };
+    });
+    const spot = railSpotAt(agentGroups, (g) => threadFolds.isFolded(originOf(g.head)), boxes, dragId, x, y);
+    if (spot === null) return null;
+    return {
+      kind: "rail",
+      parent: spot.parent,
+      before: spot.before,
+      mark: `${spot.mark.kind}:${spot.mark.id}`,
+    };
+  }
+
+  /** Drop an agent's row at a rail spot. The rail shows the move at once
+   *  (`moveInRail` is the daemon's own rule); the daemon's next session list
+   *  is what stays, so a refused move puts the row back. */
+  function railDrop(sessionId: string, spot: Extract<DropSpot, { kind: "rail" }>): void {
+    const move = { parent: spot.parent, before: spot.before };
+    const moved = moveInRail(agentSessions, sessionId, move);
+    if (moved === null) return;
+    const byId = new Map(moved.map((s) => [s.id, s]));
+    sessions = sessions.map((s) => byId.get(s.id) ?? s);
+    if (spot.parent !== null) {
+      const head = agentGroups.find((g) => g.head.id === sessionId || g.threads.some((t) => t.id === sessionId));
+      if (head !== undefined) threadFolds.unfold(originOf(head.head));
+    }
+    moveSession(sessionId, move).catch((err) => {
+      showFlash(`Couldn't move that agent: ${err instanceof Error ? err.message : String(err)}`);
+      void listSessions().then(applySessions, () => {});
+    });
+  }
+
   /** A new thread of `parent`: a fresh conversation with the same agent, on
    *  the same surface, nested under it (under its own parent when it is a
    *  thread itself; the daemon settles that and where it runs). Its group
    *  unfolds so the new row is seen. */
-  function startThread(parent: Session): void {
+  function startThread(
+    parent: Session,
+    agent: string | null = null,
+    first: { model?: string; prompt?: string; suggestion?: string } = {},
+  ): void {
     const group = agentGroups.find(
       (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
     );
     threadFolds.unfold(originOf(group?.head ?? parent));
-    startAgent({ agent: parent.agent_kind ?? "claude", ui: parent.ui ?? "term", parent: parent.id });
+    const own = parent.agent_kind ?? "claude";
+    const info = agent === null ? undefined : launcher.agents?.find((a) => a.id === agent);
+    // Another agent's thread is a chat where the parent is one and that
+    // agent can be; a first message needs a chat.
+    const ui =
+      agent === null || agent === own
+        ? (parent.ui ?? "term")
+        : info?.chatCapable === true && (parent.ui === "chat" || first.prompt !== undefined)
+          ? "chat"
+          : "term";
+    startAgent({ agent: agent ?? own, ui, parent: parent.id, ...first });
+  }
+
+  /** The other agents a thread of `s` can be started with: installed and
+   *  current, the row's own agent left out ("New thread" is that one). */
+  function threadAgentsFor(s: Session): { id: string; name: string }[] {
+    return (launcher.agents ?? [])
+      .filter((a) => a.installed && !a.outdated && a.id !== (s.agent_kind ?? "claude"))
+      .map((a) => ({ id: a.id, name: a.name }));
   }
 
   /** Flip the workspace's "new agents start in a new worktree" choice:
@@ -4173,6 +4253,18 @@
     },
     revealWorktreeSession(sessionId, workspaceId) {
       void revealWorktreeSession(sessionId, workspaceId);
+    },
+    startThreadFrom(sessionId, first) {
+      const parent = sessions.find((s) => s.id === sessionId);
+      if (parent === undefined || parent.kind !== "agent" || !parent.alive) return;
+      const { agent, ...rest } = first;
+      startThread(parent, agent ?? null, rest);
+    },
+    openByOrigin(origin) {
+      const s = sessions.find((x) => x.kind === "agent" && originOf(x) === origin);
+      if (s === undefined) return false;
+      openSess(s.id);
+      return true;
     },
     adjustFont(paneId, delta) {
       adjustFont(paneId, delta);
@@ -4716,7 +4808,7 @@
         </button>
       </div>
 
-      <nav class="sessions sidebar-scrollbar">
+      <nav class="sessions sidebar-scrollbar" bind:this={railNav}>
         {#snippet sessionRow(s: Session, group: AgentGroup | null = null, thread: boolean = false)}
           {@const folds = group !== null && group.threads.length + group.earlier.length > 0}
           {@const folded = folds && threadFolds.isFolded(originOf(s))}
@@ -4752,6 +4844,11 @@
                 (folded && group !== null && group.threads.some((t) => t.id === focusedSessionId))}
               class:unread={railRename.target !== s.id && isUnread(s.id)}
               class:link-target={dropSpot?.kind === "linkrow" && dropSpot.sessionId === s.id}
+              class:drop-into={railMark === `into:${s.id}`}
+              class:drop-top={railMark === `top:${s.id}`}
+              class:drop-bottom={railMark === `bottom:${s.id}` || railMark === `out:${s.id}`}
+              class:drop-out={railMark === `out:${s.id}`}
+              data-rail-agent={s.kind === "agent" ? s.id : null}
               style:--hue={s.kind === "agent" ? agentHue(s.id) : null}
               use:linkRow={s}
               role="button"
@@ -4761,7 +4858,7 @@
                 // the rename input stay plain interactive targets.
                 if (
                   e.target instanceof Element &&
-                  e.target.closest(".close, .rename-input, .thread-fold, .row-add")
+                  e.target.closest(".close, .rename-input, .thread-fold")
                 )
                   return;
                 onRailRowDown(e, s.id);
@@ -4780,12 +4877,28 @@
                 const wt = s.kind === "agent" ? (s.managed_worktree ?? null) : null;
                 contextMenu.openAt(e, [
                   ...(s.kind === "agent" && s.alive
-                    ? [{ label: "New thread", onSelect: () => startThread(s) }]
+                    ? [
+                        { label: "New thread", onSelect: () => startThread(s) },
+                        ...threadAgentsFor(s).map((a) => ({
+                          label: `New thread with ${a.name}`,
+                          onSelect: () => startThread(s, a.id),
+                        })),
+                        "separator" as const,
+                      ]
+                    : []),
+                  ...(folds
+                    ? [
+                        {
+                          label: folded ? "Show threads" : "Hide threads",
+                          onSelect: () => threadFolds.toggle(originOf(s)),
+                        },
+                      ]
                     : []),
                   { label: "Rename…", onSelect: () => startRename(s) },
                   ...(wt !== null
                     ? [{ label: "Open worktree in new window", onSelect: () => void keptWorktree.openWindow(wt) }]
                     : []),
+                  { label: "Kill session", onSelect: () => requestKill(s) },
                 ]);
               }}
             >
@@ -4832,7 +4945,9 @@
                     {/if}
                   </span>
                   {#if s.kind === "agent" && s.git && s.git.worktree !== s.git.repo}
-                    <span class="wt-mark"><BranchChip git={s.git} /></span>
+                    <!-- In a worktree: the glyph alone, its branch and folder
+                         on hover (the row's menu opens it in a window). -->
+                    <span class="wt-mark"><BranchChip git={s.git} iconOnly /></span>
                   {/if}
                   {#if scheduledWake(s) !== null}
                     {@const wake = scheduledWake(s)}
@@ -4846,31 +4961,24 @@
                      the readable half). Yields to the close button on hover. -->
                 <span class="unread-dot" aria-hidden="true"></span>
               {/if}
-              {#if s.kind === "agent" && !thread && s.alive}
+              {#if !(folds && group !== null)}
+                <!-- One control at a row's edge: this, or the fold on a row
+                     with threads (whose kill is in its context menu). -->
                 <button
-                  class="row-add"
-                  aria-label="new thread"
-                  title="new thread — a fresh conversation under this one"
+                  class="close"
+                  aria-label="kill session"
+                  title="kill session"
                   onclick={(e) => {
                     e.stopPropagation();
-                    startThread(s);
-                  }}>+</button
+                    requestKill(s);
+                  }}>&times;</button
                 >
               {/if}
-              <button
-                class="close"
-                aria-label="kill session"
-                title="kill session"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  requestKill(s);
-                }}>&times;</button
-              >
               {#if folds && group !== null}
                 {@const mark = folded ? foldMark(group.threads, isUnread) : null}
-                <!-- The row's last thing, so it stays put while the hover
-                     actions come and go beside it. Open, it is a faint
-                     chevron (the rows below say the rest). Folded, it counts
+                <!-- The row's one control, where other rows have their
+                     close button. Open, it is a faint chevron (the rows below
+                     say the rest). Folded, it counts
                      the running threads and carries their loudest state:
                      amber for one waiting on an approval, accent for one
                      with output not looked at yet. -->
@@ -5052,6 +5160,13 @@
                     threadFolds.toggleEarlier(origin);
                     if (e.detail > 0) e.currentTarget.blur();
                   }}
+                  oncontextmenu={(e) =>
+                    contextMenu.openAt(
+                      e,
+                      g.earlier.length > 1
+                        ? [{ label: "Archive all", onSelect: () => void recentsRail.archiveRows(g.earlier) }]
+                        : [],
+                    )}
                 >
                   <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
                     <path
@@ -5267,9 +5382,10 @@
               </span>
             </div>
             <div class="recents-list sidebar-scrollbar" class:expanded={recentsRail.expanded} bind:this={recentsRail.listEl}>
-              {#each recentsRail.expanded ? recentsRail.top : recentsRail.top.slice(0, recentsRail.fit) as r (r.key)}
+              {#each recentsRail.drawn as { r, nested } (r.key)}
                 <button
                   class="recent-row"
+                  class:nested
                   title={recentsRail.tooltip(r)}
                   onclick={() => recentsRail.open(r)}
                   oncontextmenu={(e) =>
@@ -5279,9 +5395,10 @@
                 >
                   <SessionGlyph kind="agent" agentKind={r.kind} size={11} />
                   <span class="recent-title">{r.title}</span>
-                  {#if recentsRail.under(r).length > 0}
-                    <!-- Its ended threads stay with it (the tooltip says so):
-                         reopened, they are back under it. -->
+                  {#if !recentsRail.expanded && recentsRail.under(r).length > 0}
+                    <!-- Its ended threads stay with it (the tooltip says so;
+                         the full list draws them under it): reopened, they
+                         are back under it. -->
                     <span class="recent-threads" aria-hidden="true">+{recentsRail.under(r).length}</span>
                   {/if}
                   <span class="recent-age">{relativeAge(r.lastActive)}</span>
@@ -6518,6 +6635,33 @@
     box-shadow: inset 0 0 0 1px hsl(var(--hue) 55% 55% / 0.6);
   }
 
+  /* An agent dragged over the rail: the row it would become a thread of, or
+     a line where it would land (`out`: one step out of the group). */
+  .row.drop-into {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .row.drop-top::after,
+  .row.drop-bottom::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+  .row.drop-top::after {
+    top: -2px;
+  }
+  .row.drop-bottom::after {
+    bottom: -2px;
+  }
+  .row.drop-out::after {
+    left: -12px;
+  }
+
   .labels {
     flex: 1;
     min-width: 0;
@@ -6551,11 +6695,10 @@
     font-family: var(--name-font);
     font-size: var(--text-md);
   }
-  /* A branch shares the name's line without taking its full width. */
+  /* A worktree's mark: the branch glyph after the name. */
   .wt-mark {
     display: flex;
-    min-width: 0;
-    max-width: 45%;
+    flex: none;
     opacity: 0.85;
     font-size: var(--text-xs);
   }
@@ -6708,32 +6851,6 @@
     font-weight: 600;
   }
 
-  /* "New thread": shown with the close button, beside the fold. */
-  .row-add {
-    appearance: none;
-    border: none;
-    background: none;
-    flex: none;
-    margin-right: -4px;
-    padding: 0 0.1rem;
-    font: inherit;
-    font-size: var(--text-md);
-    line-height: 1;
-    color: var(--muted);
-    cursor: pointer;
-    opacity: 0;
-    transition:
-      opacity 0.12s ease,
-      color 0.12s ease;
-  }
-  .row:hover .row-add,
-  .row:focus-within .row-add {
-    opacity: 1;
-  }
-  .row-add:hover {
-    color: var(--fg);
-  }
-
   /* "3 earlier": a group's ended threads, one quiet line until opened. Its
      chevron stands where the rows' glyphs do. */
   .earlier-fold {
@@ -6758,6 +6875,25 @@
   }
   .earlier-fold:hover {
     color: var(--fg);
+  }
+
+  /* In the full Recents list an ended conversation's ended threads sit
+     under it, as a running agent's threads do. One element per row (the list
+     animates its rows), so each draws its own stretch of the hairline. */
+  .recent-row.nested {
+    position: relative;
+    margin-left: 18px;
+    width: calc(100% - 18px);
+  }
+  .recent-row.nested::before {
+    content: "";
+    position: absolute;
+    left: -5px;
+    top: -1px;
+    bottom: 0;
+    width: 1px;
+    background: var(--edge);
+    pointer-events: none;
   }
 
   /* An ended conversation's ended threads, kept with its Recents row. */

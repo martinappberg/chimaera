@@ -388,6 +388,7 @@ async fn spawn_requested(
         Some(thread) => crate::agent_state::Lineage {
             origin: remembered.origin,
             parent: thread.parent,
+            rank: None,
         },
         None => remembered,
     };
@@ -789,19 +790,53 @@ async fn spawn_chat_ui(
 
 #[derive(Deserialize)]
 pub(crate) struct RenameSession {
-    name: String,
+    /// Pin this display name.
+    name: Option<String>,
+    /// Move the agent's rail row (see [`MoveSession`]). One or the other.
+    #[serde(rename = "move")]
+    place: Option<MoveSession>,
+}
+
+/// Where a rail row is dropped: under the session `parent` (absent or null:
+/// a row of its own) and just above the session `before` among the
+/// workspace's agents (absent or null: after the last).
+#[derive(Deserialize)]
+pub(crate) struct MoveSession {
+    parent: Option<String>,
+    before: Option<String>,
 }
 
 /// PATCH /api/v1/sessions/{id} — pin a user-chosen display name. Works for
 /// EVERY session kind (shells, codex, gemini, agy — not just claude, whose
 /// own /rename happens to flow through OSC titles); the pin outranks every
-/// derived name on every surface.
+/// derived name on every surface. With `move` instead, it places an agent's
+/// rail row: under another agent or on its own, and where among the rest
+/// (`agents::move_session`).
 pub(crate) async fn rename_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<RenameSession>,
 ) -> Response {
-    let name = body.name.trim();
+    if let Some(place) = &body.place {
+        use crate::agents::MoveError;
+        return match crate::agents::move_session(
+            &state,
+            &id,
+            place.parent.as_deref().filter(|p| !p.is_empty()),
+            place.before.as_deref().filter(|b| !b.is_empty()),
+        ) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(MoveError::Unknown) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("unknown agent session {id}")})),
+            )
+                .into_response(),
+            Err(MoveError::Refused(why)) => {
+                (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response()
+            }
+        };
+    }
+    let name = body.name.as_deref().unwrap_or_default().trim();
     if name.is_empty() || name.len() > 200 {
         return (
             StatusCode::BAD_REQUEST,

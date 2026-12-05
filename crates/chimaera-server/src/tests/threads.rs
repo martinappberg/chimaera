@@ -379,3 +379,104 @@ async fn a_thread_started_from_a_thread_lands_where_the_rail_shows_it() {
     lock(&state.agents).remove("s-par");
     assert_eq!(parent_of("s-thr"), Some(Some("s-thr".into())));
 }
+
+/// Dragging a row in the rail: PATCH `move` gives it a parent (or none) and a
+/// place, every agent of the workspace is numbered again, and the ledger's
+/// record carries both across a restart.
+#[tokio::test]
+async fn a_moved_row_keeps_its_parent_and_place() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-move").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-move-bin")),
+        Some("9.9.9-fake"),
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (status, row) = start_chat(&state, &ws, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        ids.push(row["id"].as_str().unwrap().to_string());
+    }
+    let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let place = |id: &str, body: serde_json::Value| {
+        let state = state.clone();
+        let path = format!("/api/v1/sessions/{id}");
+        async move {
+            request(
+                &state,
+                Method::PATCH,
+                &path,
+                Some(serde_json::json!({"move": body})),
+            )
+            .await
+        }
+    };
+    let rows = || {
+        let state = state.clone();
+        let ws = ws.clone();
+        async move {
+            let (_, list) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+            let mut rows: Vec<(i64, String, Option<String>)> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["workspace_id"] == ws.as_str())
+                .map(|r| {
+                    (
+                        r["rank"]
+                            .as_i64()
+                            .expect("every row is numbered after a move"),
+                        r["id"].as_str().unwrap().to_string(),
+                        r["parent"].as_str().map(str::to_string),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+    };
+
+    // c above a: the order is c, a, b.
+    let (status, out) = place(&c, serde_json::json!({"before": a})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let order: Vec<String> = rows().await.into_iter().map(|r| r.1).collect();
+    assert_eq!(order, vec![c.clone(), a.clone(), b.clone()]);
+
+    // b under a; then c dropped on that thread goes under a too (one level).
+    let (status, out) = place(&b, serde_json::json!({"parent": a})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let (status, out) = place(&c, serde_json::json!({"parent": b, "before": b})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let now = rows().await;
+    assert_eq!(
+        now,
+        vec![
+            (0, a.clone(), None),
+            (1, c.clone(), Some(a.clone())),
+            (2, b.clone(), Some(a.clone())),
+        ]
+    );
+
+    // Refused: under itself, under its own thread, an unknown row.
+    let (status, _) = place(&a, serde_json::json!({"parent": a})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = place(&a, serde_json::json!({"parent": b})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = place("s-nope", serde_json::json!({"parent": a})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(rows().await, now, "a refused move changes nothing");
+
+    // Pulled out again, to the end.
+    let (status, out) = place(&c, serde_json::json!({"parent": null})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(rows().await[2], (2, c.clone(), None));
+
+    // The ledger's record keeps the parent and the place.
+    let record = lock(&state.agents).get(&b).unwrap().lineage.clone();
+    let back = agent_state::Lineage::from_json(Some(&record.to_json()));
+    assert_eq!(back, record);
+    assert_eq!(back.parent.as_deref(), Some(a.as_str()));
+    assert_eq!(back.rank, Some(1));
+}

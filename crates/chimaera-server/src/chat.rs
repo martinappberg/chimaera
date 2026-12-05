@@ -1171,6 +1171,7 @@ pub(crate) fn chat_session_json(
     // Past the literal: one more key in it overruns `json!`'s recursion limit.
     row["origin"] = crate::session_view::origin_json(&info.id, agent);
     row["parent"] = crate::session_view::parent_json(agent);
+    row["rank"] = crate::session_view::rank_json(agent);
     // And the task list at a glance and the agent's open items, for the
     // dashboard's Running and Open rows. Null (like `goal`) when there is no
     // plan, no item, or the process is gone. Set after the literal, which is

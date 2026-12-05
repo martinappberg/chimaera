@@ -58,6 +58,11 @@ export interface DragStartHost {
   linkBySession(terminalId: string, agentId: string): void;
   /** Share a browser tab with an agent (its chain dropped on the agent). */
   linkBrowser(tabId: string, agentId: string): void;
+  /** The rail spot under the pointer for this payload, when it is an agent
+   *  whose row can be moved there; null anywhere else. */
+  railTargetAt(tab: Tab, x: number, y: number): DropSpot | null;
+  /** Move the agent's rail row to `spot`. */
+  railDrop(sessionId: string, spot: Extract<DropSpot, { kind: "rail" }>): void;
   focusTerminal(sessionId: string): void;
   /** Focus the session the layout's focused pane shows, if any. */
   focusFocusedSession(): void;
@@ -100,6 +105,12 @@ export function createDragStart(host: DragStartHost): DragStart {
     }
     if (spot.kind === "linkpane" || spot.kind === "linktab" || spot.kind === "linkrow") {
       return `link to ${host.tabLabel({ surface: "terminal", sessionId: spot.sessionId })}`;
+    }
+    if (spot.kind === "rail") {
+      // A line says where; only nesting needs words.
+      return spot.mark.startsWith("into:") && spot.parent !== null
+        ? `thread of ${host.tabLabel({ surface: "terminal", sessionId: spot.parent })}`
+        : null;
     }
     return null;
   }
@@ -158,6 +169,10 @@ export function createDragStart(host: DragStartHost): DragStart {
         onDrop: (spot) => {
           if (spot.kind === "fileOp") {
             if (source !== null && spot.blocked === null) void transferInto(source, spot.dir, spot.operation);
+            return;
+          }
+          if (spot.kind === "rail") {
+            if (tab.surface === "terminal") host.railDrop(tab.sessionId, spot);
             return;
           }
           if (spot.kind === "ref") {
@@ -235,6 +250,7 @@ export function createDragStart(host: DragStartHost): DragStart {
         linkTargets,
         linkSessions,
         linkIntent,
+        railTargetAt: linkIntent ? undefined : (x, y) => host.railTargetAt(tab, x, y),
         fileTargetAt: source === null || linkIntent ? undefined : (x, y, copy) => {
           const folder = folderTargetAt(x, y);
           if (folder === null) return null;

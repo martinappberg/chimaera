@@ -93,6 +93,17 @@ export class RecentsRail {
     return this.#top;
   }
 
+  /** The list as drawn: its own rows, and in the full list each row's ended
+   *  threads right under it. The short list shows a count instead, since it
+   *  is sized by rows. */
+  get drawn(): { r: RecentConvo; nested: boolean }[] {
+    if (!this.expanded) return this.top.slice(0, this.fit).map((r) => ({ r, nested: false }));
+    return this.top.flatMap((r) => [
+      { r, nested: false },
+      ...this.under(r).map((t) => ({ r: t, nested: true })),
+    ]);
+  }
+
   /** The ended threads kept with row `r`. */
   under(r: RecentConvo): RecentConvo[] {
     return (this.#rows.under.get(r.key) ?? []).filter((t) => this.#shown.has(t.key));
@@ -207,10 +218,15 @@ export class RecentsRail {
   }
 
   async archiveAll(): Promise<void> {
-    const ws = this.#deps.activeWsId();
     // The list, with the threads kept under its rows; a running agent's
     // ended threads are not this section's.
-    const rows = this.top.flatMap((r) => [r, ...this.under(r)]);
+    await this.archiveRows(this.top.flatMap((r) => [r, ...this.under(r)]));
+  }
+
+  /** Archive several rows at once (the whole list, or a running agent's
+   *  ended threads), with one Undo for the set. */
+  async archiveRows(rows: RecentConvo[]): Promise<void> {
+    const ws = this.#deps.activeWsId();
     if (ws === null || rows.length === 0) return;
     const gone = new Set(rows.map((r) => r.key));
     this.recents = this.recents.filter((x) => !gone.has(x.key));

@@ -237,6 +237,12 @@ pub(crate) struct Lineage {
     pub(crate) origin: Option<String>,
     /// The `origin` of the conversation this one is a thread of.
     pub(crate) parent: Option<String>,
+    /// Its place in the rail once the user has moved rows there
+    /// (`agents::move_session`): lower is higher up. `None` = never placed;
+    /// such rows follow the placed ones in the order they were started. A
+    /// session's own, so it is kept by the ledger and not by Recents: a
+    /// reopened conversation is a new row at the end.
+    pub(crate) rank: Option<i64>,
 }
 
 impl Lineage {
@@ -251,6 +257,7 @@ impl Lineage {
         Lineage {
             origin: None,
             parent: Some(above.unwrap_or_else(|| parent.origin_of(parent_id).to_string())),
+            rank: None,
         }
     }
 
@@ -261,7 +268,7 @@ impl Lineage {
 
     /// The store shape (the ledger and Recents); unset reads back as unset.
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "origin": self.origin, "parent": self.parent })
+        serde_json::json!({ "origin": self.origin, "parent": self.parent, "rank": self.rank })
     }
 
     /// Tolerant read of [`Self::to_json`]: an older file has neither field.
@@ -276,6 +283,7 @@ impl Lineage {
         Lineage {
             origin: text("origin"),
             parent: text("parent"),
+            rank: value.and_then(|v| v.get("rank")).and_then(|v| v.as_i64()),
         }
     }
 }
@@ -977,6 +985,7 @@ mod tests {
         let reopened = Lineage {
             origin: Some("s-first".into()),
             parent: None,
+            rank: None,
         };
         assert_eq!(reopened.origin_of("s-second"), "s-first");
         assert_eq!(

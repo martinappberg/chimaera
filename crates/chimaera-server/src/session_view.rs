@@ -167,6 +167,7 @@ pub(crate) fn session_json(
     map.insert("display_name".to_string(), json!(display_name));
     map.insert("origin".to_string(), origin_json(&info.id, agent));
     map.insert("parent".to_string(), parent_json(agent));
+    map.insert("rank".to_string(), rank_json(agent));
     serde_json::Value::Object(map)
 }
 
@@ -187,6 +188,15 @@ pub(crate) fn parent_json(agent: Option<&crate::agents::AgentRecord>) -> serde_j
     agent
         .and_then(|a| a.lineage.parent.as_deref())
         .map_or(serde_json::Value::Null, |p| json!(p))
+}
+
+/// An agent row's `rank`: its place in the rail once the user has moved rows
+/// there (lower is higher up), else null. Rows without one follow the placed
+/// ones in the order they were started.
+pub(crate) fn rank_json(agent: Option<&crate::agents::AgentRecord>) -> serde_json::Value {
+    agent
+        .and_then(|a| a.lineage.rank)
+        .map_or(serde_json::Value::Null, |r| json!(r))
 }
 
 /// The full session list as JSON values (shared by GET /sessions and the
@@ -360,6 +370,7 @@ pub(crate) fn switching_row(
         "display_name": record.display_name(None),
         "origin": origin_json(id, Some(record)),
         "parent": parent_json(Some(record)),
+        "rank": rank_json(Some(record)),
         "ui": target,
         "chat_capable": true,
         // A switch in flight already passed the route's check.
@@ -859,6 +870,7 @@ mod tests {
         thread_reopened.lineage = crate::agent_state::Lineage {
             origin: Some("s-thread0".into()),
             parent: Some("s-claude1".into()),
+            rank: Some(2),
         };
 
         let pty = |info: &chimaera_pty::SessionInfo,

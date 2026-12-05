@@ -133,8 +133,8 @@
     {/if}
     {#if onFork !== undefined}
       <button
-        aria-label="fork conversation from this message"
-        title="fork from this message into a new session (source keeps running)"
+        aria-label="fork into a new thread from this message"
+        title="fork into a new thread from here (this conversation keeps running)"
         onclick={onFork}
       >
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">

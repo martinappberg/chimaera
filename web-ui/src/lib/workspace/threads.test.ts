@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { RecentConvo } from "./launcher";
 import type { Session } from "./sessions";
-import { flatOrder, foldMark, groupAgents, originOf, splitRecents } from "./threads";
+import {
+  flatOrder,
+  foldMark,
+  groupAgents,
+  moveInRail,
+  originOf,
+  railOrder,
+  railSpotAt,
+  splitRecents,
+} from "./threads";
 
 function agent(id: string, extra: Partial<Session> = {}): Session {
   return {
@@ -163,5 +172,96 @@ describe("foldMark", () => {
   it("ignores an approval a dead thread still claims", () => {
     const dead = agent("d", { agent_state: "needs_permission", alive: false });
     expect(foldMark([dead], unread)).toBeNull();
+  });
+});
+
+describe("the rail's order and moves", () => {
+  const ids = (rows: readonly Session[]) => rows.map((s) => s.id);
+
+  it("puts placed rows first, by rank, then the rest as given", () => {
+    const rows = [agent("a"), agent("b", { rank: 1 }), agent("c"), agent("d", { rank: 0 })];
+    expect(ids(railOrder(rows))).toEqual(["d", "b", "a", "c"]);
+    expect(ids(flatOrder(groupAgents(rows, [])))).toEqual(["d", "b", "a", "c"]);
+  });
+
+  it("moves a row above another and numbers every row again", () => {
+    const moved = moveInRail([agent("a"), agent("b"), agent("c")], "c", { parent: null, before: "a" });
+    expect(ids(railOrder(moved ?? []))).toEqual(["c", "a", "b"]);
+    expect(moved?.map((s) => s.rank)).toEqual([1, 2, 0]);
+  });
+
+  it("nests under a head, and under a thread's parent when dropped on a thread", () => {
+    const rows = [agent("a"), agent("b", { parent: "a" }), agent("c")];
+    const moved = moveInRail(rows, "c", { parent: "b", before: "b" });
+    const groups = groupAgents(moved ?? [], []);
+    expect(groups.map((g) => [g.head.id, ...g.threads.map((t) => t.id)])).toEqual([["a", "c", "b"]]);
+    const out = moveInRail(moved ?? [], "c", { parent: null, before: null });
+    expect(groupAgents(out ?? [], []).map((g) => g.head.id)).toEqual(["a", "c"]);
+  });
+
+  it("refuses a row under itself or under its own thread", () => {
+    const rows = [agent("a"), agent("b", { parent: "a" })];
+    expect(moveInRail(rows, "a", { parent: "a", before: null })).toBeNull();
+    expect(moveInRail(rows, "a", { parent: "b", before: null })).toBeNull();
+    expect(moveInRail(rows, "x", { parent: null, before: null })).toBeNull();
+  });
+
+  it("a head nested under another brings its threads beside it, and takes them back out", () => {
+    const rows = [agent("a"), agent("t", { parent: "a" }), agent("b")];
+    const nested = moveInRail(rows, "a", { parent: "b", before: null }) ?? [];
+    expect(groupAgents(nested, []).map((g) => [g.head.id, ...g.threads.map((t) => t.id).sort()])).toEqual([
+      ["b", "a", "t"],
+    ]);
+    const out = moveInRail(nested, "a", { parent: null, before: null }) ?? [];
+    expect(groupAgents(out, []).map((g) => [g.head.id, ...g.threads.map((t) => t.id)])).toEqual([["b"], ["a", "t"]]);
+  });
+});
+
+describe("railSpotAt", () => {
+  // a (open: a1, a2), b, c — rows 30px tall with a 1px gap, threads 18px in.
+  const rows = [agent("a"), agent("a1", { parent: "a" }), agent("a2", { parent: "a" }), agent("b"), agent("c")];
+  const groups = groupAgents(rows, []);
+  const box = (id: string, n: number, thread = false) => ({
+    id,
+    top: 100 + n * 31,
+    bottom: 130 + n * 31,
+    left: thread ? 26 : 8,
+  });
+  const boxes = [box("a", 0), box("a1", 1, true), box("a2", 2, true), box("b", 3), box("c", 4)];
+  const open = () => false;
+  const at = (drag: string, n: number, part: number, x = 120) =>
+    railSpotAt(groups, open, boxes, drag, x, 100 + n * 31 + part * 30);
+
+  it("a head's middle nests, its edges place a line", () => {
+    expect(at("c", 3, 0.5)).toEqual({ parent: "b", before: null, mark: { kind: "into", id: "b" } });
+    expect(at("c", 3, 0.1)).toEqual({ parent: null, before: "b", mark: { kind: "top", id: "b" } });
+    expect(at("a", 3, 0.9)).toEqual({ parent: null, before: "c", mark: { kind: "bottom", id: "b" } });
+  });
+
+  it("under an open head the line is its first thread", () => {
+    expect(at("c", 0, 0.9)).toEqual({ parent: "a", before: "a1", mark: { kind: "top", id: "a1" } });
+  });
+
+  it("a thread's halves place it among the threads; the last one's bottom leaves the group by the edge", () => {
+    expect(at("c", 1, 0.2)).toEqual({ parent: "a", before: "a1", mark: { kind: "top", id: "a1" } });
+    expect(at("c", 2, 0.8)).toEqual({ parent: "a", before: null, mark: { kind: "bottom", id: "a2" } });
+    expect(at("a1", 2, 0.8, 10)).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
+  });
+
+  it("never lands a row above itself, on itself or under its own threads", () => {
+    expect(at("b", 3, 0.1)).toEqual({ parent: null, before: "c", mark: { kind: "top", id: "b" } });
+    expect(at("b", 3, 0.5)).toBeNull();
+    expect(at("a", 1, 0.2)).toBeNull();
+    expect(at("a", 0, 0.9)).toBeNull();
+  });
+
+  it("a folded head takes a drop below it as a row of its own, and nothing counts off the list", () => {
+    expect(railSpotAt(groups, () => true, boxes, "c", 120, 100 + 0.9 * 30)).toEqual({
+      parent: null,
+      before: "b",
+      mark: { kind: "bottom", id: "a" },
+    });
+    expect(railSpotAt(groups, open, boxes, "c", 120, 40)).toBeNull();
+    expect(railSpotAt(groups, open, [], "c", 120, 110)).toBeNull();
   });
 });

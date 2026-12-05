@@ -82,6 +82,93 @@ pub(crate) fn thread_lineage(
     ))
 }
 
+/// Why [`move_session`] did not move a row.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MoveError {
+    /// No such agent session.
+    Unknown,
+    /// The move makes no sense; the reason is for the user.
+    Refused(&'static str),
+}
+
+/// Place the agent `id` in the rail: under the session `parent` (`None`: a
+/// row of its own) and just above the session `before` in the workspace's
+/// one flat order of agents (`None`: after the last). Every agent of the
+/// workspace is numbered again, so the order the user sees is the order
+/// kept. `web-ui` `threads.ts` `moveInRail` does the same ahead of the
+/// answer; change the two together.
+///
+/// One level, as at spawn: dropped on a thread it goes under that thread's
+/// parent. Its own threads keep naming it, and the rail draws them beside it
+/// under the new parent until it is pulled out again.
+pub(crate) fn move_session(
+    state: &AppState,
+    id: &str,
+    parent: Option<&str>,
+    before: Option<&str>,
+) -> Result<(), MoveError> {
+    let workspace_id = crate::lock(&state.session_workspaces)
+        .get(id)
+        .cloned()
+        .ok_or(MoveError::Unknown)?;
+    let new_parent = match parent {
+        None => None,
+        Some(pid) if pid == id => {
+            return Err(MoveError::Refused("a conversation cannot go under itself"));
+        }
+        Some(pid) => {
+            thread_lineage(state, &workspace_id, pid)
+                .ok_or(MoveError::Refused(
+                    "that agent is no longer running in this workspace",
+                ))?
+                .parent
+        }
+    };
+    // The order on the wire now: placed rows by rank, then the rest as the
+    // session list gives them (by start time).
+    let mut order: Vec<(String, Option<i64>)> = crate::session_view::sessions_json(state)
+        .iter()
+        .filter(|row| {
+            row.get("kind").and_then(|k| k.as_str()) == Some("agent")
+                && row.get("workspace_id").and_then(|w| w.as_str()) == Some(workspace_id.as_str())
+        })
+        .filter_map(|row| {
+            let sid = row.get("id")?.as_str()?.to_string();
+            Some((sid, row.get("rank").and_then(|r| r.as_i64())))
+        })
+        .collect();
+    order.sort_by_key(|(_, rank)| (rank.is_none(), rank.unwrap_or(0)));
+    order.retain(|(sid, _)| sid != id);
+    let at = before
+        .and_then(|b| order.iter().position(|(sid, _)| sid == b))
+        .unwrap_or(order.len());
+    order.insert(at, (id.to_string(), None));
+
+    let mut agents = crate::lock(&state.agents);
+    let own_origin = agents
+        .get(id)
+        .ok_or(MoveError::Unknown)?
+        .lineage
+        .origin_of(id)
+        .to_string();
+    if new_parent.as_deref() == Some(own_origin.as_str()) {
+        return Err(MoveError::Refused(
+            "a conversation cannot go under its own thread",
+        ));
+    }
+    for (n, (sid, _)) in order.iter().enumerate() {
+        if let Some(record) = agents.get_mut(sid) {
+            record.lineage.rank = Some(n as i64);
+        }
+    }
+    if let Some(record) = agents.get_mut(id) {
+        record.lineage.parent = new_parent;
+    }
+    drop(agents);
+    state.changes.notify_waiters();
+    Ok(())
+}
+
 /// Fresh per-session hook secret.
 pub(crate) fn fresh_agent_key() -> String {
     chimaera_core::generate_token()[..32].to_string()

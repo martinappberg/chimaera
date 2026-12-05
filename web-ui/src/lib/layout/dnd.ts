@@ -63,6 +63,13 @@ export type DropSpot =
    *  it — the always-present link target (the agent needn't be open in a
    *  pane). See startDrag's linkSessions. */
   | { kind: "linkrow"; sessionId: string }
+  /** A place in the rail's agent list, while an agent is dragged over it:
+   *  under the session `parent` (null: a row of its own), just above the
+   *  session `before` among its new siblings (null: after the last). `mark`
+   *  names what the rail lights (`workspace/threads.ts` `railSpotAt`):
+   *  `into:<id>` a row, or `top:<id>` / `bottom:<id>` / `out:<id>` a line at
+   *  that row's edge. Produced by DragOptions.railTargetAt, never by spotAt. */
+  | { kind: "rail"; parent: string | null; before: string | null; mark: string }
   /** The pointer left the WINDOW (past the viewport + a small hysteresis):
    *  releasing detaches the payload into its own window at the drop point.
    *  Client coords are the last in-window frame's; screen coords are the
@@ -196,6 +203,21 @@ export interface LayoutCtrl {
    * Branches view and its spawn-into-a-new-branch flow.
    */
   revealWorktreeSession(sessionId: string, workspaceId: string): void;
+  /**
+   * Start a thread of the live agent `sessionId` (a conversation under it in
+   * the rail): with another `agent` (null: its own), on `model`, with
+   * `prompt` as its first message, answering the parent's thread suggestion
+   * `suggestion`. A chat's suggestion card calls this.
+   */
+  startThreadFrom(
+    sessionId: string,
+    first: { agent?: string | null; model?: string; prompt?: string; suggestion?: string },
+  ): void;
+  /**
+   * Open the running session whose conversation has this `origin` (a session
+   * row's `origin`); false when none is running here.
+   */
+  openByOrigin(origin: string): boolean;
   /**
    * Step the pane's terminal font size (`delta` +1/-1), or reset to the
    * default (`delta` 0). Same action as the Cmd/Ctrl +/−/0 chords.
@@ -367,6 +389,9 @@ export function sameSpot(a: DropSpot | null, b: DropSpot | null): boolean {
   if (a.kind === "linktab" && b.kind === "linktab")
     return a.paneId === b.paneId && a.index === b.index;
   if (a.kind === "linkrow" && b.kind === "linkrow") return a.sessionId === b.sessionId;
+  if (a.kind === "rail" && b.kind === "rail") {
+    return a.parent === b.parent && a.before === b.before && a.mark === b.mark;
+  }
   // The OS-drop spots: dragover fires continuously, so App compares before
   // rewriting dropSpot (else every event re-derives the Finder/tree lights).
   if (a.kind === "upload" && b.kind === "upload") return a.paneId === b.paneId;
@@ -463,6 +488,9 @@ function hintFor(spot: DropSpot, opts: DragOptions): string | null {
       return "link to this agent";
     case "fileOp":
       return spot.blocked ?? `${spot.operation} into ${spot.dir}`;
+    case "rail":
+      // A line in the rail says where; nesting is worded by the caller.
+      return spot.mark.startsWith("into:") ? "make it a thread" : null;
     case "upload":
     case "uploadDir":
     case "out":
@@ -815,6 +843,10 @@ export interface DragOptions {
   /** File transfers take priority over pane geometry. A blocked fileOp is
    * still a target: releasing there must never accidentally rearrange panes. */
   fileTargetAt?: (x: number, y: number, copy: boolean) => DropSpot | null;
+  /** The rail's agent list as a target for this payload (an agent session):
+   *  over it, the drag moves the agent's row instead of a tab. Null off the
+   *  list, where pane geometry answers as usual. */
+  railTargetAt?: (x: number, y: number) => DropSpot | null;
   /** Agent panes (paneId → the agent session shown there) whose input band is
    *  a "link to agent" target for a plain shell-terminal TAB drag. */
   linkTargets?: ReadonlyMap<string, string>;
@@ -1004,6 +1036,7 @@ export function startDrag(
     const next: DropSpot | null = out
       ? { kind: "out", clientX: lastX, clientY: lastY, screenX: lastSX, screenY: lastSY }
       : opts.fileTargetAt?.(lastX, lastY, copy) ??
+        opts.railTargetAt?.(lastX, lastY) ??
         spotAt(lastX, lastY, refFor, opts.linkTargets, opts.linkSessions, opts.linkIntent === true);
     if (!sameSpot(next, spot)) {
       spot = next;
