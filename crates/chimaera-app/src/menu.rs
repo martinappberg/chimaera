@@ -206,7 +206,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
                 let windows = app.webview_windows();
                 let target = windows
                     .values()
-                    .find(|w| w.is_focused().unwrap_or(false))
+                    .find(|w| crate::shell::window_has_focus(w))
                     .or_else(|| windows.values().next());
                 match target {
                     Some(window) => {
@@ -242,7 +242,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
 fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.webview_windows()
         .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))
+        .find(crate::shell::window_has_focus)
 }
 
 /// Enable Settings for a focused daemon page, including Home, which shows it
