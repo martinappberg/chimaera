@@ -4,17 +4,26 @@
 //! protocol to a host — including inheriting the user's `~/.ssh/config`
 //! (ProxyJump, 2FA) by never reimplementing the ssh client.
 //!
-//! Every ssh/scp invocation here rides one chimaera-owned ControlMaster (see
-//! [`ssh_opts`]): the user authenticates once — password or 2FA — and every
-//! subsequent command, tunnel, and new window multiplexes that single
-//! connection with no further prompts, kept warm by `ControlPersist` so
-//! opening new things on the host stays instant. The same options set a
-//! trust-on-first-use host-key policy, so a freshly installed app can connect
-//! to a host it has never seen without a tty to confirm the key.
+//! The user authenticates to a host once — password or 2FA — and every
+//! subsequent command, file copy, tunnel and new window shares that one
+//! connection with no further prompts. Two transports do the sharing
+//! ([`transport`]): a chimaera-owned OpenSSH ControlMaster that every
+//! ssh/scp call rides (see [`ssh_opts`]; macOS and Linux by default), or one
+//! long-lived ssh running `chimaera relay` on the host, whose stdio carries
+//! every call as a stream ([`relay`]; Windows, whose OpenSSH has no
+//! ControlMaster, and any host or process that asks for it). The shared ssh
+//! options also set a trust-on-first-use host-key policy, so a freshly
+//! installed app can connect to a host it has never seen without a tty to
+//! confirm the key.
 
 pub mod cluster;
 pub mod hosts;
 pub mod relay;
+pub mod transport;
+
+pub use transport::{
+    set_host_transport, transport_kind, RemoteChild, TransportKind, TRANSPORT_ENV,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -56,7 +65,7 @@ pub const ASKPASS_CANCELLED: &str = "authentication cancelled";
 /// unaffected — it keeps `data_dir()/cm/%C`.
 fn control_path() -> String {
     // Win32-OpenSSH has no ControlMaster; there is no socket to place.
-    if !multiplexing() {
+    if cfg!(windows) {
         return "none".to_string();
     }
     let data_dir = chimaera_core::data_dir();
@@ -130,11 +139,13 @@ fn tighten_own_dir(dir: &Path, ours: &Path) -> bool {
     }
 }
 
-/// Whether ssh calls share a ControlMaster. Windows' built-in OpenSSH does not
-/// implement ControlMaster, so there every call is its own connection and the
-/// `-O` control operations have no master to address.
-const fn multiplexing() -> bool {
-    !cfg!(windows)
+/// Whether ssh calls to `host` share a ControlMaster. Over the relay the one
+/// ssh is chimaera's own connection, and with one login per call there is
+/// nothing to share; in both the `-O` control operations have no master to
+/// address. (Windows' built-in OpenSSH does not implement ControlMaster, so
+/// it never is the transport there.)
+fn multiplexing(host: &str) -> bool {
+    transport::transport_kind(host) == TransportKind::ControlMaster
 }
 
 /// The ssh/scp process builder. Windows children get no console window (the
@@ -303,7 +314,7 @@ fn control_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// tunnel keeps its local listener open for hours, so every liveness probe
 /// lies "up" and reconnect becomes a no-op.
 fn ssh_opts(host: &str) -> Vec<String> {
-    let mut opts: Vec<String> = if multiplexing() {
+    let mut opts: Vec<String> = if multiplexing(host) {
         vec![
             "-o".into(),
             "ControlMaster=auto".into(),
@@ -313,8 +324,10 @@ fn ssh_opts(host: &str) -> Vec<String> {
             "ControlPersist=10m".into(),
         ]
     } else {
-        // Explicit, so a `ControlMaster` in the user's config (which Win32
-        // OpenSSH rejects or ignores) cannot reach these calls.
+        // Explicit, so a `ControlMaster` in the user's config cannot reach
+        // these calls: Win32 OpenSSH rejects or ignores it, and the relay's
+        // one ssh must be its own connection, never a client of a master
+        // that can exit under it.
         vec![
             "-o".into(),
             "ControlMaster=no".into(),
@@ -411,10 +424,11 @@ fn stricter_than_tofu(value: Option<&str>) -> bool {
     matches!(value, Some("yes" | "true"))
 }
 
-/// An `ssh` command pre-loaded with the shared options, no host yet. For
-/// flag-heavy invocations where the destination must come last
-/// (`-O cancel -L …`, `-N -L …`); otherwise prefer [`ssh_cmd`]. Follows
-/// `host`'s current [`Route`].
+/// An `ssh` command pre-loaded with the shared options, no host yet: the
+/// destination comes after whatever flags the caller adds (`-N -L …`,
+/// `-tt`). Follows `host`'s current [`Route`]. Remote commands, copies and
+/// forwards don't build one themselves — they go through [`transport`],
+/// which picks between an ssh like this and a relay stream.
 fn ssh_base(host: &str) -> Command {
     ssh_base_via(host, &route_of(host))
 }
@@ -426,16 +440,6 @@ fn ssh_base_via(host: &str, route: &Route) -> Command {
     c.env(ASKPASS_ALIAS_ENV, host);
     c.args(route_opts(host, route));
     c.args(ssh_opts(host));
-    c
-}
-
-/// An `ssh` command pre-loaded with the shared ControlMaster options and
-/// pointed at `host`, ready for the remote command to be appended. The common
-/// shape (`ssh <opts> host <cmd>`); every plain remote command goes through
-/// here so they all share one authenticated connection.
-fn ssh_cmd(host: &str) -> Command {
-    let mut c = ssh_base(host);
-    c.arg(host);
     c
 }
 
@@ -478,7 +482,7 @@ fn scp_cmd(host: &str) -> Command {
 // the alias is routed to the daemon's node.
 
 /// Which node an ssh/scp call for a host alias lands on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Route {
     /// Wherever the alias's own ssh config sends a new connection.
     #[default]
@@ -839,7 +843,7 @@ pub struct Tunnel {
     /// alias is a login-node pool and the daemon runs on a node other than
     /// the one a new connection lands on.
     pub route: Route,
-    child: Child,
+    child: transport::ForwardChild,
 }
 
 impl Tunnel {
@@ -852,8 +856,9 @@ impl Tunnel {
         )
     }
 
-    /// Wait for the tunnel child to exit (never returns for a healthy
-    /// direct forward; returns quickly when delegated to a ControlMaster).
+    /// Wait for the forward to end (never returns for a healthy direct
+    /// forward or a relay one; returns quickly when delegated to a
+    /// ControlMaster).
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
     }
@@ -881,8 +886,9 @@ impl Tunnel {
 /// forward must cancel it by the exact spec it was opened with, on the
 /// master (the `route`) it was registered with.
 async fn cancel_master_forward(host: &str, route: &Route, spec: &str) {
-    if !multiplexing() {
-        // No master holds the forward: it dies with its own ssh child.
+    if !multiplexing(host) {
+        // No master holds the forward: it dies with its own ssh child, or
+        // with the listener the relay transport keeps in this process.
         return;
     }
     if bounded_mux_ssh(host, route, &["-O", "cancel", "-L", spec], &[], 10)
@@ -931,8 +937,14 @@ pub async fn clear_wedged_master(host: &str, session_bound_secs: u64) -> bool {
 }
 
 async fn clear_wedged_master_via(host: &str, route: &Route, session_bound_secs: u64) -> bool {
-    if !multiplexing() {
-        return false;
+    match transport::transport_kind(host) {
+        TransportKind::ControlMaster => {}
+        // The relay's own check: one ping under the same bound.
+        TransportKind::Relay => {
+            return transport::clear_wedged_relay(host, route, session_bound_secs).await
+        }
+        // One login per call: nothing outlives a call to be wedged.
+        TransportKind::Direct => return false,
     }
     match bounded_mux_ssh(host, route, &["-O", "check"], &[], 10).await {
         // No master (or ssh cannot even run): nothing to clear.
@@ -1594,6 +1606,7 @@ pub async fn connect(
         home: RemoteHome::current(),
         not_cluster: opts.not_cluster,
     };
+    raise_transport(host, &opts, &progress).await?;
     let (manifest, outdated, live_sessions) = resolve_daemon(&ops, host, &opts, &progress).await?;
     // Where `locate` left the alias: the forward must end on the daemon's
     // node, the only one whose loopback it listens on.
@@ -1639,6 +1652,47 @@ pub async fn connect(
         route,
         child,
     })
+}
+
+/// Over the relay transport, raise `host`'s connection ahead of the first
+/// command: the one place a connect can show the binary being sent to a host
+/// that has none, and send the user's `--binary` rather than a fetched one.
+/// A failed dial ends the connect the way a failed first probe does — a
+/// cancelled prompt and a refused sign-in at once, so nothing dials (and
+/// asks) a second time. Nothing to do over the other transports, whose first
+/// command raises the connection.
+async fn raise_transport(
+    host: &str,
+    opts: &ConnectOpts,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<()> {
+    if transport::transport_kind(host) != TransportKind::Relay {
+        return Ok(());
+    }
+    progress(Phase::Probing);
+    let stderr = match transport::raise(host, opts.binary.as_deref(), progress).await {
+        Ok(()) => return Ok(()),
+        Err(transport::DialError::Other(e)) => return Err(e),
+        Err(transport::DialError::Ssh(stderr)) => stderr,
+    };
+    let failure = ProbeFailure {
+        status: "255".to_string(),
+        stderr,
+    };
+    if failure.cancelled() {
+        bail!("{ASKPASS_CANCELLED}");
+    }
+    if let Some(why) = failure.fatal(host) {
+        bail!(why);
+    }
+    if route_of(host) == Route::Alias {
+        bail!("could not reach {host}: {failure}");
+    }
+    // A learned node route that gave no answer: the decision phase starts
+    // over along the alias, as it does when a probe along it fails.
+    tracing::info!("{host}: no answer along the learned route ({failure}); probing afresh");
+    set_route(host, Route::Alias);
+    Ok(())
 }
 
 /// Find `host`'s daemon under `home` and route every later ssh call for
@@ -1922,7 +1976,7 @@ async fn probe_run(host: &str, home: RemoteHome, detect: bool) -> anyhow::Result
     let cmd = sh_wrap(&script);
     // SSH_ONESHOT_SECS, not shorter: the first call to a host raises the
     // ControlMaster and may sit in an askpass password/Duo prompt.
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
     if !output.status.success() {
         return Ok(ProbeRun::Failed(ProbeFailure {
             status: output.status.to_string(),
@@ -2171,21 +2225,16 @@ pub async fn remote_sessions_count(
         "curl -fsS -m 5 --config - http://127.0.0.1:{}/api/v1/sessions",
         manifest.port
     );
-    let mut command = ssh_cmd(host);
-    command
-        .arg(cmd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().context("failed to run ssh")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let line = format!("header = \"Authorization: Bearer {}\"\n", manifest.token);
-        stdin.write_all(line.as_bytes()).await.ok();
-        // Dropping stdin sends EOF, which ends the config for curl.
-    }
-    let output = collect_child_bounded(child, SSH_ONESHOT_SECS, "ssh session count").await?;
+    // The command's stdin closes after the line, which ends the config for
+    // curl.
+    let line = format!("header = \"Authorization: Bearer {}\"\n", manifest.token);
+    let output = transport::exec(
+        host,
+        transport::ExecSpec::new(&cmd)
+            .stdin(line.as_bytes())
+            .what("ssh session count"),
+    )
+    .await?;
     if !output.status.success() {
         tracing::debug!(
             "session count on {host} unavailable: {}",
@@ -2233,7 +2282,7 @@ pub async fn stop_remote(host: &str, pid: u32) -> anyhow::Result<()> {
     // STOP_SIGNAL_FAILED_EXIT (stderr says why), NO_SLEEP_EXIT; anything
     // else is ssh's own (255 on a dropped link) = unconfirmed.
     let cmd = sh_wrap(&stop_script(pid, STOP_WAIT_TICKS));
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&cmd)).await?;
     if output.status.success() {
         return Ok(());
     }
@@ -2252,11 +2301,12 @@ pub async fn stop_remote(host: &str, pid: u32) -> anyhow::Result<()> {
     // SIGTERM was dispatched, then ssh itself ended (255: the link dropped
     // mid-wait). One non-interactive re-check: `kill -0` exits 1 once the
     // pid is gone.
-    let mut check = mux_prologue(host, &route_of(host));
-    check
-        .arg(host)
-        .arg(sh_wrap(&format!("kill -0 {pid} 2>/dev/null")));
-    match output_bounded(&mut check, 30, "ssh kill -0").await {
+    let check = sh_wrap(&format!("kill -0 {pid} 2>/dev/null"));
+    let check = transport::ExecSpec::new(&check)
+        .batch()
+        .secs(30)
+        .what("ssh kill -0");
+    match transport::exec(host, check).await {
         Ok(out) if out.status.success() => bail!(still_running_error(host, pid)),
         Ok(out) if out.status.code() == Some(1) => Ok(()),
         other => {
@@ -2310,7 +2360,7 @@ fn stop_script(pid: u32, ticks: u32) -> String {
 
 /// `uname -sm` on the host, lowercased: e.g. `("linux", "x86_64")`.
 pub async fn remote_target(host: &str) -> anyhow::Result<(String, String)> {
-    let output = output_bounded(ssh_cmd(host).arg("uname -sm"), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new("uname -sm")).await?;
     if !output.status.success() {
         bail!(
             "could not detect the OS/arch of {host}: {}",
@@ -2623,7 +2673,26 @@ async fn resolve_local_binary(
         return Ok(p.to_path_buf());
     }
     let (os, arch) = remote_target(host).await?;
-    let name = dist_name(&os, &arch);
+    resolve_binary_for(host, &os, &arch, None, home, progress).await
+}
+
+/// [`resolve_local_binary`] for a host whose target is already known (the
+/// relay's bootstrap reports it before any command can run there).
+async fn resolve_binary_for(
+    host: &str,
+    os: &str,
+    arch: &str,
+    binary: Option<&Path>,
+    home: RemoteHome,
+    progress: &impl Fn(Phase),
+) -> anyhow::Result<PathBuf> {
+    if let Some(p) = binary {
+        if !p.is_file() {
+            bail!("binary {} does not exist", p.display());
+        }
+        return Ok(p.to_path_buf());
+    }
+    let name = dist_name(os, arch);
     if home == RemoteHome::Dev {
         // A dev connect deploys YOUR build: the (possibly isolated) dist dir
         // first, then the real `~/.chimaera/dist` stash `just dist` writes to.
@@ -2654,18 +2723,16 @@ async fn resolve_local_binary(
     // piles another daemon onto the host. Testing your own build against a
     // host is what the dev connect is for; `--binary` stays as the explicit
     // override.
-    fetch_release_binary(&os, &arch, progress)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "chimaera is not installed on {host} ({os}/{arch}) and could not be \
+    fetch_release_binary(os, arch, progress).await.map_err(|e| {
+        anyhow::anyhow!(
+            "chimaera is not installed on {host} ({os}/{arch}) and could not be \
                  fetched automatically: {e}.\n\
                  Provide one with either:\n\
                  \x20 just dist                 (in the chimaera repo: builds musl \
                  binaries into ~/.chimaera/dist)\n\
                  \x20 chimaera connect {host} --binary /path/to/chimaera-built-for-{host}"
-            )
-        })
+        )
+    })
 }
 
 /// Copy `path` to `<home>/bin/chimaera` on the host, staged + renamed so an
@@ -2684,14 +2751,7 @@ async fn deploy_binary(
     });
     tracing::info!("installing {} on {host} ({})", path.display(), home.dir());
     ssh_run(host, &format!("mkdir -p {}", home.bin_dir())).await?;
-    let output = output_bounded(
-        scp_cmd(host)
-            .arg(path)
-            .arg(format!("{host}:{}", home.scp_staged_bin())),
-        600,
-        "scp",
-    )
-    .await?;
+    let output = transport::upload(host, path, home.scp_staged_bin(), 600).await?;
     if !output.status.success() {
         bail!(
             "scp to {host} failed: {}",
@@ -2702,7 +2762,7 @@ async fn deploy_binary(
         .with_context(|| format!("failed to read {}", path.display()))?
         .len();
     let install = sh_wrap(&install_staged_script(&home.bin_path(), size));
-    let output = output_bounded(ssh_cmd(host).arg(install), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(&install)).await?;
     match output.status.code() {
         Some(0) => Ok(()),
         Some(STAGED_BINARY_BROKEN_EXIT) => bail!(
@@ -2815,15 +2875,8 @@ fn installed_binary_action(installed: Option<&str>, ours: &str) -> InstalledBina
 /// `X.Y.Z`), or `None` when it is missing, not executable, or prints
 /// something unrecognizable — all "not usable, redeploy" to the caller.
 async fn remote_binary_version(host: &str, home: RemoteHome) -> anyhow::Result<Option<String>> {
-    let output = output_bounded(
-        ssh_cmd(host).arg(sh_wrap(&format!(
-            "{} --version 2>/dev/null",
-            home.bin_path()
-        ))),
-        SSH_ONESHOT_SECS,
-        "ssh",
-    )
-    .await?;
+    let version = sh_wrap(&format!("{} --version 2>/dev/null", home.bin_path()));
+    let output = transport::exec(host, transport::ExecSpec::new(&version)).await?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2856,13 +2909,13 @@ async fn start_remote(host: &str, home: RemoteHome, not_cluster: bool) -> anyhow
     // up, 1 at the deadline. The old per-exec poll shrugged off one transient
     // ssh failure; a dropped channel (255) retries the wait once.
     let wait = sh_wrap(&start_wait_script(&home.manifest_path(), START_WAIT_TICKS));
-    let mut output = output_bounded(ssh_cmd(host).arg(&wait), SSH_ONESHOT_SECS, "ssh").await?;
+    let mut output = transport::exec(host, transport::ExecSpec::new(&wait)).await?;
     if output.status.code() == Some(255) {
         tracing::warn!(
             "the start wait on {host} lost its ssh channel ({}); retrying once",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        output = output_bounded(ssh_cmd(host).arg(&wait), SSH_ONESHOT_SECS, "ssh").await?;
+        output = transport::exec(host, transport::ExecSpec::new(&wait)).await?;
     }
     if output.status.success() {
         return parse_start_wait_output(&String::from_utf8_lossy(&output.stdout)).with_context(
@@ -3008,7 +3061,7 @@ fn v6_loopback_free(port: u16) -> bool {
 /// A long-lived ssh child holding (or registering) a `-L` forward, with the
 /// tail of what it wrote to stderr.
 struct Forward {
-    child: Child,
+    child: transport::ForwardChild,
     stderr: StderrTail,
 }
 
@@ -3025,7 +3078,10 @@ fn spawn_forward(mut cmd: Command, what: &str) -> anyhow::Result<Forward> {
         .spawn()
         .map_err(|e| TunnelPhaseError(format!("failed to spawn {what}: {e}")))?;
     let stderr = StderrTail::drain(&mut child);
-    Ok(Forward { child, stderr })
+    Ok(Forward {
+        child: child.into(),
+        stderr,
+    })
 }
 
 /// How much of a forward child's stderr is kept: ssh's own complaint is one
@@ -3059,6 +3115,20 @@ impl StderrTail {
         StderrTail { buf, task }
     }
 
+    /// The tail of a forward that has no process to read stderr from.
+    fn none() -> Self {
+        StderrTail {
+            buf: Default::default(),
+            task: None,
+        }
+    }
+
+    /// What has arrived so far, without waiting.
+    fn snapshot(&self) -> String {
+        let buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     /// Everything kept so far, after giving an exited child's last write a
     /// moment to arrive.
     async fn text(&mut self) -> String {
@@ -3076,22 +3146,17 @@ impl StderrTail {
 }
 
 /// The login-host forward to the daemon's port. `BatchMode`: the probe just
-/// raised (or reused) the ControlMaster this rides, so a prompt here means
-/// the master vanished in between — and a prompt the user cancels would only
-/// be retried on a fresh port, asking again. Failing without one sends the
-/// user to Retry, which probes (and prompts) once.
-fn spawn_tunnel(host: &str, route: &Route, local: u16, remote: u16) -> anyhow::Result<Forward> {
-    let mut cmd = ssh_base_via(host, route);
-    // Exit non-zero the instant the local bind fails instead of sitting
-    // idle: a reconnect that reuses a not-quite-released port then fails
-    // in <1s (caught by wait_for_port's early-exit branch) rather than
-    // eating the full 15s timeout before the fresh-port retry.
-    cmd.args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:127.0.0.1:{remote}"))
-        .arg(host);
-    spawn_forward(cmd, "ssh tunnel")
+/// raised (or reused) the connection this rides, so a prompt here means it
+/// vanished in between — and a prompt the user cancels would only be retried
+/// on a fresh port, asking again. Failing without one sends the user to
+/// Retry, which probes (and prompts) once.
+async fn spawn_tunnel(
+    host: &str,
+    route: &Route,
+    local: u16,
+    remote: u16,
+) -> anyhow::Result<Forward> {
+    transport::forward(host, route, local, "127.0.0.1", remote, true, "ssh tunnel").await
 }
 
 /// Bring up one login-host forward and prove the intended daemon answers
@@ -3104,9 +3169,9 @@ async fn open_proven_tunnel(
     local: u16,
     remote: u16,
     token: &str,
-) -> anyhow::Result<(Child, bool)> {
+) -> anyhow::Result<(transport::ForwardChild, bool)> {
     let route = route_of(host);
-    let forward = spawn_tunnel(host, &route, local, remote)?;
+    let forward = spawn_tunnel(host, &route, local, remote).await?;
     let spec = format!("{local}:127.0.0.1:{remote}");
     prove_forward(host, &route, local, &spec, forward, token, 15, 15).await
 }
@@ -3128,7 +3193,7 @@ async fn prove_forward(
     token: &str,
     wait_secs: u64,
     prove_secs: u64,
-) -> anyhow::Result<(Child, bool)> {
+) -> anyhow::Result<(transport::ForwardChild, bool)> {
     let mux_observed = match wait_for_port(local, &mut forward.child, wait_secs).await {
         Ok(mux) => mux,
         Err(error) => {
@@ -3173,7 +3238,7 @@ async fn abandon_forward(
     host: &str,
     route: &Route,
     spec: &str,
-    mut child: Child,
+    mut child: transport::ForwardChild,
     cancel_master: bool,
 ) {
     let _ = child.start_kill();
@@ -3183,7 +3248,7 @@ async fn abandon_forward(
     }
 }
 
-fn forward_delegated(observed: bool, child: &mut Child) -> bool {
+fn forward_delegated(observed: bool, child: &mut transport::ForwardChild) -> bool {
     observed
         || child
             .try_wait()
@@ -3196,7 +3261,11 @@ fn forward_delegated(observed: bool, child: &mut Child) -> bool {
 /// Returns true if the forward was delegated to an ssh ControlMaster: the mux
 /// client registers the forward with the master and exits 0 immediately, so a
 /// zero exit here is success, not failure.
-async fn wait_for_port(port: u16, tunnel: &mut Child, secs: u64) -> anyhow::Result<bool> {
+async fn wait_for_port(
+    port: u16,
+    tunnel: &mut transport::ForwardChild,
+    secs: u64,
+) -> anyhow::Result<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     let mut mux_delegated = false;
     loop {
@@ -3246,7 +3315,7 @@ fn ssh_failure_line(stderr: &[u8], status: &std::process::ExitStatus) -> String 
 
 /// Run a remote command, failing loudly if it does not exit 0.
 async fn ssh_run(host: &str, cmd: &str) -> anyhow::Result<()> {
-    let output = output_bounded(ssh_cmd(host).arg(cmd), SSH_ONESHOT_SECS, "ssh").await?;
+    let output = transport::exec(host, transport::ExecSpec::new(cmd)).await?;
     if !output.status.success() {
         bail!(
             "ssh {host} {cmd:?} failed: {}",
@@ -3270,6 +3339,11 @@ async fn ssh_run(host: &str, cmd: &str) -> anyhow::Result<()> {
 //     the login master (`-W`), for clusters whose compute nodes the login node
 //     can't reach on a high port but that adopt ssh into the user's job.
 //   neither — "can't reach compute nodes from here"; the job keeps running.
+//
+// Over the relay transport the login connection is the relay's, and both
+// rungs ride it as `tcp` streams: Direct to `node:port`, SshAdopt's first leg
+// to the node's sshd (`transport::node_forward`). The relay process that is
+// already on the login node dials the node; nothing more is started there.
 
 /// Which rung of the node-tunnel ladder carried the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3301,7 +3375,7 @@ pub struct ComputeTunnel {
     /// The login alias's [`Route`] when the tunnel opened — which master
     /// holds `master_forward`.
     route: Route,
-    child: Child,
+    child: transport::ForwardChild,
 }
 
 impl ComputeTunnel {
@@ -3429,36 +3503,23 @@ async fn node_target(host: &str, node: &str) -> String {
     }
 }
 
-fn spawn_node_tunnel(
-    host: &str,
-    route: &Route,
-    node_target: &str,
-    local: u16,
-    remote: u16,
-) -> anyhow::Result<Forward> {
-    let mut cmd = node_ssh_base(host, route);
-    cmd.args(["-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:127.0.0.1:{remote}"))
-        .arg(node_target);
-    spawn_forward(cmd, "node ssh tunnel")
-}
-
-fn spawn_direct_node_tunnel(
+async fn spawn_direct_node_tunnel(
     host: &str,
     route: &Route,
     node: &str,
     local: u16,
     remote: u16,
 ) -> anyhow::Result<Forward> {
-    let mut cmd = ssh_base_via(host, route);
-    cmd.args(["-o", "ExitOnForwardFailure=yes"])
-        .arg("-N")
-        .arg("-L")
-        .arg(format!("{local}:{node}:{remote}"))
-        .arg(host);
-    spawn_forward(cmd, "direct node tunnel")
+    transport::forward(
+        host,
+        route,
+        local,
+        node,
+        remote,
+        false,
+        "direct node tunnel",
+    )
+    .await
 }
 
 /// Build the tunnel to a workspace job's daemon: the direct forward, then
@@ -3507,7 +3568,7 @@ pub async fn connect_compute_node(
     // it delegated (`prove_forward`), or the master keeps the local listener.
     let local = pick_local_port(None, port)?;
     let spec = format!("{local}:{node}:{port}");
-    match spawn_direct_node_tunnel(host, &route, node, local, port) {
+    match spawn_direct_node_tunnel(host, &route, node, local, port).await {
         Ok(forward) => {
             match prove_forward(host, &route, local, &spec, forward, token, 15, 15).await {
                 Ok((child, _)) => {
@@ -3523,7 +3584,7 @@ pub async fn connect_compute_node(
     // SshAdopt — laptop ssh end-to-end to the node.
     let target = node_target(host, node).await;
     let local = pick_local_port(None, port)?;
-    match spawn_node_tunnel(host, &route, &target, local, port) {
+    match transport::node_forward(host, &route, node, &target, local, port).await {
         Ok(mut forward) => match wait_for_port(local, &mut forward.child, 15).await {
             Ok(mux) => {
                 if tunnel_proven(local, token, 10, mux, &mut forward.child)
@@ -3566,7 +3627,7 @@ async fn tunnel_proven(
     token: &str,
     deadline_secs: u64,
     mux: bool,
-    child: &mut Child,
+    child: &mut transport::ForwardChild,
 ) -> Option<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
     loop {
@@ -4311,7 +4372,7 @@ mod tests {
                 .map(|value| value.to_string_lossy().into_owned())
         }
 
-        assert_eq!(alias(&ssh_cmd("cluster")), Some("cluster".into()));
+        assert_eq!(alias(&ssh_base("cluster")), Some("cluster".into()));
         assert_eq!(alias(&scp_cmd("remote-2")), Some("remote-2".into()));
         assert_eq!(
             alias(&node_ssh_base("login.example.edu", &Route::Alias)),
@@ -4454,6 +4515,7 @@ mod tests {
         });
         let mut exited = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         exited.wait().await.unwrap();
+        let mut exited = transport::ForwardChild::from(exited);
 
         assert_eq!(
             tunnel_proven(port, "token", 1, false, &mut exited).await,
@@ -6425,8 +6487,9 @@ mod tests {
         let spec = format!("{local}:node01:9999");
         {
             let fake = FakeSsh::install("cancel-delegated", "exit 0");
-            let forward =
-                spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999).unwrap();
+            let forward = spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999)
+                .await
+                .unwrap();
             assert!(
                 prove_forward(host, &Route::Alias, local, &spec, forward, "t", 1, 1)
                     .await
@@ -6447,8 +6510,9 @@ mod tests {
         }
         {
             let fake = FakeSsh::install("cancel-failed", "exit 255");
-            let forward =
-                spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999).unwrap();
+            let forward = spawn_direct_node_tunnel(host, &Route::Alias, "node01", local, 9999)
+                .await
+                .unwrap();
             assert!(
                 prove_forward(host, &Route::Alias, local, &spec, forward, "t", 1, 1)
                     .await

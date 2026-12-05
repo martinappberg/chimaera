@@ -31,9 +31,9 @@ use chimaera_core::slurm::{
     Job, LaunchSpec, Refusal, Scheduler,
 };
 use serde::Serialize;
-use tokio::process::Child;
 
-use super::{collect_child_bounded, ssh_cmd, RemoteHome, ASKPASS_ALIAS_ENV};
+use super::transport::{self, ExecSpec, RemoteChild};
+use super::RemoteHome;
 
 /// The queue is asked at most this often per host — the scheduler-etiquette
 /// floor HPC centers publish ("at least 60 seconds between status checks").
@@ -96,23 +96,11 @@ async fn run_script(host: &str, script: &str, secs: u64) -> anyhow::Result<std::
     // Every cluster command dials through here: a user's stricter host-key
     // setting must be known before the first one.
     super::learn_ssh_config(host).await;
-    let mut cmd = ssh_cmd(host);
-    cmd.arg("sh -s")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().context("failed to run ssh")?;
-    let mut stdin = child.stdin.take().context("ssh stdin was not piped")?;
-    let body = script.as_bytes().to_vec();
-    let writer = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(&body).await;
-        let _ = stdin.shutdown().await;
-    });
-    let out = collect_child_bounded(child, secs, "ssh").await;
-    writer.abort();
-    out
+    transport::exec(
+        host,
+        ExecSpec::new("sh -s").stdin(script.as_bytes()).secs(secs),
+    )
+    .await
 }
 
 /// Split framed script output into `(marker line, body)` sections. Markers
@@ -1888,15 +1876,18 @@ fn start_script(p: &StartScript) -> String {
 /// Hold an attached job in the foreground: `ssh -tt host srun … job.sh`. The
 /// pty makes the login node hang the job up when this connection ends —
 /// app quit, laptop sleep, a dropped link — so nothing outlives the user's
-/// session there. Dropping the returned child ends the job.
-pub fn spawn_attached(
+/// session there. Over the relay there is no pty: the relay hangs up the
+/// command's process group itself when the stream or its connection ends,
+/// and `srun` passes that on to the job. Dropping the returned child ends
+/// the job.
+pub async fn spawn_attached(
     host: &str,
     home: RemoteHome,
     jid: &str,
     spec: &LaunchSpec,
     job_name: &str,
     gpu_flag: GpuFlag,
-) -> anyhow::Result<Child> {
+) -> anyhow::Result<RemoteChild> {
     anyhow::ensure!(valid_job_id(jid), "unknown job");
     let args: Vec<String> = spec
         .srun_args(job_name, gpu_flag)
@@ -1911,30 +1902,21 @@ pub fn spawn_attached(
         args.join(" "),
         job_dir(home, jid)
     );
-    let mut cmd = super::ssh_base(host);
-    cmd.env(ASKPASS_ALIAS_ENV, host)
-        .arg("-tt")
-        .arg(host)
-        .arg(super::sh_wrap(&script))
-        .stdin(std::process::Stdio::piped())
-        // The pty merges srun's errors into stdout; the caller keeps the
-        // last lines to say why a job never started.
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    cmd.spawn().context("failed to start the attached job")
+    // The pty merges srun's errors into stdout (over the relay they arrive
+    // on stderr); the caller keeps the last lines of both to say why a job
+    // never started.
+    transport::spawn(host, &super::sh_wrap(&script), true)
+        .await
+        .context("failed to start the attached job")
 }
 
 /// The last lines an attached job printed (srun's own words included — the
 /// pty merges them into stdout), kept while it runs so an early end can say
 /// why. Reads both pipes to their end (a full pipe would stall srun); `echo`
 /// also passes each line to this process's stderr (the CLI's terminal).
-pub fn attached_output(child: &mut Child, echo: bool) -> Arc<Mutex<VecDeque<String>>> {
+pub fn attached_output(child: &mut RemoteChild, echo: bool) -> Arc<Mutex<VecDeque<String>>> {
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(ATTACHED_TAIL_LINES)));
-    let pipes: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
-        child.stdout.take().map(|p| Box::new(p) as _),
-        child.stderr.take().map(|p| Box::new(p) as _),
-    ];
+    let pipes = [child.take_stdout(), child.take_stderr()];
     for pipe in pipes.into_iter().flatten() {
         let tail = tail.clone();
         tokio::spawn(drain_attached(pipe, tail, echo));

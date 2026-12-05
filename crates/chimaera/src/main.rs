@@ -85,6 +85,16 @@ enum Command {
         /// job. Saved per host once used (the app shares the setting).
         #[arg(long)]
         login_node: bool,
+        /// How chimaera's ssh traffic to this host is carried. `relay`: one
+        /// ssh connection, with every command, file copy and tunnel as a
+        /// stream over it (one sign-in per connect; the default on Windows).
+        /// `controlmaster`: OpenSSH connection sharing (the default on macOS
+        /// and Linux; not available on Windows). `direct`: one sign-in per
+        /// ssh call. `default` forgets the choice. Saved per host once used
+        /// (the app shares the setting); the CHIMAERA_SSH_TRANSPORT
+        /// environment variable overrides it for one run.
+        #[arg(long, value_parser = ["relay", "controlmaster", "direct", "default"])]
+        transport: Option<String>,
     },
     /// Check the local environment for common problems.
     Doctor,
@@ -126,6 +136,16 @@ enum Command {
         /// The cluster folder.
         #[arg(long)]
         cluster_dir: Option<PathBuf>,
+    },
+    /// The far end of a client's one ssh connection to this host: carries
+    /// its commands, file copies and tunnels as streams over stdin and
+    /// stdout, and exits when that connection closes. Run by `connect` and
+    /// the app over ssh, never by hand; it listens on nothing.
+    #[command(hide = true)]
+    Relay {
+        /// Print the relay protocol versions this binary speaks, and exit.
+        #[arg(long)]
+        probe: bool,
     },
 }
 
@@ -347,6 +367,16 @@ fn main() -> anyhow::Result<()> {
     {
         return browse(*state, dir.as_deref(), cluster_dir.as_deref());
     }
+    // `relay` owns stdin and stdout as its wire and builds its own small
+    // runtime: nothing else may print there, and it is one connection's
+    // worth of work, not a daemon's.
+    if let Command::Relay { probe } = &cli.command {
+        if *probe {
+            println!("{}", chimaera_remote::relay::bootstrap::probe_line());
+            return Ok(());
+        }
+        return chimaera_remote::relay::run_stdio().map_err(anyhow::Error::msg);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -401,6 +431,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             no_open,
             update_daemon,
             login_node,
+            transport,
         } => {
             connect::run(
                 &host,
@@ -409,6 +440,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
                 no_open,
                 update_daemon,
                 login_node,
+                transport.as_deref(),
             )
             .await
         }
@@ -480,6 +512,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         },
         Command::JobHost { job_dir } => chimaera_server::run_job_host(job_dir).await,
         Command::Browse { .. } => unreachable!("browse returns before the runtime starts"),
+        Command::Relay { .. } => unreachable!("relay returns before the runtime starts"),
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List => plugin::list().await,
             PluginCmd::Add {
@@ -536,6 +569,32 @@ mod tests {
             }
             _ => panic!("expected connect"),
         }
+    }
+
+    #[test]
+    fn connect_takes_a_transport_and_refuses_an_unknown_one() {
+        let cli = Cli::try_parse_from(["chimaera", "connect", "cluster", "--transport", "relay"])
+            .unwrap();
+        match cli.command {
+            Command::Connect { transport, .. } => assert_eq!(transport.as_deref(), Some("relay")),
+            _ => panic!("expected connect"),
+        }
+        assert!(
+            Cli::try_parse_from(["chimaera", "connect", "cluster", "--transport", "telnet"])
+                .is_err()
+        );
+    }
+
+    /// `relay` is run by a client over ssh: it parses, and stays out of the
+    /// help a person reads.
+    #[test]
+    fn relay_parses_and_is_hidden() {
+        let cli = Cli::try_parse_from(["chimaera", "relay", "--probe"]).unwrap();
+        assert!(matches!(cli.command, Command::Relay { probe: true }));
+        let cli = Cli::try_parse_from(["chimaera", "relay"]).unwrap();
+        assert!(matches!(cli.command, Command::Relay { probe: false }));
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("relay"), "{help}");
     }
 
     /// Dev-ness is the build's property, not a flag — the old `--dev`

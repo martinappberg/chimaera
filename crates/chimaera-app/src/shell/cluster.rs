@@ -903,6 +903,7 @@ async fn submit_job(
         StartOutcome::Attached { job, job_name } => {
             let child =
                 cluster::spawn_attached(alias, home(), &job, &spec, &job_name, facts.gpu_flag)
+                    .await
                     .map_err(err)?;
             hold_attached(app, alias, &job, child);
             json!({ "kind": "attached", "job": job })
@@ -950,13 +951,15 @@ fn settle_unclear_start(
 /// until the user stops it). Dropping the child — app quit included — ends
 /// the job.
 /// An attached job's hold: its ssh (`srun` in the foreground on the login
-/// node). `stop` ends it from a running app; at quit, its pid does.
+/// node). `stop` ends it from a running app; at quit, its pid does. Over the
+/// relay transport the job is a stream on the host's one connection and has
+/// no pid of its own: at quit that connection is closed instead.
 pub(crate) struct Attached {
     stop: tokio::sync::oneshot::Sender<()>,
     pid: Option<u32>,
 }
 
-fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: tokio::process::Child) {
+fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: chimaera_remote::RemoteChild) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let shell = app.state::<Shell>();
     let key = (alias.to_string(), jid.to_string());
@@ -2082,8 +2085,13 @@ pub(crate) fn terminal_window_closed(app: &AppHandle, stable_id: &str, quitting:
 /// the job with it.
 pub(crate) fn end_attached_jobs(app: &AppHandle) {
     let shell = app.state::<Shell>();
-    let held: Vec<Attached> = lock(&shell.attached_jobs).drain().map(|(_, a)| a).collect();
-    for a in held {
+    let held: Vec<((String, String), Attached)> = lock(&shell.attached_jobs).drain().collect();
+    for ((alias, _), a) in held {
+        // A job held over the relay: closing the host's connection makes
+        // the relay hang the job up, as ending its ssh does below.
+        if a.pid.is_none() {
+            chimaera_remote::transport::disconnect(&alias);
+        }
         #[cfg(unix)]
         if let Some(pid) = a.pid.and_then(|p| i32::try_from(p).ok()) {
             let _ = nix::sys::signal::kill(
