@@ -40,9 +40,11 @@ import { registerUrlLinks } from "./urlLinks";
 import type { PoolHandlers } from "./termPool";
 import { BASE_FONT_SIZE, baseFontSize, fontFamily } from "./terminalMetrics";
 import { activeTheme, getSetting, onSettingsChange } from "../settings/store.svelte";
-import { isMac } from "../shared/keys";
+import { isMac, isWindows } from "../shared/keys";
 import { copyText } from "../shared/clipboard";
-import { wordNavigationInput } from "./terminalKeys";
+import { pasteChord, wordNavigationInput, type TerminalPlatform } from "./terminalKeys";
+
+const PASTE_PLATFORM: TerminalPlatform = isMac ? "mac" : isWindows ? "windows" : "other";
 
 const POOL_CAP = 12;
 // Search uses xterm's selection internally; it must never trigger copy-on-select.
@@ -311,6 +313,9 @@ function scheduleFit(entry: PoolEntry): void {
  * browser's native copy grabs nothing. copyOnSelect is the separate
  * as-you-select convenience; this is the explicit-chord path.
  *
+ * Paste is the browser's own (`pasteChord`): Cmd+V on macOS; Ctrl+V and
+ * Ctrl+Shift+V on Windows; Ctrl+Shift+V elsewhere, where bare Ctrl+V stays ^V.
+ *
  * All writes go through shared/clipboard's `copyText` — native-shell first
  * (WKWebView rejects non-gesture `navigator.clipboard` writes), browser
  * fallback second.
@@ -339,6 +344,15 @@ function registerTerminalClipboard(term: Terminal): void {
     if (wordInput !== null) {
       term.input(wordInput, true);
       e.preventDefault();
+      e.stopPropagation();
+      return false;
+    }
+    if (pasteChord(e, PASTE_PLATFORM)) {
+      // No preventDefault: the browser's own paste then fires on xterm's
+      // textarea, through the image-upload capture, the provenance listener
+      // and xterm's bracketed paste. Returning false only stops xterm from
+      // sending ^V. The Windows menu's Paste accelerator never sees the key
+      // (WebView2 hands it to the page; menu.rs), so nothing pastes twice.
       e.stopPropagation();
       return false;
     }
