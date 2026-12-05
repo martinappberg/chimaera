@@ -11,10 +11,12 @@ use tokio::io::{unix::AsyncFd, Interest};
 
 #[cfg(unix)]
 pub(super) struct AuthPty {
-    fd: AsyncFd<OwnedFd>,
-    child: tokio::process::Child,
     /// Dropped after the leader is reaped (`wait`), or with this on a cancel.
+    /// First field, so the tree is killed before `fd` closes: a CLI that
+    /// reads the end of its terminal first would carry on as if answered.
     _group: super::GroupKill,
+    child: tokio::process::Child,
+    fd: AsyncFd<OwnedFd>,
 }
 
 #[cfg(unix)]
