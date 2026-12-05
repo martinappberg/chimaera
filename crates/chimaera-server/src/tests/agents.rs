@@ -454,6 +454,77 @@ async fn detect_reprobes_version_when_binary_changes_in_place() {
     assert!(cached.mtime.is_some_and(|m| m != std::time::UNIX_EPOCH));
 }
 
+/// On Windows detection answers a managed agent's own executable (the
+/// pointer file `bin/<agent>` is not runnable), so the cached hit is not in
+/// the managed bin folder. It must still be served while the pointer names
+/// it: a hit that never matched cost a re-resolution and a `--version` run
+/// of a 300 MB program on every spawn and every catalog read. An update moves
+/// the pointer, and then the hit is stale though its file is still there.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_managed_hit_is_served_until_the_pointer_moves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = test_state();
+    let kind = agents::AgentKind::Codex;
+    let package = |name: &str| {
+        let exe = state
+            .managed_root
+            .join("codex")
+            .join(name)
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        // Not a program: a version probe of it answers nothing, harmlessly.
+        std::fs::write(&exe, name).unwrap();
+        exe
+    };
+    let old = package("1.0.0");
+    let new = package("1.0.1");
+    runtimes::activation::point(&state.managed_root, "codex", "../codex/1.0.0/bin/codex.exe")
+        .unwrap();
+
+    let looked = Arc::new(AtomicUsize::new(0));
+    let detect = || {
+        let looked = looked.clone();
+        launcher::detect_with_resolver(&state, kind, false, false, move |managed, _| async move {
+            looked.fetch_add(1, Ordering::SeqCst);
+            launcher::managed_fallback("codex", &managed)
+                .ok_or_else(|| launcher::Unresolved::from("no managed codex".to_string()))
+        })
+    };
+
+    // The first look resolves through the pointer and caches what it found.
+    let first = detect().await;
+    assert_eq!(first.path.as_ref().unwrap(), &old);
+    assert!(first.managed);
+    assert_eq!(looked.load(Ordering::SeqCst), 1);
+    lock(&state.agent_bins).get_mut(&kind).unwrap().version = Some("cached".into());
+
+    // Every later look is the cached hit: nothing is resolved or started.
+    for _ in 0..3 {
+        let hit = detect().await;
+        assert_eq!(hit.path.as_ref().unwrap(), &old);
+        assert_eq!(hit.version.as_deref(), Some("cached"));
+    }
+    assert_eq!(looked.load(Ordering::SeqCst), 1);
+
+    // An update: the pointer names the new package, the old one still stands
+    // (a session may be running it). The hit is stale.
+    runtimes::activation::point(&state.managed_root, "codex", "../codex/1.0.1/bin/codex.exe")
+        .unwrap();
+    let after = detect().await;
+    assert!(old.is_file());
+    assert_eq!(after.path.as_ref().unwrap(), &new);
+    assert_eq!(looked.load(Ordering::SeqCst), 2);
+    assert_ne!(after.version.as_deref(), Some("cached"));
+
+    // A hit outside what the pointer names is never served as managed.
+    lock(&state.agent_bins).get_mut(&kind).unwrap().path = Ok(old.clone());
+    assert_eq!(detect().await.path.unwrap(), new);
+    assert_eq!(looked.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn create_agent_without_claude_is_409_with_hint() {
     let state = test_state();

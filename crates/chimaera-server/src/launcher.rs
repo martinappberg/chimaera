@@ -363,7 +363,7 @@ async fn detect_inner(
     .await
 }
 
-async fn detect_with_resolver<F, Fut>(
+pub(crate) async fn detect_with_resolver<F, Fut>(
     state: &AppState,
     kind: AgentKind,
     refresh: bool,
@@ -381,6 +381,27 @@ where
         crate::agent_setup::settle(state, kind, &detection);
     }
     detection
+}
+
+/// Whether a cached managed hit is still the install `bin/<agent>` names.
+///
+/// Unix: the hit is the activation link itself, in the managed bin folder of
+/// the root in use, and an update moves the link's target, which the hit's
+/// mtime stamp notices. Windows: the hit is the package's own executable
+/// (`activation::resolve`; the pointer file is not runnable), so it is
+/// current exactly while the pointer still names it. An update moves the
+/// pointer to a new package and the hit goes stale, though its file may still
+/// be there for a running session. Without this a managed agent was resolved
+/// and its 300 MB program started for `--version` on every spawn and every
+/// catalog read. Blocking, like the stat beside it: one small file read.
+fn managed_hit_is_current(state: &AppState, kind: AgentKind, path: &Path) -> bool {
+    let managed_bin = crate::runtimes::managed_bin_for(state, kind.as_str());
+    if path.parent() == Some(managed_bin.as_path()) {
+        return true;
+    }
+    cfg!(windows)
+        && crate::runtimes::owns_binary(state, path)
+        && managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(path)
 }
 
 /// The detection, and whether it was looked for now (false only for a
@@ -411,10 +432,10 @@ where
         if let Some(hit) = hit {
             let same_install = hit.explicit
                 || !hit.managed
-                || hit.path.as_ref().is_ok_and(|p| {
-                    p.parent()
-                        == Some(crate::runtimes::managed_bin_for(state, kind.as_str()).as_path())
-                });
+                || hit
+                    .path
+                    .as_ref()
+                    .is_ok_and(|p| managed_hit_is_current(state, kind, p));
             if same_install {
                 match validate_cache_hit(&hit) {
                     CacheHit::Fresh => return (hit, true),
