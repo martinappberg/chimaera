@@ -295,7 +295,7 @@ pub(crate) fn run_for_window(window: &WebviewWindow, action: &str) -> Result<(),
 fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.webview_windows()
         .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))
+        .find(crate::shell::window_has_focus)
 }
 
 /// Enable Settings for a focused daemon page, including Home, which shows it

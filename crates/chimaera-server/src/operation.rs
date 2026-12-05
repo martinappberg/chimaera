@@ -4,7 +4,9 @@
 //! start-or-join under one lock, generation-scoped cancel, a capped output
 //! buffer, and the process loop (its own process group; select on exit,
 //! cancel and deadline; SIGTERM, a grace, then SIGKILL the whole group; on
-//! Windows a Job Object stands in for the group and gets no SIGTERM). What
+//! Windows a Job Object stands in for the group and gets no SIGTERM, and a
+//! process that needs a terminal runs on a ConPTY, `chimaera_pty::PtyProcess`,
+//! killed at once on a cancel). What
 //! differs — the wire payload, the words, how a clean exit becomes a verdict —
 //! stays in the module that owns the route, behind the [`Progress`] trait.
 use std::{
@@ -83,6 +85,11 @@ pub(crate) struct Operation<P> {
     /// Lines for the process's stdin (a pasted code), one at a time.
     input: mpsc::Sender<String>,
     lines: Mutex<Option<mpsc::Receiver<String>>>,
+    /// The last lines typed into a console, which echoes them into the
+    /// output the record keeps ([`Unecho`]): a pasted one-time code must not
+    /// land in a card or a failure's tail.
+    #[cfg(windows)]
+    typed: Mutex<Vec<Vec<u8>>>,
 }
 
 impl<P: Progress> Operation<P> {
@@ -93,6 +100,8 @@ impl<P: Progress> Operation<P> {
             cancel: watch::channel(false).0,
             input,
             lines: Mutex::new(Some(lines)),
+            #[cfg(windows)]
+            typed: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn snapshot(&self) -> P {
@@ -125,61 +134,12 @@ impl<P: Progress> Operation<P> {
         if *cancel.borrow() {
             return Exit::NotStarted;
         }
-        let mut terminal = None;
-        run.command
-            .stdin(match run.stdin {
-                Stdin::Closed => Stdio::null(),
-                Stdin::Lines { .. } => Stdio::piped(),
-                Stdin::Terminal { .. } => match stdin_terminal() {
-                    Ok((master, slave)) => {
-                        terminal = Some(tokio::fs::File::from_std(master));
-                        Stdio::from(slave)
-                    }
-                    Err(err) => return Exit::SpawnFailed(err),
-                },
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        run.command.process_group(0);
-        #[cfg(windows)]
-        run.command
-            .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
-        let mut child = match run.command.spawn() {
-            Ok(child) => child,
+        let (mut child, mut stdin, reads) = match self.spawn(&mut run) {
+            Ok(spawned) => spawned,
             Err(err) => return Exit::SpawnFailed(err),
-        };
-        let Some(pid) = child.id() else {
-            return Exit::SpawnFailed(io::Error::other("the process ended before it started"));
-        };
-        let group = match chimaera_core::proc::ProcessTree::adopt(pid) {
-            Ok(tree) => Group(Some(tree)),
-            // A tree the engine can't stop is not run: kill_on_drop ends
-            // the leader as `child` drops.
-            Err(err) => return Exit::SpawnFailed(err),
-        };
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
-        let mut stdin: Option<Box<dyn AsyncWrite + Unpin + Send>> = match terminal {
-            Some(master) => Some(Box::new(master)),
-            None => child
-                .stdin
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn AsyncWrite + Unpin + Send>),
         };
         let mut lines = lock(&self.lines).take();
-        // The pipes are read on their own task, so a chunk never waits on
-        // the exit whichever `OutputEnd` the operation chose.
-        let mut reads: Option<JoinHandle<()>> = Some(tokio::spawn({
-            let op = self.clone();
-            async move {
-                tokio::join!(
-                    drain(stdout, Stream::Stdout, &op),
-                    drain(stderr, Stream::Stderr, &op)
-                );
-            }
-        }));
+        let mut reads = Some(reads);
         let exit = {
             // The reader handle stays in `reads` (borrowed, never moved): a
             // cancel that drops this future mid-drain must still find it, to
@@ -208,13 +168,13 @@ impl<P: Progress> Operation<P> {
                     _ = &mut stopped => break None,
                     _ = &mut deadline => break None,
                     line = next_line(&mut lines), if stdin.is_some() => {
-                        let Some(pipe) = stdin.as_mut() else { continue };
-                        let write = async {
-                            pipe.write_all(line.as_bytes()).await?;
-                            pipe.write_all(b"\n").await?;
-                            pipe.flush().await
-                        };
-                        if write.await.is_err() {
+                        let Some(input) = stdin.as_mut() else { continue };
+                        // Before it is typed: the echo can come back at once.
+                        #[cfg(windows)]
+                        if matches!(input, Input::Console(_)) {
+                            Unecho::remember(&mut lock(&self.typed), &line);
+                        }
+                        if input.line(&line).await.is_err() {
                             if let Stdin::Lines { closed } | Stdin::Terminal { closed } = run.stdin {
                                 self.set_message(closed);
                             }
@@ -224,28 +184,42 @@ impl<P: Progress> Operation<P> {
             }
         };
         match exit {
-            Some(result) => {
+            Some(code) => {
                 // The leader is reaped: never signal a possibly recycled
                 // group id.
-                group.release();
-                if let OutputEnd::Grace(grace) = run.output {
+                child.release();
+                if child.on_console() {
+                    // A console's output ends only after it is closed, a
+                    // grace past the exit, and its last words (a failure's
+                    // cause) come in that window: wait for the end, bounded.
+                    settle_reads(&mut reads, CONSOLE_END).await;
+                } else if let OutputEnd::Grace(grace) = run.output {
                     settle_reads(&mut reads, grace).await;
                 }
-                Exit::Exited(result.ok().and_then(|s| s.code()))
+                Exit::Exited(code)
             }
             None => {
                 let cancelled = *cancel.borrow();
-                // SIGTERM first so EXIT traps can clean up, the pipes a moment
-                // to land the rest, then the whole group goes. Wait AFTER the
-                // kill so the group id cannot be recycled in between.
-                // Windows has no SIGTERM: a closed stdin is the only notice
-                // before the grace runs out and the job is killed.
-                group.terminate();
-                #[cfg(windows)]
-                drop(stdin.take());
-                settle_reads(&mut reads, TERM_GRACE).await;
-                drop(group);
-                let code = child.wait().await.ok().and_then(|s| s.code());
+                if child.on_console() {
+                    // A console has no polite stop and its output ends only
+                    // once it closes, after its program: the tree goes now,
+                    // and the grace lands the console's last words.
+                    child.kill();
+                    settle_reads(&mut reads, TERM_GRACE).await;
+                } else {
+                    // SIGTERM first so EXIT traps can clean up, the pipes a
+                    // moment to land the rest, then the whole group goes.
+                    // Wait AFTER the kill so the group id cannot be recycled
+                    // in between. Windows has no SIGTERM: a closed stdin is
+                    // the only notice before the grace runs out and the job
+                    // is killed.
+                    child.terminate();
+                    #[cfg(windows)]
+                    drop(stdin.take());
+                    settle_reads(&mut reads, TERM_GRACE).await;
+                    child.kill();
+                }
+                let code = child.wait().await;
                 if cancelled {
                     Exit::Cancelled(code)
                 } else {
@@ -254,7 +228,169 @@ impl<P: Progress> Operation<P> {
             }
         }
     }
+
+    /// Start `run`'s process with the stdio its [`Stdin`] asks for, in its
+    /// own kill tree, and its output already being read on a task of its
+    /// own (so a chunk never waits on the exit, whichever `OutputEnd` the
+    /// operation chose).
+    fn spawn(
+        self: &Arc<Self>,
+        run: &mut Run,
+    ) -> io::Result<(Child, Option<Input>, JoinHandle<()>)> {
+        #[cfg(windows)]
+        if let Stdin::Terminal { .. } = run.stdin {
+            let mut process = console(run.command.as_std())?;
+            let output = process
+                .take_output()
+                .ok_or_else(|| io::Error::other("the console has no output"))?;
+            let input = Input::Console(process.input());
+            let op = self.clone();
+            let reads = tokio::spawn(async move { drain_console(output, &op).await });
+            return Ok((Child::Console(process), Some(input), reads));
+        }
+        let mut terminal = None;
+        run.command
+            .stdin(match run.stdin {
+                Stdin::Closed => Stdio::null(),
+                Stdin::Lines { .. } => Stdio::piped(),
+                Stdin::Terminal { .. } => {
+                    let (master, slave) = stdin_terminal()?;
+                    terminal = Some(tokio::fs::File::from_std(master));
+                    Stdio::from(slave)
+                }
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        run.command.process_group(0);
+        #[cfg(windows)]
+        run.command
+            .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+        let mut child = run.command.spawn()?;
+        let Some(pid) = child.id() else {
+            return Err(io::Error::other("the process ended before it started"));
+        };
+        // A tree the engine can't stop is not run: kill_on_drop ends the
+        // leader as `child` drops.
+        let group = Group(Some(chimaera_core::proc::ProcessTree::adopt(pid)?));
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let stdin = match terminal {
+            Some(master) => Some(Input::Pipe(Box::new(master))),
+            None => child.stdin.take().map(|pipe| Input::Pipe(Box::new(pipe))),
+        };
+        let op = self.clone();
+        let reads = tokio::spawn(async move {
+            tokio::join!(
+                drain(stdout, Stream::Stdout, &op),
+                drain(stderr, Stream::Stderr, &op)
+            );
+        });
+        Ok((Child::Piped { child, group }, stdin, reads))
+    }
 }
+
+/// An operation's running process.
+enum Child {
+    /// Piped stdio (a stdin pty on Unix): its own process group, or Job
+    /// Object on Windows.
+    Piped {
+        child: tokio::process::Child,
+        group: Group,
+    },
+    /// On a ConPTY ([`Stdin::Terminal`] on Windows): the console's output is
+    /// stdout and stderr in one, and the tree is its kill-on-close job.
+    #[cfg(windows)]
+    Console(chimaera_pty::PtyProcess),
+}
+
+impl Child {
+    /// The exit code; `None` for a signal or an unreadable status.
+    async fn wait(&mut self) -> Option<i32> {
+        match self {
+            Child::Piped { child, .. } => child.wait().await.ok().and_then(|s| s.code()),
+            #[cfg(windows)]
+            Child::Console(process) => process.wait().await,
+        }
+    }
+    fn on_console(&self) -> bool {
+        match self {
+            Child::Piped { .. } => false,
+            #[cfg(windows)]
+            Child::Console(_) => true,
+        }
+    }
+    /// Ask the tree to stop (SIGTERM on Unix; nothing on Windows).
+    fn terminate(&self) {
+        match self {
+            Child::Piped { group, .. } => group.terminate(),
+            #[cfg(windows)]
+            Child::Console(_) => {}
+        }
+    }
+    /// End the whole tree now.
+    fn kill(&mut self) {
+        match self {
+            Child::Piped { group, .. } => drop(std::mem::replace(group, Group(None))),
+            #[cfg(windows)]
+            Child::Console(process) => process.kill(),
+        }
+    }
+    /// The leader exited on its own: let go of its group without signalling
+    /// it. A console's processes still end with the console, as a Unix
+    /// terminal's do with its hangup.
+    fn release(&mut self) {
+        match self {
+            Child::Piped { group, .. } => group.release(),
+            #[cfg(windows)]
+            Child::Console(_) => {}
+        }
+    }
+}
+
+/// Where an operation's lines of input are written.
+enum Input {
+    Pipe(Box<dyn AsyncWrite + Unpin + Send>),
+    #[cfg(windows)]
+    Console(chimaera_pty::PtyInput),
+}
+
+impl Input {
+    async fn line(&mut self, line: &str) -> io::Result<()> {
+        match self {
+            Input::Pipe(pipe) => {
+                pipe.write_all(line.as_bytes()).await?;
+                pipe.write_all(b"\n").await?;
+                pipe.flush().await
+            }
+            // A console reads keys: Return is CR.
+            #[cfg(windows)]
+            Input::Console(input) => input.write_all(format!("{line}\r").as_bytes()).await,
+        }
+    }
+}
+
+/// The console a sign-in's CLI runs on under Windows (an operation's
+/// [`Stdin::Terminal`], Claude's connector sign-in). Wide, so a sign-in URL
+/// stays on one line; short, since nothing keeps its screen. `command`'s
+/// environment changes apply on top of the daemon's; an `env_clear()` does
+/// not ([`chimaera_pty::PtyProcess::spawn`]). Started in place on the async
+/// worker, as `tokio::process::Command::spawn` is: brief, and never waiting
+/// on the program.
+#[cfg(windows)]
+pub(crate) fn console(command: &std::process::Command) -> io::Result<chimaera_pty::PtyProcess> {
+    chimaera_pty::PtyProcess::spawn(command, CONSOLE_COLS, CONSOLE_ROWS)
+}
+#[cfg(windows)]
+const CONSOLE_COLS: u16 = chimaera_pty::MAX_TERMINAL_COLS;
+#[cfg(windows)]
+const CONSOLE_ROWS: u16 = 24;
+/// How long a console's output may take to end after its program exited:
+/// the console's own close grace, then as long as a pipe gets after a stop
+/// (closing a console waits for its host to finish drawing). A program that
+/// left a descendant on the console never holds the result longer.
+const CONSOLE_END: Duration = chimaera_pty::PtyProcess::CLOSE_GRACE.saturating_add(TERM_GRACE);
 
 /// Every operation of one kind: at most one per agent, and the last result
 /// kept until a new start replaces it or the daemon restarts.
@@ -377,9 +513,18 @@ pub(crate) fn append_bytes_capped(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Terminal output minus its controls: ANSI CSI/OSC sequences and other
-/// control characters, newlines and tabs kept.
+/// control characters, newlines and tabs kept. A cursor move to another row
+/// counts as a newline: a ConPTY draws line breaks and blank lines that way
+/// (`ESC[3;1H`), and a URL must not run into the next line's words. A move
+/// within the row (a column, or an absolute move to the row the text is
+/// known to be on) adds nothing, so a URL redrawn in pieces stays whole; an
+/// absolute move while the row is unknown counts as another row.
 pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    // The cursor's row as far as the moves seen tell it (1-based); text
+    // that wraps at the terminal's width goes unnoticed.
+    let mut row: Option<u32> = None;
+    let mut params = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
@@ -387,9 +532,20 @@ pub(crate) fn strip_controls(text: &str) -> String {
                 Some('[') => {
                     chars.next();
                     // CSI: parameters/intermediates, then one final byte.
+                    params.clear();
                     for c in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&c) {
+                            if let Some((to, breaks)) = row_move(c, &params, row) {
+                                if breaks && !out.is_empty() && !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                row = to;
+                            }
                             break;
+                        }
+                        // Bounded: a cursor move's parameters are short.
+                        if params.len() < 32 {
+                            params.push(c);
                         }
                     }
                 }
@@ -412,11 +568,43 @@ pub(crate) fn strip_controls(text: &str) -> String {
             }
             continue;
         }
+        if c == '\n' {
+            row = row.map(|r| r.saturating_add(1));
+        }
         if !c.is_control() || matches!(c, '\n' | '\t') {
             out.push(c);
         }
     }
     out
+}
+
+/// What the CSI sequence ending in `fin` with `params` does to the cursor's
+/// row, from `row`: the row it lands on (`None` when unknown) and whether
+/// that is a line break in the text. `None` for anything but a row move.
+/// CUP, HVP and VPA move absolutely (a break unless the row is known to be
+/// the same), CNL and CPL to the start of another line (always a break), CUU
+/// and CUD up or down within a column (never one: a redraw, not a new line).
+fn row_move(fin: char, params: &str, row: Option<u32>) -> Option<(Option<u32>, bool)> {
+    // A private sequence (`ESC[?25h`) moves nothing.
+    if params.starts_with(['?', '<', '=', '>']) {
+        return None;
+    }
+    // The first parameter: missing or 0 means 1.
+    let first = params.split(';').next().unwrap_or("");
+    let n = if first.is_empty() {
+        Some(1)
+    } else {
+        first.parse::<u32>().ok().map(|n| n.max(1))
+    };
+    match fin {
+        'H' | 'f' | 'd' => Some((n, n.is_none() || row != n)),
+        'E' | 'B' => Some((row.zip(n).map(|(r, n)| r.saturating_add(n)), fin == 'E')),
+        'F' | 'A' => Some((
+            row.zip(n).map(|(r, n)| r.saturating_sub(n).max(1)),
+            fin == 'F',
+        )),
+        _ => None,
+    }
 }
 
 // --------------------------------------------------------------- process --
@@ -439,13 +627,18 @@ pub(crate) enum Stdin {
     Lines { closed: &'static str },
     /// [`Stdin::Lines`] through a pseudo-terminal instead of a pipe, for a
     /// CLI that treats a piped stdin as its input and stops asking (agy's
-    /// print-mode login). Echo is off; stdout and stderr stay pipes.
+    /// print-mode login). Unix: echo is off; stdout and stderr stay pipes.
+    /// Windows: the whole process runs on a ConPTY ([`console`]), whose
+    /// output is stdout and stderr in one ([`Stream::Stdout`]); a typed line
+    /// the console echoes is taken out of that output (`Unecho`), and the
+    /// output is waited for past a clean exit, since it ends only once the
+    /// console closes.
     Terminal { closed: &'static str },
 }
 
-/// The pseudo-terminal behind [`Stdin::Terminal`]: the parent's writing end
-/// and the end the child gets as stdin. Both close on exec, so no other
-/// child the daemon spawns meanwhile inherits either.
+/// The pseudo-terminal behind [`Stdin::Terminal`] on Unix: the parent's
+/// writing end and the end the child gets as stdin. Both close on exec, so
+/// no other child the daemon spawns meanwhile inherits either.
 #[cfg(unix)]
 fn stdin_terminal() -> io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
     use nix::{
@@ -463,14 +656,11 @@ fn stdin_terminal() -> io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
     Ok((std::fs::File::from(pty.master), pty.slave))
 }
 
-/// Windows has no pseudo-terminal to hand a child as stdin here (a ConPTY
-/// is a different shape), so an operation that needs one doesn't start.
+/// Never reached: Windows runs a [`Stdin::Terminal`] process on a ConPTY
+/// before stdio is chosen ([`Operation::spawn`]).
 #[cfg(not(unix))]
 fn stdin_terminal() -> io::Result<(std::fs::File, std::fs::File)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "typing into this sign-in isn't available on Windows yet; sign in from a terminal",
-    ))
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// When the operation's result is read.
@@ -525,7 +715,7 @@ impl Group {
         }
     }
     /// Let go without killing: a dropped tree never signals anything.
-    fn release(mut self) {
+    fn release(&mut self) {
         self.0 = None;
     }
 }
@@ -556,6 +746,91 @@ async fn drain<P: Progress>(mut pipe: impl AsyncRead + Unpin, stream: Stream, op
             break;
         }
         op.update(|p| p.on_output(stream, &buf[..n]));
+    }
+}
+
+/// [`drain`] for a console: its one stream, minus the echo of each line
+/// typed into it.
+#[cfg(windows)]
+async fn drain_console<P: Progress>(mut output: impl AsyncRead + Unpin, op: &Operation<P>) {
+    let mut buf = [0; 4096];
+    let mut unecho = Unecho::default();
+    while let Ok(n) = output.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let kept = unecho.filter(&buf[..n], &lock(&op.typed));
+        if !kept.is_empty() {
+            op.update(|p| p.on_output(Stream::Stdout, &kept));
+        }
+    }
+    let rest = unecho.finish();
+    if !rest.is_empty() {
+        op.update(|p| p.on_output(Stream::Stdout, &rest));
+    }
+}
+
+/// Takes the lines typed into a console out of what the console prints: a
+/// console in its usual (cooked) mode echoes a pasted code, and the output
+/// is kept and shown. Exact bytes only, never a pattern; an occurrence split
+/// across two reads is held back until the next one decides it.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Unecho {
+    /// The output's tail that is the start of a typed line, held back.
+    carry: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl Unecho {
+    /// Lines kept to take out: a sign-in types one code, perhaps a retry.
+    const LINES: usize = 4;
+    /// Bytes kept of each: a code is far shorter, and the scan's cost and
+    /// the carry stay bounded. A longer line loses only its start.
+    const LINE_BYTES: usize = 512;
+    /// Shorter lines are left in the output: they are no secret, and taking
+    /// them out would eat ordinary words.
+    const MIN_BYTES: usize = 4;
+
+    fn remember(typed: &mut Vec<Vec<u8>>, line: &str) {
+        let line = &line.as_bytes()[..line.len().min(Self::LINE_BYTES)];
+        if line.len() < Self::MIN_BYTES || typed.iter().any(|t| t == line) {
+            return;
+        }
+        if typed.len() == Self::LINES {
+            typed.remove(0);
+        }
+        typed.push(line.to_vec());
+    }
+
+    /// `chunk` without any typed line, minus a tail that may still become
+    /// one (kept for the next call).
+    fn filter(&mut self, chunk: &[u8], typed: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(buf.len());
+        let mut at = 0;
+        'scan: while at < buf.len() {
+            let rest = &buf[at..];
+            for line in typed {
+                if rest.starts_with(line) {
+                    at += line.len();
+                    continue 'scan;
+                }
+            }
+            if typed.iter().any(|line| line.starts_with(rest)) {
+                self.carry = rest.to_vec();
+                break;
+            }
+            out.push(buf[at]);
+            at += 1;
+        }
+        out
+    }
+
+    /// The output ended: a held-back tail was not a typed line after all.
+    fn finish(self) -> Vec<u8> {
+        self.carry
     }
 }
 
@@ -604,5 +879,60 @@ mod tests {
             ),
             "error: x\ty\nlink"
         );
+        // What a ConPTY draws for "line\n\nurl\n\nprompt": cursor moves.
+        assert_eq!(
+            strip_controls(
+                "\x1b[?25lsign in:\x1b[3;1H\x1b[?25lhttps://a.test/x\x1b[6;1HEnter code: \x1b[?25h"
+            ),
+            "sign in:\nhttps://a.test/x\nEnter code: "
+        );
+    }
+
+    #[test]
+    fn a_move_within_the_row_never_splits_a_url() {
+        let url = format!("https://a.test/{}", "x".repeat(300));
+        // An absolute move to the row the text is on, after a known row and
+        // after a newline counted from it.
+        assert_eq!(
+            strip_controls(&format!("\x1b[2;1H{url}\x1b[2;316Hrest")),
+            format!("{url}rest")
+        );
+        assert_eq!(
+            strip_controls(&format!(
+                "\x1b[1;1Hsign in:\n{url}\x1b[2;316Hrest\x1b[4;1Hdone"
+            )),
+            format!("sign in:\n{url}rest\ndone")
+        );
+        // Column-only moves and a redraw up or down a column add nothing.
+        assert_eq!(
+            strip_controls(&format!("{url}\x1b[316Gr\x1b[1Ce\x1b[1A\x1b[1Bst")),
+            format!("{url}rest")
+        );
+        // The next line is always another row, known or not.
+        assert_eq!(
+            strip_controls("one\x1b[Etwo\x1b[1Fthree"),
+            "one\ntwo\nthree"
+        );
+    }
+
+    #[test]
+    fn typed_lines_are_taken_out_of_the_echo_even_split_across_reads() {
+        let mut typed = Vec::new();
+        Unecho::remember(&mut typed, "4/0Abc_def");
+        // Too short to be a secret, left in the output.
+        Unecho::remember(&mut typed, "y");
+        assert_eq!(typed, [b"4/0Abc_def".to_vec()]);
+
+        let mut unecho = Unecho::default();
+        let mut out = unecho.filter(b"Enter the code: 4/0A", &typed);
+        out.extend(unecho.filter(b"bc_def\r\nok 4/0Abc_def 4/0", &typed));
+        out.extend(unecho.finish());
+        assert_eq!(out, b"Enter the code: \r\nok  4/0");
+
+        // A held-back start that never became the line is not lost.
+        let mut unecho = Unecho::default();
+        let mut out = unecho.filter(b"go 4/0", &typed);
+        out.extend(unecho.filter(b"x", &typed));
+        assert_eq!(out, b"go 4/0x");
     }
 }

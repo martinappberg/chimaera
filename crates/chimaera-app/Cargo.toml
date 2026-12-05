@@ -95,10 +95,12 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 notify-rust = "4.18"
 
 # Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
-# askpass helper's parent lookup (ToolHelp snapshot), and the title bar's
-# caption-button window, About box and Edit keys (shell/title_bar.rs).
+# askpass helper's parent lookup (ToolHelp snapshot), window state the shell
+# reads itself (maximized/minimized, the foreground window, the drawn frame;
+# shell.rs and shell/restore.rs), and the title bar's caption-button window,
+# About box and Edit keys (shell/title_bar.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # The root workspace's dev profile (see the comment there): file:line debug
 # info for our code, none for dependencies. Here the chimaera crates are path
