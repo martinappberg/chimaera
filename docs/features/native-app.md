@@ -137,8 +137,25 @@ app-build` (never the root `cargo`).
   page asks `dropped_paths` where the dropped files live and references them in place
   ([drag-drop-and-uploads.md](drag-drop-and-uploads.md#native-app-tauri)).
   Closing a window removes its record (macOS convention) **except during quit** (guarded by an
-  `AtomicBool quitting` so teardown doesn't forget every window). Geometry is stored in logical pixels
-  (correct across scale factors) on a slow 2s tick. A `windows.json` that repeats an id loads the
+  `AtomicBool quitting` so teardown doesn't forget every window). Geometry is saved on a slow 2s tick
+  as an outer position and inner size in logical pixels. A logical position alone names no monitor
+  where monitors differ in scale (tao reads it at the first scale whose monitor contains the result,
+  so a window on a 150% secondary could reopen on a 100% primary), so Windows also saves the outer
+  position in physical pixels (`physical_x`/`physical_y`) and moves a reopened window there when that
+  frame would touch a present monitor (else the system's placement stands); macOS,
+  Linux and older builds use the logical fields. On Windows a maximized window is saved as
+  `maximized` with its frame from before and the work-area origin of the monitor it is maximized on
+  (`maximized_on`: Win+Shift+Arrow moves it without changing that frame), and a minimized one's
+  off-screen frame is never saved. Every window Windows opens is fitted onto one monitor's work area,
+  the taskbar excluded, before it is maximized again (`shell::track_geometry`,
+  `restore::place_on_screen`, `windows::fit_to_work_area`, `windows::settle_after_move`): the window
+  moves first and is sized from where it landed, since a monitor of another scale rescales it, so it
+  keeps its size across scales and only ever shrinks to fit; a window maximized on a monitor that is
+  still there goes back to it, a frame from a monitor that is gone lands on the primary one, one from
+  a larger monitor shrinks, a window stretched across two monitors comes back on the one it overlaps
+  most, and the first window fits a small screen. macOS and Linux save every frame as before: their
+  window managers keep a new window on screen, and Linux still reopens a maximized window as a
+  screen-sized normal one. A `windows.json` that repeats an id loads the
   first record only. Removing a host forgets its saved windows; launch restore skips hosts no
   longer saved. Closing the final workspace, detached pane,
   or remote-host detail window opens local Home. Closing local Home as the final window exits the
@@ -325,12 +342,19 @@ app-build` (never the root `cargo`).
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
+- **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
+  sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
+  where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
+  Job Object for the tree, the console's startup cursor query answered by the daemon, Ctrl+C taken
+  back before the spawn. The console merges stdout and stderr; a typed line ends with CR (Return);
+  a cancel ends the tree at once (no polite stop), and the console host goes when its console
+  closes. A console echoes a typed code (Unix turns echo off), so the operation takes the exact
+  typed line out of the output it keeps; and since a console's output ends only once it closes, a
+  clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
   PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
-  snippets), the Claude MCP connector sign-in through a PTY (use `/mcp` in a Claude session), a
-  per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its tools refuse and
-  say why), pasting Antigravity's sign-in code (it reads it from a terminal; sign in from one), and
-  code signing. `connect` has no long-lived ssh
+  snippets), a per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its
+  tools refuse and say why), and code signing. `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job
@@ -358,7 +382,9 @@ app-build` (never the root `cargo`).
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
   (Home's Settings page) and disabled for a login-node terminal window
-  (`shell::focused_daemon_open`).
+  (`shell::focused_daemon_open`). "Focused" is `shell::window_has_focus`: on Windows the foreground
+  window, because tauri's `is_focused` reads the top-level window's keyboard focus, which WebView2's
+  child window holds once the page loads (that kept Settings… greyed on Home).
 - **System tray / menu-bar status item** (`tray.rs`, `tray-icon` feature): a persistent icon whose
   menu lists the **open workspace windows** (click one to raise it) — each with its count of agents
   awaiting approval ("crc_finish — 2 awaiting approval"; the tooltip totals them) — then New Window

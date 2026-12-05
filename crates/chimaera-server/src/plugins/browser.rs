@@ -10,7 +10,8 @@
 //!   only sessions in workspaces where the plugin is active (switched on,
 //!   passing its gates, not held or faulted).
 //! - **The user's own browser wins.** The engine asks here only after
-//!   `browser.path`, PATH and the macOS app bundles found nothing.
+//!   `browser.path`, PATH, the macOS app bundles and the Windows Chrome and
+//!   Edge installs found nothing.
 //! - Generic: nothing here names a plugin; the words come from its manifest.
 
 use std::path::PathBuf;
@@ -97,6 +98,12 @@ pub(crate) async fn offer(state: &AppState, ws: Option<&str>) -> Offer {
         };
         let exe = super::toolchain::tool_program(&bin, program).await;
         let found = tokio::task::spawn_blocking(move || {
+            // Windows: a manifest names the program as on every platform
+            // (`chrome-headless-shell`); the file on disk carries `.exe`.
+            #[cfg(windows)]
+            if !crate::launcher::is_executable(&exe) {
+                return chimaera_core::paths::find_on_path(&exe.to_string_lossy(), None);
+            }
             crate::launcher::is_executable(&exe).then_some(exe)
         })
         .await

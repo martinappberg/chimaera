@@ -127,7 +127,9 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     the zoomed pane while zoomed). Sessions in a window that isn't focused DO alert while
     Chimaera is in front — another workspace, or a session on screen in another window
     (even of the same workspace) — unless "Notify While Chimaera Is in Front" is off. macOS
-    presents these banners in the foreground (the delegate's `willPresent`).
+    presents these banners in the foreground (the delegate's `willPresent`). The focused
+    window is `shell::window_has_focus`: the foreground window on Windows, where tauri's
+    own `is_focused` answers false once WebView2's page holds the keyboard focus.
   - **One alert per session.** A newer state takes back the session's older alert (agent
     messages are kept); a blocker that stops blocking (answered anywhere) takes its alert
     back; focusing a window clears alerts for the sessions it shows. Alerts group per

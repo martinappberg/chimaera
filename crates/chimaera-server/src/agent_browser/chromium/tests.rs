@@ -500,6 +500,260 @@ fn discovery_prefers_the_setting_then_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Windows executables: PATHEXT, not mode bits.
+#[cfg(windows)]
+#[test]
+fn windows_discovery_prefers_the_setting_then_path_then_installs() {
+    let dir = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chromium-discovery-{}-{}",
+        std::process::id(),
+        now_ms() as u64
+    ));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("msedge.exe"), "").unwrap();
+    std::fs::write(bin.join("chrome"), "").unwrap(); // no extension: not a program
+    let custom = dir.join("my chrome.exe");
+    std::fs::write(&custom, "").unwrap();
+    let path_var = std::env::join_paths([bin.clone()]).unwrap();
+
+    assert_eq!(
+        find_browser(None, &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some(custom.to_str().unwrap()), &path_var, None).unwrap(),
+        custom
+    );
+    // A bare name, with or without `.exe`, is looked up on PATH.
+    assert_eq!(
+        find_browser(Some("msedge"), &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some("msedge.exe"), &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some("~/my chrome.exe"), &path_var, Some(&dir)).unwrap(),
+        custom
+    );
+    let err = find_browser(Some(r"C:\nowhere\chrome.exe"), &path_var, None).unwrap_err();
+    assert!(err.contains("browser.path"), "{err}");
+
+    // Chrome anywhere before Edge anywhere; machine-wide before per user.
+    let roots = [dir.join("pf"), dir.join("local")];
+    let all = win_install_candidates(&roots);
+    assert_eq!(
+        all[0],
+        roots[0].join(r"Google\Chrome\Application\chrome.exe")
+    );
+    assert_eq!(
+        all[1],
+        roots[1].join(r"Google\Chrome\Application\chrome.exe")
+    );
+    assert_eq!(
+        all.last().unwrap(),
+        &roots[1].join(r"Microsoft\Edge\Application\msedge.exe")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How long a test waits on Windows for an ended browser's profile, in all.
+const PROFILE_WAIT_WINDOWS: Duration = Duration::from_secs(30);
+
+/// Wait for every one of `profiles` to be removed: on Unix a hard
+/// assertion within `unix_bound`, on Windows best effort. What a Windows
+/// test asserts is that no process runs (the job and the exit code, both
+/// checked by the caller). Windows closes a terminated process's files only
+/// once it has torn the process down, which took up to a minute on a loaded
+/// host, and a CI runner shouldn't sit through that: a profile still there
+/// after [`PROFILE_WAIT_WINDOWS`] is reported in one line and the test
+/// passes. The start sweep is what removes such a profile, pinned without a
+/// browser or timing by
+/// `a_profile_the_exit_removal_gave_up_on_goes_at_the_next_start`.
+pub(super) async fn profiles_removed(profiles: &[PathBuf], unix_bound: Duration, test_root: &Path) {
+    let bound = if cfg!(windows) {
+        PROFILE_WAIT_WINDOWS
+    } else {
+        unix_bound
+    };
+    let t0 = Instant::now();
+    while profiles.iter().any(|p| p.exists()) && t0.elapsed() < bound {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left: Vec<&PathBuf> = profiles.iter().filter(|p| p.exists()).collect();
+    if left.is_empty() {
+        eprintln!("browser profiles removed after {:?}", t0.elapsed());
+        return;
+    }
+    if !cfg!(windows) {
+        panic!("the profile was left behind: {left:?}");
+    }
+    eprintln!(
+        "NOTE (not a failure): {} browser profile(s) still held by Windows' process teardown after \
+         {:?}: {left:?}. The daemon's start sweep removes a profile like this. This test's temp \
+         folder {} is retried in the background for about 2 minutes once the test ends, and \
+         only if Windows still holds it then does it stay in the system temp folder.",
+        left.len(),
+        t0.elapsed(),
+        test_root.display()
+    );
+}
+
+/// Ending a browser leaves none of its processes behind, whether it is
+/// closed (a reap: `Browser.close`) or killed (the engine dropped, as at
+/// daemon shutdown). The job counts every process the browser started,
+/// renderers and the crash handler included, so nothing is matched by
+/// name and a user's own Chrome is never touched. Runs the Chrome or Edge
+/// this host has (every Windows has Edge, and GitHub's Windows runners ship
+/// both and run them headless), so a launch failure fails the test rather
+/// than skipping it. The profiles are best effort ([`profiles_removed`]).
+///
+/// Also checks the start sweep against a live browser: its profile stays,
+/// a stale one goes.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_windows_browser_leaves_no_process_behind() {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let home = chimaera_core::paths::home_dir();
+    let Ok(exe) = find_browser(None, &path_var, home.as_deref()) else {
+        eprintln!("no Chrome or Edge on this host; skipping");
+        return;
+    };
+    let root = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chromium-gone-{}-{}",
+        std::process::id(),
+        now_ms() as u64
+    ));
+    let root_later = || {
+        let root = root.clone();
+        move || profile_root(Some(&root))
+    };
+    // The guarantee: the job counts no live process, and the browser's
+    // exit code is set.
+    async fn gone(tree: &ProcessTree, pid: u32) {
+        let t0 = Instant::now();
+        while tree.alive() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "the job still counts a live process"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !chimaera_core::proc::pid_alive(pid),
+            "the job is empty but the browser runs"
+        );
+        eprintln!("job empty after {:?}", t0.elapsed());
+    }
+    let launched = |b: &Arc<Browser>| {
+        let tree = b.tree.clone().expect("the browser runs in a job");
+        assert!(tree.alive() && chimaera_core::proc::pid_alive(b.pid));
+        assert!(b.profile.starts_with(&root), "the profile is the test's");
+        (tree, b.pid, b.profile.clone())
+    };
+
+    let b = Browser::launch(&exe, root_later()).await.expect("launch");
+    let (tree, pid, closed) = launched(&b);
+
+    let stale = root.join("browser-0123456789abcdef");
+    std::fs::create_dir_all(stale.join("Default")).unwrap();
+    std::fs::write(stale.join("lockfile"), b"").unwrap();
+    let other = root.join("browser-not-ours");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_eq!(sweep_stale_profiles(&root), 1);
+    assert!(!stale.exists(), "a stale profile is swept");
+    assert!(
+        other.exists(),
+        "only the names make_profile makes are swept"
+    );
+    assert!(
+        closed.join("lockfile").exists(),
+        "a live browser's profile is left whole"
+    );
+    assert!(tree.alive(), "the sweep left the live browser running");
+
+    b.close().await;
+    drop(b);
+    gone(&tree, pid).await;
+
+    let c = Chromium::with_profile_root(Some(root.clone()));
+    let b = Browser::launch(&exe, root_later()).await.expect("launch");
+    let (tree, pid, killed) = launched(&b);
+    *lock(&c.browser) = Some(b);
+    drop(c);
+    gone(&tree, pid).await;
+
+    // Both at once: the first one's teardown runs on during the second.
+    profiles_removed(&[closed, killed], Duration::ZERO, &root).await;
+}
+
+#[test]
+fn the_start_sweep_takes_only_profile_folders() {
+    assert!(is_profile_name("browser-0123456789abcdef"));
+    assert!(!is_profile_name("browser-0123456789ABCDEF"));
+    assert!(!is_profile_name("browser-0123456789abcde"));
+    assert!(!is_profile_name("chimaera-browser-0123456789abcdef"));
+
+    let root = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chromium-sweep-{}-{}",
+        std::process::id(),
+        now_ms() as u64
+    ));
+    let made = make_profile(&profile_root(Some(&root))).unwrap();
+    std::fs::write(made.join("lockfile"), b"").unwrap();
+    std::fs::create_dir_all(made.join("Default")).unwrap();
+    let file = root.join("browser-fedcba9876543210");
+    std::fs::write(&file, b"not a folder").unwrap();
+    let other = root.join("keep-me");
+    std::fs::create_dir_all(&other).unwrap();
+
+    assert_eq!(sweep_stale_profiles(&root), 1);
+    assert!(!made.exists(), "an unlocked profile goes");
+    assert!(file.exists(), "a file named like a profile stays");
+    assert!(other.exists());
+    assert_eq!(sweep_stale_profiles(&root.join("missing")), 0);
+}
+
+/// The leftover the best-effort profile check allows, without a browser or
+/// any timing: the exit watcher's removal gives up while a file in the
+/// profile is held without delete sharing (as by a process Windows is still
+/// tearing down), the sweep leaves it while the file is held, and the next
+/// start's sweep, through the engine itself, removes it once nothing holds
+/// it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_profile_the_exit_removal_gave_up_on_goes_at_the_next_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chromium-gave-up-{}-{}",
+        std::process::id(),
+        now_ms() as u64
+    ));
+    let profile = make_profile(&profile_root(Some(&root))).unwrap();
+    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    let held_path = profile.join("Default").join("History");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(&held_path)
+        .unwrap();
+
+    remove_profile_patiently(&profile, Duration::ZERO);
+    assert!(held_path.exists(), "the removal gave up on a held file");
+    assert_eq!(sweep_stale_profiles(&root), 0);
+    assert!(held_path.exists(), "a held profile outlives a sweep");
+
+    drop(held);
+    Chromium::with_profile_root(Some(root.clone()))
+        .sweep_stale_profiles_at_start()
+        .await;
+    assert!(!profile.exists(), "the next start's sweep removed it");
+}
+
 #[test]
 fn small_helpers() {
     assert_eq!(cap("abc", 10), "abc");
