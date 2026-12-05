@@ -638,10 +638,6 @@ async fn an_agent_and_its_threads_wake_each_other_without_asking() {
     assert_eq!(requests(state.clone(), ws.clone()).await, 1);
 }
 
-/// An agent suggests a thread, the user starts it: the card is journaled,
-/// the thread gets the prompt as its first message, the card is marked with
-/// the thread, and a reply of the thread goes back to the parent on a click.
-/// Another card is dismissed. With threads switched off none of it is there.
 /// The agent list is the group's shared state: for the reader's own group a
 /// row also says where that agent's plan stands and what its last turn
 /// concluded. An agent outside the group gets the short row.
@@ -846,6 +842,264 @@ async fn a_context_linked_thread_starts_from_where_its_parent_stood() {
     }
 }
 
+/// A thread the parent's agent proposed, started from its card.
+async fn start_proposed(state: &Arc<AppState>, ws: &str, parent: &str, title: &str) -> String {
+    let out = tool(
+        state,
+        parent,
+        "suggest_thread",
+        serde_json::json!({"title": title, "prompt": "Why did job 7\nfail?"}),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+    let cards = journal_lines(state, parent, &format!("\"title\":\"{title}\""), 1).await;
+    let id = cards[0]["ev"]["id"].as_str().unwrap().to_string();
+    let (status, thread) = start_chat(
+        state,
+        ws,
+        serde_json::json!({"parent": parent, "prompt": "Why did job 7\nfail?", "suggestion": id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    thread["id"].as_str().unwrap().to_string()
+}
+
+async fn wake_requests(state: &Arc<AppState>, ws: &str) -> Vec<serde_json::Value> {
+    let (_, body) = request(
+        state,
+        Method::GET,
+        &format!("/api/v1/workspaces/{ws}/comms"),
+        None,
+    )
+    .await;
+    body["wake_requests"].as_array().unwrap().clone()
+}
+
+/// A finished turn of a thread the agent proposed is reported to its parent
+/// as a message from the thread: what was asked, the answer, and that it is
+/// a report. It starts no turn and asks nothing: it waits on the idle parent
+/// as a quiet request, and Wake reads it. Under "Always" it starts the
+/// parent. Not reported: a thread the user started, a turn that did not
+/// finish, an interim end (work still running, a wake scheduled), and a turn
+/// in which the thread told its parent itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proposed_thread_reports_its_finished_turn_to_its_parent() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-report").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-report-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p = parent["id"].as_str().unwrap().to_string();
+    let t = start_proposed(&state, &ws, &p, "Job 7").await;
+    let (_, own) = start_chat(&state, &ws, serde_json::json!({"parent": p})).await;
+    let u = own["id"].as_str().unwrap().to_string();
+    assert!(lock(&state.agents).get(&t).unwrap().lineage.proposed);
+    assert!(!lock(&state.agents).get(&u).unwrap().lineage.proposed);
+    // Only the proposed thread is told its turns are reported.
+    let told = "chimaera reports your answer to it for you";
+    assert!(instructions(&state, &t).await.contains(told));
+    assert!(!instructions(&state, &u).await.contains(told));
+    assert!(!instructions(&state, &p).await.contains(told));
+
+    // A thread the user started is theirs to hand up.
+    let now = timeline::now_ms();
+    assert!(!comms::send_turn_report(&state, &u, None, "Done.", now).await);
+
+    let draft = |text: &str, end: &'static str| episodes::Draft {
+        prompt: Some("Why did job 7\nfail?".into()),
+        text: text.into(),
+        files: Vec::new(),
+        outputs: Vec::new(),
+        tools: 0,
+        start_ts: timeline::now_ms(),
+        end_ts: timeline::now_ms(),
+        end,
+        duration_ms: None,
+    };
+    // An interrupted turn is no conclusion; the finished one is reported
+    // where turns are recorded.
+    episodes::record(
+        &state,
+        &t,
+        draft("half an answer", "interrupted"),
+        "protocol",
+    );
+    episodes::record(
+        &state,
+        &t,
+        draft("It ran out of memory at step 3.", "finished"),
+        "protocol",
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let waiting = loop {
+        let list = wake_requests(&state, &ws).await;
+        if !list.is_empty() {
+            break list;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no report arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    // It waits on the idle parent: one quiet request showing the answer,
+    // no notification, and no turn started.
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0]["reason"], "report");
+    assert_eq!(waiting[0]["to_sid"], p.as_str());
+    assert_eq!(waiting[0]["from_sid"], t.as_str());
+    assert_eq!(waiting[0]["text"], "It ran out of memory at step 3.");
+    assert!(state
+        .notices
+        .since(0)
+        .iter()
+        .all(|n| n.kind != notices::NoticeKind::Wake));
+    let journal = state.chat.journal_dir().join(format!("{p}.jsonl"));
+    let before = std::fs::read_to_string(&journal).unwrap();
+    assert!(!before.contains("ran out of memory"), "{before}");
+    let note = state
+        .timeline
+        .in_memory(&ws)
+        .await
+        .iter()
+        .find_map(|e| e.note.clone().filter(|n| n.report))
+        .expect("the report is a message on the Timeline");
+    assert_eq!(note.delivery.as_deref(), Some("inbox"));
+    assert!(!note.text.contains("half an answer"), "{}", note.text);
+
+    // The thread told its parent itself during the turn: not said twice.
+    // Its own message wakes the parent (the group rule), and the waiting
+    // report is read with it.
+    let start = timeline::now_ms();
+    let out = tool(
+        &state,
+        &t,
+        "message_agent",
+        serde_json::json!({"to": p, "text": "rerun it with 16G"}),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+    assert!(!comms::send_turn_report(&state, &t, None, "Told the parent.", start).await);
+    let got = journal_lines(&state, &p, "ran out of memory at step 3", 1).await;
+    let line = got[0].to_string();
+    assert!(line.contains("from your thread"), "{line}");
+    assert!(
+        line.contains("An automatic report, not a request"),
+        "{line}"
+    );
+    assert!(line.contains("Asked: Why did job 7 fail?"), "{line}");
+    assert!(wake_requests(&state, &ws).await.is_empty());
+
+    // No answer, and a session that is no thread: nothing to report.
+    let later = timeline::now_ms() + 1;
+    assert!(!comms::send_turn_report(&state, &t, None, "  ", later).await);
+    assert!(!comms::send_turn_report(&state, &p, None, "Done.", later).await);
+
+    // An interim end is not the conclusion: work of the turn still runs, or
+    // the agent set itself a wake.
+    let info = state.chat.get(&t).unwrap();
+    assert!(comms::turn_is_final(&info));
+    let mut busy = info.clone();
+    busy.background_running = 1;
+    assert!(!comms::turn_is_final(&busy));
+    let mut waking = info.clone();
+    waking.next_wake = Some(chimaera_agent::NextWake {
+        at_ms: Some(later),
+        from_ms: None,
+        label: "check the job".into(),
+        count: 1,
+    });
+    assert!(!comms::turn_is_final(&waking));
+
+    // A long answer is cut inside a message's size, with where the rest is.
+    let long = comms::turn_report(&t, Some("  "), &"é".repeat(4000));
+    assert!(long.len() < timeline::TEXT_MAX, "{}", long.len());
+    assert!(long.ends_with(&format!("[cut here: read_agent {t} shows the whole reply]")));
+    assert!(!long.contains("Asked:"), "{long}");
+}
+
+/// The waiting report's Wake reads it in one turn; under "Always" a report
+/// starts the idle parent itself; an ask from another agent takes the
+/// waiting report's place and is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-report-wake").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-report-wake-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p = parent["id"].as_str().unwrap().to_string();
+    let t = start_proposed(&state, &ws, &p, "Job 7").await;
+    let (_, other) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let o = other["id"].as_str().unwrap().to_string();
+    let now = timeline::now_ms();
+    assert!(comms::send_turn_report(&state, &t, None, "Step 3 needs 16G.", now).await);
+    let waiting = wake_requests(&state, &ws).await;
+    assert_eq!(waiting[0]["reason"], "report");
+    let wid = waiting[0]["id"].as_str().unwrap().to_string();
+
+    // Another agent's message asks about the same idle parent: the ask
+    // takes the report's place, under the same id, and is announced.
+    let out = tool(
+        &state,
+        &o,
+        "message_agent",
+        serde_json::json!({"to": p, "text": "can you free the GPU?"}),
+    )
+    .await;
+    assert!(out.to_string().contains("the user was asked"), "{out}");
+    let waiting = wake_requests(&state, &ws).await;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0]["reason"], "ask");
+    assert_eq!(waiting[0]["id"], wid.as_str());
+    assert!(state
+        .notices
+        .since(0)
+        .iter()
+        .any(|n| n.kind == notices::NoticeKind::Wake));
+    // A later report never takes an ask's place.
+    assert!(comms::send_turn_report(&state, &t, None, "Rerun passed.", now).await);
+    assert_eq!(wake_requests(&state, &ws).await[0]["reason"], "ask");
+
+    // Wake: everything waiting in one turn.
+    let (status, out) = request(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workspaces/{ws}/comms/wakes/{wid}"),
+        Some(serde_json::json!({"wake": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["delivered"], 3);
+    let got = journal_lines(&state, &p, "Step 3 needs 16G.", 1).await;
+    assert!(got[0].to_string().contains("Rerun passed."), "{}", got[0]);
+
+    // "Always": a report starts the idle parent itself.
+    let (status, body) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/settings",
+        Some(serde_json::json!({"agents.communication.wakes": "always"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p2 = parent["id"].as_str().unwrap().to_string();
+    let t2 = start_proposed(&state, &ws, &p2, "Job 8").await;
+    assert!(comms::send_turn_report(&state, &t2, None, "Job 8 is fine.", now).await);
+    journal_lines(&state, &p2, "Job 8 is fine.", 1).await;
+    assert!(wake_requests(&state, &ws).await.is_empty());
+}
+
+/// An agent suggests a thread, the user starts it: the card is journaled,
+/// the thread gets the prompt as its first message, the card is marked with
+/// the thread, and a reply of the thread goes back to the parent on a click.
+/// Another card is dismissed. With threads switched off none of it is there.
 #[tokio::test]
 async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
     let state = test_state();

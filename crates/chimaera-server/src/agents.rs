@@ -183,6 +183,11 @@ pub(crate) fn move_session(
         }
     }
     if let Some(record) = agents.get_mut(id) {
+        // Under another parent (or none) it is no longer what its first
+        // parent's agent proposed.
+        if record.lineage.parent != new_parent {
+            record.lineage.proposed = false;
+        }
         record.lineage.parent = new_parent;
     }
     drop(agents);

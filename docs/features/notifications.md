@@ -24,7 +24,8 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
   you), `permission`, `question`, `error`, `rate_limited`, `agent` (the `notify` tool), and
   `wake` — another agent's message waiting for the user's OK to wake an idle agent ("Message
   waiting", subtitle "Message from ⟨sender⟩"; one per new wake request, pushed by
-  `comms.rs`, never by the state watcher — [agent-communication.md](agent-communication.md#wakes-and-wake-requests)).
+  `comms.rs`, never by the state watcher — [agent-communication.md](agent-communication.md#wakes-and-wake-requests);
+  a proposed thread's waiting report asks nothing and sends none).
   Each carries the session's display name, its workspace, a state phrase, and a body quoting
   what it was about — how the final reply starts, the permission line ("Bash: rm -rf build"),
   the question, the error.

@@ -574,7 +574,7 @@ fn initialize_result(
             mastermind,
         ));
         if let Some(parent) = thread_of {
-            instructions.push_str(&crate::comms::thread_instructions(parent));
+            instructions.push_str(&crate::comms::thread_instructions(parent, chat));
         }
     }
     instructions.push_str(DOCUMENTS_INSTRUCTIONS);
@@ -1451,7 +1451,9 @@ fn suggest_thread_tool_def() -> Value {
             thread starts with NONE of your context, so `prompt` must stand on its own (the \
             task, the files, what to report back); it can read this conversation with \
             read_agent when it needs more. Once started it shows in workspace_agents as your \
-            thread, and read_agent shows its work. A thread is for an adjacent task that \
+            thread, and read_agent shows its work. When a turn of it finishes, its answer comes \
+            back to you as a message (an automatic report: you read it at your next turn, so do \
+            not wait or poll for it). A thread is for an adjacent task that \
             belongs under this conversation. For bigger work that stands on its own, set `as` \
             to \"session\": the card then offers a new agent session beside this one, not \
             under it. The user can start it either way. Not for work you should simply do \
@@ -4056,10 +4058,14 @@ mod tests {
                 let none = init(&[]);
                 assert!(none.chars().count() < CLAUDE_WINDOW, "{kind:?} chat={chat}");
                 // A thread's one more sentence, at its longest, still fits.
-                let thread = crate::comms::thread_instructions(&crate::comms::ThreadOf {
-                    sid: "s-0123abcd".into(),
-                    name: "n".repeat(200),
-                });
+                let thread = crate::comms::thread_instructions(
+                    &crate::comms::ThreadOf {
+                        sid: "s-0123abcd".into(),
+                        name: "n".repeat(200),
+                        proposed: true,
+                    },
+                    chat,
+                );
                 assert!(
                     none.chars().count() + thread.chars().count() < CLAUDE_WINDOW,
                     "{kind:?} chat={chat}"

@@ -258,6 +258,7 @@
     activateCommsWorkspace,
     glyphState,
     glyphTitle,
+    waitingReportFor,
     onCommsNudge,
     onCommsReconnect,
   } from "./lib/workspace/comms.svelte";
@@ -5160,6 +5161,16 @@
                          on hover (the row's menu opens it in a window). -->
                     <span class="wt-mark"><BranchChip git={s.git} iconOnly /></span>
                   {/if}
+                  {#if s.kind === "agent" && s.alive && waitingReportFor(s.id) !== null}
+                    {@const report = waitingReportFor(s.id)}
+                    <!-- A thread it proposed finished: the report waits for
+                         its next turn (its chat has the bar with Wake). -->
+                    <span class="report-mark" title="{report?.from_name ?? 'a thread'} finished — its report waits for this agent's next turn">
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M9.5 2.5v3a1.5 1.5 0 0 1-1.5 1.5H2.5M4.5 5 2.5 7l2 2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                  {/if}
                   {#if scheduledWake(s) !== null}
                     {@const wake = scheduledWake(s)}
                     <!-- Between loop ticks: it will run again on its own. -->
@@ -6949,6 +6960,12 @@
     flex: none;
     opacity: 0.85;
     font-size: var(--text-xs);
+  }
+  .report-mark {
+    display: flex;
+    flex: none;
+    color: var(--accent);
+    opacity: 0.85;
   }
 
   /* Remote Control badge on a rail row: an accent pill inline after the

@@ -5,13 +5,18 @@ import {
   commsStore,
   deliver,
   dismissWakeFailure,
+  glyphState,
+  glyphTitle,
+  isReport,
   onCommsNudge,
   onCommsReconnect,
   parseComms,
   unreadFor,
+  waitingReportFor,
   wake,
   wakeRequestFor,
 } from "./comms.svelte";
+import type { Session } from "./sessions";
 import { sanitize, settingDef } from "../settings/schema";
 
 const REQ = {
@@ -26,6 +31,28 @@ const REQ = {
   reason: "ask",
   created_ms: 1,
 };
+
+describe("a thread's waiting report", () => {
+  const idle = { id: "s-2", kind: "agent", alive: true, agent_state: "finished" } as unknown as Session;
+  afterEach(() => {
+    commsStore.wakeRequests = [];
+  });
+
+  it("asks nothing: the glyph keeps its state and the tooltip says what waits", () => {
+    commsStore.wakeRequests = parseComms({ wake_requests: [{ ...REQ, reason: "report" }] }).wake_requests;
+    const r = waitingReportFor("s-2");
+    expect(r !== null && isReport(r)).toBe(true);
+    expect(glyphState(idle)).toBe("done");
+    expect(glyphTitle(idle)).toBe("loader refactor finished — its report waits here");
+  });
+
+  it("is not what an ask is: that one turns the glyph to attention", () => {
+    commsStore.wakeRequests = parseComms({ wake_requests: [REQ] }).wake_requests;
+    expect(waitingReportFor("s-2")).toBeNull();
+    expect(glyphState(idle)).toBe("attn");
+    expect(glyphTitle(idle)).toBe("loader refactor sent a message — wake it?");
+  });
+});
 
 describe("parseComms", () => {
   it("keeps the wire shape, dropping what can't render", () => {

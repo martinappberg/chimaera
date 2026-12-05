@@ -574,6 +574,11 @@ which the free plans still have. Once available, the host's account-specific cat
     disclosure, Options, **Do it here** and **Start thread** ([chat-mode.md](chat-mode.md#threads-in-the-chat)).
   - **Send to parent.** A reply in a thread's chat has a send-to-parent action: the reply goes to
     the parent as a message from the thread ([agent-communication.md](agent-communication.md#send-a-threads-reply-to-its-parent)).
+  - **A thread the agent proposed reports back.** When a turn of such a thread finishes, its
+    answer goes to the parent by itself and waits there: a small return mark on the parent's
+    rail row and a line above the parent's composer with **Wake**. A thread you started
+    yourself reports nothing until you send a reply up
+    ([agent-communication.md](agent-communication.md#a-proposed-threads-report)).
   - **A fork is a thread.** Branching a chat at a message ([chat-mode.md](chat-mode.md#view-switch-rewind-and-branch))
     nests the branch under its source, also when the branch goes to another agent. While threads
     are on, the fork action reads "fork into a new thread from here" and its dialog "continue in a
@@ -668,11 +673,17 @@ which the free plans still have. Once available, the host's account-specific cat
     ([agent-communication.md](agent-communication.md#wakes-and-wake-requests)). The message's
     header says where its sender sits ("from your thread", "from the agent you are a thread
     of"), read from the live rows at delivery.
-  - **The agent list is the group's shared state.** Nothing is pushed to a parent when a
-    thread finishes a turn, and nothing wakes it. `workspace_agents` rows of the reader's own
+  - **The agent list is the group's shared state.** `workspace_agents` rows of the reader's own
     group carry the plan card's progress and the last turn's concluding sentence (the
     Timeline's `result`, on one line, capped), so a parent asked how things are going answers
     from one call; `read_agent` is for more. Rows outside the group stay short.
+  - **Only a thread the agent proposed reports its turns.** `Lineage.proposed` is set when a
+    thread starts from the parent's own `suggest_thread` card; the ledger keeps it across a
+    restart, and a move under another parent or a reopen from Recents clears it. Such a
+    thread's finished turn is handed to the parent as a message that starts no turn
+    ([agent-communication.md](agent-communication.md#a-proposed-threads-report)); the thread
+    is told so in its instructions, and `suggest_thread`'s description tells the parent not to
+    wait or poll.
   - **An agent with running threads stays a row of its own.** It reorders among agents but
     cannot be dropped under another one (`move_session` answers 409; the rail offers it only
     lines above or below a whole group). Move its threads out first.
@@ -1000,6 +1011,7 @@ _Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://g
 - **Deliberately left for later, in his words:** agent-suggested threads, "similar behavior to Claude Desktop etc. where the agent also suggests 'threads' … [here you can choose which model to spawn the task from in that case]" — "I think we should plan for this as well. It comes as a follow up PR". Also from his comment on the issue: "drag and drop for current sessions/chats so that you can nest them if you want (or pull them out) from the side bar", and "'orchestrator' functionality so that threads are aware that they are nested".
 - **Starting with context (verbatim, 2026-12-04):** "we should def have the context link possibly (from either option)", and of the rail's instant New thread: it "leaves us no options to choose which agent you would have etc". Asked for a design, he approved one card for both places and added: "try to strip it down so it doesnt get too convoluted".
 - **How a parent knows what its threads did (verbatim, 2026-12-04):** offered a one-line note left for the parent when a thread finishes, he answered "it could just check too. why not let them have like a shared state machine they can look into ? I thought we already had this. where they both know their rules and the state of what is going on", and agreed to adding the plan step and last conclusion to the agent list for an agent's own group: "ok fine with me".
+- **A thread reporting back (verbatim, 2026-12-04 and 05):** he first wanted every thread to report and wake its parent: "when a thread finishes a turn it should report back to its orchestrator ?", "this should not be interim but I do believe the main session should wake right ?". He then asked the issue's author on the PR, who answered "delegated (agent-proposed) threads only" with user-started threads "quiet by default", and "read on its next turn" with "a subtle badge on the parent showing it has a queued report from a thread (so I can trigger the parent when ready, or optionally opt into immediate wake for delegated tasks)", because reporting every turn "would burn unnecessary parent tokens and feed half-baked intermediate answers back to the parent". His decision: "I think that is the way to do it".
 - **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
 - **Scope added in the session, 2026-12-04, at his request (no reasons captured):** agent-suggested threads (the `suggest_thread` card, with the agent and model to start it on), a thread started from the chat composer, "Send to parent" on a thread's reply, drag to reorder, nest and pull out rail rows, ended threads nested in the full Recents list with "Archive all" on "N earlier", and the `agents.threads.enabled` switch. Later the same day, from his notes while trying it: thread rows nearly as tall as agent rows with agents a little apart ("to make the distinction"); no confirmation on a drag ("that just makes it too hard"), a brief wash where the row lands instead; killing an agent with threads "should DEF have a confirmation"; an agent and its threads wake each other without asking, "so things dont get stuck for no reason"; agents see the live hierarchy at each message instead of being restricted by it; a suggestion can be a thread ("an adjacent task that fits in under") or a session ("something more and bigger"); rows do not reorder themselves by activity; "I dont think you should be allowed to nest a main session with nested sessions".
 

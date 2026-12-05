@@ -23,7 +23,8 @@ import { dotState, dotTitle, type Session } from "./sessions";
 export type WakePolicy = "never" | "ask" | "always";
 
 /** A message that would start a turn in an idle agent, waiting on the user
- *  (the "Ask me" policy). */
+ *  (the "Ask me" policy), or a thread's report waiting for its idle parent
+ *  (`reason` "report": nothing is asked, see `isReport`). */
 export interface WakeRequest {
   id: string;
   to_sid: string;
@@ -36,7 +37,7 @@ export interface WakeRequest {
   message: number;
   /** That message's text (the card shows one clamped line). */
   text: string;
-  /** "ask", verbatim (the one reason the daemon still sends). */
+  /** "ask" or "report", verbatim. */
   reason: string;
   created_ms: number;
 }
@@ -147,18 +148,35 @@ export function wakeRequestFor(sid: string | null | undefined): WakeRequest | nu
   return commsStore.wakeRequests.find((r) => r.to_sid === sid) ?? null;
 }
 
+/** A thread's finished turn, reported to its idle parent and waiting there
+ *  (the daemon's `REASON_REPORT`). Nothing is asked of the user: the parent
+ *  reads it at its next turn, so it is shown quietly (no attention colour,
+ *  no Needs-you card) with the same Wake to read it now. */
+export function isReport(r: WakeRequest): boolean {
+  return r.reason === "report";
+}
+
+/** The report waiting for `sid`, or null (also when an ask waits instead). */
+export function waitingReportFor(sid: string | null | undefined): WakeRequest | null {
+  const r = wakeRequestFor(sid);
+  return r !== null && isReport(r) ? r : null;
+}
+
 /** A session glyph's state class (rail, tabs, focus strip) with a waiting
  *  wake request folded in: an idle agent another agent wants to wake is
  *  waiting on the user, so it reads as needing attention. Never a count —
- *  counts stay approvals only (`needsApproval`). */
+ *  counts stay approvals only (`needsApproval`). A waiting report asks
+ *  nothing and leaves the glyph as it is. */
 export function glyphState(s: Session): string {
-  return s.alive && wakeRequestFor(s.id) !== null ? "attn" : dotState(s);
+  const r = s.alive ? wakeRequestFor(s.id) : null;
+  return r !== null && !isReport(r) ? "attn" : dotState(s);
 }
 
 /** The glyph's tooltip, naming who wants to wake it. */
 export function glyphTitle(s: Session): string {
   const r = s.alive ? wakeRequestFor(s.id) : null;
-  return r !== null ? `${r.from_name} sent a message — wake it?` : dotTitle(s);
+  if (r === null) return dotTitle(s);
+  return isReport(r) ? `${r.from_name} finished — its report waits here` : `${r.from_name} sent a message — wake it?`;
 }
 
 /** Unread messages waiting for `sid` (0 when none, or nothing is known). */

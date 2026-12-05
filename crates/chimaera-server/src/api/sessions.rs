@@ -251,6 +251,7 @@ pub(crate) async fn create_session(
         .filter(|s| crate::agent_state::is_lineage_id(s));
     // The chat holding the card: the parent, or the one a session of its
     // own names. Only a session of this workspace is ever written to.
+    let proposed_by_parent = suggestion.is_some() && body.parent.is_some();
     let suggested_by = suggestion.as_ref().and(body.parent.clone()).or_else(|| {
         let by = body.suggested_by.take()?;
         suggestion.as_ref()?;
@@ -376,7 +377,11 @@ pub(crate) async fn create_session(
         theme_owned,
         start_cwd,
         preset_id,
-        thread.map(|t| t.lineage),
+        thread.map(|t| crate::agent_state::Lineage {
+            // Started from the parent agent's own suggestion card.
+            proposed: proposed_by_parent,
+            ..t.lineage
+        }),
     )
     .await;
     if !response.status().is_success() {
@@ -509,6 +514,7 @@ async fn spawn_requested(
             origin: remembered.origin,
             parent: thread.parent,
             rank: None,
+            proposed: thread.proposed,
         },
         None => remembered,
     };

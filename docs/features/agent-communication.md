@@ -124,6 +124,45 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   - **Refused (409)** while threads or agent communication are switched off, and when the parent
     is not running. Empty text is 400.
 
+## A proposed thread's report
+
+- **What & when.** A thread the parent's agent proposed (`suggest_thread`, started from its
+  card) is delegated work, so when one of its turns finishes the answer goes to the parent
+  without anyone sending it. A thread the user started is theirs: nothing is reported, and
+  **Send to parent** hands up the reply they mean.
+- **How it's used.** Nothing to do. The parent's rail row shows a small return mark and its
+  chat a plain line above the composer: the thread's name, "finished", the answer on one line,
+  **Leave** · **Wake**. Wake reads everything waiting in one turn; with the wake setting on
+  **Always** (the chevron's "Always wake") the report starts the parent by itself.
+- **Where it lives.** `episodes.rs` (`record`: a chat turn that ended `finished`), `comms.rs`
+  (`report_turn`, `send_turn_report`, `turn_is_final`, `turn_report`, `Sent::Report`,
+  `Plan::Waiting`, `show_waiting`, `REASON_REPORT`), `agent_state.rs` (`Lineage.proposed`),
+  `timeline.rs` (`Note.report`), `workspace/comms.svelte.ts` (`isReport`,
+  `waitingReportFor`), `chat/WakeRequestBar.svelte`, the rail row in `App.svelte`.
+- **Key behaviors.**
+  - **What is sent.** One message from the thread: that it is an automatic report and needs no
+    reply, what the thread was asked (one line), and its answer, cut at about 1200 bytes with
+    "[cut here: read_agent ⟨thread id⟩ shows the whole reply]". It is a Timeline `note` with
+    `report: true`.
+  - **Only a real end.** Not reported: a turn that was interrupted or errored, one with no
+    answer, a turn that ends while its background work still runs or with a wake the agent
+    scheduled for itself (the turn that follows that work is reported), and a turn in which
+    the thread already messaged its parent itself. Terminal threads report nothing: their
+    turns have no answer text to send.
+  - **It starts no turn.** A parent mid-turn reads it at its next step, as any message (no
+    subagent is moved to the background for it). For an idle chat parent it waits: read with
+    the user's next prompt, or on Wake. Only under **Always** does it start the parent at
+    once. The group rule that lets an agent and its threads wake each other is for messages
+    an agent chose to send, not for this.
+  - **Shown quietly.** The waiting report is a wake request whose `reason` is `"report"`:
+    one per parent (a newer report updates it), no notification, no card in the dashboard's
+    Open section, no attention colour on the glyph. An ask from another agent for the same
+    parent takes its place and is announced; a report never replaces an ask. A report left
+    unread when the parent's turn ends waits the same way.
+  - **The pace still applies.** A report counts as one of the thread's 10 messages a minute;
+    a refused one is dropped (the parent still reads the thread's last turn in
+    `workspace_agents`).
+
 ## Delivery: how a message arrives
 
 - **What & when.** A message is first a Timeline `note` whose `delivery` field is set (a
@@ -212,7 +251,9 @@ is not moved to the background: its result may be what the next step needs.
   user's hand-over). One exception: an agent and its threads
   ([agents.md](agents.md#threads--conversations-under-an-agent)) are one piece of work, so a
   message inside such a group (thread to parent, parent to thread, thread to a sibling thread)
-  wakes as under **Always** unless the setting is **Never** (`comms.rs` `policy_between`).
+  wakes as under **Always** unless the setting is **Never** (`comms.rs` `policy_between`). A
+  proposed thread's automatic report is not such a message: it waits
+  ([above](#a-proposed-threads-report)).
 - **How it's used.** A wake request shows where the user looks: a bar above the idle agent's
   own composer — the sender, the message on one line, **Leave** · **Wake** (`WakeRequestBar`)
   with a chevron beside it whose one entry, **Always wake**, wakes it "from now on"
