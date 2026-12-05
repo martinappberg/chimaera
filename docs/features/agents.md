@@ -76,7 +76,8 @@ which the free plans still have. Once available, the host's account-specific cat
   with uninstalled agents doesn't pay the login-shell probe each time) — the launcher's own
   refresh, a runnable explicit path and a landed managed install see past it, and a changed path
   setting forgets every miss (`forget_misses`). The catalog's own `?refresh=true` (the launcher on
-  every open, Settings → Agents on show) looks again at most once a minute per agent
+  every open, Settings → Agents on show, and the window regaining focus while the rail or Settings →
+  Agents is on screen) looks again at most once a minute per agent
   (`launcher::CATALOG_REFRESH_EVERY`); Check, Retry, an install's check and Extensions' re-check
   look at once. `model`/`resume` are
   charset-validated (`safe_arg` refuses flag-shaped/control-byte values). The launcher env scrubs
@@ -192,7 +193,12 @@ which the free plans still have. Once available, the host's account-specific cat
   gets an accent one-click update; your own install gets quiet information (chimaera never
   touches an install it doesn't own). The menu paints instantly from the window's last-known
   catalog and re-detects in the background; only a window that has never seen a catalog shows
-  the pulse. The Mastermind dock (while `mastermind.enabled` is on) still offers Claude Code and Codex and starts on whichever of
+  the pulse. The rail's row and Settings → Agents also re-read the catalog when the window
+  regains focus (`watchCatalogOnFocus`, `catalogFocus.ts`: one read per return, none within 5 s
+  of another refresh), so an agent installed in another terminal shows without a click; a
+  WebView2 window that only lost focus never goes hidden, so a visibility gate alone missed it on
+  Windows. The daemon's once-a-minute limit still applies: an install finished less than a minute
+  after the last look shows on the next focus after that minute. The Mastermind dock (while `mastermind.enabled` is on) still offers Claude Code and Codex and starts on whichever of
   them is the launcher default. Home has no agent list of its own.
 
 ## Managed runtimes — install / update / theming shims

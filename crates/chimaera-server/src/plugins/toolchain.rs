@@ -359,6 +359,49 @@ pub(crate) async fn installed_bin(state: &AppState, plugin: &str, tool: &str) ->
     .flatten()
 }
 
+/// The file `program` is in a tool's `bin` folder. A manifest names `jq` on
+/// every platform, but Windows runs a file only by its extension: a lone
+/// download is saved as `jq.exe` (`install`), and a Windows archive ships
+/// `jq.exe`. So there the name is tried as written, then with each
+/// `PATHEXT` extension appended (also after a dot already in the name,
+/// `python3.11` → `python3.11.exe`). Nothing found, or on Unix: the plain
+/// join, which the caller checks as before.
+pub(crate) async fn tool_program(bin: &Path, program: &str) -> PathBuf {
+    let exe = bin.join(program);
+    #[cfg(windows)]
+    {
+        let found = tokio::task::spawn_blocking({
+            let exe = exe.clone();
+            move || program_file(&exe)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(found) = found {
+            return found;
+        }
+    }
+    exe
+}
+
+/// `exe`, or `exe` plus a `PATHEXT` extension, whichever is an executable
+/// file first (blocking).
+#[cfg(windows)]
+fn program_file(exe: &Path) -> Option<PathBuf> {
+    if chimaera_core::paths::is_executable(exe) {
+        return Some(exe.to_path_buf());
+    }
+    chimaera_core::paths::executable_extensions()
+        .iter()
+        .map(|ext| {
+            let mut with = exe.as_os_str().to_owned();
+            with.push(".");
+            with.push(ext.to_ascii_lowercase());
+            PathBuf::from(with)
+        })
+        .find(|p| chimaera_core::paths::is_executable(p))
+}
+
 /// A slot's install state: whether it is installing, how far, and its
 /// installed record (blocking work off the reactor).
 async fn slot_state(
@@ -2227,6 +2270,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A manifest names `jq` on every platform; on Windows the tool's folder
+    /// holds `jq.exe` (a lone download is saved so, archives ship it so).
+    #[tokio::test]
+    async fn a_tool_program_is_found_by_its_windows_extension() {
+        let bin = temp("program");
+        let on_disk = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        for name in ["jq", "python3.11"] {
+            std::fs::write(bin.join(on_disk(name)), b"x").unwrap();
+            assert_eq!(tool_program(&bin, name).await, bin.join(on_disk(name)));
+        }
+        // A named-alike file Windows wouldn't run never wins over the program.
+        #[cfg(windows)]
+        {
+            std::fs::write(bin.join("jq"), b"x").unwrap();
+            assert_eq!(tool_program(&bin, "jq").await, bin.join("jq.exe"));
+        }
+        // Nothing there: the plain join, which the caller checks as before.
+        assert_eq!(tool_program(&bin, "absent").await, bin.join("absent"));
     }
 
     /// A tar whose entries are written raw (the builder refuses `..` and

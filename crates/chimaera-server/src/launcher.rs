@@ -546,8 +546,9 @@ where
 pub(crate) const MISS_TTL: Duration = Duration::from_secs(90);
 
 /// How often the catalog's `?refresh=true` resolves an agent again. The
-/// launcher sends it every time it opens and Settings → Agents each time it
-/// shows, and each one was an interactive login shell (seconds on a slow
+/// launcher sends it every time it opens, Settings → Agents each time it
+/// shows, and a window each time it regains focus while either shows
+/// (`web-ui/src/lib/workspace/catalogFocus.ts`); each one was an interactive login shell (seconds on a slow
 /// rc) plus a `--version` per installed agent. Inside this window it serves
 /// the cache, which every read still validates by mtime, so an agent
 /// updated or removed in place shows at once. What waits up to a minute is

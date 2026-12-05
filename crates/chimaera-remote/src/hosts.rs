@@ -78,6 +78,24 @@ pub struct HostEntry {
     /// behavior: every connect probes afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<chimaera_core::slurm::Scheduler>,
+    /// How chimaera's ssh traffic to this host is carried, when the user
+    /// chose (`relay`, `controlmaster`, `direct`); unset = the platform's
+    /// default. A value this build does not know reads as unset: one entry
+    /// written by a newer build must not make the whole list unreadable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_transport"
+    )]
+    pub transport: Option<crate::TransportKind>,
+}
+
+fn lenient_transport<'de, D>(deserializer: D) -> Result<Option<crate::TransportKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.as_deref().and_then(crate::TransportKind::parse))
 }
 
 /// In-memory host list backed by a JSON file (save-on-change).
@@ -208,6 +226,32 @@ impl HostsStore {
         })
     }
 
+    /// Choose how chimaera's ssh traffic to `alias` is carried (adding the
+    /// host if unknown); `None` goes back to the platform's default. Also
+    /// tells this process ([`crate::set_host_transport`]), so the next call
+    /// to the host uses it.
+    pub fn set_transport(
+        &mut self,
+        alias: &str,
+        transport: Option<crate::TransportKind>,
+    ) -> anyhow::Result<HostEntry> {
+        let alias = normalize_alias(alias)?;
+        let entry = self.mutate(|items| {
+            if !items.iter().any(|h| h.alias == alias) {
+                items.push(new_entry(&alias, None, None));
+            }
+            let entry = items
+                .iter_mut()
+                .find(|h| h.alias == alias)
+                .expect("just added");
+            let changed = entry.transport != transport;
+            entry.transport = transport;
+            Ok((entry.clone(), changed))
+        })?;
+        crate::set_host_transport(&alias, transport);
+        Ok(entry)
+    }
+
     /// Say `alias` is (`on`) or isn't a cluster after all (adding the host if
     /// unknown). Kept for older clients; maps to the direct-host choice.
     pub fn set_not_cluster(&mut self, alias: &str, on: bool) -> anyhow::Result<HostEntry> {
@@ -298,6 +342,7 @@ fn new_entry(alias: &str, binary: Option<PathBuf>, connected: Option<u64>) -> Ho
         cluster_setup_complete: false,
         not_cluster: false,
         scheduler: None,
+        transport: None,
     }
 }
 

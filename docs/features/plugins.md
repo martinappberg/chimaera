@@ -1074,8 +1074,11 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   - **Wiring.** Routes `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install` and `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}` (the tool routes answer 400 on a data tool); `GET /plugins/{pid}/tools` lists one row per pack (`kind: "data"`, `pack`, `tool_name`). On disk a pack is the slot `<tools>/<plugin>/<tool>+<pack>/<version>` behind `current`, like a tool's but with one version kept. The plugin-lock workflow fetches each pack once (`platform: "any"`) and requires its sha256 and exact size (`.github/scripts/plugin-lock.mjs`). Tests: `tests/plugin_packs.rs` (every refusal), `tests/plugin_jobs.rs` (the fixture component reads its pack only once installed), `plugins/packs.rs` (a link planted at every component; placing, sweeping and removing a version, and what is never removed).
 - **On Windows**, plugin jobs run in a Job Object with per-process memory, CPU-time and below-normal
   priority limits (no per-file size limit), and the `current` activation pointer is a small pointer
-  file instead of a symlink. Agent-plugin installs run as the same background job, with the
-  agent's `plugin` commands started directly instead of through the install script.
+  file instead of a symlink. A tool's program is named without an extension in the manifest and
+  found in the tool's folder as `jq.exe` (or another `PATHEXT` extension;
+  `toolchain::tool_program`), for jobs, setup steps and the agent browser's Chromium alike.
+  Agent-plugin installs run as the same background job, with the agent's `plugin` commands
+  started directly instead of through the install script.
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
     POSIX `sh` preamble that sets them, the captured login environment, process-group kills,

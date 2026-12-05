@@ -7,7 +7,8 @@ and the native app uses the exact same library. This is what makes Chimaera an H
 just a local one.
 
 **Where it lives (shared):** the library is `crates/chimaera-remote/src/{lib.rs,hosts.rs}`
-(thorough in-code docs); the CLI driver is `crates/chimaera/src/connect.rs`; the native app's
+(thorough in-code docs), with the two ssh transports behind `transport.rs` and the relay in
+`relay/`; the CLI driver is `crates/chimaera/src/connect.rs`; the native app's
 host management wraps it in `crates/chimaera-app/src/shell/connect.rs` + `askpass.rs`. UI:
 `web-ui/src/lib/net/native.ts` (the Tauri bridge), `web-ui/src/lib/workspace/{AskpassModal,
 ReauthOverlay}.svelte`, and the remote-hosts section of `HomeScreen.svelte`. This crate **can't
@@ -38,7 +39,7 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
 - **What & when.** Connect to (and stand up a daemon on) a remote host, then open a tunnelled
   window onto it.
 - **How it's used (CLI).** `chimaera connect <host> [--local-port N] [--binary PATH] [--no-open]
-  [--update-daemon]`. The tunnel's local end is the remote port when it is free locally on both
+  [--update-daemon] [--transport relay|controlmaster|direct|default]`. The tunnel's local end is the remote port when it is free locally on both
   `127.0.0.1` and `[::1]`, else a free one; a `--local-port` another process holds on `[::1]` is
   refused, since the window's browser panes look there first for their app origins
   ([browser pane](browser-pane.md#app-origins-each-app-on-an-origin-of-its-own)). Progress phases (probing / updating / downloading / installing /
@@ -92,19 +93,156 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
   The CLI and the app change `hosts.json` under one lock (`hosts.json.lock`), each change
   re-read from disk first, so neither writes back a stale copy over the other's.
 
+## One connection per host: the two transports
+
+Everything chimaera does on a host — the probe, the binary copy, the daemon start, the tunnel,
+every cluster command, the hop to a compute node — shares one authenticated ssh connection, so a
+password or 2FA host asks **once** per connect. Two transports do the sharing, behind one
+interface (`crates/chimaera-remote/src/transport.rs`); callers ask for a command's output, a
+file copy, a port forward or a long-lived command and never build an ssh command line.
+
+- **ControlMaster** (the default on macOS and Linux). Each call is its own `ssh`/`scp` process
+  riding one OpenSSH master per host. Details under *One ControlMaster per host* below.
+- **Relay** (the default on Windows, whose built-in OpenSSH has no ControlMaster; opt-in
+  elsewhere). The client runs **one** long-lived `ssh <host>`, whose remote command is a small
+  `sh` script that becomes `chimaera relay`. Commands, file copies and tunnels are streams
+  multiplexed over that connection's stdin and stdout. The login is still the system `ssh`, so
+  `~/.ssh/config` (ProxyJump, keys, 2FA) applies unchanged.
+- **Direct**: one ssh login per call (`ControlMaster=no`, `ControlPath=none`). What Windows did
+  before the relay; kept as a way out for a host where the relay cannot run. Password and 2FA
+  hosts prompt once per call.
+
+**Choosing.** `chimaera connect <host> --transport relay|controlmaster|direct` saves the choice
+on the host (`"transport"` in `hosts.json`, the file the app reads too; `default` forgets it).
+Each process reads a host's choice once: an app that is already running keeps the transport it
+started with, and takes a choice the CLI saved the next time it starts. The
+`CHIMAERA_SSH_TRANSPORT` environment variable overrides it for one process. Asking for
+`controlmaster` on Windows gets `direct`. A build from before the relay does not know the
+field and drops it when it next saves the host list (as an older build drops `login_serve`):
+the host is back on its platform's default until the choice is made again.
+
+**What the relay is.** `chimaera relay` is a hidden subcommand of the same binary. It serves the
+one ssh that started it and nothing else: it listens on no socket (the protocol has no stream
+kind that listens, binds or accepts), runs commands through the login shell as sshd does, sleeps
+in `read` while idle (no timers, one thread), and exits when the connection closes, hanging up
+whatever it was still running. A daemon started through it has detached and keeps running. On a
+cluster it is the one chimaera process on the login node while a window is connected, beside the
+read-only `browse`.
+
+**How the relay starts.** The script checks `<home>/bin/chimaera relay --probe`. If the host has
+no chimaera, or one too old to relay for this client, the script asks for one and the client
+sends it over the same connection — the release asset `connect` would deploy (sha256 verified)
+or `--binary` — so a first connect is still one sign-in. An older daemon binary is left in
+place and the relay copy goes beside it (`bin/chimaera-relay`): replacing a daemon's binary
+stays the connect flow's decision. The script says which of the two places it used, and only a
+build that became `bin/chimaera` itself counts as the connect's binary in place: beside an older
+one, the connect still installs its own before it starts a daemon from there. Both ends
+announce the protocol versions they speak and settle on the newest one they share.
+
+**How long a copy may take.** Sending the binary, like any copy over the relay, has no limit
+on its whole duration: it fails only once nothing has moved for two minutes, and the log says
+how far it has come every half minute. A dev build sends its file once: the fresh start's own
+redeploy is skipped when this connection's start just put that very file at the daemon's own
+path. A copy (`put`) is written to a file of its own beside the target and takes the target's
+name once every byte is there, so one cut short leaves what was there untouched. Its own file
+is removed when the copy fails or the connection ends (the relay waits a few seconds for that
+before it exits); what a relay killed outright leaves is removed by the next relay to start on
+that host, or, when that relay ran on another login node of a shared home, once it has not
+been written to for an hour.
+
+**The ssh that ships with Windows and its stdin.** Everything the client sends rides the one
+ssh's stdin. Windows' own `ssh.exe` reads an ordinary piped stdin on a new thread per read, a
+few KiB at a time: 0.13–0.3 MB/s on a loopback sshd with no network in the way (a first copy
+of an 80 MB build to a real host took over eight minutes). Its own `scp` gets megabytes a
+second through the same ssh by handing it a pipe opened for overlapped I/O and saying so in an
+environment variable the port's programs pass their children. The relay's ssh is started the
+same way (`ssh_stdin.rs`): 4–9 MB/s on that loopback. An ssh that does not know the variable
+ignores it. What ssh writes back was never slow (6 MB/s through an ordinary pipe).
+
+**What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the output caps of an
+ssh call). The binary copy (`put`). The tunnel to the daemon, the direct forward to a compute
+node, and the first leg of an ssh into a compute node (`tcp`: a local listener in the client
+whose connections become streams the relay dials out for — the node ssh checks the node's host
+key under its own name, with no `ProxyCommand`). An attached job's `srun` (a long-lived `exec`;
+the relay hangs it up when its stream or the connection ends). Each stream has its own
+flow-control window and interactive streams are written before file copies, so a keystroke
+never waits behind the rest of a copy: only behind what the copy had already put on the link,
+at most one 256 KiB window (about two seconds on a 130 KB/s uplink, unnoticeable on a fast
+one).
+
+**A command's deadline** counts from the call, as an ssh call's does. A background call that
+never prompts gets its connection inside its deadline too (the wait behind another caller's
+sign-in, and a dial of its own). A call that may prompt waits at most its deadline behind
+somebody else's sign-in or binary copy, then fails as timed out; a sign-in of its own is not
+cut short by the command's few seconds and is bounded separately (the login, a copy that
+still moves, the relay's start).
+
+**Where the relay connects.** sshd honors a site's forwarding settings (`AllowTcpForwarding`,
+`PermitOpen`, `DisableForwarding`); the relay is a process of the user's that those do not
+reach, so it is deliberately not a port forwarder to anywhere. It connects only to: the login
+host's own loopback on unprivileged ports (the user's daemon); port 22 of any host (a login or
+compute node's sshd, where the ssh that follows still authenticates); and unprivileged ports on
+the nodes this account's own jobs run on, as the cluster folder's `j/<job>/host.json` names
+them (a job-host and its workspaces). Anything else is refused with a message that says so,
+and the connection goes on. A node the relay has not seen in those records is looked for in a
+fresh read before it is refused (reads are at least two seconds apart, so the answer can take
+that long), so a job that started a moment ago is found; the refusal then says the node is not
+one of the account's job nodes and to try again if its job has only just started. Only the 100
+newest job folders are read. On a site with ssh forwarding turned off the relay therefore still
+carries those three, which `ssh -L` there would not. On the client, the listener a compute-node
+ssh dials as its first leg is on `127.0.0.1`, takes that one connection and closes: it is not
+a way to the node for anything else on the machine.
+
+**A refused stream is not a dropped connection.** When the relay says no to one command (it
+could not start it, too many streams are open), the call returns exit status 126 and "the relay
+on <host> refused the command: …", not ssh's 255, so nothing retries or reports it as an
+unreachable host.
+
+**When it drops.** The relay holds no state. A dropped connection fails every stream at once
+and closes the forwards (their local listeners go with it, so nothing keeps accepting on a
+dead link); the daemon and its sessions are untouched. The next call dials again — one prompt —
+and the tunnel is proven with an authenticated request as always. A failure is reported the way
+a failed `ssh` is (exit 255 with ssh's own words), so a refused sign-in, a cancelled prompt and
+a changed host key read the same over both transports. When ssh did not fail by itself (a stall,
+a relay that would not start), the reason is chimaera's own and a login banner is never shown
+as it; a relay that cannot be installed says what the host said (a full disk, a binary that
+does not run there).
+
+**Who shares a sign-in.** Calls that arrive while a connection is being raised wait for it and
+share its result. If it fails, they get the same answer and nobody prompts again, with one
+exception: a background call that could not prompt (a poll) never answers for a click that
+can. A connect cancelled half way through its sign-in tells the calls queued behind it that
+the sign-in was cancelled, so none of them opens a prompt in its place.
+
+**How long it stays.** A connection is closed 10 minutes after its last use (a short command
+every minute keeps it, as it keeps a ControlMaster). *Disconnect* closes the tunnel and leaves
+the connection to that timer, so a reconnect within it does not sign in again. Quitting the
+app closes every connection: no ssh of the app's and no `chimaera relay` on a host outlives it.
+On Windows that holds for an app that is killed or crashes as well: each ssh the transport
+holds is in a job the system ends with the app, together with anything that ssh started (a
+`ProxyCommand`, a `ProxyJump`'s own ssh).
+
+**Limits.** The relay connection belongs to the process that opened it: the app signs in once
+per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command
+that raised it). A login-node terminal is still its own ssh in a local PTY and signs in itself, in the terminal
+(on Windows that ssh is the terminal session's own program, since a session there sources no
+startup text).
+A login-node pool routes as before: a pinned node gets its own relay connection, and a node
+reached through the alias rides the alias's connection. Design and reasons:
+[SSH relay](../design/ssh-relay-plan.md).
+
 **On Windows**, Chimaera keeps the built-in OpenSSH client off the two umac-128 MACs, which that client
 (OpenSSH_for_Windows 9.5p2) computes wrongly: against a server that picks one, the connection ended
 before sign-in with "Corrupted MAC on input". Every ssh and scp Chimaera starts there carries a `MACs`
 option: the host's own effective list (a `MACs` line in your ssh config included) without those two.
 
-**On Windows**, the built-in OpenSSH has no ControlMaster, so every ssh call is its own connection
-(`ControlMaster=no`, `ControlPath=none`): key auth works but is slower, and password/2FA hosts
-prompt once per ssh call. Askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
-over a token-gated loopback relay. The "one ControlMaster per host" behavior below does not apply.
+**On Windows**, askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
+over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above). The
+"one ControlMaster per host" behavior below describes the ControlMaster transport.
 
 ## Key behaviors & gotchas
 
-- **One ControlMaster per host.** Every ssh/scp call rides one chimaera-owned master
+- **One ControlMaster per host** (the ControlMaster transport). Every ssh/scp call rides one chimaera-owned master
   (`ControlMaster=auto`, `ControlPersist=10m`, `Compression=yes`): the user authenticates **once**
   (password or 2FA/Duo, inherited from `~/.ssh/config` — the ssh client is never reimplemented),
   and every subsequent command/tunnel/window multiplexes it. Compression is negotiated at master
@@ -301,7 +439,7 @@ over a token-gated loopback relay. The "one ControlMaster per host" behavior bel
   - **Never a release binary.** A dev connect deploys your build only: explicit `--binary`, else
     the `just dist` stash (also found at the real `~/.chimaera/dist` when the client runs
     isolated), else a hard error. Fresh starts always redeploy so a stale dev binary can't
-    impersonate the build under test. Symmetrically, a dev app never offers release updates
+    impersonate the build under test (but for the file a relay connection sent as it came up). Symmetrically, a dev app never offers release updates
     (`check_app_update` returns none) — an "update" would swap the build under test.
   - **No per-host or per-connect selector exists.** Dev-ness is the build's property, so
     auto-reconnect, window restore, and row clicks land on the same daemon by construction — a
@@ -346,6 +484,11 @@ over a token-gated loopback relay. The "one ControlMaster per host" behavior bel
 > skill when a `feat:` ships in this area. **Never** inferred from code. Everything above
 > this line is derived and may be regenerated; everything below is deliberate and must not
 > be "helpfully" changed without asking.
+
+### Why the relay transport exists — _Intent pending_
+
+_Shipped for issue #466 (part of #282); not yet captured from the maintainer. What must not
+change about it, and whether it should become the default on macOS and Linux, are **pending**._
 
 ### Why connect works this way
 _Captured 2026-07-09 — drafted from docs/design/README.md + code, confirmed live with the maintainer._

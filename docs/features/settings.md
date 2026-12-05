@@ -117,7 +117,10 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
   Installation progress follows the daemon's retained setup result (the install runs inside the
   daemon, never in a terminal), with bounded polling only while
-  Settings is visible. Re-checking and saving another row preserve unfinished path edits.
+  Settings is visible. Re-checking and saving another row preserve unfinished path edits. The
+  panel reads the catalog when it shows and again whenever the window regains focus while it is
+  shown, so an agent installed in another terminal appears without Check for updates
+  ([agents.md](agents.md#the-launcher--the-new-agent-row--the-agent-menu)).
   The agent menu's **agent settings →** opens this panel; it is where every agent is set up and
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor
   build reads as its date and is "Up to date" only when the installed build is the latest one.

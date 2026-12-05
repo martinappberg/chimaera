@@ -2,7 +2,7 @@
   import { RecentSessions } from "./lib/workspace/recentSessions";
   import type AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
   import { agentSetup } from "./lib/workspace/agentSetup";
-  import { agentCatalog } from "./lib/workspace/launcher";
+  import { agentCatalog, watchCatalogOnFocus } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
   import { RecentsRail } from "./lib/workspace/recents.svelte";
   import { KeptWorktreeNotice } from "./lib/workspace/worktreeNotice.svelte";
@@ -541,6 +541,12 @@
     },
   });
   $effect(() => { launcher.adoptCatalog($agentCatalog); });
+  // The rail's new-agent row shows whether its agent is installed: re-read
+  // the catalog when the window regains focus (an install in another
+  // terminal), while a workspace — and so the rail — is on screen.
+  $effect(() => {
+    if (activeWsId !== null) return watchCatalogOnFocus();
+  });
   // --- the rail's Recents section (ended agent conversations) ---
   /** Recents rows, their fit, expand, archive and reopen
    *  (workspace/recents.svelte.ts). Its fit observer is declared here; the

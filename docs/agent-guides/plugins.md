@@ -1029,7 +1029,7 @@ also = ["/Applications/LibreOffice.app/Contents/MacOS"]   # ≤ 4 folders (absol
 id = "tinytex"
 name = "TeX Live (TinyTeX)"
 version = "2026.09"
-programs = ["latexmk", "pdflatex"]   # each also a [[programs]] entry
+programs = ["latexmk", "pdflatex"]   # each also a [[programs]] entry; no extension: on Windows `bin`'s latexmk.exe (any PATHEXT extension) runs
 home = "https://github.com/rstudio/tinytex-releases"
 
 [[tools.artifacts]]        # one per platform: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64
