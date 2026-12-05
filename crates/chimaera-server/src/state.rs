@@ -366,7 +366,7 @@ impl AppState {
             exec_status: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             browser_links: Mutex::new(HashMap::new()),
-            browsers: crate::agent_browser::Browsers::new(),
+            browsers: crate::agent_browser::Browsers::new(runtime_dir.clone()),
             events_preauth: std::sync::atomic::AtomicUsize::new(0),
             tickets: Mutex::new(fs::TicketStore::default()),
             proxies: Mutex::new(proxies),

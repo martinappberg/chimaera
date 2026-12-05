@@ -103,8 +103,9 @@ login node up to three agents are asked side by side
   answering says so, and its answer shows on the next check. Endpoints, environment values,
   credentials, and raw CLI errors never enter the report. Sign-in revalidates the selected
   server and passes names as literal arguments. Its child process is cancelled on close,
-  timeout or daemon shutdown. Claude's terminal requirements use an internal PTY without
-  a terminal pane or saved output; Codex accepts piped input.
+  timeout or daemon shutdown. Claude's terminal requirements use an internal PTY (a ConPTY on
+  Windows, `chimaera_pty::PtyProcess`) without a terminal pane or saved output; Codex accepts
+  piped input.
   Auth URLs exist only in memory during a bounded job; callback
   input is never persisted or echoed in status. A fresh agent report must confirm completion before
   the dialog says Connected. Existing sessions may need reconnection or reopening.

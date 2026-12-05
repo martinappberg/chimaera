@@ -1215,7 +1215,7 @@ pub(super) fn report_window_view(
         scope.visible.clone_from(&visible);
         scope.alias.clone()
     };
-    if webview.is_focused().unwrap_or(false) {
+    if super::window_has_focus(&webview) {
         super::notices::mark_seen(webview.app_handle(), &alias, &visible);
     }
     Ok(())
