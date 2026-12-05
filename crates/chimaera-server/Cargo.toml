@@ -119,3 +119,4 @@ nix = { workspace = true, features = ["term", "signal", "user"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 junction.workspace = true
+socket2.workspace = true

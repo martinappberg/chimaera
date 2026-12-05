@@ -34,6 +34,12 @@ same static binary is the daemon, the remote-connect client, and the operator's 
 - **On Windows**, `kill` has no SIGTERM: it calls `POST /api/v1/stop` (the graceful path SIGTERM takes
   on Unix, with a restart handoff), then falls back to `TerminateProcess` if the daemon doesn't exit
   (sessions are then lost).
+- **Hidden `agent-hook`:** the command a session's settings name for the agent's status line and
+  Claude's SessionStart hook (`chimaera agent-hook statusline|session-start --port N --session ID
+  --header FILE`, delegated to `chimaera_server::run_agent_hook`): stdin posted to the daemon with
+  the key from the session's header file, never argv. It runs before logging or the async runtime
+  start, so a status line repaint costs one small process. Like `serve`, its argument shapes are
+  load-bearing: running agents keep the line an older daemon wrote.
 - **Layering is strictly one-way:** the binary → server / remote → core. The binary crate is
   delegation-only.
 

@@ -10,6 +10,9 @@ use crate::{app, AppState, ServerConfig};
 
 /// Bind on 127.0.0.1, write the manifest, and serve until SIGINT/SIGTERM.
 pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
+    // The executable sessions' status line and SessionStart hook run, pinned
+    // before an update can replace the file under us (`agent_hook::hook_exe`).
+    crate::agent_hook::hook_exe();
     // A cluster workspace job: its data dir is the workspace's folder on the
     // shared filesystem, and the lease file there keeps it open in one job
     // at a time. A previous job of the same workspace may still be shutting

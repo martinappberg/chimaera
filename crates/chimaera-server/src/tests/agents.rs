@@ -537,8 +537,8 @@ async fn create_agent_spawns_command_with_generated_settings() {
     state.sessions.kill(&id).ok();
 }
 
-/// A session's runtime files (settings, MCP config, hook and statusline
-/// scripts, the key's header) go when its identity ends, and not before.
+/// A session's runtime files (settings, MCP config, the key's header) go
+/// when its identity ends, and not before.
 #[tokio::test]
 async fn ended_session_removes_its_runtime_files() {
     let state = test_state();
@@ -566,7 +566,6 @@ async fn ended_session_removes_its_runtime_files() {
     for want in [
         agents::settings_path(&runtime, &id),
         agents::mcp_config_path(&runtime, &id),
-        agents::hook_script_path(&runtime, &id),
         agents::statusline_header_path(&runtime, &id),
     ] {
         assert!(written.contains(&want), "{} not written", want.display());
@@ -642,7 +641,6 @@ async fn a_view_switch_keeps_the_runtime_files() {
     let kept = [
         agents::settings_path(&runtime, &id),
         agents::mcp_config_path(&runtime, &id),
-        agents::hook_script_path(&runtime, &id),
         agents::statusline_header_path(&runtime, &id),
     ];
     assert!(kept.iter().all(|p| p.exists()), "written at spawn");

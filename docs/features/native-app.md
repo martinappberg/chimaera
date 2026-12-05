@@ -20,7 +20,10 @@ app-build` (never the root `cargo`).
 
 - **What & when.** One executable, three roles selected by argv: default = the Tauri shell;
   `--daemon` = a headless `chimaera_server::run` (**the .app *is* the daemon** — unix only, see
-  the Windows section); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay.
+  the Windows section); `--askpass <prompt>` = the tiny `SSH_ASKPASS` relay. Checked before
+  all three, `agent-hook …` is the status line and SessionStart hook command the daemon names in
+  its sessions' settings (`chimaera_server::run_agent_hook`): the daemon's command is its own
+  executable, which here is the app's.
 - **Where it lives.** `main.rs` (dispatch order is load-bearing), `daemon.rs::run_headless`,
   `askpass.rs`.
 - **Key behaviors.** `--askpass` must stay lightweight — it must never spawn a daemon or window. The
