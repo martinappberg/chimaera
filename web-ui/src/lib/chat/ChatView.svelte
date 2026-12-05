@@ -1,7 +1,7 @@
 <script lang="ts">
   import { customModelSelection, modelChoice } from "./modelPicker";
   import { agentProductName } from "../shared/agentNames";
-  import { onDestroy, setContext, tick, untrack } from "svelte";
+  import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import { runCommandKey, type RunCommand } from "./runCommand";
   import { displayName, forkSession, rewindSession, renameSession, type Session } from "../workspace/sessions";
   import { fsValidate } from "../previews/files";
@@ -168,7 +168,9 @@
     /** Workspace terminals for @term: mention grants. */
     terminals?: TerminalOption[];
     onOpenTerminal?: (id: string) => void;
-    onUnlinkTerminal?: (id: string) => void;
+    /** What the pane shows of this session in the header: its
+     *  links and its changed files (the layout owns both). */
+    headerContext?: Snippet;
     /** Open a file path in an adjacent pane (the workbench path-click flow). */
     onOpenFile?: (path: string) => void;
     /** Kind-aware open: files → viewer pane, dirs → the Finder. A fallback:
@@ -202,7 +204,7 @@
     visible = true,
     terminals = [],
     onOpenTerminal,
-    onUnlinkTerminal,
+    headerContext,
     onOpenFile,
     onOpenPath,
     onForked,
@@ -1737,7 +1739,7 @@
     sendCommand({ type: "interrupt" }, "stop not sent");
   }
 
-  /** Esc or a Stop button. With Clear goal waiting, Esc — the composer's
+  /** Esc or the Stop button. With Clear goal waiting, Esc — the composer's
    *  own included — cancels it: Esc is the stop key, never a yes to a
    *  different question. */
   function interrupt(via: ConfirmVia = "pointer") {
@@ -3236,8 +3238,6 @@
     onPickEffort={pickEffort}
     onToggleUltracode={toggleUltracode}
     onToggleThinking={toggleThinking}
-    onInterrupt={interrupt}
-    stopArmed={stopConfirm !== null}
     onSetRemoteControl={setRemoteControl}
     onCompact={canCompact ? compactNow : undefined}
     autoCompact={autoCompactShown}
@@ -3247,6 +3247,7 @@
     onSignIn={readOnly || !catalogAgent?.signIn ? undefined : () => (signInRequested = true)}
     accountLimits={accountUsage?.rows}
     accountLimitReached={accountUsage?.limitReached}
+    context={headerContext}
   />
   {/if}
 
@@ -4141,8 +4142,6 @@
     {terminals}
     context={session.git ? branchContext : undefined}
     contextEnd={sameFile.notesFor(session.id).length > 0 ? fileNotice : undefined}
-    {onOpenTerminal}
-    {onUnlinkTerminal}
     {focused}
     {visible}
     {onSubmit}

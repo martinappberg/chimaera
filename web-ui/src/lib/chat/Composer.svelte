@@ -84,8 +84,6 @@
     terminals: TerminalOption[];
     context?: Snippet;
     contextEnd?: Snippet;
-    onOpenTerminal?: (id: string) => void;
-    onUnlinkTerminal?: (id: string) => void;
     focused: boolean;
     /** False while the owning retained chat tab is hidden. The draft remains
      *  mounted, but invisible running chrome must stay still. */
@@ -129,8 +127,6 @@
     terminals,
     context,
     contextEnd,
-    onOpenTerminal,
-    onUnlinkTerminal,
     focused,
     visible = true,
     onSubmit,
@@ -146,7 +142,6 @@
   }: Props = $props();
 
   const uid = $props.id();
-  const linkedTerminals = $derived(terminals.filter((t) => t.linkedAgentId === sessionId));
   /** One line of the default text inside the card's padding (the CSS
    *  `min-height` of the textarea). */
   const COMPOSER_MIN_HEIGHT = 42;
@@ -1225,20 +1220,9 @@
     </div>
   {/if}
 
-  {#if context || contextEnd || linkedTerminals.length > 0}
+  {#if context || contextEnd}
     <div class="context-row">
       {#if context}<div class="context-start">{@render context()}</div>{/if}
-      {#if linkedTerminals.length > 0}
-        <div class="terminal-links" aria-label="Terminal access">
-          {#each linkedTerminals as t (t.id)}
-            <span class="terminal-link">
-              <button class="terminal-open" title={[t.cwd, t.status, "Open linked terminal"].filter(Boolean).join(" · ")}
-                onclick={() => onOpenTerminal?.(t.id)}>{terminalLabel(t, terminals)}</button>
-              {#if onUnlinkTerminal}<button class="terminal-unlink" aria-label={`Unlink ${terminalLabel(t, terminals)}`} title="Remove this agent's terminal access" onclick={() => onUnlinkTerminal?.(t.id)}>×</button>{/if}
-            </span>
-          {/each}
-        </div>
-      {/if}
       {#if contextEnd}<div class="context-end">{@render contextEnd()}</div>{/if}
     </div>
   {/if}
@@ -1334,6 +1318,7 @@
             : nativeSuggestion ? `${nativeSuggestion} (Tab to accept)` : "Message the agent… · / commands · @ files"}
       rows={1}
       {disabled}
+      class="quiet-scrollbar"
     ></textarea>
     {#if hasNativeDecorations && spoken === null}
       <div class="ghost mod-decoration" bind:this={decoratedMirror} aria-hidden="true">{#each decoratedRuns as run, index (index)}<span style={uiStyle(run.props, "Text")}>{run.text}</span>{/each}&#8203;</div>
@@ -1388,44 +1373,44 @@
     <!-- The action button morphs with the turn: send when idle, stop while the
          agent works. Enter-to-send and Esc-to-stop keep working unchanged;
          mousedown is swallowed so a click never steals the textarea's focus
-         (the popovers' pick-time caret logic is focus-fragile). Hidden when
-         the chat has ended, matching the disabled textarea. -->
-    {#if !disabled}
-      {#if running}
-        <button
-          class="action stop"
-          class:armed={stopConfirm !== null}
-          data-stop-control="stop"
-          aria-label="interrupt the agent"
-          title="interrupt the agent (Esc)"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={(e) => onInterrupt(clickVia(e))}
-        >
-          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-            <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
-          </svg>
-        </button>
-      {:else}
-        <button
-          class="action send"
-          aria-label="send message"
-          title="send message (Enter)"
-          disabled={draft.trim().length === 0 && images.length === 0}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => submit()}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-            <path
-              d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-      {/if}
+         (the popovers' pick-time caret logic is focus-fragile). Send is
+         hidden when the chat takes no message, matching the disabled
+         textarea; Stop is the chat's only stop button, so it shows whenever
+         the agent works. -->
+    {#if running}
+      <button
+        class="action stop"
+        class:armed={stopConfirm !== null}
+        data-stop-control="stop"
+        aria-label="interrupt the agent"
+        title="interrupt the agent (Esc)"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={(e) => onInterrupt(clickVia(e))}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+        </svg>
+      </button>
+    {:else if !disabled}
+      <button
+        class="action send"
+        aria-label="send message"
+        title="send message (Enter)"
+        disabled={draft.trim().length === 0 && images.length === 0}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => submit()}
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+          <path
+            d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
     {/if}
   </div>
 </div>
@@ -1466,43 +1451,6 @@
   }
   .context-end {
     margin-left: auto;
-  }
-  .terminal-links {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    overflow-x: auto;
-  }
-  .terminal-links button {
-    font: inherit;
-    font-size: var(--text-xs);
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-  }
-  .terminal-links button:hover {
-    color: var(--fg);
-    background: var(--hover-tint);
-  }
-  .terminal-link {
-    display: inline-flex;
-    min-width: 0;
-    max-width: 100%;
-    border: 1px solid var(--edge);
-    border-radius: 5px;
-  }
-  .terminal-open {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 2px 5px;
-  }
-  .terminal-unlink {
-    flex: none;
-    padding: 2px 5px;
-    border-left: 1px solid var(--edge) !important;
   }
   .terminal-choice {
     display: flex;
@@ -1670,6 +1618,15 @@
      field is focused most of the time it is on screen. */
   textarea:focus {
     border-color: var(--focus-edge);
+  }
+  /* A long draft scrolls on the shared quiet thumb (app.css), not the
+     system's wide bar, and its track stops short of the rounded corners and
+     of the send and mic buttons that sit on the field's bottom edge. */
+  textarea::-webkit-scrollbar-track {
+    /* 38 = the 28px action button + 7px below + 3px clear. Physical sides:
+       the form WebKit's scrollbar parts are known to take. */
+    margin-top: 6px;
+    margin-bottom: 38px;
   }
   /* The hint in the empty box: the theme's muted ink, not the browser's
      default grey, so both curated themes hold. */
