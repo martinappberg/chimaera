@@ -128,6 +128,21 @@ impl ProcessTree {
         }
     }
 
+    /// Hang the tree up, as a closed terminal or a dropped ssh session
+    /// would. Unix: SIGHUP to the group, which a process may handle (and a
+    /// daemon that made its own session never sees). Windows has no hangup:
+    /// the job is ended.
+    pub fn hangup(&self) {
+        #[cfg(unix)]
+        {
+            signal_group(self.pgid, nix::sys::signal::Signal::SIGHUP);
+        }
+        #[cfg(windows)]
+        {
+            windows::terminate_job(&self.job);
+        }
+    }
+
     /// End every process in the tree now. Unix: SIGKILL to the group.
     /// Windows: terminate the job.
     pub fn kill(&self) {
