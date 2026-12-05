@@ -67,10 +67,11 @@ use tauri::{AppHandle, Manager, Webview};
 use tokio::sync::oneshot;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller3, ICoreWebView2Controller4,
-    ICoreWebView2Environment, ICoreWebView2NavigationStartingEventArgs, ICoreWebView2Settings3,
-    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2_10,
-    ICoreWebView2_18, ICoreWebView2_4, ICoreWebView2_5,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    ICoreWebView2Environment, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2PermissionRequestedEventArgs3, ICoreWebView2Settings3, ICoreWebView2Settings4,
+    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2_10, ICoreWebView2_18,
+    ICoreWebView2_4, ICoreWebView2_5, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
@@ -1542,7 +1543,20 @@ fn listen(label: &str, controller: &ICoreWebView2Controller, webview: &ICoreWebV
         let _ = webview.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                // WebView2 saves an answer given here in the profile by
+                // default, as that origin's answer from then on. The
+                // profile is the app's own page's too, and in path mode a
+                // proxied page has the workbench's origin: its denied
+                // microphone would then be the workbench's. The interface
+                // is as old as the saving; without it the request is
+                // still denied.
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = args3.SetSavesInProfile(false);
+                }
                 args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                let _ = args.PermissionKind(&mut kind);
+                tracing::debug!(kind = kind.0, "pane view: denied a permission request");
                 Ok(())
             })),
             &mut token,

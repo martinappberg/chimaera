@@ -28,7 +28,7 @@ interface ChordRule {
   relays(e: Chord, inText: boolean, mac: boolean): boolean;
   editable(
     e: { composedPath?: () => FakeNode[]; target?: FakeNode | null },
-    doc: { designMode: string; activeElement: FakeNode | null },
+    doc: { designMode: string; activeElement: FakeNode | null; queryCommandEnabled?: (command: string) => boolean },
   ): boolean;
 }
 
@@ -168,11 +168,66 @@ describe("the pane bridge's text-field test", () => {
     // the focused element is followed through the open roots.
     const host = el("my-form", { shadowRoot: { activeElement: el("my-field", { shadowRoot: { activeElement: inner } }) } });
     expect(at(host, host)).toBe(true);
-    // A closed root shows neither: a focused custom element counts.
-    const closed = el("fancy-input", { shadowRoot: null });
-    expect(at(closed, closed)).toBe(true);
     // An open root with a button focused inside is no text field.
     const plain = el("my-toolbar", { shadowRoot: { activeElement: el("button") } });
     expect(at(plain, plain)).toBe(false);
+  });
+
+  // A closed root shows neither the target nor the focus inside it: both
+  // read as the host. The document says whether its selection is in
+  // editable text.
+  const asked: string[] = [];
+  const behind = (host: FakeNode, caretInText: boolean): boolean =>
+    rule.editable(
+      { composedPath: () => [host, el("body")] },
+      {
+        designMode: "off",
+        activeElement: host,
+        queryCommandEnabled: (command) => {
+          asked.push(command);
+          return caretInText;
+        },
+      },
+    );
+
+  it("asks the document about a host whose root is closed", () => {
+    // A field in a closed root, on a custom element and on a plain div.
+    expect(behind(el("fancy-input"), true)).toBe(true);
+    expect(behind(el("div"), true)).toBe(true);
+    expect(behind(el("span"), true)).toBe(true);
+    // A button in a closed root, a focusable div, a custom element that is
+    // no field: the caret is in no text.
+    expect(behind(el("fancy-button"), false)).toBe(false);
+    expect(behind(el("div"), false)).toBe(false);
+    expect(behind(el("x-plain"), false)).toBe(false);
+    expect(new Set(asked)).toEqual(new Set(["insertText"]));
+  });
+
+  it("asks nothing where no root can be", () => {
+    asked.length = 0;
+    // The caret a field kept after a press on a button is no answer for
+    // the button, a link, a checkbox or the page itself.
+    expect(behind(el("button"), true)).toBe(false);
+    expect(behind(el("a"), true)).toBe(false);
+    expect(behind(el("input", { type: "checkbox" }), true)).toBe(false);
+    expect(behind(el("body"), true)).toBe(false);
+    // An open root answers for itself.
+    expect(behind(el("my-toolbar", { shadowRoot: { activeElement: null } }), true)).toBe(false);
+    expect(asked).toEqual([]);
+  });
+
+  it("takes a custom element for a field when the document cannot say", () => {
+    const closed = el("fancy-input");
+    expect(at(closed, closed)).toBe(true);
+    const div = el("div");
+    expect(at(div, div)).toBe(false);
+    const throws = {
+      designMode: "off",
+      activeElement: closed,
+      queryCommandEnabled: (): boolean => {
+        throw new Error("gone");
+      },
+    };
+    expect(rule.editable({ composedPath: () => [closed] }, throws)).toBe(true);
   });
 });

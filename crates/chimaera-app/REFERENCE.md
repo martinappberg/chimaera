@@ -130,7 +130,9 @@ over WebView2.
   workbench from a focused view. A text field in the page keeps its own
   editing chords (Ctrl+Shift+Arrow, which is also the workbench's pane-focus
   chord; Ctrl+Backspace; redo): the bridge's `chordRule` does not pass
-  those on while the focus is in one. `nav` steps `ZoomFactor` through
+  those on while the focus is in one. A closed shadow root hides the field:
+  for a focused element that could be its host, the bridge asks the document
+  whether its selection is in editable text. `nav` steps `ZoomFactor` through
   `zoom_step`. A view that hides or closes while it has the keyboard gives
   focus back to the owner's page.
 - **Passive wheel.** Chromium never chains a wheel out of one window into
@@ -153,7 +155,10 @@ over WebView2.
 - **What a view may ask of the machine: nothing.** In every view, a user's
   pane included (an agent drives a shared pane with trusted input, and a
   grant would stay in the profile the app's own page shares): permission
-  requests are denied, downloads cancelled, external URI schemes
+  requests are denied and the denial is not saved (`SetSavesInProfile(false)`:
+  WebView2 saves an answer in the profile by default, as that origin's from
+  then on, and in path mode a proxied page has the workbench's own origin),
+  downloads cancelled, external URI schemes
   (`mailto:`, `ms-…:`) never launched (`LaunchingExternalUriScheme`), a
   basic-auth challenge cancelled (the server's 401 page shows), a client
   certificate request answered without one, and `window.print()` does
@@ -161,6 +166,11 @@ over WebView2.
   page's script until closed). Web messages, host objects, autofill and
   password autosave are off. The one way out is `open_external`, http and
   https. This matches the macOS views, which have none of these either.
+  One thing a view does not undo: a grant already saved for an origin (the
+  user allowed the workbench the microphone) answers without the event, so
+  in path mode a proxied page in a view has it too, as it does in the
+  framed pane and in a browser. Path mode is the workbench's origin
+  ([browser pane](../../docs/features/browser-pane.md#key-constraints)).
 - **Agent driving** (`win/agent.rs`). Input is `Input.dispatchMouseEvent` /
   `dispatchKeyEvent` / `insertText` on the view's page, in CSS px at any
   page zoom: trusted events for the page, nothing on the desktop moves and

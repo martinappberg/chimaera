@@ -424,10 +424,34 @@
       if (node.localName === "input") return !TEXTLESS.has(String(node.type).toLowerCase());
       return node.isContentEditable === true;
     };
+    // What a page can attach a shadow root to, custom elements aside.
+    const SHADOW_HOSTS = new Set([
+      "article",
+      "aside",
+      "blockquote",
+      "div",
+      "footer",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "header",
+      "main",
+      "nav",
+      "p",
+      "section",
+      "span",
+    ]);
     // Whether the key goes to a text field: the event's innermost target,
     // or the focused element through open shadow roots. A closed root hides
-    // both, so a focused custom element with no open root counts as one:
-    // its caret keys stay with it.
+    // both, and the focus reads as its host. For a focused element that
+    // could be such a host the document is asked whether its selection is
+    // in editable text: a field's caret is, behind any root. A press on a
+    // button leaves the caret where it was, so the answer can be a stale
+    // yes; the chord then stays with the page, the safe side. Without that
+    // answer a custom element counts as a field.
     const editable = (e, doc) => {
       if (doc.designMode === "on") return true;
       const path = typeof e.composedPath === "function" ? e.composedPath() : [];
@@ -438,12 +462,17 @@
         active = active.shadowRoot.activeElement;
       }
       if (editableNode(active)) return true;
-      return (
-        !!active &&
-        typeof active.localName === "string" &&
-        active.localName.includes("-") &&
-        active.shadowRoot === null
-      );
+      if (!active || typeof active.localName !== "string" || active.shadowRoot !== null) return false;
+      const custom = active.localName.includes("-");
+      if (!custom && !SHADOW_HOSTS.has(active.localName)) return false;
+      try {
+        if (typeof doc.queryCommandEnabled === "function") {
+          return doc.queryCommandEnabled("insertText") === true;
+        }
+      } catch (_) {
+        // No answer: as below.
+      }
+      return custom;
     };
     // `e`: key, metaKey, ctrlKey, altKey, shiftKey, altGraph.
     const relays = (e, inText, mac) => {
@@ -484,7 +513,9 @@
         shiftKey: e.shiftKey,
         altGraph: e.getModifierState("AltGraph"),
       };
-      if (!chordRule.relays(chord, chordRule.editable(e, document), MAC)) return;
+      if (!chordRule.relays(chord, false, MAC)) return;
+      // The text-field test only where it changes the answer.
+      if (!chordRule.relays(chord, true, MAC) && chordRule.editable(e, document)) return;
       setTimeout(() => {
         if (e.defaultPrevented) return;
         post({
