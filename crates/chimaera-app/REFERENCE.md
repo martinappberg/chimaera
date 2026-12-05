@@ -201,7 +201,11 @@ path) remains the full check. Daemon-served pages include REMOTE hosts' UIs,
 so no grant is static: each daemon window receives a capability for its exact
 volatile label + current loopback port; the navigation guard advances with
 reconnects so stale granted ports cannot
-be revisited after reuse.
+be revisited after reuse. For the same reason there is no `capabilities/`
+folder: `build.rs` hands tauri-build its glob explicitly, because the default
+watches that folder unconditionally and cargo treats a missing watched path as
+changed, which recompiled the crate on every build. It watches the folder only
+if one exists.
 
 ## The single-instance plugin stays first
 
