@@ -196,6 +196,10 @@ fn close_status(close: &Close) -> ExitStatus {
     }
 }
 
+/// The exit status of a command the relay refused to start: the shell's own
+/// "found but could not be run". Never 255, which means the connection.
+pub(crate) const REFUSED_STATUS: i32 = 126;
+
 /// What a failed `ssh` looks like to a caller: exit 255 and its stderr.
 fn ssh_failed(stderr: String) -> Output {
     Output {
@@ -296,9 +300,35 @@ pub(crate) async fn exec(host: &str, spec: ExecSpec<'_>) -> anyhow::Result<Outpu
 }
 
 async fn relay_exec(host: &str, route: &Route, spec: ExecSpec<'_>) -> anyhow::Result<Output> {
-    // The dial is outside the command's deadline: it has bounds of its own,
-    // and a first connect may sit in a sign-in prompt or copy the binary.
-    let conn = match relay_conn(host, route, spec.batch).await {
+    let deadline = Duration::from_secs(spec.secs);
+    let waited = || {
+        anyhow!(
+            "{} timed out after {}s waiting for the connection to {host}",
+            spec.what,
+            spec.secs
+        )
+    };
+    let conn = if spec.batch {
+        // A call that never prompts gets its connection inside its own
+        // deadline, as a BatchMode ssh would: the wait behind another
+        // caller's dial and a dial of its own both count.
+        match tokio::time::timeout(deadline, relay_conn(host, route, true)).await {
+            Ok(conn) => conn,
+            Err(_) => return Err(waited()),
+        }
+    } else {
+        // A call that may prompt waits its deadline for another caller's
+        // dial (a first connect can sit in a sign-in or send a build for
+        // minutes), then fails as a timed-out ssh does. A dial of its own
+        // is outside the deadline: it has bounds of its own (the login, a
+        // copy that still moves, the relay's start).
+        let asked = Instant::now();
+        match tokio::time::timeout(deadline, slot(host, route).lock_owned()).await {
+            Ok(slot) => raise_in(slot, asked, host, route, false, None, &|_| {}).await,
+            Err(_) => return Err(waited()),
+        }
+    };
+    let conn = match conn {
         Ok(conn) => conn,
         Err(DialError::Ssh(stderr)) => return Ok(ssh_failed(stderr)),
         Err(DialError::Other(e)) => return Err(e),
@@ -318,7 +348,14 @@ async fn relay_exec(host: &str, route: &Route, spec: ExecSpec<'_>) -> anyhow::Re
         Ok(Err(StreamError::Limit(why))) => {
             Err(anyhow!(why)).with_context(|| format!("failed to collect {}", spec.what))
         }
-        Ok(Err(StreamError::Refused(why))) => Ok(ssh_failed(why)),
+        // The connection is fine and the relay said no to this one command
+        // (too many streams, a shell that could not be started). Not 255:
+        // that is a dropped link, which callers retry and report as one.
+        Ok(Err(StreamError::Refused(why))) => Ok(Output {
+            status: exit_status(REFUSED_STATUS),
+            stdout: Vec::new(),
+            stderr: format!("the relay on {host} refused the command: {why}").into_bytes(),
+        }),
         Ok(Err(StreamError::Lost(why))) => Ok(ssh_failed(conn.lost(&why))),
         // Dropping the exec resets its stream; the relay hangs the command up.
         Err(_) => bail!("{} timed out after {}s", spec.what, spec.secs),
@@ -499,6 +536,7 @@ pub(crate) enum ForwardChild {
         /// Boxed: a Windows `Child` is some 300 bytes, the relay arm a few
         /// pointers.
         child: Box<Child>,
+        _owned: Owned,
         /// The relay-carried first leg this ssh dials through, when it has
         /// one. Dropped with the child.
         _hop: Option<RelayForward>,
@@ -518,6 +556,7 @@ impl std::fmt::Debug for ForwardChild {
 impl From<Child> for ForwardChild {
     fn from(child: Child) -> Self {
         ForwardChild::Ssh {
+            _owned: Owned::of(&child),
             child: Box::new(child),
             _hop: None,
         }
@@ -569,6 +608,11 @@ impl ForwardChild {
 /// A listener on both loopbacks whose every connection becomes a `tcp`
 /// stream to `host:port` as seen from the relay's machine. It ends when
 /// stopped, dropped, or when the relay connection does.
+///
+/// [`RelayForward::hop`] is the other shape: the first leg of one ssh. It
+/// listens on `127.0.0.1` only and stops listening at its first connection,
+/// so the port is not a way to the node for anything else on this machine
+/// for longer than that ssh takes to dial it.
 pub(crate) struct RelayForward {
     done: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -576,6 +620,21 @@ pub(crate) struct RelayForward {
 
 impl RelayForward {
     fn listen(conn: Arc<Conn>, local: u16, host: String, port: u16) -> std::io::Result<Self> {
+        Self::start(conn, local, host, port, false)
+    }
+
+    /// The single-use listener an ssh dials as its first leg.
+    fn hop(conn: Arc<Conn>, local: u16, host: String, port: u16) -> std::io::Result<Self> {
+        Self::start(conn, local, host, port, true)
+    }
+
+    fn start(
+        conn: Arc<Conn>,
+        local: u16,
+        host: String,
+        port: u16,
+        once: bool,
+    ) -> std::io::Result<Self> {
         let bind = |addr: std::net::SocketAddr| -> std::io::Result<TcpListener> {
             let listener = std::net::TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
@@ -585,21 +644,37 @@ impl RelayForward {
         // `ssh -L` listens on both loopbacks, and a browser tries `[::1]`
         // first for a `*.localhost` name. Like ssh, a failed IPv6 bind is a
         // warning: the host may have no IPv6 loopback at all.
-        let v6 = bind((std::net::Ipv6Addr::LOCALHOST, local).into())
-            .map_err(|e| tracing::debug!("no [::1]:{local} listener for the forward: {e}"))
-            .ok();
+        let v6 = if once {
+            None
+        } else {
+            bind((std::net::Ipv6Addr::LOCALHOST, local).into())
+                .map_err(|e| tracing::debug!("no [::1]:{local} listener for the forward: {e}"))
+                .ok()
+        };
+        let mut v4 = Some(v4);
         let (done_tx, done) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut carried = JoinSet::new();
             loop {
                 let accepted = tokio::select! {
                     _ = conn.client.closed() => break,
-                    accepted = v4.accept() => accepted,
+                    accepted = accept_on(v4.as_ref()) => accepted,
                     accepted = accept_on(v6.as_ref()) => accepted,
-                    Some(_) = carried.join_next() => continue,
+                    Some(_) = carried.join_next() => {
+                        // A used hop whose one connection ended is over.
+                        if v4.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 match accepted {
                     Ok((sock, _)) => {
+                        if once {
+                            // Closed, not just unpolled: a second dial is
+                            // refused by the OS.
+                            v4 = None;
+                        }
                         let conn = Arc::clone(&conn);
                         let host = host.clone();
                         carried.spawn(async move {
@@ -753,7 +828,7 @@ pub(crate) async fn node_forward(
     };
     let conn = dialed(host, relay_conn(host, &login, false).await)?;
     let hop_port = ephemeral_port()?;
-    let hop = RelayForward::listen(conn, hop_port, node.to_string(), 22)
+    let hop = RelayForward::hop(conn, hop_port, node.to_string(), 22)
         .map_err(|e| TunnelPhaseError(format!("could not open the hop to {node}: {e}")))?;
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host);
@@ -785,7 +860,46 @@ pub(crate) async fn node_forward(
 
 // --- Relay connections ------------------------------------------------------------
 
+/// A long-lived ssh's processes, tied to this process's life on Windows.
+///
+/// `kill_on_drop` ends ssh itself, and only when the drop runs: an app that
+/// is killed or crashes runs none. Windows then leaves `ssh.exe` running
+/// (and what it started: a `ProxyCommand`, a `ProxyJump`'s own ssh) for as
+/// long as its connection attempt or its session lasts, a forward's local
+/// port with it. A job that ends when its last handle closes makes the
+/// system end the whole tree with us, however we go. Elsewhere this holds
+/// nothing.
+#[derive(Default)]
+pub(crate) struct Owned {
+    /// Held, never used: closing it is the event.
+    #[cfg(windows)]
+    _tree: Option<chimaera_core::proc::ProcessTree>,
+}
+
+impl Owned {
+    /// Take `child`, spawned a moment ago. A child that cannot be taken is
+    /// left as it was: it still ends with its `Child`.
+    pub(crate) fn of(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            let tree = child.id().and_then(|pid| {
+                chimaera_core::proc::ProcessTree::adopt(pid)
+                    .and_then(|tree| tree.end_with_owner().map(|()| tree))
+                    .map_err(|e| tracing::debug!("ssh {pid} is not tied to this process: {e}"))
+                    .ok()
+            });
+            Owned { _tree: tree }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Owned {}
+        }
+    }
+}
+
 /// Why a relay connection could not be raised.
+#[derive(Debug)]
 pub(crate) enum DialError {
     /// ssh itself failed (unreachable, refused, cancelled): its stderr.
     Ssh(String),
@@ -799,6 +913,7 @@ pub(crate) struct Conn {
     client: Client,
     /// The ssh process. `None` for a test's in-process relay.
     child: Mutex<Option<Child>>,
+    _owned: Owned,
     stderr: StderrTail,
     /// A via-alias route's first leg, held for the connection's life.
     _hop: Option<RelayForward>,
@@ -838,6 +953,18 @@ impl Sent {
             && self.local == local
             && self.len == meta.len()
             && self.modified == meta.modified().ok()
+    }
+}
+
+/// Where the bootstrap puts a build it is sent: the binary's own place when
+/// nothing was there, or beside a build that cannot relay for us. Only the
+/// first is the connect's binary in place; the second leaves the old build
+/// where a daemon would be started from, so the connect still deploys.
+fn installed_at(home: RemoteHome, beside: bool) -> String {
+    if beside {
+        bootstrap::side_path(&home.bin_path())
+    } else {
+        home.bin_path()
     }
 }
 
@@ -943,7 +1070,14 @@ struct Abandoned<'a> {
 impl Drop for Abandoned<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let stderr = format!("the sign-in was abandoned\n{ASKPASS_CANCELLED}");
+            // A dial that could prompt was dropped by its caller: a
+            // cancelled sign-in. One that could not was dropped by its
+            // caller's deadline, and there was no sign-in to cancel.
+            let stderr = if self.batch {
+                "gave up connecting: the caller's time ran out".to_string()
+            } else {
+                format!("the sign-in was abandoned\n{ASKPASS_CANCELLED}")
+            };
             self.slot.failed = Some(FailedDial::of(&DialError::Ssh(stderr), self.batch));
         }
     }
@@ -996,8 +1130,24 @@ pub(crate) async fn relay_conn_with(
     progress: &impl Fn(Phase),
 ) -> Result<Arc<Conn>, DialError> {
     let asked = Instant::now();
-    let slot = slot(host, route);
-    let mut slot = slot.lock().await;
+    let slot = slot(host, route).lock_owned().await;
+    raise_in(slot, asked, host, route, batch, binary, progress).await
+}
+
+/// The connection for a caller that holds `host`'s slot and asked for it at
+/// `asked`: the live one, the answer of the dial it waited behind, or a dial
+/// of its own. Holding the slot is what a dial in flight is: whoever has it
+/// is signing in, sending a build or starting the relay, so how long a
+/// caller waits for the slot is how long it waits for somebody else's dial.
+async fn raise_in(
+    mut slot: tokio::sync::OwnedMutexGuard<Slot>,
+    asked: Instant,
+    host: &str,
+    route: &Route,
+    batch: bool,
+    binary: Option<&Path>,
+    progress: &impl Fn(Phase),
+) -> Result<Arc<Conn>, DialError> {
     if let Some(conn) = &slot.conn {
         if conn.client.closed_reason().is_none() {
             conn.touch();
@@ -1098,6 +1248,9 @@ struct TestDial {
     refuse_batch: Option<String>,
     /// How many dials started.
     dials: Arc<std::sync::atomic::AtomicUsize>,
+    /// A file the bootstrap is taken to have been sent, and whether it went
+    /// beside a build already on the host.
+    sent: Option<(PathBuf, bool)>,
 }
 
 /// Raise one relay connection: run the one ssh, follow the bootstrap (send
@@ -1126,14 +1279,20 @@ async fn dial(
         let client = Client::connect(read, write)
             .await
             .map_err(|e| DialError::Other(anyhow!(e)))?;
+        let sent = plan.sent.as_ref().and_then(|(path, beside)| {
+            let meta = std::fs::metadata(path).ok()?;
+            let remote = installed_at(RemoteHome::current(), *beside);
+            Some(Sent::of(path, &meta, remote))
+        });
         return Ok(Conn {
             client,
             child: Mutex::new(None),
+            _owned: Owned::default(),
             stderr: StderrTail::none(),
             _hop: None,
             last_used: Mutex::new(Instant::now()),
             greeted: 0,
-            sent: None,
+            sent,
         });
     }
 
@@ -1154,7 +1313,7 @@ async fn dial(
             // alias's own relay connection.
             let alias = alias_conn(host, batch).await?;
             let port = ephemeral_port().map_err(DialError::Other)?;
-            let listener = RelayForward::listen(alias, port, node.clone(), 22)
+            let listener = RelayForward::hop(alias, port, node.clone(), 22)
                 .map_err(|e| DialError::Other(anyhow!("could not open the hop to {node}: {e}")))?;
             cmd.args(hop_opts(port, node));
             hop = Some(listener);
@@ -1173,6 +1332,7 @@ async fn dial(
     let (mut child, stdin) = crate::ssh_stdin::spawn(cmd)
         .await
         .map_err(|e| DialError::Other(anyhow!("failed to run ssh: {e}")))?;
+    let owned = Owned::of(&child);
     let mut stderr = StderrTail::drain(&mut child);
     let (Some(mut stdin), Some(stdout)) = (stdin, child.stdout.take()) else {
         return Err(DialError::Other(anyhow!("ssh's pipes were not opened")));
@@ -1182,7 +1342,8 @@ async fn dial(
     let started = async {
         let mut sent = None;
         let mut step = bounded(LOGIN_SECS, bootstrap::next_step(&mut reader)).await?;
-        if let Step::Need { os, arch } = &step {
+        if let Step::Need { os, arch, beside } = &step {
+            let installed_at = installed_at(home, *beside);
             let path = crate::resolve_binary_for(host, os, arch, binary, home, progress)
                 .await
                 .map_err(Unraised::Other)?;
@@ -1194,7 +1355,7 @@ async fn dial(
                 path.display()
             );
             match send_binary(host, &mut stdin, &path).await {
-                Ok(meta) => sent = Some(Sent::of(&path, &meta, home.bin_path())),
+                Ok(meta) => sent = Some(Sent::of(&path, &meta, installed_at)),
                 Err(unsent) => {
                     // The far end stopped reading. It usually said why first
                     // (a full disk, a quota): that line is the reason, not
@@ -1251,6 +1412,7 @@ async fn dial(
             Ok(Conn {
                 client,
                 child: Mutex::new(Some(child)),
+                _owned: owned,
                 greeted: stderr.mark(),
                 stderr,
                 _hop: hop,
@@ -1886,7 +2048,7 @@ mod tests {
         let plan = TestDial {
             gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
             refuse_batch: refuse_batch.map(str::to_string),
-            dials: Arc::default(),
+            ..TestDial::default()
         };
         TEST_DIAL.with(|d| *d.borrow_mut() = plan.clone());
         plan
@@ -2087,6 +2249,204 @@ mod tests {
         assert!(!sent.is(&local, "$HOME/.chimaera/bin/chimaera"));
         std::fs::remove_file(&local).unwrap();
         assert!(!sent.is(&local, "$HOME/.chimaera/bin/chimaera"));
+    }
+
+    /// What ends a held ssh when this process is killed: its job closes.
+    /// Dropping the handle is the same event, and the one a test can cause.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_held_ssh_and_what_it_started_end_when_their_owner_lets_go() {
+        // A stand-in for ssh that starts a child of its own (a ProxyCommand)
+        // and waits on it.
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let owned = Owned::of(&child);
+        // Not killed through the `Child`: only the job can end it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(child.try_wait().unwrap().is_none());
+        drop(owned);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the child outlived the job that held it")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_build_sent_beside_an_older_binary_is_not_the_connects_binary_in_place() {
+        relay_on();
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-transport-beside-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("chimaera");
+        std::fs::write(&local, b"this build").unwrap();
+        let bin = RemoteHome::current().bin_path();
+        // Nothing was at the binary's place: the bootstrap put this build
+        // there, and the connect that follows has nothing to copy. An older
+        // build was there: this one went beside it, the old one is still
+        // what a daemon would be started from, and the connect must deploy.
+        for (host, beside, in_place) in [
+            ("sent-in-place-host", false, true),
+            ("sent-beside-host", true, false),
+        ] {
+            TEST_DIAL.with(|d| d.borrow_mut().sent = Some((local.clone(), beside)));
+            assert!(relay_conn(host, &Route::Alias, false).await.is_ok());
+            assert_eq!(
+                bootstrap_installed(host, &local, &bin),
+                in_place,
+                "{host}: what `ensure_remote_binary` skips its deploy on"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_prompt_execs_deadline_covers_its_dial() {
+        let plan = gated_dials(None);
+        let host = "slow-dial-host";
+        let started = Instant::now();
+        let poll = ExecSpec::new("true").batch().secs(1).what("the poll");
+        let err = exec(host, poll).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the poll timed out after 1s waiting for the connection to slow-dial-host"
+        );
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 1);
+        // What it gave up on answers nobody who asks afterwards.
+        plan.gate.as_ref().unwrap().add_permits(1);
+        let again = exec(host, ExecSpec::new(&line("true", "ver>nul")).batch())
+            .await
+            .unwrap();
+        assert!(again.status.success());
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_exec_waits_its_deadline_for_another_callers_dial_and_no_longer() {
+        let plan = gated_dials(None);
+        let host = "held-dial-host";
+        // A connect sits in its sign-in.
+        let mut connect = Box::pin(relay_conn(host, &Route::Alias, false));
+        tokio::select! {
+            biased;
+            _ = &mut connect => panic!("the gate is shut"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let err = exec(host, ExecSpec::new("true").secs(1)).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ssh timed out after 1s waiting for the connection to held-dial-host"
+        );
+        assert_eq!(
+            plan.dials.load(Ordering::SeqCst),
+            1,
+            "the waiting exec dialed"
+        );
+        // The sign-in was not disturbed, and what it raises serves the next
+        // call.
+        plan.gate.as_ref().unwrap().add_permits(1);
+        assert!(connect.await.is_ok());
+        let out = exec(host, ExecSpec::new(&line("true", "ver>nul")))
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_exec_that_may_prompt_is_not_cut_off_in_its_own_sign_in() {
+        let plan = gated_dials(None);
+        let gate = plan.gate.clone().unwrap();
+        // Its sign-in takes longer than the command's own deadline.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            gate.add_permits(1);
+        });
+        let command = line("true", "ver>nul");
+        let out = exec("own-sign-in-host", ExecSpec::new(&command).secs(2))
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(plan.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_command_the_relay_refuses_is_not_a_dropped_connection() {
+        relay_on();
+        let host = "refusing-host";
+        // A command line no shell can be started with.
+        let out = exec(host, ExecSpec::new("exit\0")).await.unwrap();
+        assert_eq!(out.status.code(), Some(REFUSED_STATUS));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with(
+                "the relay on refusing-host refused the command: could not run the command"
+            ),
+            "{stderr}"
+        );
+        // Nothing that reads ssh's own failures takes it for one.
+        assert_ne!(out.status.code(), Some(255));
+        assert!(fatal_ssh_failure(host, &stderr).is_none());
+        // The connection is the same one, and still serves.
+        assert!(existing(host, &Route::Alias).is_some());
+        let again = exec(host, ExecSpec::new(&line("true", "ver>nul")))
+            .await
+            .unwrap();
+        assert!(again.status.success());
+    }
+
+    #[tokio::test]
+    async fn a_hop_listener_carries_one_connection_and_is_closed_to_any_other() {
+        relay_on();
+        // The far end (a node's sshd): answers a line, then holds the
+        // connection until its client goes.
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = [0u8; 5];
+                    if sock.read_exact(&mut asked).await.is_ok() {
+                        let _ = sock.write_all(b"pong\n").await;
+                    }
+                    let mut rest = Vec::new();
+                    let _ = sock.read_to_end(&mut rest).await;
+                });
+            }
+        });
+        let conn = relay_conn("hop-host", &Route::Alias, false)
+            .await
+            .ok()
+            .unwrap();
+        let local = ephemeral_port().unwrap();
+        let mut hop = RelayForward::hop(conn, local, "127.0.0.1".into(), remote).unwrap();
+        // Only the address the ssh dials is bound.
+        assert!(tokio::net::TcpStream::connect(("::1", local))
+            .await
+            .is_err());
+        let mut first = tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .unwrap();
+        first.write_all(b"ping\n").await.unwrap();
+        let mut answer = [0u8; 5];
+        first.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"pong\n");
+        // The first connection is still up, and the port is nobody else's
+        // way to the node.
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .is_err());
+        assert!(!hop.ended());
+        // It ends with the one connection it was for.
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), hop.wait())
+            .await
+            .expect("the hop outlived its connection");
     }
 
     /// The daemon-facing calls, unchanged for their callers: over the relay

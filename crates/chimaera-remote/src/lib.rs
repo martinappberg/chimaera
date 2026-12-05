@@ -3968,6 +3968,89 @@ mod tests {
             .expect("spawn shell")
     }
 
+    /// The relay's bootstrap is the one command line a relay connection
+    /// hands the account's login shell, so it runs under each of them too
+    /// (tcsh and fish read none of its syntax and reach it only through
+    /// `sh_wrap`), behind a profile that prints first: a banner, and a line
+    /// with no newline of its own. The marked lines are found past both,
+    /// and the bytes after them are left for the relay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relay_bootstrap_runs_under_every_login_shell_behind_a_noisy_profile() {
+        use relay::bootstrap::{self, Step};
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-relay-shells-{}",
+            std::process::id()
+        ));
+        // A stand-in chimaera: answers the probe, and as the "relay" echoes
+        // one line of its stdin.
+        let fake = format!(
+            "#!/bin/sh\nif [ \"$2\" = --probe ]; then echo '{}'; exit 0; fi\n\
+             IFS= read -r line; echo \"relay got:$line\"\n",
+            bootstrap::probe_line()
+        );
+        let run = |shell: &str, line: &str, stdin: &[u8]| -> Vec<u8> {
+            let mut child = std::process::Command::new(shell)
+                .args(["-c", line])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn shell");
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            child.wait_with_output().unwrap().stdout
+        };
+        for shell in login_shells() {
+            let _ = std::fs::remove_dir_all(&dir);
+            let bin = dir.join("bin").join("chimaera");
+            // What sshd hands the login shell, after what its profile says.
+            let line = format!(
+                "echo 'Welcome to login.example.edu'; printf 'quota 3 of 9 used'; {}",
+                sh_wrap(&bootstrap::script(bin.to_str().unwrap()))
+            );
+
+            // Nothing installed: it asks, takes the binary from stdin, and
+            // installs it as the binary itself.
+            let mut stdin = format!("{}\n", fake.len()).into_bytes();
+            stdin.extend_from_slice(fake.as_bytes());
+            stdin.extend_from_slice(b"first\n");
+            let out = run(shell, &line, &stdin);
+            let said = String::from_utf8_lossy(&out).into_owned();
+            let mut reader = tokio::io::BufReader::new(&out[..]);
+            assert!(
+                matches!(
+                    bootstrap::next_step(&mut reader).await,
+                    Ok(Step::Need { beside: false, .. })
+                ),
+                "{shell}: {said}"
+            );
+            assert_eq!(
+                bootstrap::next_step(&mut reader).await,
+                Ok(Step::Ready),
+                "{shell}: {said}"
+            );
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "relay got:first\n", "{shell}: {said}");
+            assert_eq!(std::fs::read_to_string(&bin).unwrap(), fake, "{shell}");
+
+            // Installed: it is run as it is, and nothing is asked for.
+            let out = run(shell, &line, b"second\n");
+            let said = String::from_utf8_lossy(&out).into_owned();
+            let mut reader = tokio::io::BufReader::new(&out[..]);
+            assert_eq!(
+                bootstrap::next_step(&mut reader).await,
+                Ok(Step::Ready),
+                "{shell}: {said}"
+            );
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "relay got:second\n", "{shell}: {said}");
+        }
+    }
+
     /// `sh_wrap`'s quoting is the one form every login shell reads the same:
     /// a script full of single quotes, double quotes, `$(…)`, `$((…))`,
     /// backslashes, and a `!` (csh history expansion — `tcsh -c "sh -c 'echo

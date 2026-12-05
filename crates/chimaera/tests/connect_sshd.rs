@@ -89,8 +89,11 @@ struct Sshd {
 
 impl Sshd {
     /// `None` = no usable sshd here (the reason is printed). `sftp`: the
-    /// case copies with `scp`, so the server must offer sftp.
-    fn start(name: &str, sftp: bool) -> Option<Sshd> {
+    /// case copies with `scp`, so the server must offer sftp. `greeting`:
+    /// every session prints before its command runs, as an account whose
+    /// profile echoes does (a banner, a quota line with no newline). Never
+    /// with `sftp`, whose protocol shares that stdout.
+    fn start(name: &str, sftp: bool, greeting: bool) -> Option<Sshd> {
         let unusable = |why: &str| -> Option<Sshd> {
             assert!(
                 !required(),
@@ -138,10 +141,16 @@ impl Sshd {
         // run it, only with the test's home; no command at all reads its
         // input to the end and succeeds.
         let session = file("session.sh");
+        let greet = if greeting {
+            "echo 'Welcome to login.example.edu'; echo 'motd: maintenance on Tuesday' >&2; \
+             printf 'quota: 3 of 9 GB used'\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &session,
             format!(
-                "#!/bin/sh\nHOME='{home}'; export HOME; cd \"$HOME\" || exit 1\n\
+                "#!/bin/sh\nHOME='{home}'; export HOME; cd \"$HOME\" || exit 1\n{greet}\
                  if [ -z \"${{SSH_ORIGINAL_COMMAND+x}}\" ]; then exec cat >/dev/null; fi\n\
                  exec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
                 home = remote_home.display()
@@ -412,9 +421,11 @@ async fn answers(connect: &Connect) -> bool {
 
 /// The whole flow over the relay: one sign-in carries the binary, the probe,
 /// the daemon start and the tunnel; a second connect finds everything there.
+/// The account greets every session on stdout first, where the relay's
+/// frames will follow: the bootstrap's marked lines are found behind it.
 #[tokio::test]
 async fn connect_over_the_relay_signs_in_once_and_reaches_the_daemon() {
-    let Some(server) = Sshd::start("r", false) else {
+    let Some(server) = Sshd::start("r", false, true) else {
         return;
     };
     let before = server.logins();
@@ -456,6 +467,41 @@ async fn connect_over_the_relay_signs_in_once_and_reaches_the_daemon() {
     second.interrupt();
 }
 
+/// A host that already holds a chimaera too old to relay. The bootstrap
+/// leaves it where it is and runs a copy of this build beside it; the connect
+/// must still put this build in the daemon's place before it starts one from
+/// there, or the old one is what runs.
+#[tokio::test]
+async fn connect_over_the_relay_replaces_an_older_binary_before_starting_from_it() {
+    let Some(server) = Sshd::start("o", false, false) else {
+        return;
+    };
+    let bin = server.remote_home.join(".chimaera-dev/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let old = bin.join("chimaera");
+    std::fs::write(
+        &old,
+        "#!/bin/sh\necho 'error: unrecognized subcommand' >&2\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_chimaera"));
+    let connect = Connect::run(&server, "relay", "old", Some(&binary));
+    assert!(
+        answers(&connect).await,
+        "no daemon answered past the older binary:\n{}",
+        connect.log()
+    );
+    assert_eq!(
+        std::fs::metadata(&old).unwrap().len(),
+        std::fs::metadata(&binary).unwrap().len(),
+        "the older binary is still where the daemon starts from"
+    );
+    // The relay itself runs from the copy beside it.
+    assert!(bin.join("chimaera-relay").is_file());
+    connect.interrupt();
+}
+
 /// The token in the manifest the "remote" daemon wrote.
 fn first_token(server: &Sshd) -> String {
     let manifest = server.remote_home.join(".chimaera-dev/data/manifest.json");
@@ -469,7 +515,7 @@ fn first_token(server: &Sshd) -> String {
 /// the tunnel.
 #[tokio::test]
 async fn connect_over_the_controlmaster_still_reaches_the_daemon() {
-    let Some(server) = Sshd::start("c", true) else {
+    let Some(server) = Sshd::start("c", true, false) else {
         return;
     };
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_chimaera"));

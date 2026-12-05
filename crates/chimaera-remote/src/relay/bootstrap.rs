@@ -6,8 +6,10 @@
 //! whatever a login profile prints first:
 //!
 //! - `chimaera-relay-bootstrap ready`: the next byte is the relay's `HELLO`.
-//! - `chimaera-relay-bootstrap need <uname -s> <uname -m>`: send a size line
-//!   and that many bytes of a chimaera built for that machine.
+//! - `chimaera-relay-bootstrap need <uname -s> <uname -m> <bin|side>`: send a
+//!   size line and that many bytes of a chimaera built for that machine. The
+//!   last word says where it will be installed: as the binary itself, or
+//!   beside the build already there.
 //! - `chimaera-relay-bootstrap fail <why>`: it gave up.
 //!
 //! The client sends nothing until it has read `ready` (or `need`), so the
@@ -22,6 +24,17 @@ pub const MARK: &str = "chimaera-relay-bootstrap";
 
 /// The first word of `chimaera relay --probe`'s answer.
 pub const PROBE_WORD: &str = "chimaera-relay";
+
+/// The last word of a `need` line: where what is sent will be installed. At
+/// the binary's own path (nothing was there), or beside the build that is
+/// ([`side_path`]).
+const AT_BIN: &str = "bin";
+const AT_SIDE: &str = "side";
+
+/// Where the script installs a relay copy when `bin` holds another build.
+pub fn side_path(bin: &str) -> String {
+    format!("{bin}-relay")
+}
 
 /// How much a login profile may print before the first marked line. Past it
 /// the output is not a greeting but a stream of something else.
@@ -38,9 +51,10 @@ pub fn probe_line() -> String {
 /// inside `sh -c '…'` under whatever login shell the account has.
 ///
 /// The binary is installed at `bin` when nothing is there, so the connect
-/// that follows finds its daemon binary in place; beside it (`<bin>-relay`)
+/// that follows finds its daemon binary in place; beside it ([`side_path`])
 /// when another build is there, because replacing the daemon's binary is the
-/// connect flow's decision, not the relay's.
+/// connect flow's decision, not the relay's. The `need` line says which, so
+/// the connect knows whether its binary is in place.
 pub fn script(bin: &str) -> String {
     script_for(bin, PROTOCOL_MIN, PROTOCOL_MAX)
 }
@@ -54,8 +68,8 @@ fn script_for(bin: &str, min: u16, max: u16) -> String {
          one() {{ printf %s \"$1\" | tr '\\n' ' ' | head -c 200; }}; \
          if ok \"$b\"; then rm -f \"$s\"; say ready; exec \"$b\" relay; fi; \
          if ok \"$s\"; then say ready; exec \"$s\" relay; fi; \
-         t=$b; [ -e \"$b\" ] && t=$s; n=$t.new.$$; \
-         say \"need $(uname -sm)\"; \
+         t=$b; w={AT_BIN}; if [ -e \"$b\" ]; then t=$s; w={AT_SIDE}; fi; n=$t.new.$$; \
+         say \"need $(uname -sm) $w\"; \
          IFS= read -r z || exit 1; \
          case \"$z\" in ''|*[!0-9]*) say 'fail no chimaera was sent'; exit 1;; esac; \
          e=$( {{ mkdir -p \"${{t%/*}}\" && head -c \"$z\" > \"$n\"; }} 2>&1 ) \
@@ -74,10 +88,13 @@ fn script_for(bin: &str, min: u16, max: u16) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     Ready,
-    /// The host has no usable chimaera: `uname -s` and `uname -m`, lowercase.
+    /// The host has no usable chimaera: `uname -s` and `uname -m`, lowercase,
+    /// and whether what is sent will be installed beside another build
+    /// ([`side_path`]) instead of as the binary itself.
     Need {
         os: String,
         arch: String,
+        beside: bool,
     },
     Fail(String),
 }
@@ -93,6 +110,10 @@ fn parse(line: &str) -> Option<Step> {
             Some(Step::Need {
                 os: parts.next()?.to_string(),
                 arch: parts.next()?.to_string(),
+                // Anything but "the binary's own place" reads as beside it:
+                // the connect then installs its binary itself, which is
+                // always right.
+                beside: parts.next() != Some(AT_BIN),
             })
         }
         "fail" => Some(Step::Fail(tail.trim().to_string())),
@@ -146,9 +167,22 @@ mod tests {
             parse("chimaera-relay-bootstrap need Linux x86_64\r\n"),
             Some(Step::Need {
                 os: "linux".into(),
-                arch: "x86_64".into()
+                arch: "x86_64".into(),
+                beside: true
             })
         );
+        // Where the copy goes rides the line; only "bin" is the binary's
+        // own place.
+        for (line, beside) in [
+            ("chimaera-relay-bootstrap need Linux x86_64 bin", false),
+            ("chimaera-relay-bootstrap need Linux x86_64 side", true),
+            ("chimaera-relay-bootstrap need Linux x86_64 elsewhere", true),
+        ] {
+            assert!(
+                matches!(parse(line), Some(Step::Need { beside: b, .. }) if b == beside),
+                "{line}"
+            );
+        }
         assert_eq!(
             parse("chimaera-relay-bootstrap fail copied 3 of 9 bytes"),
             Some(Step::Fail("copied 3 of 9 bytes".into()))
@@ -245,7 +279,12 @@ mod tests {
         stdin.extend_from_slice(body.as_bytes());
         stdin.extend_from_slice(b"after\n");
         let out = run(&script_for(bin.to_str().unwrap(), 1, 1), &stdin);
-        assert!(out.contains(&format!("{MARK} need ")), "{out}");
+        // It says the copy becomes the binary itself.
+        let need = out.lines().find(|l| l.contains(" need ")).unwrap_or("");
+        assert!(
+            matches!(parse(need), Some(Step::Need { beside: false, .. })),
+            "{out}"
+        );
         assert!(
             out.contains(&format!("{MARK} ready\nrelay:{}", bin.display())),
             "{out}"
@@ -275,8 +314,14 @@ mod tests {
             stdin.extend_from_slice(body.as_bytes());
             stdin.extend_from_slice(b"x\n");
             let out = run(&script_for(bin.to_str().unwrap(), 2, 3), &stdin);
-            let side = dir.join("bin/chimaera-relay");
+            let side = std::path::PathBuf::from(side_path(bin.to_str().unwrap()));
             assert!(out.contains(&format!("relay:{}", side.display())), "{out}");
+            // It says so: the connect must still install its own binary.
+            let need = out.lines().find(|l| l.contains(" need ")).unwrap_or("");
+            assert!(
+                matches!(parse(need), Some(Step::Need { beside: true, .. })),
+                "{out}"
+            );
             assert_eq!(std::fs::read_to_string(&bin).unwrap(), old);
             // The next connect finds the copy and sends nothing.
             let out = run(&script_for(bin.to_str().unwrap(), 2, 3), b"y\n");

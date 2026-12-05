@@ -11,14 +11,17 @@
 //!   receiver hands credit back as its consumer takes the bytes
 //!   ([`StreamTx::grant`]), so a slow consumer slows one stream only.
 //! - **The writer sends control frames first, then interactive streams, then
-//!   bulk ones**, one frame at a time. A file copy cannot starve a terminal.
+//!   bulk ones**, one frame at a time. A file copy cannot starve a terminal:
+//!   what a keystroke can find ahead of it on the link is what the copy had
+//!   already sent, at most one window (a second or two on a slow uplink,
+//!   nothing to notice on a fast one), never the rest of the file.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 use super::frame::{read_frame, Close, Frame, Hello, Kind, Open, Reset};
 
@@ -26,12 +29,23 @@ use super::frame::{read_frame, Close, Frame, Hello, Kind, Open, Reset};
 /// open terminal and chat, so this is sized for several busy windows.
 pub(crate) const MAX_STREAMS: usize = 256;
 
-/// Received bytes that may wait on consumers across ALL streams before the
-/// reader stops reading the connection. Per-stream windows alone would allow
-/// `MAX_STREAMS` full windows; this is the hard ceiling on what one end
-/// buffers. Reaching it takes dozens of stalled consumers at once, and then
-/// stalling the connection (which the client's ping notices) beats growing.
+/// Received bytes that may wait on consumers across ALL streams. Per-stream
+/// windows alone would allow `MAX_STREAMS` full windows; this is the hard
+/// ceiling on what one end buffers. Reaching it takes dozens of stalled
+/// consumers at once, and then the stream whose data would pass it is reset.
+/// The reader itself never stops: `WINDOW` and `PONG` frames are what the
+/// other streams, and the check that the link is alive, are waiting for.
 pub(crate) const MAX_BUFFERED: usize = 16 * 1024 * 1024;
+
+/// What a stream is reset with at [`MAX_BUFFERED`].
+const OVER_BUFFERED: &str = "too much undelivered data is waiting on this connection";
+
+/// Control frames (`OPEN`, `OPENED`, `RESET`, `WINDOW`, `PING`, `PONG`)
+/// that may wait for the writer. Each is owed for something bounded (a
+/// stream, a window's worth of data read, a ping), so a healthy connection
+/// stays far below this even with every stream busy; past it the peer is
+/// sending without reading what comes back, and the connection ends.
+const MAX_CONTROL_QUEUED: usize = 8192;
 
 /// The reason a connection reports when its peer closed it between frames:
 /// the clean end, as opposed to a failure.
@@ -96,7 +110,10 @@ struct Entry {
 
 struct Shared {
     role: Role,
+    /// Unbounded as a channel (it is fed from places that cannot wait: a
+    /// drop, the reader); bounded by count through [`Shared::control`].
     ctrl: mpsc::UnboundedSender<Frame>,
+    ctrl_waiting: AtomicUsize,
     interactive: mpsc::Sender<Frame>,
     bulk: mpsc::Sender<Frame>,
     streams: Mutex<HashMap<u32, Entry>>,
@@ -119,7 +136,6 @@ struct Shared {
     /// Hand credit back once this much has been consumed.
     grant_at: u32,
     buffered: AtomicUsize,
-    drained: Notify,
     /// Highest stream id the client has opened (relay side).
     last_open: AtomicU32,
 }
@@ -162,6 +178,7 @@ impl Mux {
         let shared = Arc::new(Shared {
             role,
             ctrl,
+            ctrl_waiting: AtomicUsize::new(0),
             interactive,
             bulk,
             streams: Mutex::new(HashMap::new()),
@@ -177,7 +194,6 @@ impl Mux {
             // wait for credit the receiver is still holding back.
             grant_at: (ours.window / 8).min(ours.window - ours.frame).max(1),
             buffered: AtomicUsize::new(0),
-            drained: Notify::new(),
             last_open: AtomicU32::new(0),
         });
         tokio::spawn(write_loop(
@@ -210,7 +226,7 @@ impl Mux {
         let stream = self.shared.register(id, Class::of(open))?;
         *next = id + 1;
         // Queued under the id's lock, on the one queue that keeps its order.
-        let _ = self.shared.ctrl.send(Frame::new(Kind::Open, id, payload));
+        self.shared.control(Frame::new(Kind::Open, id, payload));
         Ok(stream)
     }
 
@@ -231,10 +247,8 @@ impl Mux {
         if let Some(why) = self.closed_reason() {
             return Err(why);
         }
-        let _ = self
-            .shared
-            .ctrl
-            .send(Frame::new(Kind::Ping, 0, id.to_be_bytes().to_vec()));
+        self.shared
+            .control(Frame::new(Kind::Ping, 0, id.to_be_bytes().to_vec()));
         rx.await.map_err(|_| {
             self.closed_reason()
                 .unwrap_or_else(|| "the relay connection ended".to_string())
@@ -270,6 +284,17 @@ impl Mux {
 }
 
 impl Shared {
+    /// Queue a control frame for the writer. Never waits, and never lets
+    /// the queue grow without end: see [`MAX_CONTROL_QUEUED`]. Not to be
+    /// called with the streams locked (ending the connection takes it).
+    fn control(&self, frame: Frame) {
+        if self.ctrl_waiting.fetch_add(1, Ordering::Relaxed) >= MAX_CONTROL_QUEUED {
+            self.shut("the peer stopped reading the relay connection".to_string());
+            return;
+        }
+        let _ = self.ctrl.send(frame);
+    }
+
     fn register(self: &Arc<Self>, id: u32, class: Class) -> Result<Stream, String> {
         let (tx, rx) = mpsc::unbounded_channel();
         let credit = Arc::new(Semaphore::new(self.peer_window as usize));
@@ -308,7 +333,6 @@ impl Shared {
         };
         entry.credit.close();
         self.buffered.fetch_sub(entry.queued, Ordering::Relaxed);
-        self.drained.notify_one();
         true
     }
 
@@ -324,7 +348,6 @@ impl Shared {
         }
         lock(&self.pings).clear();
         self.buffered.store(0, Ordering::Relaxed);
-        self.drained.notify_one();
     }
 
     fn deliver(&self, id: u32, event: Event) {
@@ -353,7 +376,7 @@ impl Shared {
                     return Err(format!("stream id {id} is not new"));
                 }
                 let refuse = |why: &str| {
-                    let _ = self.ctrl.send(Frame::json(
+                    self.control(Frame::json(
                         Kind::Reset,
                         id,
                         &Reset {
@@ -384,21 +407,42 @@ impl Shared {
             }
             Kind::Data | Kind::DataErr => {
                 let len = frame.payload.len();
-                let mut streams = lock(&self.streams);
-                // Unknown stream: a frame that crossed our RESET. Dropped.
-                if let Some(entry) = streams.get_mut(&id) {
-                    if len > entry.allowed as usize {
-                        return Err(format!("stream {id} was sent past its window"));
+                let mut over = false;
+                {
+                    let mut streams = lock(&self.streams);
+                    // Unknown stream: a frame that crossed our RESET. Dropped.
+                    if let Some(entry) = streams.get_mut(&id) {
+                        if len > entry.allowed as usize {
+                            return Err(format!("stream {id} was sent past its window"));
+                        }
+                        if self.buffered.load(Ordering::Relaxed) + len > MAX_BUFFERED {
+                            over = true;
+                        } else {
+                            entry.allowed -= len as u32;
+                            entry.queued += len;
+                            self.buffered.fetch_add(len, Ordering::Relaxed);
+                            let event = if frame.kind == Kind::Data {
+                                Event::Data(frame.payload)
+                            } else {
+                                Event::DataErr(frame.payload)
+                            };
+                            let _ = entry.tx.send(event);
+                        }
                     }
-                    entry.allowed -= len as u32;
-                    entry.queued += len;
-                    self.buffered.fetch_add(len, Ordering::Relaxed);
-                    let event = if frame.kind == Kind::Data {
-                        Event::Data(frame.payload)
-                    } else {
-                        Event::DataErr(frame.payload)
-                    };
-                    let _ = entry.tx.send(event);
+                }
+                if over {
+                    // The ceiling holds by ending this stream, not by
+                    // leaving the connection unread.
+                    self.deliver(id, Event::Reset(OVER_BUFFERED.to_string()));
+                    if self.remove(id) {
+                        self.control(Frame::json(
+                            Kind::Reset,
+                            id,
+                            &Reset {
+                                reason: OVER_BUFFERED.to_string(),
+                            },
+                        ));
+                    }
                 }
             }
             Kind::Eof => self.deliver(id, Event::Eof),
@@ -431,7 +475,7 @@ impl Shared {
                 if frame.payload.len() != 8 {
                     return Err("malformed PING frame".into());
                 }
-                let _ = self.ctrl.send(Frame::new(Kind::Pong, 0, frame.payload));
+                self.control(Frame::new(Kind::Pong, 0, frame.payload));
             }
             Kind::Pong => {
                 if let Ok(bytes) = <[u8; 8]>::try_from(frame.payload.as_slice()) {
@@ -460,7 +504,10 @@ async fn write_loop<W>(
         let frame = tokio::select! {
             biased;
             _ = closed.wait_for(Option::is_some) => break,
-            Some(frame) = ctrl.recv() => frame,
+            Some(frame) = ctrl.recv() => {
+                shared.ctrl_waiting.fetch_sub(1, Ordering::Relaxed);
+                frame
+            }
             Some(frame) = interactive.recv() => frame,
             Some(frame) = bulk.recv() => frame,
             else => break,
@@ -483,19 +530,10 @@ where
 {
     let mut closed = shared.closed.subscribe();
     let why = loop {
-        let read = async {
-            // Over the buffer ceiling: leave the bytes in the pipe until
-            // consumers catch up. `notify_one` stores a wake-up, so one sent
-            // between the check and the wait is not lost.
-            while shared.buffered.load(Ordering::Relaxed) > MAX_BUFFERED {
-                shared.drained.notified().await;
-            }
-            read_frame(&mut reader, shared.frame).await
-        };
         let frame = tokio::select! {
             biased;
             _ = closed.wait_for(Option::is_some) => return,
-            frame = read => frame,
+            frame = read_frame(&mut reader, shared.frame) => frame,
         };
         match frame {
             Ok(Some(frame)) => {
@@ -587,17 +625,15 @@ impl StreamTx {
     }
 
     pub(crate) fn opened(&self) {
-        let _ = self
-            .shared
-            .ctrl
-            .send(Frame::new(Kind::Opened, self.id, Vec::new()));
+        self.shared
+            .control(Frame::new(Kind::Opened, self.id, Vec::new()));
     }
 
     /// Abort the stream. Does nothing when it already ended, so every exit
     /// path may call it.
     pub(crate) fn reset(&self, reason: &str) {
         if self.shared.remove(self.id) {
-            let _ = self.shared.ctrl.send(Frame::json(
+            self.shared.control(Frame::json(
                 Kind::Reset,
                 self.id,
                 &Reset {
@@ -610,23 +646,25 @@ impl StreamTx {
     /// The consumer took `n` received bytes: count them toward the next
     /// `WINDOW` and send it once enough have gathered.
     pub(crate) fn grant(&self, n: usize) {
-        let mut streams = lock(&self.shared.streams);
-        let Some(entry) = streams.get_mut(&self.id) else {
-            return;
-        };
-        let n = n.min(entry.queued);
-        entry.queued -= n;
-        entry.ungranted += n as u32;
-        self.shared.buffered.fetch_sub(n, Ordering::Relaxed);
-        self.shared.drained.notify_one();
-        if entry.ungranted >= self.shared.grant_at {
+        let window = {
+            let mut streams = lock(&self.shared.streams);
+            let Some(entry) = streams.get_mut(&self.id) else {
+                return;
+            };
+            let n = n.min(entry.queued);
+            entry.queued -= n;
+            entry.ungranted += n as u32;
+            self.shared.buffered.fetch_sub(n, Ordering::Relaxed);
+            if entry.ungranted < self.shared.grant_at {
+                return;
+            }
             entry.allowed += entry.ungranted;
-            let _ = self.shared.ctrl.send(Frame::new(
-                Kind::Window,
-                self.id,
-                entry.ungranted.to_be_bytes().to_vec(),
-            ));
-            entry.ungranted = 0;
-        }
+            std::mem::take(&mut entry.ungranted)
+        };
+        self.shared.control(Frame::new(
+            Kind::Window,
+            self.id,
+            window.to_be_bytes().to_vec(),
+        ));
     }
 }

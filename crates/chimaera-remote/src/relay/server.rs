@@ -5,11 +5,12 @@
 //! client, no timers and no work of its own. Idle, it sleeps in `read`. When
 //! its stdin closes it hangs up what it started and exits.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chimaera_core::proc::ProcessTree;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,6 +32,88 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// the client's deadline, though the command itself is long done.
 const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
+/// Where a `tcp` stream may connect. sshd connects where a `-L` asks unless
+/// the site's `sshd_config` says otherwise (`AllowTcpForwarding`,
+/// `PermitOpen`); the relay is a process of the user's and those settings do
+/// not reach it. So it is not a forwarder to anywhere. It connects to what
+/// chimaera opens and refuses the rest:
+///
+/// - this machine's own loopback, an unprivileged port: the user's daemon;
+/// - port 22 of any machine: the sshd of a login or compute node, the first
+///   leg of the ssh that goes there;
+/// - an unprivileged port on a node one of this account's job-hosts runs on,
+///   as the cluster folder's `j/<job>/host.json` records it: a job's
+///   job-host and the workspaces' daemons it starts.
+pub(crate) struct Targets {
+    /// The cluster folders this relay's install may hold (the release
+    /// home's, and a dev home's one level down).
+    cluster_dirs: Vec<PathBuf>,
+    nodes: Mutex<Nodes>,
+}
+
+#[derive(Default)]
+struct Nodes {
+    known: HashSet<String>,
+    read: Option<Instant>,
+}
+
+/// How soon the job folders may be read again for a node not seen in them.
+/// A stream to a node whose job just started is asked for right after the
+/// client read that same record, so one fresh read finds it.
+const NODES_REREAD: Duration = Duration::from_secs(2);
+
+impl Targets {
+    /// For the relay installed at `exe` (`<home>/bin/chimaera`, or the
+    /// relay copy beside it).
+    pub(crate) fn of_install(exe: Option<&Path>) -> Self {
+        let home = exe.and_then(Path::parent).and_then(Path::parent);
+        Targets {
+            cluster_dirs: home
+                .map(|home| vec![home.join("cluster"), home.join("data").join("cluster")])
+                .unwrap_or_default(),
+            nodes: Mutex::default(),
+        }
+    }
+
+    fn here() -> Self {
+        Self::of_install(std::env::current_exe().ok().as_deref())
+    }
+
+    /// Whether `host:port` is one of the places above. Reads the job
+    /// folders (a network filesystem) for a node it has not seen: call it
+    /// off the reactor.
+    pub(crate) fn allows(&self, host: &str, port: u16) -> bool {
+        if port == 22 {
+            return true;
+        }
+        if port < 1024 {
+            return false;
+        }
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if loopback {
+            return true;
+        }
+        let node = host.to_ascii_lowercase();
+        let mut nodes = lock(&self.nodes);
+        if nodes.known.contains(&node) {
+            return true;
+        }
+        if nodes.read.is_some_and(|at| at.elapsed() < NODES_REREAD) {
+            return false;
+        }
+        nodes.read = Some(Instant::now());
+        for dir in &self.cluster_dirs {
+            nodes
+                .known
+                .extend(chimaera_core::cluster::job_host_nodes(dir));
+        }
+        nodes.known.contains(&node)
+    }
+}
+
 /// The process trees of running execs, so all of them can be hung up when
 /// the connection ends, before the handler tasks get to run.
 type Trees = Arc<Mutex<HashMap<u64, Arc<ProcessTree>>>>;
@@ -46,7 +129,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with(reader, writer, Hello::ours()).await
+    serve_with(reader, writer, Hello::ours(), Targets::here()).await
 }
 
 /// [`serve`] announcing `ours` (tests use it to stand in for another
@@ -55,6 +138,7 @@ pub(crate) async fn serve_with<R, W>(
     mut reader: R,
     mut writer: W,
     ours: Hello,
+    targets: Targets,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -64,6 +148,7 @@ where
     agree(&ours, &theirs)?;
     let (mux, mut opened) = Mux::start(Role::Relay, reader, writer, &ours, &theirs);
     let trees: Trees = Arc::default();
+    let targets = Arc::new(targets);
     let mut next_tree = 0u64;
     let why = loop {
         tokio::select! {
@@ -75,7 +160,7 @@ where
                         tokio::spawn(exec(stream, command, stdin, Arc::clone(&trees), next_tree));
                     }
                     Open::Tcp { host, port } => {
-                        tokio::spawn(tcp(stream, host, port));
+                        tokio::spawn(tcp(stream, host, port, Arc::clone(&targets)));
                     }
                     Open::Put { path } => {
                         tokio::spawn(put(stream, path));
@@ -228,8 +313,19 @@ async fn exec(mut stream: Stream, command: String, stdin: bool, trees: Trees, ke
     tx.close(&close_of(status)).await;
 }
 
-async fn tcp(stream: Stream, host: String, port: u16) {
+async fn tcp(stream: Stream, host: String, port: u16, targets: Arc<Targets>) {
     let tx = stream.tx();
+    let allowed = tokio::task::spawn_blocking({
+        let host = host.clone();
+        move || targets.allows(&host, port)
+    });
+    if !allowed.await.unwrap_or(false) {
+        tx.reset(&format!(
+            "the relay does not connect to {host}:{port}: only to this host's own ports, \
+             a node's sshd, and the nodes this account's jobs run on"
+        ));
+        return;
+    }
     let connect = TcpStream::connect((host.as_str(), port));
     let sock = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         Ok(Ok(sock)) => sock,
@@ -258,13 +354,36 @@ fn put_path(path: &str) -> PathBuf {
         .join(path)
 }
 
+/// The file a `put` to `path` is written to before it has all arrived:
+/// beside the target, so the rename that finishes it stays on one
+/// filesystem, and named for this relay and this copy alone.
+fn staged_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".part-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+/// A copy lands in a file of its own and takes the target's name only once
+/// every byte is written: a copy cut short leaves the target as it was, and
+/// a file something is reading or running is replaced, never truncated.
 async fn put(mut stream: Stream, path: String) {
     let tx = stream.tx();
-    let path = put_path(&path);
-    let file = match tokio::fs::File::create(&path).await {
+    let target = put_path(&path);
+    let path = staged_path(&target);
+    let file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+    {
         Ok(file) => file,
         Err(e) => {
-            tx.reset(&format!("could not write {}: {e}", path.display()));
+            tx.reset(&format!("could not write {}: {e}", target.display()));
             return;
         }
     };
@@ -291,11 +410,17 @@ async fn put(mut stream: Stream, path: String) {
             },
             written = &mut writer => {
                 match written {
-                    Ok(Ok(bytes)) => {
-                        tx.close(&Close { code: Some(0), signal: None, bytes: Some(bytes) }).await;
-                    }
+                    Ok(Ok(bytes)) => match tokio::fs::rename(&path, &target).await {
+                        Ok(()) => {
+                            tx.close(&Close { code: Some(0), signal: None, bytes: Some(bytes) }).await;
+                        }
+                        Err(e) => {
+                            tx.reset(&format!("could not put {} in place: {e}", target.display()));
+                            let _ = tokio::fs::remove_file(&path).await;
+                        }
+                    },
                     Ok(Err(e)) => {
-                        tx.reset(&format!("writing {} failed: {e}", path.display()));
+                        tx.reset(&format!("writing {} failed: {e}", target.display()));
                         let _ = tokio::fs::remove_file(&path).await;
                     }
                     Err(_) => {}

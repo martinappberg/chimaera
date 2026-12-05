@@ -9,8 +9,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::client::{Client, StreamError};
 use super::frame::{read_frame, Frame, Hello, Kind, Open, Reset, MAX_DATA, WINDOW};
-use super::mux::MAX_STREAMS;
-use super::server::{serve, serve_with};
+use super::mux::{Mux, Role, MAX_BUFFERED, MAX_STREAMS};
+use super::server::{serve, serve_with, Targets};
 
 type Half = (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>);
 
@@ -289,6 +289,145 @@ async fn a_tcp_stream_to_a_port_nobody_listens_on_is_refused_with_the_reason() {
     );
 }
 
+#[test]
+fn the_relay_connects_only_where_chimaera_itself_goes() {
+    let home = chimaera_core::test_support::temp_path("chimaera-relay-targets");
+    let record = |job: &str, node: &str| {
+        let dir = home.join("cluster").join("j").join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = chimaera_core::cluster::HostRecord {
+            job: job.into(),
+            node: node.into(),
+            port: 4100,
+            ..Default::default()
+        };
+        std::fs::write(dir.join("host.json"), serde_json::to_string(&host).unwrap()).unwrap();
+    };
+    record("j-0000aaaa", "Node7.Example");
+    // The relay copy beside the binary serves the same home.
+    let targets = Targets::of_install(Some(&home.join("bin").join("chimaera-relay")));
+
+    // This machine's own unprivileged ports: the user's daemon.
+    for host in ["127.0.0.1", "localhost", "LocalHost", "::1", "127.0.0.9"] {
+        assert!(targets.allows(host, 4100), "{host}");
+        assert!(!targets.allows(host, 80), "{host}");
+        assert!(!targets.allows(host, 631), "{host}");
+    }
+    // Any machine's sshd: a login or compute node's, the first leg of an ssh.
+    for host in ["127.0.0.1", "node9.example", "192.0.2.10"] {
+        assert!(targets.allows(host, 22), "{host}");
+    }
+    // A node one of this account's jobs runs on: unprivileged ports only.
+    assert!(targets.allows("node7.example", 4100));
+    assert!(targets.allows("NODE7.example", 51_234));
+    assert!(!targets.allows("node7.example", 80));
+    assert!(!targets.allows("node7.example", 443));
+    // Nowhere else: not another node, not an address, not a service a
+    // forward could have been pointed at.
+    for (host, port) in [
+        ("node8.example", 4100),
+        ("192.0.2.10", 8080),
+        ("169.254.169.254", 80),
+        ("db.internal.example", 5432),
+        ("node7.example.evil.example", 4100),
+    ] {
+        assert!(!targets.allows(host, port), "{host}:{port}");
+    }
+    // A job that starts later is found: its record is read again, though
+    // not for every refused connection (the folder is a network filesystem).
+    record("j-0000bbbb", "node8.example");
+    assert!(!targets.allows("node8.example", 4100), "read again at once");
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(targets.allows("node8.example", 4100));
+
+    // A relay that cannot tell where it is installed knows no nodes.
+    let nowhere = Targets::of_install(None);
+    assert!(nowhere.allows("127.0.0.1", 4100));
+    assert!(nowhere.allows("node7.example", 22));
+    assert!(!nowhere.allows("node7.example", 4100));
+}
+
+#[tokio::test]
+async fn a_tcp_stream_to_anywhere_else_is_refused_and_says_what_is_allowed() {
+    let (client, _served) = connected().await;
+    for (host, port) in [("192.0.2.10", 8080), ("127.0.0.1", 80)] {
+        let (_app, accepted) = socket_pair().await;
+        let started = Instant::now();
+        let err = client.tunnel(accepted, host, port).await.unwrap_err();
+        assert!(
+            matches!(&err, StreamError::Refused(why)
+                if why.contains(&format!("the relay does not connect to {host}:{port}"))
+                    && why.contains("the nodes this account's jobs run on")),
+            "{err}"
+        );
+        // Refused before any connection was tried: 192.0.2.0/24 answers
+        // nobody, and a try would have sat in its timeout.
+        assert!(started.elapsed() < Duration::from_secs(5), "{host}");
+    }
+    // The connection is none the worse for it.
+    assert_eq!(client.mux().stream_count(), 0);
+    client.ping().await.unwrap();
+}
+
+fn staged_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".part-"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_copy_takes_its_name_only_when_whole_and_one_cut_short_leaves_what_was_there() {
+    let (client, _served) = connected().await;
+    let client = std::sync::Arc::new(client);
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-put-staged");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("chimaera");
+    std::fs::write(&dest, b"the build in use").unwrap();
+
+    // A copy that stops half way: its source stays open and sends no more.
+    let (mut feed, body) = tokio::io::duplex(64 * 1024);
+    feed.write_all(&[7u8; 40_000]).await.unwrap();
+    let put = tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        let dest = dest.to_str().unwrap().to_string();
+        async move { client.put(body, &dest).await }
+    });
+    for _ in 0..200 {
+        if staged_files(&dir) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        staged_files(&dir),
+        1,
+        "the copy is written beside its target"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the build in use");
+    put.abort();
+    let _ = put.await;
+    for _ in 0..200 {
+        if staged_files(&dir) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(staged_files(&dir), 0, "an abandoned copy left its file");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the build in use");
+
+    // A whole copy replaces it.
+    let wrote = client
+        .put(&b"the new build"[..], dest.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(wrote, 13);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the new build");
+    assert_eq!(staged_files(&dir), 0);
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
 #[tokio::test]
 async fn put_writes_the_file_and_an_unwritable_path_is_refused() {
     let (client, _served) = connected().await;
@@ -386,17 +525,19 @@ async fn a_large_copy_does_not_hold_up_interactive_traffic() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(during_copy >= 5, "the copy ended too soon to test against");
-    // One window (256 KiB) can be ahead of the keystroke: a quarter second
-    // at this rate, plus the pipes' own buffers. All of the remaining copy
-    // would be seconds.
-    assert!(
-        worst < Duration::from_millis(1200),
-        "an echo took {worst:?} behind a copy"
-    );
     assert_eq!(copy.await.unwrap().unwrap(), COPY as u64);
+    let copy_took = copy_started.elapsed();
     assert!(
-        copy_started.elapsed() > Duration::from_secs(3),
+        copy_took > Duration::from_secs(3),
         "the link was not throttled; the test proved nothing"
+    );
+    // One window (256 KiB) can be ahead of a keystroke: a sixteenth of this
+    // copy, plus the pipes' own buffers. Held up behind the copy itself, the
+    // first echoes would take most of it. Measured against the copy and not
+    // the clock: a loaded machine slows both.
+    assert!(
+        worst < copy_took / 3,
+        "an echo took {worst:?} behind a copy of {copy_took:?}"
     );
     assert_eq!(std::fs::metadata(&dest).unwrap().len(), COPY as u64);
 }
@@ -406,7 +547,7 @@ async fn both_ends_settle_on_the_newest_version_they_share() {
     // A newer app against an older remote binary, then the reverse.
     for (client_hello, relay_hello) in [(hello(1, 3), hello(1, 1)), (hello(1, 1), hello(1, 3))] {
         let ((cr, cw), (sr, sw)) = pipe();
-        let _served = tokio::spawn(serve_with(sr, sw, relay_hello));
+        let _served = tokio::spawn(serve_with(sr, sw, relay_hello, Targets::of_install(None)));
         let client = Client::connect_with(cr, cw, client_hello).await.unwrap();
         assert_eq!(client.version, 1);
         let out = client
@@ -421,7 +562,7 @@ async fn both_ends_settle_on_the_newest_version_they_share() {
 async fn versions_that_do_not_meet_fail_on_both_ends_with_a_plain_message() {
     for (client_hello, relay_hello) in [(hello(2, 3), hello(1, 1)), (hello(1, 1), hello(2, 3))] {
         let ((cr, cw), (sr, sw)) = pipe();
-        let served = tokio::spawn(serve_with(sr, sw, relay_hello));
+        let served = tokio::spawn(serve_with(sr, sw, relay_hello, Targets::of_install(None)));
         let err = Client::connect_with(cr, cw, client_hello)
             .await
             .err()
@@ -570,6 +711,8 @@ async fn a_sender_stops_at_the_window_until_credit_comes_back() {
         received += frame.payload.len() as u32;
     }
     assert_eq!(received, WINDOW, "exactly one window was sent");
+    // A quiet stretch, not a deadline: a slow machine can only make it pass.
+    // What fails it is a frame, and the frame counts below are exact.
     let more = tokio::time::timeout(
         Duration::from_millis(400),
         read_frame(&mut raw.reader, MAX_DATA),
@@ -585,6 +728,84 @@ async fn a_sender_stops_at_the_window_until_credit_comes_back() {
     .await;
     assert_eq!(raw.next().await.unwrap().payload.len(), MAX_DATA as usize);
     put.abort();
+}
+
+#[tokio::test]
+async fn data_past_the_receive_ceiling_resets_its_stream_and_the_connection_reads_on() {
+    // A relay end whose consumers never take a byte.
+    let ((reader, writer), (sr, sw)) = pipe();
+    let ours = Hello::ours();
+    let (mux, mut accepted) = Mux::start(Role::Relay, sr, sw, &ours, &ours);
+    let held = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(stream) = accepted.recv().await {
+            held.push(stream);
+        }
+    });
+    let mut raw = Raw { reader, writer };
+    let open = br#"{"kind":"put","path":"x"}"#.to_vec();
+    let chunk = vec![0u8; MAX_DATA as usize];
+    // As many full windows as the ceiling holds, each on a stream of its own.
+    let full = (MAX_BUFFERED / WINDOW as usize) as u32;
+    for id in 1..=full {
+        raw.send(Frame::new(Kind::Open, id, open.clone())).await;
+        for _ in 0..WINDOW / MAX_DATA {
+            raw.send(Frame::new(Kind::Data, id, chunk.clone())).await;
+        }
+    }
+    // One more stream, well inside its own window, is over the ceiling.
+    let over = full + 1;
+    raw.send(Frame::new(Kind::Open, over, open.clone())).await;
+    raw.send(Frame::new(Kind::Data, over, chunk.clone())).await;
+    let answer = raw.next().await.unwrap();
+    assert_eq!((answer.kind, answer.stream), (Kind::Reset, over));
+    let reset: Reset = serde_json::from_slice(&answer.payload).unwrap();
+    assert!(
+        reset.reason.contains("too much undelivered data"),
+        "{}",
+        reset.reason
+    );
+    // Nothing was taken in the meantime, and the connection still reads:
+    // the frames every other stream waits for keep arriving.
+    raw.send(Frame::new(Kind::Ping, 0, 9u64.to_be_bytes().to_vec()))
+        .await;
+    let pong = raw.next().await.unwrap();
+    assert_eq!(
+        (pong.kind, pong.payload),
+        (Kind::Pong, 9u64.to_be_bytes().to_vec())
+    );
+    assert!(mux.closed_reason().is_none());
+    assert_eq!(mux.stream_count(), full as usize);
+    held.abort();
+}
+
+#[tokio::test]
+async fn a_peer_that_asks_for_answers_and_reads_none_is_cut_off() {
+    let (client_side, (sr, sw)) = pipe();
+    let mut served = tokio::spawn(serve(sr, sw));
+    let mut raw = Raw::hello(client_side).await;
+    // Every PING is owed a PONG. The peer never reads one: they fill the
+    // pipe, then the relay's queue, and the queue has an end.
+    let ping = Frame::new(Kind::Ping, 0, 1u64.to_be_bytes().to_vec()).encode();
+    let flood = async {
+        for _ in 0..1_000_000 {
+            if raw.writer.write_all(&ping).await.is_err() {
+                break;
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            ended = &mut served => ended,
+            () = flood => (&mut served).await,
+        }
+    })
+    .await
+    .expect("the relay kept queueing answers")
+    .unwrap();
+    let err = ended.unwrap_err();
+    assert!(err.contains("stopped reading"), "{err}");
 }
 
 #[tokio::test]
