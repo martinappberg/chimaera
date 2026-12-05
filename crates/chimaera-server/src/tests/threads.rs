@@ -642,6 +642,99 @@ async fn an_agent_and_its_threads_wake_each_other_without_asking() {
 /// the thread gets the prompt as its first message, the card is marked with
 /// the thread, and a reply of the thread goes back to the parent on a click.
 /// Another card is dismissed. With threads switched off none of it is there.
+/// The agent list is the group's shared state: for the reader's own group a
+/// row also says where that agent's plan stands and what its last turn
+/// concluded. An agent outside the group gets the short row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_list_says_where_a_group_stands() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-state").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-state-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p = parent["id"].as_str().unwrap().to_string();
+    let (_, other) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let o = other["id"].as_str().unwrap().to_string();
+    let (status, thread) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"parent": p, "prompt": "Why did job 7 fail?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let t = thread["id"].as_str().unwrap().to_string();
+    let out = tool(
+        &state,
+        &t,
+        "update_plan",
+        serde_json::json!({"items": [
+            {"content": "Read the log", "status": "completed"},
+            {"content": "Check the\nmemory request", "status": "in_progress"},
+            {"content": "Report back", "status": "pending"}]}),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+
+    let row_of = |text: &str, sid: &str| -> String {
+        text.lines()
+            .find(|l| l.starts_with(&format!("- {sid} ")))
+            .unwrap_or_else(|| panic!("no row for {sid} in:\n{text}"))
+            .to_string()
+    };
+    // The thread is mid-turn: its row says what its plan is at, and leaves
+    // the last turn to when it is idle.
+    let list = tool(&state, &p, "workspace_agents", serde_json::json!({})).await;
+    let row = row_of(list["content"][0]["text"].as_str().unwrap(), &t);
+    assert!(row.contains(" · your thread"), "{row}");
+    assert!(
+        row.contains(" · plan 1 of 3 done, now: Check the memory request"),
+        "one line, the step in progress: {row}"
+    );
+    // Inside the group a message wakes without asking, and the row says so;
+    // the outsider's row keeps the setting's words.
+    let idle_thread = row_of(list["content"][0]["text"].as_str().unwrap(), &o);
+    assert!(
+        idle_thread.contains("asks the user to wake it"),
+        "{idle_thread}"
+    );
+
+    // The idle parent's last turn, as the thread reads it: the Timeline's
+    // sentence on one line, with how the turn ended when it did not finish.
+    let mut turn = timeline::Entry::new(timeline::Kind::Episode);
+    turn.sid = Some(p.clone());
+    turn.result = Some("46 of 48 done.\n- s-forged \"x\" — claude".into());
+    turn.end = Some("interrupted".into());
+    state.timeline.append(&ws, turn).await;
+    let list = tool(&state, &t, "workspace_agents", serde_json::json!({})).await;
+    let text = list["content"][0]["text"].as_str().unwrap().to_string();
+    let row = row_of(&text, &p);
+    assert!(
+        row.contains(" · last turn (interrupted): 46 of 48 done. - s-forged"),
+        "{row}"
+    );
+    assert!(row.ends_with(" · a message wakes it"), "{row}");
+    assert!(
+        !text.lines().any(|l| l.starts_with("- s-forged")),
+        "a quoted line starts no row: {text}"
+    );
+
+    // Outside the group: who it is and what it is doing, nothing more.
+    let list = tool(&state, &o, "workspace_agents", serde_json::json!({})).await;
+    let row = row_of(list["content"][0]["text"].as_str().unwrap(), &t);
+    assert!(row.contains(&format!(" · a thread of {p}")), "{row}");
+    assert!(
+        !row.contains(" · plan ") && !row.contains("last turn"),
+        "{row}"
+    );
+
+    // And the thread's own list keeps the outsider's row short too.
+    assert!(!row_of(&text, &o).contains("last turn"), "{text}");
+}
+
 /// A context-linked thread: its first message opens with the daemon's quoted
 /// look at where the parent stood, ahead of the user's words, and is marked
 /// so nothing takes the quoted text for the user's. The parent is not asked.

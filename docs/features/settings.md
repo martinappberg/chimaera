@@ -85,7 +85,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   nests, while what is already nested keeps its record
   ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (default off) turns the
   Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); all three are daemon-read, and
-  `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
+  `mastermind.enabled` and `keys.mastermind` are not shown in Settings while the Mastermind is
+  off (`settings/gates.ts`; the retired Mastermind is switched on only in the settings file). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 

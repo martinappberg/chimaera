@@ -284,14 +284,14 @@ const DEFS = {
   // Off by default: moving a subagent the user's turn waits on changes that
   // turn's flow, and the subagent's result then arrives in a turn of its own.
   "agents.communication.freeSubagents": {
-    title: "Messages may move a waiting subagent to the background",
+    title: "Read agent messages while waiting on a subagent",
     category: "Agents",
     description:
-      "A message from another agent may move this chat's waiting subagent to the background so it is read now; its result then arrives later.",
+      "A chat that is waiting for a subagent it started reads messages from other agents only once that subagent returns. On: the subagent carries on in the background, so the message is read right away and the subagent's result arrives afterwards.",
     type: "boolean",
     default: false,
     scope: "daemon",
-    note: "Claude chats. Codex reads a message while it waits on its subagents either way.",
+    note: "Claude chats only. Codex already reads messages while its subagents run.",
   },
   "agents.openItems.enabled": {
     title: "Open items",

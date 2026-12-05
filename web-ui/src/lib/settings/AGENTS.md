@@ -76,7 +76,9 @@ sits between Context and Agent communication; `SettingsView` picks it out by id 
 its code kept for a later return: off, `App.svelte` mounts no panel (even one a window
 remembered open), reports the chrome unavailable (so `layout/PaneTabs` draws no icon),
 lets the ⌘J chord pass through, drops the Quick Open entry and hands the dashboard no
-Mastermind; Settings hides the `keys.mastermind` row (`gates.ts` `settingRowHidden`).
+Mastermind; Settings hides both the `mastermind.enabled` switch and the `keys.mastermind` row
+(`gates.ts` `settingRowHidden`; the key is still read from the settings file, and both rows show
+where it is on).
 Rosters keep filtering out a bound Mastermind session either way.
 
 ## File map

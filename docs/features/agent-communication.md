@@ -31,7 +31,10 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   working / idle / waiting on the user, its now-line, branch and worktree, recent files, whether it
   is the Mastermind (while one is on), whether it is a thread of another session ("your thread",
   "a thread of s-…"; [agents.md](agents.md#threads--conversations-under-an-agent)), and how a
-  message reaches it), `read_agent {agent, lines?}` (a chat's
+  message reaches it; for the reader's own group, which leads the list, also where its plan
+  stands ("plan 1 of 3 done, now: …") and, once it is not mid-turn, what its last turn
+  concluded ("last turn: …", the Timeline's sentence), so an agent and its threads read how
+  the shared work is going from one call), `read_agent {agent, lines?}` (a chat's
   transcript tail, a terminal's screen, an ended session's record — costs the other agent
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
   `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),
@@ -136,7 +139,7 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   - **Claude chat waiting on a subagent:** a turn blocked on a foreground subagent has no
     next step until it returns, so by default the message is read then, and the sender is
     told so ("waiting on a subagent for 4 min (…); it reads this when that subagent
-    returns"). With **Messages may move a waiting subagent to the background** on
+    returns"). With **Read agent messages while waiting on a subagent** on
     (`agents.communication.freeSubagents`, default off), chimaera first moves that subagent to
     the background (the CLI's Ctrl-B, `background_tasks`): the Agent call returns at once, the
     agent's own PostToolUse carries the message, and the subagent keeps working. The chat

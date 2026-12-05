@@ -2216,7 +2216,10 @@ pub(crate) fn tool_defs(mastermind_here: bool) -> Vec<Value> {
                             (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) \
                             with its id, what it is doing \
                             right now, its branch and recent files,{is_mastermind} and how a \
-                            message reaches it. Not your harness's own \
+                            message reaches it. Your own group comes first (your threads, \
+                            or the agent you are a thread of and its other threads), each \
+                            with where its plan stands and what its last turn concluded: \
+                            look here for how that work is going. Not your harness's own \
                             peers or subagents. Check it before starting work that could \
                             overlap someone else's."),
             "inputSchema": {
@@ -2395,6 +2398,19 @@ pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {
     )
 }
 
+/// Bytes of a plan step and of a last-turn sentence in `workspace_agents`
+/// rows of the reader's own group: enough to say where things stand, small
+/// enough that a group of ten stays well inside one tool answer.
+const GROUP_PLAN_MAX: usize = 100;
+const GROUP_RESULT_MAX: usize = 200;
+
+/// Another agent's words on one line of a listing: whitespace runs (newlines
+/// included) folded to one space, then capped, so the text cannot start a
+/// row of its own.
+fn one_line(text: &str, max: usize) -> String {
+    timeline::cap(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
 /// `workspace_agents {include_exited?}`.
 pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Value) -> Value {
     if !enabled(state) {
@@ -2439,13 +2455,29 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
     // other threads), then everyone else in roster order: the whole
     // workspace is listed, what sits beside the reader is read first.
     let my_parent = parent_of(&me.sid);
-    others.sort_by_key(|r| {
-        let theirs = parent_of(&r.sid);
-        let near = my_parent == Some(r.sid.as_str())
+    let near = |sid: &str| {
+        let theirs = parent_of(sid);
+        my_parent == Some(sid)
             || theirs == Some(me.sid.as_str())
-            || (theirs.is_some() && theirs == my_parent);
-        !near
-    });
+            || (theirs.is_some() && theirs == my_parent)
+    };
+    others.sort_by_key(|r| !near(&r.sid));
+    // For the reader's own group the list is also the shared state of the
+    // work: where each one's plan stands and what its last turn concluded,
+    // so "where are we?" needs one look and no read_agent per thread. From
+    // memory only (the Timeline's ring); everyone else stays one short line.
+    let mut last_turn: HashMap<String, Arc<crate::timeline::Entry>> = HashMap::new();
+    if others.iter().any(|r| near(&r.sid)) {
+        for entry in state.timeline.in_memory(&me.ws).await {
+            let Some(sid) = entry.sid.as_deref() else {
+                continue;
+            };
+            if entry.kind == crate::timeline::Kind::Episode && near(sid) {
+                // Newest first: the first one seen is the latest.
+                last_turn.entry(sid.to_string()).or_insert(entry);
+            }
+        }
+    }
     let mut out = format!(
         "You are {} (\"{}\", {} {}{}{}).\n",
         me.sid,
@@ -2505,6 +2537,35 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
             "idle".into()
         };
         line.push_str(&format!(" · {doing}"));
+        if near(&r.sid) {
+            if let Some(plan) = row.map(|w| &w["plan"]).filter(|p| p.is_object()) {
+                line.push_str(&format!(
+                    " · plan {} of {} done",
+                    plan["done"].as_u64().unwrap_or(0),
+                    plan["total"].as_u64().unwrap_or(0)
+                ));
+                if let Some(now) = plan["current"].as_str().filter(|c| !c.is_empty()) {
+                    line.push_str(&format!(", now: {}", one_line(now, GROUP_PLAN_MAX)));
+                }
+            }
+            // What it last concluded, once it is not mid-turn (a working
+            // agent's line already says what it is doing).
+            if !r.busy {
+                if let Some(turn) = last_turn.get(&r.sid) {
+                    let how = match turn.end.as_deref() {
+                        Some("interrupted") => " (interrupted)",
+                        Some("errored") => " (errored)",
+                        _ => "",
+                    };
+                    if let Some(said) = turn.result.as_deref().filter(|t| !t.trim().is_empty()) {
+                        line.push_str(&format!(
+                            " · last turn{how}: {}",
+                            one_line(said, GROUP_RESULT_MAX)
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(git) = row.map(|w| &w["git"]).filter(|g| !g.is_null()) {
             if let Some(branch) = git["branch"].as_str() {
                 line.push_str(&format!(" · branch {branch}"));
@@ -2525,7 +2586,10 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
             }
         }
         if r.alive {
-            line.push_str(&format!(" · {}", r.reach(policy, mastermind_auto)));
+            // Inside the reader's group a message wakes without asking
+            // (`policy_between`): the row must not say the user is asked.
+            let (between, _) = policy_between(state, policy, &me.sid, &r.sid);
+            line.push_str(&format!(" · {}", r.reach(between, mastermind_auto)));
         }
         out.push_str(&line);
         out.push('\n');

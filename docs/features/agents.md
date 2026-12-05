@@ -668,6 +668,11 @@ which the free plans still have. Once available, the host's account-specific cat
     ([agent-communication.md](agent-communication.md#wakes-and-wake-requests)). The message's
     header says where its sender sits ("from your thread", "from the agent you are a thread
     of"), read from the live rows at delivery.
+  - **The agent list is the group's shared state.** Nothing is pushed to a parent when a
+    thread finishes a turn, and nothing wakes it. `workspace_agents` rows of the reader's own
+    group carry the plan card's progress and the last turn's concluding sentence (the
+    Timeline's `result`, on one line, capped), so a parent asked how things are going answers
+    from one call; `read_agent` is for more. Rows outside the group stay short.
   - **An agent with running threads stays a row of its own.** It reorders among agents but
     cannot be dropped under another one (`move_session` answers 409; the rail offers it only
     lines above or below a whole group). Move its threads out first.
@@ -994,6 +999,7 @@ _Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://g
 - **One level (verbatim, as a question he then settled with the requester):** "I assume only one level of nesting would be sufficient?"
 - **Deliberately left for later, in his words:** agent-suggested threads, "similar behavior to Claude Desktop etc. where the agent also suggests 'threads' … [here you can choose which model to spawn the task from in that case]" — "I think we should plan for this as well. It comes as a follow up PR". Also from his comment on the issue: "drag and drop for current sessions/chats so that you can nest them if you want (or pull them out) from the side bar", and "'orchestrator' functionality so that threads are aware that they are nested".
 - **Starting with context (verbatim, 2026-12-04):** "we should def have the context link possibly (from either option)", and of the rail's instant New thread: it "leaves us no options to choose which agent you would have etc". Asked for a design, he approved one card for both places and added: "try to strip it down so it doesnt get too convoluted".
+- **How a parent knows what its threads did (verbatim, 2026-12-04):** offered a one-line note left for the parent when a thread finishes, he answered "it could just check too. why not let them have like a shared state machine they can look into ? I thought we already had this. where they both know their rules and the state of what is going on", and agreed to adding the plan step and last conclusion to the agent list for an agent's own group: "ok fine with me".
 - **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
 - **Scope added in the session, 2026-12-04, at his request (no reasons captured):** agent-suggested threads (the `suggest_thread` card, with the agent and model to start it on), a thread started from the chat composer, "Send to parent" on a thread's reply, drag to reorder, nest and pull out rail rows, ended threads nested in the full Recents list with "Archive all" on "N earlier", and the `agents.threads.enabled` switch. Later the same day, from his notes while trying it: thread rows nearly as tall as agent rows with agents a little apart ("to make the distinction"); no confirmation on a drag ("that just makes it too hard"), a brief wash where the row lands instead; killing an agent with threads "should DEF have a confirmation"; an agent and its threads wake each other without asking, "so things dont get stuck for no reason"; agents see the live hierarchy at each message instead of being restricted by it; a suggestion can be a thread ("an adjacent task that fits in under") or a session ("something more and bigger"); rows do not reorder themselves by activity; "I dont think you should be allowed to nest a main session with nested sessions".
 

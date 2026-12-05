@@ -82,6 +82,10 @@
 //! draws a card; the user's click starts anything). Only
 //! `worker_settings.json` changes: the worker in this view is a terminal
 //! session, and the tool is offered to chats.
+//! Re-blessed 2026-12-04 (#465, threads): `workspace_agents`' description says
+//! the reader's own group leads the list with where each plan stands and
+//! what each last turn concluded. `worker_tools.json` and
+//! `supervised_tools.json` change.
 
 use super::support::*;
 use crate::{lock, AppState};

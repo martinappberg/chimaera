@@ -3,13 +3,17 @@ import { settingRowHidden } from "./gates";
 import { defaultValue, settingDef } from "./schema";
 
 describe("settingRowHidden", () => {
-  it("hides the Mastermind shortcut row only while the Mastermind is off", () => {
+  it("hides the Mastermind's switch and shortcut row while the Mastermind is off", () => {
     expect(settingRowHidden("keys.mastermind", false)).toBe(true);
-    expect(settingRowHidden("keys.mastermind", true)).toBe(false);
+    expect(settingRowHidden("mastermind.enabled", false)).toBe(true);
   });
 
-  it("never hides the switch that turns the Mastermind back on", () => {
-    expect(settingRowHidden("mastermind.enabled", false)).toBe(false);
+  it("keeps both rows where the Mastermind is on, so it can be switched off", () => {
+    expect(settingRowHidden("keys.mastermind", true)).toBe(false);
+    expect(settingRowHidden("mastermind.enabled", true)).toBe(false);
+  });
+
+  it("hides nothing else", () => {
     expect(settingRowHidden("agents.communication.enabled", false)).toBe(false);
   });
 });
