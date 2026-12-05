@@ -342,7 +342,8 @@ app-build` (never the root `cargo`).
   it), so that session's row shows no usage.
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
-  untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
+  untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
+  untouched for an hour. It runs before restore, so a restored session writes any it lacks.
 - **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
   sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
   where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
@@ -353,9 +354,11 @@ app-build` (never the root `cargo`).
   typed line out of the output it keeps; and since a console's output ends only once it closes, a
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
-  PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
-  snippets), a per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its
-  tools refuse and say why), and code signing. `connect` has no long-lived ssh
+  PowerShell command), agent-plugin installs from Extensions, `module load` in an environment
+  prelude (preludes are PowerShell there, run once with their variables carried over:
+  [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
+  plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
+  engine there), and code signing. `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job

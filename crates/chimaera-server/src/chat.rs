@@ -1015,6 +1015,9 @@ async fn switch_to_pty(
         crate::runtimes::owns_binary(state, &recipe.bin),
     ));
     crate::shell_env::overlay(&mut env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let opts = chimaera_pty::SpawnOpts {
         cwd: recipe.workspace_root,
@@ -4028,6 +4031,9 @@ pub(crate) async fn spawn_chat_session(
     // Last, so everything set above wins: what the user's rc files export
     // (the login wrap reads the profile only).
     crate::shell_env::overlay(&mut spec.env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut spec.env).await;
     // Strip the daemon's own launcher context (same set the PTY path removes)
     // so a chimaera launched from inside an agent can't leak that context into
     // the chat agent it spawns. Built once every add is in: the two must stay
