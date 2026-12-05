@@ -322,12 +322,13 @@ app-build` (never the root `cargo`).
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
   on the clipboard as `CF_HDROP`.
 - **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
-  installer puts on its Start-menu and desktop shortcuts; the process takes it explicitly at
-  launch, so its windows group with a pinned shortcut however it was started, and its toasts
-  carry it (named and drawn from the shortcut). An unbundled dev build takes an id of its own
-  and keeps a per-user Start-menu shortcut carrying it (`chimaera-dev (<checkout>)`, in a
-  `chimaera-dev` folder), so it never shares a taskbar group or a notification switch with the
-  installed app
+  installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
+  process takes it explicitly at launch, so its windows group with a pinned shortcut however
+  it was started, and its toasts carry it (named and drawn from the shortcut). Without the shortcut (`/NS`, deleted, never
+  installed) toasts keep Windows PowerShell's id. An unbundled dev build takes an id of its
+  own and keeps a per-user Start-menu shortcut carrying it (`chimaera-dev (<checkout>)`, in a
+  per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
+  switch with the installed app
   ([notifications](notifications.md#native-notifications-the-app)).
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
   connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA

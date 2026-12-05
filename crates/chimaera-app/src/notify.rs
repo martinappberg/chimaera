@@ -438,8 +438,11 @@ mod platform {
                 installed,
                 super::toast_identity::checkout().as_deref(),
             );
-            super::toast_identity::apply(&identity);
-            let _ = APP_ID.set(identity.app_id);
+            // Left unset when no shortcut carries the id: Windows would drop
+            // every toast, where PowerShell's id at least shows them.
+            if let Some(app_id) = super::toast_identity::apply(&identity) {
+                let _ = APP_ID.set(app_id);
+            }
         }
     }
 

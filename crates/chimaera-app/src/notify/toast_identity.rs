@@ -10,15 +10,26 @@
 //! does not: on Windows Server 2025 (26100) a toast under such an id lands in
 //! the notification history but is never shown.
 //!
-//! - **Installed build** (the NSIS bundle): Tauri's installer already stamps
-//!   the bundle identifier on its Start-menu and desktop shortcuts, so nothing
-//!   is written. Its uninstaller deletes those shortcuts.
+//! So the id is used only once a shortcut carrying it is known to exist;
+//! otherwise toasts keep PowerShell's id, which shows under the wrong name
+//! but never vanishes. A dropped toast also never reports an event, which
+//! would park its click wait for good.
+//!
+//! - **Installed build** (the NSIS bundle): Tauri's installer writes
+//!   `$SMPROGRAMS\<productName>.lnk` stamped with the bundle identifier
+//!   (`$SMPROGRAMS` is the user's Programs folder for a per-user install, the
+//!   all-users one for a per-machine install), so nothing is written; the
+//!   uninstaller deletes it. A bundled exe without that shortcut (one never
+//!   installed, an install with `/NS`, a shortcut the user deleted) keeps
+//!   PowerShell's id rather than add a Start-menu entry nobody asked for.
 //! - **Unbundled build** (`target/debug`, the isolated `chimaera-dev`): it
-//!   keeps a shortcut of its own, `chimaera-dev (<checkout>)`, in the user's
-//!   Start-menu folder `chimaera-dev`, rewritten when it is missing or points
-//!   elsewhere. Its id is never the release id, so a dev build's toasts,
-//!   switch and taskbar group stay apart from the installed app's. Shortcuts
-//!   there whose target is gone (a removed worktree) are deleted at start.
+//!   keeps a shortcut of its own, `chimaera-dev (<checkout>)`, in a folder
+//!   named after its id under the user's Start-menu folder `chimaera-dev`
+//!   (two checkouts sharing a folder name never share the file), rewritten
+//!   when it is missing, points at another exe or carries another id. Its id
+//!   is never the release id, so a dev build's toasts, switch and taskbar
+//!   group stay apart from the installed app's. Shortcuts there whose exe is
+//!   gone (a removed worktree) are deleted at start.
 //!
 //! The process takes the same id explicitly (`SetCurrentProcessExplicitAppUserModelID`),
 //! so its windows group on the taskbar under the id its toasts carry however
@@ -39,9 +50,27 @@ const DEV_FOLDER: &str = "chimaera-dev";
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Identity {
     pub(super) app_id: String,
-    /// The shortcut's name (and so the toast's header); `None` when the
-    /// installer's shortcut already carries the id.
-    pub(super) shortcut: Option<String>,
+    pub(super) shortcut: Shortcut,
+}
+
+/// The Start-menu shortcut that makes the id known to Windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Shortcut {
+    /// The installer's `<link>.lnk` in the user's or all users' Programs.
+    Installer { link: String },
+    /// One this build keeps itself: `chimaera-dev\<folder>\<name>.lnk`.
+    Own { folder: String, name: String },
+}
+
+/// Windows refuses these characters in a file name.
+fn file_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect()
 }
 
 /// The toast identity for this build. `identifier` and `product_name` are
@@ -55,9 +84,12 @@ pub(super) fn decide(
     checkout: Option<&str>,
 ) -> Identity {
     if installed {
+        let link = product_name.filter(|n| !n.is_empty()).unwrap_or("chimaera");
         return Identity {
             app_id: identifier.to_string(),
-            shortcut: None,
+            shortcut: Shortcut::Installer {
+                link: file_safe(link),
+            },
         };
     }
     let app_id = if identifier == RELEASE_ID {
@@ -73,18 +105,12 @@ pub(super) fn decide(
         Some(checkout) => format!("{base} ({checkout})"),
         None => base.to_string(),
     };
-    // A file name: Windows refuses these characters in one.
-    let name = name
-        .chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-            c if c.is_control() => '-',
-            c => c,
-        })
-        .collect();
     Identity {
+        shortcut: Shortcut::Own {
+            folder: file_safe(&app_id),
+            name: file_safe(&name),
+        },
         app_id,
-        shortcut: Some(name),
     }
 }
 
@@ -98,24 +124,54 @@ pub(super) fn checkout() -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
+/// Two spellings of one file path, as Windows compares them: no `\\?\`
+/// prefix, either slash, any case. Both sides are canonicalized first
+/// (`sys::same_file`), which resolves junctions and subst drives.
+fn path_key(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\UNC\").map_or_else(
+        || path.strip_prefix(r"\\?\").unwrap_or(path).to_string(),
+        |rest| format!(r"\\{rest}"),
+    );
+    path.replace('/', "\\").to_lowercase()
+}
+
 /// Make `identity` known to Windows and take it as the process's id. Called
-/// once at launch, before the first window or toast.
-pub(super) fn apply(identity: &Identity) {
-    if let Some(name) = &identity.shortcut {
-        let app_id = identity.app_id.clone();
-        let name = name.clone();
-        // COM on a thread of its own: the main thread's apartment belongs to
-        // tao/WebView2. Joined, so the shortcut exists before any toast.
-        let done = std::thread::spawn(move || sys::ensure_shortcut(&app_id, &name)).join();
-        match done {
-            Ok(Ok(true)) => {
-                tracing::info!(app_id = %identity.app_id, "wrote the dev build's Start-menu shortcut")
+/// once at launch, before the first window or toast. Returns the id toasts
+/// may use: `None` when no shortcut is known to carry it.
+pub(super) fn apply(identity: &Identity) -> Option<String> {
+    let app_id = identity.app_id.clone();
+    let shortcut = identity.shortcut.clone();
+    // COM on a thread of its own: the main thread's apartment belongs to
+    // tao/WebView2. Joined, so the shortcut exists before any toast.
+    let found = std::thread::spawn(move || match shortcut {
+        Shortcut::Installer { link } => sys::installer_shortcut(&app_id, &link).map(|found| {
+            if found {
+                Ok(false)
+            } else {
+                Err(anyhow::anyhow!(
+                    "no {link}.lnk in Start-menu Programs carries the id"
+                ))
             }
-            Ok(Ok(false)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(app_id = %identity.app_id, "no Start-menu shortcut, so Windows may drop toasts: {e}")
+        })?,
+        Shortcut::Own { folder, name } => sys::ensure_shortcut(&app_id, &folder, &name),
+    })
+    .join();
+    match found {
+        Ok(Ok(wrote)) => {
+            if wrote {
+                tracing::info!(app_id = %identity.app_id, "wrote the dev build's Start-menu shortcut");
             }
-            Err(_) => tracing::warn!("the Start-menu shortcut thread panicked"),
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
+                app_id = %identity.app_id,
+                "notifications show as Windows PowerShell: {e:#}"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("notifications show as Windows PowerShell: the shortcut check panicked");
+            return None;
         }
     }
     match sys::set_process_id(&identity.app_id) {
@@ -124,16 +180,18 @@ pub(super) fn apply(identity: &Identity) {
             process_id = ?sys::process_id(),
             "notification identity"
         ),
+        // The shortcut alone already makes toasts show under the id.
         Err(e) => {
             tracing::warn!(app_id = %identity.app_id, "could not set the process AppUserModelID: {e}")
         }
     }
+    Some(identity.app_id.clone())
 }
 
 mod sys {
     use std::path::{Path, PathBuf};
 
-    use windows::core::{Interface, BSTR, HSTRING, PWSTR};
+    use windows::core::{Interface, BSTR, GUID, HSTRING, PWSTR};
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -142,8 +200,9 @@ mod sys {
     };
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{
-        FOLDERID_Programs, GetCurrentProcessExplicitAppUserModelID, IShellLinkW,
-        SHGetKnownFolderPath, SetCurrentProcessExplicitAppUserModelID, ShellLink, KF_FLAG_DEFAULT,
+        FOLDERID_CommonPrograms, FOLDERID_Programs, GetCurrentProcessExplicitAppUserModelID,
+        IShellLinkW, SHGetKnownFolderPath, SetCurrentProcessExplicitAppUserModelID, ShellLink,
+        KF_FLAG_DEFAULT,
     };
 
     /// Takes a CoTaskMem string, frees it once.
@@ -172,6 +231,11 @@ mod sys {
             // SAFETY: this thread's successful CoInitializeEx.
             unsafe { CoUninitialize() };
         }
+    }
+
+    fn known_folder(id: &GUID) -> Option<PathBuf> {
+        // SAFETY: a known-folder id; the result is freed by `take`.
+        take(unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?).map(PathBuf::from)
     }
 
     /// What a shortcut file points at and the id it carries.
@@ -213,44 +277,110 @@ mod sys {
         Ok(())
     }
 
-    /// Keep `<Start menu>\Programs\chimaera-dev\<name>.lnk` pointing at this
-    /// exe with `app_id`, and delete the folder's shortcuts whose target is
-    /// gone. Returns whether the shortcut was written.
-    pub(super) fn ensure_shortcut(app_id: &str, name: &str) -> anyhow::Result<bool> {
-        let _com = Com::init()?;
-        // SAFETY: a known-folder id; the result is freed by `take`.
-        let programs =
-            take(unsafe { SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None) }?)
-                .ok_or_else(|| anyhow::anyhow!("no Start-menu Programs folder"))?;
-        let dir = Path::new(&programs).join(super::DEV_FOLDER);
-        let path = dir.join(format!("{name}.lnk"));
-        let exe = std::env::current_exe()?;
+    fn is_link(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    }
 
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let other = entry.path();
-                let is_link = other
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-                if !is_link || other == path {
-                    continue;
-                }
-                if let Ok((target, _)) = read_link(&other) {
-                    if !target.as_os_str().is_empty() && !target.exists() {
-                        let _ = std::fs::remove_file(&other);
-                    }
-                }
+    /// One file, however the two paths spell it (case, junctions, subst).
+    fn same_file(a: &Path, b: &Path) -> bool {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => {
+                super::path_key(&a.to_string_lossy()) == super::path_key(&b.to_string_lossy())
             }
+            _ => false,
         }
+    }
+
+    /// Whether the installer's shortcut carrying `app_id` is in the user's
+    /// (per-user install) or all users' (per-machine install) Programs.
+    pub(super) fn installer_shortcut(app_id: &str, link: &str) -> anyhow::Result<bool> {
+        let _com = Com::init()?;
+        Ok([&FOLDERID_Programs, &FOLDERID_CommonPrograms]
+            .into_iter()
+            .filter_map(known_folder)
+            .any(|programs| {
+                read_link(&programs.join(format!("{link}.lnk")))
+                    .is_ok_and(|(_, id)| id.as_deref() == Some(app_id))
+            }))
+    }
+
+    /// The exe path a shortcut should name: canonical, without `\\?\`.
+    fn exe_path() -> std::io::Result<PathBuf> {
+        let exe = std::fs::canonicalize(std::env::current_exe()?)?;
+        let s = exe.to_string_lossy();
+        Ok(match s.strip_prefix(r"\\?\") {
+            Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+            _ => exe,
+        })
+    }
+
+    /// Keep `<Start menu>\Programs\chimaera-dev\<folder>\<name>.lnk` pointing
+    /// at this exe with `app_id`, and sweep the rest of `chimaera-dev`.
+    /// Returns whether the shortcut was written.
+    pub(super) fn ensure_shortcut(app_id: &str, folder: &str, name: &str) -> anyhow::Result<bool> {
+        // A debug build can be told to fail here, to see the fallback live.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CHIMAERA_DEBUG_TOAST_SHORTCUT_FAIL").is_some() {
+            anyhow::bail!("failed on purpose (CHIMAERA_DEBUG_TOAST_SHORTCUT_FAIL)");
+        }
+        let _com = Com::init()?;
+        let programs = known_folder(&FOLDERID_Programs)
+            .ok_or_else(|| anyhow::anyhow!("no Start-menu Programs folder"))?;
+        let root = programs.join(super::DEV_FOLDER);
+        let own = root.join(folder);
+        let path = own.join(format!("{name}.lnk"));
+        let exe = exe_path()?;
+        sweep(&root, &own, &path, app_id);
 
         if let Ok((target, id)) = read_link(&path) {
-            if target == exe && id.as_deref() == Some(app_id) {
+            if id.as_deref() == Some(app_id) && same_file(&target, &exe) {
                 return Ok(false);
             }
         }
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&own)?;
         write_link(&path, &exe, app_id)?;
         Ok(true)
+    }
+
+    /// In our own folder, any other shortcut (the checkout was renamed); in
+    /// another build's, a shortcut whose exe is gone (then the empty folder);
+    /// at the top, the layout before per-id folders: ours, or a dead one.
+    fn sweep(root: &Path, own: &Path, path: &Path, app_id: &str) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let item = entry.path();
+            if item.is_dir() {
+                let Ok(links) = std::fs::read_dir(&item) else {
+                    continue;
+                };
+                let mine = item == own;
+                for link in links.flatten().map(|l| l.path()).filter(|l| is_link(l)) {
+                    if mine {
+                        if link != path {
+                            let _ = std::fs::remove_file(&link);
+                        }
+                    } else if read_link(&link)
+                        .is_ok_and(|(target, _)| !target.as_os_str().is_empty() && !target.exists())
+                    {
+                        let _ = std::fs::remove_file(&link);
+                    }
+                }
+                if !mine {
+                    // Fails unless empty, which is the point.
+                    let _ = std::fs::remove_dir(&item);
+                }
+            } else if is_link(&item)
+                && read_link(&item).is_ok_and(|(target, id)| {
+                    id.as_deref() == Some(app_id)
+                        || (!target.as_os_str().is_empty() && !target.exists())
+                })
+            {
+                let _ = std::fs::remove_file(&item);
+            }
+        }
     }
 
     pub(super) fn set_process_id(app_id: &str) -> windows::core::Result<()> {
@@ -270,10 +400,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_installed_build_uses_the_shortcuts_id_and_writes_nothing() {
+    fn the_installed_build_looks_for_the_installers_shortcut_and_writes_nothing() {
         let id = decide(RELEASE_ID, Some("chimaera"), true, Some("chimaera"));
         assert_eq!(id.app_id, RELEASE_ID);
-        assert_eq!(id.shortcut, None);
+        assert_eq!(
+            id.shortcut,
+            Shortcut::Installer {
+                link: "chimaera".into()
+            }
+        );
     }
 
     #[test]
@@ -285,24 +420,86 @@ mod tests {
             Some("win-toast"),
         );
         assert_eq!(id.app_id, "dev.chimaera.app.dev.w123");
-        assert_eq!(id.shortcut.as_deref(), Some("chimaera-dev (win-toast)"));
+        assert_eq!(
+            id.shortcut,
+            Shortcut::Own {
+                folder: "dev.chimaera.app.dev.w123".into(),
+                name: "chimaera-dev (win-toast)".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn checkouts_sharing_a_folder_name_never_share_a_shortcut_file() {
+        let a = decide(
+            "dev.chimaera.app.dev.w1",
+            Some("chimaera-dev"),
+            false,
+            Some("chimaera"),
+        );
+        let b = decide(
+            "dev.chimaera.app.dev.w2",
+            Some("chimaera-dev"),
+            false,
+            Some("chimaera"),
+        );
+        let (
+            Shortcut::Own {
+                folder: fa,
+                name: na,
+            },
+            Shortcut::Own {
+                folder: fb,
+                name: nb,
+            },
+        ) = (a.shortcut, b.shortcut)
+        else {
+            panic!("dev builds keep their own shortcut");
+        };
+        assert_eq!(na, nb);
+        assert_ne!(fa, fb);
     }
 
     #[test]
     fn a_plain_unbundled_build_never_takes_the_release_id_or_name() {
         let id = decide(RELEASE_ID, Some("chimaera"), false, Some("chimaera"));
         assert_eq!(id.app_id, "dev.chimaera.app.dev");
-        assert_eq!(id.shortcut.as_deref(), Some("chimaera-dev (chimaera)"));
+        assert_eq!(
+            id.shortcut,
+            Shortcut::Own {
+                folder: "dev.chimaera.app.dev".into(),
+                name: "chimaera-dev (chimaera)".into(),
+            }
+        );
 
         // A custom identifier that still calls itself "chimaera" is listed
         // as a dev build, not as the installed app.
         let id = decide("dev.chimaera.app.other", Some("chimaera"), false, None);
-        assert_eq!(id.shortcut.as_deref(), Some(DEV_NAME));
+        assert!(matches!(id.shortcut, Shortcut::Own { name, .. } if name == DEV_NAME));
     }
 
     #[test]
-    fn the_shortcut_name_is_a_valid_file_name() {
-        let id = decide("x.y", Some("chimaera-dev"), false, Some("a:b/c?"));
-        assert_eq!(id.shortcut.as_deref(), Some("chimaera-dev (a-b-c-)"));
+    fn shortcut_names_are_valid_file_names() {
+        let id = decide("x:y", Some("chimaera-dev"), false, Some("a:b/c?"));
+        assert_eq!(
+            id.shortcut,
+            Shortcut::Own {
+                folder: "x-y".into(),
+                name: "chimaera-dev (a-b-c-)".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn path_keys_ignore_case_slashes_and_the_verbatim_prefix() {
+        assert_eq!(
+            path_key(r"\\?\C:\Users\Me\target\debug\chimaera-dev.exe"),
+            path_key("c:/users/me/TARGET/debug/Chimaera-Dev.exe"),
+        );
+        assert_eq!(
+            path_key(r"\\?\UNC\srv\share\a.exe"),
+            path_key(r"\\SRV\share\A.exe")
+        );
+        assert_ne!(path_key(r"C:\a\b.exe"), path_key(r"C:\a\c.exe"));
     }
 }
