@@ -161,13 +161,17 @@ pub(crate) fn policy_in(map: &serde_json::Map<String, Value>) -> WakePolicy {
 }
 
 /// Whether a message may move a waiting claude chat's foreground subagent to
-/// the background (default off). Cached map, like the other two.
+/// the background. On by default (the maintainer's call, 2026-12-05: "feel
+/// like this should be on by default"): a message that waits out a long
+/// subagent is read too late to steer anything. Off, the reader's turn keeps
+/// its flow and the message is read when the subagent returns. Cached map,
+/// like the other two.
 pub(crate) fn free_subagents(state: &AppState) -> bool {
     crate::lock(&state.settings)
         .map_cached()
         .get(FREE_SUBAGENTS_KEY)
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// The refusal every comms tool gives while the feature is off.

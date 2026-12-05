@@ -180,16 +180,17 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     (it would be read there and never by the agent it was sent to). A chat session also journals an `agent_message` event so
     its transcript shows the message where the agent read it.
   - **Claude chat waiting on a subagent:** a turn blocked on a foreground subagent has no
-    next step until it returns, so by default the message is read then, and the sender is
-    told so ("waiting on a subagent for 4 min (…); it reads this when that subagent
-    returns"). With **Read agent messages while waiting on a subagent** on
-    (`agents.communication.freeSubagents`, default off), chimaera first moves that subagent to
+    next step until it returns. With **Read agent messages while waiting on a subagent** on
+    (`agents.communication.freeSubagents`, the default), chimaera first moves that subagent to
     the background (the CLI's Ctrl-B, `background_tasks`): the Agent call returns at once, the
     agent's own PostToolUse carries the message, and the subagent keeps working. The chat
     shows "subagent moved to the background to read a message from another agent; it keeps
-    working". It is off by default because it changes the flow of the user's turn, and the
-    subagent's result then arrives in a separate turn (Claude Code's own task notification) —
-    billed, and after the turn the user started has ended. Broadcasts never move anyone's
+    working". Off, the message is read when the subagent returns, and the sender is told so
+    ("waiting on a subagent for 4 min (…); it reads this when that subagent returns"). The
+    cost of on: it changes the flow of the user's turn, and the subagent's result then arrives
+    in a separate turn (Claude Code's own task notification), billed, after the turn the user
+    started has ended. It was off by default until 2026-12-05. A proposed thread's automatic
+    report never moves a subagent. Broadcasts never move anyone's
     subagent.
   - **Codex chat, mid-turn:** `send_if_running` — steered into the running turn (a queued
     user message with `origin: "agent"`), read (`sent`) at its next step. While the agent
@@ -322,9 +323,9 @@ is not moved to the background: its result may be what the next step needs.
   (`agents.communication.enabled`, default on), **Agents may wake each other**
   (`agents.communication.wakes`: `never` · `ask` · `always`, default `ask`; a stored `auto`
   reads as `always`; a PUT that switches it to Always releases every waiting request,
-  `comms::policy_changed`) and **Messages may
-  move a waiting subagent to the background** (`agents.communication.freeSubagents`, default
-  off; Claude chats — see Delivery).
+  `comms::policy_changed`) and **Read agent
+  messages while waiting on a subagent** (`agents.communication.freeSubagents`, default on;
+  Claude chats — see Delivery).
 - **Key behaviors.** Off: new sessions get none of the four tools, no paragraph and no
   Mastermind tier, and a codex terminal no MCP injection unless a plugin needs one — the
   worker view is byte-for-byte the one from before the feature

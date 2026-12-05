@@ -681,6 +681,15 @@ async fn the_agent_list_says_where_a_group_stands() {
             .unwrap_or_else(|| panic!("no row for {sid} in:\n{text}"))
             .to_string()
     };
+    // The plan reaches the chat's row through its journal: wait for it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.chat.get(&t).is_none_or(|info| info.plan.is_none()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the plan never landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     // The thread is mid-turn: its row says what its plan is at, and leaves
     // the last turn to when it is idle.
     let list = tool(&state, &p, "workspace_agents", serde_json::json!({})).await;

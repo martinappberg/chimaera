@@ -281,15 +281,16 @@ const DEFS = {
     aliases: { auto: "always" },
     scope: "daemon",
   },
-  // Off by default: moving a subagent the user's turn waits on changes that
-  // turn's flow, and the subagent's result then arrives in a turn of its own.
+  // On by default (the daemon's `comms::free_subagents`): a message that
+  // waits out a long subagent is read too late. The cost of on: the
+  // subagent's result then arrives in a turn of its own.
   "agents.communication.freeSubagents": {
     title: "Read agent messages while waiting on a subagent",
     category: "Agents",
     description:
-      "A chat that is waiting for a subagent it started reads messages from other agents only once that subagent returns. On: the subagent carries on in the background, so the message is read right away and the subagent's result arrives afterwards.",
+      "A message from another agent reaches a chat that is waiting for a subagent it started right away: the subagent carries on in the background and its result arrives afterwards. Off: the message is read only once that subagent returns.",
     type: "boolean",
-    default: false,
+    default: true,
     scope: "daemon",
     note: "Claude chats only. Codex already reads messages while its subagents run.",
   },
