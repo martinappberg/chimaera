@@ -347,6 +347,31 @@ app-build` (never the root `cargo`).
   so sessions outlive the window. The WSL2 engine (`wsl.rs`, the setup wizard, the `wsl_*` commands,
   `WslTransport`, the `wsl-smoke` workflow) is deleted; the July design record
   [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
+- **Updating from the WSL2 beta** (`wsl_beta.rs`, `workspace/WslBetaNotice.svelte`). The beta
+  (v0.80.1 and earlier) shares the bundle id and updater key, so its users land on the native
+  build through the in-app updater. The beta's daemon, its state (`~/.chimaera`) and its agents'
+  sign-ins live inside the distro, out of the native daemon's reach. What the beta left on the
+  Windows side is `wsl.json` in the data dir (`%USERPROFILE%\.chimaera`: the distro and the
+  pinned user); the app reads it and `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`
+  (is that distro still registered?) once per launch, without ever starting `wsl.exe`. While
+  that record exists and the notice wasn't dismissed, local Home shows "Chimaera now runs
+  natively on Windows": WSL is no longer needed; the WSL version's workspaces, chat history and
+  agent sign-ins stayed in the distro and aren't carried over; agents run from their Windows
+  installs (a link to Settings → Agents, where each one is installed and signed in); folders
+  open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote machines, that they are still listed (the hosts list was always Windows-side) but that SSH
+  now reads the Windows `.ssh` folder, so keys and config kept only in WSL need copying; and,
+  when the distro is still registered, **Stop it** for the old daemon and how to remove the
+  distro yourself (`wsl --unregister <distro>`, which deletes everything in it; Chimaera never
+  unregisters or deletes it). **Stop it** asks first (danger confirm; the chats and terminals
+  still running in the WSL version end), then runs the WSL package's own `wsl.exe` (its
+  `InstallLocation` under `HKLM\…\Lxss\Msi`, never the System32 launcher): `--list --running`,
+  which boots nothing, and only if the distro runs, a script in it that sends TERM to the pid
+  in its manifest (only while that pid is a `chimaera`) and waits up to 15 s, never KILL. Each
+  call has a hard deadline (10 s, 25 s); without WSL, or with the distro gone, it says so at once.
+  **Got it** writes `wsl-beta.json` beside the record (the record itself is left as is), and
+  the notice never shows again. Nothing is copied out of the distro: reading it needs the VM
+  running, its workspace records mostly name Linux paths, and its agent sessions can't be
+  resumed by a Windows agent.
 - **Stop.** There is no SIGTERM. `POST /api/v1/stop` (bearer-authed) is the graceful path that
   SIGTERM takes on Unix: ledger final flush plus a restart `Handoff`, so sessions come back on the
   next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
@@ -408,6 +433,7 @@ app-build` (never the root `cargo`).
   engine there), and code signing. `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
+  `wsl_beta.rs` (the WSL2 beta landing),
   `notify/toast_identity.rs` (the AppUserModelID),
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job
   (clippy, tests, native daemon smoke).
