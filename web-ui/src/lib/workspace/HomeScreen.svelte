@@ -1057,7 +1057,7 @@
     {/if}
     </div>
   {:else}
-  <div class="inner" class:wide={ownAlias === null}>
+  <div class="inner">
     <header class="masthead">
       <div class="masthead-leading">
         {#if showBackToHome}
@@ -1118,7 +1118,6 @@
       <ComputeBanner self={$computeStatus.self} receivedAt={$computeStatus.received_at_ms} />
     {/if}
 
-    <div class="lists">
     <section class="workspaces" aria-label="Workspaces on this machine">
       <div class="sec-head">
         <h2 class="sec-title">{ownAlias === null ? (native && isMac ? "This Mac" : "This computer") : "On this machine"}</h2>
@@ -1251,7 +1250,6 @@
         {/if}
       </section>
     {/if}
-    </div>
   </div>
   {/if}
 
@@ -1273,16 +1271,6 @@
   .cluster-surface { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
   .inner { flex: 1; min-width: 0; overflow-y: auto; padding: 56px clamp(24px, 4vw, 64px) 24px; display: flex; flex-direction: column; gap: 36px; }
   .inner > :global(*) { width: 100%; max-width: 860px; margin-left: auto; margin-right: auto; box-sizing: border-box; }
-  .lists { display: flex; flex-direction: column; gap: 36px; }
-  /* Local Home on a wide window: this machine and the remote ones side by
-     side, so neither waits below the fold. Keyed to the column's own width. */
-  .inner.wide { container-type: inline-size; }
-  @container (min-width: 940px) {
-    .inner.wide > :global(*) { max-width: 1180px; }
-    .inner.wide .lists { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; align-items: start; }
-    /* The filter makes one heading taller; both lists start on one line. */
-    .inner.wide .lists .sec-head { min-height: 44px; }
-  }
   .masthead { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 8px; }
   .masthead-leading { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; min-width: 0; }
   .welcome p { margin: 8px 0 0; color: var(--muted); font-size: var(--text-md); }
