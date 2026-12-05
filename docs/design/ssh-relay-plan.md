@@ -140,8 +140,20 @@ other `tcp` stream with a message that says so:
   that then authenticates there (what `ssh node` typed on the login node reaches);
 - ports 1024 and up on a node that one of this account's job-hosts runs on, as the
   cluster folder's `j/<job>/host.json` records it (the newest 100 jobs; the relay finds
-  the folder from its own install path and re-reads it at most every two seconds for a
-  node it does not know): a job's job-host and the workspaces' daemons it starts.
+  the folder from its own install path): a job's job-host and the workspaces' daemons it
+  starts.
+
+The job folders are on a network filesystem, so they are read at most once every two
+seconds, and only for a node the relay has not seen in them. A stream to such a node is
+never refused from an older read: it waits out what is left of the two seconds and is
+answered from a read that began after it was asked for (streams asked for together
+share that read). So a job that started a moment ago is found, at the cost of up to two
+seconds before a stream to a node that is really not one of the account's is refused.
+That refusal names the reason and what to do: the node is none of the nodes the
+account's 100 newest chimaera jobs run on by a read made just now, and if its job has
+only just started, try again. A job older than the newest 100 job folders is not
+listed, so a direct stream to its node is refused the same way; the ssh-adopt rung
+(port 22 of the node) is not affected.
 
 On a site that turns ssh forwarding off, the relay still carries these three, where a
 ControlMaster's `-L` would be refused: that is a difference in behavior, kept to the
@@ -203,8 +215,14 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
 - Where it connects: its own host's unprivileged loopback ports, any host's port 22,
   and unprivileged ports on the nodes this account's jobs run on (see *Where a `tcp`
   stream may go*).
-- A `put` is written beside its target and renamed over it when complete; a copy cut
-  short removes its own file and leaves the target as it was.
+- A `put` is written beside its target (`<name>.part-<node>-<pid>-<n>`) and renamed
+  over it when complete; a copy cut short leaves the target as it was and removes its
+  own file. When it is the connection that ends, the relay waits for its copies to do
+  that (five seconds at most) before it exits. A relay killed outright removes nothing;
+  the next relay to start there removes the staged files whose relay, on the same node,
+  is gone, and any not written to for an hour (the only test for a file another login
+  node's relay wrote, on a home they share). A `put` does the same for older files of
+  its own target before it stages a new one.
 - It exits when its stdin closes and hangs up the process groups it started. A daemon
   started through it has left the group (`serve --daemonize`) and keeps running.
 - It runs commands through the login shell, as sshd does, and as the same user: it
@@ -242,9 +260,13 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   directions, exec/tcp/put over in-process pipes, the credit window, the stream limit,
   a copy against interactive traffic on a throttled link, refusal of any stream kind
   that would listen, a second `HELLO`, and the relay ending when its input closes;
-  where a `tcp` stream may go and the refusal of anywhere else, a copy that takes its
-  name only when whole, a stream reset at the receive ceiling while a ping is still
-  answered, and a peer cut off for never reading its answers. The bootstrap script runs
+  where a `tcp` stream may go and the refusal of anywhere else, an unknown node
+  answered from a read made for it with the reads spaced (asserted as counts of reads
+  and least times, so a slow machine cannot fail it), a copy that takes its name only
+  when whole, a copy cut off with its connection gone by the time the relay returns,
+  which staged files a sweep removes and which it leaves, a stream reset at the receive
+  ceiling while a ping is still answered, and a peer cut off for never reading its
+  answers. The bootstrap script runs
   under a real `sh` on Unix, and (in `lib.rs`, with the other remote scripts) under
   every installed login shell behind a profile that prints first.
 - `crates/chimaera-remote/src/transport.rs`: the same calls the connect flow makes,
@@ -254,7 +276,9 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   the single-use hop listener, a build sent beside an older binary not counting as
   installed, and (Windows) a held ssh ending with the job that owns it.
 - `crates/chimaera/tests/relay_process.rs`: the real `chimaera relay` process over its
-  stdin and stdout, on every platform.
+  stdin and stdout, on every platform, including a copy cut off with the connection
+  (no staged file once the process has exited) and a relay killed mid-copy (the next
+  relay started there removes its file).
 - `crates/chimaera/tests/connect_sshd.rs` (Unix; the Linux CI job): `chimaera connect`
   end to end against a local sshd, over the relay (one sign-in per connect, counted in
   sshd's log; the account's sessions print a greeting on stdout first; a host that

@@ -144,7 +144,11 @@ on its whole duration: it fails only once nothing has moved for two minutes, and
 how far it has come every half minute. A dev build sends its file once: the fresh start's own
 redeploy is skipped when this connection's start just put that very file at the daemon's own
 path. A copy (`put`) is written to a file of its own beside the target and takes the target's
-name once every byte is there, so one cut short leaves what was there untouched.
+name once every byte is there, so one cut short leaves what was there untouched. Its own file
+is removed when the copy fails or the connection ends (the relay waits a few seconds for that
+before it exits); what a relay killed outright leaves is removed by the next relay to start on
+that host, or, when that relay ran on another login node of a shared home, once it has not
+been written to for an hour.
 
 **The ssh that ships with Windows and its stdin.** Everything the client sends rides the one
 ssh's stdin. Windows' own `ssh.exe` reads an ordinary piped stdin on a new thread per read, a
@@ -180,7 +184,11 @@ host's own loopback on unprivileged ports (the user's daemon); port 22 of any ho
 compute node's sshd, where the ssh that follows still authenticates); and unprivileged ports on
 the nodes this account's own jobs run on, as the cluster folder's `j/<job>/host.json` names
 them (a job-host and its workspaces). Anything else is refused with a message that says so,
-and the connection goes on. On a site with ssh forwarding turned off the relay therefore still
+and the connection goes on. A node the relay has not seen in those records is looked for in a
+fresh read before it is refused (reads are at least two seconds apart, so the answer can take
+that long), so a job that started a moment ago is found; the refusal then says the node is not
+one of the account's job nodes and to try again if its job has only just started. Only the 100
+newest job folders are read. On a site with ssh forwarding turned off the relay therefore still
 carries those three, which `ssh -L` there would not. On the client, the listener a compute-node
 ssh dials as its first leg is on `127.0.0.1`, takes that one connection and closes: it is not
 a way to the node for anything else on the machine.
