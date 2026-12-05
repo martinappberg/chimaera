@@ -18,6 +18,8 @@ export type SetupVerified =
   | { state: "missing" };
 export interface SetupProgress extends OperationProgress {
   action: SetupAction;
+  /** Always null: the installer runs inside the daemon, not as a process.
+   *  Kept because the wire still carries the field. */
   exit_status: number | null;
   output: string;
   truncated: boolean;

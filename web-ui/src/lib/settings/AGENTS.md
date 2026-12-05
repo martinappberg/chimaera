@@ -10,7 +10,10 @@ repo-root [AGENTS.md](../../../../AGENTS.md). The chat surface next door is
 **`schema.ts` is the single source of truth.** Every setting — its key, type,
 default, label, and grouping — is declared there once; the form (`SettingRow`,
 `AgentsSettings`) and the raw editor (`SettingsJson`) both derive from it. Add a
-setting by adding it to the schema, not by hand-wiring a control.
+setting by adding it to the schema, not by hand-wiring a control. A retired
+enum value a settings file may still hold is an entry in that setting's
+`aliases` (`sanitize` reads it as the option it became; the daemon must read it
+the same way): `agents.communication.wakes` keeps `auto` → `always`.
 
 `chat.codexSteering` is launch-scoped: its Agent default preserves the native
 Codex configuration; the Next step / Immediate choices override only newly
@@ -59,8 +62,11 @@ sessions; daemon-read: Agent default writes nothing, On/Off write the value; a c
 switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 50–90%; Claude's
 `--settings` env and Codex's thread config, from a session's next start or resume) — then **Agent communication** — `agents.communication.enabled`,
 `agents.communication.wakes` and `agents.communication.freeSubagents`, plus
-`agents.openItems.enabled` (agents note decisions and open questions) and
-`mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
+`agents.openItems.enabled` (agents note decisions and open questions),
+`agents.threads.enabled` (conversations started under an agent, shown under it
+in the rail; agents may suggest one; `threadsEnabled()` in `store.svelte.ts` is
+the reactive reader the chat uses), `agents.threads.reportsWake` (a suggested
+thread's finished turn starts its parent; off, it waits for Wake) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
 (`SettingsView` `isCommsDef`). Rows in the Agents category render only through
 these named blocks, so a new Agents row must be added to one of them. The schema has no "show only when" yet, so the
 wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chromium the
@@ -71,7 +77,9 @@ sits between Context and Agent communication; `SettingsView` picks it out by id 
 its code kept for a later return: off, `App.svelte` mounts no panel (even one a window
 remembered open), reports the chrome unavailable (so `layout/PaneTabs` draws no icon),
 lets the ⌘J chord pass through, drops the Quick Open entry and hands the dashboard no
-Mastermind; Settings hides the `keys.mastermind` row (`gates.ts` `settingRowHidden`).
+Mastermind; Settings hides both the `mastermind.enabled` switch and the `keys.mastermind` row
+(`gates.ts` `settingRowHidden`; the key is still read from the settings file, and both rows show
+where it is on).
 Rosters keep filtering out a bound Mastermind session either way.
 
 ## File map
@@ -85,7 +93,7 @@ Rosters keep filtering out a bound Mastermind session either way.
 | `themes.ts` | The curated light/dark theme definitions + `applyAppearance`. |
 | `AgentsSettings.svelte` | Installed-agent cards; Advanced paths and removal. A card the login shell couldn't check (`unchecked`) reads "Couldn't check" with the shell's reason and a Retry (`recheckAgent`, the patient re-detect) instead of Install; a second miss says "Still couldn't check." Opens the shared `../workspace/AgentSetupDialog.svelte` through `agentSetup.ts` for install/update/reinstall and recoverable progress/results; the compact dialog keeps technical output under Details and, after an install lands for a signed-out agent, shows the in-app sign-in card (`../workspace/AgentSignInCard.svelte`), never the agent's terminal. A signed-out card's **Sign in** opens that same card under its row (`signingIn`; the card a chat shows), which follows the login and reloads the catalog once the CLI confirms it. Each Claude / Codex / Grok / Antigravity card has a **Plan usage** section beside Advanced, collapsed by default (`agentUsage.ts`, read when first opened and on Refresh, drawn with `../shared/UsageBars.svelte`). Polls only while visible and preserves unfinished edits. Loads on show (`visible && $pageVisible`), and while shown re-reads the catalog when the window regains focus (`watchCatalogOnFocus`, `../workspace/catalogFocus.ts`): on Windows a window that only lost focus stays `visible`, so an agent installed in another terminal was missed until Check. The focus read updates the cards only; `syncInputs` runs from `load()`, so a path being typed is kept. |
 | `agentUsage.ts` | `getAgentUsage` for `GET /api/v1/agents/{id}/usage` (the account's plan windows, read live from the agent's CLI) and `USAGE_AGENTS` (the agents that have such a read; Cursor doesn't). `ACCOUNT_USAGE_IN_CHAT` names the agents whose chat stream reports no limits (Antigravity), so their chat header shows this read instead; the others' streams report their own, and a chat never spawns a CLI ahead of them. |
-| `agentStatus.ts` | Honest update and installer status rules; unknown/failure never means up to date or installed. |
+| `agentStatus.ts` | Honest update status rules; unknown/failure never means up to date. |
 | `EnvironmentSettings.svelte` | The Environment prelude panel (bespoke, `/api/v1/environment`-backed — see the exception above). |
 | `environment.ts` | Wire types + `getEnvironment`/`patchEnvironment` (and the whole-map `putEnvironment`) for the prelude map; `planEnvironmentSave`/`baselinesAfterSave`, the panel's save logic. |
 | `DocumentsSettings.svelte` | The Documents panel: the opt-in AGENTS.md / Claude skill installs (see the exception above). |
@@ -94,6 +102,7 @@ Rosters keep filtering out a bound Mastermind session either way.
 | `ActivitySettings.svelte` | The Activity panel (see the exception above): this week's sessions and tokens + time worked, one 14-day sessions chart, by agent and model / by workspace, Export CSV. Fetches while Settings is visible and on the history nudge. |
 | `jump.ts` | `settingsJump` / `requestSettingsSection`: open Settings scrolled to a section (Quick Open "Activity", the dashboard's activity line) or to a setting's row by id (the Mastermind panel's "Agent communication is off"); `settingsOpen` / `openSettingsAt` for a surface that can't reach App's callbacks (a chat's usage popover → "Agents"; App watches it). |
 | `UpdatesStatus.svelte` | The Updates section's status block: app / daemon / agents, each up to date, available, or couldn't check (with why), plus "check now". Reads `workspace/update.svelte.ts`; the auto-check switch below it is a schema row. |
+| `TelemetrySetting.svelte` | Updates → "Count this install as active": the app's once-a-day anonymous ping ([feature](../../../../docs/features/telemetry.md)). Not a schema row: the shell owns the value (`net/native.ts` `telemetryState` / `setTelemetryEnabled`), so it renders only in a local native window. Shows the exact body the shell would send; an env opt-out turns it off and disables it. Its id `setting-telemetry` is the Home notice's deep link. |
 | `NotificationStatus.svelte` | The Notifications section's status line: whether the OS (native) or browser will show alerts, with Allow / Open System Settings / Send test. The switches below it are ordinary schema rows. |
 | `SettingRow.svelte` | One schema-driven control. |
 | `gates.ts` | `settingRowHidden`: rows that only mean something while their feature is on (the `keys.mastermind` row while `mastermind.enabled` is off). Never hides a feature's own switch. |
@@ -138,6 +147,11 @@ Rosters keep filtering out a bound Mastermind session either way.
   which, with the daemon's reason); clicking it re-sends now.
 - **UI quality is an acceptance criterion.** Use the theme tokens; light and dark
   both hold.
+- **A row whose control wraps to several lines is not on the shared grid.** The
+  theme-card rows are a wrapping flex row (text, then the cards full width below):
+  WebKit kept a grid row at its height from the previous width after a container
+  query moved the tracks, and the cards' last line ran over the next row
+  (`SettingRow.svelte`, `.row:has(.cards)`).
 - **Setup survives a missed catalog refresh.** `workspace/agentSetup.ts` remembers
   each pending operation in the window's session storage before POST, replacing
   its ID when it joins existing work. Clear it only after showing the result;

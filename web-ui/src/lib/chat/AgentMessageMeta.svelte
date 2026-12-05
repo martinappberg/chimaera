@@ -3,8 +3,8 @@
   import { formatFullTimestamp, formatMessageTimestamp } from "../shared/time";
 
   /**
-   * The quiet actions on an agent message — time, then copy, rewind-to-here
-   * and fork-from-here as small icons — at the message's bottom right, where
+   * The quiet actions on an agent message — time, then copy, rewind-to-here,
+   * send-to-parent (a thread's reply) and fork-from-here as small icons — at the message's bottom right, where
    * the reader is when a long reply ends; bare icons with no card, shown on
    * hover or keyboard focus (the buttons stay in the tab order, so focus is
    * what reveals them). The turn's tokens and duration ride the time's
@@ -26,6 +26,11 @@
     /** The turn's duration ("5.4s") when this is the turn's closing message —
      *  a detail for the timestamp's tooltip, not the page. */
     turnDuration?: string | null;
+    /** Send this reply to the conversation this thread was started from.
+     *  Rejects with the daemon's reason (the host shows it). */
+    onSendToParent?: () => Promise<void> | void;
+    /** Threads on: a fork opens as a thread under this conversation. */
+    threads?: boolean;
   }
 
   let {
@@ -37,6 +42,8 @@
     rewindTitle = "rewind to here",
     turnTokens = null,
     turnDuration = null,
+    onSendToParent,
+    threads = true,
   }: Props = $props();
   const timeLabel = $derived(formatMessageTimestamp(sentAtMs, nowMs));
   const fullTime = $derived(
@@ -68,6 +75,33 @@
   }
   $effect(() => () => {
     if (copiedTimer !== null) clearTimeout(copiedTimer);
+  });
+
+  let sent = $state(false);
+  let sending = false;
+  let sentTimer: ReturnType<typeof setTimeout> | null = null;
+  async function sendToParent(event: MouseEvent) {
+    if (onSendToParent === undefined || sending) return;
+    const button = event.currentTarget as HTMLButtonElement;
+    const pointerActivated = event.detail > 0;
+    sending = true;
+    try {
+      await onSendToParent();
+    } catch {
+      return; // the host surfaced the reason
+    } finally {
+      sending = false;
+    }
+    sent = true;
+    if (sentTimer !== null) clearTimeout(sentTimer);
+    sentTimer = setTimeout(() => {
+      sentTimer = null;
+      sent = false;
+      if (pointerActivated) button.blur();
+    }, 1400);
+  }
+  $effect(() => () => {
+    if (sentTimer !== null) clearTimeout(sentTimer);
   });
 </script>
 
@@ -131,10 +165,44 @@
         </svg>
       </button>
     {/if}
+    {#if onSendToParent !== undefined}
+      <button
+        class="copy-action"
+        class:copied={sent}
+        aria-label={sent ? "sent to its parent conversation" : "send this reply to its parent conversation"}
+        title={sent ? "sent" : "send this reply to its parent conversation"}
+        onclick={sendToParent}
+      >
+        <span class="copy-glyphs" aria-hidden="true">
+          <svg class="copy-icon" viewBox="0 0 16 16" width="12" height="12">
+            <path
+              d="M12.5 13.5V8a3 3 0 0 0-3-3H3.5M6 2.5L3.5 5 6 7.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12">
+            <path
+              d="M3.5 8.5l3 3 6-6.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </span>
+      </button>
+    {/if}
     {#if onFork !== undefined}
       <button
-        aria-label="fork conversation from this message"
-        title="fork from this message into a new session (source keeps running)"
+        aria-label={threads ? "fork into a new thread from this message" : "fork from this message into a new session"}
+        title={threads
+          ? "fork into a new thread from here (this conversation keeps running)"
+          : "fork from this message into a new session (source keeps running)"}
         onclick={onFork}
       >
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">

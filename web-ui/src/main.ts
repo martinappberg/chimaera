@@ -13,7 +13,6 @@ import "./app.css";
 import App from "./App.svelte";
 import { installReloadHook } from "./lib/layout/windowReload";
 import { terminalWindowSession } from "./lib/net/api";
-import TerminalWindow from "./lib/terminal/TerminalWindow.svelte";
 
 // Before mount: the native Reload Window must still reach a window whose App
 // fails to boot.
@@ -27,11 +26,18 @@ if (!target) {
 }
 
 // A terminal-only window (a cluster's login-node terminal) is just that
-// terminal: none of the workbench around it.
+// terminal: none of the workbench around it. Only that window needs its
+// code, so it rides its own chunk instead of every window's entry.
 const termSession = terminalWindowSession();
-const app =
-  termSession !== null
-    ? mount(TerminalWindow, { target, props: { sessionId: termSession } })
-    : mount(App, { target });
-
-export default app;
+if (termSession !== null) {
+  const mountPoint = target;
+  import("./lib/terminal/TerminalWindow.svelte").then(
+    (m) => mount(m.default, { target: mountPoint, props: { sessionId: termSession } }),
+    (err: unknown) => {
+      console.error("Terminal window failed to load", err);
+      mountPoint.textContent = "This terminal couldn't load. Reload the window to try again.";
+    },
+  );
+} else {
+  mount(App, { target });
+}

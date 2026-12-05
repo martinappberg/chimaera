@@ -167,7 +167,38 @@ pub(crate) fn session_json(
         }
     };
     map.insert("display_name".to_string(), json!(display_name));
+    map.insert("origin".to_string(), origin_json(&info.id, agent));
+    map.insert("parent".to_string(), parent_json(agent));
+    map.insert("rank".to_string(), rank_json(agent));
     serde_json::Value::Object(map)
+}
+
+/// An agent row's `origin`: the id its conversation first ran under, which a
+/// Recents reopen keeps (`agent_state::Lineage`). Its own id until then; null
+/// for a shell. With `parent` it is how every surface nests threads.
+pub(crate) fn origin_json(
+    id: &str,
+    agent: Option<&crate::agents::AgentRecord>,
+) -> serde_json::Value {
+    agent.map_or(serde_json::Value::Null, |a| json!(a.lineage.origin_of(id)))
+}
+
+/// An agent row's `parent`: the `origin` of the conversation it is a thread
+/// of, else null. That conversation may be live, ended or gone; the reader
+/// resolves it.
+pub(crate) fn parent_json(agent: Option<&crate::agents::AgentRecord>) -> serde_json::Value {
+    agent
+        .and_then(|a| a.lineage.parent.as_deref())
+        .map_or(serde_json::Value::Null, |p| json!(p))
+}
+
+/// An agent row's `rank`: its place in the rail once the user has moved rows
+/// there (lower is higher up), else null. Rows without one follow the placed
+/// ones in the order they were started.
+pub(crate) fn rank_json(agent: Option<&crate::agents::AgentRecord>) -> serde_json::Value {
+    agent
+        .and_then(|a| a.lineage.rank)
+        .map_or(serde_json::Value::Null, |r| json!(r))
 }
 
 /// The full session list as JSON values (shared by GET /sessions and the
@@ -339,6 +370,9 @@ pub(crate) fn switching_row(
         "usage": null,
         "mastermind": if mastermind { json!(true) } else { json!(null) },
         "display_name": record.display_name(None),
+        "origin": origin_json(id, Some(record)),
+        "parent": parent_json(Some(record)),
+        "rank": rank_json(Some(record)),
         "ui": target,
         "chat_capable": true,
         // A switch in flight already passed the route's check.
@@ -839,6 +873,16 @@ mod tests {
         let codex_fresh = AgentRecord::new("k".into(), AgentKind::Codex);
         let mut grok_finished = AgentRecord::new("k".into(), AgentKind::Grok);
         grok_finished.state = AgentState::Finished;
+        // A thread of s-claude1, itself reopened from Recents: `origin` is
+        // the id it first ran under, `parent` its parent's origin.
+        let mut thread_reopened = AgentRecord::new("k".into(), AgentKind::Claude);
+        thread_reopened.state = AgentState::Finished;
+        thread_reopened.lineage = crate::agent_state::Lineage {
+            origin: Some("s-thread0".into()),
+            parent: Some("s-claude1".into()),
+            rank: Some(2),
+            proposed: false,
+        };
 
         let pty = |info: &chimaera_pty::SessionInfo,
                    agent: Option<&AgentRecord>,
@@ -985,6 +1029,15 @@ mod tests {
                     "the workspace's Mastermind chat (mastermind true; the UI keeps it off the rail)",
                     finish_row(
                         chat(&samples::chat_info("s-mm", false), Some(&claude_running), true),
+                        Some(&git_facts(None)),
+                        None,
+                    ),
+                ),
+                case(
+                    "chat_thread",
+                    "a chat that is a thread of s-claude1 and was reopened from Recents (origin is its first session id)",
+                    finish_row(
+                        chat(&samples::chat_info("s-chat4", false), Some(&thread_reopened), false),
                         Some(&git_facts(None)),
                         None,
                     ),

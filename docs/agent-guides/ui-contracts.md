@@ -451,8 +451,8 @@ Recurring reasons:
 | `lib/knowledge/EntryBody.svelte:126` | click_events_have_key_events, no_static_element_interactions | keep | Delegation. |
 | `lib/knowledge/KnowledgeView.svelte:334` | no_static_element_interactions | keep | Delegation for chips and view keys. |
 | `lib/layout/CloseDirtyDialog.svelte:60` | click_events_have_key_events | keep (trimmed) | Dialog panel; unused `no_static_element_interactions` removed. |
-| `lib/layout/PaneTabs.svelte:676` | no_static_element_interactions | keep | Context-menu shortcut; the "Pane actions" button is the keyboard path. |
-| `lib/layout/PaneTabs.svelte:690` | click_events_have_key_events | keep | `tabNavigation` on the strip handles Enter and Space. |
+| `lib/layout/PaneTabs.svelte:677` | no_static_element_interactions | keep | Context-menu shortcut; the "Pane actions" button is the keyboard path. |
+| `lib/layout/PaneTabs.svelte:691` | click_events_have_key_events | keep | `tabNavigation` on the strip handles Enter and Space. |
 | `lib/layout/PaneTabs.svelte:881` | autofocus | removed (stale) | Input focuses through `use:renameFocus`, not `autofocus`. |
 | `lib/layout/PaneTabs.svelte:1057` | no_noninteractive_element_interactions | removed (stale) | `onpointerdown` is not a checked handler. |
 | `lib/plugins/ActivityDialog.svelte:51` | click_events_have_key_events | keep (trimmed) | Dialog panel. |

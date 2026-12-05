@@ -1254,6 +1254,64 @@
     {
       "frame": {
         "ev": {
+          "agent": "codex",
+          "id": "ts-1",
+          "model": "gpt-5.5-codex",
+          "prompt": "Job 7 of the docking array exited 137 on node c12. Read logs/dock_7.err and say why, and what to change in submit.sh.",
+          "title": "Why did job 7 fail",
+          "type": "thread_suggestion",
+          "why": "It is a side question; the main run can keep going."
+        },
+        "seq": 71,
+        "ts": 1700000000070
+      },
+      "name": "thread_suggestion",
+      "note": "the agent proposes a thread (daemon-journaled from its suggest_thread tool), with the agent and model it would use"
+    },
+    {
+      "frame": {
+        "ev": {
+          "id": "ts-3",
+          "prompt": "Benchmark the aligner on data/reads and write up the timings.",
+          "standalone": true,
+          "title": "Benchmark the new aligner",
+          "type": "thread_suggestion"
+        },
+        "seq": 72,
+        "ts": 1700000000071
+      },
+      "name": "thread_suggestion_standalone",
+      "note": "an agent proposes work as a session of its own, not a thread under it"
+    },
+    {
+      "frame": {
+        "ev": {
+          "id": "ts-1",
+          "started": "s-thread0",
+          "type": "thread_suggestion"
+        },
+        "seq": 73,
+        "ts": 1700000000072
+      },
+      "name": "thread_suggestion_started",
+      "note": "the user started that thread: the same id again, carrying only the new thread's origin"
+    },
+    {
+      "frame": {
+        "ev": {
+          "closed": "dismissed",
+          "id": "ts-2",
+          "type": "thread_suggestion"
+        },
+        "seq": 74,
+        "ts": 1700000000073
+      },
+      "name": "thread_suggestion_closed",
+      "note": "a suggestion settled without a thread: the user dismissed its card (or `here`: asked for the work in this conversation)"
+    },
+    {
+      "frame": {
+        "ev": {
           "items": [
             {
               "because": "It keeps the rare populations apart and runs on CPU in minutes.",
@@ -1287,8 +1345,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 71,
-        "ts": 1700000000070
+        "seq": 75,
+        "ts": 1700000000074
       },
       "name": "open_items",
       "note": "the agent's open items (daemon-journaled from its open_items tool): one with why, because and options, one only a question and its pick"
@@ -1337,8 +1395,8 @@
           ],
           "type": "open_items"
         },
-        "seq": 72,
-        "ts": 1700000000071
+        "seq": 76,
+        "ts": 1700000000075
       },
       "name": "open_items_closed",
       "note": "a call that settled items: one the agent decided itself, one it dropped"

@@ -120,6 +120,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 # Agent screenshots: the size is read from the encoded image's header.
 base64 = "0.22"
 
+# Tests' temp paths that remove themselves (`chimaera_core::test_support`).
+[dev-dependencies]
+chimaera-core = { path = "../chimaera-core", features = ["test-support"] }
+
 # The root workspace's dev profile (see the comment there): file:line debug
 # info for our code, none for dependencies. Here the chimaera crates are path
 # dependencies, not members, so "*" covers them and they are named back in.

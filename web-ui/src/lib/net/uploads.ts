@@ -17,9 +17,25 @@
 
 import { writable } from "svelte/store";
 import type { ImageAttachment } from "../chat/images";
-import { uploadChunked, type UploadDestination, type UploadResult } from "./chunkedUpload";
+import type { UploadDestination, UploadResult } from "./chunkedUpload";
 
 export type { UploadResult } from "./chunkedUpload";
+
+type Transport = typeof import("./chunkedUpload");
+let transport: Promise<Transport> | null = null;
+
+/** The transport rides its own chunk, off the always-loaded entry. App calls
+ *  this once the window is idle, so an upload started later (even while the
+ *  link is down: a chunk can't load then) finds it already here. A failed
+ *  load is forgotten, so the next upload asks again. */
+export function loadUploadTransport(): Promise<Transport> {
+  transport ??= import("./chunkedUpload").catch((err: unknown) => {
+    transport = null;
+    console.error("Upload transport failed to load", err);
+    throw new Error("upload couldn't start — reload the window and try again");
+  });
+  return transport;
+}
 
 export interface UploadJob {
   id: number;
@@ -78,7 +94,7 @@ export interface UploadProgress {
 }
 
 /** Send `blob` through the chunked transport, wiring the caller's cancel. */
-function send(
+async function send(
   destination: UploadDestination,
   blob: Blob,
   name: string,
@@ -86,6 +102,9 @@ function send(
 ): Promise<UploadResult> {
   const controller = new AbortController();
   progress.onCancelReady?.(() => controller.abort());
+  // A cancel while the transport loads lands as an aborted signal, which
+  // uploadChunked answers with UploadCancelled before sending a byte.
+  const { uploadChunked } = await loadUploadTransport();
   return uploadChunked(destination, blob, name, {
     onProgress: progress.onProgress,
     onWaiting: progress.onWaiting,

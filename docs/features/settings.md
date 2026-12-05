@@ -30,7 +30,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   cache within two seconds (one off-reactor poll), `GET /settings` and a new window's first
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
-  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `mastermind.enabled`, `notifications.*`,
+  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `agents.threads.reportsWake`, `mastermind.enabled`, `notifications.*`,
   `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
@@ -48,7 +48,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 
 - **The schema is the contract.** Every typed row, default, range, category, JSON completion, and
   validation message derives from `schema.ts`; default values remain sparse (choosing a default
-  deletes that key). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
+  deletes that key). A retired choice still in a settings file reads as the one it became
+  (`aliases`: **Agents may wake each other**'s old `auto`, "Within limits", shows as Always). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another
@@ -79,9 +80,14 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
   `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
   one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
-  ([chat-mode.md](chat-mode.md#open-items)) and `mastermind.enabled` (default off) turns the
-  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); both are daemon-read, and
-  `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
+  ([chat-mode.md](chat-mode.md#open-items)), `agents.threads.reportsWake` (default on) lets a suggested thread's finished turn start the agent that suggested it (off, the answer waits for Wake), `agents.threads.enabled` (default on) turns threads
+  on: conversations started under an agent and shown under it in the rail, the `suggest_thread`
+  card, the composer's thread button and send to parent; off, the rail is flat and nothing new
+  nests, while what is already nested keeps its record
+  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (default off) turns the
+  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); all three are daemon-read, and
+  `mastermind.enabled` and `keys.mastermind` are not shown in Settings while the Mastermind is
+  off (`settings/gates.ts`; the retired Mastermind is switched on only in the settings file). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 - **Keyboard lists the app menu's own chords too.** Below the rebindable `keys.*` rows, the
@@ -98,6 +104,13 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   summary line, "Agents ↓" jumps there). Each says up to date / \<new\> available / couldn't check (with
   the reason) / not checked yet, plus when it last checked and the cadence; "check now" asks every source
   at once. Agents read "up to date" only when every installed agent has comparable versions and a successful latest check. Failed re-checks preserve the known release while displaying the failure; unknown versions never count as current. The Agents and Updates sections share the catalog, so installation and path changes refresh both.
+- **Count this install as active** (`TelemetrySetting.svelte`, after the `update.autoCheck` switch; native
+  app, local windows only) — the switch for the anonymous active-install count, with the exact JSON a
+  ping would carry shown beneath it and a link to `TELEMETRY.md`. An environment opt-out
+  (`DO_NOT_TRACK`, `CHIMAERA_TELEMETRY`) shows it off and disabled with the reason, as does a dev build
+  without `CHIMAERA_TELEMETRY_DEBUG` ("Development builds never send"). Its line says what is sent: the
+  version, operating system and CPU type, marked if it is the first this week or month; no ID. The state lives in the
+  app, not in the daemon's settings. See [telemetry](telemetry.md).
 
 ## Activity
 
@@ -115,7 +128,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   card under the row (the same card a chat shows; [agents.md › Sign in](agents.md#sign-in)) — the
   card follows the login and the row refreshes when the CLI confirms it. Antigravity's chat setup
   installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
-  Installation progress follows a retained daemon result from the terminal's actual exit status, with bounded polling only while
+  Installation progress follows the daemon's retained setup result (the install runs inside the
+  daemon, never in a terminal), with bounded polling only while
   Settings is visible. Re-checking and saving another row preserve unfinished path edits. The
   panel reads the catalog when it shows and again whenever the window regains focus while it is
   shown, so an agent installed in another terminal appears without Check for updates
@@ -132,7 +146,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   and Graphite Dark. Terracotta (ivory and charcoal, a clay accent) and Graphite (true neutrals, a
   soft green accent) are Chimaera's own pairs; the rest start from their canonical palettes with
   surfaces stepped for the rail/pane layering. A stored id the registry no longer knows falls back to
-  the mode's Chimaera default.
+  the mode's Chimaera default. The Light Theme and Dark Theme rows show the palettes as cards on an
+  even grid under the row's text (two to four columns by width), at every width
+  (`SettingRow.svelte`).
 - **Legibility contract** (`themes.contrast.test.ts`) — every color a theme uses as text holds
   WCAG 4.5:1 on its pane sheet (comments 3.8, muted also 4:1 on a selected row, terminal ANSI 4.5 /
   bright 3.5); a canonical tone that misses is moved by OKLab lightness only, hue and chroma kept,

@@ -59,6 +59,9 @@ export interface SettingDef {
   unit?: string;
   /** Choices (enum type). */
   options?: readonly EnumOption[];
+  /** Retired enum values a settings file may still hold, read as the
+   *  option they became (the daemon reads them the same way). */
+  aliases?: Readonly<Record<string, string>>;
   /** Input placeholder for string types whose "" default means "built-in". */
   placeholder?: string;
   /** Where the value is consumed; "daemon" values act on the server side. */
@@ -88,9 +91,11 @@ export type SettingsMap = {
   "appearance.interfaceFontFamily": string;
   "agents.defaultView": "chat" | "terminal";
   "agents.communication.enabled": boolean;
-  "agents.communication.wakes": "never" | "ask" | "auto" | "always";
+  "agents.communication.wakes": "never" | "ask" | "always";
   "agents.communication.freeSubagents": boolean;
   "agents.openItems.enabled": boolean;
+  "agents.threads.enabled": boolean;
+  "agents.threads.reportsWake": boolean;
   "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
@@ -265,28 +270,30 @@ const DEFS = {
     title: "Agents may wake each other",
     category: "Agents",
     description:
-      "Whether another agent's message may start a turn in an idle agent — a turn billed to your account. Ask me asks every time, in the agent's chat and in Needs you; a reply to a question it asked still wakes it. Within limits wakes it on its own, up to 20 wakes in a workspace since you last stepped in (a prompt in one of its chats or Claude terminals, a Wake, a hand-over) and 4 rounds of one back-and-forth; past those you're asked once. Always wakes it every time, with no limits. Never keeps messages in its inbox until it looks or you hand them over. Terminal agents are never woken.",
+      "Whether another agent's message may start a turn in an idle agent — a turn billed to your account. Ask me asks every time, in the agent's chat and in Needs you; a reply to a question it asked still wakes it. Always wakes it every time. Never keeps messages in its inbox until it looks or you hand them over. An agent and its threads wake each other without asking, unless this is Never. Terminal agents are never woken.",
     type: "enum",
     default: "ask",
     options: [
       { value: "never", label: "Never" },
       { value: "ask", label: "Ask me" },
-      { value: "auto", label: "Within limits" },
       { value: "always", label: "Always" },
     ],
+    // "Within limits", retired 2026-12-04: it woke agents on their own.
+    aliases: { auto: "always" },
     scope: "daemon",
   },
-  // Off by default: moving a subagent the user's turn waits on changes that
-  // turn's flow, and the subagent's result then arrives in a turn of its own.
+  // On by default (the daemon's `comms::free_subagents`): a message that
+  // waits out a long subagent is read too late. The cost of on: the
+  // subagent's result then arrives in a turn of its own.
   "agents.communication.freeSubagents": {
-    title: "Messages may move a waiting subagent to the background",
+    title: "Read agent messages while waiting on a subagent",
     category: "Agents",
     description:
-      "A message from another agent may move this chat's waiting subagent to the background so it is read now; its result then arrives later.",
+      "A message from another agent reaches a chat that is waiting for a subagent it started right away: the subagent carries on in the background and its result arrives afterwards. Off: the message is read only once that subagent returns.",
     type: "boolean",
-    default: false,
+    default: true,
     scope: "daemon",
-    note: "Claude chats. Codex reads a message while it waits on its subagents either way.",
+    note: "Claude chats only. Codex already reads messages while its subagents run.",
   },
   "agents.openItems.enabled": {
     title: "Open items",
@@ -297,6 +304,24 @@ const DEFS = {
     default: true,
     scope: "daemon",
     note: "New sessions get the tools; running ones stop at once and keep them listed until they restart.",
+  },
+  "agents.threads.enabled": {
+    title: "Threads",
+    category: "Agents",
+    description:
+      "Conversations can be started under an agent and are shown under it in the sidebar. Agents may suggest one for a side task.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
+  },
+  "agents.threads.reportsWake": {
+    title: "A suggested thread reports back by itself",
+    category: "Agents",
+    description:
+      "When a thread an agent suggested finishes a turn, its answer starts that agent so it can carry on — a turn billed to your account. Off: the answer waits on the agent until you click Wake. Threads you start yourself never report.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
   },
   // Retired from the UI for now, its code kept: off hides every way in (the
   // panel, the pane-bar icon, the shortcut, Quick Open); the daemon reads it too.
@@ -1084,10 +1109,11 @@ export function sanitize(def: SettingDef, value: unknown): SettingValue | null {
       return typeof value === "string" && (value === "" || /^#[0-9a-fA-F]{6}$/.test(value))
         ? value
         : null;
-    case "enum":
-      return typeof value === "string" && (def.options ?? []).some((o) => o.value === value)
-        ? value
-        : null;
+    case "enum": {
+      if (typeof value !== "string") return null;
+      const v = def.aliases?.[value] ?? value;
+      return (def.options ?? []).some((o) => o.value === v) ? v : null;
+    }
     case "string-list":
       return Array.isArray(value)
         ? value.filter((x): x is string => typeof x === "string" && x.length > 0)
