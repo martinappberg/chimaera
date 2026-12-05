@@ -650,6 +650,7 @@
         "web-ui/src/lib/shared/project.ts",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [

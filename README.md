@@ -130,7 +130,7 @@ agents' own plugins, skills, and connections.
 
 ### Run Chimaera where the work lives
 
-Open local folders on macOS, Linux, or Windows (beta, through WSL2), or pick
+Open local folders on macOS, Linux, or Windows (beta, native: no WSL needed), or pick
 any host from your SSH configuration. Chimaera deploys a static binary in your
 home directory with no root access and no containers, and opens the workspace
 through an SSH tunnel so files, agents, and tools run on that host.

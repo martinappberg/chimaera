@@ -214,6 +214,42 @@ export function onLocalDaemonUpdated(
 }
 
 /**
+ * What the Windows app found of its WSL2 beta (`wsl_beta.rs`): the distro
+ * the old daemon lived in, and whether WSL still has it. Shown on local Home
+ * until dismissed.
+ */
+export interface WslBetaStatus {
+  distro: string | null;
+  registered: boolean;
+}
+
+/** The WSL2 beta landing's facts; null when there is nothing to say, in a
+ *  browser, or on a shell without the command. */
+export async function wslBetaStatus(): Promise<WslBetaStatus | null> {
+  const t = tauri();
+  if (t === null) return null;
+  try {
+    return await t.core.invoke<WslBetaStatus | null>("wsl_beta_status");
+  } catch {
+    return null;
+  }
+}
+
+/** The WSL2 beta notice was read: the shell remembers it. */
+export async function dismissWslBeta(): Promise<void> {
+  const t = tauri();
+  if (t === null) return;
+  await t.core.invoke<void>("wsl_beta_dismiss");
+}
+
+/** Stop the WSL2 beta's daemon in its distro. Rejects with the shell's words. */
+export async function stopWslBetaDaemon(): Promise<"stopped" | "not-running"> {
+  const t = tauri();
+  if (t === null) throw new Error("not running in the native shell");
+  return t.core.invoke<"stopped" | "not-running">("wsl_beta_stop");
+}
+
+/**
  * Check GitHub releases for a newer signed app build (native shell only).
  * Returns the new version string, or null when up to date / not in the app.
  * The download+verify happens entirely in the Rust shell.
