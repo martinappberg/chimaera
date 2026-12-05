@@ -25,8 +25,11 @@ daemon (kill-on-close job), the analogue of the Unix PTY hangup.
 
 **A terminal that runs one program.** `POST /api/v1/sessions` `{"argv": [...]}` (kind "shell")
 runs that program in the terminal in place of the user's shell: no shell integration, no
-prelude, and the session ends when the program exits. The native app's login-node terminal
-uses it on Windows, where a session sources no startup text; no UI offers it otherwise.
+startup text of its own (a `prelude` in the same request is refused), and the session ends
+when the program exits. On Windows the workspace's [Environment](environment.md) prelude still
+applies, as it does to every session there: it is run apart and only the variables it sets are
+laid over the program's environment. The native app's login-node terminal uses it on Windows,
+where no shell sources a startup text; no UI offers it otherwise.
 
 ## Persistent sessions & server-side state
 

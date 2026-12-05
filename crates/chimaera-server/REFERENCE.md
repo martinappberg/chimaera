@@ -118,7 +118,7 @@ The command a session's settings name for Claude's and Antigravity's `statusLine
 
 ## spawn.rs
 
-PTY session spawn (the Tier-A TUI path), theme injection. A shell session may name its own program: `POST /sessions` `{"argv": [...]}` (`SpawnKind::Program`) runs that argv in the terminal in place of the user's shell, found on the session's PATH, with no shell integration and no prelude (refused together with `prelude`, for an agent, or when it names nothing, holds a NUL or passes 32 KiB). The session ends when the program does; it is listed as a shell, and a daemon restart brings it back as one. It exists for the app's login-node terminal on Windows, where no shell sources a launch prelude.
+PTY session spawn (the Tier-A TUI path), theme injection. A shell session may name its own program: `POST /sessions` `{"argv": [...]}` (`SpawnKind::Program`) runs that argv in the terminal in place of the user's shell, found on the session's PATH, with no shell integration and no shell to source a prelude (refused together with `prelude`, for an agent, or when it names nothing, holds a NUL or passes 32 KiB; on Windows `environment::overlay_prelude` still lays the Environment prelude's variables over it, as over every spawn). The session ends when the program does; it is listed as a shell, and a daemon restart brings it back as one. It exists for the app's login-node terminal on Windows, where no shell sources a launch prelude.
 
 ## git/
 
