@@ -449,16 +449,19 @@
         "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/chat/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
-        "web-ui/src/lib/shared/AGENTS.md"
+        "web-ui/src/lib/shared/AGENTS.md",
+        "crates/chimaera-app/AGENTS.md"
       ],
       "rules": [
         ".claude/rules/daemon.md",
-        ".claude/rules/web-ui.md"
+        ".claude/rules/web-ui.md",
+        ".claude/rules/native-app.md"
       ],
       "checks": [
         "cargo test -p chimaera-server",
         "npm --prefix web-ui run check",
-        "npm --prefix web-ui run test"
+        "npm --prefix web-ui run test",
+        "just app-check"
       ]
     },
     {

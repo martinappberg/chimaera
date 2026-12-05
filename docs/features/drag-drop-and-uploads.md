@@ -281,10 +281,16 @@ selection references (see [terminals.md](terminals.md)).
   (local-only, `require_local`) reads the file URLs of AppKit's drag pasteboard, which keeps the
   last drag's contents after the drop, so the page can reference a dropped file in place. On
   Windows the page, at the drop, posts the dropped `File`s with a fresh id
-  (`chrome.webview.postMessageWithAdditionalObjects`, `native.ts::droppedPaths`), each reaching
+  (`chrome.webview.postMessageWithAdditionalObjects`, `native.ts::postDroppedFiles`), each reaching
   the shell as an `ICoreWebView2File` with its path (`shell/webview_drop.rs`), and then asks
   `dropped_paths` with that id; the post and the question travel apart, so the command waits up to
-  1 s for the post. Wry's drag-drop handler, the other way to a drop's `CF_HDROP`, is not used: on
+  1 s for the post. When the runtime refuses the batch (an entry it cannot hand over), the page
+  posts one file at a time and skips each refused one, which then uploads alone. The shell takes
+  a post only from the window's own daemon page (its `Source` must be the exact origin of the
+  window's IPC grant) and passes over any message carrying no object before reading its text, so
+  tauri's IPC messages cost it one count. Each window holds one pending drop: a second drop on the
+  same window within the first one's wait replaces it, and the first falls back to upload after
+  1 s. Wry's drag-drop handler, the other way to a drop's `CF_HDROP`, is not used: on
   Windows it disables WebView2's external drop and replaces the page's drop target, so the page
   would get no drop at all. On Linux the same handler (tauri's, the only one it exposes) consumes
   the GTK drop as well, so Linux reports nothing and uploads. `dropped_paths` reports each entry's
@@ -315,6 +321,11 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from code + t
     workbench that lives *on* the host. Firm.
   - A local-window OS-drop **always streams** through the upload — it never bypasses to insert a raw
     native path — for uniformity and remote-correctness.
+    - _**Pending note** (added 2026-12-05 by an agent, not the maintainer's words): a window whose
+      daemon runs on the same computer now references a dropped file in place (macOS and Windows;
+      Linux, remote windows and browsers still stream), which supersedes the sentence above for
+      those windows. The maintainer's why for that change has not been captured yet — run
+      **capture-feature-intent** for this entry._
   - **Chat image drops keep dual-writing** — the pixels go to the model *now*, and the uploaded
     host-side path stays as the durable artifact the agent can re-read later. Keep both.
   - The **caps** (32 MB/file · 256 MB/session · 8 files/drop) are **provisional** guardrails for

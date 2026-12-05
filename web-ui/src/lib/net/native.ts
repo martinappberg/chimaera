@@ -331,7 +331,7 @@ export async function copyFileToClipboard(path: string): Promise<boolean> {
 
 /** WebView2's channel for handing the shell `File` objects: each reaches it
  *  with its path (`webview_drop.rs` in crates/chimaera-app). */
-interface WebView2Files {
+export interface WebView2Files {
   postMessageWithAdditionalObjects: (message: unknown, objects: readonly File[]) => void;
 }
 
@@ -367,15 +367,36 @@ export async function droppedPaths(files: readonly File[]): Promise<unknown> {
   if (t === null || !referencesLocalDrops()) return null;
   const channel = webview2Files();
   if (channel === null) return t.core.invoke<unknown>("dropped_paths").catch(() => null);
-  if (files.length === 0) return null;
   const dropId = crypto.randomUUID();
-  try {
-    // An object, not a string: the shell's IPC owns string messages.
-    channel.postMessageWithAdditionalObjects({ chimaeraDrop: dropId }, files);
-  } catch {
-    return null;
-  }
-  return t.core.invoke<unknown>("dropped_paths", { dropId }).catch(() => null);
+  const posts = postDroppedFiles(channel, dropId, files);
+  if (posts === 0) return null;
+  return t.core.invoke<unknown>("dropped_paths", { dropId, posts }).catch(() => null);
+}
+
+/** The most files a drop posts, the shell's own cap (`webview_drop.rs`). */
+const POSTED_FILES_MAX = 32;
+
+/**
+ * Post a drop's files to the shell under `dropId` and say how many posts
+ * went: one with every file, or, when the runtime refuses that (an entry it
+ * cannot hand over, a folder say), one a file, skipping each it refuses, so
+ * one bad entry uploads alone instead of taking the drop's references with
+ * it. An object message, never a string: the shell's IPC owns those.
+ */
+export function postDroppedFiles(channel: WebView2Files, dropId: string, files: readonly File[]): number {
+  const picked = files.slice(0, POSTED_FILES_MAX);
+  if (picked.length === 0) return 0;
+  const post = (batch: readonly File[]): boolean => {
+    try {
+      channel.postMessageWithAdditionalObjects({ chimaeraDrop: dropId }, batch);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (post(picked)) return 1;
+  if (picked.length === 1) return 0;
+  return picked.filter((file) => post([file])).length;
 }
 
 /** Show a file or folder in the OS file manager. Only where `hasLocalFiles()`. */

@@ -1399,17 +1399,18 @@ const DROPPED_PATHS_MAX: usize = 32;
 /// drag that was not this drop (one synthesized by a page, say): the page
 /// pairs each entry with its `File` by name and size and uploads what it
 /// cannot pair. Windows: the page posted the dropped `File`s to the shell
-/// under `drop_id` just before asking (`webview_drop`), and the answer is
-/// their paths. Linux: empty, and the page uploads. Local windows only
-/// (`require_local`): a remote host's page has no claim on this machine's
-/// file names.
+/// under `drop_id`, in `posts` posts, just before asking (`webview_drop`),
+/// and the answer is their paths. Linux: empty, and the page uploads. Local
+/// windows only (`require_local`): a remote host's page has no claim on this
+/// machine's file names.
 #[tauri::command]
 pub(super) async fn dropped_paths(
     webview: tauri::WebviewWindow,
     drop_id: Option<String>,
+    posts: Option<u32>,
 ) -> Result<Vec<DroppedPath>, String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let paths = drag_paths(&webview, drop_id).await;
+    let paths = drag_paths(&webview, drop_id, posts.unwrap_or(1)).await;
     tauri::async_runtime::spawn_blocking(move || {
         paths
             .into_iter()
@@ -1483,18 +1484,22 @@ fn drag_pasteboard_paths() -> Vec<std::path::PathBuf> {
 async fn drag_paths(
     _webview: &tauri::WebviewWindow,
     _drop_id: Option<String>,
+    _posts: u32,
 ) -> Vec<std::path::PathBuf> {
     drag_pasteboard_paths()
 }
 
-/// The paths the page posted under `drop_id`. The post and this command
-/// reach the shell on separate channels (a web message, the IPC request),
-/// so the post may land a moment after the question; past
-/// `DROP_POST_WAIT` without it, the page uploads.
+/// The paths the page posted under `drop_id`. The posts and this command
+/// reach the shell on separate channels (web messages, the IPC request),
+/// so a post may land a moment after the question; past `DROP_POST_WAIT`
+/// the answer is what arrived, and the page uploads the rest. One drop per
+/// window waits at a time: a later drop's post replaces it, and it gets
+/// nothing.
 #[cfg(windows)]
 async fn drag_paths(
     webview: &tauri::WebviewWindow,
     drop_id: Option<String>,
+    posts: u32,
 ) -> Vec<std::path::PathBuf> {
     const DROP_POST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
     const DROP_POST_TICK: std::time::Duration = std::time::Duration::from_millis(10);
@@ -1503,13 +1508,14 @@ async fn drag_paths(
     };
     let deadline = tokio::time::Instant::now() + DROP_POST_WAIT;
     loop {
+        let late = tokio::time::Instant::now() >= deadline;
         let taken = webview
             .try_state::<super::webview_drop::DropStash>()
-            .and_then(|stash| stash.take(webview.label(), &id));
+            .and_then(|stash| stash.take(webview.label(), &id, if late { 0 } else { posts }));
         if let Some(paths) = taken {
             return paths;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if late {
             return Vec::new();
         }
         tokio::time::sleep(DROP_POST_TICK).await;
@@ -1520,6 +1526,7 @@ async fn drag_paths(
 async fn drag_paths(
     _webview: &tauri::WebviewWindow,
     _drop_id: Option<String>,
+    _posts: u32,
 ) -> Vec<std::path::PathBuf> {
     Vec::new()
 }
