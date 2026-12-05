@@ -1279,7 +1279,7 @@ pub(super) fn test_notification() {
         title: "Chimaera".to_string(),
         subtitle: "Notifications are on".to_string(),
         body: "You'll hear from agents here when they finish or need you.".to_string(),
-        sound: true,
+        sound: Some(crate::notify::Sound::Finished),
     });
 }
 

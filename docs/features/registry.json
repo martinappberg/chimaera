@@ -652,7 +652,9 @@
         "crates/chimaera-app/src/shell/notices.rs",
         "crates/chimaera-app/src/notify.rs",
         "web-ui/src/lib/workspace/notices.ts",
-        "web-ui/src/lib/settings/NotificationStatus.svelte"
+        "web-ui/src/lib/settings/NotificationStatus.svelte",
+        "web-ui/public/sounds/*.wav",
+        "scripts/gen-notification-sounds.mjs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",

@@ -28,6 +28,11 @@
       "icons/icon.ico"
     ],
     "createUpdaterArtifacts": true,
+    "resources": {
+      "../../web-ui/public/sounds/chimaera-finished.wav": "chimaera-finished.wav",
+      "../../web-ui/public/sounds/chimaera-needs-you.wav": "chimaera-needs-you.wav",
+      "../../web-ui/public/sounds/chimaera-message.wav": "chimaera-message.wav"
+    },
     "macOS": {
       "signingIdentity": "-",
       "entitlements": "Entitlements.plist"

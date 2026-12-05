@@ -186,7 +186,7 @@ fn toast(alias: &str, jid: &str, kind: &str, title: String, job_name: &str, body
         title,
         subtitle: job_name.to_string(),
         body,
-        sound: false,
+        sound: None,
     });
 }
 
