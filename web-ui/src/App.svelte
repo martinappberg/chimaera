@@ -262,7 +262,9 @@
     waitingReportFor,
     onCommsNudge,
     onCommsReconnect,
+    wakeAskFor,
   } from "./lib/workspace/comms.svelte";
+  import { stripChips as chipsFor } from "./lib/workspace/stripChips";
   import {
     activateKnowledgeWorkspace,
     focusKnowledgeEntry,
@@ -391,6 +393,7 @@
   import { flushViewState, windowKey } from "./lib/layout/viewState";
   import { loadRailChrome, saveRailChrome } from "./lib/layout/railState";
   import { createRailResize } from "./lib/layout/railResize";
+  import { RailPeek } from "./lib/layout/railPeek.svelte";
   import {
     createViewPersistence,
     pruneDeadFiles as pruneDeadFileTabs,
@@ -430,7 +433,7 @@
   import { installAssetGate } from "./lib/layout/assetGate.svelte";
   import { Connection } from "./lib/net/connection.svelte";
   import { focusOnMount } from "./lib/shared/focusOnMount";
-  import { InlineRename } from "./lib/shared/inlineRename.svelte";
+  import { InlineRename, renameFocus } from "./lib/shared/inlineRename.svelte";
   import type Launcher from "./lib/workspace/Launcher.svelte";
   import SessionGlyph from "./lib/shared/SessionGlyph.svelte";
   import BranchChip from "./lib/shared/BranchChip.svelte";
@@ -729,6 +732,143 @@
     setDragging: pool.setDragging,
   });
 
+  /** The strip's workspace name: what the rail peeks from. */
+  let peekTriggerEl = $state<HTMLElement | null>(null);
+  /** A menu, the launcher, the New thread card, a dialog or an inline edit
+   *  opened from the peeked rail still needs it, wherever the pointer went:
+   *  each is anchored to a rail row or gives focus back to one. */
+  function railPeekHeld(): boolean {
+    if (contextMenu.open || launcher.open || railRename.target !== null || railThread !== null) return true;
+    if (modalOpen()) return true;
+    const at = document.activeElement;
+    return (
+      (at instanceof HTMLInputElement || at instanceof HTMLTextAreaElement) &&
+      railEl !== null &&
+      railEl.contains(at)
+    );
+  }
+  /** Focus mode's rail, shown over the stage from the strip (layout/railPeek.svelte.ts). */
+  const railPeek = new RailPeek({
+    available: () => layout.focusMode && !detachedWindow && activeWsId !== null,
+    hovered: () => (railEl?.matches(":hover") ?? false) || (peekTriggerEl?.matches(":hover") ?? false),
+    held: railPeekHeld,
+    // Focus inside the peek has nowhere to stay once the rail is inert: it
+    // goes to the pane, or back to the name when the keyboard closed it.
+    onClose: () => {
+      const to = peekFocusTo;
+      peekFocusTo = "pane";
+      if (railEl === null || !railEl.contains(document.activeElement)) return;
+      if (to === "trigger") peekTriggerEl?.focus();
+      else focusPaneAfterPeek();
+    },
+  });
+  /** Focus for the focused pane once the peek is gone. A pick that opened
+   *  something takes focus itself; a close that changed nothing (the leave
+   *  timer, a row already showing) mounts nothing that would, and a chat has
+   *  no terminal for `focusFocusedPane` to reach: its composer, else the
+   *  pane, takes it, so focus never rests on the inert rail. */
+  function focusPaneAfterPeek(): void {
+    const paneId = layout.focusedPaneId;
+    focusFocusedPane();
+    void tick().then(() => {
+      const at = document.activeElement;
+      if (at !== null && at !== document.body && !(railEl?.contains(at) ?? false)) return;
+      const root = paneRootEl(paneId);
+      const composer = [...(root?.querySelectorAll<HTMLElement>("textarea[data-pane-arrows]") ?? [])].find(
+        (t) => t.closest("[inert]") === null,
+      );
+      (composer ?? root)?.focus({ preventScroll: true });
+    });
+  }
+  let peekFocusTo: "pane" | "trigger" = "pane";
+  /** Close the peek, saying where focus inside it should go. */
+  function closeRailPeek(focusTo: "pane" | "trigger" = "pane"): void {
+    if (!railPeek.open) return;
+    peekFocusTo = focusTo;
+    railPeek.close();
+  }
+  /** A press on the name. A pointer only ever opens it (its hover already
+   *  has, and a click that closed it again would fight that). The keyboard
+   *  toggles, and on opening moves focus into the rail: it sits before the
+   *  stage in the document, out of Tab's reach from here. */
+  function onPeekTriggerClick(e: MouseEvent): void {
+    if (e.detail !== 0) {
+      railPeek.show();
+      return;
+    }
+    if (railPeek.open) {
+      closeRailPeek("trigger");
+      return;
+    }
+    railPeek.show();
+    void tick().then(() => {
+      railEl?.querySelector<HTMLElement>("button:not([disabled]), [tabindex='0']")?.focus();
+    });
+  }
+  function onRailFocusOut(e: FocusEvent): void {
+    if (!railPeek.open) return;
+    const to = e.relatedTarget;
+    if (to instanceof Node) {
+      if (railEl?.contains(to) || peekTriggerEl?.contains(to)) return;
+    } else if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+      // Focus went nowhere (a removed row, another app): only an inline
+      // edit ending is a hold ending.
+      return;
+    }
+    railPeek.settle();
+  }
+  // Docked again, or no rail to show: the peek is over.
+  $effect(() => {
+    if (!layout.focusMode || detachedWindow || activeWsId === null) untrack(() => railPeek.reset());
+  });
+  // A hold ending is no pointer event: ask again whether the peek should go.
+  $effect(() => {
+    void contextMenu.open;
+    void launcher.open;
+    void railRename.target;
+    void railThread;
+    void pickerOpen;
+    void quickOpenOpen;
+    untrack(() => railPeek.settle());
+  });
+  /** A drag that began in the peeked rail has left it: the rail slides off
+   *  so the stage's drop spots show. Moved, never hidden — the dragged row
+   *  holds the pointer capture, and the rail's own drop spots are found by
+   *  where its rows are, so off-screen is out of the way for both. */
+  let railPeekAway = $state(false);
+  $effect(() => {
+    if (!railPeek.open) return;
+    // A press anywhere else closes it (touch has no hover to leave with).
+    const onDown = (e: PointerEvent): void => {
+      const t = e.target;
+      if (t instanceof Node && (railEl?.contains(t) || peekTriggerEl?.contains(t))) return;
+      if (railPeekHeld()) return;
+      closeRailPeek();
+    };
+    const onMove = (e: PointerEvent): void => {
+      const away = document.body.classList.contains("dragging") && e.clientX > railWidth;
+      if (away !== railPeekAway) railPeekAway = away;
+    };
+    // The drag ended out there: the pointer is not over the rail, and
+    // sliding it back in under a finished drop would only flash. Closed a
+    // task later: this listener runs before the drag's own, and the close
+    // hands focus to whichever pane the drop made the focused one.
+    const onEnd = (): void => {
+      if (railPeekAway) setTimeout(() => closeRailPeek(), 0);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+      railPeekAway = false;
+    };
+  });
+
   const winKey = windowKey();
 
   /**
@@ -900,17 +1040,34 @@
   /** Agents in drawn order (a head, then its threads). */
   const railAgents = $derived(flatOrder(agentGroups));
   const railSessions = $derived([...shellSessions, ...railAgents]);
-  /** The focus strip's chips: the rail's top-level rows only. An agent's
-   *  chip stands for its threads too (`under`): it is lit while one of them
-   *  is focused and marked when one has output not looked at. */
-  const stripChips = $derived([
-    ...shellSessions.map((s) => ({ s, under: [] as Session[] })),
-    ...agentGroups.map((g) => ({ s: g.head, under: g.threads })),
-  ]);
   const sessionsById = $derived(new Map(sessions.map((s) => [s.id, s])));
   /** terminal session id -> agent session id (one agent per terminal). */
   const linksByTerminal = $derived(new Map(links.map((l) => [l.terminal_id, l.agent_id])));
   const focusedSessionId = $derived(focusedSessionOf(layout));
+  /** The focus strip's chips: only agents with news, each standing for its
+   *  threads too (workspace/stripChips.ts). */
+  const stripChips = $derived(
+    chipsFor(agentGroups, focusedSessionId, {
+      isUnread,
+      // Never a thread's waiting report: it asks nothing of the user.
+      asks: (s) => wakeAskFor(s.id) !== null,
+    }),
+  );
+  // A pick from the peeked rail shows in the focused pane: that closes it,
+  // whichever row it was (a session, a file, the dashboard, a recent).
+  const focusedTabId = $derived.by(() => {
+    const p = findPane(layout.root, layout.focusedPaneId);
+    const t = p?.tabs[p.active];
+    return p === null || t === undefined ? "" : `${p.id} ${tabKey(t)}`;
+  });
+  $effect(() => {
+    void focusedTabId;
+    // Not under an open edit or card: a tab an agent opened meanwhile is
+    // no pick, and closing would end the edit.
+    untrack(() => {
+      if (!railPeekHeld()) closeRailPeek();
+    });
+  });
 
   /** Sessions on screen in this window (each pane's active tab). */
   const visibleSessions = $derived(
@@ -1174,10 +1331,18 @@
   // so its row still wears the red glyph — but nobody can answer a dead
   // session, and a pill/title saying 1 while the dashboard says 0 is exactly
   // the stale state this count exists to prevent.
-  const needsYou = $derived.by(() => {
-    if (!detachedWindow) return wsSessions.filter((s) => s.alive && needsApproval(s)).length;
+  const waitingSessions = $derived.by(() => {
+    if (!detachedWindow) return wsSessions.filter((s) => s.alive && needsApproval(s));
     const mine = new Set(allSessionIds(layout));
-    return wsSessions.filter((s) => s.alive && mine.has(s.id) && needsApproval(s)).length;
+    return wsSessions.filter((s) => s.alive && mine.has(s.id) && needsApproval(s));
+  });
+  const needsYou = $derived(waitingSessions.length);
+  /** The waiting session the strip's count opens: the first as the rail
+   *  lists them. */
+  const firstWaiting = $derived.by(() => {
+    if (waitingSessions.length === 0) return null;
+    const waiting = new Set(waitingSessions.map((s) => s.id));
+    return railSessions.find((s) => waiting.has(s.id)) ?? waitingSessions[0];
   });
 
   /** The focused pane is showing the dashboard (its rail row highlights). */
@@ -2757,6 +2922,16 @@
     // A shown modal owns the keyboard: workbench chords stand down behind it
     // (the picker and Quick Open handle their own chords below).
     if (modalOpen() && !pickerOpen && !quickOpenOpen) return;
+    // Escape closes the rail peek and goes no further: passed on, the same
+    // press would also interrupt a chat's running turn. A menu, a card or
+    // an inline edit opened from the peek takes the key first, and so do
+    // the picker and Quick Open, which sit above it.
+    if (e.key === "Escape" && railPeek.open && !pickerOpen && !quickOpenOpen && !railPeekHeld()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRailPeek("trigger");
+      return;
+    }
     // Per-pane text size (Cmd/Ctrl +/−/0, spec-pinned chords): intercepted
     // ONLY while the focused pane shows a font-sizable surface (a terminal or
     // a rendered markdown document) or a page in its own view (page zoom), so
@@ -3481,6 +3656,9 @@
   /** Open/focus a session in the layout (rail click, strip chip, mod+N). */
   function openSess(id: string): void {
     layout = openSession(layout, id);
+    // After the layout write: closing hands focus to the focused pane, and
+    // that must be the pane this pick chose, not the one it left.
+    closeRailPeek();
     pool.focusTerminal(id);
   }
 
@@ -3578,6 +3756,8 @@
     // it (belt-and-braces with the dirty-edit promotion effect).
     layout = pinPaths(layout, get(dirtyFiles));
     layout = openFile(layout, path, !pinned);
+    // After the layout write, as in `openSess`.
+    closeRailPeek();
     // The pane now shows a file: pull DOM focus off any terminal so plain
     // keys stop reaching a PTY that is no longer visible.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -4949,12 +5129,24 @@
     {/if}
   {:else}
   <div class="body" bind:clientWidth={bodyWidth}>
+    <!-- In focus mode the rail is collapsed and inert until the strip peeks
+         it: then it is drawn over the stage, out of flow, so showing it moves
+         nothing. `data-overlay` + the `inert` flip tell a native pane view
+         underneath to stand down (shared/paneView.ts OverlayWatch). -->
     <aside
       class="rail"
       class:collapsed={layout.focusMode}
+      class:peek={railPeek.open}
+      class:away={railPeekAway}
+      class:peeked={railPeek.used}
       class:resizing={railDividerActive}
-      style:width={layout.focusMode ? undefined : `${railWidth}px`}
-      style:--rail-w={layout.focusMode ? undefined : `${railWidth}px`}
+      style:width={layout.focusMode && !railPeek.open ? undefined : `${railWidth}px`}
+      style:--rail-w={layout.focusMode && !railPeek.open ? undefined : `${railWidth}px`}
+      inert={layout.focusMode && !railPeek.open}
+      data-overlay={railPeek.open ? "" : undefined}
+      onpointerenter={() => railPeek.railEnter()}
+      onpointerleave={(e) => railPeek.railLeave(e.pointerType)}
+      onfocusout={onRailFocusOut}
       bind:this={railEl}
     >
       <div class="workspace">
@@ -5140,11 +5332,13 @@
                 backgrounded={backgrounded(s)}
               />
               {#if railRename.target === s.id}
-                <!-- svelte-ignore a11y_autofocus -->
+                <!-- `renameFocus`, not `autofocus`: Svelte honors that only
+                     while nothing holds focus, and a rename picked from the
+                     row's menu starts with focus back on the row. -->
                 <input
                   class="rename-input"
                   type="text"
-                  autofocus
+                  use:renameFocus={false}
                   bind:value={railRename.draft}
                   onkeydown={(e) => railRename.keydown(e)}
                   onblur={() => railRename.blur()}
@@ -6085,12 +6279,28 @@
             />
           </svg>
         </button>
+        <!-- The name and the agent count are one target: hover or press
+             it and the rail peeks over the stage; focus mode stays. No
+             tooltip — the rail itself is the answer to the hover. -->
         <button
           class="strip-ws"
-          title="show sidebar ({keyHint("focusMode")})"
-          onclick={() => (layout = { ...layout, focusMode: false })}
-          >{workspace?.name ?? "chimaera"}</button
+          class:open={railPeek.open}
+          aria-expanded={railPeek.open}
+          aria-label="{workspace?.name ?? "chimaera"}: {agentGroups.length === 1
+            ? "1 agent"
+            : `${agentGroups.length} agents`}. Peek the sidebar"
+          bind:this={peekTriggerEl}
+          onpointerenter={(e) => railPeek.triggerEnter(e.pointerType)}
+          onpointerleave={(e) => railPeek.triggerLeave(e.pointerType)}
+          onclick={onPeekTriggerClick}
         >
+          <span class="strip-ws-name">{workspace?.name ?? "chimaera"}</span>
+          {#if agentGroups.length > 0}
+            <span class="strip-count">
+              <SessionGlyph kind="agent" size={10} />{agentGroups.length}
+            </span>
+          {/if}
+        </button>
       {:else}
         <!-- Same place, same look — but a plain label: nothing in a solo
              window opens the rail. The spacer replaces the hidden chips row
@@ -6103,37 +6313,34 @@
         <div class="strip-spacer" data-tauri-drag-region aria-hidden="true"></div>
       {/if}
       {#if !detachedWindow}
-        <!-- The workspace's session chips are the MAIN window's wayfinding; a
-             detached solo window is just its own tabs — the roster following
-             it in reads as the whole workbench tagging along (found live). -->
+        <!-- Only agents with news get a chip: at work, finished with output
+             not looked at, or waiting on the user. A calm workspace shows
+             none, and a detached solo window never does (it is just its own
+             tabs). The row stays as the strip's flex grower. -->
         <div class="chips">
-          {#each stripChips as { s, under } (s.id)}
-            {@const news = isUnread(s.id) || foldMark(under, isUnread) === "unread"}
+          {#each stripChips as c (c.row.id)}
+            {@const via = c.carrier.id === c.row.id ? null : (displayNames.get(c.carrier.id) ?? displayName(c.carrier))}
             <button
-              class="chip"
-              class:focused={s.id === focusedSessionId || under.some((t) => t.id === focusedSessionId)}
-              class:unread={news}
-              title={news
-                ? isUnread(s.id)
-                  ? "finished — output you haven't looked at"
-                  : "a thread finished — output you haven't looked at"
-                : (s.title ?? undefined)}
-              onclick={() => openSess(s.id)}
+              class="chip {c.news}"
+              class:focused={c.focused}
+              title="{via !== null ? `${via}: ` : ""}{c.news === "unread"
+                ? "finished — output you haven't looked at"
+                : glyphTitle(c.carrier)}"
+              onclick={() => openSess(c.carrier.id)}
             >
-              <!-- The type glyph replaces both the dot and the old "$ "
-                   prefix — same mark as tabs and rail rows (parity), breathing
-                   while alive or working in the background. -->
+              <!-- The agent's own mark, as on tabs and rail rows, in the
+                   state of whichever session carries the news; it breathes
+                   while that one works. -->
               <SessionGlyph
-                kind={s.kind}
-                agentKind={s.agent_kind}
-                state={glyphState(s)}
+                kind={c.row.kind}
+                agentKind={c.row.agent_kind}
+                state={glyphState(c.carrier)}
                 size={10}
-                title={glyphTitle(s)}
                 pulse
-                backgrounded={backgrounded(s)}
+                backgrounded={backgrounded(c.carrier)}
               />
-              <span class="chip-name">{displayNames.get(s.id) ?? displayName(s)}</span>
-              {#if news}
+              <span class="chip-name">{displayNames.get(c.row.id) ?? displayName(c.row)}</span>
+              {#if c.news === "unread"}
                 <span class="chip-unread" aria-hidden="true"></span>
               {/if}
             </button>
@@ -6150,8 +6357,14 @@
         <!-- Scoped upstream: in a detached window this counts only the
              sessions THIS window shows, so it never false-alarms for the
              rest of the workspace. -->
-        <span class="strip-needs" title="a permission or a question is waiting on you"
-          >{needsYou} awaiting approval</span
+        <button
+          class="strip-needs"
+          title={firstWaiting !== null
+            ? `open ${displayNames.get(firstWaiting.id) ?? displayName(firstWaiting)}`
+            : undefined}
+          onclick={() => {
+            if (firstWaiting !== null) openSess(firstWaiting.id);
+          }}>{needsYou} awaiting approval</button
         >
       {/if}
       {#if detachedWindow && detachOrigin !== null}
@@ -6649,6 +6862,50 @@
     padding-right: 0;
     opacity: 0;
     visibility: hidden;
+  }
+
+  /* After a peek the collapsed rail must not ease its width shut: that ease
+     runs in flow and would push the stage for its 120ms. Docking again
+     removes .collapsed, so the rail's own ease still opens it. */
+  .rail.collapsed.peeked {
+    transition: none;
+  }
+
+  /* The peek: the same rail, at its own width, drawn over the stage instead
+     of beside it. Out of flow, so showing and hiding it moves nothing. Above
+     the panes and their drop previews, under menus and the launcher. */
+  .rail.collapsed.peek {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: var(--rail-w, 230px);
+    max-width: 100%;
+    opacity: 1;
+    visibility: visible;
+    border-right: 1px solid var(--edge);
+    box-shadow: var(--overlay-shadow);
+    transition:
+      opacity 0.1s ease,
+      transform 0.14s ease;
+  }
+
+  /* A drag carried out of the peek: slid off the window's edge, not hidden
+     (see railPeekAway). */
+  .rail.collapsed.peek.away {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+
+  /* The strip holds the way to dock the rail, right beside the name. A
+     second copy here would also land in the native titlebar lane. */
+  .rail.collapsed .rail-collapse {
+    display: none;
+  }
+
+  /* Under the titlebar overlay the strip is the titlebar while the rail is
+     collapsed: no traffic lights to clear. */
+  .native-titlebar-overlay .rail.collapsed {
+    padding-top: 16px;
   }
 
   /* Sidebar width handle: a thin invisible hit-strip sitting on the seam, with
@@ -8153,34 +8410,61 @@
     color: var(--fg);
   }
 
-  /* The workspace name doubles as the mouse exit from focus mode. */
+  /* The workspace name and its agent count: one target that peeks the rail.
+     It stays lit while the rail is out, so the two read as one thing. */
   .strip-ws {
     flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
     appearance: none;
     border: none;
     background: none;
-    padding: 2px 6px;
+    height: 22px;
+    padding: 0 6px;
     margin: 0 -6px;
-    border-radius: 4px;
+    border-radius: 5px;
     font: inherit;
     font-size: var(--text-xs);
-    font-weight: 600;
     color: var(--fg);
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: 220px;
     cursor: pointer;
     transition: background-color 0.12s ease;
   }
 
-  .strip-ws:hover {
+  .strip-ws:hover,
+  .strip-ws.open {
     background: var(--row-hover);
+  }
+
+  .strip-ws-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  /* How many agents the rail holds: a mark and a number, no word. */
+  .strip-count {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
 
   /* The detached window's plain workspace label: same slot, no affordance.
      It doubles as titlebar drag surface, so its text must never select. */
   .strip-ws.inert {
+    display: block;
+    line-height: 22px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: default;
     user-select: none;
   }
   .strip-ws.inert:hover {
@@ -8192,7 +8476,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 2px;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -8201,18 +8485,21 @@
     display: none;
   }
 
+  /* A chip is an agent with news; its state is in its mark and its name's
+     tone, never in a block of color. Fixed height, and hover only tints:
+     nothing in the strip moves under the pointer. */
   .chip {
-    position: relative;
     flex: none;
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 6px;
     appearance: none;
     border: none;
     background: none;
-    padding: 0.15rem 0.55rem;
-    border-radius: 4px;
-    font-family: var(--mono);
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-family: var(--name-font);
     font-size: var(--text-xs);
     color: var(--muted);
     cursor: pointer;
@@ -8220,6 +8507,14 @@
     transition:
       background-color 0.12s ease,
       color 0.12s ease;
+    animation: chip-in 0.18s ease-out;
+  }
+
+  /* One-shot arrival, like the unread dot's: nothing to pause while hidden. */
+  @keyframes chip-in {
+    from {
+      opacity: 0;
+    }
   }
 
   .chip:hover {
@@ -8227,15 +8522,26 @@
     color: var(--fg);
   }
 
-  /* The focused session's chip is inverted — findable at a glance. */
-  .chip.focused {
-    background: var(--fg);
-    color: var(--bg);
+  /* The agent in the focused pane: the rail's own active-row wash, with the
+     mark and the name in their ordinary inks. */
+  .chip.focused,
+  .chip.focused:hover {
+    background: var(--row-active);
   }
 
-  .chip.focused:hover {
-    background: var(--fg);
-    color: var(--bg);
+  /* Waiting on the user: amber, the one tone the count beside the host
+     shares. */
+  .chip.waiting,
+  .chip.waiting:hover {
+    color: var(--warn);
+  }
+
+  .chip.waiting:not(.focused) {
+    background: color-mix(in srgb, var(--warn) 9%, transparent);
+  }
+
+  .chip.waiting:not(.focused):hover {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
   }
 
   .chip-name {
@@ -8245,10 +8551,27 @@
     white-space: nowrap;
   }
 
+  /* The count is the way in: it opens the first session waiting. */
   .strip-needs {
     flex: none;
+    appearance: none;
+    border: none;
+    background: none;
+    height: 22px;
+    padding: 0 7px;
+    margin: 0 -7px;
+    border-radius: 5px;
+    font: inherit;
+    font-size: var(--text-xs);
     color: var(--warn);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+
+  .strip-needs:hover {
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
   }
 
   .strip-host {
