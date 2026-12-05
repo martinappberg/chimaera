@@ -61,10 +61,6 @@ chimaera-remote = { path = "../chimaera-remote" }
 # `--daemon` embeds the server: the app is self-contained on every platform.
 chimaera-server = { path = "../chimaera-server" }
 
-[dev-dependencies]
-# Temp paths that remove themselves when a test ends (AGENTS.md).
-chimaera-core = { path = "../chimaera-core", features = ["test-support"] }
-
 # nix delivers the graceful SIGTERM in stop_local (Windows asks the daemon to
 # stop over its API instead).
 [target.'cfg(unix)'.dependencies]
