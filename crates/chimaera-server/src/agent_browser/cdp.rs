@@ -7,8 +7,9 @@
 //! One reader task routes responses to their callers by `id` and hands
 //! events to a synchronous callback (it must not block: it runs on the
 //! reader task). One writer task owns the write half. When the pipe closes
-//! (the browser exited or was killed) every pending call fails with
-//! [`CdpError::Gone`] at once and the close callback runs.
+//! (the browser exited or was killed), or [`Conn::shutdown`] is called,
+//! every pending call fails with [`CdpError::Gone`] at once, the close
+//! callback runs, and both tasks end, dropping their pipe ends.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::state::lock;
 
@@ -67,6 +68,9 @@ pub(super) struct Conn {
     tx: mpsc::Sender<Vec<u8>>,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
+    /// Set by [`Conn::shutdown`]: the reader and the writer end without
+    /// waiting for the pipe.
+    stop: watch::Sender<bool>,
 }
 
 impl Conn {
@@ -90,10 +94,25 @@ impl Conn {
             tx,
             closed: AtomicBool::new(false),
             close_reason: Mutex::new(None),
+            stop: watch::channel(false).0,
         });
-        tokio::spawn(write_loop(writer, rx, Arc::downgrade(&conn)));
+        tokio::spawn(write_loop(
+            writer,
+            rx,
+            Arc::downgrade(&conn),
+            conn.stop.subscribe(),
+        ));
         tokio::spawn(read_loop(reader, Arc::clone(&conn), on_event, on_close));
         conn
+    }
+
+    /// End the connection now, without waiting for the pipe to close: the
+    /// browser is known to be gone (its exit was reported), and a pipe end
+    /// another process holds would otherwise keep both tasks, and this
+    /// `Conn`, alive for good. Idempotent.
+    pub(super) fn shutdown(&self, reason: String) {
+        self.close(reason);
+        self.stop.send_replace(true);
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -185,12 +204,28 @@ fn encode(id: u64, method: &str, params: Value, session: Option<&str>) -> Vec<u8
     bytes
 }
 
-async fn write_loop<W>(mut writer: W, mut rx: mpsc::Receiver<Vec<u8>>, conn: std::sync::Weak<Conn>)
-where
+async fn write_loop<W>(
+    mut writer: W,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    conn: std::sync::Weak<Conn>,
+    mut stop: watch::Receiver<bool>,
+) where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(bytes) = rx.recv().await {
-        if let Err(e) = writer.write_all(&bytes).await {
+    loop {
+        let bytes = tokio::select! {
+            next = rx.recv() => match next {
+                Some(bytes) => bytes,
+                None => return,
+            },
+            _ = stop.wait_for(|s| *s) => return,
+        };
+        // A write blocked on a pipe nobody reads ends on `stop` too.
+        let written = tokio::select! {
+            w = writer.write_all(&bytes) => w,
+            _ = stop.wait_for(|s| *s) => return,
+        };
+        if let Err(e) = written {
             if let Some(conn) = conn.upgrade() {
                 conn.close(format!("write failed: {e}"));
             }
@@ -211,8 +246,17 @@ async fn read_loop<R>(
     let mut chunk = vec![0u8; 64 * 1024];
     // Set while skipping an oversized message up to its terminator.
     let mut discarding = false;
+    let mut stop = conn.stop.subscribe();
     let reason = loop {
-        let n = match reader.read(&mut chunk).await {
+        let read = tokio::select! {
+            read = reader.read(&mut chunk) => read,
+            _ = stop.wait_for(|s| *s) => {
+                break lock(&conn.close_reason)
+                    .clone()
+                    .unwrap_or_else(|| "shut down".to_string());
+            }
+        };
+        let n = match read {
             Ok(0) => break "the browser closed its pipe".to_string(),
             Ok(n) => n,
             Err(e) => break format!("pipe read failed: {e}"),
@@ -400,6 +444,40 @@ mod tests {
                 message: "'Bogus.method' wasn't found".into()
             })
         );
+    }
+
+    /// A pipe that never closes (Windows: another process inherited the
+    /// browser's end) still ends on `shutdown`: the pending call fails, the
+    /// close callback runs, and both tasks drop their pipe ends and the
+    /// `Conn`.
+    #[tokio::test]
+    async fn shutdown_ends_a_connection_whose_pipe_stays_open() {
+        let (conn, mut peer, _events, close) = pair();
+        let c = Arc::clone(&conn);
+        let call = tokio::spawn(async move {
+            c.call("Page.enable", json!({}), None, Duration::from_secs(30))
+                .await
+        });
+        peer.next().await;
+        conn.shutdown("the browser exited".to_string());
+        assert_eq!(
+            call.await.unwrap(),
+            Err(CdpError::Gone("the browser exited".into()))
+        );
+        assert_eq!(close.await.unwrap(), "the browser exited");
+        // The reader's task holds the only other `Conn` until it returns,
+        // dropping its pipe end.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&conn) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the reader released the Conn");
+        assert!(peer.tx.write_all(b"{}\0").await.is_err());
+        // The writer's end goes too: the peer reads EOF.
+        let mut rest = Vec::new();
+        assert_eq!(peer.rx.read_to_end(&mut rest).await.unwrap(), 0);
     }
 
     #[tokio::test]
