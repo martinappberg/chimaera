@@ -120,7 +120,8 @@ impl Sshd {
         let mut config = format!(
             "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nPidFile {pid}\n\
              AuthorizedKeysFile {keys}\nPubkeyAuthentication yes\nPasswordAuthentication no\n\
-             KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\n",
+             KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nLogLevel VERBOSE\n\
+             Subsystem sftp internal-sftp\n",
             host_key = file("host_key").display(),
             pid = file("sshd.pid").display(),
             keys = file("authorized_keys").display(),
