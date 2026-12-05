@@ -140,6 +140,26 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   never a fall-through. Nothing is bundled, and the engine itself never downloads. Startup
   failures (sandbox, `/dev/shm`, missing libraries, no `--headless=new`) are explained from the
   browser's stderr.
+- **The Chromium engine on Windows.** Every `browser_*` tool works on a Windows daemon with the
+  headless Chrome or Edge already installed there. Discovery: `browser.path` (a bare name is
+  looked up on PATH, and `.exe` may be left off), else `chrome.exe`, `chromium.exe`,
+  `msedge.exe`, `chrome-headless-shell.exe` on PATH, else Chrome, Chromium, then Edge in their
+  install folders (Program Files, Program Files (x86), `%LOCALAPPDATA%`). Edge comes last
+  because every Windows has it; a plugin's `provides.browser` comes after all of these, as
+  elsewhere. The DevTools pipe is two named-pipe handles the browser inherits
+  (`--remote-debugging-io-pipes`), passed with an explicit inherited-handle list so no other
+  daemon handle reaches the browser (`chromium/windows.rs`). The browser starts suspended and
+  runs only once it is in a kill-on-close Job Object (`chimaera_core::proc::ProcessTree`), so
+  closing its last page, stopping the daemon, or the daemon crashing leaves no `chrome.exe` or
+  `msedge.exe` process running: every one is ended at once, though Windows may list it a while
+  longer as it tears it down. Until that teardown closes the process's files (up to a minute on a
+  loaded host), Windows refuses to delete them, so after the browser's exit the daemon keeps
+  trying to remove the profile folder for two minutes. A profile it couldn't remove before it
+  exited (or crashed) stays until the next daemon start, which sweeps every `browser-*` profile
+  that no running browser holds. The exit, not the pipe's end, closes the
+  DevTools connection: a process that inherited the pipe handles while the browser started can
+  keep the pipe open. The browser's stderr is a third pipe, kept for startup diagnostics as on
+  Unix.
 - **A browser from a plugin (opt-in download).** A plugin's manifest may name one of its
   `[[programs]]` that one of its `[[tools]]` installs as `provides.browser`
   ([plugin guide](../agent-guides/plugins.md#programs-jobs-and-tools)). The first-party
@@ -246,8 +266,8 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   plugins' headless web pages share (at most 2 of them, closed after 2 idle minutes by the same
   reaper).
 - Own pages close after 10 idle minutes, when their agent ends, or when their window goes away
-  (the reaper, every minute). The Chromium browser closes when it has no pages left and is
-  killed by process group at daemon shutdown.
+  (the reaper, every minute). The Chromium browser closes when it has no pages left and its
+  process tree (a process group on Unix, a Job Object on Windows) is killed at daemon shutdown.
 - Login-node daemons never launch Chromium: not in a Slurm job, Slurm detected, and the host not
   marked "not a cluster" (`compute::is_login_node`; an unasked daemon runs detection first).
 - On Linux, the Chromium profile is refused on NFS, Lustre, GPFS, CIFS/SMB, BeeGFS, CephFS or
@@ -262,10 +282,9 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 
 - **macOS only for the app engine.** The Linux and Windows apps have no pane views; there the
   Chromium engine answers, or the refusal says what is missing.
-- **No engine on Windows.** The Chromium engine's DevTools pipe (fds 3 and 4) and its
-  process-group teardown are POSIX, so a Windows daemon's browser tools refuse and say so
-  (`chromium.rs`, `NOT_ON_WINDOWS`). Chrome and Edge take the pipe on Windows as inherited handles
-  (`--remote-debugging-io-pipes`), and a Job Object would replace the group; not built.
+- **Windows: Chromium only.** The Windows app has no pane views, so a Windows daemon's agents
+  always get the headless Chromium engine, never the app engine, and `browser_show` hands the
+  page to the user as a pane that reloads it.
 - **Native `<select>`:** clicking one would open an NSMenu with a nested main-thread loop, so
   `browser_click` refuses it; use `browser_select`. A custom (drawn) listbox clicks normally.
 - **No right-click**, ever (the same NSMenu problem). No context-menu path exists.
@@ -306,7 +325,7 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 ## Status: partial
 
 - The app engine runs on macOS only. Linux and Windows pane views, file upload and a live view
-  of a Chromium page are not built, and neither is the Chromium engine on Windows.
+  of a Chromium page are not built. The Chromium engine runs on Linux, macOS and Windows.
 
 ---
 
