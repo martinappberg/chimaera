@@ -6,6 +6,7 @@
 
 import { writable } from "svelte/store";
 import { api, ApiError } from "../net/api";
+import { focusRefresher } from "./catalogFocus";
 
 /** One agent CLI as reported by GET /api/v1/agents. */
 export interface AgentInfo {
@@ -174,12 +175,33 @@ export function primaryStart(
  *  and the daemon's slow probe keeps the cached answer fresh enough. */
 export function listAgents(refresh = false, check = false): Promise<AgentInfo[]> {
   if (!refresh && !check && agentsCache !== null) return agentsCache;
+  if (refresh || check) lastRefreshAt = Date.now();
   const pending = fetchAgents(refresh, check);
   agentsCache = pending;
   void pending.catch(() => {
     if (agentsCache === pending) agentsCache = null;
   });
   return pending;
+}
+
+/** When the last `refresh`/`check` catalog read started (catalogFocus.ts). */
+let lastRefreshAt = -Infinity;
+
+const focusRefresh =
+  typeof window === "undefined"
+    ? null
+    : focusRefresher({
+        target: window,
+        visible: () => document.visibilityState === "visible",
+        refresh: () => listAgents(true),
+        lastRefreshAt: () => lastRefreshAt,
+      });
+
+/** While a surface showing the catalog is on screen: re-read it when the
+ *  window regains focus (an agent installed outside Chimaera). Call from an
+ *  `$effect` and return the result as its teardown. */
+export function watchCatalogOnFocus(): () => void {
+  return focusRefresh?.watch() ?? (() => {});
 }
 
 /** Re-fetch the catalog WITHOUT `refresh` (poll cadence): bypasses this
@@ -432,6 +454,12 @@ export interface RecentConvo {
   /** The Chimaera-managed worktree the conversation ran in, only while it
    *  still exists (reopening resumes there server-side); else null. */
   worktree: string | null;
+  /** The id the conversation first ran under (what a thread's `parent`
+   *  names); null for older rows and scanned transcripts. */
+  origin: string | null;
+  /** The `origin` of the conversation this one is a thread of, only while
+   *  that conversation is running or is itself in this list; else null. */
+  parent: string | null;
 }
 
 /** GET /api/v1/recents — the workspace's ended agent conversations. */
@@ -460,6 +488,8 @@ export function parseRecents(body: unknown): RecentConvo[] {
         lastActive: typeof r.last_active === "number" ? r.last_active : 0,
         ui: r.ui === "chat" || r.ui === "term" ? r.ui : null,
         worktree: typeof r.worktree === "string" && r.worktree !== "" ? r.worktree : null,
+        origin: typeof r.origin === "string" && r.origin !== "" ? r.origin : null,
+        parent: typeof r.parent === "string" && r.parent !== "" ? r.parent : null,
       },
     ];
   });

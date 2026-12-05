@@ -11,11 +11,11 @@ Orientation for coding agents. This area owns the browser half of a terminal: th
 | `parkedBuffer.ts` | Pure state machine for a parked terminal's output: buffering, awaiting-snapshot, desynced. |
 | `ws.ts` | `SessionSocket`: the per-session PTY WebSocket (auth with grid dims, binary output, resize, park/unpark, resync). Reconnect policy comes from `net/reconnect.ts`. |
 | `Terminal.svelte` | The pane view: mounts the pooled terminal into its host element, plus find. |
-| `TerminalWindow.svelte` | A terminal-only window (`term=` hash param) for a cluster login-node shell. Links are off. A lazy chunk (`main.ts` imports it on demand); in the Windows app the stage starts below the page-drawn title bar (`layout/windowChrome.ts`). |
+| `TerminalWindow.svelte` | A terminal-only window (`term=` hash param) for a cluster login-node shell. Links are off. `main.ts` loads it with a dynamic import, so it is not in every window's entry. In the Windows app the stage starts below the page-drawn title bar (`layout/windowChrome.ts`). |
 | `links.ts` | File-path links: parse with `shared/fileRef.ts`, validate in batches with `POST /fs/validate`, cache verdicts, open on click. |
 | `urlLinks.ts` | Underlines only proxyable URLs (loopback, or a host with an explicit port) and opens them in a browser pane. |
 | `localEcho.ts` | Predictive local echo as a ghost overlay on high-RTT remote links (`LOCAL_ECHO_MIN_RTT_MS = 45`). |
-| `terminalKeys.ts` | macOS Option+Left/Right → readline Meta-b/f, outside full-screen TUIs. |
+| `terminalKeys.ts` | macOS Option+Left/Right → readline Meta-b/f, outside full-screen TUIs; `pasteChord`, the paste chord per platform (Windows: Ctrl+V and Ctrl+Shift+V; other non-mac: Ctrl+Shift+V, bare Ctrl+V stays ^V; macOS: none, Cmd+V is native). `termPoolRuntime.ts` `registerTerminalClipboard` lets the browser's own paste run for it (no `preventDefault`), so bracketed paste, `Terminal.svelte`'s image upload and the provenance listener all see it. Copy: Cmd+C on macOS, Ctrl+Shift+C elsewhere, only with a selection. |
 | `terminalMetrics.ts` | Font settings and cell measurement without loading xterm (`estimateSize`). |
 
 Tests: `*.test.ts` beside the modules. `net/fixtures/wire/pty-socket.json` + `pty-types.json` (written by the daemon's tests) go through `SessionSocket` in `net/wireFixtures.test.ts`: the text-frame vocabulary of `/ws/sessions` as the daemon sends it.

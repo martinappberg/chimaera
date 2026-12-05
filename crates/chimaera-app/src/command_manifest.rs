@@ -57,6 +57,9 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "check_app_update",
     "app_update_status",
     "begin_update",
+    "telemetry_state",
+    "telemetry_set_enabled",
+    "telemetry_answer_notice",
     "shell_build",
     "write_clipboard",
     "copy_file_to_clipboard",
@@ -155,13 +158,19 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     // (its buttons, its menu's state, its caption window). What reaches
     // beyond it is checked per item as local-only: Quit and New Window in
     // `menu::run_for_window`, Paste (this machine's clipboard) in
-    // `title_bar::edit_command`.
+    // `title_bar::edit_command`. Help's pages open fixed project URLs in the
+    // browser from any window, as `open_external` opens any http(s) link.
     ("menu_state", Authority::AnyWindow),
     ("menu_action", Authority::AnyWindow),
     ("title_bar_shown", Authority::AnyWindow),
     ("check_app_update", Authority::AnyWindow),
     ("app_update_status", Authority::AnyWindow),
     ("begin_update", Authority::LocalOnly),
+    // The active-install count is this machine's app setting: a remote
+    // host's page neither reads nor changes it (TELEMETRY.md).
+    ("telemetry_state", Authority::LocalOnly),
+    ("telemetry_set_enabled", Authority::LocalOnly),
+    ("telemetry_answer_notice", Authority::LocalOnly),
     ("shell_build", Authority::AnyWindow),
     ("write_clipboard", Authority::AnyWindow),
     ("copy_file_to_clipboard", Authority::LocalOnly),

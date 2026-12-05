@@ -6,7 +6,8 @@
  * targets that preview and open their span, or open one of its views. Read
  * again when the workspace or its plugins change and on a `references/1`
  * surface frame; a plugin switched off takes its chips with it (the surface
- * route answers only for active plugins). Imported once by the app.
+ * route answers only for active plugins). The app loads it once a plugin is
+ * on in the workspace.
  */
 import { registerReferenceSource, type RefShape, type RefSource, type RefSpan, type RefTarget } from "../shared/references";
 import { openPath } from "../shared/openPath";

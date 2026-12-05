@@ -19,7 +19,7 @@ describe("appMenuSections", () => {
       ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"],
       ["Reload Window", "Toggle Full Screen"],
       ["Minimize", "Maximize"],
-      ["Check for Updates…", "About"],
+      ["Chimaera on GitHub", "Report an Issue…", "Release Notes", "Check for Updates…", "About"],
     ]);
   });
 
@@ -33,6 +33,11 @@ describe("appMenuSections", () => {
     for (const id of PAGE_ITEMS) expect(find(id, ctx).enabled).toBe(false);
     expect(find("close-window", ctx).enabled).toBe(true);
     expect(find("quit", ctx).enabled).toBe(true);
+    // Help's pages are the shell's (`menu_action`), usable from any window.
+    for (const id of ["help-github", "help-issue", "help-release-notes"]) {
+      expect(PAGE_ITEMS.has(id as AppMenuItem["id"])).toBe(false);
+      expect(find(id, ctx).enabled).toBe(true);
+    }
   });
 
   it("disables menu Paste in a remote window and says why", () => {

@@ -24,7 +24,9 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
   added polling beyond the Slurm rule below.
 - **What writes it** (`Entry.kind`):
   - `episode` — one per agent **turn**. Headline = the user's own prompt (a Mastermind relay
-    loses its `[via the workspace Mastermind …]` line and is marked `via: "mastermind"`);
+    loses its `[via the workspace Mastermind …]` line and is marked `via: "mastermind"`; a
+    context-linked thread's first message loses the quoted context, `thread_context::body`, and
+    reads "Started with context from its parent conversation" when the user typed nothing);
     result = the first meaningful sentence of the final message (code, headings, list intros
     and filler like "Done!" skipped — nothing informative ⇒ no result line); evidence = files
     actually written (≤10 listed + the total), tool count, duration, end state

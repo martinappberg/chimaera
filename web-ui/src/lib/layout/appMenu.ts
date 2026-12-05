@@ -30,6 +30,9 @@ export type AppMenuId =
   | "fullscreen"
   | "minimize"
   | "maximize"
+  | "help-github"
+  | "help-issue"
+  | "help-release-notes"
   | "check-updates"
   | "about";
 
@@ -118,7 +121,15 @@ export function appMenuSections(ctx: AppMenuContext): AppMenuSection[] {
     },
     {
       label: "Help",
-      entries: [item("check-updates", "Check for Updates…"), "separator", item("about", "About")],
+      entries: [
+        item("help-github", "Chimaera on GitHub"),
+        item("help-issue", "Report an Issue…"),
+        item("help-release-notes", "Release Notes"),
+        "separator",
+        item("check-updates", "Check for Updates…"),
+        "separator",
+        item("about", "About"),
+      ],
     },
   ];
 }

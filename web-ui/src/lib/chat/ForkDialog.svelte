@@ -34,6 +34,8 @@
     applying: boolean;
     onCancel: () => void;
     onConfirm: (agent: string) => void;
+    /** Threads on: the fork opens as a thread under this conversation. */
+    threads?: boolean;
   }
 
   let {
@@ -44,7 +46,11 @@
     applying,
     onCancel,
     onConfirm,
+    threads = false,
   }: Props = $props();
+  const keeps = $derived(
+    threads ? "it sits under this conversation, which keeps running" : "this session keeps running",
+  );
 
   let veil = $state<HTMLElement | null>(null);
 
@@ -70,11 +76,11 @@
       },
     }}
   >
-    <div class="dialog-title">continue in a new chat</div>
+    <div class="dialog-title">{threads ? "continue in a new thread" : "continue in a new chat"}</div>
     <div class="dialog-note">
       {restoreDraft
-        ? "opens before this message and restores it as an unsent draft; this session keeps running"
-        : "opens after this response without sending anything; this session keeps running"}
+        ? `opens before this message and restores it as an unsent draft; ${keeps}`
+        : `opens after this response without sending anything; ${keeps}`}
     </div>
 
     <div class="agent-list">

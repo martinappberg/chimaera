@@ -29,21 +29,18 @@ if (!target) {
 }
 
 // A terminal-only window (a cluster's login-node terminal) is just that
-// terminal: none of the workbench around it. Its own chunk on every
-// platform: the entry bundle is one file for all of them, and with the
-// Windows title bar it no longer fit its 500 kB budget with this rare window
-// type inside. A chunk that fails to load says so in the window, as App's
-// title bar import logs its failure.
+// terminal: none of the workbench around it. Only that window needs its
+// code, so it rides its own chunk instead of every window's entry.
 const termSession = terminalWindowSession();
-const app = termSession !== null ? null : mount(App, { target });
 if (termSession !== null) {
+  const mountPoint = target;
   import("./lib/terminal/TerminalWindow.svelte").then(
-    (m) => mount(m.default, { target, props: { sessionId: termSession } }),
+    (m) => mount(m.default, { target: mountPoint, props: { sessionId: termSession } }),
     (err: unknown) => {
-      console.error("terminal window failed to load", err);
-      target.textContent = "This terminal window could not load. Reload the window to try again.";
+      console.error("Terminal window failed to load", err);
+      mountPoint.textContent = "This terminal couldn't load. Reload the window to try again.";
     },
   );
+} else {
+  mount(App, { target });
 }
-
-export default app;

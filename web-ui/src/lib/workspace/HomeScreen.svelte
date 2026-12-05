@@ -1,7 +1,8 @@
 <script lang="ts">
   import RemoteSettingsDialog from "./RemoteSettingsDialog.svelte";
   import { onMount } from "svelte";
-  import HomeNavigation from "./HomeNavigation.svelte";
+  import TelemetryNotice from "./TelemetryNotice.svelte";
+  import HomeNavigation, { type VersionStamp } from "./HomeNavigation.svelte";
   import HomeActions from "./HomeActions.svelte";
   import { isMac } from "../shared/keys";
   import type ClusterPage from "./ClusterPage.svelte";
@@ -40,6 +41,7 @@
   import { getJobContext, isHomeHub, type Health } from "../net/api";
   import { asyncDisposer } from "../shared/asyncDisposer";
   import { relativeAge } from "./launcher";
+  import { isClusterHost, splitHosts, splitWorkspaces } from "./homeGroups";
   import { checkForUpdates, updateState } from "./update.svelte";
 
   interface Props {
@@ -101,14 +103,14 @@
     }),
   );
 
-  /** Past this many workspaces the list scrolls in place (so the remote
-   *  machines below stay on screen) and a filter appears. */
+  /** Past this many workspaces a filter appears. */
   const FILTER_THRESHOLD = 5;
   let filter = $state("");
+  // The filter input only exists past the threshold: a stale query must not
+  // keep hiding rows once removals shrink the list below it.
+  const query = $derived(sorted.length > FILTER_THRESHOLD ? filter.trim().toLowerCase() : "");
   const shownWorkspaces = $derived.by(() => {
-    // The filter input only exists past the threshold: a stale query must not
-    // keep hiding rows once removals shrink the list below it.
-    const q = sorted.length > FILTER_THRESHOLD ? filter.trim().toLowerCase() : "";
+    const q = query;
     if (q === "") return sorted;
     // Short queries match names only: every path under ~ shares letters, so
     // one or two characters would match everything.
@@ -140,6 +142,20 @@
     }
     return map;
   });
+
+  /** Live work first; the resting rest under "Recent". */
+  const wsGroups = $derived(splitWorkspaces(shownWorkspaces, liveByWs));
+  /** Idle rows shown before the "N more" fold, so the remote machines
+   *  below stay in reach: only a few under live work, a handful when the
+   *  list is all there is. A filter shows every match. */
+  const idleFold = $derived(wsGroups.active.length > 0 ? 3 : 5);
+  /** The fold toggles ("N more" / "Show less") and resets with the page. */
+  let idleExpanded = $state(false);
+  const idleFolds = $derived(query === "" && wsGroups.idle.length > idleFold);
+  const shownIdle = $derived(
+    idleFolds && !idleExpanded ? wsGroups.idle.slice(0, idleFold) : wsGroups.idle,
+  );
+
 
   /** Confirm target for workspace removal (one at a time, Escape cancels). */
   let confirmRemoveId = $state<string | null>(null);
@@ -194,7 +210,7 @@
 
   /** A host the shell knows as a cluster (this session's probe, or a hint). */
   function isCluster(h: HostState): boolean {
-    return h.cluster !== null || h.status === "cluster";
+    return isClusterHost(h);
   }
 
   /** A cluster host with an ssh connection this session — the only kind the
@@ -216,6 +232,9 @@
     const ov = clusterOverviews.entry(alias)?.overview;
     return ov !== null && ov !== undefined && anyJobRunning(ov);
   }
+
+  /** Live machines first; the rest under "Not connected". */
+  const hostGroups = $derived(splitHosts(hosts, (alias) => phases.has(alias), clusterRunning));
 
   /** This home screen sits on a compute-node daemon (a workspace's job):
    *  either the window's own `job=` params or the daemon's `/compute` `self`
@@ -265,6 +284,25 @@
       case "current":
         return `${v}: up to date${when}. Click to check again.`;
     }
+  });
+
+  /** The rail footer's version stamp: the DAEMON serving this window (it
+   *  outlives app reinstalls, so its version is the one that matters, and a
+   *  dev daemon says so instead of posing as "v0.0.1"). */
+  const stamp = $derived.by((): VersionStamp | null => {
+    if (health === null) return null;
+    const dev = health.version === "0.0.1";
+    const build = (health.build ?? "unknown").split(".")[0];
+    return {
+      // "dev·<hash>" alone: the rail is narrow, and the tooltip says
+      // "development daemon" in full.
+      label: dev ? `dev·${build}` : `v${health.version}`,
+      version: dev ? `dev·${build}` : health.version,
+      newer: stampNewer,
+      title: stampTitle,
+      onpointerenter: () => (stampNow = Date.now()),
+      onclick: () => void checkForUpdates(true),
+    };
   });
 
   // --- app self-update (native shell only) -----------------------------------
@@ -615,6 +653,32 @@
     return new Date(unixSecs * 1000).toISOString().slice(0, 10);
   }
 
+  /** A live host row's quiet detail: its flow's phase, else node and live
+   *  sessions ("ln02 · 3 live sessions"). */
+  function hostDetail(h: HostState, phase: string | undefined): string {
+    if (phase !== undefined) return phase;
+    if (h.status === "connecting") return "Connecting…";
+    const parts: string[] = [];
+    if (h.node) parts.push(shortNode(h.node));
+    const n = h.live_sessions ?? 0;
+    if (n > 0) parts.push(`${n} live session${n === 1 ? "" : "s"}`);
+    return parts.join(" · ");
+  }
+
+  /** A plain host row's tooltip: what the line leaves out. */
+  function hostRowTitle(h: HostState, phase: string | undefined): string {
+    if (h.status === "connected") {
+      const port = h.local_port !== null ? ` on 127.0.0.1:${h.local_port}` : "";
+      const pinned = h.node
+        ? `. ${h.alias} spans several login nodes; its daemon runs on ${h.node}, so this connection is pinned there`
+        : "";
+      return `Open ${h.alias}: connected${port}${pinned}`;
+    }
+    if (h.status === "connecting" || phase !== undefined) return `Connecting to ${h.alias}…`;
+    const last = h.last_connected_at ? `, last connected ${ago(h.last_connected_at)}` : "";
+    return `Connect to ${h.alias}: not connected${last}`;
+  }
+
   /** A login node's first label — "login-a" for "login-a.cluster.example". */
   function shortNode(node: string): string {
     return node.split(".")[0] || node;
@@ -663,6 +727,290 @@
   }
 </script>
 
+{#snippet workspaceRow(w: Workspace)}
+  {@const live = liveByWs.get(w.id)}
+  {@const wsState = !daemonReachable ? "" : live && live.attn > 0 ? "attn" : live && live.live > 0 ? "alive" : ""}
+  {#if confirmStopId === w.id}
+    <div class="row confirm" role="alertdialog" aria-label="End sessions?">
+      <span class="name">{w.name}</span>
+      <span class="confirm-label"
+        >End {live?.live} running session{live?.live === 1 ? "" : "s"}? The workspace stays in your list.</span
+      >
+      <button class="confirm-no" onclick={() => (confirmStopId = null)}>Cancel</button>
+      <button
+        class="confirm-yes"
+        onclick={() => {
+          confirmStopId = null;
+          onStop(w);
+        }}>End sessions</button
+      >
+    </div>
+  {:else if confirmRemoveId === w.id}
+    {@const running = live?.live ?? 0}
+    <div class="row confirm" class:strong={running > 0} role="alertdialog" aria-label="Remove workspace?">
+      <span class="name">{w.name}</span>
+      <span class="confirm-label"
+        >{running > 0
+          ? `Remove from your list and end its ${running === 1 ? "running session" : `${running} running sessions`}? Your folder is untouched.`
+          : "Remove from your list? Your folder is untouched."}</span
+      >
+      <button class="confirm-no" onclick={() => (confirmRemoveId = null)}>Cancel</button>
+      <button
+        class="confirm-yes"
+        onclick={() => {
+          confirmRemoveId = null;
+          onRemove(w);
+        }}>{running > 0 ? "End & remove" : "Remove"}</button
+      >
+    </div>
+  {:else}
+    <div class="rowwrap workspace-row" role="presentation" data-ws={w.id} class:live={wsState === "alive"} class:attn={wsState === "attn"}>
+      <button class="row" title={w.root} onclick={(e) => openRow(e, w)}>
+        <span
+          class="dot {wsState}"
+          title={!daemonReachable ? "Last known session state — this machine is offline" : wsState === "attn"
+            ? `${live?.attn} awaiting approval`
+            : wsState === "alive"
+              ? `${live?.live} live session${live?.live === 1 ? "" : "s"}`
+              : "no live sessions"}
+        ></span>
+        <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root)}</span></span>
+      </button>
+      <!-- The meta sits beside the row button (not inside it: a button
+           cannot nest a button) so the live count can turn into the
+           End sessions control in place when the pointer is on the row. -->
+      <span class="workspace-meta">
+        {#if live !== undefined && live.attn > 0}
+          <span class="session-state" class:attention={daemonReachable} class:stale={!daemonReachable}>{live.attn} {daemonReachable ? "awaiting approval" : `approval${live.attn === 1 ? "" : "s"} last seen`}</span>
+        {:else if live !== undefined && live.live > 0}
+          <span class="live-slot">
+            <span class="session-state" class:stale={!daemonReachable}>{live.live} {daemonReachable ? "live " : ""}session{live.live === 1 ? "" : "s"}{daemonReachable ? "" : " last seen"}</span>
+            <button
+              class="side stop"
+              title="end this workspace's {live.live} running session{live.live === 1
+                ? ''
+                : 's'}"
+              onclick={() => (confirmStopId = w.id)}>End sessions</button
+            >
+          </span>
+        {/if}
+        <span class="when">{ago(w.last_opened_at)}</span>
+      </span>
+      <HomeActions label={`Actions for ${w.name}`}>
+        {#if live !== undefined && live.live > 0}
+          <button class="stop" onclick={() => (confirmStopId = w.id)}>End sessions</button>
+        {/if}
+        {#if !jobScoped}
+          <button
+            class="side"
+            title="open in a new window"
+            onclick={() => void openWindow(ownAlias, w.id, true)}>Open in new window</button
+          >
+        {/if}
+        <button
+          class="side x"
+          title="remove from this list (folder untouched)"
+          onclick={() => (confirmRemoveId = w.id)}>Remove from list</button
+        >
+      </HomeActions>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet hostCard(h: HostState)}
+  {@const phase = phases.get(h.alias)}
+  {@const err = hostErrors.get(h.alias)}
+  {@const ws = remoteWs.get(h.alias)}
+  {@const cluster = isCluster(h)}
+  {@const loginServe = h.cluster?.login_serve === true}
+  <div class="host-card">
+  {#if confirmShutdown === h.alias}
+    <div class="row confirm strong" role="alertdialog" aria-label="shut down host?">
+      <span class="name">{h.alias}</span>
+      <span class="confirm-label"
+        >shut down — end {h.live_sessions ?? 0} session{h.live_sessions === 1
+          ? ""
+          : "s"} and stop the daemon?</span
+      >
+      <button class="confirm-yes" onclick={() => void shutdown(h.alias)}>Shut down</button
+      >
+      <button class="confirm-no" onclick={() => (confirmShutdown = null)}>cancel</button>
+    </div>
+  {:else if confirmEnd === h.alias}
+    <div class="row confirm" role="alertdialog" aria-label="end sessions?">
+      <span class="name">{h.alias}</span>
+      <span class="confirm-label"
+        >end {h.live_sessions ?? 0} running session{h.live_sessions === 1
+          ? ""
+          : "s"}? (the daemon keeps running)</span
+      >
+      <button class="confirm-yes" onclick={() => void endSessions(h.alias)}
+        >End sessions</button
+      >
+      <button class="confirm-no" onclick={() => (confirmEnd = null)}>cancel</button>
+    </div>
+  {:else if confirmForget === h.alias}
+    <div class="row confirm" role="alertdialog" aria-label="forget host?">
+      <span class="name">{h.alias}</span>
+      <span class="confirm-label">forget this host?</span>
+      <button class="confirm-yes" onclick={() => void forget(h.alias)}>forget</button>
+      <button class="confirm-no" onclick={() => (confirmForget = null)}>cancel</button>
+    </div>
+  {:else if cluster && !loginServe}
+    <!-- A cluster: chimaera never runs on its login node, so
+         there is nothing to tunnel to — the row reads the
+         cluster's workspaces and opens its page in place. -->
+    {@const line = clusterReadable(h) ? clusterLine(h) : null}
+    {@const running = clusterRunning(h.alias)}
+    <div class="rowwrap host-row" role="presentation" class:connected={running}>
+      <button
+        class="row"
+        title="{h.alias}'s jobs and workspaces"
+        disabled={h.status === "connecting"}
+        onclick={() => void connect(h.alias)}
+      >
+        <span
+          class="dot {h.status === 'connecting' ? 'starting' : running ? 'alive' : ''}"
+          title={h.status === "connecting"
+            ? "connecting…"
+            : running
+              ? "a job is running"
+              : "no job running"}
+        ></span>
+        <span class="name">{h.alias}</span>
+        <span
+          class="pill-sched"
+          title="{h.alias} has a batch scheduler: Chimaera runs inside jobs you start there, never on the login node"
+          >{schedulerLabel(h.cluster?.scheduler)}</span
+        >
+        {#if localState?.dev_build}
+          <span
+            class="pill-dev"
+            title="dev build — every connection targets this machine's own build in ~/.chimaera-dev on {h.alias}; the real daemon there is untouched"
+            >dev</span
+          >
+        {/if}
+        {#if phase !== undefined}
+          <span class="phase">{phase === PHASE_LABEL.probing ? "connecting…" : phase}</span>
+        {:else if line !== null}
+          <span class="phase quiet">{line}</span>
+        {:else}
+          <span class="when">{ago(h.last_connected_at)}</span>
+        {/if}
+      </button>
+      <HomeActions label={`Actions for ${h.alias}`}>
+        <button class="side" disabled={h.status === "connecting"} onclick={() => (remoteSettings = { alias: h.alias, firstSetup: false })}>Connection settings</button>
+        <button class="side x" title="forget host" onclick={() => (confirmForget = h.alias)}>Forget machine</button>
+      </HomeActions>
+    </div>
+    {#if err !== undefined}
+      <div class="err-line">{err}</div>
+    {/if}
+    {#if h.cluster !== null && h.cluster.login_daemon !== null && phase === undefined}
+      <div class="note-line warn">
+        a chimaera server from before is still running on {shortNode(h.cluster.login_daemon.node)} —
+        <button class="update-act" onclick={() => void connect(h.alias)}>open to shut it down</button>
+      </div>
+    {/if}
+  {:else}
+    {@const isUp = h.status === "connected" || h.status === "connecting" || phase !== undefined}
+    <div class="rowwrap host-row" role="presentation" class:connected={h.status === "connected"}>
+      <button
+        class="row"
+        title={hostRowTitle(h, phase)}
+        disabled={h.status === "connecting"}
+        onclick={() =>
+          h.status === "connected"
+            ? void navigateHost(h.alias)
+            : void connect(h.alias)}
+      >
+        <span
+          class="dot {h.status === 'connected'
+            ? 'alive'
+            : h.status === 'connecting' || phase !== undefined
+              ? 'starting'
+              : ''}"
+        ></span>
+        <span class="name">{h.alias}</span>
+        {#if cluster}<span class="pill-sched">{schedulerLabel(h.cluster?.scheduler)}</span><span class="pill-dev" title="chimaera runs on {h.alias}'s login node (scheduled jobs are off in connection settings)">login node</span>{/if}
+        {#if localState?.dev_build}<span
+          class="pill-dev"
+          title="dev build — every connection targets this machine's own build in ~/.chimaera-dev on {h.alias}; the real daemon there is untouched"
+          >dev</span
+        >{/if}
+        {#if isUp}
+          <span class="phase quiet">{hostDetail(h, phase)}</span>
+          {#if h.status === "connected"}
+            <span class="host-open">Open<span aria-hidden="true"> →</span></span>
+          {/if}
+        {:else}
+          <!-- Age at rest, "Connect →" under the pointer, one cell:
+               the swap never moves the row. -->
+          <span class="host-swap">
+            <span class="when">{ago(h.last_connected_at)}</span>
+            <span class="host-open">Connect<span aria-hidden="true"> →</span></span>
+          </span>
+        {/if}
+      </button>
+      <HomeActions label={`Actions for ${h.alias}`}>
+        {#if h.status === "connected"}
+          {#if (h.live_sessions ?? 0) > 0}
+            <button
+              class="side"
+              title="end all sessions on {h.alias} — the daemon keeps running"
+              onclick={() => (confirmEnd = h.alias)}>End sessions</button
+            >
+          {/if}
+          <button
+            class="side"
+            title="close the tunnel — sessions keep running on {h.alias}"
+            onclick={() => void disconnect(h.alias)}>Disconnect</button
+          >
+          <button
+            class="side stop"
+            title="shut down {h.alias} — end all sessions and stop the daemon"
+            onclick={() => (confirmShutdown = h.alias)}>Shut down</button
+          >
+        {/if}
+        <button class="side x" title="forget host" onclick={() => (confirmForget = h.alias)}
+          >Forget machine</button
+        >
+        <button class="side" disabled={h.status === "connecting"} onclick={() => (remoteSettings = { alias: h.alias, firstSetup: false })}>Connection settings</button>
+      </HomeActions>
+    </div>
+    {#if err !== undefined}
+      <div class="err-line">{err}</div>
+    {/if}
+    {#if h.status === "connected" && h.outdated && phase === undefined}
+      <div class="note-line" title={buildNote(h.remote_build)}>
+        daemon is an older build —
+        <button class="update-act" onclick={() => void connect(h.alias, true)}>
+          update{endsLabel(h.live_sessions)}
+        </button>
+      </div>
+    {/if}
+    {#if h.status === "connected" && ws !== undefined}
+      <div class="remote-ws">
+        {#each ws as rw (rw.id)}
+          <div class="rowwrap" role="presentation">
+            <button
+              class="row sub"
+              title={rw.root}
+              onclick={() => void navigateHost(h.alias, rw.id)}
+            >
+              <span class="name">{rw.name}</span>
+              <span class="path">{tildify(rw.root)}</span>
+              <span class="when">{ago(rw.last_opened_at)}</span>
+            </button>
+          </div>
+        {/each}
+        {#if cluster}{@render jobsRow(h.alias)}{/if}
+      </div>
+    {/if}
+  {/if}
+  </div>
+{/snippet}
+
 {#snippet jobsRow(alias: string)}
   <div class="rowwrap" role="presentation">
     <button
@@ -682,24 +1030,6 @@
 {/snippet}
 
 <div class="home">
-  {#if health !== null}
-    <!-- The mark identifies the DAEMON serving this window (the daemon
-         outlives app reinstalls by design, so this is the version that
-         actually matters — and a dev daemon must say so instead of posing
-         as an ordinary "v0.0.1"). A click is an explicit update check: the
-         toast answers it, "up to date" or "development build" included. -->
-    <button
-      class="version-mark"
-      class:newer={stampNewer !== null}
-      title={stampTitle}
-      onpointerenter={() => (stampNow = Date.now())}
-      onclick={() => void checkForUpdates(true)}
-    >
-      {#if health.version === "0.0.1"}daemon dev·{(health.build ?? "unknown").split(".")[0]}{:else}v{health.version}{/if}{#if stampNewer !== null}<span class="newer-tag"
-          >{` · ${stampNewer} available`}</span
-        >{/if}
-    </button>
-  {/if}
   <HomeNavigation active="workspaces"
     onHome={() => {
       // The cluster page's own back route: a cluster workspace's window has
@@ -708,7 +1038,7 @@
       // is a remote window's route to local Home.
       if (clusterWs !== null) void backToHome();
       else clusterView = null;
-    }} {onSettings} />
+    }} {onSettings} {stamp} />
   {#if clusterView !== null}
     {@const alias = clusterView}
     <div class="cluster-surface">
@@ -779,6 +1109,8 @@
       {/if}
     </header>
 
+    <TelemetryNotice />
+
     {#if $computeStatus?.self}
       <!-- This whole daemon lives inside a Slurm allocation: say so before
            anything else — node, partition, job, resources, and the live
@@ -827,99 +1159,22 @@
           <button class="cta" onclick={onOpenFolder}>Open folder</button>
         </div>
       {:else}
-        <div class="rows" class:scroll={sorted.length > FILTER_THRESHOLD}>
+        <div class="rows">
           {#if shownWorkspaces.length === 0}
             <p class="no-match">No workspace matches “{filter.trim()}”.</p>
           {/if}
-          {#each shownWorkspaces as w (w.id)}
-            {@const live = liveByWs.get(w.id)}
-            {@const wsState = !daemonReachable ? "" : live && live.attn > 0 ? "attn" : live && live.live > 0 ? "alive" : ""}
-            {#if confirmStopId === w.id}
-              <div class="row confirm" role="alertdialog" aria-label="End sessions?">
-                <span class="name">{w.name}</span>
-                <span class="confirm-label"
-                  >End {live?.live} running session{live?.live === 1 ? "" : "s"}? The workspace stays in your list.</span
-                >
-                <button class="confirm-no" onclick={() => (confirmStopId = null)}>Cancel</button>
-                <button
-                  class="confirm-yes"
-                  onclick={() => {
-                    confirmStopId = null;
-                    onStop(w);
-                  }}>End sessions</button
-                >
-              </div>
-            {:else if confirmRemoveId === w.id}
-              {@const running = live?.live ?? 0}
-              <div class="row confirm" class:strong={running > 0} role="alertdialog" aria-label="Remove workspace?">
-                <span class="name">{w.name}</span>
-                <span class="confirm-label"
-                  >{running > 0
-                    ? `Remove from your list and end its ${running === 1 ? "running session" : `${running} running sessions`}? Your folder is untouched.`
-                    : "Remove from your list? Your folder is untouched."}</span
-                >
-                <button class="confirm-no" onclick={() => (confirmRemoveId = null)}>Cancel</button>
-                <button
-                  class="confirm-yes"
-                  onclick={() => {
-                    confirmRemoveId = null;
-                    onRemove(w);
-                  }}>{running > 0 ? "End & remove" : "Remove"}</button
-                >
-              </div>
-            {:else}
-              <div class="rowwrap workspace-row" role="presentation" class:live={wsState === "alive"} class:attn={wsState === "attn"}>
-                <button class="row" title={w.root} onclick={(e) => openRow(e, w)}>
-                  <span
-                    class="dot {wsState}"
-                    title={!daemonReachable ? "Last known session state — this machine is offline" : wsState === "attn"
-                      ? `${live?.attn} awaiting approval`
-                      : wsState === "alive"
-                        ? `${live?.live} live session${live?.live === 1 ? "" : "s"}`
-                        : "no live sessions"}
-                  ></span>
-                  <span class="workspace-label" class:dup={dupNames.has(w.name)}><span class="name">{w.name}</span><span class="path">{tildify(w.root)}</span></span>
-                </button>
-                <!-- The meta sits beside the row button (not inside it: a button
-                     cannot nest a button) so the live count can turn into the
-                     End sessions control in place when the pointer is on the row. -->
-                <span class="workspace-meta">
-                  {#if live !== undefined && live.attn > 0}
-                    <span class="session-state" class:attention={daemonReachable} class:stale={!daemonReachable}>{live.attn} {daemonReachable ? "awaiting approval" : `approval${live.attn === 1 ? "" : "s"} last seen`}</span>
-                  {:else if live !== undefined && live.live > 0}
-                    <span class="live-slot">
-                      <span class="session-state" class:stale={!daemonReachable}>{live.live} {daemonReachable ? "live " : ""}session{live.live === 1 ? "" : "s"}{daemonReachable ? "" : " last seen"}</span>
-                      <button
-                        class="side stop"
-                        title="end this workspace's {live.live} running session{live.live === 1
-                          ? ''
-                          : 's'}"
-                        onclick={() => (confirmStopId = w.id)}>End sessions</button
-                      >
-                    </span>
-                  {/if}
-                  <span class="when">{ago(w.last_opened_at)}</span>
-                </span>
-                <HomeActions label={`Actions for ${w.name}`}>
-                  {#if live !== undefined && live.live > 0}
-                    <button class="stop" onclick={() => (confirmStopId = w.id)}>End sessions</button>
-                  {/if}
-                  {#if !jobScoped}
-                    <button
-                      class="side"
-                      title="open in a new window"
-                      onclick={() => void openWindow(ownAlias, w.id, true)}>Open in new window</button
-                    >
-                  {/if}
-                  <button
-                    class="side x"
-                    title="remove from this list (folder untouched)"
-                    onclick={() => (confirmRemoveId = w.id)}>Remove from list</button
-                  >
-                </HomeActions>
-              </div>
-            {/if}
-          {/each}
+          {#each wsGroups.active as w (w.id)}{@render workspaceRow(w)}{/each}
+          {#if wsGroups.active.length > 0 && wsGroups.idle.length > 0}
+            <div class="group-label" role="presentation"><span>Recent</span></div>
+          {/if}
+          {#each shownIdle as w (w.id)}{@render workspaceRow(w)}{/each}
+          {#if idleFolds}
+            <div class="rowwrap" role="presentation">
+              <button class="row browse more" aria-expanded={idleExpanded} onclick={() => (idleExpanded = !idleExpanded)}>
+                <span class="name">{idleExpanded ? "Show less" : `${wsGroups.idle.length - idleFold} more`}</span>
+              </button>
+            </div>
+          {/if}
         </div>
       {/if}
     </section>
@@ -986,209 +1241,11 @@
             </p>
           {:else}
             <div class="rows">
-              {#each hosts as h (h.alias)}
-                {@const phase = phases.get(h.alias)}
-                {@const err = hostErrors.get(h.alias)}
-                {@const ws = remoteWs.get(h.alias)}
-                {@const cluster = isCluster(h)}
-                {@const loginServe = h.cluster?.login_serve === true}
-                <div class="host-card">
-                {#if confirmShutdown === h.alias}
-                  <div class="row confirm strong" role="alertdialog" aria-label="shut down host?">
-                    <span class="name">{h.alias}</span>
-                    <span class="confirm-label"
-                      >shut down — end {h.live_sessions ?? 0} session{h.live_sessions === 1
-                        ? ""
-                        : "s"} and stop the daemon?</span
-                    >
-                    <button class="confirm-yes" onclick={() => void shutdown(h.alias)}>Shut down</button
-                    >
-                    <button class="confirm-no" onclick={() => (confirmShutdown = null)}>cancel</button>
-                  </div>
-                {:else if confirmEnd === h.alias}
-                  <div class="row confirm" role="alertdialog" aria-label="end sessions?">
-                    <span class="name">{h.alias}</span>
-                    <span class="confirm-label"
-                      >end {h.live_sessions ?? 0} running session{h.live_sessions === 1
-                        ? ""
-                        : "s"}? (the daemon keeps running)</span
-                    >
-                    <button class="confirm-yes" onclick={() => void endSessions(h.alias)}
-                      >End sessions</button
-                    >
-                    <button class="confirm-no" onclick={() => (confirmEnd = null)}>cancel</button>
-                  </div>
-                {:else if confirmForget === h.alias}
-                  <div class="row confirm" role="alertdialog" aria-label="forget host?">
-                    <span class="name">{h.alias}</span>
-                    <span class="confirm-label">forget this host?</span>
-                    <button class="confirm-yes" onclick={() => void forget(h.alias)}>forget</button>
-                    <button class="confirm-no" onclick={() => (confirmForget = null)}>cancel</button>
-                  </div>
-                {:else if cluster && !loginServe}
-                  <!-- A cluster: chimaera never runs on its login node, so
-                       there is nothing to tunnel to — the row reads the
-                       cluster's workspaces and opens its page in place. -->
-                  {@const line = clusterReadable(h) ? clusterLine(h) : null}
-                  {@const running = clusterRunning(h.alias)}
-                  <div class="rowwrap" role="presentation" class:connected={running}>
-                    <button
-                      class="row"
-                      title="{h.alias}'s jobs and workspaces"
-                      disabled={h.status === "connecting"}
-                      onclick={() => void connect(h.alias)}
-                    >
-                      <span
-                        class="dot {h.status === 'connecting' ? 'starting' : running ? 'alive' : ''}"
-                        title={h.status === "connecting"
-                          ? "connecting…"
-                          : running
-                            ? "a job is running"
-                            : "no job running"}
-                      ></span>
-                      <span class="name">{h.alias}</span>
-                      <span
-                        class="pill-sched"
-                        title="{h.alias} has a batch scheduler: Chimaera runs inside jobs you start there, never on the login node"
-                        >{schedulerLabel(h.cluster?.scheduler)}</span
-                      >
-                      {#if localState?.dev_build}
-                        <span
-                          class="pill-dev"
-                          title="dev build — every connection targets this machine's own build in ~/.chimaera-dev on {h.alias}; the real daemon there is untouched"
-                          >dev</span
-                        >
-                      {/if}
-                      {#if phase !== undefined}
-                        <span class="phase">{phase === PHASE_LABEL.probing ? "connecting…" : phase}</span>
-                      {:else if line !== null}
-                        <span class="phase quiet">{line}</span>
-                      {:else}
-                        <span class="when">{ago(h.last_connected_at)}</span>
-                      {/if}
-                    </button>
-                    <HomeActions label={`Actions for ${h.alias}`}>
-                      <button class="side" disabled={h.status === "connecting"} onclick={() => (remoteSettings = { alias: h.alias, firstSetup: false })}>Connection settings</button>
-                      <button class="side x" title="forget host" onclick={() => (confirmForget = h.alias)}>Forget machine</button>
-                    </HomeActions>
-                  </div>
-                  {#if err !== undefined}
-                    <div class="err-line">{err}</div>
-                  {/if}
-                  {#if h.cluster !== null && h.cluster.login_daemon !== null && phase === undefined}
-                    <div class="note-line warn">
-                      a chimaera server from before is still running on {shortNode(h.cluster.login_daemon.node)} —
-                      <button class="update-act" onclick={() => void connect(h.alias)}>open to shut it down</button>
-                    </div>
-                  {/if}
-                {:else}
-                  <div class="rowwrap host-row" role="presentation" class:connected={h.status === "connected"}>
-                    <button
-                      class="row"
-                      title={h.status === "connected"
-                        ? `browse ${h.alias}`
-                        : `connect to ${h.alias}`}
-                      disabled={h.status === "connecting"}
-                      onclick={() =>
-                        h.status === "connected"
-                          ? void navigateHost(h.alias)
-                          : void connect(h.alias)}
-                    >
-                      <span
-                        class="dot {h.status === 'connected'
-                          ? 'alive'
-                          : h.status === 'connecting'
-                            ? 'starting'
-                            : ''}"
-                        title={h.status === "connected"
-                          ? "connected"
-                          : h.status === "connecting"
-                            ? "connecting…"
-                            : "not connected"}
-                      ></span>
-                      <span class="workspace-label">
-                        <span class="host-name"><span class="name">{h.alias}</span>{#if cluster}<span class="pill-sched">{schedulerLabel(h.cluster?.scheduler)}</span><span class="pill-dev" title="chimaera runs on {h.alias}'s login node (scheduled jobs are off in connection settings)">login node</span>{/if}{#if localState?.dev_build}<span
-                          class="pill-dev"
-                          title="dev build — every connection targets this machine's own build in ~/.chimaera-dev on {h.alias}; the real daemon there is untouched"
-                          >dev</span
-                        >{/if}</span>
-                        <span
-                          class="phase quiet"
-                          title={phase === undefined && h.status === "connected" && h.node
-                            ? `${h.alias} spans several login nodes; its daemon runs on ${h.node}, so this connection is pinned there`
-                            : undefined}
-                        >
-                          {#if phase !== undefined}{phase}
-                          {:else if h.status === "connected"}Connected{#if h.node} · {shortNode(h.node)}{/if}{#if h.local_port !== null} · 127.0.0.1:{h.local_port}{/if}{#if (h.live_sessions ?? 0) > 0} · {h.live_sessions} live session{h.live_sessions === 1 ? "" : "s"}{/if}
-                          {:else if h.status === "connecting"}Connecting…
-                          {:else}Not connected{#if h.last_connected_at} · Last connected {ago(h.last_connected_at)}{/if}{/if}
-                        </span>
-                      </span>
-                      <span class="host-open">{h.status === "connected" ? "Open" : h.status === "connecting" ? "" : "Connect"}<span aria-hidden="true"> →</span></span>
-                    </button>
-                    <HomeActions label={`Actions for ${h.alias}`}>
-                      {#if h.status === "connected"}
-                        {#if (h.live_sessions ?? 0) > 0}
-                          <button
-                            class="side"
-                            title="end all sessions on {h.alias} — the daemon keeps running"
-                            onclick={() => (confirmEnd = h.alias)}>End sessions</button
-                          >
-                        {/if}
-                        <button
-                          class="side"
-                          title="close the tunnel — sessions keep running on {h.alias}"
-                          onclick={() => void disconnect(h.alias)}>Disconnect</button
-                        >
-                        <button
-                          class="side stop"
-                          title="shut down {h.alias} — end all sessions and stop the daemon"
-                          onclick={() => (confirmShutdown = h.alias)}>Shut down</button
-                        >
-                      {/if}
-                      <button class="side x" title="forget host" onclick={() => (confirmForget = h.alias)}
-                        >Forget machine</button
-                      >
-                      <button class="side" disabled={h.status === "connecting"} onclick={() => (remoteSettings = { alias: h.alias, firstSetup: false })}>Connection settings</button>
-                    </HomeActions>
-                  </div>
-                  {#if err !== undefined}
-                    <div class="err-line">{err}</div>
-                  {/if}
-                  {#if h.status === "connected" && h.outdated && phase === undefined}
-                    <div class="note-line" title={buildNote(h.remote_build)}>
-                      daemon is an older build —
-                      <button class="update-act" onclick={() => void connect(h.alias, true)}>
-                        update{endsLabel(h.live_sessions)}
-                      </button>
-                    </div>
-                  {/if}
-                  {#if h.status === "connected" && ws !== undefined}
-                    <div class="remote-ws">
-                      {#each ws as rw (rw.id)}
-                        <div class="rowwrap" role="presentation">
-                          <button
-                            class="row sub"
-                            title={rw.root}
-                            onclick={() => void navigateHost(h.alias, rw.id)}
-                          >
-                            <span class="name">{rw.name}</span>
-                            <span class="path">{tildify(rw.root)}</span>
-                            <span class="when">{ago(rw.last_opened_at)}</span>
-                          </button>
-                        </div>
-                      {/each}
-                      {#if cluster}{@render jobsRow(h.alias)}{/if}
-                      <div class="rowwrap" role="presentation">
-                        <button class="row sub browse" onclick={() => void navigateHost(h.alias)}>
-                          <span class="name">Open {h.alias}</span><span aria-hidden="true">→</span>
-                        </button>
-                      </div>
-                    </div>
-                  {/if}
-                {/if}
-                </div>
-              {/each}
+              {#each hostGroups.up as h (h.alias)}{@render hostCard(h)}{/each}
+              {#if hostGroups.up.length > 0 && hostGroups.down.length > 0}
+                <div class="group-label" role="presentation"><span>Not connected</span></div>
+              {/if}
+              {#each hostGroups.down as h (h.alias)}{@render hostCard(h)}{/each}
             </div>
           {/if}
         {/if}
@@ -1292,39 +1349,6 @@
     font-family: var(--mono);
     font-size: var(--text-xs);
     color: var(--muted);
-  }
-
-  /* Quiet running-version stamp, pinned to the home screen's corner — a
-     button (a click checks for updates) reset to plain text. */
-  .version-mark {
-    appearance: none;
-    border: none;
-    background: none;
-    padding: 0;
-    cursor: pointer;
-    position: fixed;
-    bottom: 12px;
-    right: 16px;
-    font-family: var(--mono);
-    font-size: var(--text-xs);
-    color: var(--muted);
-    letter-spacing: 0.01em;
-    opacity: 0.5;
-    user-select: none;
-    transition: opacity 0.15s ease;
-  }
-
-  .version-mark:hover {
-    opacity: 0.9;
-  }
-
-  /* A known newer release lifts the stamp out of its whisper. */
-  .version-mark.newer {
-    opacity: 0.85;
-  }
-
-  .newer-tag {
-    color: var(--accent);
   }
 
   h1 {
@@ -1857,8 +1881,10 @@
   .workspace-row .row, .host-row .row { padding: 9px 12px; gap: 14px; }
   .workspace-row:hover, .host-row:hover { background: color-mix(in srgb, var(--row-hover) 45%, transparent); }
   .workspace-label { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .workspace-label .name { max-width: none; font-family: inherit; font-weight: 550; font-size: var(--text-md); }
-  .workspace-label .path, .workspace-label .phase { flex: none; font-size: var(--text-xs); }
+  /* Weight follows state: resting rows read regular, live work carries the emphasis. */
+  .workspace-label .name { max-width: none; font-family: inherit; font-weight: 450; font-size: var(--text-md); }
+  .workspace-row.live .name, .workspace-row.attn .name, .host-row.connected .name { font-weight: 550; }
+  .workspace-label .path { flex: none; font-size: var(--text-xs); }
   /* One quiet line ("1 live session · 2m ago"), vertically centred with the
      row's "…" trigger. On hover the live count turns into the End sessions
      control in the same slot (a hidden control is not focusable; the keyboard
@@ -1890,9 +1916,15 @@
   .workspace-row .workspace-label .name { flex: none; max-width: 60%; }
   .workspace-row .workspace-label .path { flex: 1; opacity: 0; transition: opacity 0.12s ease; }
   .workspace-row:hover .workspace-label .path, .workspace-row:focus-within .workspace-label .path, .workspace-label.dup .path { opacity: 1; }
-  /* Past the threshold the list scrolls in place, ending on a half row so the
-     scroll is visible; the remote machines stay below it. */
-  .workspaces .rows.scroll { max-height: 268px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  /* A quiet divider between live and resting rows: the word, then a hairline
+     to the edge. Its left edge sits on the rows' dot column. */
+  .group-label { display: flex; align-items: center; gap: 10px; padding: 12px 10px 4px 12px; font-family: var(--name-font); font-size: var(--text-xs); color: var(--muted); }
+  .group-label::after { content: ""; flex: 1; height: 1px; background: var(--edge); }
+  .remotes .group-label { padding: 6px 5px 0 17px; }
+  /* The fold under the resting workspaces: quiet like a browse row, its
+     words on the name column. */
+  .row.more { padding: 7px 12px 7px 33px; }
+  .row.more .name { font-family: inherit; font-size: var(--text-sm); }
   .no-match { margin: 0; padding: 14px 12px; color: var(--muted); font-size: var(--text-sm); }
   /* Same field as the Add-machine input, just narrower and quieter. */
   .add-input.filter { flex: 0 1 180px; margin-left: auto; padding: 3px 9px; font-size: var(--text-xs); }
@@ -1901,21 +1933,32 @@
     .live-slot .session-state { opacity: 0; }
     .live-slot .side.stop { opacity: 1; }
     .workspace-row .workspace-label .path { opacity: 1; }
+    .host-swap .when { visibility: hidden; }
+    .host-swap .host-open { visibility: visible; }
   }
   .workspace-meta .side.stop:hover { color: var(--err); text-decoration-color: currentColor; }
   .host-card { border: 1px solid var(--edge); border-radius: 10px; padding: 5px; }
   .remotes .rows { gap: 10px; }
-  .host-name { display: flex; align-items: center; gap: 9px; min-width: 0; }
-  .host-name > .name { flex: 1 1 auto; min-width: 0; }
-  .host-open { flex: none; font-size: var(--text-sm); color: var(--muted); }
+  /* A host row is one line, the same height as a workspace row. */
+  .host-row .name { max-width: 40%; font-family: inherit; font-weight: 450; font-size: var(--text-md); }
+  .host-row .phase.quiet { flex: 1; }
+  .host-open { flex: none; font-size: var(--text-sm); color: var(--muted); white-space: nowrap; }
   .host-open span { margin-left: 4px; }
+  .host-row .row:hover .host-open { color: var(--fg); }
+  /* A resting host's age and its "Connect →" share one cell, swapped by
+     visibility so nothing moves under the pointer. */
+  .host-swap { flex: none; margin-left: auto; display: inline-grid; align-items: center; justify-items: end; }
+  .host-swap > * { grid-area: 1 / 1; }
+  .host-swap .when { margin-left: 0; }
+  .host-swap .host-open { visibility: hidden; }
+  .host-row:hover .host-swap .when, .host-row:focus-within .host-swap .when { visibility: hidden; }
+  .host-row:hover .host-swap .host-open, .host-row:focus-within .host-swap .host-open { visibility: visible; }
   .host-row.connected, .workspace-row.live { background: transparent; }
   .host-row.connected:hover, .workspace-row.live:hover { background: color-mix(in srgb, var(--row-hover) 45%, transparent); }
   .remote-ws { margin: 0 9px 7px 26px; padding: 6px 0 0 12px; border-color: var(--edge); }
   .remote-ws .name { font-family: inherit; font-size: var(--text-sm); }
   .remote-ws .path, .remote-ws .when { font-size: var(--text-xs); }
   .remote-ws .row.sub { gap: 12px; }
-  .remote-ws .row.browse { justify-content: space-between; }
   .blank h3 { margin: 0; color: var(--fg); font-size: var(--text-lg); font-weight: 500; letter-spacing: -.02em; }
   .blank p { line-height: 1.6; }
   .remotes > .hint { padding: 16px 18px; border: 1px solid var(--edge); border-radius: 10px; }

@@ -2853,6 +2853,7 @@ pub(crate) async fn setup_workspace(
             mastermind: None,
             fork: None,
             started_by: crate::history::StartedBy::You,
+            lineage: crate::agent_state::Lineage::default(),
         },
     )
     .await;

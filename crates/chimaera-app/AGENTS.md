@@ -35,7 +35,7 @@ One line each; the full ownership per file is in the
 | `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
 | `shell/webview_drop.rs` | Windows: the paths of the dropped `File`s a page posts through WebView2. |
 | `shell/connect.rs` | The coalesced, cancellable `connect` flight, the host-row wire, `with_hosts` (the app's one path to hosts.json). |
-| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. |
+| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
 | `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
@@ -49,7 +49,8 @@ One line each; the full ownership per file is in the
 | `notify.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays; Windows: the AppUserModelID toasts and the taskbar use. |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
-| `menu.rs` · `tray.rs` | The menu bar (none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
+| `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
+| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
 
 ## Invariants / gotchas
 
@@ -61,6 +62,9 @@ One line each; the full ownership per file is in the
   ([why](REFERENCE.md#the-single-instance-plugin-stays-first)).
 - **Version stamping matches the literal `0.0.1` sentinel;** a pre-bumped value
   ships the wrong version ([detail](REFERENCE.md#version-stamping)).
+- **The active-install ping never grows silently:** a new `Payload` field means the
+  key-set test, the Worker in `infra/active-ping/`, TELEMETRY.md and a release note
+  change together ([feature](../../docs/features/telemetry.md)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
   ([detail](REFERENCE.md#signing-notarization-and-the-plugin-smoke)).

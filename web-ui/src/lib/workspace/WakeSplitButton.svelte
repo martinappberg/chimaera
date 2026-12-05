@@ -1,15 +1,15 @@
 <script lang="ts">
   /**
-   * A wake request's Wake (or Continue) with its "from now on" chevron, as
-   * one control — shared by the idle agent's wake bar (chat/WakeRequestBar)
-   * and its Needs-you card (dashboard/WakeRequestCard). The chevron's menu
-   * lists `loosenChoices`: Within limits or Always under Ask me, Always past
-   * a limit. A pick answers the request the menu was opened for, even if the
-   * owner has moved on to the next one meanwhile.
+   * A wake request's Wake with its "from now on" chevron, as one control —
+   * shared by the idle agent's wake bar (chat/WakeRequestBar) and its
+   * Needs-you card (dashboard/WakeRequestCard). The chevron's menu holds the
+   * one looser policy, Always (`WAKE_ALWAYS`). A pick answers the request
+   * the menu was opened for, even if the owner has moved on to the next one
+   * meanwhile.
    */
   import Chevron from "../shared/Chevron.svelte";
   import { contextMenu } from "../shared/contextMenu.svelte";
-  import { loosenChoices, wakeAsk, type WakeRequest } from "./comms.svelte";
+  import { WAKE_ALWAYS, type WakeRequest } from "./comms.svelte";
 
   interface Props {
     request: WakeRequest;
@@ -22,12 +22,11 @@
     /** Hang the menu from the chevron's right edge (the bar sits at the right). */
     alignRight?: boolean;
     onWake: () => void;
-    onPick: (wid: string, policy: "auto" | "always") => void;
+    /** Wake, and switch the wake policy to Always. */
+    onPick: (wid: string) => void;
   }
 
   let { request, label, title, disabled, pill = false, alignRight = false, onWake, onPick }: Props = $props();
-
-  const cont = $derived(wakeAsk(request.reason).cont);
 
   function openChoices(e: MouseEvent): void {
     const wid = request.id;
@@ -35,11 +34,7 @@
     contextMenu.openAtPoint(
       alignRight ? r.right : r.left,
       r.bottom,
-      loosenChoices(request.reason).map((c) => ({
-        label: c.label,
-        detail: c.detail,
-        onSelect: () => onPick(wid, c.policy),
-      })),
+      [{ label: WAKE_ALWAYS.label, detail: WAKE_ALWAYS.detail, onSelect: () => onPick(wid) }],
       { alignRight },
     );
   }
@@ -50,8 +45,8 @@
     class="opt primary more"
     {disabled}
     aria-haspopup="menu"
-    aria-label={cont ? "Continue from now on" : "Wake from now on"}
-    title={cont ? "continue, and stop asking" : "wake, and stop asking every time"}
+    aria-label="Wake from now on"
+    title="wake, and stop asking every time"
     onclick={openChoices}><Chevron open size={9} /></button
   >
 </span>

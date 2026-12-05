@@ -1,0 +1,29 @@
+name: Bug report
+description: Something in Chimaera doesn't work as it should.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Chimaera version
+      description: Home shows it at the bottom of the left column. "Report a bug" there fills this in.
+      placeholder: v0.81.2
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS, Windows or Linux
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. Screenshots help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a workspace
+        2. …

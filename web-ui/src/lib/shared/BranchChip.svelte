@@ -4,15 +4,18 @@
    * session works in a linked worktree rather than the main checkout — that
    * worktree's folder name, muted. Hover gives the repository path. With
    * `onOpen` it is a button (the chat's line opens "Changes on this
-   * branch"). Shown only where a session IS in a repository.
+   * branch"). Shown only where a session IS in a repository. `iconOnly`
+   * draws the glyph alone (the rail, where the row's name needs the room):
+   * the branch and worktree are in its tooltip.
    */
   import { baseName, branchLabel, type SessionGit } from "../workspace/sessions";
 
   interface Props {
     git: SessionGit;
     onOpen?: () => void;
+    iconOnly?: boolean;
   }
-  let { git, onOpen }: Props = $props();
+  let { git, onOpen, iconOnly = false }: Props = $props();
 
   const label = $derived(branchLabel(git));
   /** The worktree's folder, only when it says something the branch name
@@ -48,7 +51,9 @@
     <circle cx="11" cy="2.4" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4" />
     {/if}
   </svg>
-  <span class="bname">{label}{#if folder}<span class="bfolder"> · {folder}</span>{/if}</span>
+  {#if !iconOnly}
+    <span class="bname">{label}{#if folder}<span class="bfolder"> · {folder}</span>{/if}</span>
+  {/if}
 {/snippet}
 
 {#if onOpen}
@@ -66,7 +71,9 @@
     {@render body()}
   </button>
 {:else}
-  <span class="branch-chip" title={tip}>{@render body()}</span>
+  <span class="branch-chip" title={tip} role={iconOnly ? "img" : undefined} aria-label={iconOnly ? tip : undefined}
+    >{@render body()}</span
+  >
 {/if}
 
 <style>

@@ -31,6 +31,10 @@
   import Spinner from "../previews/Spinner.svelte";
   import { browserOpener } from "../browser/agentOpen";
   import { agentBrowser, browserLinks } from "../browser/agentBrowserRuntime";
+  import { browserTitles } from "../browser/proxy";
+  import { sessionLinkChips } from "../workspace/linkChips";
+  import LinkChips from "../workspace/LinkChips.svelte";
+  import ChangesChip from "../workspace/ChangesChip.svelte";
   import { findTargetsChanged, targetIn } from "../shared/find";
   import type { DashCtx } from "../dashboard/dash";
 
@@ -151,6 +155,25 @@
   );
   const linkHue = $derived(linkedAgentId !== null ? agentHue(linkedAgentId) : null);
   const browserDrive = agentBrowser.driveState;
+  /** What the shown session is linked to. The tab bar draws these for a
+   *  terminal view; a chat draws them in its own bar (`chatContext` below). */
+  const linkChips = $derived(
+    sessionLinkChips(
+      activeTab !== null && activeTab.surface === "terminal"
+        ? (sessions.get(activeTab.sessionId) ?? null)
+        : null,
+      {
+        sessions,
+        names,
+        links,
+        browserLinks: $browserLinks,
+        browserTitles: $browserTitles,
+        browserDrive: $browserDrive,
+        linkCtrl,
+        paneId: node.id,
+      },
+    ),
+  );
   const agentExec = $derived(
     linkedAgentId !== null &&
       activeTab !== null &&
@@ -413,6 +436,16 @@
       <div class="hint"><span>closing…</span></div>
     {:else if s.ui === "chat"}
       {@const ChatView = views.chat}
+      {@const changed = s.files_touched?.length ?? 0}
+      <!-- What this chat holds and has changed, drawn in the chat's own bar
+           rather than the tab bar, whose tabs then keep their
+           places from one chat to the next. -->
+      {#snippet chatContext()}
+        <LinkChips chips={linkChips} label="linked terminals and browser panes" />
+        {#if changed > 0}
+          <ChangesChip count={changed} onOpen={(newSplit) => ctrl.openChangesFrom(node.id, s.id, newSplit)} />
+        {/if}
+      {/snippet}
       {#if ChatView !== undefined}
         <ChatView
           session={s}
@@ -427,7 +460,6 @@
               linkedAgentId: links.get(t.id), linkedAgentName: names.get(links.get(t.id) ?? ""),
             }))}
           onOpenTerminal={(id: string) => linkCtrl.reveal(id, node.id)}
-          onUnlinkTerminal={(id: string) => linkCtrl.unlink(id)}
           onOpenFile={(p: string) => ctrl.openFileFrom(node.id, p, false)}
           onOpenPath={(p: string, k: "file" | "dir") => ctrl.openPathFrom(node.id, p, k, false)}
           onForked={(forked: Session) =>
@@ -435,6 +467,9 @@
           onOpenSubagent={(agentId: string, title: string, newSplit: boolean) =>
             ctrl.openSubagentFrom(node.id, s.id, agentId, title, newSplit)}
           onRunCommand={(command: string) => ctrl.runCommandFrom(node.id, s.id, command)}
+          onStartThread={(first: Parameters<LayoutCtrl["startThreadFrom"]>[1]) => ctrl.startThreadFrom(s.id, first)}
+          onOpenThread={(origin: string) => ctrl.openByOrigin(origin)}
+          headerContext={active && (linkChips.length > 0 || changed > 0) ? chatContext : undefined}
         />
       {:else if viewErrors.chat}
         {@render loadFailure("chat", "chat view")}
@@ -662,7 +697,7 @@
 {/snippet}
 
 <!-- The shell exists solely so the exec ring below can live OUTSIDE .pane:
-     the pane clips its descendants (overflow: hidden), so a ring inside it
+     the pane clips its descendants (overflow: clip), so a ring inside it
      would have to overlap the outermost content pixels. Layout-transparent —
      it takes over the pane's flex-child contract and the pane fills it. -->
 <div class="pane-shell" class:title-row={ctrl.titleBarRole(node.id) !== null}>
@@ -707,6 +742,7 @@
     {fileNames}
     {links}
     {linkCtrl}
+    {linkChips}
     {wsId}
     {dropSpot}
     {ctrl}
@@ -921,7 +957,13 @@
     background: var(--term-bg);
     border: 1px solid var(--edge);
     border-radius: 10px;
+    /* clip, not hidden: a hidden box is still a scroll container, so anything
+       a view hangs past the pane's edge lets a focus, a caret or a drag scroll
+       the whole pane and carry the tab bar out of sight until a reload. A
+       clipped box has no scroll position to lose. hidden stays as the
+       fallback for an engine without clip. */
     overflow: hidden;
+    overflow: clip;
     transition: border-color 0.12s ease;
     outline: none;
   }

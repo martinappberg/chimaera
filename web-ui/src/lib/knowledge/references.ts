@@ -3,7 +3,7 @@
  * its `id_shapes` say which ids may become chips, its entries resolve them
  * (a reused finding id narrows to the citing entry's topic), and a chip
  * opens Knowledge at the entry. Registered while the active workspace has
- * a knowledge provider's snapshot; imported once by the app.
+ * a knowledge provider's snapshot; the app loads it with the first such snapshot.
  */
 import { derived } from "svelte/store";
 

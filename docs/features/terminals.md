@@ -23,6 +23,14 @@ while no client is attached. A terminal is named after its program, in lower cas
 ("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
 daemon (kill-on-close job), the analogue of the Unix PTY hangup.
 
+**A terminal that runs one program.** `POST /api/v1/sessions` `{"argv": [...]}` (kind "shell")
+runs that program in the terminal in place of the user's shell: no shell integration, no
+startup text of its own (a `prelude` in the same request is refused), and the session ends
+when the program exits. On Windows the workspace's [Environment](environment.md) prelude still
+applies, as it does to every session there: it is run apart and only the variables it sets are
+laid over the program's environment. The native app's login-node terminal uses it on Windows,
+where no shell sources a startup text; no UI offers it otherwise.
+
 ## Persistent sessions & server-side state
 
 - **What & when.** Every terminal is a long-lived daemon child. Reopen a window/tab and the
@@ -225,13 +233,21 @@ official `@xterm/addon-search`; shared routing is described in
 
 - **What & when.** Select and copy terminal text; optionally copy-on-select; agent "copy"
   commands reach the system clipboard; pastes are surfaced so an agent composer can source-tag them.
-- **How it's used.** Drag to select → Cmd+C (macOS) / Ctrl+Shift+C (else). With
+- **How it's used.** Drag to select → Cmd+C (macOS) / Ctrl+Shift+C (else). Paste: Cmd+V on
+  macOS; Ctrl+V or Ctrl+Shift+V on Windows (Windows Terminal's defaults); Ctrl+Shift+V on Linux and
+  other platforms, where bare Ctrl+V stays the ^V control character. With
   `terminal.copyOnSelect`, selecting copies immediately. When a terminal owns a selection the pane
   bar grows a quiet "@ reference" action (`⇧⌘R` / `Ctrl+Shift+R`) that sends the selection into a
   target agent.
 - **Where it lives.** `termPoolRuntime.ts` (`registerTerminalClipboard`), `web-ui/src/lib/shared/reference.ts`,
   `PaneTabs.svelte`.
-- **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY. OSC 52
+- **Key behaviors.** Bare Ctrl is never intercepted — it stays SIGINT/tmux/EOF for the PTY — except
+  Ctrl+V on Windows, which pastes there. A paste chord is the browser's own paste
+  (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves
+  the default alone), so it goes through xterm's paste path (bracketed paste when the program asked
+  for it), the image-paste upload and the copy-provenance listener; before this, Ctrl+V on Windows
+  sent ^V, which only PowerShell's PSReadLine turned into a paste. The Windows menu's Edit → Paste
+  accelerator never sees the key (WebView2 gives it to the page), so a paste happens once. OSC 52
   *writes* are honored (a remote agent's only path back to the Mac clipboard), but rejected before
   decode above 1.4M base64 characters (about 1 MiB decoded); OSC 52 *reads* are silently swallowed
   so a process can't exfiltrate the clipboard over the PTY.

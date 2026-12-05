@@ -298,6 +298,76 @@ async fn session_env_reaches_spawned_session() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// A session given `argv` runs that program in its terminal, not a shell.
+#[tokio::test]
+async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
+    let state = test_state();
+    let ws_id = make_workspace(&state, "argv-root").await;
+    // Nothing types this line, so the words can only be the program's own
+    // output. It then waits, keeping the snapshot stable.
+    let argv: Vec<&str> = if cfg!(windows) {
+        vec![
+            "cmd.exe",
+            "/d",
+            "/c",
+            "echo program-ran-here & ping -n 30 127.0.0.1 > NUL",
+        ]
+    } else {
+        vec!["/bin/sh", "-c", "echo program-ran-here; sleep 30"]
+    };
+    let (status, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws_id, "kind": "shell", "name": "a program", "argv": argv,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["kind"], "shell");
+    let sid = session["id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let att = state
+            .sessions
+            .attach(&sid)
+            .expect("attach the program's session");
+        let text = String::from_utf8_lossy(&att.snapshot).into_owned();
+        if text.contains("program-ran-here") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the program never wrote to its terminal: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    state.sessions.kill(&sid).ok();
+}
+
+/// `argv` is refused when it names nothing, for anything but a shell
+/// session, and together with a prelude nothing would source.
+#[tokio::test]
+async fn a_session_argv_that_cannot_be_run_is_refused() {
+    let state = test_state();
+    let ws_id = make_workspace(&state, "argv-refused").await;
+    for body in [
+        serde_json::json!({"workspace_id": ws_id, "argv": []}),
+        serde_json::json!({"workspace_id": ws_id, "argv": [" ", "x"]}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh", "a\0b"]}),
+        serde_json::json!({"workspace_id": ws_id, "kind": "agent", "argv": ["ssh"]}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh"], "prelude": "export A=1"}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh", "x".repeat(40 * 1024)]}),
+    ] {
+        let (status, answer) =
+            request(&state, Method::POST, "/api/v1/sessions", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {answer}");
+    }
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(sessions.as_array().map(Vec::len), Some(0), "{sessions}");
+}
+
 #[tokio::test]
 async fn session_spawn_size_is_honored_and_clamped() {
     let state = test_state();

@@ -96,7 +96,7 @@ pub(crate) async fn offer(state: &AppState, ws: Option<&str>) -> Offer {
             });
             continue;
         };
-        let exe = bin.join(program);
+        let exe = super::toolchain::tool_program(&bin, program).await;
         let found = tokio::task::spawn_blocking(move || {
             // Windows: a manifest names the program as on every platform
             // (`chrome-headless-shell`); the file on disk carries `.exe`.
