@@ -324,14 +324,31 @@ pub(crate) fn default_shell_name() -> String {
         .unwrap_or_else(|| "shell".to_string())
 }
 
-/// The login shell's program name without `.exe` ("powershell", "pwsh"),
-/// the same binary shell sessions spawn by default.
+/// The login shell's program name ("powershell", "pwsh"), the same binary
+/// shell sessions spawn by default.
 #[cfg(windows)]
 pub(crate) fn default_shell_name() -> String {
     Path::new(&chimaera_core::login_shell())
         .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
+        .and_then(|n| windows_program_name(&n.to_string_lossy()))
         .unwrap_or_else(|| "shell".to_string())
+}
+
+/// A Windows program's name the way a terminal shows it: the file name
+/// without `.exe`, in lower case. Windows file names ignore case and its own
+/// tools ship in capitals (`PING.EXE`), so this reads like the Unix names
+/// ("ping") and matches them in the exec policy's lists.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_program_name(file_name: &str) -> Option<String> {
+    let stem = match file_name.len().checked_sub(4) {
+        Some(cut)
+            if file_name.is_char_boundary(cut) && file_name[cut..].eq_ignore_ascii_case(".exe") =>
+        {
+            &file_name[..cut]
+        }
+        _ => file_name,
+    };
+    (!stem.is_empty()).then(|| stem.to_lowercase())
 }
 
 /// Human path for a cwd outside the workspace: home-relative when possible.
@@ -553,16 +570,12 @@ mod proc_info {
         ok.then(|| (u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime))
     }
 
-    /// Executable name of `pid` without `.exe` ("ssh", "ping"), the form
-    /// the Unix lookups return.
+    /// Program name of `pid` ("ssh", "ping"), the form the Unix lookups
+    /// return.
     pub(super) fn comm(pid: i32) -> Option<String> {
         let pid = u32::try_from(pid).ok()?;
-        let exe = snapshot().iter().find(|e| e.pid == pid)?.exe.clone();
-        let name = match exe.len().checked_sub(4) {
-            Some(cut) if exe[cut..].eq_ignore_ascii_case(".exe") => &exe[..cut],
-            _ => exe.as_str(),
-        };
-        (!name.is_empty()).then(|| name.to_string())
+        let snapshot = snapshot();
+        super::windows_program_name(&snapshot.iter().find(|e| e.pid == pid)?.exe)
     }
 
     pub(super) fn cwd(_pid: i32) -> Option<PathBuf> {
@@ -648,6 +661,17 @@ mod tests {
             phase: chimaera_pty::ShellPhase::Unknown,
             last_output_at: 0,
         }
+    }
+
+    #[test]
+    fn windows_program_names_lose_exe_and_capitals() {
+        assert_eq!(windows_program_name("PING.EXE").as_deref(), Some("ping"));
+        assert_eq!(windows_program_name("ssh.exe").as_deref(), Some("ssh"));
+        assert_eq!(windows_program_name("Code.exe").as_deref(), Some("code"));
+        assert_eq!(windows_program_name("pwsh").as_deref(), Some("pwsh"));
+        assert_eq!(windows_program_name(".exe"), None);
+        // Four bytes from the end can fall inside a character.
+        assert_eq!(windows_program_name("日本").as_deref(), Some("日本"));
     }
 
     #[test]

@@ -18,8 +18,9 @@ pipe), `POST /api/v1/sessions` (spawn), `POST /api/v1/sessions/{id}/exec`,
 PATH, else Windows PowerShell, else `%COMSPEC%`. PowerShell gets shell integration
 (`shellint/integration.ps1`: OSC 133, 633;E, OSC 7), so command marks and integrated exec work;
 `cmd.exe` has none and uses the sentinel exec mode. The daemon answers ConPTY's startup cursor query
-while no client is attached. A terminal is named after its program ("powershell"). Terminal process
-trees end with their session or the daemon (kill-on-close job), the analogue of the Unix PTY hangup.
+while no client is attached. A terminal is named after its program, in lower case without `.exe`
+("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
+daemon (kill-on-close job), the analogue of the Unix PTY hangup.
 
 ## Persistent sessions & server-side state
 
