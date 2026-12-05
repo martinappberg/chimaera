@@ -20,6 +20,12 @@ this; use `just app-dev` / `just app-check` / `just app-build`.
 default = the Tauri shell; `--daemon` = a headless `chimaera_server::run` (the
 .app is self-contained — the daemon IS the app binary); `--askpass <prompt>` =
 the tiny `SSH_ASKPASS` relay (must stay lightweight — never spawn a daemon/window).
+Checked before all three: a first argument of `agent-hook` hands the rest to
+`chimaera_server::run_agent_hook` and exits — since the daemon IS this binary,
+it is also the status line and SessionStart hook command the daemon names in a
+session's settings, run on every status line repaint (no Tauri, no logging).
+Its argument shapes are load-bearing: an agent keeps the line an older build
+wrote while an update replaces the binary at the same path.
 
 ### Windows runs the same way
 

@@ -2260,3 +2260,32 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 
 - Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
 - Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.
+
+## Pass 71 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
+
+The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.337 on Windows Server 2025 (Git for Windows, Node 26, no Python), haiku. A first full Claude run passed 22 and failed 5; this pass made the failing tests portable and ran each of them again alone, plus the one that had passed on a failed `python3`.
+
+### Observed
+
+- **The Bash tool is Git Bash.** `claude.exe` starts `C:\Program Files\Git\bin\bash.exe -c "source ~/.claude/shell-snapshots/snapshot-bash-….sh … && export TEMP=… TMP=… && … { eval '<command>' < /dev/null; } && { … pwd -P >| …/claude-<xxxx>-cwd; }"`. The launcher starts `usr\bin\bash.exe` with the same command line; that shell starts a `conhost.exe` and the command (`usr\bin\sleep.exe`, command line `"…\sleep.exe" 86284`). The command's Windows parent (the shell's forked child) has already exited; Git's `ps -e` still lists it under the shell's msys pid with its Windows pid.
+- **Command hooks run through Git Bash too:** a PostToolUse command hook's process had `bash.exe` as its parent, for the parent agent's call and for its subagent's.
+- **Stop:** with a background `sleep 86284` running, `ChatManager::kill` closed stdin; claude did not exit within `KILL_GRACE` (3 s), the Job Object kill ended it (`Exited {status: 1}` after 3.2 s; 3.7 s in a first run), and 0.5 s later the launcher, the MSYS shell, its `conhost.exe` and `sleep.exe` were all gone. Background work does not survive a stop on Windows.
+- **Project folder:** the cwd `C:\Users\ADMINI~1\AppData\Local\Temp\chimaera-chat-smoke-n1lVTR` (the 8.3 short `%TEMP%`) is stored as `~/.claude/projects/C--Users-ADMINI-1-AppData-Local-Temp-chimaera-chat-smoke-n1lVTR`: every character but an ASCII letter or digit becomes `-`, and the short name is kept as given; the records' `cwd` is the same backslashed short path. A background task writes `<TEMP>\claude\<16 hex>\<session uuid>\tasks\<task id>.output`.
+- `python3` on a Windows box without Python is the WindowsApps Store alias: it prints "Python was not found; …" and exits 49 at once. The subagent sleepers in `claude_background_tasks_frees_a_parent_waiting_on_a_subagent` and `claude_send_now_spares_background_agents` had ended in 3 to 7 s, so the first failed (`async=false`) and the second passed with its background agent barely alive. A foreground `node -e 'setTimeout(()=>{},40000)'` ran its full 40 s through the Bash tool and was not refused as a standalone `sleep`.
+- `claude_exit_plan_mode_approval_roundtrip`, `claude_foreground_bash_never_enters_the_background_set` and `claude_mid_turn_send_queues_natively` had failed "initialize: timed out waiting for agent output" (the 20 s `HANDSHAKE`) while the machine was heavily loaded; run again alone, all three passed within it.
+
+### Adopted
+
+- Nothing in the driver: the Windows stop already ends the whole tree.
+- `tests/live.rs`: `sleeper(secs)` (python3 on Unix, byte-for-byte as before; `node -e 'setTimeout(…)'` on Windows) and `append_stdin_to(log)` (the python3 hook on Unix; on Windows a Node script beside the log, run as `node "<path>"`, which parses alike in Git Bash, `cmd.exe` and PowerShell) replace the inline `python3` in the two Claude tests. `driver_stop_ends_claudes_detached_background_work` finds the command's processes through `command_processes` / `still_running`: pgrep as before on Unix; on Windows `Win32_Process` (command line, parent, creation time) plus Git's MSYS `ps`, matched by pid and creation time after the stop, and its LIVE line names the tree.
+
+### Not adopted (recorded for later)
+
+- `claude_hooks_fire_alongside_stream_json` stays `cfg(unix)`: its hook is a `#!/bin/sh` script calling curl. The daemon's own Windows hook command is not covered live by this suite.
+- The Codex test `driver_codex_send_now_answers_every_waiting_message` still asks for `python3`; Codex was not run on Windows.
+- Whether claude ever exits on its own after stdin closes on Windows (it outlived the 3 s grace twice) was not measured past the grace.
+
+### Gate (Pass 71)
+
+- Live, claude 2.1.337, each test alone: `driver_stop_ends_claudes_detached_background_work` twice ("LIVE background stop: ran as [bash.exe(15348) under claude.exe, bash.exe(15172) under bash.exe, conhost.exe(688) under bash.exe, sleep.exe(16192) under bash.exe (msys)]; survived []"; the first run's walk had not yet followed the MSYS parent and missed `sleep.exe`), `claude_background_tasks_frees_a_parent_waiting_on_a_subagent` ("backgrounded=true async=true read_first=true agent=completed parent_hook=true"), `claude_send_now_spares_background_agents` (`send_now: "stopped"`, agent_ended=false, read=true), and the three handshake tests: all passed. Eight billed runs.
+- Hermetic: `cargo test -p chimaera-agent`, fmt and clippy clean.

@@ -16,7 +16,8 @@ pipe), `POST /api/v1/sessions` (spawn), `POST /api/v1/sessions/{id}/exec`,
 
 **On Windows.** Terminals run on ConPTY (via portable-pty). The default shell is `pwsh.exe` if on
 PATH, else Windows PowerShell, else `%COMSPEC%`. PowerShell gets shell integration
-(`shellint/integration.ps1`: OSC 133, 633;E, OSC 7), so command marks and integrated exec work;
+(`shellint/integration.ps1`: OSC 133, 633;E, OSC 7), so command marks and integrated exec work; a program stopped
+with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
 `cmd.exe` has none and uses the sentinel exec mode. The daemon answers ConPTY's startup cursor query
 while no client is attached. A terminal is named after its program, in lower case without `.exe`
 ("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the

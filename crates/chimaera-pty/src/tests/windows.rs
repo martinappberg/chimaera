@@ -221,7 +221,10 @@ async fn ctrl_c_interrupts_a_program_when_the_daemon_ignores_it() {
 /// native exit code, and an agent exec runs in integrated mode.
 #[tokio::test]
 async fn powershell_integration_marks_reach_the_journal() {
-    let base = std::env::temp_dir().join(format!("chimaera-pty-psint-{}", std::process::id()));
+    let base = chimaera_core::test_support::temp_path(format!(
+        "chimaera-pty-psint-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&base).unwrap();
     let launch =
         chimaera_core::shellint::shell_launch_for("powershell.exe", &base).expect("shell launch");
@@ -253,6 +256,27 @@ async fn powershell_integration_marks_reach_the_journal() {
         "cwd not in wire form: {cwd}"
     );
 
+    // A program stopped by Ctrl+C exits with STATUS_CONTROL_C_EXIT; the
+    // integration reports it as 130, as a POSIX shell does.
+    type_line(mgr, id, "cmd /c exit -1073741510").await;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let stopped = loop {
+        let found = marks
+            .journal(10)
+            .into_iter()
+            .find(|r| !r.running && r.command.as_deref() == Some("cmd /c exit -1073741510"));
+        if let Some(r) = found {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no record for the stopped command; screen: {:?}",
+            mgr.screen_text(id, 50)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(stopped.exit_code, Some(130));
+
     let outcome = mgr
         .exec(id, exec_opts("echo agent-$(2+3)"))
         .await
@@ -267,7 +291,6 @@ async fn powershell_integration_marks_reach_the_journal() {
 
     mgr.kill(id).expect("kill failed");
     wait_gone(mgr, id).await;
-    std::fs::remove_dir_all(&base).ok();
 }
 
 /// Without integration, execs fall back to the sentinel line in the
