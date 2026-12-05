@@ -52,7 +52,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another
-  window's save of the other scope survives); Plugins exposes each plugin's declared
+  window's save of the other scope survives; on a Windows daemon its copy and placeholders are
+  PowerShell, [environment](environment.md#windows-powershell-preludes)); Plugins exposes each plugin's declared
   settings; Activity reads session records. Documents offers opt-in writes of the documents dialect into the workspace's `AGENTS.md` or a
   Claude Code skill over `/api/v1/agent-docs`
   ([agents.md](agents.md#documents-the-portable-dialect-check_document-and-the-issues-chip)).

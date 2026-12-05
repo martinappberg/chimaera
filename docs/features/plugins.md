@@ -58,7 +58,9 @@ line in its place until then (the client's `partial=true` chain, `plugins/probeF
 each section carries `seq`, `pending` or `refreshing`). The refresh icon asks every agent
 again and keeps the old lists on screen meanwhile; an install or hook trust drops the old
 answers instead. Each agent's commands run in one captured copy of the login shell and the
-Environment prelude rather than a login shell per command, and on a host that isn't a cluster
+Environment prelude rather than a login shell per command (on Windows: the daemon's own
+environment with what the PowerShell prelude set,
+[environment](environment.md#windows-powershell-preludes)), and on a host that isn't a cluster
 login node up to three agents are asked side by side
 ([reference](../../crates/chimaera-server/REFERENCE.md#agent_probers)).
 

@@ -2,8 +2,9 @@
 //! over two engines that each drive one page per agent.
 //!
 //! - The **app engine** (`app_engine`) drives a pane view in a connected
-//!   macOS app window: a shell-owned `WKWebView` the window's page creates
-//!   off its own bounds (or a pane the user shared). Requests ride
+//!   app window: a web view the shell owns (a `WKWebView` on macOS, a
+//!   WebView2 controller on Windows) that the window's page creates off its
+//!   own bounds (or a pane the user shared). Requests ride
 //!   `/ws/events` to that window (`channel`) and come back on the same socket.
 //! - The **Chromium engine** (`chromium`, `cdp`) drives a headless Chrome or
 //!   Chromium already on the daemon's host over `--remote-debugging-pipe`.

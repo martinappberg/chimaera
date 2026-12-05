@@ -112,7 +112,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 - **Where it lives.** `shell/notices.rs` (`start`, `watch`, `apply`, `route_click`,
   `mark_seen`, `window_scoped`/`take_pending_focus`), `notify.rs` (macOS
   `UNUserNotificationCenter` + delegate, Dock tile badge/bounce; `notify-rust` on
-  Linux/Windows). Commands: `report_window_view`, `take_pending_focus`,
+  Linux/Windows), `notify/toast_identity.rs` (whom Windows shows a toast from). Commands: `report_window_view`, `take_pending_focus`,
   `notification_permission`, `request_notification_permission`, `open_notification_settings`,
   `test_notification`; event `focus-session`.
 - **Key behaviors.**
@@ -135,8 +135,9 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     back; focusing a window clears alerts for the sessions it shows. Alerts group per
     workspace in Notification Center (thread id = host + workspace); remote hosts append the
     host to the subtitle.
-  - **Clicks survive a relaunch**: the notification identifier encodes host, workspace, and
-    session, so a click on an alert from an earlier run still routes. A window opened by a
+  - **Clicks survive a relaunch** (macOS): the notification identifier encodes host, workspace,
+    and session, so a click on an alert from an earlier run still routes. On Linux and Windows a
+    click is heard only by the run that posted it (below). A window opened by a
     click is owed its focus until the page asks (`take_pending_focus`), so the event can't
     race the page's listener.
   - **Dock**: the badge counts sessions awaiting approval across every daemon; a new
@@ -158,8 +159,45 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     `cargo run` has no notifications (logged once), and the isolated dev app ad-hoc signs its
     wrapper bundle for exactly this reason. The first notification ever raises the OS
     permission prompt.
+  - **Windows: toasts come from chimaera.** Windows shows a toast only for an
+    AppUserModelID it can resolve to an app, and names the toast, its notification-centre
+    group and its switch in Settings → System → Notifications after that app; a toast under
+    any other id is dropped silently (it never reports an event either), so without an id
+    notify-rust posts as Windows PowerShell. What resolves an unpackaged app is a Start-menu
+    shortcut carrying the id (`System.AppUserModel.ID`; name = the shortcut's, icon = its
+    target exe's). A per-user `HKCUSoftwareClassesAppUserModelId<id>` registration alone
+    does not: on Windows Server 2025 such a toast reaches the notification history but is
+    never shown (checked live). So the app posts under its own id only once a shortcut
+    carrying it is known to exist, and otherwise keeps PowerShell's id (logged once at start):
+    a toast under the wrong name beats one that vanishes.
+    - The installed app's id is its bundle identifier `dev.chimaera.app`. Tauri's NSIS
+      installer writes `<Programs>chimaera.lnk` (the user's Programs folder for a per-user
+      install, all users' for a per-machine one) and a desktop shortcut, both stamped with
+      it; the app checks both Programs folders for it and writes nothing. The uninstaller
+      deletes the shortcuts. A bundled exe without that shortcut (never installed, installed
+      with `/NS`, the shortcut deleted) keeps PowerShell's id rather than add a Start-menu
+      entry nobody asked for.
+    - An unbundled build (`target/debug`, the isolated `chimaera-dev`) keeps a shortcut of
+      its own, `chimaera-dev<id>chimaera-dev (<checkout>).lnk` in the user's Programs,
+      under the isolated app's per-worktree identifier (or `dev.chimaera.app.dev` for a plain
+      build), never the release id; the per-id folder keeps two checkouts that share a folder
+      name apart. It is rewritten at start when missing, pointing at another exe (compared
+      canonical and case-insensitive) or carrying another id. Shortcuts there whose exe is
+      gone (a removed worktree) are deleted at start. Plain builds from different checkouts
+      share `dev.chimaera.app.dev`, and with it one shortcut, renamed for whichever started
+      last; they also share the single-instance key, so only one runs at a time, and its
+      name is the one shown.
+    - No registry key is written for either. The process takes the same id
+      (`SetCurrentProcessExplicitAppUserModelID`), so its windows group on the taskbar under
+      the id its toasts carry however it was started (a launch from the shortcut already has
+      it; a direct launch, such as an update's relaunch, would otherwise group by exe path,
+      apart from a pinned shortcut).
   - Linux/Windows: no subtitle line (it leads the body); a bounded number of shown
-    notifications wait for their click; alerts can't be taken back.
+    notifications wait for their click (on Windows a click on the toast's body is
+    notify-rust's default response, read with `wait_for_response`: its `wait_for_action`
+    reports it as a close; a toast Windows drops never reports at all, so its wait stays parked,
+    at most 8 of them, after which toasts still show but without a click route); alerts can't be
+    taken back.
 
 ## Browser notifications
 
@@ -207,8 +245,12 @@ remote host's alerts follow that host's settings.
 
 - Chimaera's sounds on Linux depend on the notification server honouring `sound-file`.
 
-- Linux and Windows notifications are build-checked only; the click route and the Dock/launcher
-  badge there have not been driven on real desktops.
+- Linux notifications are build-checked only. On Windows a dev build's toast has been seen
+  live under its own name and icon (Windows Server 2025, posted through notify-rust under the
+  app's id); a click on one, the taskbar badge, and the installed build's toasts have not been
+  driven there. A click routes only while the toast's popup is on screen: the wait for it ends
+  at the first event, the popup timing out into the notification centre included, so a later
+  click there goes nowhere even while the app runs (and no COM activator is registered).
 - Hook-less agent TUIs (Codex, Antigravity, Grok and Cursor; legacy Gemini records) have no
   authoritative attention edges, so they produce no automatic turn/approval notices. Their
   rail dots use output activity. All five chat providers use protocol state; an eligible

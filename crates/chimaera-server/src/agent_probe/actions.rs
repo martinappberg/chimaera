@@ -217,6 +217,7 @@ pub(crate) async fn run(
     let managed = crate::launcher::detect(&state, kind, false).await.managed;
     env.extend(crate::runtimes::managed_agent_env(kind, managed));
     crate::shell_env::overlay(&mut env).await;
+    crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let result = state.sessions.spawn(chimaera_pty::SpawnOpts {
         cwd: workspace.root,

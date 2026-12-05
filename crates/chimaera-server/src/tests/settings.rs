@@ -490,8 +490,6 @@ async fn settings_getters_answer_from_the_cache_while_the_read_is_stalled() {
         lock(&state.settings).git_path().as_deref(),
         Some("/opt/git-old/bin/git")
     );
-    // Preludes are POSIX shell: a Windows spawn never gets one.
-    #[cfg(unix)]
     {
         let session = format!("settings-stalled-{}", std::process::id());
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)

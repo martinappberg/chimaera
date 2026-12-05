@@ -273,6 +273,13 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
             let state = state.clone();
             async move {
                 shutdown_signal(state).await;
+                // A prelude capture runs on a blocking task: the graceful
+                // drain waits for the spawn request awaiting it, and the
+                // runtime's shutdown for the task, each up to its 30 s
+                // budget. End every capture as the stop begins; a spawn
+                // waiting on one goes on without its prelude.
+                #[cfg(windows)]
+                crate::environment::end_captures();
                 let _ = stop_tx.send(true);
             }
         })
