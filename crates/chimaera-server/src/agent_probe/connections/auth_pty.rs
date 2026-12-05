@@ -59,7 +59,7 @@ impl AuthPty {
         command.stderr(Stdio::from(pty.slave));
         // SAFETY: OwnedFd keeps this nonblocking PTY descriptor valid and
         // unchanged until AsyncFd deregisters it before dropping the owner.
-        unsafe { AsyncFd::register(pty.master) }
+        Ok(unsafe { AsyncFd::register(pty.master) }?)
     }
 
     pub(super) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
