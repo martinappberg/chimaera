@@ -404,10 +404,12 @@ pub(crate) struct Browsers {
 }
 
 impl Browsers {
-    pub(crate) fn new() -> Self {
+    /// `profile_root`: where headless profiles go (`None`: the process-wide
+    /// runtime dir; a test state passes its own).
+    pub(crate) fn new(profile_root: Option<std::path::PathBuf>) -> Self {
         Browsers {
             channel: channel::Channel::default(),
-            chromium: chromium::Chromium::new(),
+            chromium: chromium::Chromium::with_profile_root(profile_root),
             files: file_page::FileTickets::default(),
             pages: Mutex::new(Pages::default()),
         }

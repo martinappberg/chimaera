@@ -4,15 +4,19 @@
 //! It answers when no app window can (a cluster job while the laptop is
 //! closed, a Linux host). Nothing is bundled, and the engine never
 //! downloads: the browser is `browser.path`, else a system install on PATH,
-//! else a macOS app bundle, else one a plugin active in the session's
-//! workspace provides (`provides.browser`, [`crate::plugins::browser`]),
-//! which its tool downloaded on the user's click.
+//! else a macOS app bundle or a Windows install of Chrome or Edge, else one
+//! a plugin active in the session's workspace provides (`provides.browser`,
+//! [`crate::plugins::browser`]), which its tool downloaded on the user's
+//! click.
 //!
-//! - **One browser per daemon**, launched on the first `Open`, in its own
-//!   process group, with a throwaway profile under the node-local runtime
-//!   dir (never NFS/Lustre/GPFS). It is closed when it has no pages left at
-//!   a reap, and killed by group at daemon shutdown. Login-node daemons
-//!   never launch it.
+//! - **One browser per daemon**, launched on the first `Open`, in a process
+//!   tree of its own (`chimaera_core::proc`: a process group on Unix, a
+//!   kill-on-close Job Object on Windows), with a throwaway profile under
+//!   the node-local runtime dir (never NFS/Lustre/GPFS). It is closed when
+//!   it has no pages left at a reap, and its tree is killed at daemon
+//!   shutdown. Login-node daemons never launch it.
+//! - **The DevTools pipe** is fds 3 and 4 on Unix; on Windows two inherited
+//!   handles named by `--remote-debugging-io-pipes` ([`windows`]).
 //! - **One target per page key**, at most [`MAX_PAGES`]; a page idle for
 //!   [`IDLE`] is closed by [`Chromium::reap_idle`].
 //! - **The allowlist holds for every main-frame document** the page loads,
@@ -30,12 +34,14 @@ use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use chimaera_core::proc::ProcessTree;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
@@ -90,6 +96,8 @@ const UNCLAIMED_GRACE: Duration = Duration::from_secs(5);
 const MAX_UNCLAIMED: usize = 32;
 /// Bytes of browser stderr kept for startup diagnostics.
 const STDERR_TAIL: usize = 16 * 1024;
+/// How long stderr is still read after the browser exits.
+const STDERR_AFTER_EXIT: Duration = Duration::from_secs(1);
 /// The isolated world's name (the snapshot script runs there).
 const WORLD: &str = "chimaera-agent";
 /// A full-page or clipped screenshot's largest side, CSS px.
@@ -110,11 +118,8 @@ const GET_ONE: &str = "Ask the user to get one: in Extensions → Plugins, insta
 /// After a plugin's browser that isn't ready yet: the user's other ways.
 const OR_OWN: &str = "Or the user can set browser.path in Chimaera's settings to a Chrome or \
      Chromium on this host, or connect the Chimaera app.";
-/// Windows: the DevTools pipe here is fds 3 and 4 and teardown is a process
-/// group, both POSIX. The app engine is the one that runs there.
-const NOT_ON_WINDOWS: &str = "The headless browser doesn't run on Windows yet. With this \
-     workspace open in the Chimaera app, the browser tools use a page in the app instead.";
 /// Executable names looked up on PATH, in order.
+#[cfg(unix)]
 const PATH_NAMES: [&str; 6] = [
     "google-chrome",
     "google-chrome-stable",
@@ -123,10 +128,27 @@ const PATH_NAMES: [&str; 6] = [
     "chrome",
     "chrome-headless-shell",
 ];
+#[cfg(windows)]
+const PATH_NAMES: [&str; 4] = [
+    "chrome.exe",
+    "chromium.exe",
+    "msedge.exe",
+    "chrome-headless-shell.exe",
+];
 #[cfg(target_os = "macos")]
 const MAC_BUNDLES: [&str; 2] = [
     "Google Chrome.app/Contents/MacOS/Google Chrome",
     "Chromium.app/Contents/MacOS/Chromium",
+];
+/// Where the Chrome, Chromium and Edge installers put the browser, under
+/// Program Files (machine-wide) or `%LOCALAPPDATA%` (per user), in order.
+/// Edge comes last: Windows always has it, so it answers only when the
+/// user has no Chrome of their own.
+#[cfg(windows)]
+const WIN_INSTALLS: [&str; 3] = [
+    r"Google\Chrome\Application\chrome.exe",
+    r"Chromium\Application\chrome.exe",
+    r"Microsoft\Edge\Application\msedge.exe",
 ];
 
 /// Daemon-wide; lives in the core's `Browsers` state. Cheap to construct
@@ -137,6 +159,10 @@ pub(crate) struct Chromium {
     /// closes things), so a page is never created on a browser being shut.
     launching: tokio::sync::Mutex<()>,
     discovery: Mutex<Option<Discovery>>,
+    /// Where profiles go: `None` is the process-wide runtime dir (a
+    /// daemon); a test names a folder of its own, so no test run writes into
+    /// the developer's real runtime dir.
+    profile_root: Option<PathBuf>,
 }
 
 struct Discovery {
@@ -168,26 +194,30 @@ impl Unavailable {
 }
 
 /// A dropped engine (the daemon's state going away, a test ending) takes
-/// its browser with it.
+/// its browser with it; its profile is removed on a thread of its own.
 impl Drop for Chromium {
     fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-impl Default for Chromium {
-    fn default() -> Self {
-        Self::new()
+        drop(self.shutdown());
     }
 }
 
 impl Chromium {
-    pub(crate) fn new() -> Self {
+    /// An engine whose profiles go under `root` (`None`: the process-wide
+    /// runtime dir).
+    pub(crate) fn with_profile_root(root: Option<PathBuf>) -> Self {
         Chromium {
             browser: Mutex::new(None),
             launching: tokio::sync::Mutex::new(()),
             discovery: Mutex::new(None),
+            profile_root: root,
         }
+    }
+
+    /// [`profile_root`] for a blocking task: resolving the folder creates
+    /// it.
+    fn profile_root_later(&self) -> impl FnOnce() -> PathBuf + Send + 'static {
+        let own = self.profile_root.clone();
+        move || profile_root(own.as_deref())
     }
 
     /// The browser this daemon would launch for a session in `ws`, or why it
@@ -202,9 +232,6 @@ impl Chromium {
     }
 
     async fn check(&self, state: &AppState, ws: Option<&str>) -> Result<PathBuf, Unavailable> {
-        if cfg!(windows) {
-            return Err(Unavailable::NoEngine(NOT_ON_WINDOWS.to_string()));
-        }
         if state.compute.is_login_node() {
             return Err(Unavailable::Refused(
                 "This daemon runs on a cluster login node, where Chimaera never starts a browser. \
@@ -241,7 +268,8 @@ impl Chromium {
             }
             Err(e) => return Err(e),
         };
-        let fs = tokio::task::spawn_blocking(|| profile_fs_ok(&chimaera_core::runtime_dir()))
+        let root = self.profile_root_later();
+        let fs = tokio::task::spawn_blocking(move || profile_fs_ok(&root()))
             .await
             .unwrap_or(Ok(()));
         fs.map_err(Unavailable::Refused)?;
@@ -261,7 +289,7 @@ impl Chromium {
         let wanted = setting.clone();
         let result = tokio::task::spawn_blocking(move || {
             let path_var = std::env::var_os("PATH").unwrap_or_default();
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = chimaera_core::paths::home_dir();
             find_browser(wanted.as_deref(), &path_var, home.as_deref())
         })
         .await
@@ -479,7 +507,7 @@ impl Chromium {
             let _ = state.compute.detection().await;
         }
         let exe = self.check(state, ws).await.map_err(Unavailable::error)?;
-        let browser = Browser::launch(&exe).await?;
+        let browser = Browser::launch(&exe, self.profile_root_later()).await?;
         *lock(&self.browser) = Some(Arc::clone(&browser));
         Ok(browser)
     }
@@ -525,48 +553,143 @@ impl Chromium {
         }
     }
 
-    /// Kill the browser's process group now (daemon shutdown). Sync, never
-    /// blocks long.
-    pub(crate) fn shutdown(&self) {
-        let browser = lock(&self.browser).take();
-        if let Some(b) = browser {
-            b.kill();
-            // The exit watcher removes the profile too, if the runtime lives
-            // long enough; this covers a daemon that exits right away. A
-            // dying renderer may still write for a moment: retry briefly
-            // (≤ 100 ms in all).
-            for _ in 0..5 {
-                match std::fs::remove_dir_all(&b.profile) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
+    /// Kill the browser's process tree now (daemon shutdown, the engine
+    /// dropped). The kill is a signal, never a wait; the profile's removal,
+    /// which sleeps between retries, runs on a thread of its own, whose
+    /// handle is returned so a daemon about to exit can join it off the
+    /// reactor. Callable from async code: nothing here sleeps.
+    pub(crate) fn shutdown(&self) -> Option<std::thread::JoinHandle<()>> {
+        let b = lock(&self.browser).take()?;
+        b.kill();
+        // The exit watcher removes the profile too, if the runtime lives
+        // long enough; this covers a daemon that exits right away. A dying
+        // renderer may still write for a moment: retry briefly (≤ 100 ms in
+        // all; Windows ≤ 1 s, see `PROFILE_RM_TRIES`). A profile this misses
+        // is swept at the next start ([`sweep_stale_profiles_at_start`]).
+        let profile = b.profile.clone();
+        std::thread::Builder::new()
+            .name("browser-profile-rm".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                remove_profile(&profile, if cfg!(windows) { PROFILE_RM_TRIES } else { 5 });
+            })
+            .ok()
+    }
+}
+
+/// Where profiles go: `own` (a test's folder, made here) or the
+/// process-wide runtime dir. Blocking: it creates the folder.
+fn profile_root(own: Option<&Path>) -> PathBuf {
+    match own {
+        Some(dir) => {
+            let _ = std::fs::create_dir_all(dir);
+            dir.to_path_buf()
+        }
+        None => chimaera_core::runtime_dir(),
+    }
+}
+
+/// Profiles at most one start sweep reads entries for.
+const PROFILE_SWEEP_MAX_ENTRIES: usize = 4096;
+
+impl Chromium {
+    /// Remove the `browser-*` profiles earlier daemons left where this
+    /// engine puts its own: Windows refuses to delete a file a dying browser
+    /// still holds, so a daemon that exits inside its removal retries (or
+    /// crashes) leaves its profile behind, and no OS scrubs that folder there
+    /// (Unix runtime dirs are node-local tmp the OS or the night scrub
+    /// clears, so Unix does nothing). Awaited at daemon start, before
+    /// anything can launch this daemon's browser; a profile another daemon's
+    /// live browser uses is left alone (see [`sweep_stale_profiles`]).
+    pub(crate) async fn sweep_stale_profiles_at_start(&self) {
+        if !cfg!(windows) {
+            return;
+        }
+        let root = self.profile_root_later();
+        let swept = tokio::task::spawn_blocking(move || sweep_stale_profiles(&root())).await;
+        match swept {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "agent browser: removed stale browser profiles"),
+            Err(error) => tracing::warn!(%error, "agent browser: the profile sweep failed"),
+        }
+    }
+}
+
+/// Remove every profile folder [`make_profile`] names under `root` that no
+/// running browser holds; returns how many went. A live Chrome or Edge on
+/// Windows keeps the profile's `lockfile` open without delete sharing, so a
+/// profile whose lockfile can't be removed is in use and stays whole.
+fn sweep_stale_profiles(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.take(PROFILE_SWEEP_MAX_ENTRIES).flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_profile_name) {
+            continue;
+        }
+        // `file_type` doesn't follow a link: a link named like a profile
+        // is not ours to follow.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        match std::fs::remove_file(dir.join("lockfile")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                tracing::debug!(%error, path = %dir.display(), "stale browser profile left in place");
             }
         }
     }
+    removed
+}
+
+/// `browser-` and 16 lower-case hex digits: the names [`make_profile`] makes.
+fn is_profile_name(name: &str) -> bool {
+    name.strip_prefix("browser-").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 // --- discovery -------------------------------------------------------------------
 
 /// The browser to launch: `setting` (`browser.path`), else PATH, else (macOS)
-/// an app bundle. Errors are model-facing and name the fix.
+/// an app bundle, else (Windows) a Chrome or Edge install. Errors are
+/// model-facing and name the fix.
 fn find_browser(
     setting: Option<&str>,
     path_var: &std::ffi::OsStr,
     home: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if let Some(raw) = setting {
-        let expanded = match (raw.strip_prefix("~/"), home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            _ => PathBuf::from(raw),
+        #[cfg(unix)]
+        let candidate = {
+            let expanded = match (raw.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => PathBuf::from(raw),
+            };
+            if !raw.contains('/') {
+                std::env::split_paths(path_var)
+                    .map(|d| d.join(raw))
+                    .find(|p| chimaera_core::paths::is_executable(p))
+            } else {
+                resolve_app_bundle(&expanded).filter(|p| chimaera_core::paths::is_executable(p))
+            }
         };
-        let candidate = if !raw.contains('/') {
-            std::env::split_paths(path_var)
-                .map(|d| d.join(raw))
-                .find(|p| chimaera_core::paths::is_executable(p))
-        } else {
-            resolve_app_bundle(&expanded).filter(|p| chimaera_core::paths::is_executable(p))
+        // A bare name is looked up on PATH, a path checked as given; both
+        // with PATHEXT, so `msedge` finds `msedge.exe`.
+        #[cfg(windows)]
+        let candidate = {
+            let expanded = chimaera_core::paths::expand_tilde_with(raw, home);
+            chimaera_core::paths::find_on_path(&expanded.to_string_lossy(), Some(path_var))
         };
         return candidate.ok_or_else(|| {
             format!(
@@ -598,9 +721,23 @@ fn find_browser(
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(p) = win_install_candidates(&win_install_roots())
+        .into_iter()
+        .find(|p| chimaera_core::paths::is_executable(p))
+    {
+        return Ok(p);
+    }
     let host = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "this host".to_string());
+    #[cfg(windows)]
+    return Err(format!(
+        "No Chrome, Edge or Chromium on {host}: looked for {} on PATH and in their install \
+         folders under Program Files and %LOCALAPPDATA%.",
+        PATH_NAMES.join(", "),
+    ));
+    #[cfg(unix)]
     Err(format!(
         "No Chrome or Chromium on {host}: looked for {} on PATH{}.",
         PATH_NAMES.join(", "),
@@ -612,7 +749,39 @@ fn find_browser(
     ))
 }
 
+/// Program Files (both views on a 64-bit system) and `%LOCALAPPDATA%`, the
+/// roots Chrome, Chromium and Edge install under.
+#[cfg(windows)]
+fn win_install_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in [
+        "ProgramFiles",
+        "ProgramW6432",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(dir);
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+    roots
+}
+
+/// Every install path under `roots`, browser by browser: a Chrome anywhere
+/// before an Edge anywhere.
+#[cfg(windows)]
+fn win_install_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
+    WIN_INSTALLS
+        .iter()
+        .flat_map(|rel| roots.iter().map(move |root| root.join(rel)))
+        .collect()
+}
+
 /// A `.app` bundle path → its main executable; anything else unchanged.
+#[cfg(unix)]
 fn resolve_app_bundle(p: &Path) -> Option<PathBuf> {
     if p.extension().is_some_and(|e| e == "app") && p.is_dir() {
         let macos = p.join("Contents/MacOS");
@@ -674,8 +843,10 @@ fn network_fs_name(magic: u64) -> Option<&'static str> {
 
 struct Browser {
     conn: Arc<Conn>,
-    /// The browser's pid, which is also its process group.
-    pgid: i32,
+    /// The browser's pid (on Unix also its process group).
+    pid: u32,
+    /// The browser and every process it started.
+    tree: Option<Arc<ProcessTree>>,
     profile: PathBuf,
     /// False once the process exited or the pipe closed.
     alive: Arc<AtomicBool>,
@@ -690,8 +861,13 @@ struct Browser {
 }
 
 impl Browser {
-    async fn launch(exe: &Path) -> Result<Arc<Browser>, BrowserError> {
-        let profile = tokio::task::spawn_blocking(make_profile)
+    /// Launch `exe` with a fresh profile under the folder `root` resolves
+    /// (off the reactor: resolving creates it).
+    async fn launch(
+        exe: &Path,
+        root: impl FnOnce() -> PathBuf + Send + 'static,
+    ) -> Result<Arc<Browser>, BrowserError> {
+        let profile = tokio::task::spawn_blocking(move || make_profile(&root()))
             .await
             .map_err(|e| BrowserError::Engine(format!("profile setup failed: {e}")))?
             .map_err(BrowserError::Engine)?;
@@ -699,56 +875,65 @@ impl Browser {
             Ok(b) => Ok(b),
             Err(e) => {
                 let p = profile.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(p)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    remove_profile(&p, if cfg!(windows) { PROFILE_RM_TRIES } else { 1 })
+                })
+                .await;
                 Err(e)
             }
         }
     }
 
     async fn spawn(exe: &Path, profile: &Path) -> Result<Arc<Browser>, BrowserError> {
-        let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(launch_args(profile))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let (mut child, reader, writer) = start_with_pipe(cmd, exe)?;
-        let pgid = child.id().map(|p| p as i32).unwrap_or(0);
+        // Off the reactor: process creation can stall (Windows Defender scans
+        // the image at `CreateProcessW`). A launch abandoned meanwhile drops
+        // `Started`, which ends the browser (kill on drop, or the job).
+        let Started {
+            mut child,
+            tree,
+            reader,
+            writer,
+        } = {
+            let exe = exe.to_path_buf();
+            let args = launch_args(profile);
+            tokio::task::spawn_blocking(move || start_with_pipe(&exe, args))
+                .await
+                .map_err(|e| BrowserError::Engine(format!("browser start failed: {e}")))??
+        };
+        let pid = child.id().unwrap_or(0);
+        let tree = tree.map(Arc::new);
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let (exited_tx, exited) = watch::channel(false);
 
         let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
         if let Some(mut err) = child.stderr.take() {
             let tail = Arc::clone(&stderr);
+            let mut exited = exited.clone();
             tokio::spawn(async move {
+                // Ends at EOF, or a moment after the browser exits (its last
+                // words read): another process that inherited the write end
+                // (Windows, see `windows`) would otherwise keep the pipe, and
+                // this task, open for good.
+                let after_exit = async {
+                    let _ = exited.wait_for(|e| *e).await;
+                    tokio::time::sleep(STDERR_AFTER_EXIT).await;
+                };
+                tokio::pin!(after_exit);
                 let mut chunk = [0u8; 4096];
-                while let Ok(n) = err.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
+                loop {
+                    let n = tokio::select! {
+                        read = err.read(&mut chunk) => match read {
+                            Ok(n) if n > 0 => n,
+                            _ => break,
+                        },
+                        () = &mut after_exit => break,
+                    };
                     let mut t = lock(&tail);
                     t.extend(&chunk[..n]);
                     let over = t.len().saturating_sub(STDERR_TAIL);
                     t.drain(..over);
                 }
-            });
-        }
-
-        let alive = Arc::new(AtomicBool::new(true));
-        let (exited_tx, exited) = watch::channel(false);
-        {
-            let alive = Arc::clone(&alive);
-            let profile = profile.to_path_buf();
-            tokio::spawn(async move {
-                let status = child.wait().await;
-                alive.store(false, Ordering::Release);
-                // Renderers left behind by a crashed browser. The group id
-                // can't be reused while any member lives, so this reaches
-                // only leftovers (or nothing).
-                if pgid > 0 {
-                    kill_group(pgid);
-                }
-                let _ = exited_tx.send(true);
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(profile)).await;
-                tracing::info!(?status, "agent browser: headless browser exited");
             });
         }
 
@@ -780,10 +965,51 @@ impl Browser {
             )
         };
         let _ = router.conn.set(Arc::downgrade(&conn));
+        {
+            let alive = Arc::clone(&alive);
+            let profile = profile.to_path_buf();
+            let tree = tree.clone();
+            let conn = Arc::downgrade(&conn);
+            tokio::spawn(async move {
+                let status = child.wait().await;
+                alive.store(false, Ordering::Release);
+                // The exit, not the pipe's EOF, ends the connection: a
+                // process that inherited the browser's pipe ends (Windows,
+                // see `windows`) keeps the pipe open after the browser is
+                // gone, and the reader, the writer and the `Conn` with them.
+                if let Some(conn) = conn.upgrade() {
+                    conn.shutdown("the browser exited".to_string());
+                }
+                // Renderers left behind by a crashed browser. The group id
+                // can't be reused while any member lives, and a job holds
+                // only what started in it, so this reaches only leftovers
+                // (or nothing).
+                if let Some(tree) = &tree {
+                    tree.kill();
+                }
+                let _ = exited_tx.send(true);
+                tracing::info!(?status, "agent browser: headless browser exited");
+                if cfg!(windows) {
+                    // A thread of its own: it may wait out a slow teardown
+                    // (`PROFILE_RM_PATIENCE`), too long to hold a blocking-pool
+                    // thread for; nothing waits on it.
+                    let spawned = std::thread::Builder::new()
+                        .name("browser-profile-rm".into())
+                        .stack_size(64 * 1024)
+                        .spawn(move || remove_profile_patiently(&profile, PROFILE_RM_PATIENCE));
+                    if let Err(error) = spawned {
+                        tracing::warn!(%error, "agent browser: couldn't start the profile removal");
+                    }
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || remove_profile(&profile, 1)).await;
+                }
+            });
+        }
         tokio::spawn(popup_task(Arc::downgrade(&router), popups_rx));
         let browser = Arc::new(Browser {
             conn,
-            pgid,
+            pid,
+            tree,
             profile: profile.to_path_buf(),
             alive,
             exited,
@@ -851,7 +1077,7 @@ impl Browser {
                 .collect();
             *lock(&browser.initial) = ids;
         }
-        tracing::info!(exe = %exe.display(), pgid, "agent browser: headless browser started");
+        tracing::info!(exe = %exe.display(), pid = browser.pid, "agent browser: headless browser started");
         Ok(browser)
     }
 
@@ -864,15 +1090,15 @@ impl Browser {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// SIGKILL the whole group, now.
+    /// Kill the whole tree, now (SIGKILL to the group; the job terminated).
     fn kill(&self) {
-        if self.pgid > 0 && !*self.exited.borrow() {
-            kill_group(self.pgid);
+        if let Some(tree) = self.tree.as_ref().filter(|_| !*self.exited.borrow()) {
+            tree.kill();
         }
         self.alive.store(false, Ordering::Release);
     }
 
-    /// Ask the browser to quit, then kill the group if it hasn't.
+    /// Ask the browser to quit, then kill the tree if it hasn't.
     async fn close(&self) {
         let _ = self
             .conn
@@ -1072,24 +1298,46 @@ fn launch_args(profile: &Path) -> Vec<String> {
 type PipeIn = tokio::net::unix::pipe::Receiver;
 #[cfg(unix)]
 type PipeOut = tokio::net::unix::pipe::Sender;
-// Never constructed: `start_with_pipe` refuses on Windows.
-#[cfg(not(unix))]
-type PipeIn = tokio::io::Empty;
-#[cfg(not(unix))]
-type PipeOut = tokio::io::Sink;
+#[cfg(unix)]
+type Child = tokio::process::Child;
+#[cfg(windows)]
+use windows::{Child, PipeIn, PipeOut};
+
+/// The started browser, its tree, and our ends of the DevTools pipe.
+struct Started {
+    child: Child,
+    /// `None` only when Unix can't name the group (no pid).
+    tree: Option<ProcessTree>,
+    reader: PipeIn,
+    writer: PipeOut,
+}
+
+/// What a failed launch tells the model: a pipe that couldn't be made, or
+/// an executable that didn't start (`what` = `"spawn"`).
+fn start_error(exe: &Path, what: &str, e: std::io::Error) -> BrowserError {
+    if what == "spawn" {
+        return BrowserError::Engine(format!(
+            "Couldn't start {} ({e}). Check that browser.path points at a working Chrome or \
+             Chromium executable.",
+            exe.display()
+        ));
+    }
+    BrowserError::Engine(format!(
+        "Couldn't start the headless browser ({what}: {e})."
+    ))
+}
 
 /// Start the browser in a process group of its own with the DevTools pipe
 /// on its fds 3 and 4, and our ends of that pipe.
 #[cfg(unix)]
-fn start_with_pipe(
-    mut cmd: tokio::process::Command,
-    exe: &Path,
-) -> Result<(tokio::process::Child, PipeIn, PipeOut), BrowserError> {
-    let io = |what: &str, e: std::io::Error| {
-        BrowserError::Engine(format!(
-            "Couldn't start the headless browser ({what}: {e})."
-        ))
-    };
+fn start_with_pipe(exe: &Path, args: Vec<String>) -> Result<Started, BrowserError> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let io = |what: &str, e: std::io::Error| start_error(exe, what, e);
     // fd 3 in the child reads what we write; fd 4 in the child writes
     // what we read.
     let (child_in, our_out) = cloexec_pipe().map_err(|e| io("pipe", e))?;
@@ -1110,48 +1358,89 @@ fn start_with_pipe(
             Ok(())
         });
     }
-    let child = cmd.spawn().map_err(|e| {
-        BrowserError::Engine(format!(
-            "Couldn't start {} ({e}). Check that browser.path points at a working Chrome or \
-             Chromium executable.",
-            exe.display()
-        ))
-    })?;
+    let child = cmd.spawn().map_err(|e| io("spawn", e))?;
     drop(child_in);
     drop(child_out);
     let reader = PipeIn::from_owned_fd(our_in).map_err(|e| io("pipe", e))?;
     let writer = PipeOut::from_owned_fd(our_out).map_err(|e| io("pipe", e))?;
-    Ok((child, reader, writer))
+    // The group is the child's pid (`process_group(0)`).
+    let tree = child.id().and_then(|pid| ProcessTree::adopt(pid).ok());
+    Ok(Started {
+        child,
+        tree,
+        reader,
+        writer,
+    })
 }
 
-/// Chromium on Windows takes the DevTools pipe as inherited handles
-/// (`--remote-debugging-io-pipes`), not fds 3 and 4, and that isn't built;
-/// [`Chromium::check`] refuses before a launch gets here.
-#[cfg(not(unix))]
-fn start_with_pipe(
-    _cmd: tokio::process::Command,
-    _exe: &Path,
-) -> Result<(tokio::process::Child, PipeIn, PipeOut), BrowserError> {
-    Err(BrowserError::NoEngine(NOT_ON_WINDOWS.to_string()))
+/// Start the browser in a kill-on-close job with the DevTools pipe on two
+/// inherited handles, and our ends of that pipe ([`windows`]).
+#[cfg(windows)]
+fn start_with_pipe(exe: &Path, args: Vec<String>) -> Result<Started, BrowserError> {
+    let s = windows::start(exe, &args).map_err(|(what, e)| start_error(exe, what, e))?;
+    Ok(Started {
+        child: s.child,
+        tree: Some(s.tree),
+        reader: s.reader,
+        writer: s.writer,
+    })
 }
 
-/// SIGKILL process group `pgid`: the browser and whatever it left behind.
-fn kill_group(pgid: i32) {
-    #[cfg(unix)]
-    let _ = nix::sys::signal::killpg(
-        nix::unistd::Pid::from_raw(pgid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-    // No browser starts on Windows (`start_with_pipe`).
-    #[cfg(not(unix))]
-    let _ = pgid;
+/// Profile removals on Windows, which refuses to delete a file a process
+/// still has open, where a caller waits for the result (a failed launch,
+/// the daemon's exit): up to 1 s, 20 ms apart. The exit watcher's removal
+/// keeps going far longer ([`PROFILE_RM_PATIENCE`]); what both miss goes at
+/// the next start's sweep.
+const PROFILE_RM_TRIES: u32 = 50;
+
+/// How long the removal after a browser's exit keeps trying on Windows. The
+/// job's process count and the exit code drop the moment a process is
+/// terminated, but Windows closes its files only once it has torn the
+/// process down, which took up to a minute on a loaded host (renderers and
+/// the GPU process last); a delete fails until then.
+const PROFILE_RM_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Remove a profile dir, retrying with backoff (20 ms doubling to 2 s)
+/// while something still holds a file in it, for `budget` at most. Blocks:
+/// run it on a thread of its own.
+fn remove_profile_patiently(dir: &Path, budget: Duration) {
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(20);
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                if start.elapsed() + pause > budget {
+                    tracing::info!(
+                        error = %e,
+                        path = %dir.display(),
+                        "agent browser: profile left for the next start's sweep"
+                    );
+                    return;
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_secs(2));
+            }
+            _ => return,
+        }
+    }
 }
 
-/// A fresh 0700 profile dir under the node-local runtime dir.
-fn make_profile() -> Result<PathBuf, String> {
+/// Remove a profile dir, `tries` times at most, 20 ms apart.
+fn remove_profile(dir: &Path, tries: u32) {
+    for i in 0..tries {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && i + 1 < tries => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => return,
+        }
+    }
+}
+
+/// A fresh 0700 profile dir under `base` (the node-local runtime dir).
+fn make_profile(base: &Path) -> Result<PathBuf, String> {
     use std::hash::{BuildHasher, Hasher};
-    let base = chimaera_core::runtime_dir();
-    profile_fs_ok(&base)?;
+    profile_fs_ok(base)?;
     for _ in 0..8 {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(
@@ -3157,7 +3446,9 @@ fn http_target(url: &str) -> Option<(String, u16)> {
 }
 
 // A real browser, launched the POSIX way (see `start_with_pipe`).
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod live_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
