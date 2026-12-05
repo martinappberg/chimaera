@@ -42,7 +42,7 @@ One line each; the full ownership per file is in the
 | `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` | The platform notifier. |
+| `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `menu.rs` · `tray.rs` | The menu bar; the tray status item. |

@@ -19,6 +19,13 @@
 //! the instant a turn ends, never flashes a notification, and a turn-end the
 //! agent immediately follows with "waiting on you" arrives as one notice.
 //!
+//! **Interim is quiet.** A turn that ends while its background work (tasks,
+//! subagents) still runs is posted once, `quiet`, as "Still working"; the
+//! notice stays pending and becomes the real "Finished" (with its sound) when
+//! the work is done and the agent has not moved on. A turn that ends having
+//! raised open items (`open_items`) is "Waiting for you", background work or
+//! not: a decision waits on the user either way.
+//!
 //! Bounded by construction: a small ring of recent notices ([`RING_CAP`]),
 //! replayed to a reconnecting consumer only while fresh ([`REPLAY_MAX_AGE`]);
 //! a fresh consumer (new boot, first poll) starts at the head, so opening
@@ -48,6 +55,14 @@ const RING_CAP: usize = 64;
 /// laptop sleep, a burst of hour-old alerts is noise; the in-app marks and
 /// the badge already carry what is still true.
 const REPLAY_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// How often a held "done" re-checks whether its background work ended.
+const INTERIM_RECHECK: Duration = Duration::from_secs(1);
+/// How long a held "done" waits for its background work. A dev server or a
+/// watcher never ends on its own; past this the quiet interim was the turn
+/// end's only notice, and a loud "Finished" hours later would be stale news.
+const INTERIM_HOLD_MAX: Duration = Duration::from_secs(15 * 60);
+/// The phrase a quiet interim turn end leads with.
+const INTERIM_PHRASE: &str = "Still working";
 /// Pause after a change wake before re-diffing (see [`run`]).
 const WAKE_THROTTLE: Duration = Duration::from_millis(150);
 /// Longest a `GET /notices` long-poll may hold the request open.
@@ -140,6 +155,9 @@ pub(crate) struct Notice {
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) body: String,
+    /// Post without sound: an interim turn end (background work still
+    /// running), news but not the end of it.
+    pub(crate) quiet: bool,
     pub(crate) at_ms: u64,
     created: Instant,
 }
@@ -159,6 +177,7 @@ impl Notice {
             title: "Bash".into(),
             subtitle: "rm -rf build".into(),
             body: "Allow once / always / deny".into(),
+            quiet: false,
             at_ms: 1_700_000_000_000,
             created: Instant::now(),
         }
@@ -186,6 +205,7 @@ impl Notice {
             "title": self.title,
             "subtitle": self.subtitle,
             "body": self.body,
+            "quiet": self.quiet,
             "at_ms": self.at_ms,
             "age_ms": now.saturating_duration_since(self.created).as_millis() as u64,
         })
@@ -347,6 +367,7 @@ fn emit_edge(
     session_id: &str,
     kind: NoticeKind,
     note: Option<NoticeNote>,
+    quiet: bool,
 ) -> Option<Arc<Notice>> {
     let subject = describe(state, session_id)?;
     // The Mastermind is the observer, not the observed (its dock owns its
@@ -354,7 +375,7 @@ fn emit_edge(
     if subject.mastermind {
         return None;
     }
-    let phrase = kind.phrase();
+    let phrase = if quiet { INTERIM_PHRASE } else { kind.phrase() };
     let subtitle = match &subject.workspace {
         Some(ws) => format!("{phrase} · {ws}"),
         None => phrase.to_string(),
@@ -371,6 +392,7 @@ fn emit_edge(
         name: subject.name,
         subtitle,
         body,
+        quiet,
         at_ms: crate::session_view::now_ms(),
         created: Instant::now(),
     }))
@@ -426,6 +448,7 @@ pub(crate) fn push_agent_notice(
         title,
         subtitle,
         body: message,
+        quiet: false,
         at_ms: crate::session_view::now_ms(),
         created: Instant::now(),
     });
@@ -468,6 +491,7 @@ pub(crate) fn push_wake_notice(state: &AppState, req: &crate::comms::WakeRequest
         name: subject.name,
         subtitle,
         body: crate::agent_state::notice_line(&req.text),
+        quiet: false,
         at_ms: crate::session_view::now_ms(),
         created: Instant::now(),
     });
@@ -524,6 +548,61 @@ fn still_true(kind: NoticeKind, state: AgentState) -> bool {
 struct Pending {
     kind: NoticeKind,
     due: Instant,
+    /// When a "done" was first found interim (posted quietly, or held
+    /// quietly), waiting for its background work to end before it is
+    /// posted for real. `None` until then.
+    interim_since: Option<Instant>,
+}
+
+impl Pending {
+    fn new(kind: NoticeKind, due: Instant) -> Self {
+        Pending {
+            kind,
+            due,
+            interim_since: None,
+        }
+    }
+}
+
+/// What a due "done" becomes, given what the session is doing now.
+#[derive(Debug, PartialEq, Eq)]
+enum DoneShape {
+    /// Background work (tasks, subagents) is still running: the turn ended
+    /// but the work did not. Posted quietly, kept pending for the real end.
+    Interim,
+    /// The turn raised or changed open items: decisions wait on the user.
+    /// Carries the first such question, the notice's body.
+    Decisions(String),
+    Done,
+}
+
+/// Decide a due "done". `settled_ms` is when this session's last turn end
+/// was settled (or the watcher first saw it): only open items raised or
+/// reworded since then count — one left standing from an hour ago was
+/// news at its own turn end, and must not turn every later turn end into
+/// "Waiting for you" (the dashboard and the chat still show it). Not a
+/// watched turn start: a new chat can read Running before its first turn,
+/// so its first turn has no Running edge to time. Unknown = none count.
+/// A fresh decision outranks background work: the user is needed now,
+/// whatever else is still running. A turn end that never reaches this
+/// (it errored, or the agent resumed inside the settle) leaves `settled`
+/// where it was, so what it raised is still news at the next clean turn
+/// end: it was never announced.
+fn done_shape(
+    background: bool,
+    open_items: &[chimaera_agent::model::OpenItem],
+    settled_ms: Option<u64>,
+) -> DoneShape {
+    let fresh = settled_ms.and_then(|since| {
+        open_items
+            .iter()
+            .find(|item| item.raised_ms.max(item.updated_ms) >= since)
+    });
+    match fresh {
+        Some(item) => DoneShape::Decisions(crate::agent_state::notice_line(&item.question)),
+        None if background => DoneShape::Interim,
+        None => DoneShape::Done,
+    }
 }
 
 /// The edge detector. Runs for the daemon's lifetime; wakes on every change
@@ -532,14 +611,15 @@ struct Pending {
 pub(crate) async fn run(state: Arc<AppState>) {
     let mut seen: HashMap<String, AgentState> = HashMap::new();
     let mut pending: HashMap<String, Pending> = HashMap::new();
+    let mut settled: HashMap<String, u64> = HashMap::new();
     loop {
         let wake = state.changes.notified();
         tokio::pin!(wake);
         // Register before reading state (Notify only wakes registered
         // waiters); the first poll is what registers `ChangeBus::notified`.
         let woke = futures::poll!(wake.as_mut()).is_ready();
-        observe(&state, &mut seen, &mut pending);
-        if fire_due(&state, &mut pending) {
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        if fire_due(&state, &mut pending, &mut settled) {
             state.changes.notify_waiters();
         }
         let next = pending
@@ -567,6 +647,7 @@ fn observe(
     state: &AppState,
     seen: &mut HashMap<String, AgentState>,
     pending: &mut HashMap<String, Pending>,
+    settled: &mut HashMap<String, u64>,
 ) {
     let mut agents = crate::lock(&state.agents);
     let now = Instant::now();
@@ -577,6 +658,7 @@ fn observe(
         // the state it was restored into.
         let Some(prev) = seen.get_mut(id) else {
             seen.insert(id.clone(), record.state);
+            settled.insert(id.clone(), crate::session_view::now_ms());
             continue;
         };
         // So is a correction of a stale reading (a resumed idle chat that
@@ -602,13 +684,7 @@ fn observe(
         }
         match classify(prev, record.state) {
             Edge::Notice(kind) => {
-                pending.insert(
-                    id.clone(),
-                    Pending {
-                        kind,
-                        due: now + SETTLE,
-                    },
-                );
+                pending.insert(id.clone(), Pending::new(kind, now + SETTLE));
             }
             Edge::Upgrade => {
                 if let Some(p) = pending.get_mut(id) {
@@ -626,6 +702,7 @@ fn observe(
     if seen.len() != agents.len() {
         seen.retain(|id, _| agents.contains_key(id));
         pending.retain(|id, _| agents.contains_key(id));
+        settled.retain(|id, _| agents.contains_key(id));
         drop(agents);
         // A gone session's rate-limit history goes with it.
         let mut inner = crate::lock(&state.notices.inner);
@@ -634,18 +711,26 @@ fn observe(
 }
 
 /// Emit every pending notice whose settle has elapsed and whose edge still
-/// holds. Returns whether anything was emitted.
-fn fire_due(state: &AppState, pending: &mut HashMap<String, Pending>) -> bool {
+/// holds. A "done" whose background work still runs is posted quietly once
+/// and re-armed; it fires for real when the work ends and the agent has not
+/// moved on (a resumed agent's Running edge cancels it). Returns whether
+/// anything was emitted.
+fn fire_due(
+    state: &AppState,
+    pending: &mut HashMap<String, Pending>,
+    settled: &mut HashMap<String, u64>,
+) -> bool {
     let now = Instant::now();
-    let due: Vec<(String, NoticeKind)> = pending
+    let due: Vec<(String, NoticeKind, Option<Instant>)> = pending
         .iter()
         .filter(|(_, p)| p.due <= now)
-        .map(|(id, p)| (id.clone(), p.kind))
+        .map(|(id, p)| (id.clone(), p.kind, p.interim_since))
         .collect();
     let mut emitted = false;
-    for (id, kind) in due {
+    for (id, kind, interim_since) in due {
         pending.remove(&id);
-        // Validate + consume the note under one agents lock, then describe
+        let chat = state.chat.get(&id).filter(|info| info.alive);
+        // Validate + read the note under one agents lock, then describe
         // (which takes its own locks) after dropping it.
         let resolved = {
             let mut agents = crate::lock(&state.agents);
@@ -655,32 +740,79 @@ fn fire_due(state: &AppState, pending: &mut HashMap<String, Pending>) -> bool {
             if !still_true(kind, record.state) {
                 continue;
             }
-            // "Done" isn't done while subagents are still on the wire (the
-            // hooks tier's straggler case) — the same hold the unread marks
-            // apply.
-            if kind == NoticeKind::Done && !record.subagents.is_empty() {
-                continue;
-            }
-            let note = record.notice_note.take();
+            let shape = if kind == NoticeKind::Done {
+                // Hook-tier subagents still on the wire (the TUI's straggler
+                // case) count as background work, like a chat's tasks.
+                let background = !record.subagents.is_empty()
+                    || chat.as_ref().is_some_and(|c| c.background_running > 0);
+                let items = chat.as_ref().map_or(&[][..], |c| &c.open_items[..]);
+                let shape = done_shape(background, items, settled.get(&id).copied());
+                // The turn end is settled now, posted or not: what it
+                // raised is no longer news for a later one.
+                if shape != DoneShape::Interim {
+                    settled.insert(id.clone(), crate::session_view::now_ms());
+                }
+                shape
+            } else {
+                DoneShape::Done
+            };
+            // An interim keeps the note for the real notice to come; the
+            // note is cleared anyway if the agent goes back to work.
+            let note = if shape == DoneShape::Interim {
+                record.notice_note.clone()
+            } else {
+                record.notice_note.take()
+            };
             let kind = match (&note, kind) {
                 (Some(n), NoticeKind::Permission) if n.question => NoticeKind::Question,
                 _ => kind,
             };
-            (kind, note)
+            (kind, note, shape)
         };
-        let (kind, note) = resolved;
-        if !kind_enabled(state, kind) {
+        let (kind, note, shape) = resolved;
+        // Between `/loop` ticks (the agent scheduled itself to resume) a
+        // turn end is not posted at all, interim or not: the loop's last
+        // tick ends with nothing scheduled, and that one is the notice.
+        if kind == NoticeKind::Done && chat.as_ref().is_some_and(|c| c.next_wake.is_some()) {
             continue;
         }
-        // Nor while the agent has scheduled itself to resume (a `/loop`
-        // between ticks): the turn ended, the work did not. The loop's last
-        // tick ends with nothing scheduled, and that one is the notice.
-        if kind == NoticeKind::Done
-            && state
-                .chat
-                .get(&id)
-                .is_some_and(|info| info.alive && info.next_wake.is_some())
-        {
+        if shape == DoneShape::Interim {
+            // Held too long (a server, a watcher): the quiet notice was it.
+            if interim_since.is_some_and(|since| now.duration_since(since) >= INTERIM_HOLD_MAX) {
+                continue;
+            }
+            pending.insert(
+                id.clone(),
+                Pending {
+                    kind,
+                    due: now + INTERIM_RECHECK,
+                    interim_since: Some(interim_since.unwrap_or(now)),
+                },
+            );
+            if interim_since.is_some()
+                || !kind_enabled(state, kind)
+                || state
+                    .notices
+                    .agent_sent_within(&id, AGENT_NOTICE_SUPERSEDES)
+            {
+                continue;
+            }
+            emitted |= emit_edge(state, &id, kind, note, true).is_some();
+            continue;
+        }
+        let (kind, note) = match shape {
+            // "Waiting for you" when that group is on; else still the
+            // plain turn end the user asked to hear about.
+            DoneShape::Decisions(question) if kind_enabled(state, NoticeKind::Input) => (
+                NoticeKind::Input,
+                Some(NoticeNote {
+                    text: question,
+                    question: false,
+                }),
+            ),
+            _ => (kind, note),
+        };
+        if !kind_enabled(state, kind) {
             continue;
         }
         if matches!(kind, NoticeKind::Done | NoticeKind::Input)
@@ -690,7 +822,7 @@ fn fire_due(state: &AppState, pending: &mut HashMap<String, Pending>) -> bool {
         {
             continue;
         }
-        emitted |= emit_edge(state, &id, kind, note).is_some();
+        emitted |= emit_edge(state, &id, kind, note, false).is_some();
     }
     emitted
 }
@@ -913,15 +1045,15 @@ mod tests {
         );
         record.state = AgentState::Running;
         crate::lock(&state.agents).insert("s-resumed".into(), record);
-        let (mut seen, mut pending) = (HashMap::new(), HashMap::new());
-        observe(&state, &mut seen, &mut pending);
+        let (mut seen, mut pending, mut settled) = (HashMap::new(), HashMap::new(), HashMap::new());
+        observe(&state, &mut seen, &mut pending, &mut settled);
         {
             let mut agents = crate::lock(&state.agents);
             let record = agents.get_mut("s-resumed").unwrap();
             record.state = AgentState::Finished;
             record.state_corrected = Some(AgentState::Finished);
         }
-        observe(&state, &mut seen, &mut pending);
+        observe(&state, &mut seen, &mut pending, &mut settled);
         assert!(pending.is_empty(), "a correction is not a turn end");
         assert_eq!(seen["s-resumed"], AgentState::Finished);
         assert!(crate::lock(&state.agents)["s-resumed"]
@@ -932,12 +1064,12 @@ mod tests {
             .get_mut("s-resumed")
             .unwrap()
             .state = AgentState::Running;
-        observe(&state, &mut seen, &mut pending);
+        observe(&state, &mut seen, &mut pending, &mut settled);
         crate::lock(&state.agents)
             .get_mut("s-resumed")
             .unwrap()
             .state = AgentState::Finished;
-        observe(&state, &mut seen, &mut pending);
+        observe(&state, &mut seen, &mut pending, &mut settled);
         assert_eq!(pending["s-resumed"].kind, NoticeKind::Done);
         // A correction the record has since moved past is no baseline: the
         // process failed right after its Init, and that is news.
@@ -945,20 +1077,194 @@ mod tests {
             .get_mut("s-resumed")
             .unwrap()
             .state = AgentState::Running;
-        observe(&state, &mut seen, &mut pending);
+        observe(&state, &mut seen, &mut pending, &mut settled);
         {
             let mut agents = crate::lock(&state.agents);
             let record = agents.get_mut("s-resumed").unwrap();
             record.state = AgentState::Errored;
             record.state_corrected = Some(AgentState::Finished);
         }
-        observe(&state, &mut seen, &mut pending);
+        observe(&state, &mut seen, &mut pending, &mut settled);
         assert_eq!(pending["s-resumed"].kind, NoticeKind::Error);
         assert!(crate::lock(&state.agents)["s-resumed"]
             .state_corrected
             .is_none());
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn test_state(what: &str) -> (AppState, std::path::PathBuf) {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-notices-{what}-{}",
+            chimaera_core::generate_token()
+        ));
+        let state = AppState::new(
+            "test-token".into(),
+            "test-host".into(),
+            std::process::id(),
+            0,
+            dir.join("data"),
+            dir.join("config"),
+        );
+        (state, dir)
+    }
+
+    fn set_state(state: &AppState, id: &str, to: AgentState) {
+        crate::lock(&state.agents).get_mut(id).unwrap().state = to;
+    }
+
+    fn subagent() -> crate::agent_state::SubagentInfo {
+        crate::agent_state::SubagentInfo {
+            id: "a1".into(),
+            label: "Explore".into(),
+            started_at: 0,
+        }
+    }
+
+    /// Fire everything pending now, as if the settle had elapsed.
+    fn fire_now(
+        state: &AppState,
+        pending: &mut HashMap<String, Pending>,
+        settled: &mut HashMap<String, u64>,
+    ) -> bool {
+        for p in pending.values_mut() {
+            p.due = Instant::now();
+        }
+        fire_due(state, pending, settled)
+    }
+
+    /// A turn that ends while its background work runs is posted once,
+    /// quietly, then for real (with sound) when the work ends; a resumed
+    /// agent cancels the real one, since its next turn end speaks instead.
+    #[test]
+    fn an_interim_turn_end_is_quiet_and_the_real_end_follows() {
+        let (state, _dir) = test_state("interim");
+        let mut record = crate::agent_state::AgentRecord::new(
+            "key".into(),
+            crate::agent_state::AgentKind::Claude,
+        );
+        record.state = AgentState::Running;
+        crate::lock(&state.agents).insert("s-bg".into(), record);
+        let (mut seen, mut pending, mut settled) = (HashMap::new(), HashMap::new(), HashMap::new());
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        set_state(&state, "s-bg", AgentState::Finished);
+        {
+            let mut agents = crate::lock(&state.agents);
+            let record = agents.get_mut("s-bg").unwrap();
+            record.subagents.push(subagent());
+            record.notice_note = Some(NoticeNote {
+                text: "Started the build".into(),
+                question: false,
+            });
+        }
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        assert!(fire_now(&state, &mut pending, &mut settled));
+        let posted = state.notices.since(0);
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].quiet);
+        assert_eq!(posted[0].kind, NoticeKind::Done);
+        assert_eq!(posted[0].subtitle, INTERIM_PHRASE);
+        assert_eq!(posted[0].body, "Started the build");
+        // Still running: re-armed, nothing more is posted.
+        assert!(pending["s-bg"].interim_since.is_some());
+        assert!(!fire_now(&state, &mut pending, &mut settled));
+        assert_eq!(state.notices.since(0).len(), 1);
+        // The work ends and the agent stays finished: the real notice, with
+        // the words it kept.
+        crate::lock(&state.agents)
+            .get_mut("s-bg")
+            .unwrap()
+            .subagents
+            .clear();
+        assert!(fire_now(&state, &mut pending, &mut settled));
+        let posted = state.notices.since(0);
+        assert_eq!(posted.len(), 2);
+        assert!(!posted[1].quiet);
+        assert_eq!(posted[1].subtitle, "Finished");
+        assert_eq!(posted[1].body, "Started the build");
+        assert!(pending.is_empty());
+
+        // Again, but the agent resumes instead: its Running edge cancels
+        // the held notice.
+        set_state(&state, "s-bg", AgentState::Running);
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        set_state(&state, "s-bg", AgentState::Finished);
+        crate::lock(&state.agents)
+            .get_mut("s-bg")
+            .unwrap()
+            .subagents
+            .push(subagent());
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        assert!(fire_now(&state, &mut pending, &mut settled));
+        assert!(state.notices.since(0).last().unwrap().quiet);
+        set_state(&state, "s-bg", AgentState::Running);
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        assert!(pending.is_empty());
+
+        // Work that never ends (a server, a watcher): held only so long,
+        // then dropped without a loud notice. The quiet one was it.
+        set_state(&state, "s-bg", AgentState::Finished);
+        observe(&state, &mut seen, &mut pending, &mut settled);
+        assert!(fire_now(&state, &mut pending, &mut settled));
+        let posted = state.notices.since(0).len();
+        let long_ago = Instant::now()
+            .checked_sub(INTERIM_HOLD_MAX)
+            .expect("a monotonic clock past the hold");
+        pending.get_mut("s-bg").unwrap().interim_since = Some(long_ago);
+        assert!(!fire_now(&state, &mut pending, &mut settled));
+        assert!(pending.is_empty());
+        assert_eq!(state.notices.since(0).len(), posted);
+    }
+
+    fn item(question: &str, raised_ms: u64, updated_ms: u64) -> chimaera_agent::model::OpenItem {
+        chimaera_agent::model::OpenItem {
+            id: question.into(),
+            question: question.into(),
+            pick: "p".into(),
+            raised_ms,
+            updated_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_turn_end_shaped_by_background_work_and_open_items() {
+        assert_eq!(done_shape(true, &[], Some(0)), DoneShape::Interim);
+        assert_eq!(done_shape(false, &[], Some(0)), DoneShape::Done);
+        // Raised since the last turn end settled: decisions wait.
+        assert_eq!(
+            done_shape(false, &[item("Which schema?", 2_000, 2_000)], Some(1_000)),
+            DoneShape::Decisions("Which schema?".into())
+        );
+        // Reworded since then counts too.
+        assert_eq!(
+            done_shape(
+                false,
+                &[item("Old", 10, 10), item("Reworded?", 10, 1_500)],
+                Some(1_000)
+            ),
+            DoneShape::Decisions("Reworded?".into())
+        );
+        // Left standing from an earlier turn end: just a turn end.
+        assert_eq!(
+            done_shape(false, &[item("Stale", 10, 10)], Some(1_000)),
+            DoneShape::Done
+        );
+        // No baseline: nothing counts.
+        assert_eq!(
+            done_shape(false, &[item("Q", 2_000, 2_000)], None),
+            DoneShape::Done
+        );
+        // A fresh decision outranks background work: the user is needed now.
+        assert_eq!(
+            done_shape(true, &[item("Q", 2_000, 2_000)], Some(1_000)),
+            DoneShape::Decisions("Q".into())
+        );
+        // A stale one doesn't: still an interim end.
+        assert_eq!(
+            done_shape(true, &[item("Stale", 10, 10)], Some(1_000)),
+            DoneShape::Interim
+        );
     }
 
     #[test]
@@ -1023,6 +1329,7 @@ mod tests {
             title: "t".into(),
             subtitle: "s".into(),
             body: "b".into(),
+            quiet: false,
             at_ms: 0,
             created: Instant::now(),
         }
