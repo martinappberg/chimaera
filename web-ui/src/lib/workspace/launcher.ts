@@ -32,8 +32,8 @@ export interface AgentInfo {
    *  null when not installed. Surfaced in the launcher's version tooltip so
    *  "yours" vs "chimaera" is answerable at a glance. */
   path: string | null;
-  /** Whether POST /agents/{id}/install has a curated managed install.
-   *  False means the POST would 400 —
+  /** Whether the daemon has a curated managed install for this agent
+   *  (POST /agents/{id}/setup). False means that POST would be refused —
    *  no install chip; the docs link is the affordance. */
   managedInstall: boolean;
   /** Official docs URL — a clickable link on every launcher row. */
@@ -52,9 +52,8 @@ export interface AgentInfo {
   latestCheckedAt: number | null;
   latestError?: string | null;
   setup?: { id: string; running: boolean; phase: string };
-  installation?: { sessionId: string; running: boolean; exitStatus: number | null };
   /** Installed and strictly older than `latestVersion` — the update
-   *  affordance: one-click for a managed binary (POST update), quiet
+   *  affordance: one-click for a managed binary (the setup dialog), quiet
    *  information for the user's own. Never guessed: unparseable versions
    *  stay false. */
   updateAvailable: boolean;
@@ -246,15 +245,9 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
       typeof a.install === "object" && a.install !== null
         ? (a.install as Record<string, unknown>)
         : {};
-    const operation = typeof a.installation === "object" && a.installation !== null
-      ? a.installation as Record<string, unknown> : null;
     const setup = typeof a.setup === "object" && a.setup !== null ? a.setup as Record<string, unknown> : null;
     return [
       {
-        installation: operation && typeof operation.session_id === "string" ? {
-          sessionId: operation.session_id, running: operation.running === true,
-          exitStatus: typeof operation.exit_status === "number" ? operation.exit_status : null,
-        } : undefined,
         setup: setup && typeof setup.id === "string" && setup.id.length <= 128 && typeof setup.phase === "string"
           ? { id: setup.id, phase: setup.phase, running: setup.running === true } : undefined,
         id: a.id,
@@ -363,54 +356,12 @@ export function patchAgentSignedIn(id: string, signedIn: boolean | null): void {
 }
 
 /**
- * POST /api/v1/agents/{id}/install — managed runtimes: the daemon builds
- * the CURATED install/update command itself (official artifacts only, into
- * ~/.chimaera/agents) and spawns it as an ordinary shell session in
- * `workspaceId`, so the installer output streams into a normal pane.
- * Returns the spawned session id; 409 when an install for that agent is
- * already running.
- */
-export async function installAgent(agentId: string, workspaceId: string): Promise<string> {
-  const body = await json<{ session_id?: unknown }>(
-    await api(`/agents/${encodeURIComponent(agentId)}/install`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace_id: workspaceId }),
-    }),
-  );
-  if (typeof body.session_id !== "string") {
-    throw new ApiError(500, "malformed install response");
-  }
-  return body.session_id;
-}
-
-/**
- * POST /api/v1/agents/{id}/update — bring a chimaera-MANAGED binary to the
- * latest release: the daemon re-runs its curated script (fetch latest +
- * atomic symlink re-swap) as a visible "update <agent>" session in
- * `workspaceId`. Managed only — the daemon 400s for a personal binary, and
- * the UI never offers the action for one. Returns the spawned session id;
- * 409 while an install/update for that agent is already running.
- */
-export async function updateAgent(agentId: string, workspaceId: string): Promise<string> {
-  const body = await json<{ session_id?: unknown }>(
-    await api(`/agents/${encodeURIComponent(agentId)}/update`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace_id: workspaceId }),
-    }),
-  );
-  if (typeof body.session_id !== "string") {
-    throw new ApiError(500, "malformed update response");
-  }
-  return body.session_id;
-}
-
-/**
  * DELETE /api/v1/agents/{id}/install — uninstall a chimaera-MANAGED agent
- * binary (the symlink + version tree under ~/.chimaera/agents). Only touches
- * chimaera's own prefix; a user's own install is never affected. Returns
- * whether anything managed was actually removed.
+ * binary (its activation pointer + package tree under ~/.chimaera/agents).
+ * Only touches chimaera's own prefix; a user's own install is never
+ * affected. Returns whether anything managed was actually removed; 409 while
+ * it is in use. Installing and updating are the setup dialog's
+ * (`agentSetup.ts`, POST /agents/{id}/setup).
  */
 export async function uninstallAgent(agentId: string): Promise<boolean> {
   const body = await json<{ removed?: unknown }>(

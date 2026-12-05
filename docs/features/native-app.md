@@ -385,6 +385,13 @@ app-build` (never the root `cargo`).
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
   untouched for an hour. It runs before restore, so a restored session writes any it lacks.
+- **Agent installs.** Chimaera installs and updates its own copy of each agent as on macOS and
+  Linux (Settings → Agents, or the launcher): the vendor's Windows build, checksum-verified where
+  the vendor publishes one, under `%USERPROFILE%\.chimaera\agents`. The active package is named by
+  a small pointer file (`agents\bin\<agent>`) instead of a symlink; an update lands in a new
+  folder and never replaces a running session's files, and the old folder goes once no program runs from it
+  and nothing has a file in it open. Agent-plugin installs from Extensions run in the background with the agent's own commands.
+  Details: [agents](agents.md#managed-runtimes--install--update--theming-shims).
 - **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
   sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
   where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
@@ -394,8 +401,7 @@ app-build` (never the root `cargo`).
   closes. A console echoes a typed code (Unix turns echo off), so the operation takes the exact
   typed line out of the output it keeps; and since a console's output ends only once it closes, a
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
-- **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
-  PowerShell command), agent-plugin installs from Extensions, `module load` in an environment
+- **Not on Windows yet.** `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:
   [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
   plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium

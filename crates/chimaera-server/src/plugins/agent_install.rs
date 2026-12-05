@@ -5,6 +5,13 @@
 //! shows progress on its own control and the captured output only when the
 //! run failed.
 //!
+//! Windows has no POSIX shell to run that script, so there the job runs the
+//! agent's own commands itself ([`Program::Steps`]): the same commands in
+//! the same order with the same words between them, one process each (its
+//! own Job Object, through `operation`), under the one deadline, a cancel
+//! stopping whichever is running. Unix keeps the script: the terminal path
+//! needs it anyway, and one login-shell start serves both commands.
+//!
 //! Windows learn about a job from the agent-plugins report they already
 //! refetch on the `agent_plugins` epoch (`installs`, merged in at response
 //! time, never cached with a probe answer): a start and an acknowledgement
@@ -12,7 +19,11 @@
 //! the cache and advances it, as the terminal path's completion marker does.
 //! The agent's own report stays the truth for "installed": a clean exit is
 //! "done" whether or not the plugin shows up there.
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Path, State},
@@ -167,7 +178,7 @@ impl Installs {
         }
         DEADLINE
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn set_deadline_for_tests(&self, deadline: Duration) {
         *crate::lock(&self.deadline) = Some(deadline);
     }
@@ -233,8 +244,7 @@ pub(crate) struct Start {
     pub(crate) agent_plugin_id: String,
     pub(crate) update: bool,
     pub(crate) cwd: PathBuf,
-    /// The login-shell-wrapped argv of `install-agent.sh`.
-    pub(crate) argv: Vec<String>,
+    pub(crate) program: Program,
     pub(crate) env: Vec<(String, String)>,
     pub(crate) env_remove: Vec<String>,
     /// The script's completion marker and the per-run prelude: removed
@@ -243,6 +253,198 @@ pub(crate) struct Start {
     pub(crate) prelude: Option<PathBuf>,
     /// The agent executable's usage lease, held for the run.
     pub(crate) usage: crate::runtime_retention::Usage,
+}
+
+/// What a job runs.
+pub(crate) enum Program {
+    /// One process: the login-shell-wrapped argv of `install-agent.sh`.
+    Script(Vec<String>),
+    /// The agent's own commands, one process each, no shell between them.
+    Steps(Steps),
+}
+
+/// `install-agent.sh`'s arguments, for a job that runs the commands itself.
+pub(crate) struct Steps {
+    /// The Chimaera plugin's display name, for the first line.
+    pub(crate) plugin_name: String,
+    /// The agent executable as it is spawned (`launcher::wrap_login_shell`).
+    pub(crate) agent: Vec<String>,
+    pub(crate) marketplace: String,
+    /// `plugin <install_verb> <id>`.
+    pub(crate) install_verb: String,
+    /// An update refreshes `market` with `plugin marketplace <refresh_verb>`
+    /// first, when both are given.
+    pub(crate) refresh_verb: String,
+    pub(crate) market: String,
+    /// An update's `-s <scope>`, when given.
+    pub(crate) scope: String,
+}
+
+/// One job's surroundings, the same for each of its commands.
+struct StepRun<'a> {
+    op: &'a Arc<operation::Operation<Job>>,
+    kind: AgentKind,
+    agent: &'a [String],
+    cwd: &'a FsPath,
+    env: &'a [(String, String)],
+    env_remove: &'a [String],
+    started: Instant,
+    deadline: Duration,
+}
+
+impl StepRun<'_> {
+    fn say(&self, text: &str) {
+        use operation::Progress as _;
+        self.op
+            .update(|j| j.on_output(operation::Stream::Stdout, text.as_bytes()));
+    }
+
+    /// `<agent> plugin <args>`, echoed first as the script echoes it, inside
+    /// what is left of the job's deadline.
+    async fn plugin(&self, args: &[&str]) -> Exit {
+        self.say(&format!(
+            "$ {} plugin {}\n",
+            self.kind.as_str(),
+            args.join(" ")
+        ));
+        let Some(left) = self
+            .deadline
+            .checked_sub(self.started.elapsed())
+            .filter(|left| !left.is_zero())
+        else {
+            return Exit::TimedOut(None);
+        };
+        let mut argv = self.agent.to_vec();
+        argv.push("plugin".into());
+        argv.extend(args.iter().map(|arg| arg.to_string()));
+        self.op
+            .run(Run {
+                command: operation::command(
+                    &argv,
+                    self.cwd,
+                    self.env.to_vec(),
+                    self.env_remove.to_vec(),
+                ),
+                stdin: Stdin::Closed,
+                deadline: left,
+                output: OutputEnd::Grace(PIPE_GRACE),
+            })
+            .await
+    }
+
+    /// A marketplace command, whose failure the install goes on from (a
+    /// marketplace already here still serves). `Err` ends the job: a cancel,
+    /// the deadline, or an agent that could not be started at all.
+    async fn marketplace(&self, args: &[&str], went_on: &str) -> Result<(), Exit> {
+        match self.plugin(args).await {
+            Exit::Exited(Some(0)) => Ok(()),
+            Exit::Exited(_) => {
+                if let Some(why) = claude_git_trouble(self.kind, self.env).await {
+                    self.say(why);
+                }
+                self.say(&format!("{went_on}\n"));
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+}
+
+/// Why Claude's marketplace fetch may have failed, when Git is the reason
+/// (the script's `explain_claude_git_failure`). Asked only after a failed
+/// fetch: a local or cached marketplace installs without a modern Git, and
+/// Codex has its own fetcher.
+async fn claude_git_trouble(kind: AgentKind, env: &[(String, String)]) -> Option<&'static str> {
+    if kind != AgentKind::Claude {
+        return None;
+    }
+    let mut git = tokio::process::Command::new("git");
+    git.args(["clone", "-h"])
+        .envs(
+            env.iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                .map(|(name, value)| (name, value)),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    git.creation_flags(chimaera_core::CREATE_NO_WINDOW);
+    match tokio::time::timeout(Duration::from_secs(10), git.output()).await {
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Some(
+            "Claude needs Git to fetch this marketplace, but git is not on PATH.\n\
+             Set Settings > Git binary path (or add your Git setup command in Settings > Environment), then retry.\n",
+        ),
+        Ok(Ok(help)) => {
+            let knows = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains("shallow-submodules");
+            (!knows(&help.stdout) && !knows(&help.stderr)).then_some(
+                "Claude needs a Git that supports --shallow-submodules.\n\
+                 Set Settings > Git binary path to a newer git (or load one in Settings > Environment), then retry.\n",
+            )
+        }
+        _ => None,
+    }
+}
+
+/// `install-agent.sh`, command for command: how the last one ended is how
+/// the job ended.
+async fn run_steps(run: StepRun<'_>, steps: &Steps, mode: Mode, plugin_id: &str) -> Exit {
+    let name = run.kind.as_str();
+    let verb = steps.install_verb.as_str();
+    // A cancel between two commands finds nothing running: still a cancel.
+    let later = |exit: Exit| match exit {
+        Exit::NotStarted => Exit::Cancelled(None),
+        other => other,
+    };
+    match mode {
+        Mode::Install => {
+            run.say(&format!(
+                "Installing {} for {name} with the agent plugin manager.\n\n",
+                steps.plugin_name
+            ));
+            if let Err(exit) = run
+                .marketplace(
+                    &["marketplace", "add", &steps.marketplace],
+                    "Marketplace registration failed; trying the existing local marketplace, if any.",
+                )
+                .await
+            {
+                return exit;
+            }
+            run.say("\n");
+            later(run.plugin(&[verb, plugin_id]).await)
+        }
+        Mode::Update => {
+            run.say(&format!(
+                "Updating {} for {name} with the agent plugin manager.\n\n",
+                steps.plugin_name
+            ));
+            let refreshes = !steps.refresh_verb.is_empty() && !steps.market.is_empty();
+            if refreshes {
+                if let Err(exit) = run
+                    .marketplace(
+                        &["marketplace", &steps.refresh_verb, &steps.market],
+                        "Marketplace refresh failed; updating from the copy already here.",
+                    )
+                    .await
+                {
+                    return exit;
+                }
+            }
+            run.say("\n");
+            let mut args = vec![verb, plugin_id];
+            if !steps.scope.is_empty() {
+                args.extend(["-s", &steps.scope]);
+            }
+            let exit = run.plugin(&args).await;
+            if refreshes {
+                later(exit)
+            } else {
+                exit
+            }
+        }
+    }
 }
 
 /// Start the job (or join/refuse, decided under the engine's lock) and
@@ -291,7 +493,7 @@ pub(crate) async fn start(state: Arc<AppState>, s: Start) -> Response {
         let Start {
             kind,
             cwd,
-            argv,
+            program,
             env,
             env_remove,
             completion,
@@ -300,14 +502,30 @@ pub(crate) async fn start(state: Arc<AppState>, s: Start) -> Response {
             agent_plugin_id,
             ..
         } = s;
-        let exit = op
-            .run(Run {
-                command: operation::command(&argv, &cwd, env, env_remove),
-                stdin: Stdin::Closed,
-                deadline,
-                output: OutputEnd::Grace(PIPE_GRACE),
-            })
-            .await;
+        let exit = match program {
+            Program::Script(argv) => {
+                op.run(Run {
+                    command: operation::command(&argv, &cwd, env, env_remove),
+                    stdin: Stdin::Closed,
+                    deadline,
+                    output: OutputEnd::Grace(PIPE_GRACE),
+                })
+                .await
+            }
+            Program::Steps(steps) => {
+                let run = StepRun {
+                    op: &op,
+                    kind,
+                    agent: &steps.agent,
+                    cwd: &cwd,
+                    env: &env,
+                    env_remove: &env_remove,
+                    started: Instant::now(),
+                    deadline,
+                };
+                run_steps(run, &steps, mode, &agent_plugin_id).await
+            }
+        };
         let (phase, code, message) = verdict(exit, mode, &deadline);
         drop(usage);
         cleanup(completion, prelude).await;
@@ -526,5 +744,288 @@ mod tests {
         assert!(words.contains("5 minutes"), "{words}");
         let (phase, code, _) = verdict(Exit::Exited(Some(0)), Mode::Update, &DEADLINE);
         assert_eq!((phase, code), (Phase::Succeeded, Some(0)));
+    }
+
+    // --- a job that runs the agent's commands itself (`Program::Steps`) ---
+
+    struct Bed {
+        dir: PathBuf,
+        state: Arc<AppState>,
+    }
+
+    fn bed(label: &str) -> Bed {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-plugin-steps-{label}-{}",
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(AppState::new(
+            "token".into(),
+            "test".into(),
+            1,
+            0,
+            dir.join("data"),
+            dir.join("config"),
+        ));
+        Bed { dir, state }
+    }
+
+    /// A stand-in agent: says what it was asked, ends a `marketplace`
+    /// command with `$FAIL_MARKET`, stays running for the plugin `hang@m`,
+    /// and ends anything else with `$FAIL_INSTALL`.
+    fn stand_in(dir: &FsPath) -> String {
+        #[cfg(windows)]
+        let (name, body) = (
+            "agent.cmd",
+            "@echo off\r\n\
+             echo agent %*\r\n\
+             if \"%2\"==\"marketplace\" exit /b %FAIL_MARKET%\r\n\
+             if \"%3\"==\"hang@m\" ping -n 60 127.0.0.1 >nul\r\n\
+             exit /b %FAIL_INSTALL%\r\n",
+        );
+        #[cfg(unix)]
+        let (name, body) = (
+            "agent",
+            "#!/bin/sh\n\
+             echo \"agent $*\"\n\
+             if [ \"$2\" = marketplace ]; then exit \"$FAIL_MARKET\"; fi\n\
+             if [ \"$3\" = hang@m ]; then sleep 60; fi\n\
+             exit \"$FAIL_INSTALL\"\n",
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    struct Ask {
+        kind: AgentKind,
+        id: &'static str,
+        update: bool,
+        verb: &'static str,
+        refresh: &'static str,
+        scope: &'static str,
+        fail_market: i32,
+        fail_install: i32,
+    }
+
+    async fn begin(bed: &Bed, ask: Ask) -> String {
+        let (usage, _) = crate::runtime_retention::acquire(&bed.state, Some(ask.kind), Vec::new())
+            .await
+            .unwrap();
+        let completion = bed.dir.join("completion");
+        std::fs::write(&completion, "").unwrap();
+        let response = start(
+            bed.state.clone(),
+            Start {
+                kind: ask.kind,
+                plugin: "pptx".into(),
+                workspace_id: "w".into(),
+                agent_plugin_id: ask.id.into(),
+                update: ask.update,
+                cwd: bed.dir.clone(),
+                program: Program::Steps(Steps {
+                    plugin_name: "Decks".into(),
+                    agent: vec![stand_in(&bed.dir)],
+                    marketplace: "owner/market".into(),
+                    install_verb: ask.verb.into(),
+                    refresh_verb: ask.refresh.into(),
+                    market: "m".into(),
+                    scope: ask.scope.into(),
+                }),
+                env: vec![
+                    ("FAIL_MARKET".into(), ask.fail_market.to_string()),
+                    ("FAIL_INSTALL".into(), ask.fail_install.to_string()),
+                ],
+                env_remove: Vec::new(),
+                completion,
+                prelude: None,
+                usage,
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        bed.state
+            .agent_plugin_installs
+            .ops
+            .snapshot(ask.kind)
+            .unwrap()
+            .id
+    }
+
+    /// The job once it has ended: its record, and its wire form.
+    async fn ended(bed: &Bed, kind: AgentKind) -> (Job, Value) {
+        use operation::Progress as _;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let job = bed.state.agent_plugin_installs.ops.snapshot(kind).unwrap();
+                if !job.running() {
+                    let wire = job.wire();
+                    return (job, wire);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the job ends")
+    }
+
+    fn in_order(text: &str, parts: &[&str]) {
+        let mut from = 0;
+        for part in parts {
+            let at = text[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("{part:?} missing or out of order in:\n{text}"));
+            from += at + part.len();
+        }
+    }
+
+    #[tokio::test]
+    async fn steps_run_the_commands_of_the_script_and_end_as_the_last_one_does() {
+        // The marketplace can't be registered: the install goes on, and its
+        // own failure is the job's.
+        let bed = bed("install");
+        begin(
+            &bed,
+            Ask {
+                kind: AgentKind::Codex,
+                id: "decks@m",
+                update: false,
+                verb: "add",
+                refresh: "",
+                scope: "",
+                fail_market: 3,
+                fail_install: 7,
+            },
+        )
+        .await;
+        let (job, wire) = ended(&bed, AgentKind::Codex).await;
+        assert_eq!(wire["phase"], "failed", "{}", job.output);
+        assert_eq!(wire["exit_status"], 7);
+        assert_eq!(wire["message"], "Install failed (exit 7).");
+        in_order(
+            wire["output"].as_str().unwrap(),
+            &[
+                "Installing Decks for codex with the agent plugin manager.",
+                "$ codex plugin marketplace add owner/market",
+                "agent plugin marketplace add owner/market",
+                "Marketplace registration failed; trying the existing local marketplace, if any.",
+                "$ codex plugin add decks@m",
+                "agent plugin add decks@m",
+            ],
+        );
+        // The marker and the lease are let go when the job ends.
+        assert!(!bed.dir.join("completion").exists());
+
+        // An update: the marketplace refreshed first, then the plugin, in
+        // the scope it is installed in.
+        let bed = self::bed("update");
+        begin(
+            &bed,
+            Ask {
+                kind: AgentKind::Claude,
+                id: "decks@m",
+                update: true,
+                verb: "update",
+                refresh: "update",
+                scope: "project",
+                fail_market: 0,
+                fail_install: 0,
+            },
+        )
+        .await;
+        let (job, wire) = ended(&bed, AgentKind::Claude).await;
+        assert_eq!(wire["phase"], "done", "{}", job.output);
+        assert_eq!(wire["exit_status"], 0);
+        assert!(wire["output"].is_null());
+        in_order(
+            &job.output,
+            &[
+                "Updating Decks for claude with the agent plugin manager.",
+                "$ claude plugin marketplace update m",
+                "agent plugin marketplace update m",
+                "$ claude plugin update decks@m -s project",
+                "agent plugin update decks@m -s project",
+            ],
+        );
+        assert!(!job.output.contains("Marketplace refresh failed"));
+
+        // An update with no marketplace to refresh is the one command.
+        let bed = self::bed("update-plain");
+        begin(
+            &bed,
+            Ask {
+                kind: AgentKind::Claude,
+                id: "decks@m",
+                update: true,
+                verb: "update",
+                refresh: "",
+                scope: "",
+                fail_market: 9,
+                fail_install: 0,
+            },
+        )
+        .await;
+        let (job, wire) = ended(&bed, AgentKind::Claude).await;
+        assert_eq!(wire["phase"], "done", "{}", job.output);
+        assert!(!job.output.contains("marketplace"), "{}", job.output);
+        assert!(
+            job.output.contains("agent plugin update decks@m\n")
+                || job.output.contains("agent plugin update decks@m\r")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_or_the_deadline_stops_the_command_that_is_running() {
+        let hang = |kind| Ask {
+            kind,
+            id: "hang@m",
+            update: false,
+            verb: "install",
+            refresh: "",
+            scope: "",
+            fail_market: 0,
+            fail_install: 0,
+        };
+        let bed = bed("cancel");
+        let id = begin(&bed, hang(AgentKind::Codex)).await;
+        let ops = &bed.state.agent_plugin_installs.ops;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !ops
+                .snapshot(AgentKind::Codex)
+                .unwrap()
+                .output
+                .contains("agent plugin install hang@m")
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the second command starts");
+        let started = Instant::now();
+        assert!(ops.cancel(AgentKind::Codex, &id, "Stopping…").is_ok());
+        let (job, wire) = ended(&bed, AgentKind::Codex).await;
+        assert_eq!(wire["phase"], "cancelled", "{}", job.output);
+        assert!(started.elapsed() < Duration::from_secs(20));
+
+        // One deadline for the whole job, whichever command it catches.
+        let bed = self::bed("deadline");
+        bed.state
+            .agent_plugin_installs
+            .set_deadline_for_tests(Duration::from_secs(3));
+        begin(&bed, hang(AgentKind::Codex)).await;
+        let (job, wire) = ended(&bed, AgentKind::Codex).await;
+        assert_eq!(wire["phase"], "failed", "{}", job.output);
+        assert!(
+            wire["message"]
+                .as_str()
+                .unwrap()
+                .contains("took longer than 3 seconds"),
+            "{wire}"
+        );
     }
 }
