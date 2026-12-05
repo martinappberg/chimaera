@@ -500,6 +500,113 @@ fn discovery_prefers_the_setting_then_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Windows executables: PATHEXT, not mode bits.
+#[cfg(windows)]
+#[test]
+fn windows_discovery_prefers_the_setting_then_path_then_installs() {
+    let dir = chimaera_core::test_support::temp_path(format!(
+        "chimaera-chromium-discovery-{}-{}",
+        std::process::id(),
+        now_ms() as u64
+    ));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("msedge.exe"), "").unwrap();
+    std::fs::write(bin.join("chrome"), "").unwrap(); // no extension: not a program
+    let custom = dir.join("my chrome.exe");
+    std::fs::write(&custom, "").unwrap();
+    let path_var = std::env::join_paths([bin.clone()]).unwrap();
+
+    assert_eq!(
+        find_browser(None, &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some(custom.to_str().unwrap()), &path_var, None).unwrap(),
+        custom
+    );
+    // A bare name, with or without `.exe`, is looked up on PATH.
+    assert_eq!(
+        find_browser(Some("msedge"), &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some("msedge.exe"), &path_var, None).unwrap(),
+        bin.join("msedge.exe")
+    );
+    assert_eq!(
+        find_browser(Some("~/my chrome.exe"), &path_var, Some(&dir)).unwrap(),
+        custom
+    );
+    let err = find_browser(Some(r"C:\nowhere\chrome.exe"), &path_var, None).unwrap_err();
+    assert!(err.contains("browser.path"), "{err}");
+
+    // Chrome anywhere before Edge anywhere; machine-wide before per user.
+    let roots = [dir.join("pf"), dir.join("local")];
+    let all = win_install_candidates(&roots);
+    assert_eq!(
+        all[0],
+        roots[0].join(r"Google\Chrome\Application\chrome.exe")
+    );
+    assert_eq!(
+        all[1],
+        roots[1].join(r"Google\Chrome\Application\chrome.exe")
+    );
+    assert_eq!(
+        all.last().unwrap(),
+        &roots[1].join(r"Microsoft\Edge\Application\msedge.exe")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ending a browser leaves none of its processes behind, whether it is
+/// closed (a reap: `Browser.close`) or killed (the engine dropped, as at
+/// daemon shutdown). The job counts every process the browser started,
+/// renderers and the crash handler included, so nothing is matched by
+/// name and a user's own Chrome is never touched. Runs the Chrome or Edge
+/// this host has (every Windows has Edge).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_windows_browser_leaves_no_process_behind() {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let home = chimaera_core::paths::home_dir();
+    let Ok(exe) = find_browser(None, &path_var, home.as_deref()) else {
+        eprintln!("no Chrome or Edge on this host; skipping");
+        return;
+    };
+    async fn gone(tree: &ProcessTree, pid: u32, profile: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tree.alive() || chimaera_core::proc::pid_alive(pid) || profile.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "left behind: tree {}, browser {}, profile {}",
+                tree.alive(),
+                chimaera_core::proc::pid_alive(pid),
+                profile.exists()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let launched = |b: &Arc<Browser>| {
+        let tree = b.tree.clone().expect("the browser runs in a job");
+        assert!(tree.alive() && chimaera_core::proc::pid_alive(b.pid));
+        (tree, b.pid, b.profile.clone())
+    };
+
+    let b = Browser::launch(&exe).await.expect("launch");
+    let (tree, pid, profile) = launched(&b);
+    b.close().await;
+    drop(b);
+    gone(&tree, pid, &profile).await;
+
+    let c = Chromium::new();
+    let b = Browser::launch(&exe).await.expect("launch");
+    let (tree, pid, profile) = launched(&b);
+    *lock(&c.browser) = Some(b);
+    drop(c);
+    gone(&tree, pid, &profile).await;
+}
+
 #[test]
 fn small_helpers() {
     assert_eq!(cap("abc", 10), "abc");
