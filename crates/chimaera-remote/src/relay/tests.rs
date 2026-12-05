@@ -518,12 +518,14 @@ async fn a_client_that_sends_past_its_window_is_cut_off() {
     let (client_side, (sr, sw)) = pipe();
     let served = tokio::spawn(serve(sr, sw));
     let mut raw = Raw::hello(client_side).await;
-    // A command that never reads its stdin, so no credit comes back.
+    // A command that never reads its stdin. Credit still comes back for what
+    // the OS pipe to it holds (64 KiB on Linux, a page or so on Windows), so
+    // the flood goes far past the window plus any pipe.
     let open = serde_json::json!({"kind": "exec", "command": sleeper(), "stdin": true});
     raw.send(Frame::new(Kind::Open, 1, open.to_string().into_bytes()))
         .await;
     let chunk = vec![0u8; MAX_DATA as usize];
-    let frames = WINDOW / MAX_DATA + 1;
+    let frames = (WINDOW + (4 << 20)) / MAX_DATA;
     let flood = async {
         for _ in 0..frames {
             if raw
