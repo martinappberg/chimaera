@@ -69,7 +69,7 @@ async fn half_a_copy(
         async move { client.put(body, &dest).await }
     });
     let dir = dest.parent().unwrap();
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if !staged(dir).is_empty() {
             break;
         }

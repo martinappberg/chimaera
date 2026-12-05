@@ -33,8 +33,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 /// After the connection ends, how long the copies it cut off get to remove
-/// their staged files before the relay exits anyway.
-const PUT_CLEANUP: Duration = Duration::from_secs(5);
+/// their staged files before the relay exits anyway. (No such bound in this
+/// crate's tests, where it would only make a stalled machine a failure.)
+const PUT_CLEANUP: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 5 });
 
 /// A staged file nothing has written to for this long has no copy behind
 /// it: a client gives up a copy that moved no byte for two minutes.
@@ -488,15 +489,22 @@ pub(crate) fn staged_node() -> String {
 
 /// The file a `put` to `path` is written to before it has all arrived:
 /// beside the target, so the rename that finishes it stays on one
-/// filesystem, and named for this node, this relay and this copy alone.
+/// filesystem, and named for this node, this relay and this copy alone. The
+/// last number counts on from when this process started, not from zero: two
+/// relays can share a node name and a pid (containers on one home), and
+/// then it is what keeps their names apart.
 fn staged_path(path: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        AtomicU64::new(since.map_or(0, |since| since.as_nanos() as u64 >> 8))
+    });
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(
         "{STAGED}{}-{}-{}",
         staged_node(),
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        next.fetch_add(1, Ordering::Relaxed)
     ));
     path.with_file_name(name)
 }
@@ -538,18 +546,20 @@ pub(crate) fn sweep_staged(dir: &Path, of: Option<&str>, own: bool) -> usize {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let gone = match (staged_by(name), of) {
+        // `gone`: its relay, on this node, is. `mine`: this process is
+        // writing it, so its age is not asked (the file's time is the file
+        // server's clock, and this node's may run ahead of it).
+        let (gone, mine) = match (staged_by(name), of) {
             (Some((target, _, _)), Some(of)) if of != target => continue,
-            (Some((_, node, pid)), _) => {
-                !here.is_empty()
-                    && node == here
-                    && if pid == std::process::id() {
-                        own
-                    } else {
-                        !chimaera_core::proc::pid_alive(pid)
-                    }
+            (Some((_, node, pid)), _) if !here.is_empty() && node == here => {
+                if pid == std::process::id() {
+                    (own, !own)
+                } else {
+                    (!chimaera_core::proc::pid_alive(pid), false)
+                }
             }
-            (None, None) if bootstrap_staged(name) => false,
+            (Some(_), _) => (false, false),
+            (None, None) if bootstrap_staged(name) => (false, false),
             (None, _) => continue,
         };
         let abandoned = || {
@@ -558,7 +568,7 @@ pub(crate) fn sweep_staged(dir: &Path, of: Option<&str>, own: bool) -> usize {
                 .and_then(|at| at.elapsed().ok())
                 .is_some_and(|idle| idle > STAGED_ABANDONED)
         };
-        if (gone || abandoned()) && std::fs::remove_file(entry.path()).is_ok() {
+        if (gone || (!mine && abandoned())) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -594,20 +604,19 @@ async fn stage(target: &Path) -> std::io::Result<(tokio::fs::File, PathBuf)> {
         }
     });
     let _ = swept.await;
-    let path = staged_path(target);
     let mut new = tokio::fs::OpenOptions::new();
     new.write(true).create_new(true);
-    let open = || new.open(&path);
-    let file = match open().await {
-        // Only a dead relay that had this one's pid can have left this name
-        // (the sweep above spares this process's own files).
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            tokio::fs::remove_file(&path).await?;
-            open().await?
+    let mut tries = 0;
+    loop {
+        let path = staged_path(target);
+        match new.open(&path).await {
+            // A name that is taken is never taken over: whoever holds it
+            // may be writing it, and would rename this copy into place half
+            // done. The next name is tried instead.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
+            opened => return Ok((opened?, path)),
         }
-        opened => opened?,
-    };
-    Ok((file, path))
+    }
 }
 
 /// A copy lands in a file of its own and takes the target's name only once

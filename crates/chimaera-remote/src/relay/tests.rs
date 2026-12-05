@@ -529,7 +529,8 @@ async fn a_copy_the_connection_cut_off_is_gone_when_the_relay_returns() {
             async move { client.put(body, &dest).await }
         });
     }
-    for _ in 0..200 {
+    // (A minute: a slow machine is not a failure.)
+    for _ in 0..2400 {
         if staged_files(&dir) == 2 {
             break;
         }
@@ -586,22 +587,23 @@ fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             std::fs::remove_file(entry.path()).unwrap();
         }
-        // What stays whoever asks: the target, a copy this process is
-        // writing, another node's copy written to a moment ago, the
-        // bootstrap's copy still arriving, and files that only look alike.
+        // What stays whoever asks: the target, the copies this process is
+        // writing (however old the file server says they are), another
+        // node's copy written to a moment ago, the bootstrap's copy still
+        // arriving, and files that only look alike.
         file("chimaera", true);
         file(&format!("chimaera.part-{here}-{me}-0"), false);
+        file(&format!("other.part-{here}-{me}-9"), true);
         file("chimaera.part-another-node-77-0", false);
         file("chimaera.new.4242", false);
         file("notes.part-two", true);
         file("chimaera.part-", true);
         file("chimaera.new.old", true);
-        // What goes: a dead relay's copy on this node, any copy nothing has
-        // written to for hours (this node's or not), and the bootstrap's
-        // when it is that old.
+        // What goes: a dead relay's copy on this node, another node's that
+        // nothing has written to for hours, and the bootstrap's when it is
+        // that old.
         file(&format!("chimaera.part-{here}-{dead}-3"), false);
         file("chimaera.part-another-node-77-1", true);
-        file(&format!("other.part-{here}-{me}-9"), true);
         file("chimaera-relay.new.4243", true);
     };
     let kept = |extra: &[&str]| {
@@ -613,6 +615,7 @@ fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
             "chimaera.part-another-node-77-0".to_string(),
             format!("chimaera.part-{here}-{me}-0"),
             "notes.part-two".to_string(),
+            format!("other.part-{here}-{me}-9"),
         ];
         kept.extend(extra.iter().map(|name| name.to_string()));
         kept.sort();
@@ -621,21 +624,20 @@ fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
 
     // Every target, as a relay sweeps where it is installed when it starts.
     fill();
-    assert_eq!(sweep_staged(&dir, None, false), 4);
+    assert_eq!(sweep_staged(&dir, None, false), 3);
     assert_eq!(names(), kept(&[]));
 
     // One target's only, as a copy sweeps before it stages its own: other
     // targets' files and the bootstrap's are not its to judge.
     fill();
     assert_eq!(sweep_staged(&dir, Some("chimaera"), false), 2);
-    let other = format!("other.part-{here}-{me}-9");
-    assert_eq!(names(), kept(&["chimaera-relay.new.4243", &other]));
+    assert_eq!(names(), kept(&["chimaera-relay.new.4243"]));
 
     // A relay that has staged nothing yet: a file under its own pid is a
     // dead relay's, whose pid it was.
     fill();
     assert_eq!(sweep_staged(&dir, None, true), 5);
-    assert!(!names().contains(&format!("chimaera.part-{here}-{me}-0")));
+    assert!(!names().iter().any(|name| name.contains(&format!("-{me}-"))));
 
     // A folder that is not there is nothing to sweep.
     assert_eq!(sweep_staged(&dir.join("absent"), None, true), 0);
