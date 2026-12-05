@@ -627,6 +627,8 @@
         "scripts/build-macos-release.sh",
         "scripts/build-macos-release.test.mjs",
         "scripts/notarize-macos-dmg.sh",
+        "scripts/windows-release-signing.mjs",
+        "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
@@ -646,6 +648,7 @@
         "just app-check",
         "just app-build-signed",
         "node --test scripts/build-macos-release.test.mjs",
+        "node --test scripts/windows-release-signing.test.mjs",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

@@ -155,6 +155,154 @@ References: [Apple Developer ID](https://developer.apple.com/help/account/certif
 [Apple distribution packaging](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution),
 [Tauri macOS signing](https://v2.tauri.app/distribute/sign/macos/).
 
+## Windows signing (SignPath)
+
+The Windows installer and the app inside it are Authenticode-signed through
+[SignPath](https://signpath.io)'s free program for open-source projects, with a
+certificate issued to SignPath Foundation. **It is off until configured.** With
+the `SIGNPATH_ORGANIZATION_ID` repository variable unset, every signing step in
+`release.yml`'s `app-bundles` job is skipped and the windows leg builds and
+publishes exactly as before: unsigned, so SmartScreen warns on download. Setting
+the variable (and the token secret) switches signing on for the next release; no
+code change is needed.
+
+### How the signed leg builds
+
+SignPath signs files it receives as a GitHub workflow artifact, which its GitHub
+connector traces back to this run (origin verification). It cannot open an NSIS
+installer to sign the app inside, so the leg signs in two rounds and builds in
+stages rather than in one `tauri build`:
+
+1. `tauri build --no-bundle` compiles `chimaera.exe`. `scripts/windows-release-signing.mjs mark-nsis`
+   then makes the bundle-type patch Tauri's bundler would make (tagging the binary
+   as NSIS-installed; the updater and the toast identity read it). Made after
+   signing, as `tauri bundle` does, it would invalidate the signature.
+2. The exe is uploaded with `actions/upload-artifact`, signed by SignPath
+   (artifact configuration `windows-app`), downloaded, and checked with
+   `Get-AuthenticodeSignature`.
+3. `tauri bundle --bundles nsis --no-binary-patching` packs the signed exe into the
+   installer, with updater artifacts turned off for now.
+4. The installer goes through SignPath the same way (`windows-installer`).
+5. `tauri signer sign --app-version` writes the updater `.sig` over the **signed**
+   installer, the bytes users download. A signature over the pre-signing bytes
+   would fail every installed app's update check. The step then extracts the app
+   from the installer with 7-Zip and checks both Authenticode signatures.
+6. tauri-action runs with `tauriScript` set to the same script, which builds
+   nothing. It verifies the `.sig` against the app's updater key, file name, and
+   version, then the action uploads the installer and merges `latest.json` as usual.
+
+Tauri's own `bundle.windows.signCommand` was the alternative: a per-file command
+the bundler runs on the patched exe, the uninstaller and the installer. It
+cannot produce workflow artifacts from inside `tauri build`, which SignPath
+Foundation's origin verification requires, so it is not used. One consequence:
+the `uninstall.exe` the installer writes stays unsigned, since NSIS generates it
+during the build and Tauri signs it only through that command.
+
+Every SignPath Foundation release needs a person to approve it, so a signed
+release waits for **two approvals** (the app, then the installer). Each request
+waits up to 40 minutes, and the windows leg's timeout rises to 150 minutes when
+signing is on. A request denied or left to time out fails the windows leg and
+publishes nothing for Windows. Windows users then stay on the previous version
+until "Re-run failed jobs" rebuilds the leg and submits fresh requests.
+
+### One-time setup in SignPath
+
+SignPath Foundation creates the organization and project once the application is
+approved. In the project:
+
+1. Link the **GitHub.com trusted build system** to the project, so requests from
+   this repository's workflow runs pass origin verification. All jobs leading to
+   a request already run on GitHub-hosted runners, which open-source projects
+   require.
+2. Use the release signing policy (Foundation's default slug is
+   `release-signing`), with manual approval and the maintainers as approvers.
+   Optionally restrict it to the `main` branch; only `main` publishes.
+3. Create a CI submitter user for the policy and an API token for it.
+4. Add two artifact configurations with these slugs. Each workflow artifact is a
+   ZIP holding one file; the `version` parameter comes from the release.
+   SignPath rejects a file whose product name or version metadata differs. Tauri
+   writes `chimaera` and the release version into both files.
+
+`windows-app`:
+
+```xml
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="chimaera.exe" product-name="chimaera" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
+```
+
+`windows-installer`:
+
+```xml
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="chimaera_${version}_x64-setup.exe" product-name="chimaera" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
+```
+
+The Foundation also sets conditions outside the workflow. Before the first signed
+release, publish a "Code signing policy" on the site and the download or release
+page. It credits SignPath.io and SignPath Foundation, lists the team roles
+(authors, reviewers, approvers), and links a privacy statement covering the app's
+anonymous active-install count. Every team member also needs multi-factor
+authentication on SignPath and GitHub.
+
+### Repository settings
+
+| Kind | Name | Value |
+|---|---|---|
+| Variable | `SIGNPATH_ORGANIZATION_ID` | The SignPath organization ID. **Setting it switches signing on.** |
+| Secret | `SIGNPATH_API_TOKEN` | The CI submitter's API token |
+| Variable (optional) | `SIGNPATH_PROJECT_SLUG` | Defaults to `chimaera` |
+| Variable (optional) | `SIGNPATH_SIGNING_POLICY_SLUG` | Defaults to `release-signing` |
+
+```sh
+gh variable set SIGNPATH_ORGANIZATION_ID --body "<organization id>"
+gh secret set SIGNPATH_API_TOKEN   # paste the token at the prompt; never on the command line
+```
+
+A set variable without the secret fails the windows leg's first step instead of
+shipping unsigned. The existing `TAURI_SIGNING_PRIVATE_KEY*` secrets stay as
+they are: the signed leg uses them to re-sign the update. To turn signing off
+again, delete the variable.
+
+### Verify a signed release
+
+- The windows leg's log shows both signing requests and the
+  `Get-AuthenticodeSignature` subject for the app and the installer.
+- On Windows, `signtool verify /pa /v chimaera_<version>_x64-setup.exe` (Windows
+  SDK) succeeds. Repeat it on the installed `chimaera.exe` (the Start menu
+  shortcut's "Open file location").
+- In Explorer, the installer's Properties show a **Digital Signatures** tab with
+  SignPath Foundation as the signer.
+- Download the installer with a browser and open it. SmartScreen names the
+  publisher instead of "Unknown publisher". A new certificate can still warn until
+  it gains reputation.
+- An installed earlier version updates in place through Check for Updates. This
+  proves the updater signature covers the signed installer.
+
+`node --test scripts/windows-release-signing.test.mjs` pins the bundle-type patch
+and the updater-signature check. Only a real release proves the SignPath round
+trip.
+
+References: [SignPath GitHub integration](https://docs.signpath.io/trusted-build-systems/github),
+[artifact configuration](https://docs.signpath.io/artifact-configuration/syntax),
+[SignPath Foundation conditions](https://signpath.org/terms),
+[Tauri Windows signing](https://v2.tauri.app/distribute/sign/windows/).
+
 ## Linux runner migration
 
 `ci.yml` and the four release jobs formerly using `ubuntu-latest` are temporarily

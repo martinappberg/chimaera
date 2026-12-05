@@ -290,18 +290,31 @@ jobs:
   # documented race (tauri-action #409/#927/#1270) that silently ships a
   # latest.json missing a platform — which breaks that platform's auto-update
   # invisibly. Slower, always correct.
+  #
+  # Windows Authenticode signing goes through SignPath and is OFF until the
+  # SIGNPATH_ORGANIZATION_ID repository variable is set: with it unset every
+  # signing step below is skipped and the windows leg builds exactly as before
+  # (unsigned). Setup, the artifact configurations SignPath needs, and why the
+  # leg builds in stages: docs/agent-guides/releases.md#windows-signing-signpath.
   app-bundles:
     needs: [version, app]
     if: needs.version.outputs.release == 'true'
     permissions:
       contents: write
+      # SignPath's action reads this run's job and artifact through GITHUB_TOKEN
+      # to verify where the unsigned file came from.
+      actions: read
     strategy:
       max-parallel: 1
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # A signed windows leg waits on two SignPath requests, each approved by
+    # hand (up to 40 minutes apiece below).
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != '' && 150 || 60 }}
+    env:
+      SIGN_WINDOWS: ${{ matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
     defaults:
       run:
         # GNU sed + one quoting dialect everywhere (Git-for-Windows bash).
@@ -340,6 +353,121 @@ jobs:
           sed -i "s/\"version\": \"0.0.1\"/\"version\": \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/tauri.conf.json
           sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/Cargo.toml
           sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
+      # Signed windows leg only. The installer embeds the app, so the app is
+      # signed before bundling and the installer after, and the updater
+      # signature is recomputed over the final installer last: a .sig over the
+      # pre-signing bytes would break every installed app's update. tauri-action
+      # then only verifies, uploads, and merges latest.json.
+      - name: Check SignPath configuration
+        if: env.SIGN_WINDOWS == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          : "${SIGNPATH_API_TOKEN:?SIGNPATH_ORGANIZATION_ID is set but the SIGNPATH_API_TOKEN secret is missing}"
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing TAURI_SIGNING_PRIVATE_KEY secret}"
+      - name: Build the app without bundling
+        if: env.SIGN_WINDOWS == 'true'
+        working-directory: crates/chimaera-app
+        run: |
+          npx tauri build --no-bundle --config '{"build":{"beforeBuildCommand":""}}'
+          # The bundle-type patch `tauri bundle` would make after signing.
+          node ../../scripts/windows-release-signing.mjs mark-nsis target/release/chimaera.exe
+          mkdir -p ../../signpath/app-unsigned
+          cp target/release/chimaera.exe ../../signpath/app-unsigned/
+      - id: app-unsigned
+        if: env.SIGN_WINDOWS == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-windows-app-unsigned
+          path: signpath/app-unsigned/chimaera.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Sign the app (SignPath)
+        if: env.SIGN_WINDOWS == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'chimaera' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: windows-app
+          github-artifact-id: ${{ steps.app-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 2400
+          output-artifact-directory: signpath/app-signed
+          parameters: |
+            version: ${{ toJSON(needs.version.outputs.version) }}
+      - name: Verify the app's Authenticode signature
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -FilePath signpath/app-signed/chimaera.exe
+          if ($signature.Status -ne 'Valid') { throw "chimaera.exe: $($signature.Status) $($signature.StatusMessage)" }
+          "chimaera.exe: $($signature.SignerCertificate.Subject)"
+      - name: Bundle the signed app into the installer
+        if: env.SIGN_WINDOWS == 'true'
+        working-directory: crates/chimaera-app
+        run: |
+          cp ../../signpath/app-signed/chimaera.exe target/release/chimaera.exe
+          # No binary patching: it would break the app's signature (mark-nsis
+          # made that patch before signing). No updater artifacts yet: their
+          # signature is made once the installer is signed.
+          npx tauri bundle --bundles nsis --no-binary-patching \
+            --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+          mkdir -p ../../signpath/installer-unsigned
+          cp target/release/bundle/nsis/*-setup.exe ../../signpath/installer-unsigned/
+      - id: installer-unsigned
+        if: env.SIGN_WINDOWS == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-windows-installer-unsigned
+          path: signpath/installer-unsigned/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Sign the installer (SignPath)
+        if: env.SIGN_WINDOWS == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'chimaera' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: windows-installer
+          github-artifact-id: ${{ steps.installer-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 2400
+          output-artifact-directory: signpath/installer-signed
+          parameters: |
+            version: ${{ toJSON(needs.version.outputs.version) }}
+      - name: Sign the update over the signed installer
+        if: env.SIGN_WINDOWS == 'true'
+        working-directory: crates/chimaera-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          installer=$(echo target/release/bundle/nsis/*-setup.exe)
+          cp "../../signpath/installer-signed/$(basename "$installer")" "$installer"
+          npx tauri signer sign --app-version "${{ needs.version.outputs.version }}" "$installer"
+      - name: Verify the installer's Authenticode signatures
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem crates/chimaera-app/target/release/bundle/nsis/*-setup.exe
+          # The app as the installer lays it down: bundling must not have
+          # touched its signature.
+          7z e $installer.FullName -osignpath/check chimaera.exe -r -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z could not extract chimaera.exe from $($installer.Name)" }
+          foreach ($file in @($installer.FullName, (Resolve-Path signpath/check/chimaera.exe).Path)) {
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid') {
+              throw "${file}: $($signature.Status) $($signature.StatusMessage)"
+            }
+            "{0}: {1}" -f $file, $signature.SignerCertificate.Subject
+          }
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -347,6 +475,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/chimaera-app
+          # Unset (the default runner, a normal build) unless the windows leg is
+          # signed: then the bundle above is final and this only checks it.
+          tauriScript: ${{ env.SIGN_WINDOWS == 'true' && 'node ../../scripts/windows-release-signing.mjs' || '' }}
           # Linux embeds the shared UI artifact; Windows has no embedded daemon.
           args: --config '{"build":{"beforeBuildCommand":""}}'
           tagName: v${{ needs.version.outputs.version }}
