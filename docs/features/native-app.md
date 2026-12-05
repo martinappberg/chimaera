@@ -100,7 +100,8 @@ app-build` (never the root `cargo`).
   WebView2. A view is a controller the shell makes from the window's own WebView2 environment
   (one browser process and profile, a renderer of its own per view), inside a clip-box child
   window laid over the pane; it follows the pane's rect at the window's scale and zoom, window
-  moves and DPI changes. WebView2 has no content worlds, so the pane bridge runs in a DevTools
+  moves and DPI changes. With the title bar it stays out of the 34 px row and under the caption
+  buttons' window (see "Windows title bar"). WebView2 has no content worlds, so the pane bridge runs in a DevTools
   isolated world (`Page.addScriptToEvaluateOnNewDocument` with a `worldName`) and posts through
   a binding that exists only in that world (`Runtime.addBinding` with `executionContextName`):
   the page's scripts can reach neither, so a page cannot forge a chord, a link click, a
@@ -490,6 +491,17 @@ app-build` (never the root `cargo`).
   - *Overlays over the row.* Menus, popovers, dialogs, scrims and toasts are `no-drag` under
     `html.windows-title-bar` (one rule in `app.css` on the shared overlay classes and roles), so
     a context menu opened over the row's free space takes its clicks instead of dragging the window.
+  - *Pane views.* A pane view (an HTML preview, the browser pane) is a window of its own above the
+    page, so the page's drag regions and `no-drag` never apply to it. The shell keeps it out of
+    the row: its clip box starts under the 34 px row while the bar shows, whatever rect the page
+    sends (the page lays views out below its tab bars anyway), and it is inserted just below the
+    caption window, so even a view reaching the corner leaves the buttons their clicks. An open
+    app menu or context menu over a view hides the view under a still of its page, as any overlay
+    does (`shared/paneView.ts`: the menus are `role="menu"` and fixed). An HTML element going
+    fullscreen inside a view fills the view's own rect (nothing handles its
+    `ContainsFullScreenElementChanged`), so the row and its buttons stay; the window's own page
+    going fullscreen makes the window fullscreen and hides the bar, and the views are laid out
+    again without the row.
   - *Close* is `WM_CLOSE` either way, so the unsaved-edits prompt guards it like Alt+F4.
   - *Menu items* run where the native menu's would: the page's own (New Terminal, New Agent, Close
     View, Settings…) through `runMenuAction`, the rest through `menu_action` into `menu::run`, the

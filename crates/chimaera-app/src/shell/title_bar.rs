@@ -28,9 +28,23 @@ use tauri::{Manager, WebviewWindow, WebviewWindowBuilder, Wry};
 /// The page's title bar metrics, in CSS px: web-ui `layout/windowChrome.ts`
 /// (`TITLE_BAR_HEIGHT`, three `CAPTION_BUTTON_WIDTH` buttons).
 #[cfg(windows)]
-const TITLE_BAR_HEIGHT: f64 = 34.0;
+pub(crate) const TITLE_BAR_HEIGHT: f64 = 34.0;
 #[cfg(windows)]
 const CAPTION_BUTTON_WIDTH: f64 = 46.0;
+
+/// The caption buttons' window in top-level window `parent`, if it has one,
+/// and whether it is shown (the page's title bar is). Pane views
+/// (`native_view/win.rs`) go just below it, since a view is a window above
+/// the page and the corner's input must stay the buttons', and keep out of
+/// the row while the bar shows.
+#[cfg(windows)]
+pub(crate) fn caption_window(parent: isize) -> Option<(isize, bool)> {
+    caption::find(parent as windows_sys::Win32::Foundation::HWND).map(|sink| {
+        // SAFETY: a window handle just found, read only.
+        let shown = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(sink) };
+        (sink as isize, shown != 0)
+    })
+}
 
 /// A daemon window's builder, styled for the page's own title bar on
 /// Windows; unchanged elsewhere. `alias` is the window's appearance host
@@ -234,15 +248,15 @@ mod caption {
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsZoomed,
-        LoadCursorW, PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-        HTNOWHERE, HTTOP, HWND_TOP, IDC_ARROW, LWA_ALPHA, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
-        SC_RESTORE, SM_CYFRAME, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA,
-        WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-        WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-        WS_EX_NOREDIRECTIONBITMAP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClientRect,
+        GetWindowLongPtrW, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+        GWLP_USERDATA, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE, HTTOP, HWND_TOP, IDC_ARROW,
+        LWA_ALPHA, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CYFRAME, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
+        WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     };
 
     use super::{wide, CAPTION_BUTTON_WIDTH, TITLE_BAR_HEIGHT};
@@ -334,6 +348,21 @@ mod caption {
     fn with_state<T>(label: &str, f: impl FnOnce(&mut State) -> T) -> T {
         let mut states = crate::shell::lock(states());
         f(states.entry(label.to_string()).or_default())
+    }
+
+    /// `parent`'s sink, a direct child of the window class only it makes.
+    pub(super) fn find(parent: HWND) -> Option<HWND> {
+        // SAFETY: a lookup among `parent`'s children by a registered class
+        // name; a stale `parent` finds nothing.
+        let sink = unsafe {
+            FindWindowExW(
+                parent,
+                std::ptr::null_mut(),
+                class_name().as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        (!sink.is_null()).then_some(sink)
     }
 
     fn class_name() -> &'static [u16] {
@@ -447,6 +476,7 @@ mod caption {
         }
         if let (Some(sink), Ok(parent)) = (sink, window.hwnd()) {
             set_visible(sink as HWND, parent.0 as HWND, shown);
+            crate::shell::native_view::title_bar_changed(parent.0 as isize);
         }
     }
 
