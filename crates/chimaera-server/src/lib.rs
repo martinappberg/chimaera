@@ -52,6 +52,7 @@ mod shell_env;
 mod spawn;
 mod state;
 mod subagents;
+mod thread_context;
 mod timeline;
 mod update;
 mod upload;

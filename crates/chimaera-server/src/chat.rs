@@ -299,7 +299,15 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     // the UserPromptSubmit hook (the TUI's autolink path)
                     // does not fire under -p stream-json. Runs outside
                     // apply_chat_event: autolink takes the agents lock.
-                    if let AgentEvent::UserMessage { text, .. } = &entry.ev {
+                    if let AgentEvent::UserMessage { text, origin, .. } = &entry.ev {
+                        // Quoted context is other people's text: a mention
+                        // inside it grants nothing.
+                        let text = match origin.as_deref() {
+                            Some(chimaera_agent::model::ORIGIN_THREAD) => {
+                                crate::thread_context::body(text)
+                            }
+                            _ => text.as_str(),
+                        };
                         let notes = crate::mcp::autolink_mentions(&state, &id, text);
                         for note in notes {
                             tracing::info!(%id, %note, "chat @term mention linked");
@@ -745,6 +753,7 @@ async fn handle_chat_exit(state: &Arc<AppState>, id: &str, exit: DriverExit) {
     // next `open_items` call stamps from, belong to this process.
     crate::mcp::forget_plan(id);
     crate::mcp::forget_open_items(id);
+    crate::mcp::forget_thread_suggestions(id);
     // A daemon stop ends every live driver on purpose (`stop_all_for_exit`,
     // after the ledger's final flush): those sessions resurrect on the next
     // boot, so nothing here may retire, degrade or reroute them. A dead entry
@@ -1171,6 +1180,10 @@ pub(crate) fn chat_session_json(
         "remote_control_url": info.remote_control_url,
         "mastermind": if mastermind { json!(true) } else { serde_json::Value::Null },
     });
+    // Past the literal: one more key in it overruns `json!`'s recursion limit.
+    row["origin"] = crate::session_view::origin_json(&info.id, agent);
+    row["parent"] = crate::session_view::parent_json(agent);
+    row["rank"] = crate::session_view::rank_json(agent);
     // And the task list at a glance and the agent's open items, for the
     // dashboard's Running and Open rows. Null (like `goal`) when there is no
     // plan, no item, or the process is gone. Set after the literal, which is
@@ -3359,6 +3372,10 @@ pub(crate) async fn fork_session(
             mastermind: None,
             fork: Some(bootstrap),
             started_by: crate::history::StartedBy::Session(id.clone()),
+            // A fork is a thread of its source (of the source's parent when
+            // the source is a thread itself). A source that is not listed
+            // among the workspace's agents gets a conversation of its own.
+            lineage: crate::agents::thread_lineage(&state, &workspace_id, &id).unwrap_or_default(),
         },
     )
     .await
@@ -3503,6 +3520,8 @@ pub(crate) struct FreshChat {
     pub(crate) fork: Option<ForkBootstrap>,
     /// Who started it, for the session's history record.
     pub(crate) started_by: crate::history::StartedBy,
+    /// Where it sits among threads (default: a conversation of its own).
+    pub(crate) lineage: crate::agent_state::Lineage,
 }
 
 pub(crate) struct ForkBootstrap {
@@ -3616,6 +3635,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     };
 
     let mut record = crate::agents::AgentRecord::new(key, spec.kind);
+    record.lineage = spec.lineage.clone();
     // Started while the CLI says signed out (codex's app-server starts anyway
     // and 401s at the first turn): the sign-in that lands later relaunches it.
     record.signed_out_at_start = crate::agent_auth::cached_verdict(state, spec.kind) == Some(false);
@@ -4321,6 +4341,7 @@ pub(crate) async fn resurrect_chat(
     // chat is dropped from the following snapshot and lost on the NEXT restart.
     let mut record = crate::agents::AgentRecord::new(key, agent.kind);
     record.resumed_from = resume.clone();
+    record.lineage = agent.lineage.clone();
     record.transcript_path = found_transcript;
     record.custom_title = entry.pinned_name.clone();
     if record.custom_title.is_none() && agent.title != agent.kind.as_str() {
@@ -4747,6 +4768,7 @@ mod tests {
                 "open_browser".to_string(),
                 "update_plan".to_string(),
                 "open_items".to_string(),
+                "suggest_thread".to_string(),
                 "browser_snapshot".to_string(),
                 "browser_screenshot".to_string(),
                 "browser_inspect".to_string(),

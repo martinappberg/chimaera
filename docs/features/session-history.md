@@ -94,6 +94,12 @@ reads an ended session's record; the same-file line rides the claude hook answer
   with **Unarchive** on hover or in the context menu. Resuming an archived conversation unarchives
   it (`recents_archive::forget_resumed`, from the create route): it is live again, and once it ends
   it belongs in Recents like any other.
+- **Threads go with their parent.** Archiving a Recents row also archives the ended threads kept
+  with it (the row's `+3` in the short list; drawn under it in the full list), and **Archive all**
+  includes them. An ended thread under a running agent is archived by itself from its own row, or
+  together with its siblings: right-click the agent's "N earlier" line (more than one) →
+  **Archive all**, with the same Undo (`RecentsRail.archiveRows`)
+  ([agents.md](agents.md#threads--conversations-under-an-agent)).
 - **Where it lives.** `recents_archive.rs`: per workspace in `<data_dir>/recents-archive.json`
   (≤2,000 entries, the oldest dropped; rewritten atomically off the reactor; removed with the
   workspace), keyed by the identity Recents uses — the native id, or `~kind:title` for a

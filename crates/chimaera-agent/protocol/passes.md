@@ -2261,7 +2261,37 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 - Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
 - Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.
 
-## Pass 71 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
+## Pass 71 — 2026-12-05: a `result` that lands before the sent message is read (claude 2.1.337)
+
+The trigger: a Claude chat ran a `run_in_background` command, the daemon restarted, and the first message sent to the resumed conversation journaled `TurnStarted t1` → `Init` → `TurnCompleted t1` (1608 ms, no API call) → `Init` → `TurnStarted t2` → the answer. The answer sat in a turn with no user message, which the UI labels "Resumed on its own". Pass 33 saw the same empty `result` and did not adopt it. Sources: that session's chat journal, the CLI's own transcript of it (`queue-operation` rows), the 2.1.337 binary's schema text, and a live probe: a stream-json claude (haiku) in a scratch folder, every stdout frame logged with its arrival time. Four Haiku turns, $0.013 in all.
+
+### Observed
+
+- **The real session, from the CLI's transcript:** the notice (`<task-notification>… <status>stopped</status><summary>Background shell command didn't finish before the previous session ended</summary>`) is enqueued and dequeued 0.1 s later; the sent message is enqueued 0.6 s after that; the notice's `user` row (`origin: {kind: "task-notification"}`) is written 0.9 s later and the sent message is dequeued 0.16 s after it. No API call was made for the notice.
+- **Probe 1 (billed, $0.009):** one turn that started `ping -n 287 127.0.0.1` in the background. An idle send gets `command_lifecycle queued` and `started` (14 ms apart) before `system/init`; the result names it (`user_message_uuid`, `user_message_uuids`), `queued_turn_count: 0`, then `completed`.
+- **Probe 2 (billed, $0.0005):** the process tree was ended children first (`taskkill /T /F`). Claude saw the shell end and wrote its `task-notification` row before it died, so the resume showed no notice: one ordinary turn.
+- **Probe 3:** a copy of that transcript cut before the completion row, resumed. At startup, before any send: `system/task_notification {status: "stopped", reason: "unfinished_at_resume", summary: "Background shell command didn't finish before the previous session ended"}` 2.3 s after spawn (before the `initialize` answer), then `system/init`, `commands_changed`, and a `result` with `num_turns: 0`, `duration_ms: 1103`, `duration_api_ms: 0`, `stop_reason: null`, `total_cost_usd: 0`, `usage.iterations: []`, `origin: {kind: "task-notification"}`, `queued_turn_count: 0`, `result_index: 0` and no message uuids. A message sent 3 s after the handshake then ran as an ordinary turn (`queued`, `started`, `system/init`, a result naming it with `result_index: 1` and no `origin`), in which the model was told of the stopped shell. That message was meant to be the local `/context` command; Git Bash rewrote the argument to a path, so it went to the model as text (billed, $0.0019). A slash command sent as a message was therefore not probed.
+- **Probe 4 (billed, $0.0008):** a second cut copy, resumed, with "Reply with just: ok" written with the `initialize` answer. `task_notification` (1.03 s after spawn), the `initialize` answer (1.24 s), the message written, `command_lifecycle queued` (1.41 s), `system/init` and `commands_changed` (2.00 s), the startup `result` (2.01 s; `origin: {kind: "task-notification"}`, `num_turns: 0`, `queued_turn_count: 0` although the message was waiting), `started` (2.01 s, 5 ms after the result), a second `system/init`, `status: requesting` naming the message, the reply, a result naming it (4.37 s), `completed`. The order the real session's transcript implied.
+- **Schema, 2.1.337:** `result.user_message_uuids` is how "a consumer that sent any of them can bind this result to its own send"; it and `user_message_uuid` are absent on a turn that consumed no client message and on zeroed results. `result.queued_turn_count` counts the user's sends still waiting when the result was produced, without the CLI's own queue entries. `task_notification.reason: "unfinished_at_resume"`: "Claude Code starts no turn for this row."
+
+### Adopted
+
+- The driver keeps the message an idle send opened a turn with (`unread_opener`) until its `started`. A `result` that arrives before that and does not name the message is the CLI's own when it carries `origin: {kind: "task-notification"}`, or when the CLI has said the message still waits (`queued`, on a CLI with `msg_lifecycle_v1`): no turn end, no context refresh, and the open turn takes the answer. A result that names the message ends the turn even without a `started`. A result with neither sign ends the turn as before.
+- If the CLI drops the waiting message after a result was set aside, the turn ends there (`TurnAborted`), since no other frame would end it.
+- Codex and ACP need nothing: Codex hands a message over as the input of `turn/start` and ends a turn by its id (`turn/completed {turn.id}`), and an ACP turn ends with the answer to its own `session/prompt` request, so neither can end the user's turn on another turn's end.
+
+### Not adopted
+
+- `queued_turn_count` and `result_index` are not read. `queued_turn_count` was `0` on the startup result while a message waited, so it could not have told the two apart.
+- The startup `task_notification` (`reason: "unfinished_at_resume"`) goes through the existing task mapping; nothing new is drawn for it.
+- A Stop sent in the gap stops only what runs then, and the CLI still runs the sent message (a Stop keeps the queue). The turn stays open and takes that answer; the user stops it with a second Stop.
+
+### Gate (Pass 71)
+
+- Hermetic: `claude::tests::a_result_before_the_sent_message_is_read_does_not_end_its_turn` (the result before and after the `queued` frame), `a_result_ends_the_turn_unless_it_is_known_to_be_the_clis_own`, `a_waiting_opener_the_cli_drops_ends_its_turn`; `tests/manager.rs` `a_result_before_the_first_message_is_read_leaves_its_turn_open` against fake-claude's `resume-notice` mode, which replays the captured startup frames (it failed before the change with `start t1, done t1, start t2, done t2`).
+- Live: the probes above, against claude 2.1.337 (the pin is 2.1.332). `just chat-smoke` was not run, and no case in it resumes a conversation with a background shell left unfinished.
+
+## Pass 72 — 2026-12-05: the Claude half of `just chat-smoke` on native Windows (claude 2.1.337)
 
 The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.337 on Windows Server 2025 (Git for Windows, Node 26, no Python), haiku. A first full Claude run passed 22 and failed 5; this pass made the failing tests portable and ran each of them again alone, plus the one that had passed on a failed `python3`.
 
@@ -2285,7 +2315,7 @@ The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.
 - The Codex test `driver_codex_send_now_answers_every_waiting_message` still asks for `python3`; Codex was not run on Windows.
 - Whether claude ever exits on its own after stdin closes on Windows (it outlived the 3 s grace twice) was not measured past the grace.
 
-### Gate (Pass 71)
+### Gate (Pass 72)
 
 - Live, claude 2.1.337, each test alone: `driver_stop_ends_claudes_detached_background_work` twice ("LIVE background stop: ran as [bash.exe(15348) under claude.exe, bash.exe(15172) under bash.exe, conhost.exe(688) under bash.exe, sleep.exe(16192) under bash.exe (msys)]; survived []"; the first run's walk had not yet followed the MSYS parent and missed `sleep.exe`), `claude_background_tasks_frees_a_parent_waiting_on_a_subagent` ("backgrounded=true async=true read_first=true agent=completed parent_hook=true"), `claude_send_now_spares_background_agents` (`send_now: "stopped"`, agent_ended=false, read=true), and the three handshake tests: all passed. Eight billed runs.
 - Hermetic: `cargo test -p chimaera-agent`, fmt and clippy clean.

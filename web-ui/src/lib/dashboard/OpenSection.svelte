@@ -23,7 +23,7 @@
   import type { OpenItem } from "../chat/openItems";
   import { inlineMarkdown } from "../shared/inlineMarkdown";
   import Chevron from "../shared/Chevron.svelte";
-  import { commsStore } from "../workspace/comms.svelte";
+  import { commsStore, isReport } from "../workspace/comms.svelte";
   import { focusKnowledgeEntry } from "../workspace/knowledge";
   import type { Session } from "../workspace/sessions";
   import { knowledgeLookup } from "../knowledge/store";
@@ -56,7 +56,8 @@
   // One open item expanded at a time across the list.
   openRowGroup();
 
-  const wakeRequests = $derived(commsStore.wsId === wsId ? commsStore.wakeRequests : []);
+  // A thread's waiting report asks nothing of the user: not a Needs-you card.
+  const wakeRequests = $derived(commsStore.wsId === wsId ? commsStore.wakeRequests.filter((r) => !isReport(r)) : []);
   const wakeFailures = $derived(commsStore.wsId === wsId ? commsStore.wakeFailures : []);
   const chats = $derived(openChats(sessions.values(), wsId, names));
 

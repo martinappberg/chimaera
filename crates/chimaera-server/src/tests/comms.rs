@@ -1,6 +1,6 @@
 //! Agent communication end to end (plan: docs/design/agent-communication-plan.md):
 //! messages on the Timeline, carried to claude on its next hook exactly
-//! once, broadcasts, the wake policy for idle chats (ask / never / auto / always,
+//! once, broadcasts, the wake policy for idle chats (ask / never / always,
 //! and a reply the reader asked for), the user's hand-over and wake
 //! answers, the chat journal annotation, and the switch.
 
@@ -388,7 +388,7 @@ async fn workspace_agents_and_addressing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcasts_reach_everyone_but_never_wake() {
     let state = test_state();
-    set_comms(&state, true, "auto").await;
+    set_comms(&state, true, "always").await;
     let ws = make_workspace(&state, "comms-all").await;
     let a = tui(&state, &ws, "ka");
     let b = tui(&state, &ws, "kb");
@@ -423,7 +423,8 @@ async fn broadcasts_reach_everyone_but_never_wake() {
 #[cfg(unix)]
 /// An idle chat and the wake policy: "ask" puts a request in Needs you (and
 /// announces it) and the user's Wake delivers; "never" leaves it for the
-/// user's hand-over; "auto" wakes at once.
+/// user's hand-over; a stored "auto" (the retired "Within limits") reads as
+/// "always" and wakes at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wake_policy_decides_what_an_idle_chat_gets() {
     let state = test_state();
@@ -512,9 +513,10 @@ async fn the_wake_policy_decides_what_an_idle_chat_gets() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "nothing left to hand over");
 
-    // Auto: woken straight away.
+    // A stored "auto": Always, woken straight away.
     lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
     set_comms(&state, true, "auto").await;
+    assert_eq!(comms(&state, &ws).await["wakes"], "always");
     let (_, text) = send(
         &state,
         &a,
@@ -530,16 +532,15 @@ async fn the_wake_policy_decides_what_an_idle_chat_gets() {
 }
 
 #[cfg(unix)]
-/// Always wakes past every cap, and loosening the policy lets go of the
-/// requests it no longer asks about: Within limits the plain asks, Always
-/// every one — their agents wake under the new policy.
+/// Loosening the policy to Always lets go of every waiting request, and
+/// under Always every message wakes, the same pair back to back included:
+/// no count holds a wake back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn always_has_no_caps_and_loosening_the_policy_releases_requests() {
+async fn always_wakes_every_time_and_loosening_the_policy_releases_requests() {
     let state = test_state();
     let ws = make_workspace(&state, "comms-always").await;
     let a = tui(&state, &ws, "ka");
     let (c1, _) = chat(&state, &ws, "comms-always-1").await;
-    let (c2, _) = chat(&state, &ws, "comms-always-2").await;
 
     // The default asks.
     let (_, text) = send(
@@ -555,52 +556,152 @@ async fn always_has_no_caps_and_loosening_the_policy_releases_requests() {
         "ask"
     );
 
-    // Within limits: the ask goes, and c1 wakes.
-    set_comms(&state, true, "auto").await;
-    journal_has(&state, &c1, "ask-first").await;
-    let body = comms(&state, &ws).await;
-    assert!(
-        body["wake_requests"].as_array().unwrap().is_empty(),
-        "{body}"
-    );
-
-    // Past the unattended limit Within limits asks; Always lets it go.
-    crate::comms::use_unattended_wakes_for_tests(&state, &ws);
-    let (_, text) = send(
-        &state,
-        &a,
-        "ka",
-        serde_json::json!({"to": c2, "text": "held-by-limit"}),
-    )
-    .await;
-    assert!(text.contains("keep going"), "{text}");
-    assert_eq!(
-        comms(&state, &ws).await["wake_requests"][0]["reason"],
-        "unattended"
-    );
+    // Always: the ask goes, and c1 wakes.
     set_comms(&state, true, "always").await;
     assert_eq!(comms(&state, &ws).await["wakes"], "always");
-    journal_has(&state, &c2, "held-by-limit").await;
+    journal_has(&state, &c1, "ask-first").await;
+    turns_started(&state, &c1, 1).await;
     assert!(comms(&state, &ws).await["wake_requests"]
         .as_array()
         .unwrap()
         .is_empty());
 
-    // Always: no gap, no round — the same pair again at once.
-    lock(&state.agents).get_mut(&c2).unwrap().state = agent_state::AgentState::Finished;
+    // Many fresh messages from one sender in a row: every one wakes.
+    for i in 0..6 {
+        lock(&state.agents).get_mut(&c1).unwrap().state = agent_state::AgentState::Finished;
+        let body = format!("again-{i}");
+        let (is_err, text) = send(
+            &state,
+            &a,
+            "ka",
+            serde_json::json!({"to": c1, "text": body}),
+        )
+        .await;
+        assert!(!is_err, "{text}");
+        assert!(text.contains("started a turn"), "wake {i}: {text}");
+        assert!(
+            !text.contains("wrap it up"),
+            "fresh messages are each their own: {text}"
+        );
+        journal_has(&state, &c1, &body).await;
+    }
+
+    state.chat.kill(&c1);
+    state.sessions.kill(&a).ok();
+}
+
+#[cfg(unix)]
+/// A back-and-forth that keeps waking agents is never held back: from its
+/// 4th wake the sender's answer says so and asks it to wrap up, the message
+/// still delivered and still waking. The user stepping in starts the count
+/// over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_back_and_forth_warns_the_sender_and_still_wakes() {
+    let state = test_state();
+    set_comms(&state, true, "always").await;
+    let ws = make_workspace(&state, "comms-warn").await;
+    let a = tui(&state, &ws, "ka");
+    let (c, _) = chat(&state, &ws, "comms-warn-1").await;
+
     let (_, text) = send(
         &state,
         &a,
         "ka",
-        serde_json::json!({"to": c2, "text": "no-cap-again"}),
+        serde_json::json!({"to": c, "text": "round-1"}),
     )
     .await;
     assert!(text.contains("started a turn"), "{text}");
-    journal_has(&state, &c2, "no-cap-again").await;
+    let root = text
+        .split("Sent (#")
+        .nth(1)
+        .and_then(|t| t.split(')').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap();
+    journal_has(&state, &c, "round-1").await;
+    turns_started(&state, &c, 1).await;
+    for round in 2..=6 {
+        lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
+        let body = format!("round-{round}");
+        let (is_err, text) = send(
+            &state,
+            &a,
+            "ka",
+            serde_json::json!({"to": c, "text": body, "reply_to": root}),
+        )
+        .await;
+        assert!(!is_err, "{text}");
+        assert!(text.contains("started a turn"), "round {round}: {text}");
+        assert_eq!(
+            text.contains(&format!(
+                "This conversation has woken an agent {round} times now: wrap it up unless you \
+                 have something new to add."
+            )),
+            round >= 4,
+            "round {round}: {text}"
+        );
+        journal_has(&state, &c, &body).await;
+    }
+    assert_eq!(crate::comms::thread_wakes_for_tests(&state, &ws, root), 6);
 
-    state.chat.kill(&c1);
-    state.chat.kill(&c2);
+    // The user's own prompt in a terminal agent starts the count over.
+    hook(&state, &a, "ka", "UserPromptSubmit").await;
+    assert_eq!(crate::comms::thread_wakes_for_tests(&state, &ws, root), 0);
+    lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
+    let (_, text) = send(
+        &state,
+        &a,
+        "ka",
+        serde_json::json!({"to": c, "text": "round-after", "reply_to": root}),
+    )
+    .await;
+    assert!(text.contains("started a turn"), "{text}");
+    assert!(!text.contains("wrap it up"), "{text}");
+
+    state.chat.kill(&c);
     state.sessions.kill(&a).ok();
+}
+
+/// The pace that stays: one session posts at most 10 messages a minute, and
+/// the 11th is refused with words that tell the sender what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_post_window_refuses_the_eleventh_message_in_a_minute() {
+    let state = test_state();
+    set_comms(&state, true, "always").await;
+    let ws = make_workspace(&state, "comms-pace").await;
+    let a = tui(&state, &ws, "ka");
+    let b = tui(&state, &ws, "kb");
+    for i in 0..10 {
+        let (is_err, text) = send(
+            &state,
+            &a,
+            "ka",
+            serde_json::json!({"to": b, "text": format!("note-{i}")}),
+        )
+        .await;
+        assert!(!is_err, "message {i}: {text}");
+    }
+    let (is_err, text) = send(
+        &state,
+        &a,
+        "ka",
+        serde_json::json!({"to": b, "text": "one-too-many"}),
+    )
+    .await;
+    assert!(is_err, "{text}");
+    assert_eq!(text, "too many messages this minute — batch them into one");
+    // Another session's window is its own.
+    let (is_err, text) = send(
+        &state,
+        &b,
+        "kb",
+        serde_json::json!({"to": a, "text": "hello"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+
+    for sid in [a, b] {
+        state.sessions.kill(&sid).ok();
+    }
 }
 
 #[cfg(unix)]
@@ -642,148 +743,40 @@ async fn a_request_landing_after_the_sweep_is_released() {
 }
 
 #[cfg(unix)]
-/// Inside the per-pair gap a fresh message is not stranded: it wakes its
-/// idle reader once the gap has passed — and another sender's message to
-/// the same reader isn't held by it.
+/// The user stepping in starts the conversations' wake counts over: a
+/// prompt the user sends (a chat's socket, a terminal's own hook) or a
+/// Wake, while a chat's own hook (it fires for a wake as well) doesn't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wake_inside_the_gap_comes_when_it_passes() {
+async fn the_user_stepping_in_starts_the_wake_count_over() {
     let state = test_state();
-    set_comms(&state, true, "auto").await;
-    let ws = make_workspace(&state, "comms-gap").await;
+    set_comms(&state, true, "always").await;
+    let ws = make_workspace(&state, "comms-stepped").await;
     let a = tui(&state, &ws, "ka");
-    let b = tui(&state, &ws, "kb");
-    let (c, _) = chat(&state, &ws, "comms-gap-fake").await;
-    let idle = |state: &Arc<AppState>| {
-        lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
-    };
-
+    let (c1, _) = chat(&state, &ws, "comms-stepped-1").await;
     let (_, text) = send(
         &state,
         &a,
         "ka",
-        serde_json::json!({"to": c, "text": "first-task"}),
+        serde_json::json!({"to": c1, "text": "counted"}),
     )
     .await;
     assert!(text.contains("started a turn"), "{text}");
-    journal_has(&state, &c, "first-task").await;
-    turns_started(&state, &c, 1).await;
-    idle(&state);
+    let root = text
+        .split("Sent (#")
+        .nth(1)
+        .and_then(|t| t.split(')').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap();
+    journal_has(&state, &c1, "counted").await;
+    turns_started(&state, &c1, 1).await;
+    assert_eq!(crate::comms::thread_wakes_for_tests(&state, &ws, root), 1);
 
-    let (_, text) = send(
-        &state,
-        &a,
-        "ka",
-        serde_json::json!({"to": c, "text": "second-task"}),
-    )
-    .await;
-    assert!(text.contains("wakes it again in"), "{text}");
-    assert!(!journal(&state, &c).contains("second-task"));
-    assert!(
-        comms(&state, &ws).await["wake_requests"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "held back, not asked"
-    );
-    let content = journal_has(&state, &c, "second-task").await;
-    assert!(content.contains("while you were idle"), "{content}");
-    idle(&state);
+    // A chat's own UserPromptSubmit also fires for a wake: it never counts.
+    let key = lock(&state.agents).get(&c1).unwrap().key.clone();
+    hook(&state, &c1, &key, "UserPromptSubmit").await;
+    assert_eq!(crate::comms::thread_wakes_for_tests(&state, &ws, root), 1);
 
-    let (_, text) = send(
-        &state,
-        &b,
-        "kb",
-        serde_json::json!({"to": c, "text": "other-sender"}),
-    )
-    .await;
-    assert!(
-        text.contains("started a turn"),
-        "another sender's gap is its own: {text}"
-    );
-    journal_has(&state, &c, "other-sender").await;
-
-    state.chat.kill(&c);
-    for sid in [a, b] {
-        state.sessions.kill(&sid).ok();
-    }
-}
-
-#[cfg(unix)]
-/// Agents get a round of wakes between two of the user's own actions in a
-/// workspace. Past it the user is asked once — one notification however
-/// many agents wait — and one Continue lets every held agent go on; a
-/// prompt the user sends (a chat's socket, a terminal's own hook) starts a
-/// new round too, while a chat's hook (it fires for a wake as well) doesn't.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn past_the_unattended_limit_the_user_is_asked_once_and_continue_lets_all_go_on() {
-    let state = test_state();
-    set_comms(&state, true, "auto").await;
-    let ws = make_workspace(&state, "comms-unattended").await;
-    let a = tui(&state, &ws, "ka");
-    let (c1, _) = chat(&state, &ws, "comms-unattended-1").await;
-    let (c2, _) = chat(&state, &ws, "comms-unattended-2").await;
-    crate::comms::use_unattended_wakes_for_tests(&state, &ws);
-
-    let (_, text) = send(
-        &state,
-        &a,
-        "ka",
-        serde_json::json!({"to": c1, "text": "held-one"}),
-    )
-    .await;
-    assert!(text.contains("keep going"), "{text}");
-    let (_, text) = send(
-        &state,
-        &a,
-        "ka",
-        serde_json::json!({"to": c2, "text": "held-two"}),
-    )
-    .await;
-    assert!(text.contains("keep going"), "{text}");
-    let body = comms(&state, &ws).await;
-    let requests = body["wake_requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 2, "{body}");
-    assert!(
-        requests.iter().all(|r| r["reason"] == "unattended"),
-        "{body}"
-    );
-    let announced = state
-        .notices
-        .since(0)
-        .into_iter()
-        .filter(|n| n.kind == notices::NoticeKind::Wake)
-        .count();
-    assert_eq!(announced, 1, "asked once, however many agents wait");
-
-    let wid = requests
-        .iter()
-        .find(|r| r["to_sid"] == c1.as_str())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (status, out) = request(
-        &state,
-        Method::POST,
-        &format!("/api/v1/workspaces/{ws}/comms/wakes/{wid}"),
-        Some(serde_json::json!({"wake": true})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{out}");
-    journal_has(&state, &c1, "held-one").await;
-    let content = journal_has(&state, &c2, "held-two").await;
-    assert!(content.contains("keep going"), "{content}");
-    assert!(comms(&state, &ws).await["wake_requests"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        crate::comms::unattended_wakes_for_tests(&state, &ws),
-        1,
-        "a new round; the released agent's wake counts against it"
-    );
-
-    // The user's own prompt in a chat (its socket's send) starts a new round.
+    // The user's own prompt in a chat (its socket's send) does.
     {
         use futures::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -809,7 +802,7 @@ async fn past_the_unattended_limit_the_user_is_asked_once_and_continue_lets_all_
             .await
             .unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while crate::comms::unattended_wakes_for_tests(&state, &ws) != 0 {
+        while crate::comms::thread_wakes_for_tests(&state, &ws, root) != 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the chat prompt didn't count"
@@ -819,18 +812,7 @@ async fn past_the_unattended_limit_the_user_is_asked_once_and_continue_lets_all_
         server.abort();
     }
 
-    // So does the user's own prompt in a terminal agent.
-    crate::comms::use_unattended_wakes_for_tests(&state, &ws);
-    hook(&state, &a, "ka", "UserPromptSubmit").await;
-    assert_eq!(crate::comms::unattended_wakes_for_tests(&state, &ws), 0);
-    // A chat's own UserPromptSubmit also fires for a wake: it never counts.
-    crate::comms::use_unattended_wakes_for_tests(&state, &ws);
-    let key = lock(&state.agents).get(&c2).unwrap().key.clone();
-    hook(&state, &c2, &key, "UserPromptSubmit").await;
-    assert_ne!(crate::comms::unattended_wakes_for_tests(&state, &ws), 0);
-
     state.chat.kill(&c1);
-    state.chat.kill(&c2);
     state.sessions.kill(&a).ok();
 }
 
@@ -883,8 +865,7 @@ async fn a_reply_the_asker_wanted_wakes_it_without_asking() {
         .unwrap()
         .is_empty());
 
-    // A follow-up question right away: its answer wakes the asker again —
-    // a reply is bounded by its conversation, not the per-sender gap.
+    // A follow-up question right away: its answer wakes the asker again.
     lock(&state.agents).get_mut(&c).unwrap().state = agent_state::AgentState::Finished;
     let (is_err, text) = send(
         &state,
@@ -925,7 +906,7 @@ async fn a_reply_the_asker_wanted_wakes_it_without_asking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_working_chat_hears_it_at_its_next_step_and_its_transcript_shows_it() {
     let state = test_state();
-    set_comms(&state, true, "auto").await;
+    set_comms(&state, true, "always").await;
     let ws = make_workspace(&state, "comms-busy").await;
     let a = tui(&state, &ws, "ka");
     let (c, ck) = chat(&state, &ws, "comms-busy-fake").await;
@@ -1287,7 +1268,7 @@ async fn switched_off_nothing_moves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_end_decides_only_what_missed_the_turn_and_only_once() {
     let state = test_state();
-    set_comms(&state, true, "auto").await;
+    set_comms(&state, true, "always").await;
     let ws = make_workspace(&state, "comms-turn-end").await;
     let a = tui(&state, &ws, "ka");
     let (c, _) = chat(&state, &ws, "comms-turn-end-fake").await;

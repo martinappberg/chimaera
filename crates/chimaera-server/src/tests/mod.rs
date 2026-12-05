@@ -56,6 +56,7 @@ mod settings;
 mod shell;
 mod subagents;
 mod support;
+mod threads;
 mod upload;
 mod upload_chunked;
 mod validate;

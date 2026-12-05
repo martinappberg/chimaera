@@ -483,18 +483,34 @@
     min-height: var(--line);
   }
 
-  /* The theme cards are the one wide control. Above the stacking breakpoint
-     their track may shrink below its content (the cards then wrap to three,
-     two a row) while the text track keeps a readable floor; every other
-     control keeps the auto track. Scoped to the wide layout: the stacked
-     query below redraws the grid and must win there. */
-  @container settings (width > 640px) {
-    .row:has(.cards) {
-      grid-template-columns: minmax(240px, 1fr) minmax(0, auto) 28px;
-    }
-    .control:has(.cards) {
-      min-width: 0;
-    }
+  /* The theme cards stack under the text at every width: title and reset on
+     one line, the card grid below at full width. They are a block of their
+     own height, so the row is flex, not the shared grid: WebKit left a grid
+     row at its height from the previous width after a resize (a container
+     query moving the tracks), and a wrapped last line of cards spilled over
+     the next row. */
+  .row:has(.cards) {
+    --card-w: 104px;
+    --card-gap: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .row:has(.cards) .text {
+    flex: 1 1 0;
+  }
+  .row:has(.cards) .reset-slot {
+    order: 1;
+    flex: none;
+    margin-left: 0;
+  }
+  .row:has(.cards) .control {
+    order: 2;
+    flex: 1 0 100%;
+    min-width: 0;
+    min-height: 0;
+    margin-left: 0;
+    justify-content: flex-start;
   }
 
   /* The toggle and the segmented bar are the shared primitives
@@ -628,14 +644,15 @@
   }
 
   /* --- theme cards --- */
+  /* A real grid of equal columns: every line starts at the same left edge,
+     whatever its label's width, and a short last line stays on the grid.
+     Four columns at most. */
   .cards {
-    --card-w: 92px;
-    --card-gap: 10px;
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, var(--card-w));
     gap: var(--card-gap);
-    /* Four windows to a row: an auto track sizes to its content, so without
-       a cap a long list of themes keeps widening instead of wrapping. */
+    width: 100%;
+    min-width: 0;
     max-width: calc(4 * var(--card-w) + 3 * var(--card-gap));
   }
 
@@ -708,6 +725,9 @@
     font-size: var(--text-xs);
     color: var(--muted);
     text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     transition: color 0.12s ease;
   }
 
