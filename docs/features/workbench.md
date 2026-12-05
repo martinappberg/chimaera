@@ -297,7 +297,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   too. They match the character typed, so they work on any keyboard layout (`fontChord`). Two further chords step through the
   sidebar instead of the panes: `⌃⌘A` (`keys.cycleAgents`) opens the next agent in its agents
   list and `⌃⌘T` (`keys.cycleTerminals`) the next terminal in its terminals list (off macOS,
-  `Alt+Shift+A/T`). Each wraps at the end and, from outside its group, starts at the first
+  `Alt+Shift+A/T`). The app menu's Ctrl+W/Ctrl+T/Ctrl+Shift+T/Ctrl+, also work in the Windows app,
+  where a focused terminal keeps Ctrl+W and Ctrl+T ([native app](native-app.md#menu-bar--tray)). Each wraps at the end and, from outside its group, starts at the first
   row. They open a row the way clicking it does, so an agent already shown in another pane is
   focused there; a detached window, which has no sidebar, ignores them.
 - **Empty panes & numbered moves.** `Mod+N` creates an empty pane to the right, up to

@@ -45,7 +45,7 @@ One line each; the full ownership per file is in the
 | `notify.rs` | The platform notifier. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
-| `menu.rs` · `tray.rs` | The menu bar; the tray status item. |
+| `menu.rs` · `tray.rs` | The menu bar (on Windows the page runs its chords, since WebView2 keeps them from the menu); the tray status item. |
 
 ## Invariants / gotchas
 
