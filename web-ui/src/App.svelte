@@ -5229,6 +5229,11 @@
             {needsYou}
           </span>
         {/if}
+        {#if windowsShell}
+          <!-- The header's free space is the window's caption: a long
+               workspace name ellipsizes before it is gone. -->
+          <span class="title-gap" aria-hidden="true"></span>
+        {/if}
         <button
           class="rail-collapse"
           title="hide sidebar ({keyHint("focusMode")})"
@@ -8458,6 +8463,11 @@
     height: var(--title-bar-height);
     padding: 0 8px 0 var(--title-menu-width);
     margin-bottom: 10px;
+  }
+
+  .windows-title-bar .workspace .title-gap {
+    flex: 1 0 var(--title-drag-min);
+    align-self: stretch;
   }
 
   /* A peeked rail floats over the stage below the title row (the strip is

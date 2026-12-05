@@ -477,8 +477,14 @@ app-build` (never the root `cargo`).
     rounded corners and shadow through DWM; maximize fits the work area and leaves an auto-hidden
     taskbar's edge free). The row's free space is a real caption: CSS `-webkit-app-region: drag`,
     which WebView2 turns into `HTCAPTION`, so drag, snap, double-click and the system menu are the
-    OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`. The taskbar keeps the
-    window's title and icon.
+    OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`; the gaps between controls stay
+    caption. Every pane's tab bar in the row and the rail's header keep at least 40 px of caption
+    (`--title-drag-min`, a `.title-gap` after the tabs and before the sidebar toggle): the tab strip
+    scrolls and a long workspace name ellipsizes first. WebView2 takes each element's region from its
+    box unclipped by a scroller, and the property inherits, so a tab scrolled out of view, or the
+    strip's edge fade, once reached over a neighbouring pane or the rail's header; the tab scroller
+    is one `no-drag` box and nothing inside it names a region (`PaneTabs.svelte`). The taskbar keeps
+    the window's title and icon.
   - *Snap layouts.* Windows shows the flyout only for a window answering `HTMAXBUTTON` from
     `WM_NCHITTEST`, which a page can't. So the shell lays a transparent, layered child window over the
     three buttons (as Windows Terminal does): it answers `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` (and

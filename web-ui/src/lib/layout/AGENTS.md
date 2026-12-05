@@ -56,6 +56,7 @@ Tests: `*.test.ts` beside the modules.
 - **The browser has no cross-window drag.** Only the native shell knows window geometry (`crossWindow.ts` header).
 - **The surface manifest never carries file contents.** It sends paths, session ids, and singleton names; at most one entry is `focused` (`surfaces.ts` header). The `surfaces` key is additive on the wire.
 - **The peeked rail never takes space.** While `RailPeek.open` the collapsed rail is `position: absolute` over the stage, so a hover cannot move the layout; closed it is width 0, as focus mode always had it, and now also `inert` (a sized but hidden rail would put its rows under `dnd.ts`'s geometry-based link targets). A drag that leaves the peek moves the rail off-screen with a transform instead of hiding it: the dragged row holds the pointer capture.
+- **A title-row region is not clipped.** In the Windows title row, WebView2 takes each element's `-webkit-app-region` from its unclipped box, and the property inherits: anything scrolled, clipped or absolutely placed past its container (a scrolled-away tab, the strip's edge fades) still drags or blocks the window there, over a neighbouring pane or the rail. Keep a region-bearing element inside its visible box, or give it `initial` (`PaneTabs.svelte`'s title-bar rules); measure with `WM_NCHITTEST` against the window, not the DOM.
 - **Never lose an edit on close.** The native shell never closes on a failed save; only an explicit Don't save discards (`windowClose.svelte.ts` header).
 
 ## Checks
