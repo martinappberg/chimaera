@@ -31,8 +31,8 @@ export interface AgentInfo {
    *  null when not installed. Surfaced in the launcher's version tooltip so
    *  "yours" vs "chimaera" is answerable at a glance. */
   path: string | null;
-  /** Whether POST /agents/{id}/install has a curated managed install.
-   *  False means the POST would 400 —
+  /** Whether the daemon has a curated managed install for this agent
+   *  (POST /agents/{id}/setup). False means that POST would be refused —
    *  no install chip; the docs link is the affordance. */
   managedInstall: boolean;
   /** Official docs URL — a clickable link on every launcher row. */

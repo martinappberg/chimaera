@@ -158,7 +158,6 @@
           <dt>Host</dt><dd>{details?.host ?? "Checking…"}</dd>
           <dt>Install location</dt><dd><code>{details?.root ?? "Checking…"}</code></dd>
           {#if agent.path}<dt>Executable for new sessions</dt><dd><code>{agent.path}</code></dd>{/if}
-          {#if operation?.exit_status !== null && operation?.exit_status !== undefined}<dt>Installer exit code</dt><dd>{operation.exit_status}</dd>{/if}
         </dl>
         {#if operation}
           <p class="output-label">Installer output{operation.truncated ? " · latest 64 KB" : ""}</p>
