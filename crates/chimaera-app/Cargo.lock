@@ -863,6 +863,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "urlencoding",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

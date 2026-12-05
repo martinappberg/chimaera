@@ -112,7 +112,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 - **Where it lives.** `shell/notices.rs` (`start`, `watch`, `apply`, `route_click`,
   `mark_seen`, `window_scoped`/`take_pending_focus`), `notify.rs` (macOS
   `UNUserNotificationCenter` + delegate, Dock tile badge/bounce; `notify-rust` on
-  Linux/Windows). Commands: `report_window_view`, `take_pending_focus`,
+  Linux/Windows), `notify/toast_identity.rs` (whom Windows shows a toast from). Commands: `report_window_view`, `take_pending_focus`,
   `notification_permission`, `request_notification_permission`, `open_notification_settings`,
   `test_notification`; event `focus-session`.
 - **Key behaviors.**
@@ -156,8 +156,30 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     `cargo run` has no notifications (logged once), and the isolated dev app ad-hoc signs its
     wrapper bundle for exactly this reason. The first notification ever raises the OS
     permission prompt.
+  - **Windows: toasts come from chimaera.** Windows shows a toast only for an
+    AppUserModelID it can resolve to an app, and names the toast, its notification-centre
+    group and its switch in Settings → System → Notifications after that app; a toast under
+    any other id is dropped silently, so without an id notify-rust posts as Windows
+    PowerShell. What resolves an unpackaged app is a Start-menu shortcut carrying the id
+    (`System.AppUserModel.ID`; name = the shortcut's, icon = its target exe's). A per-user
+    `HKCU\Software\Classes\AppUserModelId\<id>` registration alone does not: on Windows
+    Server 2025 such a toast reaches the notification history but is never shown (checked
+    live). The installed app posts under its bundle identifier `dev.chimaera.app`, which
+    Tauri's NSIS installer stamps on its Start-menu and desktop shortcuts, so it writes
+    nothing; its uninstaller deletes the shortcuts. An unbundled build (`target/debug`, the
+    isolated `chimaera-dev`) keeps a shortcut of its own, `chimaera-dev (<checkout>)` in the
+    user's Start-menu folder `chimaera-dev`, rewritten at start only when missing or pointing
+    elsewhere, under the isolated app's per-worktree identifier (or `dev.chimaera.app.dev`
+    for a plain build), never the release id; the folder's shortcuts whose exe is gone (a
+    removed worktree) are deleted at start. No registry key is written for either. The
+    process takes the same id (`SetCurrentProcessExplicitAppUserModelID`), so its windows
+    group on the taskbar under the id its toasts carry however it was started (a launch
+    from the shortcut already has it; a direct launch, such as an update's relaunch, would
+    otherwise group by exe path, apart from a pinned shortcut).
   - Linux/Windows: no subtitle line (it leads the body); a bounded number of shown
-    notifications wait for their click; alerts can't be taken back.
+    notifications wait for their click (on Windows a click on the toast's body is
+    notify-rust's default response, read with `wait_for_response`: its `wait_for_action`
+    reports it as a close); alerts can't be taken back.
 
 ## Browser notifications
 
@@ -205,8 +227,10 @@ remote host's alerts follow that host's settings.
 
 - Chimaera's sounds on Linux depend on the notification server honouring `sound-file`.
 
-- Linux and Windows notifications are build-checked only; the click route and the Dock/launcher
-  badge there have not been driven on real desktops.
+- Linux notifications are build-checked only. On Windows a dev build's toast has been seen
+  live under its own name and icon (Windows Server 2025, posted through notify-rust under the
+  app's id); a click on one, the taskbar badge, and the installed build's toasts have not been
+  driven there. A click reaches the app only while it runs (no COM activator is registered).
 - Hook-less agent TUIs (Codex, Antigravity, Grok and Cursor; legacy Gemini records) have no
   authoritative attention edges, so they produce no automatic turn/approval notices. Their
   rail dots use output activity. All five chat providers use protocol state; an eligible
