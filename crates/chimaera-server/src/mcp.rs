@@ -2640,6 +2640,27 @@ async fn read_agent(
     tool_error(format!("session {sid} is gone"))
 }
 
+/// The bounded look `read_agent` gives at a LIVE session, for the daemon's
+/// own use (a context-linked thread's first message): a terminal agent's
+/// screen text, a chat's journal tail. `None` when there is nothing to show.
+pub(crate) async fn session_digest(
+    state: &Arc<AppState>,
+    sid: &str,
+    items: usize,
+) -> Option<String> {
+    if state.sessions.get(sid).is_some() {
+        let screen = screen_text_blocking(state, sid.to_string(), items).await;
+        return (!screen.trim().is_empty()).then_some(screen);
+    }
+    let info = state.chat.get(sid)?;
+    let pending = info.pending_permission;
+    let path = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    match tokio::task::spawn_blocking(move || render_journal_tail(&path, items, pending)).await {
+        Ok(Ok(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
+}
+
 /// Render the last `max_items` conversation items of a chat journal as
 /// compact text: message heads, tool titles, permission asks. Blocking fs —
 /// callers run it off the reactor. Output is bytes-capped (tail wins).

@@ -63,7 +63,7 @@ Recorded 2026-07-10. That blockage usually happened below chimaera's event layer
 - A block resolved `sent` while a turn runs is `midTurn` in the UI; the turn-end artifact scan looks past it (Pass 38).
 - A fresh-turn send echoes `queued:false` (omitted) and gets no update. Transcript-seeded messages carry no `id` (Pass 8).
 - `SendIfRunning` joins the running turn or settles `Dropped`; it never opens a turn (Pass 39). Its echo pairs with its caller-minted key, never by position.
-- `UserMessage.origin` tags `remote` (claude Remote Control), `restart` (the restart pick-up message), `agent` and `mastermind` (agent communication). The manager stamps daemon-sent origins through its Send↔echo reservation, so no driver carries the tag (Pass 30; Pass 32; Pass 39).
+- `UserMessage.origin` tags `remote` (claude Remote Control), `restart` (the restart pick-up message), `agent` and `mastermind` (agent communication), `thread` (a context-linked thread's first message: the daemon's quoted look at the parent conversation, then the user's own text). The manager stamps daemon-sent origins through its Send↔echo reservation, so no driver carries the tag (Pass 30; Pass 32; Pass 39).
 - Rewind (`find_fork_cut`) tombstones every queued echo before the cut whose delivery is not also before it. The "checkpoint right after its own echo" shortcut matches the echo's id; id-less pre-upgrade echoes still count as their checkpoint's own. The Timeline never titles the next turn with a message read mid-turn (Pass 38).
 
 ## User stop: TurnAborted.interrupted

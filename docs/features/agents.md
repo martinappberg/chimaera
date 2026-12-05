@@ -553,13 +553,23 @@ which the free plans still have. Once available, the host's account-specific cat
   belongs to instead of piling up as more top-level rows. Nesting is one level deep. Settings →
   Agents → **Threads** (`agents.threads.enabled`, default on) turns the feature off.
 - **How it's used.**
-  - **New thread.** Right-click an agent row → **New thread**. A fresh conversation starts with
-    the same agent, on the same surface (chat or terminal), in the parent's folder, and for a chat
-    on the parent's current model. It opens in the focused pane. On a thread's own row, **New
-    thread** starts a sibling.
-  - **From a chat.** The composer's thread button opens a small card: an optional first message
-    (prefilled from the draft, which is cleared once the thread starts), **Options** (Agent,
-    Model, Worktree) and **Start thread** (⌘/Ctrl-Enter). An agent can also suggest a thread: the
+  - **New thread.** Right-click an agent row → **New thread…** opens a small card beside the row:
+    an optional first message (one line that grows as you type), one line saying what the thread
+    will be ("Claude Code · same model · no context"; the parent's model by name where the row
+    knows it) and **Start thread** (⌘/Ctrl-Enter; with nothing typed, Enter alone). That line
+    unfolds **Agent**, **Model**, **Worktree** and **Context**. Untouched, it starts a fresh
+    conversation with the same agent, on the same surface (chat or terminal), in the parent's
+    folder, and for a chat on the parent's current model. A first message or Context makes it a
+    chat where the agent can be one. It opens in the focused pane. On a thread's own row it
+    starts a sibling.
+  - **Context.** Off (the default), the thread starts clean. On, its first message opens with
+    where the parent conversation stands: the daemon quotes the parent's last lines (the bounded
+    look `read_agent` gives, at most 24 items and 4 kB) ahead of your own first message, and
+    asks nothing of the parent. The thread's transcript shows it as one closed line, "Context
+    from ⟨parent⟩", above your words. With no first message the agent is asked to say in a line
+    or two what it takes the state to be and then wait.
+  - **From a chat.** The composer's thread button opens the same card (the first message
+    prefilled from the draft, which is cleared once the thread starts). An agent can also suggest a thread: the
     chat draws a **Suggested thread** card with the title, the reason, the first message behind a
     disclosure, Options, **Do it here** and **Start thread** ([chat-mode.md](chat-mode.md#threads-in-the-chat)).
   - **Send to parent.** A reply in a thread's chat has a send-to-parent action: the reply goes to
@@ -667,6 +677,13 @@ which the free plans still have. Once available, the host's account-specific cat
     own (a row beside it, not under it); the user can start either kind either way
     (`POST /sessions` with `suggestion` and `suggested_by` instead of `parent`). The card lives in the chat journal, so it survives a reload, a restart and
     a reopen, and every window shows the same state.
+  - **Context is quoted, never the user's words.** `POST /sessions` with `parent` and
+    `context: true` (a chat thread, never with `resume`) has the daemon write the first message
+    (`thread_context.rs`, `UserMessage.origin: "thread"`): a header naming the parent, its lines
+    each led by `> `, an end line, then the user's own text. Naming, the Timeline's headline and
+    `@term:` grants read only what follows the block (`thread_context::body`), so nothing quoted
+    names a conversation or links a terminal. A parent with nothing said yet starts a plain
+    thread. The web UI parses the same shape (`chat/threadContext.ts`); change the two together.
   - **A reopened thread goes back where it was.** `POST /sessions` with `resume` reads the
     conversation's Recents row (`lineage_of`) and restores its origin and parent. A `parent` in
     the request wins over the remembered one.
@@ -976,6 +993,7 @@ _Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://g
 - **Decided in the session (each a yes to the option offered):** a finished thread "stays under its parent, folded", one click from running again, rather than going to the flat Recents list. A thread starts with its parent's id and title and reads the parent on demand; no summary of the parent is generated or copied in, so starting a thread costs the parent nothing. The existing fork is the way to start with the history, and a fork nests under its source.
 - **One level (verbatim, as a question he then settled with the requester):** "I assume only one level of nesting would be sufficient?"
 - **Deliberately left for later, in his words:** agent-suggested threads, "similar behavior to Claude Desktop etc. where the agent also suggests 'threads' … [here you can choose which model to spawn the task from in that case]" — "I think we should plan for this as well. It comes as a follow up PR". Also from his comment on the issue: "drag and drop for current sessions/chats so that you can nest them if you want (or pull them out) from the side bar", and "'orchestrator' functionality so that threads are aware that they are nested".
+- **Starting with context (verbatim, 2026-12-04):** "we should def have the context link possibly (from either option)", and of the rail's instant New thread: it "leaves us no options to choose which agent you would have etc". Asked for a design, he approved one card for both places and added: "try to strip it down so it doesnt get too convoluted".
 - **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
 - **Scope added in the session, 2026-12-04, at his request (no reasons captured):** agent-suggested threads (the `suggest_thread` card, with the agent and model to start it on), a thread started from the chat composer, "Send to parent" on a thread's reply, drag to reorder, nest and pull out rail rows, ended threads nested in the full Recents list with "Archive all" on "N earlier", and the `agents.threads.enabled` switch. Later the same day, from his notes while trying it: thread rows nearly as tall as agent rows with agents a little apart ("to make the distinction"); no confirmation on a drag ("that just makes it too hard"), a brief wash where the row lands instead; killing an agent with threads "should DEF have a confirmation"; an agent and its threads wake each other without asking, "so things dont get stuck for no reason"; agents see the live hierarchy at each message instead of being restricted by it; a suggestion can be a thread ("an adjacent task that fits in under") or a session ("something more and bigger"); rows do not reorder themselves by activity; "I dont think you should be allowed to nest a main session with nested sessions".
 

@@ -9,7 +9,8 @@
   /**
    * The options a new thread starts with, as labelled rows (label left,
    * value and a chevron right): where it goes (a suggestion card only: a
-   * thread under this chat or a session of its own), Agent, Model, Worktree. One component for an
+   * thread under this chat or a session of its own), Agent, Model, Worktree,
+   * Context (the "New thread" card only). One component for an
    * agent's suggestion card (its Options popover) and the composer's "New
    * thread" popover, so the two never drift. Agent and Model open the shared
    * menu with the current pick checked; Worktree is a switch (off: the
@@ -125,6 +126,20 @@
       />
     </span>
   </div>
+  {#if choice.context !== undefined && choice.own !== true}
+    <div class="row">
+      <span class="label" title="On: the thread starts with where this conversation stands. Off: it starts clean"
+        >Context</span
+      >
+      <span class="switch">
+        <Switch
+          on={choice.context}
+          label="Start with where this conversation stands"
+          onToggle={(on) => onChange({ ...choice, context: on })}
+        />
+      </span>
+    </div>
+  {/if}
 </div>
 
 <style>

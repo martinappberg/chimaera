@@ -293,7 +293,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   move focus and tabs by keyboard.
 - **How it's used.** Zoom a pane: bar button, double-click a tab, or `Mod2+Enter` (a "restore"
   badge appears). Focus mode (hide the left rail): `Mod+B` keeps sessions reachable through
-  a slim strip. `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
+  a slim strip of the rail's top-level rows (an agent's chip stands for its threads: lit while
+  one of them is focused, marked when one has output not looked at). `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
   the neighbor — or, when there is no pane in that direction, **auto-splits a new one** on that
   side (capped at `MAX_PANES` and a minimum pane size); `Mod+1–9` focuses that numbered pane;
   `⌘+`/`⌘−`/`⌘0` bump or reset one pane's terminal/markdown font, and zoom an HTML or browser

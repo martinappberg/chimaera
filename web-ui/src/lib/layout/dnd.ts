@@ -223,6 +223,9 @@ export interface LayoutCtrl {
       /** A session of its own beside `sessionId`, not a thread under it
        *  (a suggestion the user starts that way). */
       own?: boolean;
+      /** Start it with where `sessionId`'s conversation stands (a chat
+       *  thread; the daemon writes it into the first message). */
+      context?: boolean;
     },
   ): void;
   /**

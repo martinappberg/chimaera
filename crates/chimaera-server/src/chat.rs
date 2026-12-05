@@ -299,7 +299,15 @@ pub(crate) fn spawn_signal_task(state: Arc<AppState>) {
                     // the UserPromptSubmit hook (the TUI's autolink path)
                     // does not fire under -p stream-json. Runs outside
                     // apply_chat_event: autolink takes the agents lock.
-                    if let AgentEvent::UserMessage { text, .. } = &entry.ev {
+                    if let AgentEvent::UserMessage { text, origin, .. } = &entry.ev {
+                        // Quoted context is other people's text: a mention
+                        // inside it grants nothing.
+                        let text = match origin.as_deref() {
+                            Some(chimaera_agent::model::ORIGIN_THREAD) => {
+                                crate::thread_context::body(text)
+                            }
+                            _ => text.as_str(),
+                        };
                         let notes = crate::mcp::autolink_mentions(&state, &id, text);
                         for note in notes {
                             tracing::info!(%id, %note, "chat @term mention linked");

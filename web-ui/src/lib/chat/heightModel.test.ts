@@ -83,6 +83,17 @@ describe("block height model", () => {
       ({ uid: 5, kind: "user", text: "look", attachments: attachmentPaths.length, attachmentPaths, checkpoint: null, id: null, origin: null, forkSeq: 0 }) as ChatBlock;
     expect(blockWeight(user(["/u/image-1.png"]), null, 100) - blockWeight(user([]), null, 100)).toBe(5.5);
   });
+
+  it("weighs a thread's context block as its closed line and the user's words", () => {
+    const quoted = Array.from({ length: 40 }, (_, i) => `> user: line ${i}`).join("\n");
+    const user = (text: string, origin: string | null): ChatBlock =>
+      ({ uid: 6, kind: "user", text, attachments: 0, attachmentPaths: [], checkpoint: null, id: null, origin, forkSeq: 0 }) as ChatBlock;
+    const withWords = `[context from "A" (s-1) — x]\n${quoted}\n[end of context]\n\nlook`;
+    expect(blockWeight(user(withWords, "thread"), null, 100)).toBe(1 + blockWeight(user("look", null), null, 100));
+    expect(blockWeight(user(`[context from "A" (s-1) — x]\n${quoted}\n[end of context: wait]`, "thread"), null, 100)).toBe(1);
+    // Only the daemon's own (origin `thread`) is read as a context block.
+    expect(blockWeight(user(withWords, null), null, 100)).toBeGreaterThan(20);
+  });
 });
 
 describe("the unfolded trailing run", () => {

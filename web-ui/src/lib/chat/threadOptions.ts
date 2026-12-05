@@ -1,6 +1,7 @@
 /**
  * The choices a new thread starts with (`ThreadOptions.svelte`): which agent,
- * which of its models, and whether it gets a worktree. Shared by an agent's
+ * which of its models, whether it gets a worktree, and whether it starts
+ * with where this conversation stands. Shared by an agent's
  * suggestion card and the composer's "New thread" popover. Pure, so the
  * fallbacks are tested.
  */
@@ -22,6 +23,11 @@ export interface ThreadChoice {
    *  thread under it. Absent where that is not on offer (the composer's
    *  "New thread"). */
   own?: boolean;
+  /** Start it with where this conversation stands (the daemon writes that
+   *  into its first message). Absent where that is not on offer (an agent's
+   *  suggestion stands on its own). Never with `own`: a session of its own
+   *  has no parent to take it from. */
+  context?: boolean;
 }
 
 /** The agents a thread can run as: installed, current, and able to chat. */
@@ -65,6 +71,44 @@ export interface ThreadStart {
   title?: string;
   /** A session of its own, not nested under this chat. */
   own?: boolean;
+  /** Start with where the parent conversation stands. */
+  context?: boolean;
+}
+
+/** What a choice holds beyond a plain start, for a folded Options line
+ *  ("Codex · worktree · context"); empty when nothing was changed. */
+export function threadChoiceSummary(choice: ThreadChoice, chatAgent: string, agents: readonly ThreadAgent[]): string {
+  const parts: string[] = [];
+  const agent = agents.find((a) => a.id === choice.agent);
+  if (choice.agent !== chatAgent) parts.push(agent?.name ?? choice.agent);
+  if (choice.model !== null) parts.push(threadModelLabel(choice.model, agent, chatAgent));
+  if (choice.worktree) parts.push("worktree");
+  if (choice.context === true && choice.own !== true) parts.push("context");
+  return parts.join(" · ");
+}
+
+/** A choice in full, for the "New thread" card's folded line: what the
+ *  thread runs on and whether it starts with context, said even when
+ *  nothing was changed ("no context"). The agent's name leads the line and
+ *  is not repeated here. `chatModel` is the parent's current model as it
+ *  labels it, where that is known: a thread on the same agent starts on it. */
+export function threadChoiceLine(
+  choice: ThreadChoice,
+  chatAgent: string,
+  agents: readonly ThreadAgent[],
+  chatModel: string | null = null,
+): string[] {
+  const agent = agents.find((a) => a.id === choice.agent);
+  const model =
+    choice.model !== null
+      ? threadModelLabel(choice.model, agent, chatAgent)
+      : choice.agent === chatAgent
+        ? (chatModel ?? "same model")
+        : "default model";
+  const parts = [model];
+  if (choice.worktree) parts.push("worktree");
+  if (choice.context !== undefined) parts.push(choice.context ? "with context" : "no context");
+  return parts;
 }
 
 /** The start request for a choice; the chat's own agent goes as null. */
@@ -76,5 +120,6 @@ export function threadStart(choice: ThreadChoice, chatAgent: string, prompt: str
   if (suggestion !== undefined) first.suggestion = suggestion;
   if (choice.worktree) first.worktree = true;
   if (choice.own === true) first.own = true;
+  else if (choice.context === true) first.context = true;
   return first;
 }

@@ -121,7 +121,7 @@
     onRecallWaiting?: () => boolean;
     /** The "New thread" button and its card; absent when threads are off or
      *  the chat cannot start one. `chatAgent` is this chat's own agent. */
-    newThread?: { chatAgent: string; onStart: (first: ThreadStart) => void } | null;
+    newThread?: { chatAgent: string; chatModel?: string | null; onStart: (first: ThreadStart) => void } | null;
   }
 
   let {
@@ -1299,6 +1299,7 @@
     <NewThreadPopover
       draft={threadDraft}
       chatAgent={newThread.chatAgent}
+      chatModel={newThread.chatModel}
       host={uid}
       onStart={startThread}
       onClose={closeThread}

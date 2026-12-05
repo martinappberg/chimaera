@@ -2,6 +2,7 @@ import { FINISHED_FOLD_MIN } from "./activityFold";
 import { failureLines } from "./failureText";
 import { hookNotice } from "./hookNotice";
 import type { ChatBlock } from "./store.svelte";
+import { parseThreadContext } from "./threadContext";
 
 /**
  * A content-based height model for transcript blocks that are NOT mounted —
@@ -90,14 +91,18 @@ export function blockWeight(
   switch (block.kind) {
     case "message":
       return textLines(renderedMarkdown(block.text), charsPerLine) + embedLines(block.text) + 1;
-    case "user":
+    case "user": {
       // Bubbles wrap narrower than the column and carry padding; a row of
       // picture tiles (AttachmentStrip, 112px) sits above one with images.
-      return (
-        textLines(block.text, charsPerLine * 0.75) +
-        1.5 +
-        (block.attachmentPaths.length > 0 ? 5.5 : 0)
-      );
+      // A thread's context block draws as one closed line above the bubble
+      // (none when the thread started without words of its own).
+      const context = block.origin === "thread" ? parseThreadContext(block.text) : null;
+      const bubble =
+        context === null
+          ? textLines(block.text, charsPerLine * 0.75) + 1.5
+          : 1 + (context.body !== "" ? textLines(context.body, charsPerLine * 0.75) + 1.5 : 0);
+      return bubble + (block.attachmentPaths.length > 0 ? 5.5 : 0);
+    }
     case "agent_message":
       // A card per message: its sender line, then the body at card width;
       // the raw text in one plain card when no header parsed.

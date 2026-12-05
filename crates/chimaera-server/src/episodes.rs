@@ -102,8 +102,24 @@ impl ChatEpisodes {
         let acc = self.sessions.entry(sid.to_string()).or_default();
         match ev {
             AgentEvent::UserMessage {
-                text, id, queued, ..
+                text,
+                id,
+                queued,
+                origin,
+                ..
             } => {
+                // A context-linked thread's first message: its headline is
+                // the user's words, or that it began from context.
+                let text = match origin.as_deref() {
+                    Some(chimaera_agent::model::ORIGIN_THREAD) => {
+                        match crate::thread_context::body(text) {
+                            "" => "Started with context from its parent conversation".to_string(),
+                            body => body.to_string(),
+                        }
+                    }
+                    _ => text.clone(),
+                };
+                let text = &text;
                 if *queued {
                     if let Some(id) = id {
                         if acc.queued.len() >= QUEUED_MAX {

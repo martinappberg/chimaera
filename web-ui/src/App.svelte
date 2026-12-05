@@ -105,6 +105,7 @@
   import { volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
+    loadUploadTransport,
     reportUploadError,
     setUploadPathInserter,
     trackFileOp,
@@ -263,14 +264,13 @@
   import {
     activateKnowledgeWorkspace,
     focusKnowledgeEntry,
+    knowledge,
     registerKnowledgeOpener,
     setKnowledgeRoot,
   } from "./lib/workspace/knowledge";
-  // Register the active workspace's id-reference sources (chat chips,
-  // previews): its knowledge, then plugins' `references/1` — side-effect
-  // imports.
-  import "./lib/knowledge/references";
-  import "./lib/plugins/references";
+  // The active workspace's id-reference sources (chat chips, previews), its
+  // knowledge and plugins' `references/1`, load on first need: see
+  // `referenceSourceLoader` below.
   import { registerAskAgent } from "./lib/shared/askAgent";
   // From the start: a page's activation is told from the app's own input
   // (`shared/paneFrame.ts`), including input before the page mounted.
@@ -428,7 +428,7 @@
   import { Connection } from "./lib/net/connection.svelte";
   import { focusOnMount } from "./lib/shared/focusOnMount";
   import { InlineRename } from "./lib/shared/inlineRename.svelte";
-  import Launcher from "./lib/workspace/Launcher.svelte";
+  import type Launcher from "./lib/workspace/Launcher.svelte";
   import SessionGlyph from "./lib/shared/SessionGlyph.svelte";
   import BranchChip from "./lib/shared/BranchChip.svelte";
   import WakeRing from "./lib/shared/WakeRing.svelte";
@@ -437,6 +437,7 @@
   import { requestSettingsSection, settingsOpen } from "./lib/settings/jump";
   import { setAgentNames } from "./lib/chat/agentNameLookup";
   import type QuickOpen from "./lib/workspace/QuickOpen.svelte";
+  import type NewThreadPopover from "./lib/chat/NewThreadPopover.svelte";
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
@@ -892,10 +893,16 @@
   /** The agents as the rail draws them: each one with its threads (running,
    *  and ended ones from Recents) under it (workspace/threads.ts). */
   const agentGroups = $derived(groupAgents(agentSessions, recentsRail.visible, threadsOn));
-  /** Agents in drawn order (a head, then its threads): the focus strip's
-   *  chips. */
+  /** Agents in drawn order (a head, then its threads). */
   const railAgents = $derived(flatOrder(agentGroups));
   const railSessions = $derived([...shellSessions, ...railAgents]);
+  /** The focus strip's chips: the rail's top-level rows only. An agent's
+   *  chip stands for its threads too (`under`): it is lit while one of them
+   *  is focused and marked when one has output not looked at. */
+  const stripChips = $derived([
+    ...shellSessions.map((s) => ({ s, under: [] as Session[] })),
+    ...agentGroups.map((g) => ({ s: g.head, under: g.threads })),
+  ]);
   const sessionsById = $derived(new Map(sessions.map((s) => [s.id, s])));
   /** terminal session id -> agent session id (one agent per terminal). */
   const linksByTerminal = $derived(new Map(links.map((l) => [l.terminal_id, l.agent_id])));
@@ -1047,6 +1054,66 @@
   });
   $effect(() => {
     const idle = setTimeout(loadQuickOpen, 2500);
+    return () => clearTimeout(idle);
+  });
+  // The new-agent popover is never on screen at start either: it loads with
+  // quick open once the window is idle (so a hover on the chevron finds it),
+  // or with its first open if that comes sooner.
+  let LauncherView = $state<typeof Launcher | null>(null);
+  function loadLauncher(): void {
+    if (LauncherView !== null) return;
+    import("./lib/workspace/Launcher.svelte").then(
+      (m) => {
+        LauncherView = m.default;
+      },
+      (err: unknown) => {
+        console.error("Agent launcher failed to load", err);
+        if (launcher.open) {
+          launcher.closeMenu();
+          showFlash("The agent menu couldn't open — reload the window and try again.");
+        }
+      },
+    );
+  }
+  $effect(() => {
+    if (launcher.open) loadLauncher();
+  });
+  // Ids become chips only once a source has something to answer from: a
+  // knowledge provider's snapshot with id shapes, or a plugin switched on
+  // here. Both need the daemon, so each source's module loads then. It
+  // subscribes to its store on load and so registers from the current value
+  // at once, as the static import did once the snapshot or plugin list came;
+  // a frame before that is covered by the full read it starts with. A failed
+  // load says so and retries with the store's next change.
+  function referenceSourceLoader(load: () => Promise<unknown>, what: string): () => void {
+    let loading: Promise<unknown> | null = null;
+    return () => {
+      loading ??= load().catch((err: unknown) => {
+        loading = null;
+        console.error(`${what} references failed to load`, err);
+        showFlash(`${what} links couldn't load — reload the window to see them.`);
+      });
+    };
+  }
+  const loadKnowledgeReferences = referenceSourceLoader(() => import("./lib/knowledge/references"), "Knowledge");
+  const loadPluginReferences = referenceSourceLoader(() => import("./lib/plugins/references"), "Extension");
+  $effect(() => {
+    const k = $knowledge;
+    if (k !== null && k.provider !== null && k.id_shapes.length > 0) loadKnowledgeReferences();
+  });
+  $effect(() => {
+    if ($workspacePlugins?.plugins.some((p) => p.active) === true) loadPluginReferences();
+  });
+  // Once idle, the launcher and the upload transport load: an upload started
+  // while the link is down must find its transport here, as a chunk can't
+  // load then.
+  $effect(() => {
+    const idle = setTimeout(() => {
+      loadLauncher();
+      loadUploadTransport().catch(() => {
+        // Logged there; the next upload asks again and its chip says so.
+      });
+    }, 2500);
     return () => clearTimeout(idle);
   });
   let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
@@ -4037,21 +4104,30 @@
   function startThread(
     parent: Session,
     agent: string | null = null,
-    first: { model?: string; prompt?: string; suggestion?: string; worktree?: boolean; title?: string } = {},
+    first: {
+      model?: string;
+      prompt?: string;
+      suggestion?: string;
+      worktree?: boolean;
+      title?: string;
+      context?: boolean;
+    } = {},
   ): void {
     const group = agentGroups.find(
       (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
     );
     threadFolds.unfold(originOf(group?.head ?? parent));
     const own = parent.agent_kind ?? "claude";
-    const info = agent === null ? undefined : launcher.agents?.find((a) => a.id === agent);
-    // Another agent's thread is a chat where the parent is one and that
-    // agent can be; a first message needs a chat.
+    const canChat = launcher.agents?.find((a) => a.id === (agent ?? own))?.chatCapable === true;
+    // A thread is on its parent's surface, except that a first message or
+    // context needs a chat, which any agent that can chat gets; another
+    // agent's thread is a chat only where it can be one.
+    const wantsChat = first.prompt !== undefined || first.context === true;
     const ui =
-      agent === null || agent === own
-        ? (parent.ui ?? "term")
-        : info?.chatCapable === true && (parent.ui === "chat" || first.prompt !== undefined)
-          ? "chat"
+      canChat && (parent.ui === "chat" || wantsChat)
+        ? "chat"
+        : agent === null || agent === own
+          ? (parent.ui ?? "term")
           : "term";
     const { title, ...rest } = first;
     startAgent({ agent: agent ?? own, ui, parent: parent.id, ...rest, ...(title ? { titleHint: title } : {}) });
@@ -4115,6 +4191,34 @@
     } finally {
       armTombstoneExpiry([id]);
     }
+  }
+
+  /** The rail's "New thread…": the composer's card, beside the row it was
+   *  asked from, loaded with the first ask (it stays out of the entry). */
+  let NewThreadView = $state<typeof NewThreadPopover | null>(null);
+  let railThread = $state<{ id: string; agent: string; model: string | null; row: HTMLElement } | null>(null);
+  function openRailThread(s: Session, row: HTMLElement): void {
+    // A terminal agent's row carries its model (the statusline heartbeat); a
+    // chat's does not, and the card then says "same model".
+    railThread = { id: s.id, agent: s.agent_kind ?? "claude", model: s.usage?.model ?? null, row };
+    if (NewThreadView !== null) return;
+    import("./lib/chat/NewThreadPopover.svelte").then(
+      (m) => {
+        NewThreadView = m.default;
+      },
+      (err: unknown) => {
+        console.error("New thread failed to load", err);
+        railThread = null;
+        showFlash("New thread couldn't open — reload the window and try again.");
+      },
+    );
+  }
+  /** Close the card; focus goes back to its row. */
+  function closeRailThread(): void {
+    const id = railThread?.id;
+    railThread = null;
+    if (id === undefined) return;
+    railNav?.querySelector<HTMLElement>(`[data-rail-agent="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
   }
 
   /** The running threads under an agent's row (none for a thread, or with
@@ -4983,10 +5087,11 @@
               }}
               oncontextmenu={(e) => {
                 const wt = s.kind === "agent" ? (s.managed_worktree ?? null) : null;
+                const row = e.currentTarget;
                 contextMenu.openAt(e, [
                   ...(s.kind === "agent" && s.alive && threadsOn
                     ? [
-                        { label: "New thread", onSelect: () => startThread(s) },
+                        { label: "New thread…", onSelect: () => openRailThread(s, row) },
                         "separator" as const,
                       ]
                     : []),
@@ -5978,12 +6083,17 @@
              detached solo window is just its own tabs — the roster following
              it in reads as the whole workbench tagging along (found live). -->
         <div class="chips">
-          {#each railSessions as s (s.id)}
+          {#each stripChips as { s, under } (s.id)}
+            {@const news = isUnread(s.id) || foldMark(under, isUnread) === "unread"}
             <button
               class="chip"
-              class:focused={s.id === focusedSessionId}
-              class:unread={isUnread(s.id)}
-              title={isUnread(s.id) ? "finished — output you haven't looked at" : (s.title ?? undefined)}
+              class:focused={s.id === focusedSessionId || under.some((t) => t.id === focusedSessionId)}
+              class:unread={news}
+              title={news
+                ? isUnread(s.id)
+                  ? "finished — output you haven't looked at"
+                  : "a thread finished — output you haven't looked at"
+                : (s.title ?? undefined)}
               onclick={() => openSess(s.id)}
             >
               <!-- The type glyph replaces both the dot and the old "$ "
@@ -5999,7 +6109,7 @@
                 backgrounded={backgrounded(s)}
               />
               <span class="chip-name">{displayNames.get(s.id) ?? displayName(s)}</span>
-              {#if isUnread(s.id)}
+              {#if news}
                 <span class="chip-unread" aria-hidden="true"></span>
               {/if}
             </button>
@@ -6044,8 +6154,8 @@
   {/if}
 </div>
 
-{#if launcher.open && activeWsId !== null && launcher.anchor !== null}
-  <Launcher
+{#if launcher.open && activeWsId !== null && launcher.anchor !== null && LauncherView !== null}
+  <LauncherView
     anchor={launcher.anchor}
     initial={launcher.agents}
     onPick={launcher.pick}
@@ -6086,6 +6196,26 @@
     onOpenSession={quickOpenSession}
     onClose={closeQuickOpen}
   />
+{/if}
+
+{#if railThread !== null && NewThreadView !== null && threadsOn && sessions.some((x) => x.id === railThread?.id && x.alive)}
+  {#key railThread.id}
+    {@const from = railThread}
+    <NewThreadView
+      draft=""
+      chatAgent={from.agent}
+      chatModel={from.model}
+      host="rail-thread"
+      anchor={from.row}
+      onClose={closeRailThread}
+      onStart={(first) => {
+        // `from` follows `railThread`: read the id before clearing it.
+        const id = from.id;
+        railThread = null;
+        ctrl.startThreadFrom(id, first);
+      }}
+    />
+  {/key}
 {/if}
 
 {#if $attachRequest !== null && activeWsId !== null}

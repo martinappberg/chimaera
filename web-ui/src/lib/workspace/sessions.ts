@@ -645,6 +645,9 @@ export interface AgentSpawn {
   /** With `suggestion` and no `parent`: the chat whose card this answers,
    *  when the user starts it as a session of its own. */
   suggestedBy?: string;
+  /** With `parent` (a chat thread only): the daemon writes where the parent's
+   *  conversation stands into the thread's first message, ahead of `prompt`. */
+  context?: boolean;
 }
 
 /**
@@ -731,6 +734,7 @@ export async function createSession(
     if (spawn.prompt !== undefined && spawn.prompt !== "") extras.prompt = spawn.prompt;
     if (spawn.suggestion !== undefined) extras.suggestion = spawn.suggestion;
     if (spawn.suggestedBy !== undefined && spawn.parent === undefined) extras.suggested_by = spawn.suggestedBy;
+    if (spawn.context === true && spawn.parent !== undefined) extras.context = true;
     if (spawn.worktree === true && spawn.resume === undefined && (spawn.cwd ?? "") === "") {
       extras.worktree = true;
     }

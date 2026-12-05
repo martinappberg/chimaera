@@ -65,6 +65,12 @@ pub const ORIGIN_MASTERMIND: &str = "mastermind";
 /// transcript shows that as a tag instead. The only origin a window may ask
 /// for on a send (`ws.rs`).
 pub const ORIGIN_PAGE: &str = "page";
+/// `UserMessage.origin` for the first message of a context-linked thread:
+/// the daemon's quoted look at the conversation it was started from
+/// (`[context from "…" (…) — …]`, `> ` lines, `[end of context…]`), then the
+/// user's own first message when they gave one. The transcript shows the
+/// block as a closed disclosure; only what follows it is the user's words.
+pub const ORIGIN_THREAD: &str = "thread";
 /// Caps on an [`AgentEvent::AgentMessage`]: the Timeline's own text cap, and
 /// a one-line name.
 pub const AGENT_MESSAGE_TEXT_MAX: usize = 2 * 1024;

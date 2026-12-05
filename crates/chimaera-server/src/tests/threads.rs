@@ -642,6 +642,117 @@ async fn an_agent_and_its_threads_wake_each_other_without_asking() {
 /// the thread gets the prompt as its first message, the card is marked with
 /// the thread, and a reply of the thread goes back to the parent on a click.
 /// Another card is dismissed. With threads switched off none of it is there.
+/// A context-linked thread: its first message opens with the daemon's quoted
+/// look at where the parent stood, ahead of the user's words, and is marked
+/// so nothing takes the quoted text for the user's. The parent is not asked.
+#[tokio::test]
+async fn a_context_linked_thread_starts_from_where_its_parent_stood() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-context").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-context-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (status, parent) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"prompt": "How far is the docking run?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parent}");
+    let p = parent["id"].as_str().unwrap().to_string();
+    journal_lines(&state, &p, "\"type\":\"user_message\"", 1).await;
+    let before = std::fs::read_to_string(state.chat.journal_dir().join(format!("{p}.jsonl")))
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("\"type\":\"user_message\""))
+        .count();
+
+    let (status, thread) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"parent": p, "context": true, "prompt": "Why did job 7 fail?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let t = thread["id"].as_str().unwrap().to_string();
+    let said = journal_lines(&state, &t, "\"type\":\"user_message\"", 1).await;
+    let ev = &said[0]["ev"];
+    assert_eq!(ev["origin"], "thread", "{ev}");
+    let text = ev["text"].as_str().unwrap();
+    assert!(text.starts_with("[context from \""), "{text}");
+    assert!(
+        text.lines().next().unwrap().contains(&format!("({p})")),
+        "{text}"
+    );
+    assert!(text.contains("How far is the docking run?"), "{text}");
+    assert_eq!(thread_context::body(text), "Why did job 7 fail?");
+    // Every line between the header and the end is quoted.
+    let quoted: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("[end of context"))
+        .collect();
+    assert!(
+        !quoted.is_empty() && quoted.iter().all(|l| l.starts_with("> ")),
+        "{text}"
+    );
+
+    // With no first message the block ends by saying so.
+    let (status, quiet) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"parent": p, "context": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quiet}");
+    let q = quiet["id"].as_str().unwrap().to_string();
+    let said = journal_lines(&state, &q, "\"type\":\"user_message\"", 1).await;
+    let text = said[0]["ev"]["text"].as_str().unwrap();
+    assert!(text.ends_with("then wait for the user.]"), "{text}");
+    assert_eq!(thread_context::body(text), "");
+
+    // Nothing was sent to the parent for either.
+    let after = std::fs::read_to_string(state.chat.journal_dir().join(format!("{p}.jsonl")))
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("\"type\":\"user_message\""))
+        .count();
+    assert_eq!(after, before);
+
+    // A parent with nothing said yet: the thread starts as a plain one.
+    let (_, fresh) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let f = fresh["id"].as_str().unwrap().to_string();
+    let (status, plain) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"parent": f, "context": true, "prompt": "Start here."}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let said = journal_lines(
+        &state,
+        plain["id"].as_str().unwrap(),
+        "\"type\":\"user_message\"",
+        1,
+    )
+    .await;
+    assert_eq!(said[0]["ev"]["text"], "Start here.");
+    assert!(said[0]["ev"].get("origin").is_none(), "{}", said[0]);
+
+    // Refused: no parent, a terminal thread.
+    for bad in [
+        serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "chat", "context": true}),
+        serde_json::json!({"workspace_id": ws, "kind": "agent", "ui": "term", "parent": p,
+            "context": true}),
+    ] {
+        let (status, out) = request(&state, Method::POST, "/api/v1/sessions", Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+    }
+}
+
 #[tokio::test]
 async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
     let state = test_state();

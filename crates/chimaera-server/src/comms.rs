@@ -1080,6 +1080,12 @@ pub(crate) fn naming_text(text: &str, origin: Option<&str>) -> Option<String> {
             let body = body.trim();
             (!body.is_empty()).then(|| body.to_string())
         }
+        // A context-linked thread's first message: the user's words after
+        // the quoted context, never the context itself.
+        Some(chimaera_agent::model::ORIGIN_THREAD) => {
+            let body = crate::thread_context::body(text);
+            (!body.is_empty()).then(|| body.to_string())
+        }
         // A page's send: the user's words, without the page's lead
         // (`[from the page “…”] `, the web UI's `pageMessageText`).
         Some(chimaera_agent::model::ORIGIN_PAGE) => {

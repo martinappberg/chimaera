@@ -11,7 +11,7 @@
     pickThreadAgent,
     pickThreadModel,
     threadAgents,
-    threadModelLabel,
+    threadChoiceSummary,
     threadStart,
     type ThreadChoice,
     type ThreadStart,
@@ -54,13 +54,10 @@
   const choice = $derived(picked ?? suggested);
   /** What Options holds when it differs from a plain start ("Codex · worktree"). */
   const summary = $derived.by(() => {
-    const parts: string[] = [];
-    const agent = agents.find((a) => a.id === choice.agent);
-    if (choice.agent !== chatAgent) parts.push(agent?.name ?? choice.agent);
-    if (choice.model !== null) parts.push(threadModelLabel(choice.model, agent, chatAgent));
-    if (choice.worktree) parts.push("worktree");
-    if ((choice.own === true) !== block.standalone) parts.unshift(choice.own === true ? "session" : "thread");
-    return parts.join(" · ");
+    const picks = threadChoiceSummary(choice, chatAgent, agents);
+    if ((choice.own === true) === block.standalone) return picks;
+    const where = choice.own === true ? "session" : "thread";
+    return picks === "" ? where : `${where} · ${picks}`;
   });
 
   /** What the agent proposed, in the card's quiet label. */

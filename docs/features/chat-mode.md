@@ -1064,8 +1064,16 @@ unused week reads 0%); an
     it here** sends "Do it here: ⟨title⟩" as your message and the card reads "Doing it here".
     The `×` dismisses it to one muted line. The agent does not wait for any of this.
   - **The composer's thread button** (beside the mic) opens a card with an optional first message,
-    prefilled from the draft, the same Options, and **Start thread** (⌘/Ctrl-Enter). A thread
-    started from the draft clears it. Escape or a press outside closes the card.
+    prefilled from the draft, one line saying what the thread will be ("Claude Code · Opus 5.5 ·
+    no context") that unfolds Agent, Model, Worktree and **Context**, and **Start thread**
+    (⌘/Ctrl-Enter; Enter alone while nothing is typed). A thread started from the draft clears
+    it. Escape or a press outside closes the card. The rail's **New thread…** opens the same card
+    beside the agent's row.
+  - **A thread started with Context** shows its first message as one closed line, "Context from
+    ⟨parent⟩", that opens to the quoted lines as plain text, above the bubble with your own
+    words (no bubble when you gave none). The daemon wrote that block
+    ([agents.md](agents.md#threads--conversations-under-an-agent)); it is other conversations' text, so it is never rendered
+    as markdown.
   - **Send to parent.** In a thread's chat, each agent reply has a send-to-parent action next to
     copy. It hands the reply to the parent as a message from the thread
     ([agent-communication.md](agent-communication.md#send-a-threads-reply-to-its-parent)). A

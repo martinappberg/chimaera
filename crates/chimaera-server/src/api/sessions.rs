@@ -103,6 +103,13 @@ pub(crate) struct CreateSession {
     /// With `suggestion` and no `parent`: the live chat (same workspace)
     /// whose card this start answers. The new session is not nested.
     suggested_by: Option<String>,
+    /// With `parent`: start the thread context-linked. Its first message
+    /// opens with the daemon's bounded look at where the conversation it is
+    /// started from stands (`thread_context`), ahead of `prompt` when there
+    /// is one. Chats only, never with `resume`. Nothing is asked of the
+    /// parent.
+    #[serde(default)]
+    context: bool,
 }
 
 /// What a new thread takes from the session it is started from.
@@ -226,6 +233,18 @@ pub(crate) async fn create_session(
             ));
         }
     }
+    if body.context {
+        if thread.is_none() {
+            return bad_request("context requires a parent".to_string());
+        }
+        if body.ui.as_deref() != Some("chat") {
+            return bad_request("context requires an agent chat (ui \"chat\")".to_string());
+        }
+        if body.resume.is_some() {
+            return bad_request("context cannot be combined with resume".to_string());
+        }
+    }
+    let context_of = body.context.then(|| body.parent.clone()).flatten();
     let suggestion = body
         .suggestion
         .take()
@@ -321,11 +340,35 @@ pub(crate) async fn create_session(
     // be checked out simply never is.
     // A chat that gets a first message is given its id here, so the message
     // can follow the spawn.
-    let preset_id = setup
-        .as_ref()
-        .map(|s| s.id.clone())
-        .or_else(|| prompt.as_ref().map(|_| crate::agents::fresh_session_id()));
-    let first = prompt.zip(preset_id.clone());
+    let preset_id = setup.as_ref().map(|s| s.id.clone()).or_else(|| {
+        (prompt.is_some() || context_of.is_some()).then(crate::agents::fresh_session_id)
+    });
+    // A context-linked thread: the look at its parent is taken now, before
+    // the spawn, so it shows the conversation as the user left it. A parent
+    // with nothing to show yet starts the thread as a plain one.
+    let lead = match &context_of {
+        None => None,
+        Some(parent) => crate::mcp::session_digest(&state, parent, crate::thread_context::ITEMS)
+            .await
+            .map(|digest| {
+                let name = crate::session_view::display_name_now(&state, parent)
+                    .unwrap_or_else(|| parent.clone());
+                crate::thread_context::message(
+                    &name,
+                    parent,
+                    &digest,
+                    crate::comms::enabled(&state),
+                    prompt.as_deref(),
+                )
+            }),
+    };
+    let first = match (lead, prompt) {
+        (Some(lead), _) => Some((lead, Some(chimaera_agent::model::ORIGIN_THREAD))),
+        // The user's own first message (no origin: it reads as typed).
+        (None, Some(prompt)) => Some((prompt, None)),
+        (None, None) => None,
+    }
+    .zip(preset_id.clone());
     let response = spawn_requested(
         &state,
         body,
@@ -348,13 +391,12 @@ pub(crate) async fn create_session(
     if let Some(setup) = setup {
         tokio::spawn(setup.finish(Arc::clone(&state), workspace));
     }
-    if let Some((text, id)) = first {
-        // The user's own first message (no origin: it reads as typed). A
-        // chat still waiting on its worktree keeps it until it starts.
+    if let Some(((text, origin), id)) = first {
+        // A chat still waiting on its worktree keeps it until it starts.
         let send = chimaera_agent::model::AgentCommand::Send {
             blocks: vec![chimaera_agent::model::ContentBlock::Text { text }],
         };
-        if let Err(err) = state.chat.command_as(&id, send, None).await {
+        if let Err(err) = state.chat.command_as(&id, send, origin).await {
             tracing::warn!(session = %id, %err, "a new thread's first message was not sent");
         }
         if let (Some(suggestion), Some(parent)) = (suggestion, suggested_by) {

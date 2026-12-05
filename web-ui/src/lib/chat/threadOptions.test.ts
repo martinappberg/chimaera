@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../workspace/launcher";
-import { pickThreadAgent, pickThreadModel, threadAgents, threadModelLabel, threadStart } from "./threadOptions";
+import {
+  pickThreadAgent,
+  pickThreadModel,
+  threadAgents,
+  threadChoiceLine,
+  threadChoiceSummary,
+  threadModelLabel,
+  threadStart,
+} from "./threadOptions";
 
 const agent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo =>
   ({ id, name: id.toUpperCase(), installed: true, outdated: false, chatCapable: true, models: [], ...extra }) as AgentInfo;
@@ -58,5 +66,52 @@ describe("thread options", () => {
       agent: null,
       prompt: "x",
     });
+  });
+
+  it("asks for context only when on, and never for a session of its own", () => {
+    expect(threadStart({ agent: "claude", model: null, worktree: false, context: true }, "claude", "")).toEqual({
+      agent: null,
+      context: true,
+    });
+    expect(threadStart({ agent: "claude", model: null, worktree: false, context: false }, "claude", "x")).toEqual({
+      agent: null,
+      prompt: "x",
+    });
+    expect(
+      threadStart({ agent: "claude", model: null, worktree: false, own: true, context: true }, "claude", "x"),
+    ).toEqual({ agent: null, prompt: "x", own: true });
+  });
+
+  it("names only what was changed from a plain start", () => {
+    expect(threadChoiceSummary({ agent: "claude", model: null, worktree: false, context: false }, "claude", agents)).toBe("");
+    expect(threadChoiceSummary({ agent: "codex", model: null, worktree: true, context: true }, "claude", agents)).toBe(
+      "CODEX · worktree · context",
+    );
+    expect(threadChoiceSummary({ agent: "claude", model: "opus", worktree: false }, "claude", agents)).toBe("Opus");
+    // A session of its own takes no context.
+    expect(
+      threadChoiceSummary({ agent: "claude", model: null, worktree: false, own: true, context: true }, "claude", agents),
+    ).toBe("");
+  });
+
+  it("says what a thread will be even when nothing was changed", () => {
+    expect(threadChoiceLine({ agent: "claude", model: null, worktree: false, context: false }, "claude", agents)).toEqual([
+      "same model",
+      "no context",
+    ]);
+    expect(threadChoiceLine({ agent: "codex", model: null, worktree: true, context: true }, "claude", agents)).toEqual([
+      "default model",
+      "worktree",
+      "with context",
+    ]);
+    // The parent's model by name, where it is known and kept.
+    expect(
+      threadChoiceLine({ agent: "claude", model: null, worktree: false, context: false }, "claude", agents, "Opus 5.5"),
+    ).toEqual(["Opus 5.5", "no context"]);
+    expect(
+      threadChoiceLine({ agent: "codex", model: null, worktree: false, context: false }, "claude", agents, "Opus 5.5"),
+    ).toEqual(["default model", "no context"]);
+    // Where context is not on offer it is not mentioned.
+    expect(threadChoiceLine({ agent: "claude", model: "opus", worktree: false }, "claude", agents)).toEqual(["Opus"]);
   });
 });

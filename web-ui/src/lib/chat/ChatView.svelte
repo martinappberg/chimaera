@@ -91,6 +91,7 @@
   import ArtifactGallery from "./ArtifactGallery.svelte";
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
+  import { parseThreadContext } from "./threadContext";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
   import { HoverPreviews } from "../previews/doc/hoverController.svelte";
@@ -1852,6 +1853,16 @@
     sendCommand({ type: "background_tool", tool_call_id: id }, "background request not sent");
   }
 
+  /** A waiting message's words: a page's without its lead, a thread's
+   *  without the parent's context (its name when it has no words). */
+  function pendingText(send: { text: string; origin: string | null }): string {
+    if (send.origin === "page") return splitPageMessage(send.text)?.body ?? send.text;
+    if (send.origin !== "thread") return send.text;
+    const context = parseThreadContext(send.text);
+    if (context === null) return send.text;
+    return context.body !== "" ? context.body : context.name !== "" ? `Context from ${context.name}` : "Context";
+  }
+
   /** Pull back a still-queued message before the agent consumes it. The store
    *  removes it on the resulting `user_message_update{cancelled}` (deterministic
    *  from the wire, so replay agrees). Respect the closed-socket rule: if it
@@ -3470,10 +3481,22 @@
         <!-- A click in a page the agent embedded sent this (origin `page`):
              the user's words, the page as a tag under the bubble. -->
         {@const pageSent = block.origin === "page" ? splitPageMessage(block.text) : null}
+        <!-- A thread started with context (origin `thread`, written by the
+             daemon): the parent's lines behind one closed line, as plain
+             text, then the user's own words, if any. -->
+        {@const threadContext = block.origin === "thread" ? parseThreadContext(block.text) : null}
+        {@const shownText = pageSent?.body ?? threadContext?.body ?? block.text}
         <div class="msg user" data-block-index={item.index} data-block-uid={block.uid}>
+          {#if threadContext !== null}
+            <details class="thread-context">
+              <summary>{threadContext.name !== "" ? `Context from ${threadContext.name}` : "Context"}</summary>
+              <div class="context-lines">{threadContext.lines.join("\n")}</div>
+            </details>
+          {/if}
           {#if block.attachmentPaths.length > 0 && !pictureOnly}
             {@render sentImages(block.attachmentPaths)}
           {/if}
+          {#if threadContext === null || threadContext.body !== ""}
           <div class="bubble-row">
             <button
               class="message-action fork-btn"
@@ -3504,13 +3527,14 @@
             {:else}
               <div class="bubble">
                 {#if agentKind === "claude" && block.checkpoint?.id}
-                  <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: pageSent?.body ?? block.text, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
-                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : (pageSent?.body ?? block.text)} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
+                  <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: shownText, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
+                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
                   </ModSite>
-                {:else}<UserText {terminals} {onOpenTerminal} text={pageSent?.body ?? block.text} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
+                {:else}<UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
               </div>
             {/if}
           </div>
+          {/if}
           {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "worker" || pageSent !== null}
             <span class="bubble-meta">
               {#if pageSent !== null}
@@ -3914,7 +3938,7 @@
               {:else}
                 <div class="bubble">
                   <UserText {terminals} {onOpenTerminal}
-                    text={send.origin === "page" ? (splitPageMessage(send.text)?.body ?? send.text) : send.text}
+                    text={pendingText(send)}
                     onOpenPath={openProsePath}
                     resolvePaths={prosePaths}
                     openQuestions={store.openQuestions}
@@ -4221,7 +4245,9 @@
     {stopConfirm}
     onCycleMode={cycleMode}
     {onSlash}
-    newThread={threadActions && onStartThread ? { chatAgent: agentKind, onStart: onStartThread } : null}
+    newThread={threadActions && onStartThread
+      ? { chatAgent: agentKind, chatModel: currentModel?.label ?? null, onStart: onStartThread }
+      : null}
   />
   {/if}
 </div>
@@ -4445,6 +4471,61 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+  }
+  /* A thread's context from its parent: one muted line above the user's
+     words, opening to the quoted lines as plain text. */
+  .thread-context {
+    max-width: 100%;
+    margin-bottom: 6px;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+  .thread-context summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    margin-left: auto;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+  }
+  .thread-context summary::-webkit-details-marker {
+    display: none;
+  }
+  /* The app's quiet chevron, not the browser's triangle. */
+  .thread-context summary::after {
+    content: "";
+    width: 5px;
+    height: 5px;
+    margin-right: 2px;
+    border-right: 1.3px solid currentColor;
+    border-bottom: 1.3px solid currentColor;
+    opacity: 0.55;
+    transform: rotate(-45deg);
+    transition: transform 0.12s ease;
+  }
+  .thread-context[open] summary::after {
+    transform: translateY(-2px) rotate(45deg);
+  }
+  .thread-context summary:hover,
+  .thread-context[open] summary {
+    color: var(--fg);
+  }
+  .thread-context summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+  .context-lines {
+    margin-top: 6px;
+    padding: 7px 10px;
+    max-height: 16em;
+    overflow-y: auto;
+    border-left: 2px solid var(--edge);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
   }
   /* A message that arrived through the agent's Remote Control bridge (phone /
      claude.ai): a quiet accent tag under the bubble — same pill language as
