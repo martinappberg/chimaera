@@ -322,6 +322,7 @@ fn ssh_opts(host: &str) -> Vec<String> {
         ]
     };
     opts.extend(host_key_opts(host));
+    opts.extend(mac_opts(host));
     opts.extend([
         "-o".into(),
         "ConnectTimeout=15".into(),
@@ -358,14 +359,76 @@ fn host_key_opts(host: &str) -> Vec<String> {
     }
 }
 
+/// MACs the ssh client Windows ships computes wrongly. OpenSSH_for_Windows
+/// 9.5p2 (LibreSSL 3.8.2; reports name builds back to 8.6) gets the umac-128
+/// pair wrong: when one is negotiated the connection dies before
+/// authentication with "Corrupted MAC on input" / "message authentication
+/// code incorrect". A MAC
+/// is only negotiated beside a cipher that carries none of its own, so this
+/// bites servers whose cipher list has no chacha20 and puts aes-ctr first —
+/// found live on such a server, which another OpenSSH client on the same
+/// machine reached with the very same cipher and MAC. The umac-64 pair is
+/// left in: nothing here offered it, and no report names it.
+const WINDOWS_BROKEN_MACS: [&str; 2] = ["umac-128-etm@openssh.com", "umac-128@openssh.com"];
+
+/// The `MACs=` option that keeps a Windows connection off
+/// [`WINDOWS_BROKEN_MACS`], given the host's effective list from `ssh -G`
+/// (`None` = not learned). Learned: that list without them, so a `MACs`
+/// line in the user's own config keeps its choices and its order; nothing
+/// when the list has none of them, or nothing else (the user chose exactly
+/// those — ssh's own error is the honest answer). Not learned: they are
+/// taken out of ssh's default list, which does replace a `MACs` line the
+/// config may have.
+fn mac_option(effective: Option<&str>) -> Option<String> {
+    let Some(list) = effective else {
+        return Some(format!("MACs=-{}", WINDOWS_BROKEN_MACS.join(",")));
+    };
+    let all: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|mac| !mac.is_empty())
+        .collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|mac| !WINDOWS_BROKEN_MACS.contains(mac))
+        .collect();
+    (kept.len() != all.len() && !kept.is_empty()).then(|| format!("MACs={}", kept.join(",")))
+}
+
+/// [`mac_option`] as `-o` arguments for `host`, on Windows; nothing anywhere
+/// else. Every ssh and scp this crate starts carries it, the node leg
+/// included (that leg has no config stanza of its own to learn, so it goes
+/// by the alias's).
+fn mac_opts(host: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let learned = HOST_MACS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(host)
+        .cloned();
+    match mac_option(learned.as_deref()) {
+        Some(option) => vec!["-o".into(), option],
+        None => Vec::new(),
+    }
+}
+
+/// Per alias: the effective `MACs` list (from `ssh -G`), learned with
+/// [`HOST_KEY_STRICT`].
+static HOST_MACS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Per alias: whether the user's effective `StrictHostKeyChecking` (from
 /// `ssh -G`) is stricter than trust-on-first-use. Absent = not learned yet.
 static HOST_KEY_STRICT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, bool>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Learn `host`'s effective ssh settings this crate defers to — today, whether
-/// its `StrictHostKeyChecking` is `yes` — once per alias per process. `ssh -G`
+/// Learn `host`'s effective ssh settings this crate defers to — whether its
+/// `StrictHostKeyChecking` is `yes`, and its `MACs` list (see
+/// [`mac_option`]) — once per alias per process. `ssh -G`
 /// only resolves the config locally (no connection, no prompt). A failure is
 /// not cached: the next connect asks again, and until then the TOFU default
 /// applies. Every public entry point that dials calls this first.
@@ -379,13 +442,22 @@ pub async fn learn_ssh_config(host: &str) {
     }
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host).arg("-G").arg(host);
-    let stricter = match output_bounded(&mut cmd, 15, "ssh -G").await {
-        Ok(out) if out.status.success() => stricter_than_tofu(ssh_g_value(
-            &String::from_utf8_lossy(&out.stdout),
-            "stricthostkeychecking",
-        )),
+    let (stricter, macs) = match output_bounded(&mut cmd, 15, "ssh -G").await {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            (
+                stricter_than_tofu(ssh_g_value(&stdout, "stricthostkeychecking")),
+                ssh_g_value(&stdout, "macs").map(str::to_string),
+            )
+        }
         _ => return,
     };
+    if let Some(macs) = macs {
+        HOST_MACS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), macs);
+    }
     if stricter {
         tracing::info!("{host}: StrictHostKeyChecking is on in your ssh config; chimaera won't add new host keys for it");
     }
@@ -3396,6 +3468,7 @@ fn node_ssh_base(host: &str, route: &Route) -> Command {
     c.env(ASKPASS_ALIAS_ENV, host);
     c.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
     c.args(host_key_opts(host));
+    c.args(mac_opts(host));
     c.args([
         "-o",
         "ConnectTimeout=15",
@@ -4254,6 +4327,105 @@ mod tests {
             "{opts:?}"
         );
         assert_eq!(control_path(), "none");
+    }
+
+    /// What OpenSSH_for_Windows 9.5p2 offers by default, as its `ssh -G`
+    /// prints it.
+    const DEFAULT_MACS: &str = "umac-64-etm@openssh.com,umac-128-etm@openssh.com,\
+        hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,\
+        umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512";
+
+    #[test]
+    fn the_mac_option_drops_only_what_the_windows_client_gets_wrong() {
+        // Not learned: out of ssh's default list.
+        assert_eq!(
+            mac_option(None).as_deref(),
+            Some("MACs=-umac-128-etm@openssh.com,umac-128@openssh.com")
+        );
+        // Learned: the same list, in the same order, without the two.
+        assert_eq!(
+            mac_option(Some(DEFAULT_MACS)).as_deref(),
+            Some(
+                "MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm@openssh.com,\
+                 hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,hmac-sha2-256,hmac-sha2-512"
+            )
+        );
+        // The user's own list: kept when it is already clear of them …
+        assert_eq!(
+            mac_option(Some("hmac-sha2-512,hmac-sha2-256-etm@openssh.com")),
+            None
+        );
+        // … trimmed, order kept, when it is not …
+        assert_eq!(
+            mac_option(Some("umac-128@openssh.com, hmac-sha2-512,hmac-sha2-256")).as_deref(),
+            Some("MACs=hmac-sha2-512,hmac-sha2-256")
+        );
+        // … and left alone when nothing else is in it.
+        assert_eq!(mac_option(Some("umac-128-etm@openssh.com")), None);
+        assert_eq!(mac_option(Some("")), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_gets_a_mac_option() {
+        assert!(mac_opts("never-learned.example.edu").is_empty());
+        assert!(!ssh_opts("never-learned.example.edu")
+            .iter()
+            .any(|opt| opt.starts_with("MACs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_windows_ssh_carries_the_mac_option() {
+        let args = |command: &Command| -> Vec<String> {
+            command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let follows_o = |argv: &[String], option: &str| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == option)
+        };
+        let removed = "MACs=-umac-128-etm@openssh.com,umac-128@openssh.com";
+        let host = "never-learned-macs.example.edu";
+        assert!(follows_o(&ssh_opts(host), removed), "{:?}", ssh_opts(host));
+        assert!(follows_o(&args(&ssh_cmd(host)), removed));
+        assert!(follows_o(&args(&scp_cmd(host)), removed));
+        assert!(follows_o(&interactive_ssh_argv(host), removed));
+        assert!(follows_o(
+            &args(&node_ssh_base(host, &Route::Alias)),
+            removed
+        ));
+        // The inner ssh of a ProxyCommand is one more client.
+        assert!(
+            master_proxy_command(host, None).contains(&format!("\"{removed}\"")),
+            "{}",
+            master_proxy_command(host, None)
+        );
+
+        // Learned from `ssh -G`: the host's own list, minus the two.
+        let learned = "learned-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(learned.to_string(), DEFAULT_MACS.to_string());
+        let opts = ssh_opts(learned);
+        let option = opts
+            .iter()
+            .find(|opt| opt.starts_with("MACs="))
+            .expect("a MACs option");
+        assert!(option.starts_with("MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm"));
+        assert!(!option.contains("umac-128"), "{option}");
+
+        // A list of the user's that is already clear: not a word from us.
+        let own = "own-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(own.to_string(), "hmac-sha2-512".to_string());
+        assert!(!ssh_opts(own).iter().any(|opt| opt.starts_with("MACs")));
     }
 
     #[cfg(windows)]
@@ -6046,7 +6218,7 @@ mod tests {
             |args: Vec<String>| args.iter().any(|a| a.starts_with("StrictHostKeyChecking"));
         let fake = FakeSsh::install(
             "strict",
-            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
+            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\nmacs hmac-sha2-512,umac-128@openssh.com\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
         );
         learn_ssh_config("strict.example.edu").await;
         learn_ssh_config("tofu.example.edu").await;
@@ -6058,6 +6230,16 @@ mod tests {
             fake.calls()
         );
         assert!(!has_tofu(ssh_opts("strict.example.edu")));
+        // The same pass learns the MACs list (only Windows acts on it).
+        assert_eq!(
+            HOST_MACS
+                .lock()
+                .unwrap()
+                .get("strict.example.edu")
+                .map(String::as_str),
+            Some("hmac-sha2-512,umac-128@openssh.com")
+        );
+        assert!(!HOST_MACS.lock().unwrap().contains_key("tofu.example.edu"));
         let node = node_ssh_base("strict.example.edu", &Route::Alias);
         assert!(!has_tofu(
             node.as_std()
