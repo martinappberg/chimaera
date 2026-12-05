@@ -44,7 +44,7 @@ One line each; the full ownership per file is in the
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
 | `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
-| `windows.rs` | The per-window registry. |
+| `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `menu.rs` · `tray.rs` | The menu bar (on Windows the page runs its chords, since WebView2 keeps them from the menu); the tray status item. |
 

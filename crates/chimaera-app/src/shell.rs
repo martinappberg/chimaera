@@ -1072,7 +1072,7 @@ pub(crate) fn focused_daemon_open(app: &AppHandle) -> bool {
     let Some(focused) = app
         .webview_windows()
         .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))
+        .find(crate::shell::window_has_focus)
     else {
         return false;
     };
@@ -1158,6 +1158,82 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
     // case a restored workspace window doesn't emit an early Focused event.
     crate::menu::sync_settings_enabled(handle);
     Ok(())
+}
+
+/// Record where a window sits after a move or resize. On Windows a maximized
+/// window's frame is the monitor's (its next launch would come back as a
+/// screen-sized normal window), and a minimized one's is a parking spot far
+/// off screen: neither replaces the normal frame, and maximized is kept as a
+/// flag with the monitor it is on (Win+Shift+Arrow moves a maximized window
+/// to another monitor and leaves the normal frame where it was). Windows
+/// also records the physical position: a logical one names no monitor where
+/// their scales differ. macOS and Linux keep recording every frame: there
+/// the state cannot be read reliably at the moment the event fires.
+fn track_geometry(shell: &Shell, window: &tauri::Window) {
+    let Some(stable_id) = lock(&shell.windows)
+        .get(window.label())
+        .map(|s| s.stable_id.clone())
+    else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        // The window's style, not tao's flag: Windows sets WS_MAXIMIZE before
+        // the move that maximizes it, while tao's flag only changes in the
+        // WM_SIZE after it, so a Moved event in between would read stale.
+        if let Ok(hwnd) = window.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+            let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: plain state queries on a window this process owns.
+            if unsafe { IsIconic(hwnd) } != 0 {
+                return;
+            }
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                let on = window.current_monitor().ok().flatten().map(|monitor| {
+                    let origin = monitor.work_area().position;
+                    (origin.x, origin.y)
+                });
+                lock(&shell.registry).set_maximized(&stable_id, on);
+                return;
+            }
+        }
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+        let physical = cfg!(windows).then_some((pos.x, pos.y));
+        let pos = pos.to_logical::<f64>(scale);
+        let size = size.to_logical::<f64>(scale);
+        lock(&shell.registry).set_geometry(
+            &stable_id,
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            physical,
+        );
+    }
+}
+
+/// Whether `window` has the user's focus. On Windows tauri's `is_focused`
+/// reads the top-level window's own keyboard focus, which WebView2's child
+/// window takes as soon as the page loads, so it answers false for the window
+/// the user is in (Settings… stayed greyed on Home). The foreground window is
+/// the one the user is in, the page focused or not.
+pub(crate) fn window_has_focus(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        match window.hwnd() {
+            // SAFETY: GetForegroundWindow takes no arguments and only reads.
+            Ok(hwnd) => std::ptr::eq(
+                unsafe { GetForegroundWindow() },
+                hwnd.0 as windows_sys::Win32::Foundation::HWND,
+            ),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    window.is_focused().unwrap_or(false)
 }
 
 /// How long quit waits for every tunnel's teardown together. Each close can
@@ -1366,24 +1442,7 @@ pub fn run() {
                 // Track geometry in memory on every move/resize; a slow tick
                 // (and exit) persists — never a file write per drag event.
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    let Some(stable_id) = lock(&shell.windows)
-                        .get(window.label())
-                        .map(|s| s.stable_id.clone())
-                    else {
-                        return;
-                    };
-                    let scale = window.scale_factor().unwrap_or(1.0);
-                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                        let pos = pos.to_logical::<f64>(scale);
-                        let size = size.to_logical::<f64>(scale);
-                        lock(&shell.registry).set_geometry(
-                            &stable_id,
-                            pos.x,
-                            pos.y,
-                            size.width,
-                            size.height,
-                        );
-                    }
+                    track_geometry(&shell, window);
                 }
                 _ => {}
             }
