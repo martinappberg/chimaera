@@ -2879,7 +2879,9 @@ fn install_staged_script(bin: &str, size: u64) -> String {
 /// The DEV home always deploys, even over an existing binary: its whole point
 /// is running THIS build, and with no dev daemon alive there is nothing a
 /// redeploy could disturb — while a stale binary from last week would
-/// otherwise silently start in place of the code under test.
+/// otherwise silently start in place of the code under test. The one copy it
+/// skips is of the very file this connection's relay bootstrap just put
+/// there.
 async fn ensure_remote_binary(
     host: &str,
     binary: Option<&Path>,
@@ -2915,6 +2917,13 @@ async fn ensure_remote_binary(
         }
     }
     let path = resolve_local_binary(host, binary, home, progress).await?;
+    if transport::bootstrap_installed(host, &path, &home.bin_path()) {
+        tracing::info!(
+            "{host} has {} from this connection's start; not copying it again",
+            path.display()
+        );
+        return Ok(());
+    }
     deploy_binary(host, &path, home, progress).await
 }
 

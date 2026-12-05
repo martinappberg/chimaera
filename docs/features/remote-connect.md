@@ -133,6 +133,15 @@ place and the relay copy goes beside it (`bin/chimaera-relay`): replacing a daem
 stays the connect flow's decision. Both ends announce the protocol versions they speak and
 settle on the newest one they share.
 
+**How long a copy may take.** Sending the binary, like any copy over the relay, has no limit
+on its whole duration: it fails only once nothing has moved for two minutes. The `ssh` that
+ships with Windows takes piped input slowly (a first copy of an 80 MB build to a real host ran
+at 130–220 KB/s, while reading back over the same connection ran at megabytes per second), so
+a first connect from Windows to a host with no chimaera can spend minutes on the row's
+"installing chimaera…" step; the log says how far it has come every half minute. A dev build
+sends its file once: the fresh start's own redeploy is skipped when this connection's start
+just put that very file there.
+
 **What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the same deadlines and
 output caps as an ssh call). The binary copy (`put`). The tunnel to the daemon, the direct
 forward to a compute node, and the first leg of an ssh into a compute node (`tcp`: a local
@@ -378,7 +387,7 @@ over a token-gated loopback relay (the askpass helper's, unrelated to the ssh re
   - **Never a release binary.** A dev connect deploys your build only: explicit `--binary`, else
     the `just dist` stash (also found at the real `~/.chimaera/dist` when the client runs
     isolated), else a hard error. Fresh starts always redeploy so a stale dev binary can't
-    impersonate the build under test. Symmetrically, a dev app never offers release updates
+    impersonate the build under test (but for the file a relay connection sent as it came up). Symmetrically, a dev app never offers release updates
     (`check_app_update` returns none) — an "update" would swap the build under test.
   - **No per-host or per-connect selector exists.** Dev-ness is the build's property, so
     auto-reconnect, window restore, and row clicks land on the same daemon by construction — a

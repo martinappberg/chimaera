@@ -21,8 +21,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
@@ -325,7 +326,8 @@ async fn relay_exec(host: &str, route: &Route, spec: ExecSpec<'_>) -> anyhow::Re
 
 /// Copy a local file to `remote` on `host` (a path under the remote home, as
 /// `scp host:path` reads it). A copy that failed is an `Output` with a
-/// non-zero status and the reason on stderr.
+/// non-zero status and the reason on stderr. `secs` bounds an scp as a
+/// whole; a copy over the relay is bounded by [`STALL_SECS`] instead.
 pub(crate) async fn upload(
     host: &str,
     local: &Path,
@@ -348,19 +350,27 @@ pub(crate) async fn upload(
     let file = tokio::fs::File::open(local)
         .await
         .with_context(|| format!("failed to read {}", local.display()))?;
-    match tokio::time::timeout(Duration::from_secs(secs), conn.client.put(file, remote)).await {
-        Ok(Ok(_)) => Ok(Output {
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or_default();
+    let moved = Arc::new(AtomicU64::new(0));
+    let file = Counted {
+        inner: file,
+        moved: moved.clone(),
+    };
+    let what = format!("copying {} to {host}", local.display());
+    let copy = conn.client.put(file, remote);
+    match while_moving(&what, size, &moved, Duration::from_secs(STALL_SECS), copy).await {
+        Some(Ok(_)) => Ok(Output {
             status: exit_status(0),
             stdout: Vec::new(),
             stderr: Vec::new(),
         }),
-        Ok(Err(StreamError::Lost(why))) => Ok(ssh_failed(conn.lost(&why))),
-        Ok(Err(e)) => Ok(Output {
+        Some(Err(StreamError::Lost(why))) => Ok(ssh_failed(conn.lost(&why))),
+        Some(Err(e)) => Ok(Output {
             status: exit_status(1),
             stdout: Vec::new(),
             stderr: e.to_string().into_bytes(),
         }),
-        Err(_) => bail!("scp timed out after {secs}s"),
+        None => bail!("the copy to {host} stalled: nothing moved for {STALL_SECS}s"),
     }
 }
 
@@ -796,6 +806,46 @@ pub(crate) struct Conn {
     /// Where ssh's stderr stood when the connection came up: all before it
     /// is the login's own noise (a banner, a known_hosts note).
     greeted: u64,
+    /// The file the bootstrap put on the host when this connection came up.
+    sent: Option<Sent>,
+}
+
+/// A local file a connection's bootstrap installed on its host, and where.
+struct Sent {
+    local: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    remote: String,
+}
+
+impl Sent {
+    fn of(local: &Path, meta: &std::fs::Metadata, remote: String) -> Self {
+        Self {
+            local: local.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            remote,
+        }
+    }
+
+    /// Whether `local` is still that file and `remote` that place.
+    fn is(&self, local: &Path, remote: &str) -> bool {
+        let Ok(meta) = std::fs::metadata(local) else {
+            return false;
+        };
+        self.remote == remote
+            && self.local == local
+            && self.len == meta.len()
+            && self.modified == meta.modified().ok()
+    }
+}
+
+/// Whether the live connection to `host` installed exactly `local` at
+/// `remote` when it came up: copying it there again would change nothing.
+pub(crate) fn bootstrap_installed(host: &str, local: &Path, remote: &str) -> bool {
+    existing(host, &route_of(host))
+        .and_then(|conn| conn.sent.as_ref().map(|sent| sent.is(local, remote)))
+        .unwrap_or(false)
 }
 
 impl Conn {
@@ -919,8 +969,11 @@ const IDLE_CLOSE: Duration = Duration::from_secs(600);
 /// How long the login may take up to the bootstrap's first word. As long as
 /// a one-shot ssh gets: it may sit in a password or Duo prompt.
 const LOGIN_SECS: u64 = SSH_ONESHOT_SECS;
-/// How long sending the binary may take (the deploy's own scp bound).
-const SEND_SECS: u64 = 600;
+/// How long a copy may go without a byte moving before it is given up on.
+/// The copy as a whole has no bound: the ssh that ships with Windows takes
+/// piped input slowly (a build has gone over at 130 KB/s), and a slow copy
+/// that still moves is not a failed one.
+const STALL_SECS: u64 = 120;
 /// How long the installed binary may take to check itself and say hello.
 const START_SECS: u64 = 60;
 
@@ -1080,6 +1133,7 @@ async fn dial(
             _hop: None,
             last_used: Mutex::new(Instant::now()),
             greeted: 0,
+            sent: None,
         });
     }
 
@@ -1125,6 +1179,7 @@ async fn dial(
     let mut reader = BufReader::new(stdout);
 
     let started = async {
+        let mut sent = None;
         let mut step = bounded(LOGIN_SECS, bootstrap::next_step(&mut reader)).await?;
         if let Step::Need { os, arch } = &step {
             let path = crate::resolve_binary_for(host, os, arch, binary, home, progress)
@@ -1137,17 +1192,23 @@ async fn dial(
                 "{host} has no chimaera that can relay for this build; sending {}",
                 path.display()
             );
-            if let Err(unsent) = bounded(SEND_SECS, send_binary(&mut stdin, &path)).await {
-                // The far end stopped reading. It usually said why first (a
-                // full disk, a quota): that line is the reason, not the pipe.
-                let said =
-                    tokio::time::timeout(Duration::from_secs(5), bootstrap::next_step(&mut reader));
-                return Err(match said.await {
-                    Ok(Ok(Step::Fail(why))) => {
-                        Unraised::Other(anyhow!("could not start the relay on {host}: {why}"))
-                    }
-                    _ => unsent,
-                });
+            match send_binary(host, &mut stdin, &path).await {
+                Ok(meta) => sent = Some(Sent::of(&path, &meta, home.bin_path())),
+                Err(unsent) => {
+                    // The far end stopped reading. It usually said why first
+                    // (a full disk, a quota): that line is the reason, not
+                    // the pipe.
+                    let said = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        bootstrap::next_step(&mut reader),
+                    );
+                    return Err(match said.await {
+                        Ok(Ok(Step::Fail(why))) => {
+                            Unraised::Other(anyhow!("could not start the relay on {host}: {why}"))
+                        }
+                        _ => unsent,
+                    });
+                }
             }
             step = bounded(START_SECS, bootstrap::next_step(&mut reader)).await?;
         }
@@ -1170,7 +1231,7 @@ async fn dial(
         )
         .await
         {
-            Ok(Ok(client)) => Ok(client),
+            Ok(Ok(client)) => Ok((client, sent)),
             Ok(Err(why)) => Err(Unraised::Other(anyhow!(
                 "could not start the relay on {host}: {why}"
             ))),
@@ -1180,7 +1241,7 @@ async fn dial(
         }
     };
     match started.await {
-        Ok(client) => {
+        Ok((client, sent)) => {
             tracing::info!(
                 "relay connection to {host} up (protocol {}, remote chimaera {})",
                 client.version,
@@ -1193,6 +1254,7 @@ async fn dial(
                 stderr,
                 _hop: hop,
                 last_used: Mutex::new(Instant::now()),
+                sent,
             })
         }
         Err(unraised) => {
@@ -1274,17 +1336,93 @@ async fn bounded<T>(
     }
 }
 
-/// Answer the bootstrap's `need`: a size line, then the file.
-async fn send_binary(stdin: &mut tokio::process::ChildStdin, path: &PathBuf) -> Result<(), String> {
-    let sent = async {
-        let mut file = tokio::fs::File::open(path).await?;
-        let size = file.metadata().await?.len();
-        stdin.write_all(format!("{size}\n").as_bytes()).await?;
+/// Answer the bootstrap's `need`: a size line, then the file. Returns what
+/// the file was when it was sent.
+async fn send_binary(
+    host: &str,
+    stdin: &mut tokio::process::ChildStdin,
+    path: &Path,
+) -> Result<std::fs::Metadata, Unraised> {
+    let failed =
+        |e: std::io::Error| Unraised::Ended(format!("sending {} failed: {e}", path.display()));
+    let file = tokio::fs::File::open(path).await.map_err(failed)?;
+    let meta = file.metadata().await.map_err(failed)?;
+    let moved = Arc::new(AtomicU64::new(0));
+    let mut file = Counted {
+        inner: file,
+        moved: moved.clone(),
+    };
+    let copy = async {
+        stdin
+            .write_all(format!("{}\n", meta.len()).as_bytes())
+            .await?;
         tokio::io::copy(&mut file, stdin).await?;
         stdin.flush().await
     };
-    sent.await
-        .map_err(|e| format!("sending {} failed: {e}", path.display()))
+    let what = format!("sending {} to {host}", path.display());
+    let stall = Duration::from_secs(STALL_SECS);
+    match while_moving(&what, meta.len(), &moved, stall, copy).await {
+        Some(Ok(())) => Ok(meta),
+        Some(Err(e)) => Err(failed(e)),
+        None => Err(Unraised::Stalled(format!(
+            "sending {} stalled: nothing moved for {STALL_SECS}s",
+            path.display()
+        ))),
+    }
+}
+
+/// A reader that counts what it hands out: a copy's watcher tells a slow
+/// link from a dead one by it.
+struct Counted<R> {
+    inner: R,
+    moved: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        self.moved.fetch_add(n as u64, Ordering::Relaxed);
+        read
+    }
+}
+
+/// `copy` to its end, or `None` once `moved` has stood still for `stall`.
+/// A long copy says how far it has come every half minute.
+async fn while_moving<T>(
+    what: &str,
+    total: u64,
+    moved: &AtomicU64,
+    stall: Duration,
+    copy: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(copy);
+    let mut seen = moved.load(Ordering::Relaxed);
+    let mut seen_at = tokio::time::Instant::now();
+    let mut said_at = seen_at;
+    let mut tick = tokio::time::interval(Duration::from_secs(1).min(stall / 4));
+    loop {
+        tokio::select! {
+            done = &mut copy => return Some(done),
+            now = tick.tick() => {
+                let at = moved.load(Ordering::Relaxed);
+                if at != seen {
+                    (seen, seen_at) = (at, now);
+                } else if now.duration_since(seen_at) >= stall {
+                    return None;
+                }
+                if now.duration_since(said_at) >= Duration::from_secs(30) {
+                    said_at = now;
+                    tracing::info!("{what}: {} of {} MB", at >> 20, total >> 20);
+                }
+            }
+        }
+    }
 }
 
 /// The live relay connection for `(host, route)`, if one is up and no dial
@@ -1890,6 +2028,63 @@ mod tests {
             down.err().unwrap().to_string(),
             "could not reach h: ssh: connect to host h port 22: Connection refused"
         );
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_given_up_on_when_nothing_moves_not_when_it_is_slow() {
+        let stall = Duration::from_secs(1);
+        // Slow, for well past the limit, but never still for that long.
+        let moved = AtomicU64::new(0);
+        let slow = async {
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                moved.fetch_add(1, Ordering::Relaxed);
+            }
+            "copied"
+        };
+        let ended = while_moving("a slow copy", 25, &moved, stall, slow).await;
+        assert_eq!(ended, Some("copied"));
+
+        let moved = AtomicU64::new(7);
+        let started = Instant::now();
+        let dead = std::future::pending::<()>();
+        let ended = while_moving("a dead copy", 25, &moved, stall, dead).await;
+        assert_eq!(ended, None);
+        assert!(started.elapsed() >= stall, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_counted_reader_reports_every_byte_it_hands_out() {
+        let moved = Arc::new(AtomicU64::new(0));
+        let mut from = Counted {
+            inner: &[5u8; 40_000][..],
+            moved: moved.clone(),
+        };
+        let mut to = Vec::new();
+        tokio::io::copy(&mut from, &mut to).await.unwrap();
+        assert_eq!(to.len(), 40_000);
+        assert_eq!(moved.load(Ordering::Relaxed), 40_000);
+    }
+
+    #[test]
+    fn what_the_bootstrap_sent_is_only_that_file_at_that_place() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-transport-sent-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("chimaera");
+        std::fs::write(&local, b"one build").unwrap();
+        let meta = std::fs::metadata(&local).unwrap();
+        let sent = Sent::of(&local, &meta, "$HOME/.chimaera/bin/chimaera".into());
+        assert!(sent.is(&local, "$HOME/.chimaera/bin/chimaera"));
+        // Another home's binary is another place.
+        assert!(!sent.is(&local, "$HOME/.chimaera-dev/bin/chimaera"));
+        // A rebuild is another file, whatever its timestamp's resolution.
+        std::fs::write(&local, b"another build").unwrap();
+        assert!(!sent.is(&local, "$HOME/.chimaera/bin/chimaera"));
+        std::fs::remove_file(&local).unwrap();
+        assert!(!sent.is(&local, "$HOME/.chimaera/bin/chimaera"));
     }
 
     /// The daemon-facing calls, unchanged for their callers: over the relay
