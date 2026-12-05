@@ -46,7 +46,7 @@ One line each; the full ownership per file is in the
 | `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
-| `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
+| `telemetry.rs` | The once-a-day anonymous active-install ping, its gate (opt-out: on from the first launch; the Home notice gates nothing) and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
 | `menu.rs` · `tray.rs` | The menu bar (Help last on every platform); the tray status item. |
 
 ## Invariants / gotchas
