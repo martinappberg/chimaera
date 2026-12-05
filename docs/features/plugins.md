@@ -325,7 +325,11 @@ login node up to three agents are asked side by side
     it everywhere. The daemon (`plugins/agent_install.rs`) runs `plugins/install-agent.sh` with
     the same arguments, login shell and Environment as the terminal path, as a bounded job per
     agent: no terminal, its own process group, output capped and stripped of terminal
-    controls, stopped after 5 minutes. A second click for the same install joins it; another
+    controls, stopped after 5 minutes. On Windows, which has no POSIX shell for that script, the
+    job runs the same commands itself, one after another (`<agent> plugin marketplace add` or
+    `update`, then `plugin install` or `update`), each started directly with its arguments
+    inside the job's Job Object, with the same output cap, deadline and cancel; an install
+    there is always this background job, never a terminal. A second click for the same install joins it; another
     install for that agent while one runs is refused (409); different agents run at once. The
     jobs ride the agent-plugins report (`installs`), so a reload or another window mid-install
     shows the row busy; a start, a finish and an acknowledgement advance the `agent_plugins`
@@ -1072,8 +1076,9 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   priority limits (no per-file size limit), and the `current` activation pointer is a small pointer
   file instead of a symlink. A tool's program is named without an extension in the manifest and
   found in the tool's folder as `jq.exe` (or another `PATHEXT` extension;
-  `toolchain::tool_program`), for jobs, setup steps and the agent browser's Chromium alike. Agent-plugin installs are not available (run the agent's own `plugin`
-  commands).
+  `toolchain::tool_program`), for jobs, setup steps and the agent browser's Chromium alike.
+  Agent-plugin installs run as the same background job, with the agent's `plugin` commands
+  started directly instead of through the install script.
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
     POSIX `sh` preamble that sets them, the captured login environment, process-group kills,

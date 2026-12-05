@@ -84,7 +84,7 @@
       // A fast installer can finish during the initial executable probes.
       // Reconcile once after that result so a reload cannot retain stale
       // “needs setup” rows after successful installation.
-      if (list.some(a => (a.installation && !a.installation.running) || (a.setup && !a.setup.running))) list = await pollAgents();
+      if (list.some(a => a.setup && !a.setup.running)) list = await pollAgents();
       syncInputs(list);
     }
     catch (e) { loadError = e instanceof Error ? e.message : "Couldn't load agents"; }
@@ -136,7 +136,7 @@
   }
 
   $effect(() => {
-    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.installation?.running || a.signIn?.operation?.running)) return;
+    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.signIn?.operation?.running)) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
@@ -171,7 +171,7 @@
   <div class="cards">
     {#each $agentCatalog as a (a.id)}
       {@const status = agentUpdateStatus(a)}
-      {@const busy = a.setup?.running || a.installation?.running}
+      {@const busy = a.setup?.running}
       {@const key = pathKey(a.id)}
       <article>
         <div class="main">
@@ -185,7 +185,6 @@
           </div>
           <div class="actions">
             {#if a.setup?.running}<button class="btn" onclick={() => install(a, "install", true)}>View progress</button>
-            {:else if a.installation?.running}<span class="detail" role="status">Installing in a terminal…</span>
             {:else if !a.installed && a.unchecked !== null}
               <!-- It may well be installed: look again, never install over it. -->
               <button class="btn primary" disabled={$agentRechecks.has(a.id)} onclick={() => void recheck(a)}>{$agentRechecks.has(a.id) ? "Checking…" : "Retry"}</button>
@@ -209,7 +208,6 @@
             <AgentSignInCard agent={a} workspaceId={wsId} autostart={signingIn[a.id] === true && !a.signIn?.operation?.running} onSignedIn={() => { signingIn[a.id] = false; void load(); }} onDismiss={() => { signingIn[a.id] = false; }} />
           </div>
         {/if}
-        {#if a.installation?.running && !a.setup?.running}<p class="notice">Follow this installation in its terminal in the sidebar.</p>{/if}
         {#if a.setup && !busy}<button class="link setup-result" onclick={() => install(a, "install", true)}>{a.setup.phase === "failed" ? "Setup needs attention — view result" : a.setup.phase === "cancelled" ? "Installation cancelled — view result" : "View installation result"}</button>{/if}
         {#if messages[a.id]}<p class="notice" role="status">{messages[a.id]}</p>{/if}
         {#if rowError[a.id]}<p class="err" role="alert">{rowError[a.id]}</p>{/if}

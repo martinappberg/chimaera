@@ -59,8 +59,8 @@
     onPick: (pick: LaunchPick) => void;
     onInstall: (agent: AgentInfo) => void;
     /** Update a chimaera-MANAGED binary to `latestVersion` (the daemon's
-     *  curated script in a visible pane). Only reachable when the row is
-     *  managed AND a strictly newer release is known. */
+     *  setup job; its progress shows in the setup dialog). Only reachable
+     *  when the row is managed AND a strictly newer release is known. */
     onUpdate: (agent: AgentInfo) => void;
     /** Escape passes "escape" so focus returns to the chevron (menu-button
      *  pattern); an outside press leaves focus where it landed. */

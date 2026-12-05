@@ -2534,7 +2534,8 @@ pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
 /// `update`, update the installed copy), with the AGENT's own plugin manager
 /// (chimaera never reimplements `claude plugin` / `codex plugin`). With
 /// `background` (claude and codex), the same script runs as a bounded job
-/// (`agent_install`) and the answer is `{job}`; otherwise in a visible
+/// (`agent_install`) and the answer is `{job}` (always on Windows, where the
+/// job runs the agent's commands itself); otherwise in a visible
 /// terminal the user watches, `{session_id}`: the session is theirs to read
 /// and close; the probe cache is invalidated when the command finishes, even
 /// while its terminal waits for the user to dismiss the result.
@@ -2591,21 +2592,11 @@ pub(crate) async fn install_requirement(
     if !cli_safe(&req.id) || !cli_safe(&req.marketplace) {
         return bad_request("manifest requirement is not CLI-safe");
     }
-    // The install runs `install-agent.sh` under bash; a Windows host has no
-    // POSIX shell to run it, so the user gets the agent's own commands.
-    if cfg!(windows) {
-        let agent = kind.as_str();
-        let verb = if kind == crate::agents::AgentKind::Codex {
-            "add"
-        } else {
-            "install"
-        };
-        return bad_request(format!(
-            "Installing agent plugins from Chimaera isn't supported on Windows yet. In a terminal, run `{agent} plugin marketplace add {}`, then `{agent} plugin {verb} {}`.",
-            req.marketplace, req.id
-        ));
-    }
-    if body.background {
+    // The terminal path runs `install-agent.sh` under bash. A Windows host
+    // has no POSIX shell to run it, so every install there is the background
+    // job, which runs the agent's own commands itself.
+    let background = body.background || cfg!(windows);
+    if background {
         // A held plugin's manifest is not acted on: the same rule as its
         // tools (`still_current`).
         if m.origin.fault.is_some() || trust::hold(&state, &m).is_some() {
@@ -2708,6 +2699,31 @@ pub(crate) async fn install_requirement(
         .await
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if cfg!(windows) {
+        // No script to put it there: first on the PATH the job's commands
+        // get. A `;` would split it into two PATH entries.
+        if let Some((_, path)) = env
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .filter(|_| !git_dir.is_empty() && !git_dir.contains(';'))
+        {
+            *path = format!("{git_dir};{path}");
+        }
+    }
+    let steps = agent_install::Steps {
+        plugin_name: m.name.clone(),
+        // Values are arguments of the agent's own executable: nothing is
+        // parsed by a shell (an npm `.cmd` shim is replaced by its program).
+        agent: crate::launcher::wrap_login_shell(
+            &crate::launcher::login_shell(),
+            vec![bin.to_string_lossy().into_owned()],
+        ),
+        marketplace: req.marketplace.clone(),
+        install_verb: install_verb.to_string(),
+        refresh_verb: refresh_verb.to_string(),
+        market: market.to_string(),
+        scope: scope.clone(),
+    };
     // Login-shell wrap, like every agent spawn and the probes that found
     // this CLI: an npm-installed agent (`#!/usr/bin/env node`) needs the
     // user's PATH, which an app-launched daemon's own env lacks.
@@ -2734,9 +2750,14 @@ pub(crate) async fn install_requirement(
             scope,
         ],
     );
-    if body.background {
+    if background {
         // The same program, arguments and environment, without a PTY: its
         // stdin is not a terminal, so the script never waits for Enter.
+        let program = if cfg!(windows) {
+            agent_install::Program::Steps(steps)
+        } else {
+            agent_install::Program::Script(argv)
+        };
         return agent_install::start(
             state,
             agent_install::Start {
@@ -2746,7 +2767,7 @@ pub(crate) async fn install_requirement(
                 agent_plugin_id: req.id.clone(),
                 update: body.update,
                 cwd: workspace.root.clone(),
-                argv,
+                program,
                 env,
                 env_remove,
                 completion,

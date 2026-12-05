@@ -327,11 +327,9 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/links/browser/{tab}", delete(links::delete_browser_link))
         .route("/links/{terminal_id}", delete(links::delete_link))
         .route("/agents", get(launcher::list_agents))
-        .route(
-            "/agents/{id}/install",
-            post(runtimes::install_agent).delete(runtimes::uninstall_agent),
-        )
-        .route("/agents/{id}/update", post(runtimes::update_agent))
+        // Installing and updating are `/agents/{id}/setup`'s (a bounded
+        // job, `agent_setup`); this path only removes.
+        .route("/agents/{id}/install", delete(runtimes::uninstall_agent))
         // Look again for one agent, patiently (a Retry of a check that
         // couldn't conclude).
         .route("/agents/{id}/detect", post(launcher::detect_agent))

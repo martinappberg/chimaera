@@ -1,0 +1,493 @@
+//! Which package a managed agent's name runs: the `current` of the managed
+//! layout, `<root>/bin/<name>`.
+//!
+//! Unix: a relative symbolic link to the package's entrypoint
+//! (`../<agent>/<package>/bin/<agent>`), put in place under a fresh name and
+//! renamed over the old one, so a reader sees the old target or the new one.
+//!
+//! Windows: a small text file of the same name holding the same relative
+//! target, written under a fresh name and renamed over the old one. Not a
+//! symbolic link (it needs Developer Mode or an administrator), not a
+//! junction (a folder link, and replacing one is a delete then a create: a
+//! moment with no target), and not a copied or hard-linked `.exe` (Windows
+//! refuses to replace the file of a running program, and a package's
+//! entrypoint finds its companions beside its own path). So nothing on
+//! Windows runs `bin\<name>` itself: [`resolve`] reads the pointer and
+//! answers the package's own executable, and a session started from it keeps
+//! that path whatever the pointer says next.
+//!
+//! An install never writes into a package folder a session may be running
+//! from. Unix replaces a file by rename, which leaves the running inode
+//! alone. Windows gives every install a folder of its own
+//! (`install`'s `single_binary_package` and `stamped`) and removes an old
+//! one only once no program is running from it and no file in it is open
+//! ([`remove_unused_tree`]).
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use crate::agents::AgentKind;
+
+/// A pointer file's ceiling: a target is under a hundred bytes.
+#[cfg(windows)]
+const TARGET_MAX: u64 = 1024;
+
+/// The file name of a program called `name` on this platform.
+pub(crate) fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The entrypoint inside a package folder, relative to it: what the pointer
+/// names after `../<agent>/<package>/`. Unix packages all present
+/// `bin/<agent>` (Cursor's is a link to its `cursor-agent` script). Windows
+/// has no such link to make, so Cursor's launcher is named directly.
+pub(crate) fn package_entry(kind: AgentKind, package: &Path) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = if cfg!(windows) && kind == AgentKind::Cursor {
+        vec!["cursor-agent.exe".into(), "cursor-agent.cmd".into()]
+    } else {
+        vec![Path::new("bin").join(exe_name(kind.as_str()))]
+    };
+    candidates
+        .into_iter()
+        .find(|rel| package.join(rel).is_file())
+}
+
+/// The pointer target for `entry` (relative to the package folder) of
+/// `package`: always `/`-separated, the text of the Unix link.
+pub(crate) fn target(kind: AgentKind, package: &str, entry: &Path) -> String {
+    let entry = entry
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("../{}/{package}/{entry}", kind.as_str())
+}
+
+/// Whether `bin/<name>` is a pointer this host wrote: a symbolic link
+/// (Unix), a small plain file (Windows). An agent's own updater has written
+/// its new build over the path it was started from before (agy, 2026-11-03).
+pub(crate) fn is_pointer(link: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(link)?;
+    #[cfg(unix)]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+    #[cfg(windows)]
+    {
+        Ok(meta.is_file() && meta.len() <= TARGET_MAX)
+    }
+}
+
+/// The relative target `bin/<name>` holds (blocking).
+pub(crate) fn read_target(link: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::fs::read_link(link)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        if !is_pointer(link)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not an activation pointer",
+            ));
+        }
+        let mut text = String::new();
+        std::fs::File::open(link)?
+            .take(TARGET_MAX + 1)
+            .read_to_string(&mut text)?;
+        let text = text.trim();
+        if text.is_empty() || text.len() as u64 > TARGET_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an empty activation pointer",
+            ));
+        }
+        Ok(PathBuf::from(text))
+    }
+}
+
+/// Point `bin/<name>` at `target` in one step (blocking): readers see the
+/// old target or the new one, never a missing one.
+pub(crate) fn point(root: &Path, name: &str, target: &str) -> io::Result<()> {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let fresh = bin.join(format!(".{name}.new"));
+    match std::fs::remove_file(&fresh) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &fresh)?;
+    #[cfg(windows)]
+    std::fs::write(&fresh, target)?;
+    std::fs::rename(&fresh, bin.join(name)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&fresh);
+    })
+}
+
+/// The executable `<managed_bin>/<name>` runs, if it is there and runnable
+/// (blocking). Unix answers the link itself, as it always has: a spawn
+/// resolves it at exec, and `runtime_retention::acquire` pins the package.
+/// Windows answers the package's own executable, read from the pointer: the
+/// target must stay under the managed root (`..`, then plain names).
+pub(crate) fn resolve(managed_bin: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let path = managed_bin.join(name);
+        chimaera_core::paths::is_executable(&path).then_some(path)
+    }
+    #[cfg(windows)]
+    {
+        let target = read_target(&managed_bin.join(name)).ok()?;
+        let path = beneath_root(managed_bin, &target)?;
+        chimaera_core::paths::is_executable(&path).then_some(path)
+    }
+}
+
+/// `target` (as a pointer holds it) joined onto the managed bin folder and
+/// read lexically: `../<plain names>` only, so the answer is under the
+/// managed root whatever the file says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
+    let mut parts = target.components();
+    if parts.next() != Some(Component::ParentDir) {
+        return None;
+    }
+    let mut path = managed_bin.parent()?.to_path_buf();
+    let mut names = 0;
+    for part in parts {
+        match part {
+            Component::Normal(name) => {
+                path.push(name);
+                names += 1;
+            }
+            _ => return None,
+        }
+    }
+    (names >= 3).then_some(path)
+}
+
+/// Remove a package (or a whole agent's) folder nothing is using (blocking).
+/// `Ok(false)` leaves it exactly as it was because something is still using
+/// it. Unix removes it; a running program keeps its inode.
+///
+/// Windows has to look, in two ways, because it removes nothing a program
+/// still has mapped and a half-removed package is worse than a whole one:
+/// - a program or library RUNNING from the folder holds no file handle, so
+///   the folder can still be renamed; what Windows refuses is opening that
+///   file for writing ([`has_running_image`]);
+/// - a file merely OPEN (a reader, the folder as someone's working
+///   directory) is what refuses the rename.
+///
+/// So: look for a running image, rename the folder aside (from then on
+/// nothing new can start from it), look again for one that started in
+/// between and put the folder back if there is one, and only then remove.
+pub(crate) fn remove_unused_tree(path: &Path) -> io::Result<bool> {
+    match take_unused_tree(path)? {
+        Some(taken) => taken.remove().map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// A folder [`take_unused_tree`] found unused and took out of use, not yet
+/// removed: [`Taken::remove`] finishes, [`Taken::put_back`] undoes it. For
+/// a caller that must know several folders are free before removing any.
+pub(crate) struct Taken {
+    path: PathBuf,
+    #[cfg(windows)]
+    aside: PathBuf,
+}
+
+impl Taken {
+    pub(crate) fn remove(self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&self.path)
+        }
+        #[cfg(windows)]
+        {
+            // Out of every reader's way already; what can't be removed now
+            // (an indexer or a scanner holding a file) goes with `sweep_gone`.
+            let _ = std::fs::remove_dir_all(&self.aside);
+            Ok(())
+        }
+    }
+
+    /// As it was before it was taken. Unix took nothing.
+    pub(crate) fn put_back(self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _ = self.path;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            rename_settled(&self.aside, &self.path)
+        }
+    }
+}
+
+/// The first half of [`remove_unused_tree`] (blocking): `Ok(None)` leaves
+/// `path` exactly as it was because something is still using it. Unix only
+/// looks that it is there; Windows renames it aside, so nothing new starts
+/// from it while the caller decides.
+pub(crate) fn take_unused_tree(path: &Path) -> io::Result<Option<Taken>> {
+    #[cfg(unix)]
+    {
+        std::fs::symlink_metadata(path)?;
+        Ok(Some(Taken {
+            path: path.to_path_buf(),
+        }))
+    }
+    #[cfg(windows)]
+    {
+        let Some(parent) = path.parent() else {
+            return Err(io::Error::other("a folder with no parent"));
+        };
+        std::fs::symlink_metadata(path)?;
+        if has_running_image(path) {
+            return Ok(None);
+        }
+        let aside = parent.join(format!(
+            "{GONE_PREFIX}{}",
+            &chimaera_core::generate_token()[..12]
+        ));
+        match std::fs::rename(path, &aside) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+            // Access denied or a sharing violation: a file in it is open.
+            Err(_) => return Ok(None),
+        }
+        if has_running_image(&aside) {
+            // Started between the look and the rename: it finds its
+            // companions by its own path, so the folder goes back.
+            return std::fs::rename(&aside, path).map(|()| None);
+        }
+        Ok(Some(Taken {
+            path: path.to_path_buf(),
+            aside,
+        }))
+    }
+}
+
+/// The most files [`has_running_image`] looks at: the unpacker's own
+/// ceiling for a package (`toolchain::ENTRIES_MAX`). A larger tree is not
+/// one an install made, and is left alone.
+#[cfg(windows)]
+const IN_USE_LOOK_MAX: usize = crate::plugins::toolchain::ENTRIES_MAX;
+
+/// Whether a program or library is running from a file under `tree`
+/// (blocking). Windows refuses to open a mapped image for writing
+/// (`ERROR_SHARING_VIOLATION`), whoever asks and however it was started;
+/// nothing is written. A file that cannot be asked (gone meanwhile, or
+/// read-only) says nothing; any other refusal counts as in use.
+#[cfg(windows)]
+fn has_running_image(tree: &Path) -> bool {
+    let mut pending = vec![tree.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > IN_USE_LOOK_MAX {
+                return true;
+            }
+            // `DirEntry::file_type` does not follow a link.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                match std::fs::OpenOptions::new().write(true).open(entry.path()) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        let read_only = entry
+                            .metadata()
+                            .is_ok_and(|meta| meta.permissions().readonly());
+                        if !read_only {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// What [`remove_unused_tree`] names a folder on its way out.
+#[cfg(windows)]
+const GONE_PREFIX: &str = ".gone-";
+
+/// Remove what an earlier [`remove_unused_tree`] renamed aside in `dir` but
+/// could not finish removing (blocking, best effort). Nothing to do on Unix.
+pub(crate) fn sweep_gone(dir: &Path) {
+    #[cfg(windows)]
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten().take(64) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(GONE_PREFIX))
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _ = dir;
+}
+
+/// `rename`, tried again for a few seconds on Windows when it is refused:
+/// a virus scanner or the indexer opens files an unpack has just written,
+/// and a folder can't be renamed while one of its files is open.
+pub(crate) fn rename_settled(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = if cfg!(windows) { 25 } else { 1 };
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tries -= 1;
+                if tries == 0 || err.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(label: &str) -> PathBuf {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-activation-{label}-{}",
+            &chimaera_core::generate_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A program this platform would run, with nothing in it.
+    fn program(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pointer_names_the_package_and_moves_in_one_step() {
+        let root = dir("point").join("agents");
+        let entry = Path::new("bin").join(exe_name("codex"));
+        for package in ["1.0.0", "1.1.0-1700000000-42"] {
+            program(&root.join("codex").join(package).join(&entry));
+            let target = target(AgentKind::Codex, package, &entry);
+            assert_eq!(
+                target,
+                format!("../codex/{package}/bin/{}", exe_name("codex"))
+            );
+            point(&root, "codex", &target).unwrap();
+            let link = root.join("bin/codex");
+            assert!(is_pointer(&link).unwrap());
+            assert_eq!(read_target(&link).unwrap(), PathBuf::from(&target));
+            let found = resolve(&root.join("bin"), "codex").expect("resolves");
+            // Unix answers the link; Windows the package's own executable.
+            let expected = if cfg!(windows) {
+                root.join("codex").join(package).join(&entry)
+            } else {
+                link.clone()
+            };
+            assert_eq!(found, expected);
+            assert!(!root.join("bin/.codex.new").exists());
+        }
+        // Nothing there, or a package that is gone: no answer.
+        assert_eq!(resolve(&root.join("bin"), "claude"), None);
+        std::fs::remove_dir_all(root.join("codex")).unwrap();
+        assert_eq!(resolve(&root.join("bin"), "codex"), None);
+    }
+
+    #[test]
+    fn a_pointer_never_resolves_outside_the_managed_root() {
+        let bin = Path::new("root").join("bin");
+        let inside = beneath_root(&bin, Path::new("../codex/1.0.0/bin/codex.exe")).unwrap();
+        assert_eq!(inside, Path::new("root").join("codex/1.0.0/bin/codex.exe"));
+        for hostile in [
+            "../../outside/1.0.0/bin/codex.exe",
+            "../codex/../../outside/codex.exe",
+            "codex/1.0.0/bin/codex.exe",
+            "/abs/codex.exe",
+            "../codex.exe",
+            "",
+        ] {
+            assert_eq!(beneath_root(&bin, Path::new(hostile)), None, "{hostile:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pointer_that_is_not_one_is_refused() {
+        let root = dir("refused").join("agents");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let link = root.join("bin/agy");
+        // A build written over the pointer (an agent's own updater).
+        std::fs::write(&link, vec![0u8; 4096]).unwrap();
+        assert!(!is_pointer(&link).unwrap());
+        assert!(read_target(&link).is_err());
+        assert_eq!(resolve(&root.join("bin"), "agy"), None);
+        std::fs::write(&link, "../../elsewhere/1.0.0/bin/agy.exe").unwrap();
+        assert_eq!(resolve(&root.join("bin"), "agy"), None);
+    }
+
+    #[test]
+    fn an_unused_tree_goes_and_leaves_nothing_behind() {
+        let root = dir("remove");
+        let tree = root.join("codex/1.0.0");
+        program(&tree.join("bin").join(exe_name("codex")));
+        assert!(remove_unused_tree(&tree).unwrap());
+        assert!(!tree.exists());
+        sweep_gone(&root.join("codex"));
+        assert_eq!(std::fs::read_dir(root.join("codex")).unwrap().count(), 0);
+        assert!(remove_unused_tree(&tree).is_err());
+    }
+
+    /// Windows refuses to rename a folder while a file in it is open, which
+    /// is how an in-use package is told from an unused one.
+    #[cfg(windows)]
+    #[test]
+    fn a_tree_with_an_open_file_is_left_exactly_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = dir("in-use");
+        let tree = root.join("codex/1.0.0");
+        let exe = tree.join("bin/codex.exe");
+        program(&exe);
+        program(&tree.join("companion.dll"));
+        // No sharing, as a running image has none for writers or deleters.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&exe)
+            .unwrap();
+        assert!(!remove_unused_tree(&tree).unwrap());
+        assert!(exe.is_file() && tree.join("companion.dll").is_file());
+        drop(held);
+        assert!(remove_unused_tree(&tree).unwrap());
+        assert!(!tree.exists());
+    }
+}
