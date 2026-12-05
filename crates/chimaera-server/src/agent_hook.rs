@@ -19,9 +19,12 @@
 //!
 //! The run is cheap on purpose (a status line runs it several times a second
 //! while an agent streams): no async runtime, no logging set-up, no settings
-//! read; one blocking HTTP/1.1 request to loopback. Whatever goes wrong — the
-//! daemon away or refusing, the header file gone, input that is not JSON —
-//! it ends quickly, prints nothing of its own and exits 0, as the scripts it
+//! read; one blocking HTTP/1.1 request to loopback. The status line never
+//! waits for it: a detached copy of this binary posts (`statusline-post`),
+//! as the old script's `curl … &` did, so a stalled daemon never holds back
+//! a repaint or the user's own line. Whatever goes wrong — the daemon away
+//! or refusing, the header file gone, input that is not JSON — it ends
+//! quickly, prints nothing of its own and exits 0, as the scripts it
 //! replaces did.
 
 use std::ffi::OsString;
@@ -44,6 +47,12 @@ pub(crate) enum Mode {
     /// Claude Code's SessionStart command hook: post the hook input and print
     /// the daemon's answer, which Claude reads as the hook's output.
     SessionStart,
+    /// The status line's post, run by the status line itself as a detached
+    /// copy of this binary ([`post_detached`]), so a repaint never waits on
+    /// the daemon. Never written into a session's settings, but a binary
+    /// replaced between a status line's start and this copy's must still
+    /// take it, as it takes the other two.
+    StatusLinePost,
 }
 
 impl Mode {
@@ -51,6 +60,7 @@ impl Mode {
         match self {
             Mode::StatusLine => "statusline",
             Mode::SessionStart => "session-start",
+            Mode::StatusLinePost => "statusline-post",
         }
     }
 }
@@ -71,8 +81,9 @@ const MAX_ANSWER: usize = 1024 * 1024;
 /// nothing is lost.
 const STATUSLINE_THROTTLE_SECS: u64 = 2;
 
-/// The status line's whole request, connect to answer. It runs in the
-/// foreground of a repaint, so it is bounded tightly; the daemon is on
+/// The status line's whole request, connect to answer, in its detached copy
+/// (no repaint waits for it). Bounded tightly all the same, so a stalled
+/// daemon never collects more than a copy or two: the daemon is on
 /// loopback, so a refused connection costs nothing and only a daemon that
 /// accepts but stalls costs this much.
 const STATUSLINE_BUDGET: Duration = Duration::from_secs(2);
@@ -148,20 +159,38 @@ fn command_for(
     header: &Path,
     passthrough: Option<&str>,
 ) -> Option<String> {
-    if !safe_session_id(session_id) {
+    if !safe_session_id(session_id) || mode == Mode::StatusLinePost {
         return None;
     }
+    // `to_str`, never a lossy conversion: a path that isn't Unicode would be
+    // written as some other path.
     let mut line = format!(
         "{} {SUBCOMMAND} {} --port {port} --session {session_id} --header {}",
-        shell_word(&exe.to_string_lossy())?,
+        shell_word(exe.to_str()?)?,
         mode.arg(),
-        shell_word(&header.to_string_lossy())?,
+        shell_word(header.to_str()?)?,
     );
     if let Some(cmd) = passthrough {
         line.push_str(" --passthrough ");
         line.push_str(&shell_word(cmd)?);
     }
-    Some(line)
+    (cfg!(unix) || !cmd_would_expand(&line)).then_some(line)
+}
+
+/// Whether `cmd.exe` could read part of a written Windows line as a
+/// variable: it expands `%NAME%` even inside double quotes, but only a NAME
+/// that is set, and a lone `%` stays as it is. So the line is refused when
+/// two `%` enclose a stretch with no `/` in it (`C:/Users/50%off%/…`): an
+/// environment variable is never named with a slash, while each written
+/// path starts with a drive or `//` and so puts one between its own `%` and
+/// any other word's.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_would_expand(line: &str) -> bool {
+    // The stretches between consecutive `%`: not the text before the first
+    // one nor after the last, which nothing encloses.
+    let mut enclosed: Vec<&str> = line.split('%').skip(1).collect();
+    enclosed.pop();
+    enclosed.iter().any(|stretch| !stretch.contains('/'))
 }
 
 /// A session id as the daemon makes them (`s-` and token characters): the
@@ -184,14 +213,32 @@ fn shell_word(s: &str) -> Option<String> {
 
 /// Windows: the agent may run the command through Git Bash, `cmd.exe`
 /// (Node's `shell: true`) or PowerShell, and one string must mean the same
-/// in all three (checked live). Backslashes become forward slashes (bash
+/// in all three (each case below checked live, in all three, with a console
+/// and a GUI-subsystem executable). Backslashes become forward slashes (bash
 /// would eat them; Windows takes either), and every run of characters other
 /// than ASCII letters, digits and `/ : . _ - ~` is double-quoted where it
 /// stands — never the whole word, since PowerShell reads a line that starts
-/// with a quote as a string expression, not a command. Characters that
-/// some of the three would still expand inside double quotes (`$` and `` ` ``
-/// in PowerShell and bash, `%` and `!` in `cmd.exe`), a double quote itself
-/// and control characters can't be written: `None`.
+/// with a quote as a string expression, not a command.
+///
+/// - A UNC path is written `//server/share/…`: Git Bash's argument
+///   conversion leaves a leading `//` alone when a `/` follows the server.
+///   A verbatim path (`\\?\C:\…`, `\\?\UNC\server\share\…`) is written as
+///   the plain path it names; a device or volume path (`\\.\…`,
+///   `\\?\Volume{…}\…`) can't be written.
+/// - `!` is literal in all three: bash runs the command non-interactively,
+///   without history expansion, and `cmd.exe` expands `!NAME!` only with
+///   delayed expansion, which is off unless the registry turns it on.
+/// - `$` is written only as the last character of its quoted run (followed
+///   by a bare character or ending the word): bash and PowerShell expand
+///   `$` inside double quotes, except before the closing quote. A `$` that
+///   another quoted character follows (`$(`, `${`, `$ `) can't be.
+/// - `%` is literal to bash and PowerShell; `cmd.exe` is judged on the whole
+///   line ([`cmd_would_expand`]).
+/// - A backtick (PowerShell's escape, even inside double quotes), a double
+///   quote and control characters can't be written.
+///
+/// What can't be written is `None`: the caller leaves that settings entry
+/// out, logged.
 #[cfg(windows)]
 fn shell_word(s: &str) -> Option<String> {
     windows_word(s)
@@ -199,35 +246,61 @@ fn shell_word(s: &str) -> Option<String> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_word(s: &str) -> Option<String> {
-    // `\\?\C:\…`, a verbatim path, is the same file as `C:\…`.
-    let s = s
-        .strip_prefix(r"\\?\")
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(s);
-    if s.is_empty()
-        || s.chars()
-            .any(|c| matches!(c, '"' | '$' | '`' | '%' | '!') || c.is_control())
-    {
+    let s = plain_windows_path(s)?;
+    if s.is_empty() || s.chars().any(|c| matches!(c, '"' | '`') || c.is_control()) {
         return None;
     }
-    let bare = |(i, c): (usize, char)| {
+    let chars: Vec<char> = s.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+    let bare = |i: usize| {
+        let c = chars[i];
         c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-') || (c == '~' && i > 0)
     };
-    let mut out = String::with_capacity(s.len() + 8);
+    let mut out = String::with_capacity(chars.len() + 8);
     let mut quoted = false;
-    for (i, c) in s.chars().enumerate() {
-        let c = if c == '\\' { '/' } else { c };
-        let is_bare = bare((i, c));
-        if is_bare == quoted {
+    for i in 0..chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() && !bare(i + 1) {
+            return None;
+        }
+        if bare(i) == quoted {
             out.push('"');
             quoted = !quoted;
         }
-        out.push(c);
+        out.push(chars[i]);
     }
     if quoted {
         out.push('"');
     }
     Some(out)
+}
+
+/// `s` without a verbatim prefix, as the plain path it names, and checked
+/// to be one of the two forms [`windows_word`] can write: a drive path
+/// (or a relative one), or a UNC path with a server and a share.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plain_windows_path(s: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let is_sep = |c: char| c == '\\' || c == '/';
+    let s = match s.strip_prefix(r"\\?\") {
+        None => Cow::Borrowed(s),
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Cow::Borrowed(rest),
+        Some(rest) => match rest.get(..4) {
+            Some(unc) if unc.eq_ignore_ascii_case(r"UNC\") => {
+                Cow::Owned(format!(r"\\{}", &rest[4..]))
+            }
+            _ => return None,
+        },
+    };
+    let mut chars = s.chars();
+    if chars.next().is_some_and(is_sep) && chars.next().is_some_and(is_sep) {
+        // `\\server\share\…`: never `\\.\` (a device), never without a share.
+        let mut parts = s[2..].split(is_sep);
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if server.is_empty() || server == "." || server == "?" || share.is_empty() {
+            return None;
+        }
+    }
+    Some(s)
 }
 
 /// One parsed command line.
@@ -247,6 +320,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Call, String> {
     let mode = match args.next().as_deref().and_then(|m| m.to_str()) {
         Some("statusline") => Mode::StatusLine,
         Some("session-start") => Mode::SessionStart,
+        Some("statusline-post") => Mode::StatusLinePost,
         Some(other) => return Err(format!("unknown mode {other:?}")),
         None => return Err("missing mode (statusline | session-start)".into()),
     };
@@ -308,48 +382,89 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             return 2;
         }
     };
-    let input = read_input(&mut std::io::stdin().lock());
     let mut stdout = std::io::stdout().lock();
-    let code = execute(&call, input.as_deref(), &mut stdout);
+    let code = execute(&call, &mut std::io::stdin(), &mut stdout, Posting::Detached);
     stdout.flush().ok();
     code
 }
 
-/// Everything on `reader` up to [`MAX_INPUT`]; `None` past it (still read
-/// to the end, so the writer never sees a broken pipe).
-fn read_input(reader: &mut impl Read) -> Option<Vec<u8>> {
-    let mut input = Vec::new();
-    let read = reader
-        .take(MAX_INPUT as u64 + 1)
-        .read_to_end(&mut input)
-        .is_ok();
-    if input.len() > MAX_INPUT {
-        std::io::copy(reader, &mut std::io::sink()).ok();
-        return None;
-    }
-    read.then_some(input)
+/// How the status line posts: from a detached copy of this binary (the
+/// command as agents run it), or in this process (the tests, which can't
+/// start the binary their harness is not).
+#[derive(Clone, Copy)]
+enum Posting {
+    Detached,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Inline,
 }
 
-fn execute(call: &Call, input: Option<&[u8]>, out: &mut impl Write) -> i32 {
+/// What was read of stdin: all of it, or the first [`MAX_INPUT`] + 1 bytes
+/// of more, the rest still unread.
+struct Input {
+    bytes: Vec<u8>,
+    whole: bool,
+}
+
+impl Input {
+    /// The bytes to post: never part of an input.
+    fn whole(&self) -> Option<&[u8]> {
+        self.whole.then_some(&self.bytes[..])
+    }
+}
+
+/// Stdin up to [`MAX_INPUT`]; past it, what was read so far, the reader
+/// left where it stopped. A read error counts as empty input.
+fn read_input(reader: &mut impl Read) -> Input {
+    let mut bytes = Vec::new();
+    if reader
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        bytes.clear();
+    }
+    let whole = bytes.len() <= MAX_INPUT;
+    Input { bytes, whole }
+}
+
+/// Read the rest of an input nobody takes, so the agent's write never fails
+/// on a closed pipe.
+fn drain(reader: &mut impl Read) {
+    std::io::copy(reader, &mut std::io::sink()).ok();
+}
+
+fn execute(
+    call: &Call,
+    reader: &mut (impl Read + Send),
+    out: &mut impl Write,
+    posting: Posting,
+) -> i32 {
+    let input = read_input(reader);
     match call.mode {
-        Mode::StatusLine => statusline(call, input, out),
-        Mode::SessionStart => {
-            session_start(call, input, out);
-            0
+        Mode::StatusLine => return statusline(call, &input, reader, out, posting),
+        Mode::SessionStart => session_start(call, input.whole(), out),
+        Mode::StatusLinePost => {
+            if let Some(body) = input.whole().filter(|body| is_json(body)) {
+                post_statusline(call, body);
+            }
         }
     }
+    if !input.whole {
+        drain(reader);
+    }
+    0
 }
 
-/// The input as a JSON value, when it is one: anything else is never
-/// posted, since the ingest route refuses it.
-fn json_input(input: Option<&[u8]>) -> Option<serde_json::Value> {
-    serde_json::from_slice(input?).ok()
+/// Whether the input is JSON: anything else is never posted, since the
+/// ingest route refuses it.
+fn is_json(input: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(input).is_ok()
 }
 
 /// SessionStart: post the hook input and print a 2xx answer's bytes
 /// unchanged; print nothing when the daemon is away or refuses (`curl -f`).
 fn session_start(call: &Call, input: Option<&[u8]>, out: &mut impl Write) {
-    let (Some(body), Some(_)) = (input, json_input(input)) else {
+    let Some(body) = input.filter(|body| is_json(body)) else {
         return;
     };
     let Some(auth) = read_authorization(&call.header) else {
@@ -368,37 +483,121 @@ fn session_start(call: &Call, input: Option<&[u8]>, out: &mut impl Write) {
     }
 }
 
-/// The status line: run the user's own line, if any, with the same input;
-/// post the input when the throttle lets it through; print the user's
-/// line's output and exit with its code (or print nothing and exit 0).
-fn statusline(call: &Call, input: Option<&[u8]>, out: &mut impl Write) -> i32 {
-    // Started first, so the user's line renders while the post is in flight.
-    let user_line = call
-        .passthrough
-        .as_deref()
-        .and_then(|cmd| UserLine::start(cmd, input.unwrap_or_default()));
-    if let (Some(body), Some(payload)) = (input, json_input(input)) {
-        let conversation = payload
-            .get("conversation_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if throttle_passes(&call.header, conversation, unix_now()) {
-            if let Some(auth) = read_authorization(&call.header) {
-                let path = format!("/api/v1/agent-events/{}?event=statusline", call.session_id);
-                post(
-                    call.port,
-                    &path,
-                    &auth,
-                    body,
-                    STATUSLINE_BUDGET,
-                    STATUSLINE_BUDGET,
-                );
+/// The status line: post the input when the throttle lets it through,
+/// without waiting for the daemon (the old script's `curl … &`); then run
+/// the user's own line, if any, with the whole input, and print its output
+/// and exit with its code, or print nothing and exit 0.
+fn statusline(
+    call: &Call,
+    input: &Input,
+    rest: &mut (impl Read + Send),
+    out: &mut impl Write,
+    posting: Posting,
+) -> i32 {
+    if let Some(body) = input.whole() {
+        if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) {
+            let conversation = payload
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if throttle_passes(&call.header, conversation, unix_now()) {
+                match posting {
+                    Posting::Detached => post_detached(call, body),
+                    Posting::Inline => post_statusline(call, body),
+                }
             }
         }
     }
-    match user_line {
-        Some(line) => line.finish(out),
-        None => 0,
+    match call.passthrough.as_deref() {
+        Some(cmd) => user_line(cmd, input, rest, out),
+        None => {
+            if !input.whole {
+                drain(rest);
+            }
+            0
+        }
+    }
+}
+
+/// The status line's post itself, bounded by [`STATUSLINE_BUDGET`].
+fn post_statusline(call: &Call, body: &[u8]) {
+    if let Some(auth) = read_authorization(&call.header) {
+        let path = format!("/api/v1/agent-events/{}?event=statusline", call.session_id);
+        post(
+            call.port,
+            &path,
+            &auth,
+            body,
+            STATUSLINE_BUDGET,
+            STATUSLINE_BUDGET,
+        );
+    }
+}
+
+/// Hand the post to a copy of this binary (`agent-hook statusline-post`,
+/// the input on its stdin) that nobody waits for: a daemon that accepts but
+/// stalls then costs that copy its budget, never the repaint or the user's
+/// line. Its stdout and stderr are null, and on Windows it inherits none of
+/// this process's handles' pipes (below), so the agent reading this
+/// process's output sees it end when this process does. One that can't
+/// start costs one post; the next repaint past the throttle posts again.
+fn post_detached(call: &Call, body: &[u8]) {
+    let Ok(exe) = std::env::current_exe().map(live_exe_path) else {
+        return;
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg(SUBCOMMAND)
+        .arg(Mode::StatusLinePost.arg())
+        .arg("--port")
+        .arg(call.port.to_string())
+        .arg("--session")
+        .arg(&call.session_id)
+        .arg("--header")
+        .arg(&call.header)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        keep_std_handles_from_children();
+        // A console of its own that never shows: the agent may run the
+        // status line with no console at all (a GUI-subsystem app, a hidden
+        // window), and a console child would then open a visible one.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // Blocks only until the copy has started reading, for an input
+        // larger than the pipe's buffer.
+        stdin.write_all(body).ok();
+    }
+}
+
+/// Windows hands a child every inheritable handle its parent holds, not
+/// only the ones it was given: the copy would hold the agent's pipe to this
+/// process's stdout open, and the agent would wait for the copy. This
+/// process ends right after, so its own standard handles stop being
+/// inheritable here; the copy gets the null and pipe handles `Command` makes
+/// for it.
+#[cfg(windows)]
+fn keep_std_handles_from_children() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle only reads the process's standard handle; a
+        // null or invalid one makes SetHandleInformation fail, harmlessly.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 
@@ -610,70 +809,106 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The user's own status line command, run with the agent's input as the
-/// script ran it: through `sh -c`, the input with its trailing newlines cut
-/// and one put back (a line-oriented `read -r line` needs it), stdout
-/// collected for the agent, stderr left as it was.
-struct UserLine {
-    child: std::process::Child,
-    feeder: Option<std::thread::JoinHandle<()>>,
+/// script ran it: through `sh -c`, the whole input (streamed past
+/// [`MAX_INPUT`], never held) with its trailing newlines cut and one put
+/// back (a line-oriented `read -r line` needs it), its output passed to the
+/// agent, stderr left as it was. Its exit code is the run's.
+///
+/// Unix only. Windows never gets a passthrough (which shell an agent there
+/// runs the user's command through can't be known, so the writer leaves
+/// their line in charge instead); one given anyway is refused aloud here,
+/// never run through a guessed shell.
+fn user_line(cmd: &str, input: &Input, rest: &mut (impl Read + Send), out: &mut impl Write) -> i32 {
+    #[cfg(unix)]
+    let spawned = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    #[cfg(windows)]
+    let spawned: std::io::Result<std::process::Child> = {
+        let _ = cmd;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a status line passthrough is not supported on Windows",
+        ))
+    };
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("chimaera {SUBCOMMAND}: your status line did not start: {error}");
+            if !input.whole {
+                drain(rest);
+            }
+            // What sh reports for a command it can't run.
+            return 127;
+        }
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    // Fed from a thread while its output is read here: neither side's pipe
+    // buffer may fill and stall the other, and a command that never reads
+    // its input must not stall us.
+    std::thread::scope(|scope| {
+        if let Some(stdin) = stdin {
+            scope.spawn(move || feed_line(stdin, input, rest));
+        }
+        if let Some(mut stdout) = stdout {
+            std::io::copy(&mut stdout, out).ok();
+        }
+    });
+    match child.wait() {
+        Ok(status) => exit_code(status),
+        Err(_) => 1,
+    }
 }
 
-impl UserLine {
-    /// Unix: `sh -c <cmd>`. Windows never gets a passthrough (which shell an
-    /// agent there runs the user's command through can't be known, so the
-    /// writer leaves their line in charge instead); one given anyway is
-    /// refused aloud here, never run through a guessed shell.
-    fn start(cmd: &str, input: &[u8]) -> Option<UserLine> {
-        #[cfg(unix)]
-        let spawned = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn();
-        #[cfg(windows)]
-        let spawned: std::io::Result<std::process::Child> = {
-            let _ = cmd;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "a status line passthrough is not supported on Windows",
-            ))
-        };
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                eprintln!("chimaera {SUBCOMMAND}: your status line did not start: {error}");
-                return None;
+/// Write the input to the user's line: what was read, then the rest of
+/// stdin, every trailing newline held back and one written at the end. A
+/// command that stops reading ends the feed; the rest of stdin is still
+/// read, for the agent's sake.
+fn feed_line(mut to: impl Write, input: &Input, rest: &mut impl Read) {
+    let mut trimmed = TrimNewlines {
+        to: &mut to,
+        held: 0,
+    };
+    let mut fed = trimmed.feed(&input.bytes);
+    if !input.whole {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match rest.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) if fed.is_ok() => fed = trimmed.feed(&chunk[..n]),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
-        };
-        let mut line = input.to_vec();
-        while line.last() == Some(&b'\n') {
-            line.pop();
         }
-        line.push(b'\n');
-        // Fed from a thread: input larger than the pipe's buffer must not
-        // block the post, and a command that never reads must not block us.
-        let feeder = child.stdin.take().map(|mut stdin| {
-            std::thread::spawn(move || {
-                stdin.write_all(&line).ok();
-            })
-        });
-        Some(UserLine { child, feeder })
     }
+    if fed.is_ok() {
+        to.write_all(b"\n").ok();
+    }
+}
 
-    fn finish(mut self, out: &mut impl Write) -> i32 {
-        let mut printed = Vec::new();
-        if let Some(mut stdout) = self.child.stdout.take() {
-            stdout.read_to_end(&mut printed).ok();
+/// A writer that holds back a trailing run of newlines until more text
+/// follows them.
+struct TrimNewlines<'a, W: Write> {
+    to: &'a mut W,
+    held: usize,
+}
+
+impl<W: Write> TrimNewlines<'_, W> {
+    fn feed(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        match chunk.iter().rposition(|&b| b != b'\n') {
+            Some(last) => {
+                self.to.write_all(&b"\n".repeat(self.held))?;
+                self.to.write_all(&chunk[..=last])?;
+                self.held = chunk.len() - last - 1;
+            }
+            None => self.held += chunk.len(),
         }
-        out.write_all(&printed).ok();
-        if let Some(feeder) = self.feeder.take() {
-            feeder.join().ok();
-        }
-        match self.child.wait() {
-            Ok(status) => exit_code(status),
-            Err(_) => 1,
-        }
+        Ok(())
     }
 }
 
@@ -748,6 +983,25 @@ mod tests {
             header: header.to_path_buf(),
             passthrough: None,
         }
+    }
+
+    /// One run with `input` on stdin, posting in this process.
+    fn exec(call: &Call, input: &[u8], out: &mut Vec<u8>) -> i32 {
+        execute(call, &mut &input[..], out, Posting::Inline)
+    }
+
+    /// A loopback port that refuses connections for as long as the socket
+    /// lives: bound, never listening, so no other test can take the port
+    /// meanwhile (a dropped listener's port could be bound again, and a call
+    /// to it would then wait out its whole budget).
+    fn refusing_port() -> (socket2::Socket, u16) {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+            .unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        (socket, port)
     }
 
     #[test]
@@ -884,16 +1138,87 @@ mod tests {
             windows_word("C:\\Users\\José\\c.exe").as_deref(),
             Some("C:/Users/Jos\"é\"/c.exe")
         );
+        // UNC, plain or verbatim: `//server/share/…`, which Git Bash leaves be.
+        assert_eq!(
+            windows_word(r"\\files\home\me\run\s-1.hdr").as_deref(),
+            Some("//files/home/me/run/s-1.hdr")
+        );
+        assert_eq!(
+            windows_word(r"\\?\UNC\files\home\a b\chimaera.exe").as_deref(),
+            Some(r#"//files/home/a" "b/chimaera.exe"#)
+        );
+        // `!` and `%` are quoted like any other; `$` only as the last of its
+        // quoted run.
+        assert_eq!(
+            windows_word(r"C:\Users\we!rd 50%\my$tuff\end$\c.exe").as_deref(),
+            Some(r#"C:/Users/we"!"rd" "50"%"/my"$"tuff/end"$"/c.exe"#)
+        );
+        assert_eq!(windows_word(r"C:\a$").as_deref(), Some(r#"C:/a"$""#));
         for refused in [
-            r"C:\a$b\c.exe",
-            r"C:\100%\c.exe",
+            r"C:\a$(b)\c.exe",
+            r"C:\a${b}\c.exe",
+            r"C:\a$ b\c.exe",
             r"C:\a`b\c.exe",
-            r"C:\wow!\c.exe",
+            r#"C:\a"b\c.exe"#,
             "C:\\a\nb",
+            r"\\.\pipe\chimaera",
+            r"\\?\Volume{0b1c}\c.exe",
+            r"\\?\GLOBALROOT\Device\x",
+            r"\\server",
+            r"\\server\",
             "",
         ] {
             assert_eq!(windows_word(refused), None, "{refused:?}");
         }
+    }
+
+    /// `cmd.exe` expands `%NAME%` even inside quotes: two `%` with no `/`
+    /// between them refuse the whole Windows line; a lone `%`, or `%`s
+    /// in different path components, are kept.
+    #[test]
+    fn a_percent_pair_cmd_would_expand_is_refused() {
+        assert!(!cmd_would_expand(
+            r#"C:/Users/50"%"/c.exe agent-hook statusline --header C:/Users/50"%"/s.hdr"#
+        ));
+        assert!(!cmd_would_expand("C:/a/c.exe --header C:/b/s.hdr"));
+        assert!(cmd_would_expand(r#"C:/Users/50"%"off"%"/c.exe"#));
+        assert!(cmd_would_expand(r#"C:/a/b"%%"/c.exe"#));
+        let exe = Path::new(r"C:\Users\50%PATH%\chimaera.exe");
+        let header = Path::new(r"C:\run\s-1-statusline.hdr");
+        let line = command_for(exe, Mode::StatusLine, 1, "s-1", header, None);
+        assert_eq!(line.is_none(), cfg!(windows), "{line:?}");
+    }
+
+    /// A path that isn't Unicode is never written as some other path.
+    #[test]
+    fn a_path_that_is_not_unicode_is_not_written() {
+        #[cfg(unix)]
+        let odd = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/caf\xe9/chimaera"))
+        };
+        #[cfg(windows)]
+        let odd = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = r"C:\caf".encode_utf16().collect();
+            wide.push(0xD800);
+            wide.extend(r"\chimaera.exe".encode_utf16());
+            PathBuf::from(OsString::from_wide(&wide))
+        };
+        let header = Path::new("/run/u/agents/s-1-statusline.hdr");
+        assert_eq!(
+            command_for(&odd, Mode::StatusLine, 1, "s-1", header, None),
+            None
+        );
+        assert_eq!(
+            command_for(header, Mode::StatusLine, 1, "s-1", &odd, None),
+            None
+        );
+        // The detached copy's mode is never written into settings.
+        assert_eq!(
+            command_for(header, Mode::StatusLinePost, 1, "s-1", header, None),
+            None
+        );
     }
 
     #[test]
@@ -921,11 +1246,7 @@ mod tests {
         );
         let input = br#"{"hook_event_name":"SessionStart","source":"startup"}"#;
         let mut out = Vec::new();
-        let code = execute(
-            &call(Mode::SessionStart, port, &header),
-            Some(input),
-            &mut out,
-        );
+        let code = exec(&call(Mode::SessionStart, port, &header), input, &mut out);
         assert_eq!(code, 0);
         assert_eq!(
             out,
@@ -948,8 +1269,9 @@ mod tests {
         assert!(!request.contains("key="), "{request}");
     }
 
-    /// A refusal, a daemon that is gone, a missing header file and input
-    /// that is not JSON all print nothing, quickly, and exit 0.
+    /// A refusal, a daemon that is gone, a missing header file, input that
+    /// is not JSON and input past the cap all print nothing, quickly, and
+    /// exit 0.
     #[test]
     fn session_start_failures_are_quiet_and_fast() {
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-fail");
@@ -961,46 +1283,40 @@ mod tests {
         );
         let mut out = Vec::new();
         assert_eq!(
-            execute(
-                &call(Mode::SessionStart, port, &header),
-                Some(input),
-                &mut out
-            ),
+            exec(&call(Mode::SessionStart, port, &header), input, &mut out),
             0
         );
         assert!(out.is_empty());
         server.join().unwrap();
 
-        // Nobody listens on that port any more.
+        let (_held, port) = refusing_port();
         let started = Instant::now();
         assert_eq!(
-            execute(
-                &call(Mode::SessionStart, port, &header),
-                Some(input),
-                &mut out
-            ),
+            exec(&call(Mode::SessionStart, port, &header), input, &mut out),
             0
         );
-        assert!(out.is_empty());
         let missing = dir.join("s-gone-statusline.hdr");
         assert_eq!(
-            execute(
-                &call(Mode::SessionStart, port, &missing),
-                Some(input),
-                &mut out
-            ),
+            exec(&call(Mode::SessionStart, port, &missing), input, &mut out),
             0
         );
         assert_eq!(
-            execute(
+            exec(
                 &call(Mode::SessionStart, port, &header),
-                Some(b"not json"),
+                b"not json",
                 &mut out
             ),
             0
         );
         assert_eq!(
-            execute(&call(Mode::SessionStart, port, &header), None, &mut out),
+            exec(&call(Mode::SessionStart, port, &header), b"", &mut out),
+            0
+        );
+        let mut big = br#"{"hook_event_name":"SessionStart","x":""#.to_vec();
+        big.resize(MAX_INPUT + 100, b'x');
+        big.extend_from_slice(b"\"}");
+        assert_eq!(
+            exec(&call(Mode::SessionStart, port, &header), &big, &mut out),
             0
         );
         assert!(out.is_empty());
@@ -1011,19 +1327,19 @@ mod tests {
         );
     }
 
-    /// A daemon that accepts but never answers costs the status line its
-    /// budget, no more.
+    /// A daemon that accepts but never answers costs the status line's post
+    /// (the detached copy's job) its budget, no more.
     #[test]
-    fn a_stalled_daemon_costs_at_most_the_budget() {
+    fn a_stalled_daemon_costs_the_post_at_most_its_budget() {
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-stall");
         let header = session(&dir, "K");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let started = Instant::now();
         let mut out = Vec::new();
-        let code = execute(
-            &call(Mode::StatusLine, port, &header),
-            Some(br#"{"model":{}}"#),
+        let code = exec(
+            &call(Mode::StatusLinePost, port, &header),
+            br#"{"model":{}}"#,
             &mut out,
         );
         let took = started.elapsed();
@@ -1048,11 +1364,7 @@ mod tests {
         let input = br#"{"model":{"id":"opus"},"cwd":"C:\\proj"}"#;
         let mut out = Vec::new();
         assert_eq!(
-            execute(
-                &call(Mode::StatusLine, port, &header),
-                Some(input),
-                &mut out
-            ),
+            exec(&call(Mode::StatusLine, port, &header), input, &mut out),
             0
         );
         assert!(out.is_empty());
@@ -1120,14 +1432,71 @@ mod tests {
         assert_eq!(parse_answer(b"garbage"), None);
     }
 
+    /// Input past the cap is never posted and is read to its end; a status
+    /// line with no line of the user's prints nothing.
     #[test]
     fn oversized_input_is_drained_and_never_posted() {
         let big = vec![b' '; MAX_INPUT + 10];
         let mut reader: &[u8] = &big;
-        assert_eq!(read_input(&mut reader), None);
+        let input = read_input(&mut reader);
+        assert!(!input.whole && input.whole().is_none());
+        assert_eq!(input.bytes.len(), MAX_INPUT + 1);
+        let small = read_input(&mut &b"{}"[..]);
+        assert_eq!(small.whole(), Some(&b"{}"[..]));
+
+        let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-big");
+        let header = session(&dir, "K");
+        let (_held, port) = refusing_port();
+        let mut json = br#"{"model":{"id":""#.to_vec();
+        json.resize(MAX_INPUT + 100, b'x');
+        json.extend_from_slice(b"\"}}");
+        let mut reader: &[u8] = &json;
+        let mut out = Vec::new();
+        let code = execute(
+            &call(Mode::StatusLine, port, &header),
+            &mut reader,
+            &mut out,
+            Posting::Inline,
+        );
+        assert_eq!(code, 0);
+        assert!(out.is_empty());
         assert!(reader.is_empty(), "read to its end");
-        let mut small: &[u8] = b"{}";
-        assert_eq!(read_input(&mut small).as_deref(), Some(&b"{}"[..]));
+        assert!(!stamp_paths(&header).0.exists(), "never posted");
+    }
+
+    /// The user's line gets the whole input, also past the cap (streamed),
+    /// its trailing newlines cut to one, however they fall across reads.
+    #[test]
+    fn the_users_line_is_fed_the_whole_input_with_one_newline() {
+        let mut fed = Vec::new();
+        let whole = Input {
+            bytes: b"{\"a\":1}\n\n\n".to_vec(),
+            whole: true,
+        };
+        feed_line(&mut fed, &whole, &mut std::io::empty());
+        assert_eq!(fed, b"{\"a\":1}\n");
+
+        let mut big = vec![b'x'; MAX_INPUT + 50];
+        big.extend_from_slice(b"\n\ny\n\n");
+        let mut reader: &[u8] = &big;
+        let first = read_input(&mut reader);
+        let mut fed = Vec::new();
+        feed_line(&mut fed, &first, &mut reader);
+        let mut expected = vec![b'x'; MAX_INPUT + 50];
+        expected.extend_from_slice(b"\n\ny\n");
+        assert_eq!(fed.len(), expected.len());
+        assert!(fed == expected);
+
+        // Newlines that end one read and a text that starts the next.
+        let mut out = Vec::new();
+        let mut trimmed = TrimNewlines {
+            to: &mut out,
+            held: 0,
+        };
+        trimmed.feed(b"a\n").unwrap();
+        trimmed.feed(b"\n").unwrap();
+        trimmed.feed(b"b\n").unwrap();
+        assert_eq!(out, b"a\n\nb");
     }
 
     /// Unix: the user's own status line gets the same input (one trailing
@@ -1139,11 +1508,75 @@ mod tests {
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-pass");
         // No daemon: the post fails quietly, the line still renders.
         let header = session(&dir, "K");
-        let mut c = call(Mode::StatusLine, 9, &header);
+        let (_held, port) = refusing_port();
+        let mut c = call(Mode::StatusLine, port, &header);
         c.passthrough = Some("read -r line && printf 'got:%s' \"$line\"; exit 3".into());
         let mut out = Vec::new();
-        let code = execute(&c, Some(b"{\"model\":{}}\n\n"), &mut out);
+        let code = exec(&c, b"{\"model\":{}}\n\n", &mut out);
         assert_eq!(String::from_utf8(out).unwrap(), "got:{\"model\":{}}");
         assert_eq!(code, 3);
+
+        // Past the cap: nothing posted, but the line still gets all of it.
+        let mut big = br#"{"model":""#.to_vec();
+        big.resize(MAX_INPUT + 100, b'x');
+        big.extend_from_slice(b"\"}\n");
+        c.passthrough = Some("wc -c | tr -d ' '".into());
+        let mut out = Vec::new();
+        assert_eq!(exec(&c, &big, &mut out), 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap().trim(),
+            big.len().to_string()
+        );
+    }
+
+    /// Unix: a path holding a single quote reaches the binary unchanged
+    /// through `sh -c`, as does the user's own command.
+    // Runs `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_path_with_a_single_quote_survives_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            chimaera_core::test_support::temp_path("chimaera-agent-hook-quote").join("o'brien's");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stands in for the binary: prints each argument on a line.
+        let exe = dir.join("chimaera");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let header = dir.join("s-1-statusline.hdr");
+        let line = command_for(
+            &exe,
+            Mode::StatusLine,
+            43999,
+            "s-1",
+            &header,
+            Some("my-line --say 'it''s'"),
+        )
+        .unwrap();
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&line)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{line}");
+        let header = header.to_str().unwrap().to_string();
+        assert_eq!(
+            String::from_utf8(ran.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "agent-hook",
+                "statusline",
+                "--port",
+                "43999",
+                "--session",
+                "s-1",
+                "--header",
+                header.as_str(),
+                "--passthrough",
+                "my-line --say 'it''s'",
+            ]
+        );
     }
 }

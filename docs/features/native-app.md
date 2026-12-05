@@ -310,6 +310,18 @@ app-build` (never the root `cargo`).
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC").
+- **Status line and SessionStart hook.** Both run the daemon's own executable (`agent-hook`):
+  the app's GUI-subsystem exe or `chimaera.exe`, either of which hands stdin and stdout through
+  Git Bash, `cmd.exe` and PowerShell alike (checked live). The command is one string all three
+  read the same: forward slashes, a UNC folder as `//server/share/…`, and `!`, `%` and `$`
+  quoted in place. A few paths can't be written that way, and the agent then runs without a
+  Chimaera status line and SessionStart hook (the daemon logs why): a `$` that another quoted
+  character follows (`my$(x)`, `a$ b`), two `%` in one folder name (`50%off%`, which `cmd.exe`
+  would read as a variable), a backtick or a double quote, a device path (`\\.\…`), or a path
+  that isn't valid Unicode. A `!` is safe unless `cmd.exe` delayed expansion is switched on in
+  the registry. When you have a `statusLine` of your own, Windows keeps it and Chimaera's is
+  left out (which shell the agent runs yours through can't be known, so Chimaera never re-runs
+  it), so that session's row shows no usage.
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days. It runs before restore, so a restored session writes any it lacks.

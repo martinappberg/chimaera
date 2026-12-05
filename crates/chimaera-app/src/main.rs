@@ -34,11 +34,12 @@ fn main() {
         ));
     }
 
-    // Triple role. `--askpass <prompt>` (on Windows: ssh running this exe with
-    // the prompt alone) is the tiny SSH_ASKPASS helper ssh runs to prompt for
-    // a password / 2FA: it relays to the running app over
-    // a socket and prints the answer, no Tauri init. Checked first — it must
-    // stay lightweight and never spawn a daemon or a window.
+    // The other three roles. `--askpass <prompt>` (on Windows: ssh running
+    // this exe with the prompt alone) is the tiny SSH_ASKPASS helper ssh runs
+    // to prompt for a password / 2FA: it relays to the running app over a
+    // socket and prints the answer, no Tauri init. Checked before the daemon
+    // and the windowed app: it must stay lightweight and never spawn a daemon
+    // or a window.
     if askpass::is_helper_invocation() {
         askpass::run_helper();
         return;

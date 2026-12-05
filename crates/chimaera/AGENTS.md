@@ -19,7 +19,8 @@ is a thin delegation to a sibling library crate. Parent map: repo-root
 
 | File | Command / role |
 |---|---|
-| `main.rs` | clap `Cli`/`Command` defs, all flags, `main()` dispatch, `parse_port` (`$PORT` fallback), `#[global_allocator]` mimalloc, tracing→stderr, and the tokio runtime's explicit sizing (4 workers / 128 blocking — see the invariants below). The crate's only tests (CLI parse assertions). |
+| `main.rs` | clap `Cli`/`Command` defs, all flags, `main()` dispatch, `parse_port` (`$PORT` fallback), `#[global_allocator]` mimalloc, tracing→stderr, and the tokio runtime's explicit sizing (4 workers / 128 blocking — see the invariants below). Its tests are CLI parse assertions. |
+| `tests/agent_hook.rs` | `agent-hook` run as the built binary, as an agent runs it: the status line's detached post (a copy of the binary), which the server crate's unit tests can't start. |
 | `connect.rs` | `connect <host>`: calls `chimaera_remote::connect` with a progress closure, records the host, opens the tunnel URL, holds until Ctrl-C. |
 | `daemonize.rs` | `serve --daemonize`: fork + `setsid` + re-exec so the daemon outlives its launching shell/ssh channel; re-points non-regular-file stdio at `/dev/null` (a caller's log redirect is kept). Windows: spawns a `DETACHED_PROCESS` copy without the flag (stdio to `NUL` unless a disk file, own handles made non-inheritable so a launcher's pipe closes) and exits. |
 | `status.rs` | `status [host]`: local reads `chimaera_core::Manifest`; remote goes through `chimaera_remote`. A manifest another login node wrote is reported as registered there, never as running or stale. |
