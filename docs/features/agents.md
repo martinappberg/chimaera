@@ -884,13 +884,13 @@ _Captured 2026-07-11 (from the maintainer)._
 
 
 ### Threads — why they exist
-_Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://github.com/martinappberg/chimaera/issues/465) (a user's request for a per-agent thread switcher) and his decisions in the session that built it. The questionnaire's "how settled" and "do not change" questions have not been asked — see **capture-feature-intent**._
+_Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://github.com/martinappberg/chimaera/issues/465) (a user's request for a per-agent thread switcher) and his decisions in the session that built it. Asked how settled it is and what must not change, he answered (verbatim): "all is provisional regarding the intent"._
 
 - **Problem it solves:** the request, which he called "a really good issue": in a long-running workspace "opening a new agent session per topic" piles up sessions, while `/clear` in one session keeps the rail clean but loses one-click access to earlier conversations. His framing of the answer (verbatim): "The option to spawn a new thread at any point (which then becomes a subconversation to your current one)". He likes the name: "'threads' (I like that name btw)".
 - **Decided in the session (each a yes to the option offered):** a finished thread "stays under its parent, folded", one click from running again, rather than going to the flat Recents list. A thread starts with its parent's id and title and reads the parent on demand; no summary of the parent is generated or copied in, so starting a thread costs the parent nothing. The existing fork is the way to start with the history, and a fork nests under its source.
 - **One level (verbatim, as a question he then settled with the requester):** "I assume only one level of nesting would be sufficient?"
 - **Deliberately left for later, in his words:** agent-suggested threads, "similar behavior to Claude Desktop etc. where the agent also suggests 'threads' … [here you can choose which model to spawn the task from in that case]" — "I think we should plan for this as well. It comes as a follow up PR". Also from his comment on the issue: "drag and drop for current sessions/chats so that you can nest them if you want (or pull them out) from the side bar", and "'orchestrator' functionality so that threads are aware that they are nested".
-- **Grade — addition:** nothing here was marked as a core bet. How settled each part is has not been asked.
+- **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
 
 ### More agents, one understandable experience
 _Captured 2026-10-01 from the maintainer's requests in this session._
