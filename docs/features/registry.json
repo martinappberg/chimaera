@@ -254,6 +254,7 @@
         "crates/chimaera-server/src/tests/agent_browser.rs",
         "crates/chimaera-app/src/shell/native_view/drive.rs",
         "crates/chimaera-app/src/shell/native_view/mac/agent.rs",
+        "crates/chimaera-app/src/shell/native_view/win/agent.rs",
         "crates/chimaera-core/src/pane_agent.js",
         "web-ui/src/lib/browser/agentBrowser.ts",
         "web-ui/src/lib/browser/agentBrowserRuntime.ts",

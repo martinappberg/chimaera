@@ -45,7 +45,8 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// What a window says about itself (`browser_hello`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Hello {
-    /// The window can host agent views (the macOS app with pane views).
+    /// The window can host agent views (the macOS or Windows app, which
+    /// have pane views).
     pub(crate) app_engine: bool,
     pub(crate) visible: bool,
     pub(crate) focused: bool,

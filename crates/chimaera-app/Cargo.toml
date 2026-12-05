@@ -98,6 +98,16 @@ notify-rust = "4.18"
 # askpass helper's parent lookup (ToolHelp snapshot).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp"] }
+# Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
+# owns, made from the window's own environment, its events and its DevTools
+# protocol. Must stay the webview2-com (and the `windows` it is built on) that
+# tauri and wry link: the controller and environment cross between them.
+webview2-com = "0.39"
+# The clip-box child window a pane view sits in, the window subclass that
+# follows moves and DPI changes, and the types webview2-com's API takes.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Agent screenshots: the size is read from the encoded image's header.
+base64 = "0.22"
 
 # The root workspace's dev profile (see the comment there): file:line debug
 # info for our code, none for dependencies. Here the chimaera crates are path

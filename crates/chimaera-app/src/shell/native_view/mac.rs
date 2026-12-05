@@ -72,7 +72,7 @@ use tauri::{AppHandle, Webview};
 use tokio::sync::oneshot;
 
 use super::drive::{Injections, InputKind};
-use super::{NavAction, Policy, ViewRect};
+use super::{NavAction, Policy, ShowAs, ViewRect};
 
 /// The content world the bridge lives in (with its message handler).
 const WORLD: &str = "chimaera";
@@ -866,22 +866,6 @@ fn on_owner(
             let _ = catch_unwind(AssertUnwindSafe(|| f(wk, mtm)));
         })
         .map_err(|e| e.to_string())
-}
-
-/// How `show` treats a view.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ShowAs {
-    /// Load the URL into an existing view (the page asked for a new one).
-    pub(super) navigate: bool,
-    /// Keep it hidden (the page reveals it once its document reports in,
-    /// so nothing flashes over the loading state).
-    pub(super) hidden: bool,
-    /// Cut it to this part of its scroller (an embed card).
-    pub(super) clip: Option<ViewRect>,
-    /// The wheel over it goes to the owner page (`Pane::passive`).
-    pub(super) passive: bool,
-    /// An agent's own view (`Pane::agent`), with the page-world recorder.
-    pub(super) agent: bool,
 }
 
 /// Place `label` at `rect` (cut to `how.clip`): create it on `url` (bridge

@@ -1577,8 +1577,8 @@ async fn new_page(
         "A Chimaera app window is connected, but none shows this session's workspace, so the \
          app engine can't host your page: ask the user to open the workspace in the app."
     } else {
-        "No Chimaera desktop app window is connected (the app engine needs the macOS app open \
-         on this workspace)."
+        "No Chimaera desktop app window is connected (the app engine needs the macOS or Windows \
+         app open on this workspace)."
     };
     if want != Some(EngineKind::Chromium) {
         if let Some(socket) = state.browsers.channel.choose(workspace.as_deref()) {

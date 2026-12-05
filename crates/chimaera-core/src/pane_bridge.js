@@ -5,10 +5,13 @@
 //
 // Two transports, one script:
 // - Native pane view (the app): injected by `chimaera-app`'s
-//   `shell/native_view.rs` into a WebKit content world of its own, so the
-//   page's scripts can't see these listeners, this object, or the
-//   `chimaeraPaneView` message handler. The shell calls `region`/`chip`
-//   through `callAsyncJavaScript` in that world.
+//   `shell/native_view.rs` into a world of its own, so the page's scripts
+//   can't see these listeners, this object, or the `chimaeraPaneView`
+//   message handler. On macOS that is a WebKit content world, and the shell
+//   calls `region`/`chip` through `callAsyncJavaScript` in it. On Windows
+//   it is a DevTools isolated world: the shell defines the same handler
+//   there over a binding only that world has, and calls in with
+//   `Runtime.evaluate`.
 // - Framed (a browser tab, or an app build without pane views): the daemon
 //   appends it to a previewed HTML page; messages go to the parent window,
 //   which accepts them only from that frame and only while the user is in
@@ -67,6 +70,35 @@
     addEventListener("keydown", reportInput, true);
     addEventListener("wheel", reportInput, { capture: true, passive: true });
   }
+
+  // A passive view (an embed card nobody has clicked into): the wheel over
+  // it belongs to the document around it. WebKit hands that wheel on by
+  // itself; Chromium never chains a wheel out of one window into another,
+  // so on Windows the shell asks (`api.passive`) and the bridge holds each
+  // trusted wheel back from the page and reports it, for the shell to play
+  // into the owner's page at the same point. The listener is added at the
+  // first ask: a non-passive wheel listener costs every scroll a round trip
+  // to the page, which a view that is never passive should not pay.
+  let passive = false;
+  let passiveWired = false;
+  const relayWheel = (e) => {
+    if (!passive || !e.isTrusted) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    // A pinch (ctrl + wheel) is nobody's here: the card is not zoomed, and
+    // the owner must not take it for a scroll.
+    if (e.ctrlKey) return;
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? innerHeight : 1;
+    post({ kind: "wheel", dx: e.deltaX * unit, dy: e.deltaY * unit, x: e.clientX, y: e.clientY });
+  };
+  const setPassive = (on) => {
+    passive = on === true;
+    if (passive && !passiveWired) {
+      passiveWired = true;
+      addEventListener("wheel", relayWheel, { capture: true, passive: false });
+    }
+    return null;
+  };
 
   // The rings: what the page-world recorder (`pane_agent.js`, present only
   // in a view an agent drives) noted, kept here where the page can't reach
@@ -346,14 +378,24 @@
   addEventListener("auxclick", noteLink, true);
   // Edit chords stay with the page; another ⌘/Ctrl chord reaches the
   // workbench (close tab, split, palette…) only if the page didn't handle
-  // it itself — checked after the event has gone through the page.
+  // it itself — checked after the event has gone through the page. So does
+  // a function key (Reload Window is F5 off macOS) and, off macOS, an Alt
+  // chord (the workbench's defaults there, Alt+Shift+A). On macOS Option
+  // types characters, so an Option chord stays with the page.
   const EDIT_KEYS = new Set(["a", "c", "v", "x", "z"]);
+  const OPTION_TYPES = /Mac|iPhone|iPad/.test(navigator.platform);
+  const FUNCTION_KEY = /^F([1-9]|1[0-2])$/;
   addEventListener(
     "keydown",
     (e) => {
-      if (!e.isTrusted || !(e.metaKey || e.ctrlKey)) return;
-      if (!e.shiftKey && !e.altKey && EDIT_KEYS.has(e.key.toLowerCase())) return;
-      if (e.key === "Meta" || e.key === "Control") return;
+      if (!e.isTrusted) return;
+      const alt = e.altKey && !OPTION_TYPES;
+      if (!(e.metaKey || e.ctrlKey || alt || FUNCTION_KEY.test(e.key))) return;
+      if (!e.shiftKey && !e.altKey && (e.metaKey || e.ctrlKey) && EDIT_KEYS.has(e.key.toLowerCase())) return;
+      if (e.key === "Meta" || e.key === "Control" || e.key === "Alt" || e.key === "AltGraph") return;
+      // AltGr is Ctrl+Alt to Windows: the character it types (@, {, €) is
+      // the page's, not a chord.
+      if (e.getModifierState("AltGraph")) return;
       setTimeout(() => {
         if (e.defaultPrevented) return;
         post({
@@ -602,10 +644,12 @@
       return region(r);
     },
   };
-  // What the shell asks a view an agent drives (never the framed copy).
+  // What the shell asks a view an agent drives, and a passive one (never
+  // the framed copy).
   if (native !== null) {
     api.rings = readRings;
     api.cursor = drawCursor;
+    api.passive = setPassive;
   }
   Object.defineProperty(globalThis, "__chimaeraPaneView", { value: Object.freeze(api) });
 

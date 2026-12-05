@@ -120,17 +120,20 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 
 ## Engines and how one is chosen
 
-- **App engine.** The agent's own page is a pane view (a shell-owned `WKWebView`, its own web
-  process) in a connected app window, framed just past the window's right edge
-  (`offscreenRect`). WebKit counts that view visible, so rAF and timers run at full speed while
-  the window is on screen. Pages load through the daemon's proxy (`proxy::mint`), on the
+- **App engine.** The agent's own page is a pane view (a web view the shell owns, with its own
+  web process: a `WKWebView` in the macOS app, a WebView2 controller in the Windows app) in a
+  connected app window, framed just past the window's right edge (`offscreenRect`). The web
+  view counts that view visible, so rAF and timers run at full speed while the window is on
+  screen. Pages load through the daemon's proxy (`proxy::mint`), on the
   app's own origin `http://<label>.localhost:<port>` when the window's hello carries `app_port`
   (entered once through its enter URL; an own page moving to another app's origin is loaded by
   the shell, never by a script in the current page, which would see that ticket go by), else
   `/proxy/{id}{path}` on the window's daemon origin;
   the same port either way, so remote workspaces work through the window's tunnel. Every URL in
   a result is mapped back to `http://host:port/path`, never the label or the ticket. Input is real
-  NSEvents (the page sees `isTrusted` events); screenshots are native.
+  NSEvents on macOS and the view's own DevTools input events on Windows (the page sees
+  `isTrusted` events either way, and on Windows neither the pointer nor the keyboard focus
+  moves); screenshots are native.
 - **Chromium engine.** One headless browser per daemon, launched on first use over
   `--remote-debugging-pipe` (never a port), with a throwaway 0700 profile under the node-local
   runtime dir. Discovery: the `browser.path` setting, else `google-chrome`,
@@ -191,8 +194,8 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 - **What & when.** The user lets an agent act in a browser pane they already have open (logged
   in, at the right place). A pane an agent opens with `open_browser` is shared with that agent
   automatically: one page, which the agent drives while the user watches, instead of a hidden
-  duplicate that would fight the user's session. Only in the macOS app: an agent drives a pane
-  through its pane view.
+  duplicate that would fight the user's session. Only in the macOS and Windows apps: an agent
+  drives a pane through its pane view.
 - **How it's used.** The browser tab's chain link works like a linked terminal's: drag the pane
   bar's chain onto an agent, or open "link to agent" from it. The pane gets
   the agent's hue and the agent pane gets a chip (a dot shows driving or paused; click reveals
@@ -260,24 +263,35 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 
 ## Known gaps
 
-- **macOS only for the app engine.** The Linux and Windows apps have no pane views; there the
-  Chromium engine answers, or the refusal says what is missing.
-- **No engine on Windows.** The Chromium engine's DevTools pipe (fds 3 and 4) and its
-  process-group teardown are POSIX, so a Windows daemon's browser tools refuse and say so
-  (`chromium.rs`, `NOT_ON_WINDOWS`). Chrome and Edge take the pipe on Windows as inherited handles
+- **No app engine on Linux.** The Linux app has no pane views
+  ([issue 491](https://github.com/martinappberg/chimaera/issues/491)); there the Chromium
+  engine answers, or the refusal says what is missing.
+- **No Chromium engine on Windows.** Its DevTools pipe (fds 3 and 4) and its process-group
+  teardown are POSIX, so on a Windows daemon the app engine is the only one: without an app
+  window on the workspace the browser tools refuse and say so (`chromium.rs`,
+  `NOT_ON_WINDOWS`). Chrome and Edge take the pipe on Windows as inherited handles
   (`--remote-debugging-io-pipes`), and a Job Object would replace the group; not built.
-- **Native `<select>`:** clicking one would open an NSMenu with a nested main-thread loop, so
-  `browser_click` refuses it; use `browser_select`. A custom (drawn) listbox clicks normally.
-- **No right-click**, ever (the same NSMenu problem). No context-menu path exists.
+- **Native `<select>`:** clicking one would open an NSMenu with a nested main-thread loop (on
+  Windows, a list in a window of its own on the user's screen), so `browser_click` refuses
+  it; use `browser_select`. A custom (drawn) listbox clicks normally.
+- **No right-click**, ever (the same NSMenu problem). No context-menu path exists. A
+  ctrl-click is that gesture on macOS and refused there; the Windows app sends it as a plain
+  modified click.
+- **Clipboard chords** are refused: ⌘C/⌘X/⌘V and ⌃V everywhere, and in the Windows app
+  Ctrl+C, Ctrl+X and Shift+Delete too (Ctrl is the command key there). `meta` is the Windows
+  key in the Windows app, not Ctrl: send `ctrl` for a page's Ctrl chords.
 - **No HTML5 drag-and-drop:** injected input never starts a drag session (`dragstart` fires,
   `drop` never does). Pointer drags such as sliders work at the engine level; no tool sends a
   drag yet.
 - **No file upload:** `<input type=file>` is not answered.
 - **Throttling:** when the window is minimized or hidden, or the app is hidden, WebKit throttles
   the view (rAF stops, timers run 1–7 times a second). Everything still works, but debounced
-  pages react slowly; results carry `· throttled`.
-- **Focus:** an injected click makes the view first responder; the shell puts the window's
-  previous first responder back after every action.
+  pages react slowly; results carry `· throttled`. The Windows app does not throttle: a view an
+  agent drives keeps drawing at full rate with the window minimized or its pane hidden.
+- **Focus:** on macOS an injected click makes the view first responder; the shell puts the
+  window's previous first responder back after every action. On Windows injected input never
+  takes the keyboard: the page is told to behave as focused instead, until the user next puts
+  the keyboard in that pane themself.
 
 ## Acceptance checks
 
@@ -289,13 +303,14 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   downloaded, installed, not runnable, removed) through the real tool-install route (`tests/plugin_jobs.rs`).
 - `just browser-smoke`: the Chromium engine against a real browser
   (`agent_browser/chromium/live_tests.rs`; needs `CHIMAERA_TEST_CHROMIUM`).
-- `just app-check`: the shell's `drive.rs` unit tests (parsing, key map, ledger, eval wrapper).
+- `just app-check`: the shell's `drive.rs` unit tests (parsing, key map, ledger, eval wrapper),
+  and on Windows `win/agent.rs`'s (the DevTools key map, modifier bits, image sizes).
 - `npm --prefix web-ui run test -- src/lib/browser`: the window half (`agentBrowser.test.ts`)
   and the wire fixtures (`net/wireFixtures.test.ts`).
 - `cargo test -p chimaera-server a_file_opens_as_a_ticketed_page`: a file page end to end
   (refusals, the `/raw` page and its asset, `file://` URLs, reload after a rewrite, the
   hand-over refusal).
-- Live (**verify-app**): in the macOS app, start a local web server, ask an agent to navigate,
+- Live (**verify-app**): in the macOS or Windows app, start a local web server, ask an agent to navigate,
   snapshot, click and type in it, and read its console; share a pane by the chain link, watch
   the marker, act in the pane and check that the agent is told; `browser_show` and check that
   the page does not reload. With no app window, check the Chromium engine answers (or refuses
@@ -305,8 +320,8 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
 
 ## Status: partial
 
-- The app engine runs on macOS only. Linux and Windows pane views, file upload and a live view
-  of a Chromium page are not built, and neither is the Chromium engine on Windows.
+- The app engine runs in the macOS and Windows apps. Linux pane views, file upload and a live
+  view of a Chromium page are not built, and neither is the Chromium engine on Windows.
 
 ---
 

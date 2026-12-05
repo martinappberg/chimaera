@@ -736,9 +736,9 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   tags) but never *read* them with `fetch`/XHR, so a report cannot read out the files around it —
   a report that fetches its data as JSON still needs it inline. The split live preview (`srcdoc`)
   has no URL, so its relative assets still do not load.
-  **Zoom like a browser:** in the macOS app ⌘+/⌘−/⌘0 zoom the page and a trackpad pinch
-  magnifies it (per pane, kept across a move).
-  **In the macOS app, Preview is a web view of its own** (`shared/paneView.ts` over
+  **Zoom like a browser:** in the macOS and Windows apps ⌘+/⌘−/⌘0 (Ctrl there) zoom the page
+  and a trackpad pinch magnifies it (per pane, kept across a move).
+  **In the macOS and Windows apps, Preview is a web view of its own** (`shared/paneView.ts` over
   `chimaera-app` `shell/native_view.rs`), laid over the pane: its own web process, so a heavy page
   can only slow itself down. An iframe shares the window's process and main thread with chat,
   terminals and every pane — a 40 MB, 3.4 M-element report cost that process 1–1.7 GB, tipped it
@@ -749,14 +749,15 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   wash overlaps it, and closes with its
   tab or the window's page. Dragging the tab to another pane keeps the page — the same view is
   re-placed, not reloaded (`paneView`'s `keep`, see [browser-pane](browser-pane.md)) — unless the
-  file changed on disk meanwhile, which loads the new version. In a browser tab, on Linux/Windows, or against an app build without
+  file changed on disk meanwhile, which loads the new version. In a browser tab, in the Linux app, or against an app build without
   pane views it stays the iframe.
   **Marking** (context bridge, like PDFs): a text selection in the page publishes the file, the
   quote and the nearest heading (`§ Heading`) with the usual `@ reference in agent` pill by the
   selection and the reference chord; the area tool (app only) freezes the view to a snapshot,
   and a dragged box sends its PNG crop, the text under it and `#xywh=` in document CSS px. Both
-  ride the pane bridge (`chimaera_core::PANE_BRIDGE_JS`): in the app it runs in a WebKit content
-  world of its own that the page's scripts can't see; on the framed path the daemon appends it to
+  ride the pane bridge (`chimaera_core::PANE_BRIDGE_JS`): in the app it runs in a script world
+  of its own that the page's scripts can't see (a WebKit content world on macOS, a DevTools
+  isolated world on Windows); on the framed path the daemon appends it to
   the page asked for with `?bridge=1` and it posts to the parent, which accepts only that frame.
   It acts only on trusted input: a selection right after real input, a chord the page didn't
   handle itself, and (in the app) only a link the user clicked opens the real browser — a
@@ -1359,7 +1360,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   failed loads say why, with **try again** — never a blank box. A file rewritten several times in
   a row is resolved again once the writes settle (600 ms quiet, at least every 3 s), so a burst
   gives the body one new version to load, not one per write.
-- **HTML cards in the app.** In the macOS app an HTML card is a web view of its own laid over the
+- **HTML cards in the app.** In the macOS and Windows apps an HTML card is a web view of its own laid over the
   card, like an HTML preview (`shared/embed/HtmlBody.svelte` on `shared/paneView.ts`'s embedded
   mode): an iframe shares the window's web process, and a 52 MB, 3.6 M-element report in one card
   took that process to 8–9 GB and 20–75 % CPU at rest, freezing the window with the chat in it

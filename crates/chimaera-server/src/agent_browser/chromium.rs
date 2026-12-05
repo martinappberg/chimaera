@@ -111,10 +111,9 @@ const GET_ONE: &str = "Ask the user to get one: in Extensions → Plugins, insta
 const OR_OWN: &str = "Or the user can set browser.path in Chimaera's settings to a Chrome or \
      Chromium on this host, or connect the Chimaera app.";
 /// Windows: the DevTools pipe here is fds 3 and 4 and teardown is a process
-/// group, both POSIX; the Windows app has no pane views for the app engine.
-const NOT_ON_WINDOWS: &str = "The headless browser doesn't run on Windows yet, and the Windows \
-     app has no browser panes for agents. Use the browser tools from a workspace on a Linux or \
-     macOS host.";
+/// group, both POSIX. The app engine is the one that runs there.
+const NOT_ON_WINDOWS: &str = "The headless browser doesn't run on Windows yet. With this \
+     workspace open in the Chimaera app, the browser tools use a page in the app instead.";
 /// Executable names looked up on PATH, in order.
 const PATH_NAMES: [&str; 6] = [
     "google-chrome",
