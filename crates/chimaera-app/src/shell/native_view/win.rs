@@ -251,15 +251,35 @@ fn px_rect(rect: ViewRect, scale: f64, origin: (i32, i32)) -> RECT {
     }
 }
 
+/// `shown` without the part in the page's title row, the top `row` CSS px:
+/// the row draws the tabs and the window buttons, and a view is a window
+/// above the page that would hide them (the caption buttons' window draws
+/// nothing of its own). Whatever rect the page asks for.
+fn below_row(shown: ViewRect, row: f64) -> Option<ViewRect> {
+    let (x, y, width, height) = shown.parts();
+    super::clip_box(
+        shown,
+        Some(ViewRect {
+            x,
+            y: row,
+            width,
+            height: (y + height - row).max(0.0),
+        }),
+    )
+}
+
 /// The clip box in its parent, and the page inside the box: `rect` cut to
-/// `clip`, the page at `rect`'s own place. `None` when nothing is visible.
+/// `clip` and to below the title row (`row` CSS px; 0 while the page's bar
+/// is hidden), the page at `rect`'s own place. `None` when nothing is
+/// visible.
 fn layout(
     rect: ViewRect,
     clip: Option<ViewRect>,
+    row: f64,
     scale: f64,
     origin: (i32, i32),
 ) -> Option<(RECT, RECT)> {
-    let shown = super::clip_box(rect, clip)?;
+    let shown = below_row(super::clip_box(rect, clip)?, row)?;
     let outer = px_rect(shown, scale, origin);
     let page = px_rect(rect, scale, origin);
     if outer.right - outer.left < 1 || outer.bottom - outer.top < 1 {
@@ -337,9 +357,16 @@ fn placed(label: &str) -> Option<Placed> {
 /// Put view `label`'s windows where its pane says, or hide them.
 fn apply(label: &str) {
     let Some(p) = placed(label) else { return };
+    let caption = crate::shell::title_bar::caption_window(p.window.0 as isize);
     let boxes = if p.shown {
         let (scale, origin) = owner_metrics(&p.owner, p.window);
-        layout(p.rect, p.clip, scale, origin)
+        // The row while the page's bar shows; a page with no caption window
+        // (it failed) still draws its row.
+        let row = match caption {
+            Some((_, false)) => 0.0,
+            _ => crate::shell::title_bar::TITLE_BAR_HEIGHT,
+        };
+        layout(p.rect, p.clip, row, scale, origin)
     } else {
         None
     };
@@ -352,9 +379,14 @@ fn apply(label: &str) {
                     let _ = live.controller.SetBounds(inner);
                     let _ = live.controller.SetIsVisible(true);
                 }
+                // Just below the caption buttons' window, the one sibling a
+                // view must stay under (its corner's input is the buttons'),
+                // above wry's container like any view; it re-raises itself
+                // when the window resizes.
+                let above = caption.map_or(HWND_TOP, |(sink, _)| HWND(sink as _));
                 let _ = SetWindowPos(
                     p.host,
-                    Some(HWND_TOP),
+                    Some(above),
                     outer.left,
                     outer.top,
                     outer.right - outer.left,
@@ -378,6 +410,13 @@ fn apply(label: &str) {
                 }
             }
         }
+    }
+}
+
+/// Lay every view in top-level window `window` out again. Main thread.
+pub(super) fn relayout(window: isize) {
+    for label in labels_in(HWND(window as _)) {
+        let _ = catch_unwind(AssertUnwindSafe(|| apply(&label)));
     }
 }
 
@@ -2006,7 +2045,7 @@ mod tests {
     #[test]
     fn a_view_sits_in_its_clip_box() {
         // No clip: the box is the rect, the page fills it.
-        let (outer, inner) = layout(r(10.0, 80.0, 400.0, 360.0), None, 1.0, (0, 0)).unwrap();
+        let (outer, inner) = layout(r(10.0, 80.0, 400.0, 360.0), None, 34.0, 1.0, (0, 0)).unwrap();
         assert_eq!(sides(outer), (10, 80, 410, 440));
         assert_eq!(sides(inner), (0, 0, 400, 360));
         // Half scrolled out of the top: the box is what is left, and the
@@ -2014,6 +2053,7 @@ mod tests {
         let (outer, inner) = layout(
             r(10.0, 80.0, 400.0, 360.0),
             Some(r(0.0, 200.0, 800.0, 600.0)),
+            34.0,
             2.0,
             (0, 0),
         )
@@ -2024,10 +2064,25 @@ mod tests {
         assert!(layout(
             r(10.0, 80.0, 400.0, 360.0),
             Some(r(0.0, 440.0, 800.0, 300.0)),
+            34.0,
             1.0,
             (0, 0)
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_view_never_covers_the_title_row() {
+        // A rect from the window's top (whatever the page asked for): the
+        // box starts under the 34 px row, the page keeps its place.
+        let (outer, inner) = layout(r(500.0, 0.0, 300.0, 200.0), None, 34.0, 1.5, (0, 0)).unwrap();
+        assert_eq!(sides(outer), (750, 51, 1200, 300));
+        assert_eq!(sides(inner), (0, -51, 450, 249));
+        // Wholly in the row: nothing to show.
+        assert!(layout(r(500.0, 0.0, 300.0, 30.0), None, 34.0, 1.0, (0, 0)).is_none());
+        // The bar hidden (an HTML fullscreen element): the whole rect.
+        let (outer, _) = layout(r(500.0, 0.0, 300.0, 200.0), None, 0.0, 1.0, (0, 0)).unwrap();
+        assert_eq!(sides(outer), (500, 0, 800, 200));
     }
 
     #[test]

@@ -95,12 +95,13 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 notify-rust = "4.18"
 
 # Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
-# askpass helper's parent lookup (ToolHelp snapshot), and window state the
-# shell reads itself (maximized/minimized, the foreground window, the drawn
-# frame; shell.rs and shell/restore.rs), and the WSL2 beta's distro in the
-# registry (wsl_beta.rs: read, never wsl.exe, at launch).
+# askpass helper's parent lookup (ToolHelp snapshot), window state the shell
+# reads itself (maximized/minimized, the foreground window, the drawn frame;
+# shell.rs and shell/restore.rs), the title bar's caption-button window,
+# About box and Edit keys (shell/title_bar.rs), and the WSL2 beta's distro in
+# the registry (wsl_beta.rs: read, never wsl.exe, at launch).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
 # owns, made from the window's own environment, its events and its DevTools
 # protocol. And the paths of the files a page posts to the shell at a drop

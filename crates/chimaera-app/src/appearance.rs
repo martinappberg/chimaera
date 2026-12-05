@@ -47,6 +47,34 @@ impl AppearanceBootstrap {
     pub fn json(&self) -> String {
         serde_json::to_string(self).expect("appearance bootstrap is always serializable")
     }
+
+    /// The page's background as an opaque colour for the native web view's
+    /// first paint, before the document can paint it (Windows: WebView2's
+    /// default background is white for the seconds a loaded machine takes).
+    /// `#rgb`, `#rrggbb` and `rgb(r, g, b)` parse; any other CSS colour falls
+    /// back to the stock dark background in dark mode, and to none in light.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn first_paint_rgb(&self) -> Option<(u8, u8, u8)> {
+        parse_rgb(self.background.trim()).or(match self.mode {
+            AppearanceMode::Dark => Some((0x17, 0x17, 0x1c)),
+            AppearanceMode::Light => None,
+        })
+    }
+}
+
+fn parse_rgb(css: &str) -> Option<(u8, u8, u8)> {
+    if let Some(hex) = css.strip_prefix('#') {
+        let digit = |i: usize, n: usize| u8::from_str_radix(hex.get(i..i + n)?, 16).ok();
+        return match hex.len() {
+            3 => Some((digit(0, 1)? * 17, digit(1, 1)? * 17, digit(2, 1)? * 17)),
+            6 => Some((digit(0, 2)?, digit(2, 2)?, digit(4, 2)?)),
+            _ => None,
+        };
+    }
+    let inner = css.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let mut parts = inner.split(',').map(|p| p.trim().parse::<u8>().ok());
+    let rgb = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(rgb)
 }
 
 fn validate_text(name: &str, value: &str, max_bytes: usize) -> anyhow::Result<()> {
@@ -228,5 +256,37 @@ mod tests {
         invalid.background = "x".repeat(MAX_COLOR_BYTES + 1);
         assert!(invalid.validate().is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn first_paint_colour_parses_what_the_page_reports() {
+        let with = |mode: AppearanceMode, background: &str| AppearanceBootstrap {
+            mode,
+            background: background.to_string(),
+            ..dark()
+        };
+        assert_eq!(
+            with(AppearanceMode::Light, "#fbfbfc").first_paint_rgb(),
+            Some((0xfb, 0xfb, 0xfc))
+        );
+        assert_eq!(
+            with(AppearanceMode::Light, "#abc").first_paint_rgb(),
+            Some((0xaa, 0xbb, 0xcc))
+        );
+        assert_eq!(
+            with(AppearanceMode::Dark, " rgb(23, 23, 28) ").first_paint_rgb(),
+            Some((23, 23, 28))
+        );
+        // Anything else: the stock dark background in dark mode, none in light.
+        assert_eq!(
+            with(AppearanceMode::Dark, "color-mix(in srgb, red, blue)").first_paint_rgb(),
+            Some((0x17, 0x17, 0x1c))
+        );
+        assert_eq!(
+            with(AppearanceMode::Light, "rgb(1, 2, 3, 4)").first_paint_rgb(),
+            None
+        );
+        assert_eq!(with(AppearanceMode::Light, "#ggg").first_paint_rgb(), None);
+        assert_eq!(with(AppearanceMode::Light, "#éé").first_paint_rgb(), None);
     }
 }

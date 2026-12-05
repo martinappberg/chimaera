@@ -10,6 +10,7 @@
 
 import type { DiffMode } from "../workspace/git";
 import type { DiffTab, GitDetailTab, Side, SplitDir, Tab, Zone } from "./layout";
+import type { TitleBarRole } from "./windowChrome";
 
 export interface FolderTarget {
   paneId: string | null;
@@ -96,6 +97,9 @@ export interface DragPayload {
 
 /** Layout mutations the pane tree invokes; implemented by App. */
 export interface LayoutCtrl {
+  /** The pane's part in the Windows app's title bar row (`windowChrome.ts`):
+   *  its tab strip is in the row, and maybe under the window buttons. */
+  titleBarRole(paneId: string): TitleBarRole;
   /** Stable pane numbers, shared by discovery and keyboard destinations. */
   paneTargets(): { id: string; number: number }[];
   newPaneAt(paneId: string): void;
