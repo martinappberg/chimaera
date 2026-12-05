@@ -352,7 +352,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
     work outlives an idle turn);
   - **finished, not looked at** — its name in full ink with the unread dot;
   - **waiting on you** — amber: a permission, a plan approval or a question
-    (`needsApproval`), or a wake request from another agent.
+    (`needsApproval`), or a wake request from another agent. A thread's report waiting for
+    its parent asks nothing of you and makes no chip.
 
   An agent's chip speaks for its threads too. When a thread carries the news, the chip opens
   that thread and its tooltip names it; otherwise it opens the agent. Terminals get no chip.

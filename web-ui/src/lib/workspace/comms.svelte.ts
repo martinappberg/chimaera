@@ -162,14 +162,20 @@ export function waitingReportFor(sid: string | null | undefined): WakeRequest | 
   return r !== null && isReport(r) ? r : null;
 }
 
+/** The wake request that asks the user something for `sid`, or null: a
+ *  waiting report is not one. What paints attention (glyph, focus strip). */
+export function wakeAskFor(sid: string | null | undefined): WakeRequest | null {
+  const r = wakeRequestFor(sid);
+  return r !== null && !isReport(r) ? r : null;
+}
+
 /** A session glyph's state class (rail, tabs, focus strip) with a waiting
  *  wake request folded in: an idle agent another agent wants to wake is
  *  waiting on the user, so it reads as needing attention. Never a count —
  *  counts stay approvals only (`needsApproval`). A waiting report asks
  *  nothing and leaves the glyph as it is. */
 export function glyphState(s: Session): string {
-  const r = s.alive ? wakeRequestFor(s.id) : null;
-  return r !== null && !isReport(r) ? "attn" : dotState(s);
+  return s.alive && wakeAskFor(s.id) !== null ? "attn" : dotState(s);
 }
 
 /** The glyph's tooltip, naming who wants to wake it. */

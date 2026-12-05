@@ -262,7 +262,7 @@
     waitingReportFor,
     onCommsNudge,
     onCommsReconnect,
-    wakeRequestFor,
+    wakeAskFor,
   } from "./lib/workspace/comms.svelte";
   import { stripChips as chipsFor } from "./lib/workspace/stripChips";
   import {
@@ -1049,7 +1049,8 @@
   const stripChips = $derived(
     chipsFor(agentGroups, focusedSessionId, {
       isUnread,
-      asks: (s) => wakeRequestFor(s.id) !== null,
+      // Never a thread's waiting report: it asks nothing of the user.
+      asks: (s) => wakeAskFor(s.id) !== null,
     }),
   );
   // A pick from the peeked rail shows in the focused pane: that closes it,

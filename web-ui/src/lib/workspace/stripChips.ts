@@ -27,7 +27,8 @@ export interface ChipSignals {
   /** Finished output this window has not looked at (`unread.svelte.ts`). */
   isUnread(id: string): boolean;
   /** Something other than an approval waits on the user's word for it: a
-   *  wake request from another agent. */
+   *  wake request from another agent. Never a thread's waiting report, which
+   *  asks nothing (`comms.svelte.ts` `wakeAskFor`). */
   asks(s: Session): boolean;
 }
 
