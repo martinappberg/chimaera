@@ -18,6 +18,10 @@ export interface ThreadChoice {
    *  other agent starts on its default). */
   model: string | null;
   worktree: boolean;
+  /** Start it as a session of its own, beside this chat, instead of a
+   *  thread under it. Absent where that is not on offer (the composer's
+   *  "New thread"). */
+  own?: boolean;
 }
 
 /** The agents a thread can run as: installed, current, and able to chat. */
@@ -57,6 +61,10 @@ export interface ThreadStart {
   prompt?: string;
   suggestion?: string;
   worktree?: boolean;
+  /** What the thread is called until it titles itself (a suggestion's). */
+  title?: string;
+  /** A session of its own, not nested under this chat. */
+  own?: boolean;
 }
 
 /** The start request for a choice; the chat's own agent goes as null. */
@@ -67,5 +75,6 @@ export function threadStart(choice: ThreadChoice, chatAgent: string, prompt: str
   if (text !== "") first.prompt = text;
   if (suggestion !== undefined) first.suggestion = suggestion;
   if (choice.worktree) first.worktree = true;
+  if (choice.own === true) first.own = true;
   return first;
 }

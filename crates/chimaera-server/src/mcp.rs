@@ -1451,8 +1451,11 @@ fn suggest_thread_tool_def() -> Value {
             thread starts with NONE of your context, so `prompt` must stand on its own (the \
             task, the files, what to report back); it can read this conversation with \
             read_agent when it needs more. Once started it shows in workspace_agents as your \
-            thread, and read_agent shows its work. Not for work you should simply do yourself, \
-            and only a few at a time.",
+            thread, and read_agent shows its work. A thread is for an adjacent task that \
+            belongs under this conversation. For bigger work that stands on its own, set `as` \
+            to \"session\": the card then offers a new agent session beside this one, not \
+            under it. The user can start it either way. Not for work you should simply do \
+            yourself, and only a few at a time.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1481,6 +1484,11 @@ fn suggest_thread_tool_def() -> Value {
                 "model": {
                     "type": "string",
                     "description": "That agent's own id for a model, when one fits better than its default (optional). The user can change it."
+                },
+                "as": {
+                    "type": "string",
+                    "enum": ["thread", "session"],
+                    "description": "thread (default): a side task under this conversation. session: bigger work that stands on its own, as a session beside this one. The user can change it."
                 }
             }
         }
@@ -1508,13 +1516,13 @@ fn suggest_thread(state: &AppState, agent_id: &str, args: &Value) -> Value {
                 .to_string(),
         );
     }
-    const FIELDS: [&str; 5] = ["title", "prompt", "why", "agent", "model"];
+    const FIELDS: [&str; 6] = ["title", "prompt", "why", "agent", "model", "as"];
     if let Some(unknown) = args
         .as_object()
         .and_then(|o| o.keys().find(|k| !FIELDS.contains(&k.as_str())))
     {
         return tool_error(format!(
-            "suggest_thread has no `{unknown}`: it takes title, prompt, why, agent, model"
+            "suggest_thread has no `{unknown}`: it takes title, prompt, why, agent, model, as"
         ));
     }
     let title = match open_item_text(
@@ -1574,6 +1582,12 @@ fn suggest_thread(state: &AppState, agent_id: &str, args: &Value) -> Value {
         Some(Value::String(m)) if crate::launcher::safe_model_arg(m) => Some(m.clone()),
         Some(_) => return tool_error("model is not a model id".to_string()),
     };
+    let standalone = match args.get("as") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s == "thread" => false,
+        Some(Value::String(s)) if s == "session" => true,
+        Some(_) => return tool_error("as is \"thread\" or \"session\"".to_string()),
+    };
     let n = {
         let mut drawn = crate::lock(&THREAD_SUGGESTIONS);
         let n = drawn.entry(agent_id.to_string()).or_insert(0);
@@ -1600,6 +1614,11 @@ fn suggest_thread(state: &AppState, agent_id: &str, args: &Value) -> Value {
         None,
         None,
     );
+    let event = if standalone {
+        event.standalone()
+    } else {
+        event
+    };
     if state.chat.annotate(agent_id, event).is_err() {
         return tool_error(
             "the card could not be shown just now: try again in a moment".to_string(),
@@ -1607,8 +1626,12 @@ fn suggest_thread(state: &AppState, agent_id: &str, args: &Value) -> Value {
     }
     tool_text(format!(
         "Shown to the user as a card (\"{title}\"). Nothing starts unless they click, and you do \
-         not wait for it: carry on. If they start it, it appears in workspace_agents as your \
-         thread."
+         not wait for it: carry on. If they start it, it appears in workspace_agents{}.",
+        if standalone {
+            ", as a session of its own unless they chose a thread"
+        } else {
+            " as your thread"
+        }
     ))
 }
 

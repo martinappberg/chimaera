@@ -499,7 +499,13 @@ which the free plans still have. Once available, the host's account-specific cat
   agents) with at-a-glance state; it's where you focus, rename, and end sessions.
 - **How it's used.** Click a row (or Enter/Space) to focus it in the current pane; holding the
   modifier fades in `⌘1–9` badges for direct switching. Double-click a label or `F2` to rename
-  (an inline pin). Click `×` to end a session (a live one asks an inline confirm first).
+  (an inline pin). Click `×` at the row's edge to end a session (a live one asks an inline confirm
+  first); a row with threads carries its fold there instead and ends from its context menu
+  (**Kill session**). An agent with running threads takes them with it, so that kill always asks:
+  the row reads "kill all 3?" and the threads that go are tinted (the group opens if it was
+  folded). Ended threads are not touched. The context menu also holds **Rename…** and, for an agent in a managed
+  worktree, **Open worktree in new window**. An agent in a worktree shows a branch glyph after its
+  name, with the branch and folder in its tooltip.
 - **Where it lives.** `App.svelte` (the `sessionRow` snippet, `startRename`/`requestKill`); session
   model + state helpers in `sessions.ts` (`dotState`, `isBusy`, `displayName`, `needsAttention`).
   Roster: `GET /api/v1/sessions` polled every 5s + `/ws/events` snapshots. Rename
@@ -527,8 +533,10 @@ which the free plans still have. Once available, the host's account-specific cat
   still in the roster until its wait thread reaps it, so lifting the tombstone on the response let
   the row pop back for a beat and vanish again — a visible flicker over a remote link. A tombstone
   that a snapshot never confirms (the kill didn't take) is dropped 20s after the request settles and
-  the roster refetched, so the truth returns. Rail rows are drag sources. Agent rows are drawn in
-  groups, each agent with its threads under it
+  the roster refetched, so the truth returns. Rail rows are drag sources; an agent row dragged
+  over the rail's agent list reorders it, nests it under another agent, or pulls a thread out
+  (`PATCH /api/v1/sessions/{id}` `{move}`). Agent rows are drawn in groups, each agent with its
+  threads under it, in the order the user placed them (`rank`), then by start time
   ([Threads](#threads--conversations-under-an-agent)); `⌃⌘A` and the focus strip follow that
   drawn order, and `⌃⌘A` skips threads a fold hides.
 - **Agent status line (chat sessions).** When claude emits a `post_turn_summary` (its own post-turn
@@ -542,36 +550,69 @@ which the free plans still have. Once available, the host's account-specific cat
 
 - **What & when.** A thread is an ordinary agent session started from another one. The rail shows
   it under that session, so side work (a failed job, a literature check) stays with the task it
-  belongs to instead of piling up as more top-level rows. Nesting is one level deep.
+  belongs to instead of piling up as more top-level rows. Nesting is one level deep. Settings →
+  Agents → **Threads** (`agents.threads.enabled`, default on) turns the feature off.
 - **How it's used.**
-  - **New thread.** Hover an agent row and click `+`, or right-click the row → **New thread**.
-    A fresh conversation starts with the same agent, on the same surface (chat or terminal), in
-    the parent's folder, and for a chat on the parent's current model. It opens in the focused pane.
-    A thread's own row has no `+`; its **New thread** is in the context menu and starts a sibling.
+  - **New thread.** Right-click an agent row → **New thread**. A fresh conversation starts with
+    the same agent, on the same surface (chat or terminal), in the parent's folder, and for a chat
+    on the parent's current model. It opens in the focused pane. On a thread's own row, **New
+    thread** starts a sibling.
+  - **From a chat.** The composer's thread button opens a small card: an optional first message
+    (prefilled from the draft, which is cleared once the thread starts), **Options** (Agent,
+    Model, Worktree) and **Start thread** (⌘/Ctrl-Enter). An agent can also suggest a thread: the
+    chat draws a **Suggested thread** card with the title, the reason, the first message behind a
+    disclosure, Options, **Do it here** and **Start thread** ([chat-mode.md](chat-mode.md#threads-in-the-chat)).
+  - **Send to parent.** A reply in a thread's chat has a send-to-parent action: the reply goes to
+    the parent as a message from the thread ([agent-communication.md](agent-communication.md#send-a-threads-reply-to-its-parent)).
   - **A fork is a thread.** Branching a chat at a message ([chat-mode.md](chat-mode.md#view-switch-rewind-and-branch))
-    nests the branch under its source, also when the branch goes to another agent.
-  - **Fold.** A row with threads carries a chevron at its edge, faint until the row is hovered;
-    the threads ease out of and into the row. Folded, it is a small chip with the number of
-    running threads; the chip turns amber when a hidden thread waits on an approval and accent
-    when a hidden thread has output you have not looked at. The fold is remembered per workspace.
+    nests the branch under its source, also when the branch goes to another agent. While threads
+    are on, the fork action reads "fork into a new thread from here" and its dialog "continue in a
+    new thread".
+  - **One control per row.** A row with threads (running or ended) carries the fold chevron at its
+    edge, faint until the row is hovered; every other row carries the close `×` there. The
+    threads ease out of and into the row. Folded, the chevron shows the number of running threads;
+    it turns amber when a hidden thread waits on an approval and accent when a hidden thread has
+    output you have not looked at. The fold is remembered per workspace. **New thread**, **Show
+    threads** / **Hide threads**, **Rename…**, **Open worktree in new window** and **Kill
+    session** are in the row's context menu.
+  - **Move rows by dragging.** Drag an agent's rail row (or its tab) over the rail's agent list.
+    Drop on the middle of a row to nest it under that agent. Drop on a line between rows to
+    reorder it. To pull a thread out, drop it on a line between top-level rows, or at the bottom
+    of its group with the pointer out past the rail's edge. A head nested under another agent
+    shows its own threads beside it, and takes them back out with it.
   - **Ended threads.** A thread you close leaves the rail but stays with its parent: the group
     ends in one quiet line, "3 earlier". Click it to list them; click one to pick it back up
-    under the same parent. Right-click → **Archive** hides one. `⌃⌘A` steps through the rows as
-    drawn, so it skips the threads a fold hides.
-  - **A parent that ends** takes its ended threads with it: its Recents row shows `+3` and
-    reopening it brings them back under it. Threads still running become rows of their own until
-    then. Archiving the parent's row archives its ended threads too.
-- **Where it lives.** Daemon: `agent_state.rs` (`Lineage`: `origin` + `parent`, on the
+    under the same parent. Right-click a row → **Archive** hides one; right-click "N earlier"
+    (more than one) → **Archive all** hides them together, with the same Undo as Recents.
+    `⌃⌘A` steps through the rows as drawn, so it skips the threads a fold hides.
+  - **A parent that ends** takes its ended threads with it. In the short Recents list its row
+    shows `+3`; the full list draws the threads under it. Reopening the parent brings them back
+    under it as "N earlier"; reopening one thread alone makes it a row of its own until the parent
+    runs again. Threads still running become rows of their own until then. Archiving the parent's
+    row archives its ended threads too. Quick open finds every ended conversation, threads
+    included, by name.
+- **Where it lives.** Daemon: `agent_state.rs` (`Lineage`: `origin`, `parent` and `rank`, on the
   `AgentRecord`), `agents.rs` (`thread_lineage`: where a new thread of a session goes;
-  `running_origins`), `api/sessions.rs` (`CreateSession.parent`, `thread_parent`), `chat.rs`
-  (`fork_session`), `session_view.rs` (`origin_json` / `parent_json` on every agent row),
-  `ledger.rs` (`LedgerAgent.lineage`), `recents.rs` (`RecentEntry.origin` / `parent`,
-  `lineage_of`, `nest_threads`), `comms.rs` (`thread_of`, `thread_instructions`). UI:
-  `workspace/threads.ts` (`groupAgents`, `splitRecents`, `foldMark`; pure),
-  `workspace/threads.svelte.ts` (`ThreadFolds`), `workspace/recents.svelte.ts` (`top`, `under`),
-  the rail in `App.svelte` (`sessionRow`, `startThread`). Wire: `parent` on
-  `POST /api/v1/sessions`; additive `origin` and `parent` on every session row and on each
-  `GET /api/v1/recents` row.
+  `running_origins`; `move_session`), `api/sessions.rs` (`CreateSession.parent`, `prompt`,
+  `suggestion`; `thread_parent`; `close_thread_suggestion`; the `move` body of the rename route),
+  `chat.rs` (`fork_session`), `session_view.rs` (`origin_json`, `parent_json` and `rank_json` on
+  every agent row), `ledger.rs` (`LedgerAgent.lineage`), `recents.rs` (`RecentEntry.origin` /
+  `parent`, `lineage_of`, `nest_threads`), `comms.rs` (`thread_of`, `thread_instructions`,
+  `post_to_parent`), `mcp.rs` (`suggest_thread`, `threads_enabled`). Engine:
+  `crates/chimaera-agent/src/model.rs` (`AgentEvent::ThreadSuggestion`). UI:
+  `workspace/threads.ts` (`groupAgents`, `railOrder`, `moveInRail`, `railSpotAt`, `splitRecents`,
+  `foldMark`; pure), `workspace/threads.svelte.ts` (`ThreadFolds`), `workspace/recents.svelte.ts`
+  (`top`, `under`, `drawn`, `archiveRows`), `workspace/sessions.ts` (`moveSession`,
+  `sendToParent`, `closeThreadSuggestion`), `layout/dnd.ts` and `layout/dragStart.ts` (the `rail`
+  drop spot), the chat's `ThreadSuggestionCard.svelte`, `NewThreadPopover.svelte`,
+  `ThreadOptions.svelte`, `threadOptions.ts` and `AgentMessageMeta.svelte`, and the rail in
+  `App.svelte` (`sessionRow`, `startThread`, `railTargetAt`, `railDrop`, `quickOpenCommands`).
+  Wire: `parent`, `prompt` and `suggestion` on `POST /api/v1/sessions`;
+  `PATCH /api/v1/sessions/{id}` with `{move: {parent, before}}`;
+  `POST /api/v1/sessions/{id}/to-parent {text}`;
+  `POST /api/v1/sessions/{id}/thread-suggestions/{suggestion} {state}`; the MCP tool
+  `suggest_thread`; the chat event `thread_suggestion`; additive `origin`, `parent` and `rank` on
+  every agent session row, and `origin` and `parent` on each `GET /api/v1/recents` row.
 - **Key behaviors.**
   - **Two ids.** `origin` is the session id a conversation first ran under. Reopening a
     conversation from Recents mints a new session id and keeps the origin. `parent` is the
@@ -580,19 +621,49 @@ which the free plans still have. Once available, the host's account-specific cat
   - **One level.** A thread started from a thread becomes its sibling (`Lineage::under`,
     `agents::thread_lineage`), while their parent is running. A thread whose parent has ended is
     a row of its own, so a thread started from it goes under it; when the old parent is reopened,
-    the UI flattens the chain and draws both under it. A cycle is drawn as separate rows.
+    the UI flattens the chain and draws both under it. A cycle is drawn as separate rows. A move
+    follows the same rule: dropped on a thread, a row goes under that thread's parent.
   - **`parent` on create** names a live agent session in the same workspace. Anything else is
     refused with 409 (the row ended under the click), never dropped silently. A shell with a
-    `parent` is refused with 400.
+    `parent` is refused with 400. A thread of the same agent with no `model` of its own takes
+    the parent chat's model.
+  - **`prompt` on create** is the first message, sent as the user's once the chat is up. It needs
+    `ui: "chat"`, no `resume`, and at most 8000 bytes (400 otherwise). With `suggestion` (and
+    `parent`), the parent's card is marked started with the new thread.
+  - **The rail's order is the daemon's.** `move` places the row under `parent` (null: a row of its
+    own) and just above `before` (null: after the last); `agents::move_session` then numbers every
+    agent of the workspace again (`Lineage.rank`). Rows never placed follow the placed ones in the
+    order they started (`railOrder`). The rail shows a drop at once (`moveInRail` is the same
+    rule); the daemon's next session list is what stays, so a refused move (409: under itself,
+    under its own thread, or a parent no longer running) puts the row back. The ledger keeps
+    `rank`, so a restart keeps the order and nesting. Recents does not: a reopened conversation
+    is a new row at the end.
   - **A thread starts with none of its parent's conversation.** Nothing is summarised or copied,
     so starting one costs the parent no turn and no tokens. With agent communication on, the
-    thread's MCP instructions name its parent ("You are a thread of s-… ("title")") and say that
-    `read_agent` shows it; `workspace_agents` marks threads for both sides
+    thread's MCP instructions name its parent ("You are a thread of s-… ("title")"), say that
+    `read_agent` shows it, say that it works in the parent's folder unless it has a worktree
+    of its own, and say that the user can move it and `workspace_agents` shows where it is now;
+    `workspace_agents` marks threads for both sides
     ([agent-communication.md](agent-communication.md#the-tools)). The instructions are written
     once, when the agent connects: a thread whose parent is not running at that moment (a restart
-    brought the thread back first, or the parent is reopened later) is not told there, and
-    `workspace_agents` still shows the relation. A fork is the way to start with
-    the history.
+    brought the thread back first, or the parent is reopened later) is not told there, and one
+    dragged under another agent or out of its group is not told again. `workspace_agents` reads
+    the live rows, so it always shows the relation as the rail does. Nesting is placement, not a
+    boundary: every agent still sees and reaches every other one in the workspace, and
+    `workspace_agents` lists the reader's own group first (its parent, its threads, its parent's
+    other threads). A fork is the way to start with the history.
+  - **An agent and its threads reach each other without a question.** A message between an
+    agent and its thread, or between two threads of one agent, wakes an idle chat as under
+    **Always**, whatever the wake setting says, unless it is **Never**
+    ([agent-communication.md](agent-communication.md#wakes-and-wake-requests)). The message's
+    header says where its sender sits ("from your thread", "from the agent you are a thread
+    of"), read from the live rows at delivery.
+  - **A suggestion starts nothing.** `suggest_thread` (chats only, pre-allowed like
+    `open_items`, at most 24 cards per chat process) only journals a card; the user's click
+    starts the thread. With `as: "session"` the agent proposes bigger work as a session of its
+    own (a row beside it, not under it); the user can start either kind either way
+    (`POST /sessions` with `suggestion` and `suggested_by` instead of `parent`). The card lives in the chat journal, so it survives a reload, a restart and
+    a reopen, and every window shows the same state.
   - **A reopened thread goes back where it was.** `POST /sessions` with `resume` reads the
     conversation's Recents row (`lineage_of`) and restores its origin and parent. A `parent` in
     the request wins over the remembered one.
@@ -600,17 +671,26 @@ which the free plans still have. Once available, the host's account-specific cat
     (their own cap is 60 per workspace). `GET /recents` leaves `parent` on a row only while that
     parent is running or is itself a listed conversation; any other thread is listed as a
     conversation of its own.
+  - **Switched off** (`agents.threads.enabled` false): the rail is flat, though rows still
+    reorder by drag. There is no New thread, no suggestion card, no composer thread button and no
+    send to parent; `suggest_thread` is not offered and is refused; a fork does not nest; a thread
+    is not told about its parent. What is already nested keeps its record and is nested again
+    when the setting is switched back on.
   - **Every thread is a live agent process** until you close it. A closed thread costs nothing
     and is one click from running again.
-- **How to extend it.** Moving a session under another one (drag and drop) needs a `parent`
-  field on `PATCH /api/v1/sessions/{id}`; keep the one-level rule in `Lineage::under`. A new
-  surface that lists agents groups them with `groupAgents` rather than re-deriving the rule
-  ([workspace map](../../web-ui/src/lib/workspace/AGENTS.md)).
+- **How to extend it.** A new surface that lists agents groups them with `groupAgents` and orders
+  them with `railOrder` rather than re-deriving the rules; a change to the move rule changes
+  `agents::move_session` and `threads.ts` `moveInRail` together
+  ([workspace map](../../web-ui/src/lib/workspace/AGENTS.md)). A new thread starter calls
+  `LayoutCtrl.startThreadFrom` and shares `ThreadOptions` ([chat map](../../web-ui/src/lib/chat/AGENTS.md)).
 - **Acceptance checks.** `cargo test -p chimaera-server threads` (create, one level, refusals,
-  what agents are told, Recents across a parent's close and reopen),
+  what agents are told, Recents across a parent's close and reopen, a moved row keeping its parent
+  and place across the ledger, a suggested thread starting with its prompt),
   `cargo test -p chimaera-server nest_threads`, and
-  `npm --prefix web-ui run test -- src/lib/workspace/threads.test.ts`. Live: start an agent, add
-  two threads, fold the group, close one thread, reopen it from "1 earlier".
+  `npm --prefix web-ui run test -- src/lib/workspace/threads.test.ts src/lib/chat/threadOptions.test.ts`.
+  Live: start an agent, add two threads (one from the row menu, one from the composer with a first
+  message), fold the group, drag a thread out and back in, close one thread and reopen it from
+  "1 earlier", send a thread's reply to its parent, and switch the setting off and on.
 
 ## Attention hooks (claude TUI)
 
@@ -686,8 +766,11 @@ which the free plans still have. Once available, the host's account-specific cat
   live conversations are hidden at read time (they return when the session ends). Right-click a
   row → **Archive**, or the header → **Archive all** (with an Undo), hides conversations from the
   rail without deleting anything; a quiet **All sessions** link ends the list
-  ([session-history.md](session-history.md#archiving-recents)). An ended thread is not a row of
-  this list: it shows under its parent ([Threads](#threads--conversations-under-an-agent)).
+  ([session-history.md](session-history.md#archiving-recents)). An ended thread of a running agent
+  is not a row of this list: it shows under that agent. An ended conversation's ended threads stay
+  with its row: `+N` in the short list, drawn under it in the full list
+  ([Threads](#threads--conversations-under-an-agent)). Quick open lists every ended conversation
+  by name and reopens it the same way.
 
 ## Where each agent keeps a conversation (resume from any folder)
 
@@ -743,7 +826,7 @@ which the free plans still have. Once available, the host's account-specific cat
   returns the full guide, and `check_document {path}` returns a readable report (a relative path
   resolves against the session's cwd, then its workspace root). Both are read-only and
   pre-approved for native Claude/Codex sessions (`mcp::ALWAYS_ALLOWED_TOOLS`, beside `notify`,
-  `highlight_result`, `open_browser`, `update_plan` and `open_items`); ACP providers retain their native approval behavior. In the preview, a quiet
+  `highlight_result`, `open_browser`, `update_plan`, `open_items` and `suggest_thread`); ACP providers retain their native approval behavior. In the preview, a quiet
   **"N issues"** chip appears on the markdown toolbar when the document has errors or warnings
   (red with any error, amber otherwise; notes only appear in its popover); clicking an issue
   reveals its line in reading, live or source. For agents launched **outside** Chimaera,
@@ -891,6 +974,7 @@ _Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://g
 - **One level (verbatim, as a question he then settled with the requester):** "I assume only one level of nesting would be sufficient?"
 - **Deliberately left for later, in his words:** agent-suggested threads, "similar behavior to Claude Desktop etc. where the agent also suggests 'threads' … [here you can choose which model to spawn the task from in that case]" — "I think we should plan for this as well. It comes as a follow up PR". Also from his comment on the issue: "drag and drop for current sessions/chats so that you can nest them if you want (or pull them out) from the side bar", and "'orchestrator' functionality so that threads are aware that they are nested".
 - **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
+- **Scope added in the session, 2026-12-04, at his request (no reasons captured):** agent-suggested threads (the `suggest_thread` card, with the agent and model to start it on), a thread started from the chat composer, "Send to parent" on a thread's reply, drag to reorder, nest and pull out rail rows, ended threads nested in the full Recents list with "Archive all" on "N earlier", and the `agents.threads.enabled` switch. Later the same day, from his notes while trying it: thread rows nearly as tall as agent rows with agents a little apart ("to make the distinction"); no confirmation on a drag ("that just makes it too hard"), a brief wash where the row lands instead; killing an agent with threads "should DEF have a confirmation"; an agent and its threads wake each other without asking, "so things dont get stuck for no reason"; agents see the live hierarchy at each message instead of being restricted by it; a suggestion can be a thread ("an adjacent task that fits in under") or a session ("something more and bigger"); rows do not reorder themselves by activity.
 
 ### More agents, one understandable experience
 _Captured 2026-10-01 from the maintainer's requests in this session._

@@ -35,7 +35,10 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   transcript tail, a terminal's screen, an ended session's record — costs the other agent
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
   `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),
-  `read_messages {all?}` (the inbox).
+  `read_messages {all?}` (the inbox). Beside them, while threads are on, every chat is offered
+  `suggest_thread`: it proposes a thread to the user as a card and messages no agent
+  ([chat-mode.md](chat-mode.md#threads-in-the-chat)); a started thread then shows in
+  `workspace_agents` as the caller's thread.
 - **How it's used.** Agents use them on their own. The MCP instructions' comms paragraph
   (`comms::instructions`) leads with what no tool description can say, most important first:
   the agent's own session id; that other agents' messages are coordination within the user's
@@ -94,6 +97,29 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   agent's own pane or on a shell. A reference grants nothing and links nothing: the tools are
   workspace-wide already. With the feature switched off the tag is still typed and shown; the
   agent just has no tools to act on it. No wire change.
+
+## Send a thread's reply to its parent
+
+- **What & when.** The user hands one reply of a thread to the agent it is a thread of
+  ([agents.md](agents.md#threads--conversations-under-an-agent)), so the parent gets the result
+  without the thread being asked to message it.
+- **How it's used.** In a thread's chat, click the send-to-parent action on an agent reply (next
+  to copy). It checks briefly when sent; a refusal shows as a transcript notice
+  ([chat-mode.md](chat-mode.md#threads-in-the-chat)).
+- **Where it lives.** `comms.rs` (`post_to_parent`, `TO_PARENT_KEEP`, `post_message` with
+  `by_user`), `chat/AgentMessageMeta.svelte` (`onSendToParent`), `workspace/sessions.ts`
+  (`sendToParent`). Wire: `POST /api/v1/sessions/{id}/to-parent {text}` (204; 409 with the reason).
+- **Key behaviors.**
+  - **An agent message from the thread.** The reply travels as any `message_agent` message does,
+    from the thread to its parent: a running turn takes it at its next step, a terminal reads it
+    from its inbox, and it is recorded on the Timeline.
+  - **An idle chat wakes without asking.** Where the wake policy would hold the message (a wake
+    request, a deferred wake or the inbox), an idle, live parent chat is started at once,
+    with the reason that the user sent it: the click is the user's say-so. The bound Mastermind is not woken this way.
+  - **Long replies are cut.** A reply longer than a message is cut, ending with
+    "[cut here: read_agent ⟨thread id⟩ shows the whole reply]".
+  - **Refused (409)** while threads or agent communication are switched off, and when the parent
+    is not running. Empty text is 400.
 
 ## Delivery: how a message arrives
 
@@ -180,7 +206,12 @@ is not moved to the background: its result may be what the next step needs.
   Settings → Agents → **Agents may wake each other** says: **Ask me** (default: a wake
   request, every time), **Within limits** (it wakes, inside the caps; stored `auto`), **Always**
   (it wakes on every message, with no caps; the 10-posts-a-minute limit still holds), **Never**
-  (it waits for the agent's next turn or the user's hand-over).
+  (it waits for the agent's next turn or the user's hand-over). One exception: an agent and its
+  threads ([agents.md](agents.md#threads--conversations-under-an-agent)) are one piece of work,
+  so a message inside such a group (thread to parent, parent to thread, thread to a sibling
+  thread) wakes as under **Always** unless the setting is **Never** (`comms.rs`
+  `policy_between`); it still counts toward the workspace's wakes and passes the
+  10-posts-a-minute limit.
 - **How it's used.** A wake request shows where the user looks: a bar above the idle agent's
   own composer — the sender, the message on one line, **Leave** · **Wake** (**Continue** past a
   limit; `WakeRequestBar`) with a chevron beside it that wakes it "from now on": **Wake within

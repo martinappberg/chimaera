@@ -96,9 +96,13 @@ pub(crate) struct CreateSession {
     /// started from a suggestion card or the composer). Chats only, and
     /// never with `resume`.
     prompt: Option<String>,
-    /// With `parent`: the id of the parent chat's thread suggestion this
-    /// start answers. Its card is marked started with the new thread.
+    /// The id of the thread suggestion this start answers, in the chat of
+    /// `parent`, or of `suggested_by` when the user starts it as a session
+    /// of its own. That card is marked started with the new session.
     suggestion: Option<String>,
+    /// With `suggestion` and no `parent`: the live chat (same workspace)
+    /// whose card this start answers. The new session is not nested.
+    suggested_by: Option<String>,
 }
 
 /// What a new thread takes from the session it is started from.
@@ -226,7 +230,16 @@ pub(crate) async fn create_session(
         .suggestion
         .take()
         .filter(|s| crate::agent_state::is_lineage_id(s));
-    let suggested_by = suggestion.as_ref().and(body.parent.clone());
+    // The chat holding the card: the parent, or the one a session of its
+    // own names. Only a session of this workspace is ever written to.
+    let suggested_by = suggestion.as_ref().and(body.parent.clone()).or_else(|| {
+        let by = body.suggested_by.take()?;
+        suggestion.as_ref()?;
+        let here = crate::lock(&state.session_workspaces)
+            .get(&by)
+            .is_some_and(|ws| *ws == body.workspace_id);
+        here.then_some(by)
+    });
     let same_agent = thread.as_ref().is_some_and(|t| {
         crate::agents::AgentKind::parse(body.agent.as_deref().unwrap_or("claude")) == Some(t.kind)
     });

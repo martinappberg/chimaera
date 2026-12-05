@@ -8,7 +8,8 @@
 
   /**
    * The options a new thread starts with, as labelled rows (label left,
-   * value and a chevron right): Agent, Model, Worktree. One component for an
+   * value and a chevron right): where it goes (a suggestion card only: a
+   * thread under this chat or a session of its own), Agent, Model, Worktree. One component for an
    * agent's suggestion card (its Options popover) and the composer's "New
    * thread" popover, so the two never drift. Agent and Model open the shared
    * menu with the current pick checked; Worktree is a switch (off: the
@@ -51,6 +52,19 @@
     );
   }
 
+  function openPlace(e: MouseEvent): void {
+    const at = below(e);
+    contextMenu.openAtPoint(
+      at.x,
+      at.y,
+      [
+        { label: "Thread", detail: "under this conversation", checked: choice.own !== true, onSelect: () => onChange({ ...choice, own: false }) },
+        { label: "Session", detail: "on its own, beside it", checked: choice.own === true, onSelect: () => onChange({ ...choice, own: true }) },
+      ],
+      { alignRight: true },
+    );
+  }
+
   function openModels(e: MouseEvent): void {
     const at = below(e);
     const none = threadModelLabel(null, current, chatAgent);
@@ -67,6 +81,21 @@
 </script>
 
 <div class="thread-options">
+  {#if choice.own !== undefined}
+    <div class="row">
+      <span class="label">Start as</span>
+      <button
+        type="button"
+        class="value"
+        aria-haspopup="menu"
+        aria-label="Start as: {choice.own ? 'Session' : 'Thread'}"
+        onclick={openPlace}
+      >
+        <span class="text">{choice.own ? "Session" : "Thread"}</span>
+        <Chevron open size={9} />
+      </button>
+    </div>
+  {/if}
   <div class="row">
     <span class="label">Agent</span>
     <button type="button" class="value" aria-haspopup="menu" aria-label="Agent: {agentLabel}" onclick={openAgents}>
@@ -83,11 +112,15 @@
     </button>
   </div>
   <div class="row">
-    <span class="label" title="Off: the thread works in this conversation's folder">Worktree</span>
+    <span
+      class="label"
+      title={choice.own === true ? "Off: it works in the workspace folder" : "Off: the thread works in this conversation's folder"}
+      >Worktree</span
+    >
     <span class="switch">
       <Switch
         on={choice.worktree}
-        label="Give the thread a worktree of its own"
+        label="Give it a worktree of its own"
         onToggle={(on) => onChange({ ...choice, worktree: on })}
       />
     </span>

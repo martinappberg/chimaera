@@ -532,6 +532,9 @@ export type ChatBlock = BlockIdentity &
       /** The user answered it another way: "here" (asked this agent to do
        *  it in this conversation) or "dismissed". */
       closed: "dismissed" | "here" | null;
+      /** Proposed as a session of its own (a row beside this chat) instead
+       *  of a thread under it; the card lets the user start it either way. */
+      standalone: boolean;
     }
   | { kind: "usage"; windows: UsageWindow[] });
 
@@ -2708,6 +2711,7 @@ export class ChatStore {
       if (model !== "") b.model = model;
       if (started !== "") b.started = started;
       if (closed !== null) b.closed = closed;
+      if (ev.standalone === true) b.standalone = true;
       return;
     }
     this.blocks.push(
@@ -2721,6 +2725,7 @@ export class ChatStore {
         model: model === "" ? null : model,
         started: started === "" ? null : started,
         closed,
+        standalone: ev.standalone === true,
       }),
     );
   }

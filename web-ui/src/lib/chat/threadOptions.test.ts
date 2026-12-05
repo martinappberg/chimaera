@@ -47,5 +47,16 @@ describe("thread options", () => {
       suggestion: "s1",
       worktree: true,
     });
+    // A suggestion the user starts as a session of its own says so; a
+    // thread, and the composer's starter (no choice), say nothing.
+    expect(threadStart({ agent: "claude", model: null, worktree: false, own: true }, "claude", "x")).toEqual({
+      agent: null,
+      prompt: "x",
+      own: true,
+    });
+    expect(threadStart({ agent: "claude", model: null, worktree: false, own: false }, "claude", "x")).toEqual({
+      agent: null,
+      prompt: "x",
+    });
   });
 });

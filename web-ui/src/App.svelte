@@ -3972,6 +3972,9 @@
 
   /** What the rail lights for the drag over it (a rail spot's `mark`). */
   const railMark = $derived(dropSpot?.kind === "rail" ? dropSpot.mark : null);
+  /** The row a drag just nested or pulled out: it lights for a moment where
+   *  it landed, so the eye finds it. Cleared by the row's own animation end. */
+  let railLanded = $state<string | null>(null);
 
   /** The rail's agent list (`nav.sessions`), for a drag's hit test. */
   let railNav: HTMLElement | undefined = $state();
@@ -4014,7 +4017,9 @@
     const moved = moveInRail(agentSessions, sessionId, move);
     if (moved === null) return;
     const byId = new Map(moved.map((s) => [s.id, s]));
+    const was = sessions.find((s) => s.id === sessionId)?.parent ?? null;
     sessions = sessions.map((s) => byId.get(s.id) ?? s);
+    if ((byId.get(sessionId)?.parent ?? null) !== was) railLanded = sessionId;
     if (spot.parent !== null) {
       const head = agentGroups.find((g) => g.head.id === sessionId || g.threads.some((t) => t.id === sessionId));
       if (head !== undefined) threadFolds.unfold(originOf(head.head));
@@ -4032,7 +4037,7 @@
   function startThread(
     parent: Session,
     agent: string | null = null,
-    first: { model?: string; prompt?: string; suggestion?: string; worktree?: boolean } = {},
+    first: { model?: string; prompt?: string; suggestion?: string; worktree?: boolean; title?: string } = {},
   ): void {
     const group = agentGroups.find(
       (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
@@ -4048,7 +4053,8 @@
         : info?.chatCapable === true && (parent.ui === "chat" || first.prompt !== undefined)
           ? "chat"
           : "term";
-    startAgent({ agent: agent ?? own, ui, parent: parent.id, ...first });
+    const { title, ...rest } = first;
+    startAgent({ agent: agent ?? own, ui, parent: parent.id, ...rest, ...(title ? { titleHint: title } : {}) });
   }
 
   /** Flip the workspace's "new agents start in a new worktree" choice:
@@ -4111,6 +4117,35 @@
     }
   }
 
+  /** The running threads under an agent's row (none for a thread, or with
+   *  threads switched off). */
+  function runningThreadsOf(s: Session): Session[] {
+    return agentGroups.find((g) => g.head.id === s.id)?.threads ?? [];
+  }
+
+  /** Kill an agent and the threads running under it, as one act: left
+   *  alone, the threads would jump out as rows of their own with nothing to
+   *  report to. Always behind the row's confirm (`requestKill`). Ended
+   *  threads are not touched: they stay with the conversation in Recents. */
+  async function killWithThreads(s: Session): Promise<void> {
+    const threads = runningThreadsOf(s);
+    if (threads.length === 0) return killSession(s.id);
+    confirmKillId = null;
+    const dying = [...threads, s];
+    const ids = dying.map((d) => d.id);
+    const staying = sessions.filter((x) => !ids.includes(x.id));
+    for (const d of dying) {
+      const kept = d.managed_worktree ?? null;
+      if (kept !== null && !worktreeInUse(staying, kept, d.id)) {
+        keptWorktree.offer(d.workspace_id, kept, d.git?.branch ?? null);
+      }
+      chatPool.disposeChat(d.id);
+    }
+    tombstone(ids);
+    await Promise.allSettled(ids.map((id) => deleteSession(id)));
+    armTombstoneExpiry(ids);
+  }
+
   /** End every live session in a workspace — the home-screen "stop". The
    *  workspace registration itself is untouched; only its running work ends.
    *  Same optimistic tombstones as a single kill, so the rollup doesn't
@@ -4171,7 +4206,11 @@
    *  waiting/finished/not-running agent closes straight away. (A hook-less TUI
    *  reads as not-busy until its activity signal lands — a separate change.) */
   function requestKill(s: Session): void {
-    if (isBusy(s)) {
+    // An agent with running threads takes them with it: always asked, with
+    // the group open so what goes is in view (the rows it marks).
+    const taken = runningThreadsOf(s).length > 0;
+    if (taken) threadFolds.unfold(originOf(s));
+    if (isBusy(s) || taken) {
       confirmKillId = s.id;
     } else {
       void killSession(s.id);
@@ -4297,7 +4336,20 @@
     startThreadFrom(sessionId, first) {
       const parent = sessions.find((s) => s.id === sessionId);
       if (parent === undefined || parent.kind !== "agent" || !parent.alive || !threadsOn) return;
-      const { agent, ...rest } = first;
+      const { agent, own, ...rest } = first;
+      if (own === true) {
+        // The user starts a suggestion as a session of its own: an agent
+        // row beside this one, with the card still marked started.
+        const { title, ...start } = rest;
+        startAgent({
+          agent: agent ?? parent.agent_kind ?? "claude",
+          ui: "chat",
+          suggestedBy: parent.id,
+          ...start,
+          ...(title ? { titleHint: title } : {}),
+        });
+        return;
+      }
       startThread(parent, agent ?? null, rest);
     },
     openByOrigin(origin) {
@@ -4853,6 +4905,8 @@
           {@const folds = group !== null && group.threads.length + group.earlier.length > 0}
           {@const folded = folds && threadFolds.isFolded(originOf(s))}
           {#if confirmKillId === s.id}
+            {@const taken = runningThreadsOf(s)}
+            {@const working = taken.filter((t) => isBusy(t)).length}
             <div
               class="row confirm"
               class:agent-row={s.kind === "agent"}
@@ -4869,8 +4923,18 @@
               }}
             >
               <SessionGlyph kind={s.kind} agentKind={s.agent_kind} state={dotState(s)} size={11} />
-              <span class="confirm-label">kill session?</span>
-              <button class="confirm-kill" use:focusOnMount onclick={() => void killSession(s.id)}>
+              <span
+                class="confirm-label"
+                title={taken.length === 0
+                  ? null
+                  : `Ends this agent and the ${taken.length === 1 ? "thread" : `${taken.length} threads`} under it${
+                      working > 0 ? ` (${working} still working)` : ""
+                    }. They stay in Recents.`}
+                >{taken.length === 0
+                  ? "kill session?"
+                  : `kill all ${taken.length + 1}?`}</span
+              >
+              <button class="confirm-kill" use:focusOnMount onclick={() => void killWithThreads(s)}>
                 kill
               </button>
               <button class="confirm-cancel" onclick={() => (confirmKillId = null)}>cancel</button>
@@ -4888,6 +4952,10 @@
               class:drop-top={railMark === `top:${s.id}`}
               class:drop-bottom={railMark === `bottom:${s.id}` || railMark === `out:${s.id}`}
               class:drop-out={railMark === `out:${s.id}`}
+              class:landed={railLanded === s.id}
+              onanimationend={(e) => {
+                if (e.target === e.currentTarget && railLanded === s.id) railLanded = null;
+              }}
               data-rail-agent={s.kind === "agent" ? s.id : null}
               style:--hue={s.kind === "agent" ? agentHue(s.id) : null}
               use:linkRow={s}
@@ -5176,7 +5244,7 @@
           {#if !threadFolds.isFolded(origin) && g.threads.length + g.earlier.length > 0}
             <!-- One block under its agent, so it folds as one thing; a thread
                  that starts or ends eases in or out of it in place. -->
-            <div class="threads" transition:fold>
+            <div class="threads" class:doomed={confirmKillId === g.head.id} transition:fold>
               {#each g.threads as t (t.id)}
                 <div class="thread-slot" transition:fold>
                   {@render sessionRow(t, null, true)}
@@ -6625,6 +6693,9 @@
   .confirm-label {
     flex: 1;
     min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: var(--text-sm);
     color: var(--fg);
   }
@@ -6696,6 +6767,15 @@
   }
   .row.drop-out::after {
     left: -12px;
+  }
+  /* Just nested or pulled out by a drag: one soft wash that fades. */
+  .row.landed {
+    animation: rail-landed 0.9s ease-out;
+  }
+  @keyframes rail-landed {
+    from {
+      background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    }
   }
 
   .labels {
@@ -6806,6 +6886,13 @@
     background: var(--edge);
     pointer-events: none;
   }
+  /* Its agent is asking "kill all?": the running threads that go with it. */
+  .threads.doomed::before {
+    background: color-mix(in srgb, var(--err) 55%, var(--edge));
+  }
+  .threads.doomed .row.thread {
+    background: color-mix(in srgb, var(--err) 7%, transparent);
+  }
   .earlier-list {
     display: flex;
     flex-direction: column;
@@ -6816,9 +6903,14 @@
   .earlier-fold {
     margin-left: 18px;
   }
-  /* A little tighter than its agent's row: the same type, less air. */
+  /* Agents stand a little apart, their threads sit close under them: the
+     spacing says which rows are the work and which belong to it. A thread's
+     row is the same type and nearly the same height, still an easy target. */
+  .row.agent-row:not(.thread) {
+    margin-top: 3px;
+  }
   .row.agent-row.thread {
-    height: calc(var(--text-md) * 1.3 + 9px);
+    height: calc(var(--text-md) * 1.3 + 11px);
   }
   .recent-row.thread {
     --recent-row-h: 26px;

@@ -638,9 +638,13 @@ export interface AgentSpawn {
   model?: string;
   /** The first message, sent as the user's once the chat is up. Chats only. */
   prompt?: string;
-  /** With `parent` and `prompt`: the id of the parent's thread suggestion
-   *  this start answers, so its card shows the thread instead of Start. */
+  /** With `prompt`: the id of the thread suggestion this start answers (in
+   *  the chat of `parent`, else of `suggestedBy`), so its card shows the
+   *  new session instead of Start. */
   suggestion?: string;
+  /** With `suggestion` and no `parent`: the chat whose card this answers,
+   *  when the user starts it as a session of its own. */
+  suggestedBy?: string;
 }
 
 /**
@@ -726,6 +730,7 @@ export async function createSession(
     if (spawn.model !== undefined && spawn.model !== "") extras.model = spawn.model;
     if (spawn.prompt !== undefined && spawn.prompt !== "") extras.prompt = spawn.prompt;
     if (spawn.suggestion !== undefined) extras.suggestion = spawn.suggestion;
+    if (spawn.suggestedBy !== undefined && spawn.parent === undefined) extras.suggested_by = spawn.suggestedBy;
     if (spawn.worktree === true && spawn.resume === undefined && (spawn.cwd ?? "") === "") {
       extras.worktree = true;
     }

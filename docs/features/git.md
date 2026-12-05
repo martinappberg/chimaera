@@ -106,7 +106,7 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   folder when it isn't the main checkout; click opens "Changes on this branch"). Linked terminals
   share that row when present; `@term` opens the terminal picker. A detached checkout reads
   `Commit <hash>` with a commit glyph and an explanatory tooltip; a folder outside Git shows no
-  Git row. Rail metadata uses the same branch label (the rebuilt dashboard shows no per-agent branch). The Branches section lists each session under
+  Git row. The rail's worktree glyph carries the same branch label in its tooltip (the rebuilt dashboard shows no per-agent branch). The Branches section lists each session under
   the worktree it is in.
 - **Where it lives.** Daemon `git/session.rs` (the tracker task, `note_hook_cwd`, `session_git`),
   `git/anchor.rs`, `agents.rs` (the hook's `cwd`), `session_view.rs` (the additive `git` row field and
@@ -168,8 +168,8 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   worktree**. While it is on, every new-agent path starts there: the split button's main surface
   (which then shows a small branch glyph), ⌘⇧E, the popover's rows, the dashboard's **+ new agent**,
   and the Mastermind's `spawn_agent` workers. Reopening a Recents row, "+ New branch", and resumes
-  never create one. The agent's row on the rail carries its branch (the existing worktree mark), the
-  chat's branch line names it, and the row's menu offers **Open worktree in new window** (the file
+  never create one. The agent's row on the rail carries a branch glyph (its branch and folder in the
+  tooltip), the chat's branch line names it, and the row's menu offers **Open worktree in new window** (the file
   tree of that checkout, in its own window; this one stays put). When the session is closed — or its
   Recents row archived — and nothing else is working in that worktree, the rail offers
   **`<branch>` kept · Remove · Keep**. Remove goes through the fenced `DELETE /git/worktrees` (never

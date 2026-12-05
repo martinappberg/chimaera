@@ -2917,6 +2917,11 @@ describe("thread suggestions", () => {
     expect(cards(closed)[0]).toMatchObject({ title: "Profile the parser", closed: "dismissed" });
   });
 
+  it("keeps what the agent proposed: a thread, or a session of its own", () => {
+    const store = fold([suggestion(), suggestion({ id: "s2", standalone: true }), { type: "thread_suggestion", id: "s2", started: "o-2" }]);
+    expect(cards(store).map((c) => c.standalone)).toEqual([false, true]);
+  });
+
   it("replays to the same transcript, in order", () => {
     const events = [
       suggestion(),

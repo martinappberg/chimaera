@@ -1034,8 +1034,85 @@ fn safe_token(text: &str) -> String {
         .collect()
 }
 
+/// Where a message's sender sits among threads, seen from its reader, as the
+/// header words it: `None` when neither is a thread of anything the other
+/// would care about (the header then reads as it always has). Read from the
+/// live rows at delivery, so a row the user moved is described as it is now.
+fn place_words(
+    from: &str,
+    from_parent: Option<&str>,
+    reader: &str,
+    reader_parent: Option<&str>,
+) -> Option<String> {
+    if from_parent == Some(reader) {
+        Some("your thread, a side conversation the user started from you".into())
+    } else if reader_parent == Some(from) {
+        Some("the agent you are a thread of".into())
+    } else if from_parent.is_some() && from_parent == reader_parent {
+        Some("another thread of the agent you are a thread of".into())
+    } else {
+        from_parent.map(|parent| format!("a thread of {}", safe_token(parent)))
+    }
+}
+
+/// Whether two live sessions belong to one thread group: one is a thread of
+/// the other, or both are threads of the same agent.
+fn same_group(state: &AppState, a: &str, b: &str) -> bool {
+    let pa = thread_of(state, a).map(|t| t.sid);
+    let pb = thread_of(state, b).map(|t| t.sid);
+    pa.as_deref() == Some(b) || pb.as_deref() == Some(a) || (pa.is_some() && pa == pb)
+}
+
+/// The wake policy between two sessions. Asking before a wake, and the caps
+/// on wakes, are for conversations the user keeps apart: an agent and its
+/// threads are one piece of work (the maintainer's call, 2026-12-04), so
+/// unless the policy is "Never" a message inside a group wakes an idle chat
+/// as under "Always": no question, no cap, only counted. What paces it is
+/// the per-session post window every message passes (`take_post_slot`). The
+/// flag says the group rule decided, for the words.
+fn policy_between(
+    state: &AppState,
+    policy: WakePolicy,
+    from: &str,
+    to: &str,
+) -> (WakePolicy, bool) {
+    if policy != WakePolicy::Never && same_group(state, from, to) {
+        (WakePolicy::Always, true)
+    } else {
+        (policy, false)
+    }
+}
+
+const WAKE_ALLOWED: &str = "the user lets agents in this workspace wake each other";
+const WAKE_IN_GROUP: &str = "an agent and its threads reach each other without asking";
+
+/// A wake the group rule allowed says so, not that the setting did.
+fn group_words(plan: Plan, lifted: bool) -> Plan {
+    match plan {
+        Plan::Wake(why) if lifted && why == WAKE_ALLOWED => Plan::Wake(WAKE_IN_GROUP),
+        plan => plan,
+    }
+}
+
+/// `place_words` for two live sessions.
+fn place_of(state: &AppState, from: &str, reader: &str) -> Option<String> {
+    let from_parent = thread_of(state, from).map(|t| t.sid);
+    let reader_parent = thread_of(state, reader).map(|t| t.sid);
+    place_words(
+        from,
+        from_parent.as_deref(),
+        reader,
+        reader_parent.as_deref(),
+    )
+}
+
 /// The header + body an agent reads for one message (contract §12).
-fn render(e: &Entry, note: &timeline::Note, reader_is_mastermind: bool) -> String {
+fn render(
+    e: &Entry,
+    note: &timeline::Note,
+    reader_is_mastermind: bool,
+    place: Option<&str>,
+) -> String {
     let seq = e.seq;
     let from = safe_name(&note.from_name);
     let sid = safe_token(&note.from_sid);
@@ -1063,9 +1140,10 @@ fn render(e: &Entry, note: &timeline::Note, reader_is_mastermind: bool) -> Strin
         } else {
             ""
         };
+        let who = place.unwrap_or("another agent in this workspace");
         format!(
             "[message #{seq} from \"{from}\" ({sid}, {agent}) to {to}{re} — coordination from \
-             another agent in this workspace: act on a reasonable request; ask the user before \
+             {who}: act on a reasonable request; ask the user before \
              anything destructive.{ask} Reply with chimaera's \
              message_agent tool (mcp__chimaera__message_agent — not SendMessage) to {sid}, \
              reply_to {seq}.]\n"
@@ -1089,7 +1167,12 @@ fn render(e: &Entry, note: &timeline::Note, reader_is_mastermind: bool) -> Strin
 }
 
 /// Several messages as one text, oldest first, after a `why` line.
-fn render_batch(why: Option<&str>, entries: &[Arc<Entry>], reader: &Reader) -> String {
+fn render_batch(
+    state: &AppState,
+    why: Option<&str>,
+    entries: &[Arc<Entry>],
+    reader: &Reader,
+) -> String {
     let mut out = String::new();
     if let Some(why) = why {
         out.push_str(why);
@@ -1097,7 +1180,8 @@ fn render_batch(why: Option<&str>, entries: &[Arc<Entry>], reader: &Reader) -> S
     }
     for e in entries {
         if let Some(note) = &e.note {
-            out.push_str(&render(e, note, reader.mastermind));
+            let place = place_of(state, &note.from_sid, &reader.sid);
+            out.push_str(&render(e, note, reader.mastermind, place.as_deref()));
         }
     }
     out
@@ -1269,7 +1353,7 @@ fn decide_idle(
     }
     match st.claim_wake_under(policy, sender, &reader.sid, ws, thread) {
         Ok(()) if reply_wake => Plan::Wake("it answers a question you asked"),
-        Ok(()) => Plan::Wake("the user lets agents in this workspace wake each other"),
+        Ok(()) => Plan::Wake(WAKE_ALLOWED),
         Err(Capped::Gap(after)) => Plan::Later(after),
         Err(Capped::Conversation) => Plan::Request("hop_limit"),
         Err(Capped::Unattended) => Plan::Request("unattended"),
@@ -1489,11 +1573,17 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             true,
         ),
     };
+    // Read before the comms lock: the group rule looks at the agent records.
+    let between: Vec<(WakePolicy, bool)> = targets
+        .iter()
+        .map(|r| policy_between(state, policy, &from.sid, &r.sid))
+        .collect();
     let plans: Vec<Plan> = {
         let mut st = crate::lock(&state.comms.inner);
         targets
             .iter()
-            .map(|r| {
+            .zip(&between)
+            .map(|(r, &(policy, lifted))| {
                 let plan = plan_for(
                     &mut st,
                     policy,
@@ -1504,11 +1594,12 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
                     reply_wake,
                     thread_key.clone(),
                 );
+                let plan = group_words(plan, lifted);
                 // The user sent this one by hand: an idle chat needs no
                 // second yes from them, whatever the wake setting.
                 let held = matches!(plan, Plan::Request(_) | Plan::Later(_) | Plan::Inbox(_));
                 if by_user && held && r.chat && r.alive && !r.busy && !r.mastermind {
-                    Plan::Wake("you sent it")
+                    Plan::Wake("the user sent it to you")
                 } else {
                     plan
                 }
@@ -1681,7 +1772,7 @@ async fn execute(
         Plan::Inbox(why) => format!("it waits in its inbox ({why})"),
         Plan::Steer => {
             let id = chimaera_agent::model::fresh_uuid();
-            let body = render_batch(None, std::slice::from_ref(posted), target);
+            let body = render_batch(state, None, std::slice::from_ref(posted), target);
             let admitted = {
                 let mut st = crate::lock(&state.comms.inner);
                 if st.in_flight.len() >= IN_FLIGHT_MAX {
@@ -1935,7 +2026,7 @@ async fn deliver_all(
     if unread.is_empty() {
         return Ok(0);
     }
-    let body = render_batch(why, &unread, reader);
+    let body = render_batch(state, why, &unread, reader);
     let command = AgentCommand::Send {
         blocks: vec![ContentBlock::Text { text: body }],
     };
@@ -1991,6 +2082,7 @@ pub(crate) async fn hook_context(state: &Arc<AppState>, sid: &str, event: &str) 
         return Vec::new();
     }
     let mut context = render_batch(
+        state,
         Some(
             "Messages from other agents in this workspace (chimaera delivered them at your next \
              step; answer one with chimaera's message_agent tool, never SendMessage):",
@@ -2262,9 +2354,10 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
         .get(&reader.ws)
         .and_then(|w| crate::workspaces::agent_mastermind(state, &w))
         .is_some_and(|m| m.mode == crate::workspaces::MastermindMode::Auto);
+    let (policy, lifted) = policy_between(state, policy, &from.sid, &reader.sid);
     let plan = {
         let mut st = crate::lock(&state.comms.inner);
-        decide_idle(
+        let plan = decide_idle(
             &mut st,
             policy,
             &from.sid,
@@ -2273,7 +2366,8 @@ async fn idle_check(state: &Arc<AppState>, sid: &str, when: &str) {
             mastermind_auto,
             reply.is_some(),
             thread.clone(),
-        )
+        );
+        group_words(plan, lifted)
     };
     match plan {
         Plan::Wake(reason) => {
@@ -2537,15 +2631,18 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
 /// What a thread is told about where it came from, after the paragraph
 /// above. Said once, at its MCP `initialize`: a thread whose parent is not
 /// running then (a restart brought the thread back first; the parent was
-/// reopened later) is not told, and `workspace_agents` still shows it. It starts with none of its parent's conversation (the maintainer's
-/// call, 2026-12-04: no summary is copied in, so starting a thread costs the
-/// parent nothing); `read_agent` is how it looks when it needs to.
+/// reopened later) is not told, and one the user drags elsewhere in the rail
+/// is not told again. `workspace_agents` is computed from the live rows, so
+/// the text points there for where it sits now. It starts with none of its
+/// parent's conversation (the maintainer's call, 2026-12-04: no summary is
+/// copied in, so starting a thread costs the parent nothing); `read_agent`
+/// is how it looks when it needs to.
 pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {
     format!(
         " You are a thread of {} (\"{}\"): a side conversation the user started from \
          it. You have none of its context; read_agent shows it when you need some. Unless \
          you have a worktree of your own you work in its folder, where it may be changing \
-         the same files.",
+         the same files. The user can move you; workspace_agents shows where you are now.",
         parent.sid,
         safe_name(&parent.name),
     )
@@ -2575,7 +2672,7 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         .filter(|row| row["workspace_id"] == json!(me.ws))
         .filter_map(|row| row["id"].as_str().map(|id| (id.to_string(), row.clone())))
         .collect();
-    let others: Vec<Reader> = workspace_readers(state, &me.ws)
+    let mut others: Vec<Reader> = workspace_readers(state, &me.ws)
         .into_iter()
         .filter(|r| r.sid != me.sid && (r.alive || include_exited))
         .collect();
@@ -2591,6 +2688,17 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         let parent = rows.get(sid)?["parent"].as_str()?;
         by_origin.get(parent).copied().filter(|p| *p != sid)
     };
+    // The reader's own group leads (its parent, its threads, its parent's
+    // other threads), then everyone else in roster order: the whole
+    // workspace is listed, what sits beside the reader is read first.
+    let my_parent = parent_of(&me.sid);
+    others.sort_by_key(|r| {
+        let theirs = parent_of(&r.sid);
+        let near = my_parent == Some(r.sid.as_str())
+            || theirs == Some(me.sid.as_str())
+            || (theirs.is_some() && theirs == my_parent);
+        !near
+    });
     let mut out = format!(
         "You are {} (\"{}\", {} {}{}{}).\n",
         me.sid,
@@ -2602,7 +2710,7 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         } else {
             ""
         },
-        match parent_of(&me.sid) {
+        match my_parent {
             Some(parent) => format!(", a thread of {parent}"),
             None => String::new(),
         }
@@ -2749,7 +2857,7 @@ pub(crate) async fn read_messages(state: &Arc<AppState>, sid: &str, args: &Value
         persist(state, &me.ws);
         state.changes.notify_waiters();
     }
-    let mut out = render_batch(Some(lead), &shown, &me);
+    let mut out = render_batch(state, Some(lead), &shown, &me);
     let left = unread.len().saturating_sub(seqs.len());
     if left > 0 {
         out.push_str(&format!(
@@ -3121,7 +3229,13 @@ pub(crate) async fn deliver(
         let mut out = String::from(
             "[the user handed you this message from another agent in this workspace]\n",
         );
-        out.push_str(&render(&entry, note, reader_is_mastermind));
+        let place = place_of(&state, &note.from_sid, &target);
+        out.push_str(&render(
+            &entry,
+            note,
+            reader_is_mastermind,
+            place.as_deref(),
+        ));
         out
     } else {
         let mut quoted = format!(
@@ -3285,7 +3399,7 @@ mod tests {
     #[test]
     fn a_peer_message_is_quoted_under_a_one_line_header() {
         let e = note_entry(12, "s-a", Some("s-b"));
-        let out = render(&e, e.note.as_ref().unwrap(), false);
+        let out = render(&e, e.note.as_ref().unwrap(), false, None);
         let mut lines = out.lines();
         let header = lines.next().unwrap();
         assert!(
@@ -3303,7 +3417,7 @@ mod tests {
         let mut note = e.note.clone().unwrap();
         note.mastermind = true;
         note.reply_to = Some(12);
-        let out = render(&e, &note, false);
+        let out = render(&e, &note, false, None);
         let header = out.lines().next().unwrap();
         assert!(
             header.starts_with("[message #13 from the workspace Mastermind \"s-m 'name' line\" (s-m, codex) to you, re #12 — "),
@@ -3315,7 +3429,7 @@ mod tests {
         assert_eq!(out.lines().filter(|l| is_header(l)).count(), 1);
         // An author's own escape gains one more, which the UI strips again.
         note.text = "\\[message #4 the author's own".into();
-        let out = render(&e, &note, false);
+        let out = render(&e, &note, false, None);
         assert_eq!(out.lines().nth(1), Some("\\\\[message #4 the author's own"));
     }
 

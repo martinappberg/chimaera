@@ -18,8 +18,10 @@
   } from "./threadOptions";
 
   /**
-   * An agent's suggestion to hand a side task to a thread, where it made it
-   * in the transcript. Offered: a quiet label, the title, the reason, the
+   * An agent's suggestion to hand a task on, where it made it in the
+   * transcript: to a thread under this chat, or (bigger work that stands
+   * apart) to a session of its own. The agent proposes which; Options lets
+   * the user start it the other way. Offered: a quiet label, the title, the reason, the
    * first message behind a disclosure, and one action row (Options, "Do it
    * here", "Start thread"). Then one of: a "Started" line that opens the
    * thread, a "Doing it here" line, or (dismissed) a single muted line. Every
@@ -46,7 +48,7 @@
     const agent = pickThreadAgent(block.agent, chatAgent, agents);
     // The suggested model belongs to the suggested agent only.
     const model = agent === block.agent ? pickThreadModel(block.model, agents.find((a) => a.id === agent)) : null;
-    return { agent, model, worktree: false };
+    return { agent, model, worktree: false, own: block.standalone };
   });
   let picked = $state<ThreadChoice | null>(null);
   const choice = $derived(picked ?? suggested);
@@ -57,9 +59,12 @@
     if (choice.agent !== chatAgent) parts.push(agent?.name ?? choice.agent);
     if (choice.model !== null) parts.push(threadModelLabel(choice.model, agent, chatAgent));
     if (choice.worktree) parts.push("worktree");
+    if ((choice.own === true) !== block.standalone) parts.unshift(choice.own === true ? "session" : "thread");
     return parts.join(" · ");
   });
 
+  /** What the agent proposed, in the card's quiet label. */
+  const what = $derived(block.standalone ? "session" : "thread");
   const offered = $derived(block.started === null && block.closed === null);
   const canAct = $derived(onStart !== undefined);
 
@@ -81,7 +86,8 @@
     if (starting || onStart === undefined) return;
     starting = true;
     optionsOpen = false;
-    onStart(threadStart(choice, chatAgent, block.prompt, block.id));
+    const first = threadStart(choice, chatAgent, block.prompt, block.id);
+    onStart(block.title === "" ? first : { ...first, title: block.title });
   }
 
   async function act(run: (() => Promise<void> | void) | undefined): Promise<void> {
@@ -106,23 +112,23 @@
 {#if block.closed === "dismissed"}
   <p class="thread-line dismissed" data-block-index={sourceIndex} data-block-uid={block.uid}>
     <ThreadGlyph size={12} />
-    <span class="line-text">Suggested thread dismissed{#if block.title !== ""}{" · "}{block.title}{/if}</span>
+    <span class="line-text">Suggested {what} dismissed{#if block.title !== ""}{" · "}{block.title}{/if}</span>
   </p>
 {:else}
   <section
     class="thread-card"
-    aria-label="Suggested thread"
+    aria-label="Suggested {what}"
     data-block-index={sourceIndex}
     data-block-uid={block.uid}
   >
     <div class="head">
       <ThreadGlyph size={12} />
-      <span class="lbl">Suggested thread</span>
+      <span class="lbl">Suggested {what}</span>
       {#if offered && canAct && onDismiss}
         <button
           type="button"
           class="dismiss"
-          aria-label="Dismiss suggested thread"
+          aria-label="Dismiss suggested {what}"
           title="Dismiss"
           disabled={busy || starting}
           onclick={() => act(onDismiss)}
@@ -185,12 +191,12 @@
           <button type="button" class="opt quiet" disabled={busy || starting} onclick={() => act(onHere)}>Do it here</button>
         {/if}
         <button type="button" class="opt primary" disabled={busy || starting} onclick={start}>
-          Start thread
+          {choice.own === true ? "Start session" : "Start thread"}
         </button>
       </div>
     {:else if block.started !== null}
       {#if onOpenThread && !threadGone}
-        <button type="button" class="state link" title="Open the thread" onclick={openThread}>Started</button>
+        <button type="button" class="state link" title="Open it" onclick={openThread}>Started</button>
       {:else}
         <p class="state">Started</p>
       {/if}

@@ -1778,6 +1778,21 @@ fn chat_events_fixture() {
             ),
         ),
         (
+            "thread_suggestion_standalone",
+            "an agent proposes work as a session of its own, not a thread under it",
+            AgentEvent::thread_suggestion(
+                "ts-3",
+                "Benchmark the new aligner",
+                "Benchmark the aligner on data/reads and write up the timings.",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .standalone(),
+        ),
+        (
             "thread_suggestion_started",
             "the user started that thread: the same id again, carrying only the new thread's origin",
             AgentEvent::thread_suggestion("ts-1", "", "", None, None, None, Some("s-thread0"), None),

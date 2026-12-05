@@ -266,7 +266,7 @@ const DEFS = {
     title: "Agents may wake each other",
     category: "Agents",
     description:
-      "Whether another agent's message may start a turn in an idle agent — a turn billed to your account. Ask me asks every time, in the agent's chat and in Needs you; a reply to a question it asked still wakes it. Within limits wakes it on its own, up to 20 wakes in a workspace since you last stepped in (a prompt in one of its chats or Claude terminals, a Wake, a hand-over) and 4 rounds of one back-and-forth; past those you're asked once. Always wakes it every time, with no limits. Never keeps messages in its inbox until it looks or you hand them over. Terminal agents are never woken.",
+      "Whether another agent's message may start a turn in an idle agent — a turn billed to your account. Ask me asks every time, in the agent's chat and in Needs you; a reply to a question it asked still wakes it. Within limits wakes it on its own, up to 20 wakes in a workspace since you last stepped in (a prompt in one of its chats or Claude terminals, a Wake, a hand-over) and 4 rounds of one back-and-forth; past those you're asked once. Always wakes it every time, with no limits. Never keeps messages in its inbox until it looks or you hand them over. An agent and its threads wake each other without asking, unless this is Never. Terminal agents are never woken.",
     type: "enum",
     default: "ask",
     options: [

@@ -231,12 +231,17 @@
         "web-ui/src/lib/workspace/threads.ts",
         "web-ui/src/lib/workspace/threads.svelte.ts",
         "crates/chimaera-server/src/agent_state.rs",
+        "web-ui/src/lib/chat/ThreadSuggestionCard.svelte",
+        "web-ui/src/lib/chat/NewThreadPopover.svelte",
+        "web-ui/src/lib/chat/ThreadOptions.svelte",
+        "web-ui/src/lib/chat/threadOptions.ts",
         "web-ui/src/lib/shared/SessionGlyph.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md",
-        "web-ui/src/lib/shared/AGENTS.md"
+        "web-ui/src/lib/shared/AGENTS.md",
+        "web-ui/src/lib/chat/AGENTS.md"
       ],
       "rules": [
         ".claude/rules/daemon.md",

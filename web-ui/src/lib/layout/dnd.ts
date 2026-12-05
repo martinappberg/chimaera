@@ -218,6 +218,11 @@ export interface LayoutCtrl {
       suggestion?: string;
       /** Give it a worktree of its own instead of the parent's folder. */
       worktree?: boolean;
+      /** Its name until it titles itself. */
+      title?: string;
+      /** A session of its own beside `sessionId`, not a thread under it
+       *  (a suggestion the user starts that way). */
+      own?: boolean;
     },
   ): void;
   /**

@@ -907,6 +907,11 @@ pub enum AgentEvent {
         /// user asked the agent to do it in this conversation).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         closed: Option<String>,
+        /// The agent proposes it as a session of its own (a row beside this
+        /// one) instead of a thread under it: work that stands apart. The
+        /// user may start it either way. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standalone: bool,
     },
 }
 
@@ -938,7 +943,16 @@ impl AgentEvent {
             model: model.map(|m| truncate_label(m, AGENT_MESSAGE_NAME_MAX)),
             started: started.map(|s| truncate_label(s, THREAD_SUGGESTION_ID_MAX)),
             closed: closed.map(|s| truncate_label(s, THREAD_SUGGESTION_ID_MAX)),
+            standalone: false,
         }
+    }
+
+    /// A [`AgentEvent::ThreadSuggestion`] proposed as a session of its own.
+    pub fn standalone(mut self) -> Self {
+        if let AgentEvent::ThreadSuggestion { standalone, .. } = &mut self {
+            *standalone = true;
+        }
+        self
     }
 
     /// An [`AgentEvent::AgentMessage`] with its strings capped at

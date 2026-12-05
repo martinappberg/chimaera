@@ -543,6 +543,94 @@ async fn tool_names(state: &Arc<AppState>, sid: &str) -> Vec<String> {
         .collect()
 }
 
+/// An agent and its threads are one piece of work: under the default "Ask
+/// me" a message between them wakes an idle chat with no question and no
+/// cap, and its header says where the sender sits. An agent outside the
+/// group is still asked about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_and_its_threads_wake_each_other_without_asking() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-suggest").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-suggest-bin")),
+        Some("9.9.9-fake"),
+    );
+    let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let p = parent["id"].as_str().unwrap().to_string();
+    let (_, one) = start_chat(&state, &ws, serde_json::json!({"parent": p})).await;
+    let t1 = one["id"].as_str().unwrap().to_string();
+    let (_, two) = start_chat(&state, &ws, serde_json::json!({"parent": p})).await;
+    let t2 = two["id"].as_str().unwrap().to_string();
+    let (_, other) = start_chat(&state, &ws, serde_json::json!({})).await;
+    let o = other["id"].as_str().unwrap().to_string();
+    let requests = |state: Arc<AppState>, ws: String| async move {
+        let (_, body) = request(
+            &state,
+            Method::GET,
+            &format!("/api/v1/workspaces/{ws}/comms"),
+            None,
+        )
+        .await;
+        body["wake_requests"].as_array().unwrap().len()
+    };
+
+    // Thread to parent, parent to thread, thread to thread: each wakes.
+    for (from, to, text, place) in [
+        (&t1, &p, "job 7 ran out of memory", "from your thread"),
+        (
+            &p,
+            &t1,
+            "rerun it with 16G",
+            "from the agent you are a thread of",
+        ),
+        (
+            &t1,
+            &t2,
+            "use my partition notes",
+            "from another thread of the agent",
+        ),
+    ] {
+        let out = tool(
+            &state,
+            from,
+            "message_agent",
+            serde_json::json!({"to": to, "text": text}),
+        )
+        .await;
+        assert_ne!(out["isError"], true, "{out}");
+        let got = journal_lines(&state, to, text, 1).await;
+        let line = got[0].to_string();
+        assert!(line.contains(place), "{place}: {line}");
+        assert!(line.contains("reach each other without asking"), "{line}");
+    }
+    // More than a conversation's four rounds, well inside the same minute.
+    for n in 0..5 {
+        let text = format!("round {n} of the same thread");
+        let out = tool(
+            &state,
+            &t1,
+            "message_agent",
+            serde_json::json!({"to": p, "text": text}),
+        )
+        .await;
+        assert_ne!(out["isError"], true, "{out}");
+    }
+    assert_eq!(requests(state.clone(), ws.clone()).await, 0);
+
+    // Outside the group the wake setting still decides.
+    let out = tool(
+        &state,
+        &t2,
+        "message_agent",
+        serde_json::json!({"to": o, "text": "a word from another task"}),
+    )
+    .await;
+    assert!(out.to_string().contains("the user was asked"), "{out}");
+    assert_eq!(requests(state.clone(), ws.clone()).await, 1);
+}
+
 /// An agent suggests a thread, the user starts it: the card is journaled,
 /// the thread gets the prompt as its first message, the card is marked with
 /// the thread, and a reply of the thread goes back to the parent on a click.
@@ -670,6 +758,43 @@ async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    // Bigger work the agent proposes as a session of its own: the card says
+    // so, and started that way it is a row beside the chat, not under it,
+    // with the card marked all the same.
+    let out = tool(
+        &state,
+        &p,
+        "suggest_thread",
+        serde_json::json!({"title": "Benchmark the aligner", "prompt": "Time it on data/reads.",
+            "as": "session"}),
+    )
+    .await;
+    assert_ne!(out["isError"], true, "{out}");
+    let own = journal_lines(&state, &p, "Benchmark the aligner", 1).await;
+    assert_eq!(own[0]["ev"]["standalone"], true, "{}", own[0]);
+    assert!(card.get("standalone").is_none(), "a thread says nothing");
+    let own_id = own[0]["ev"]["id"].as_str().unwrap().to_string();
+    let out = tool(
+        &state,
+        &p,
+        "suggest_thread",
+        serde_json::json!({"title": "t", "prompt": "x", "as": "window"}),
+    )
+    .await;
+    assert_eq!(out["isError"], true, "{out}");
+    let (status, session) = start_chat(
+        &state,
+        &ws,
+        serde_json::json!({"prompt": "Time it on data/reads.", "suggestion": own_id,
+            "suggested_by": p}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let s_id = session["id"].as_str().unwrap().to_string();
+    assert!(session["parent"].is_null(), "{session}");
+    let marked = journal_lines(&state, &p, &format!("\"started\":\"{s_id}\""), 1).await;
+    assert_eq!(marked[0]["ev"]["id"], own_id.as_str());
 
     // Switched off: no tool, no note to the thread, nothing new nested,
     // nothing sent up. What is nested keeps its record.
