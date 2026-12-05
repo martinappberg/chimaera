@@ -484,20 +484,27 @@ impl RemoteChild {
     }
 }
 
+/// The relay connection to `host` for a long-lived stream, dialing (and
+/// asking the user to sign in) when there is none. A failed dial reads as
+/// what ssh would have said.
+async fn relay_for(host: &str) -> anyhow::Result<Arc<Conn>> {
+    match relay_conn(host, &route_of(host), false).await {
+        Ok(conn) => Ok(conn),
+        Err(DialError::Ssh(stderr)) => bail!(
+            "{}",
+            fatal_ssh_failure(host, &stderr)
+                .unwrap_or_else(|| format!("could not reach {host}: {}", last_line(&stderr)))
+        ),
+        Err(DialError::Other(e)) => Err(e),
+    }
+}
+
 /// Start `command` on `host` and keep it attached to this process. `tty`
 /// asks ssh for a terminal (`-tt`), whose hangup is what ends the command
 /// when ssh goes; the relay hangs the command's process group up itself.
 pub(crate) async fn spawn(host: &str, command: &str, tty: bool) -> anyhow::Result<RemoteChild> {
     if transport_kind(host) == TransportKind::Relay {
-        let conn = match relay_conn(host, &route_of(host), false).await {
-            Ok(conn) => conn,
-            Err(DialError::Ssh(stderr)) => bail!(
-                "{}",
-                fatal_ssh_failure(host, &stderr)
-                    .unwrap_or_else(|| format!("could not reach {host}: {}", last_line(&stderr)))
-            ),
-            Err(DialError::Other(e)) => return Err(e),
-        };
+        let conn = relay_for(host).await?;
         let child = conn
             .client
             .spawn(command)
@@ -896,6 +903,54 @@ impl Owned {
             Owned {}
         }
     }
+}
+
+// --- Terminals ------------------------------------------------------------------
+
+/// `TERM` for a terminal over the relay: what the local daemon's terminals
+/// set, and what the window's terminal emulates.
+const TERMINAL_TERM: &str = "xterm-256color";
+
+/// Whether `host`'s relay connection carries terminals (both ends speak a
+/// protocol with the `pty` stream). Raises the connection when there is
+/// none, which may ask the user to sign in: once, and then every terminal
+/// rides it. `false` means the host's chimaera predates terminals; the
+/// caller falls back to an ssh login of the terminal's own.
+pub async fn relay_has_terminals(host: &str) -> anyhow::Result<bool> {
+    Ok(relay_for(host).await?.client.has_terminals())
+}
+
+/// The remote login shell on a terminal of `size`, a stream on `host`'s
+/// relay connection, for [`crate::terminal_bridge::serve`]. The connection
+/// stays up while the terminal is open; dropping the terminal's `hold`
+/// hangs the shell up.
+pub async fn terminal(
+    host: &str,
+    size: crate::terminal_bridge::Size,
+) -> anyhow::Result<crate::terminal_bridge::RemotePty> {
+    let conn = relay_for(host).await?;
+    let mut child = match conn.client.pty(size.cols, size.rows, TERMINAL_TERM).await {
+        Ok(child) => child,
+        Err(StreamError::Lost(why)) => bail!("{}", last_line(&conn.lost(&why))),
+        Err(e) => bail!("the relay on {host} refused the terminal: {e}"),
+    };
+    let output = child
+        .output
+        .take()
+        .ok_or_else(|| anyhow!("the terminal has no output"))?;
+    let input = child.input();
+    let ended = child.ended();
+    Ok(crate::terminal_bridge::RemotePty {
+        output: Box::new(output),
+        input: Box::new(input),
+        ended: Box::pin(async move {
+            // A shell ended by a signal reads as a shell does: 128 + signal.
+            ended
+                .await
+                .map(|close| close.code.unwrap_or(128 + close.signal.unwrap_or(127)))
+        }),
+        hold: Box::new((child, conn)),
+    })
 }
 
 /// Why a relay connection could not be raised.
@@ -2029,6 +2084,60 @@ mod tests {
             .unwrap();
         assert_eq!(out.trim(), "started");
         assert_eq!(child.wait().await.unwrap().code(), Some(4));
+    }
+
+    /// The whole local path of a login-node terminal: the app's endpoint,
+    /// a bridge, and the relay's terminal stream, with the bridge's side
+    /// driven by hand (its console is the only part left out).
+    #[tokio::test]
+    async fn a_terminal_rides_the_relay_connection_through_the_bridge() {
+        use crate::terminal_bridge::{self, Size};
+        relay_on();
+        let host = "terminal-host";
+        assert!(relay_has_terminals(host).await.unwrap());
+        let dir = chimaera_core::test_support::temp_path("chimaera-transport-terminal");
+        let ticket =
+            terminal_bridge::serve_in(&dir, Duration::from_secs(30), move |size| async move {
+                terminal(host, size).await.map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap();
+        let token = terminal_bridge::take_ticket(&dir, &ticket.name).unwrap();
+        let (events, received) = std::sync::mpsc::sync_channel(16);
+        let shown = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let run = tokio::task::spawn_blocking({
+            let shown = Arc::clone(&shown);
+            move || {
+                let sock = std::net::TcpStream::connect(("127.0.0.1", ticket.port)).unwrap();
+                let size = Size { cols: 90, rows: 30 };
+                terminal_bridge::pump(sock, &token, size, received, &mut |bytes| {
+                    lock(&shown).extend_from_slice(bytes);
+                    Ok(())
+                })
+            }
+        });
+        let text = |shown: &Mutex<Vec<u8>>| String::from_utf8_lossy(&lock(shown)).into_owned();
+        if cfg!(windows) {
+            // A relay on Windows has no terminals: the window says so and
+            // the bridge fails, on the connection that is still fine.
+            assert_eq!(run.await.unwrap(), Ok(terminal_bridge::FAILED));
+            assert!(text(&shown).contains("no terminals"), "{}", text(&shown));
+            assert!(existing(host, &Route::Alias).is_some());
+            return;
+        }
+        events
+            .send(terminal_bridge::Input::Data(
+                b"stty size; echo m$((6*7))m; exit 5\n".to_vec(),
+            ))
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("the terminal did not end")
+            .unwrap();
+        assert_eq!(ended, Ok(5), "{}", text(&shown));
+        let shown = text(&shown);
+        assert!(shown.contains("m42m"), "{shown}");
+        assert!(shown.contains("30 90"), "{shown}");
     }
 
     #[tokio::test]

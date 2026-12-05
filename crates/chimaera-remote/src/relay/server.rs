@@ -18,8 +18,8 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use super::frame::{agree, Close, Hello, Kind, Open};
-use super::mux::{Event, Mux, Role, Stream, CLOSED};
+use super::frame::{agree, Close, Hello, Kind, Open, PTY_VERSION};
+use super::mux::{Event, Mux, Role, Stream, CLOSED, UNSUPPORTED};
 use super::{bridge, drain, handshake, pump};
 
 /// How long an outgoing connection may take (ssh's `ConnectTimeout`, which
@@ -30,7 +30,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// stream is closed anyway. A background process that inherited them (an
 /// agent started by a login profile) would otherwise hold the stream until
 /// the client's deadline, though the command itself is long done.
-const EXIT_DRAIN: Duration = Duration::from_secs(2);
+pub(crate) const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 /// After the connection ends, how long the copies it cut off get to remove
 /// their staged files before the relay exits anyway. (No such bound in this
@@ -225,11 +225,11 @@ impl Targets {
     }
 }
 
-/// The process trees of running execs, so all of them can be hung up when
-/// the connection ends, before the handler tasks get to run.
-type Trees = Arc<Mutex<HashMap<u64, Arc<ProcessTree>>>>;
+/// The process trees of running execs and terminals, so all of them can be
+/// hung up when the connection ends, before the handler tasks get to run.
+pub(crate) type Trees = Arc<Mutex<HashMap<u64, Arc<ProcessTree>>>>;
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -256,7 +256,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let theirs = handshake(&mut reader, &mut writer, &ours).await?;
-    agree(&ours, &theirs)?;
+    let version = agree(&ours, &theirs)?;
     let (mux, mut opened) = Mux::start(Role::Relay, reader, writer, &ours, &theirs);
     let trees: Trees = Arc::default();
     let targets = Arc::new(targets);
@@ -278,6 +278,18 @@ where
                     }
                     Open::Put { path } => {
                         puts.spawn(put(stream, path));
+                    }
+                    // Answered as a relay of the agreed version would: one
+                    // that predates terminals does not know the kind.
+                    Open::Pty { .. } if version < PTY_VERSION => stream.tx().reset(UNSUPPORTED),
+                    Open::Pty { cols, rows, term } => {
+                        tokio::spawn(super::pty::serve(
+                            stream,
+                            super::frame::Resize { cols, rows },
+                            term,
+                            Arc::clone(&trees),
+                            next_tree,
+                        ));
                     }
                 }
             }
@@ -332,7 +344,7 @@ fn shell(command: &str) -> Command {
     }
 }
 
-fn close_of(status: std::io::Result<std::process::ExitStatus>) -> Close {
+pub(crate) fn close_of(status: std::io::Result<std::process::ExitStatus>) -> Close {
     let Ok(status) = status else {
         return Close {
             code: Some(255),
