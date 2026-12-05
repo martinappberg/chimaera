@@ -56,6 +56,10 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   enumerating `state.chat` alongside the PTY roster — `plan_restore`, `resolve_resume`, `respawn`,
   `retire_to_recents`), `chat.rs::resurrect_chat` (the chat spawn recipe), `lifecycle.rs`
   (`Handoff::consume`/`rebind`), `state.rs` (the `restored` watch gate).
+- **Threads survive it.** An agent entry carries its lineage (`LedgerAgent.lineage`: the
+  conversation's `origin` and its `parent`), so a restart brings a thread back under the same
+  agent in the rail ([agents.md](agents.md#threads--conversations-under-an-agent)). Additive: an
+  older ledger has none, and those sessions come back as rows of their own.
 - **Key behaviors.** The ledger stores **no argv** — resurrection rebuilds commands through the normal
   spawn path so hook URLs / shims / themes match the *new* daemon. **Session ids are preserved**, so
   persisted layout tabs and open windows rebind without id migration. Linked-terminal edges
