@@ -306,7 +306,6 @@
     fontChord,
     isMac,
     isReloadWindowKey,
-    isWindows,
     matchChord,
     menuChord,
     REFERENCE_CHORD,
@@ -430,6 +429,8 @@
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
+  import type WindowTitleBar from "./lib/layout/WindowTitleBar.svelte";
+  import { titleBarPanes, titleBarRole, windowsShell } from "./lib/layout/windowChrome";
 
   /** macOS workbench windows put the native controls over the webview instead
    *  of spending a separate row on the repeated window title. */
@@ -503,6 +504,18 @@
         JobNoticesView = m.default;
       },
       (err: unknown) => console.error("job window notices failed to load", err),
+    );
+  }
+  /** The Windows title bar's controls and app menu — their own chunk,
+   *  loaded only in the Windows app (the row's room is reserved by CSS from
+   *  the first paint, so the late mount moves nothing). */
+  let TitleBarView = $state<typeof WindowTitleBar | null>(null);
+  if (windowsShell) {
+    import("./lib/layout/WindowTitleBar.svelte").then(
+      (m) => {
+        TitleBarView = m.default;
+      },
+      (err: unknown) => console.error("title bar failed to load", err),
     );
   }
   /** A cluster workspace window's cluster page (its own chunk), shown over
@@ -957,6 +970,14 @@
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
   );
   const mmCornerPaneId = $derived(zoomedPane?.id ?? topRightPane(layout.root).id);
+  /** The Windows title bar row: the top panes whose tab strips are in it
+   *  (none while the focus strip is the row, or the Mastermind panel holds
+   *  the corner under the window buttons, which then reserves its top). */
+  const titleBarSet = $derived.by(() => {
+    if (!windowsShell || !layoutReady || activeWsId === null || layout.focusMode) return null;
+    const panes = titleBarPanes(zoomedPane ?? layout.root);
+    return mastermindOn && mastermindPanel.open ? { top: panes.top, corner: "" } : panes;
+  });
   let bodyWidth = $state(0);
   // The agent setup dialog opens rarely (a missing or signed-out CLI), so it
   // loads with its first request instead of riding the always-loaded entry.
@@ -2689,7 +2710,7 @@
     // The menu's accelerators on Windows, where WebView2 keeps them from the
     // menu. A page action on the same chord wins (it is the user's binding);
     // a focused terminal keeps Ctrl+W/Ctrl+T (menuChord).
-    if (hit === null && isNativeShell() && isWindows) {
+    if (hit === null && windowsShell) {
       const target = e.target;
       const menu = menuChord(e, target instanceof HTMLElement && target.classList.contains("xterm-helper-textarea"));
       if (menu !== null) {
@@ -4012,6 +4033,9 @@
   // --- layout controller (invoked by the pane tree) -------------------------
 
   const ctrl: LayoutCtrl = {
+    titleBarRole(paneId) {
+      return titleBarRole(titleBarSet, paneId);
+    },
     paneTargets() {
       return panesOf(layout.root).map((p) => ({ id: p.id, number: p.number! })).sort((a, b) => a.number - b.number);
     },
@@ -4488,8 +4512,8 @@
   {/key}
 {/if}
 
-<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay}>
-  {#if nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)}
+<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay} class:windows-title-bar={windowsShell}>
+  {#if (nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)) || (windowsShell && activeWsId === null)}
     <!-- Overlay chrome keeps the native traffic lights but needs an explicit
          drag target. It is control-height over the rail/home's reserved blank
          corner. Focus mode uses the context strip's own full-height drag
@@ -4497,10 +4521,13 @@
          windows never render either target. -->
     <div
       class="native-drag-region"
-      style:right={activeWsId !== null
-        ? `calc(100% - ${railWidth}px)`
-        : "48px"}
+      style:right={windowsShell
+        ? undefined
+        : activeWsId !== null
+          ? `calc(100% - ${railWidth}px)`
+          : "48px"}
       data-tauri-drag-region
+      data-title-drag
       aria-hidden="true"
     ></div>
   {/if}
@@ -4599,7 +4626,7 @@
       </div>
     {/if}
   {:else}
-  <div class="body" bind:clientWidth={bodyWidth}>
+  <div class="body" class:title-row={titleBarSet !== null} bind:clientWidth={bodyWidth}>
     <aside
       class="rail"
       class:collapsed={layout.focusMode}
@@ -4608,7 +4635,7 @@
       style:--rail-w={layout.focusMode ? undefined : `${railWidth}px`}
       bind:this={railEl}
     >
-      <div class="workspace">
+      <div class="workspace" data-title-drag={windowsShell ? "" : undefined}>
         <button
           class="ws-btn"
           class:placeholder={workspace === null && activeWsId === null}
@@ -5525,7 +5552,11 @@
          says where you are. Hidden whenever the rail is visible. -->
     <!-- Deep native drag regions include the strip's padding and flex gaps;
          Tauri excludes interactive descendants, so its buttons still work. -->
-    <footer class="strip" data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}>
+    <footer
+      class="strip"
+      data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}
+      data-title-drag={windowsShell ? "" : undefined}
+    >
       {#if !detachedWindow}
         <!-- Sidebar reveal is the MAIN window's affordance. A detached solo
              window offers no rail at all — it is just its pane; the way back
@@ -5608,7 +5639,7 @@
           {/each}
         </div>
       {/if}
-      {#if nativeTitlebarOverlay}
+      {#if nativeTitlebarOverlay || windowsShell}
         <!-- Native focus mode promotes this strip to the titlebar. Keep a
              generous, control-height empty target so dragging never competes
              with the workspace/session buttons. -->
@@ -5643,6 +5674,17 @@
       {/if}
     </footer>
   {/if}
+  {/if}
+  {#if TitleBarView !== null}
+    <!-- Windows: the page draws the title bar (lib/layout/windowChrome.ts).
+         The window's first row reserves the mark's and the buttons' room
+         and makes its free space the drag area. Last in the shell: WebView2
+         resolves overlapping drag and no-drag regions in document order, not
+         by z-order, so the controls must come after the row they sit on. -->
+    <TitleBarView
+      onPageAction={runMenuAction}
+      terminalFocused={() => document.activeElement?.classList.contains("xterm-helper-textarea") === true}
+    />
   {/if}
 </div>
 
@@ -7337,6 +7379,59 @@
 
   .native-titlebar-overlay .strip .chips {
     flex: 0 1 auto;
+  }
+
+  /* Windows draws its title bar in the page (lib/layout/windowChrome.ts):
+     the window's first row is the title bar. Its left end is the app-menu
+     mark and its right end the window buttons (WindowTitleBar.svelte, fixed
+     over the row), so the row leaves their room; its free space drags the
+     window (data-title-drag, app.css). With the rail shown the row is the
+     rail's workspace header beside the top panes' tab strips, flush with the
+     window's top edge; in focus mode and detached windows the strip is
+     promoted to it, as on macOS. */
+  .windows-title-bar .rail {
+    padding-top: 0;
+  }
+
+  .windows-title-bar .workspace {
+    height: var(--title-bar-height);
+    padding: 0 8px 0 var(--title-menu-width);
+    margin-bottom: 10px;
+  }
+
+  .windows-title-bar .body.title-row .stage {
+    padding-top: 0;
+  }
+
+  /* The Mastermind panel holds the corner under the buttons: it starts below
+     them, and the band above it drags like the rest of the row. */
+  .windows-title-bar .body.title-row :global(.mmpanel) {
+    padding-top: var(--title-bar-height);
+    -webkit-app-region: drag;
+  }
+
+  .windows-title-bar .body.title-row :global(.mmpanel > *) {
+    -webkit-app-region: no-drag;
+  }
+
+  .windows-title-bar .strip {
+    order: -1;
+    position: relative;
+    height: var(--title-bar-height);
+    padding: 0 calc(var(--title-controls-width) + 8px) 0 calc(var(--title-menu-width) + 2px);
+    gap: 10px;
+    border-top: none;
+    border-bottom: 1px solid var(--edge);
+  }
+
+  .windows-title-bar .strip .chips {
+    flex: 0 1 auto;
+  }
+
+  .windows-title-bar .native-drag-region {
+    left: var(--title-menu-width);
+    right: var(--title-controls-width);
+    height: var(--title-bar-height);
   }
 
   .strip-drag {

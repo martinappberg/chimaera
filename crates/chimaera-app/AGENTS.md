@@ -35,6 +35,7 @@ One line each; the full ownership per file is in the
 | `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
+| `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
 | `shell/native_view.rs` + `shell/native_view/mac.rs` | Pane views as shell-owned `WKWebView`s (macOS), and the agent browser's app engine (`native_view_drive`). |
@@ -45,7 +46,7 @@ One line each; the full ownership per file is in the
 | `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
-| `menu.rs` · `tray.rs` | The menu bar (on Windows the page runs its chords, since WebView2 keeps them from the menu); the tray status item. |
+| `menu.rs` · `tray.rs` | The menu bar (none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
 
 ## Invariants / gotchas
 

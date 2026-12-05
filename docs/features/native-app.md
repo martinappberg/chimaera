@@ -9,7 +9,7 @@ it talks to is a separate, longer-lived process (see
 
 **Where it lives:** `crates/chimaera-app/src/` — its own **standalone cargo workspace** (Tauri is
 kept out of the daemon workspace so musl/HPC builds stay lean). `main.rs` (three-role argv
-dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved}.rs`, `daemon.rs`, `windows.rs`,
+dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved,title_bar}.rs`, `daemon.rs`, `windows.rs`,
 `update.rs`, `askpass.rs`, `appearance.rs`, `menu.rs`. UI bridge `web-ui/src/lib/net/native.ts`; toast
 `web-ui/src/lib/workspace/{UpdateToast.svelte,update.svelte.ts}`. Rules:
 [rules/native-app.md](../../.claude/rules/native-app.md); map:
@@ -328,7 +328,8 @@ app-build` (never the root `cargo`).
   Close View ⌘W · Close Window; +Settings…/Quit on Windows/Linux, which have no app submenu),
   **Edit**, **View** (Reload Window ⌘R — F5 on Windows/Linux · Toggle Full Screen), **Window** (Minimize · Zoom · on macOS Bring All to Front, and —
   registered as the app's Windows menu — AppKit's live list of every window by title, so any one,
-  minimized or not, is a click away), and **Help** (About, non-macOS only). Items the page
+  minimized or not, is a click away), and **Help** (About, non-macOS only). Windows has no native
+  menu bar: the same menu opens from the title bar's mark ([below](#windows-title-bar)). Items the page
   owns — `close-view`/`new-terminal`/`new-agent`/`settings` — are `emit_to`'d as a `menu` event to the
   focused window (`onMenu` in `App.svelte`, via `native.ts`); New Window is handled shell-side, and
   Reload Window evaluates a fixed script in the focused window instead (see below).
@@ -343,7 +344,7 @@ app-build` (never the root `cargo`).
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
   (Home's Settings page) and disabled for a login-node terminal window
-  (`shell::focused_daemon_open`).
+  (`shell::daemon_window_open`).
 - **System tray / menu-bar status item** (`tray.rs`, `tray-icon` feature): a persistent icon whose
   menu lists the **open workspace windows** (click one to raise it) — each with its count of agents
   awaiting approval ("crc_finish — 2 awaiting approval"; the tooltip totals them) — then New Window
@@ -353,6 +354,67 @@ app-build` (never the root `cargo`).
   The menu is rebuilt via `tray::rebuild` on the events that change it (a window opens/closes/renames,
   an approval count moves).
   Enabling the feature pulls **libayatana-appindicator** into the Linux bundle (a packaging dependency).
+
+## Windows title bar
+
+- **What & when.** On Windows every window (Home, a workspace, a detached pane, a cluster workspace,
+  a login-node terminal) draws one 34px title row of its own instead of the native caption and the
+  Win32 menu row, the way VS Code and Windows Terminal do: the chimaera mark (the app menu) at the
+  left, the window's own first row (the rail's workspace header and the top panes' tab strips, the
+  focus-mode strip, or Home's blank band) as the caption, and minimize, maximize/restore and close at
+  the right. macOS keeps its overlay traffic lights, Linux its native frame, and a browser tab is
+  unchanged.
+- **How it's used.** Drag any free part of the row to move the window; double-click it to maximize;
+  right-click it or press Alt+Space for the system menu; drag the edges to resize; Win+arrows, Win+Z
+  and dragging to a screen edge snap as anywhere else. Hover the maximize button for the snap-layouts
+  flyout. Click the mark, press **Alt** alone or **F10** for the app menu: File, Edit, View, Window
+  and Help as cascading sections with the native menu's items, labels, enabled states and shortcut
+  hints; arrows, Home/End, Enter/Space, Escape and first-letter type-ahead move through it. F10
+  stays with a focused terminal (htop, mc).
+- **Where it lives.** `shell/title_bar.rs` (the undecorated, shadowed window and the caption-button
+  window; `show_about`, `edit_command`), `shell/restore.rs` (two calls into it per window),
+  `menu.rs` (`run`, `run_for_window`), the `menu_state` / `menu_action` commands
+  (`shell/commands.rs`); `web-ui/src/lib/layout/{windowChrome.ts,appMenu.ts,AppMenu.svelte,WindowTitleBar.svelte}`,
+  the row's rules in `App.svelte`, `layout/PaneTabs.svelte` (a top pane's bar becomes row-high)
+  and `app.css` (`html.windows-title-bar`, `[data-title-drag]`).
+- **Key behaviors.**
+  - *The frame.* The window is undecorated with a shadow (tao keeps the resize border and the
+    rounded corners and shadow through DWM; maximize fits the work area and leaves an auto-hidden
+    taskbar's edge free). The row's free space is a real caption: CSS `-webkit-app-region: drag`,
+    which WebView2 turns into `HTCAPTION`, so drag, snap, double-click and the system menu are the
+    OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`. The taskbar keeps the
+    window's title and icon.
+  - *Snap layouts.* Windows shows the flyout only for a window answering `HTMAXBUTTON` from
+    `WM_NCHITTEST`, which a page can't. So the shell lays a transparent, layered child window over the
+    three buttons (as Windows Terminal does): it answers `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` (and
+    `HTTOP` along the top edge while restored), runs the click as `SC_MINIMIZE`/`SC_MAXIMIZE`/
+    `SC_RESTORE`/`SC_CLOSE`, and tells the page which button the pointer is over or holds
+    (`caption-buttons`) so the page draws the hover. A layered child window needs the app manifest's
+    Windows 8+ `supportedOS` (`windows-app-manifest.xml`). If it can't be made the page's own
+    buttons still work, without the flyout.
+  - *Close* is `WM_CLOSE` either way, so the unsaved-edits prompt guards it like Alt+F4.
+  - *Menu items* run where the native menu's would: the page's own (New Terminal, New Agent, Close
+    View, Settings…) through `runMenuAction`, the rest through `menu_action` into `menu::run`, the
+    handler a native click runs. `menu_state` gives the caller's own window state: Settings…
+    (`daemon_window_open`), whether menu Paste may act (local windows only: it types Ctrl+V into
+    the focused field, and a remote page must not read the local clipboard that way), and whether
+    the window is maximized. Undo, Redo, Cut, Copy, Paste and Select All type their key into the
+    window only while it is the foreground window. About shows the version and build. Toggle Full
+    Screen stays disabled, as the native item is on Windows; Minimize has no hint (Ctrl+M does
+    nothing on Windows).
+  - *Layout.* A top-row pane's card meets the window's top edge without a top border, its tab bar
+    is row-high, and the one in the top-right corner leaves the buttons' room; a tab drag starts on a
+    tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
+    there. An open Mastermind panel holds the corner below the row instead. Focus mode and a
+    detached window promote the strip into the row, as on macOS.
+  - *The inactive look.* An unfocused window dims the glyphs and the mark, as Windows draws them.
+  - *Every window, however it opened.* The row is the page's and the frame is set in
+    `open_shell_window`, so Home at launch, a Home opened later (closing the last workspace),
+    every workspace, detached and cluster window, and the login-node terminal window get the same
+    bar and menu; there is no per-window native menu to install.
+  - *First paint.* A new window's web view starts in its host's last theme background
+    (`appearance-bootstrap.json`, `AppearanceBootstrap::first_paint_rgb`), so it is never white for
+    the seconds before the page paints.
 
 ## Reload Window
 

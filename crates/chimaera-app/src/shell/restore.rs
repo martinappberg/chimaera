@@ -331,6 +331,7 @@ pub(super) fn open_shell_window(
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
     }
+    builder = super::title_bar::style(app, builder, window_scope.appearance_alias());
     if let (Some(w), Some(h)) = (record.width, record.height) {
         builder = builder.inner_size(w, h);
     }
@@ -360,8 +361,7 @@ pub(super) fn open_shell_window(
     // The slides' and documents' print buttons call `print()` in a frame.
     #[cfg(target_os = "macos")]
     super::print_frame::install(&window);
-    #[cfg(not(target_os = "macos"))]
-    let _ = window;
+    super::title_bar::install(&window);
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered
     // above has an authoritative scope before its first native command.

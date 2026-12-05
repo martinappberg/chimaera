@@ -1246,6 +1246,58 @@ pub(super) fn reply_unsaved(webview: tauri::WebviewWindow, id: u64, reply: super
     super::unsaved::reply(webview.app_handle(), webview.label(), id, reply);
 }
 
+/// What the Windows title bar draws for the calling window: its menu's
+/// per-window enabled states and the maximize button's glyph.
+#[derive(Serialize)]
+pub(super) struct MenuStateWire {
+    /// Settings… is enabled (`daemon_window_open`: not a login-node terminal).
+    settings: bool,
+    /// Edit › Paste is enabled: a local window only (`title_bar::edit_command`).
+    paste: bool,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+/// The calling window's menu state, read when its title bar menu opens and
+/// when the window resizes.
+#[tauri::command]
+pub(super) fn menu_state(webview: tauri::WebviewWindow) -> Result<MenuStateWire, String> {
+    let app = webview.app_handle();
+    let scope = app
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .ok_or_else(|| "this window is not registered".to_string())?;
+    Ok(MenuStateWire {
+        settings: super::daemon_window_open(app, webview.label()),
+        paste: super::caller_is_local(&scope),
+        maximized: webview.is_maximized().unwrap_or(false),
+        fullscreen: webview.is_fullscreen().unwrap_or(false),
+    })
+}
+
+/// Run a shell-owned item of the Windows title bar's menu, or one of its
+/// window buttons, for the calling window (`menu::run_for_window`).
+///
+/// Async on purpose: a synchronous command runs inside WebView2's message
+/// callback on the event loop's thread, and New Window builds a web view
+/// there, which deadlocks WebView2 (the window never finishes creating and
+/// the app stops responding).
+#[tauri::command]
+pub(super) async fn menu_action(
+    webview: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
+    if webview
+        .app_handle()
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .is_none()
+    {
+        return Err("this window is not registered".to_string());
+    }
+    crate::menu::run_for_window(&webview, &action)
+}
+
 /// The session a notification click opened this window for (see
 /// `notices::take_pending_focus`); `None` once taken or when nothing is owed.
 #[tauri::command]

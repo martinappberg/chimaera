@@ -911,6 +911,26 @@ body.dragging {
   --pane-control-selected: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 
+/* The Windows app's own title bar (lib/layout/windowChrome.ts): the shell
+   draws no frame, so the page's first row is the caption. Metrics mirror
+   the shell's caption-button window in `shell/title_bar.rs`. */
+html.windows-title-bar {
+  --title-bar-height: 34px;
+  --title-menu-width: 46px;
+  --title-controls-width: 138px;
+  --title-button-hover: color-mix(in srgb, var(--fg) 9%, transparent);
+  --title-button-press: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+/* Free space in the row moves the window (a real caption through WebView2:
+   snap, double-click maximize and the system menu come with it); anything
+   interactive inside it stays clickable. */
+html.windows-title-bar [data-title-drag] {
+  -webkit-app-region: drag;
+}
+html.windows-title-bar [data-title-drag] :is(button, a[href], input, select, textarea, [role="tab"], [role="button"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+
 /* Reduced motion: every fold and fade is instant. */
 @media (prefers-reduced-motion: reduce) {
   :root {

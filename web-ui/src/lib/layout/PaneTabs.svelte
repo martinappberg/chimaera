@@ -84,6 +84,9 @@
     onFind,
   }: Props = $props();
 
+  /** This bar's part in the Windows title bar row (windowChrome.ts). */
+  const titleRole = $derived(ctrl.titleBarRole(node.id));
+
   const activeSession = $derived.by(() => {
     const tab = node.tabs[node.active];
     return tab !== undefined && tab.surface === "terminal"
@@ -548,6 +551,9 @@
   function onBarPointerDown(e: PointerEvent): void {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest("[data-tab-index], button, .pane-grip") !== null) return;
+    // In the Windows title bar row the free space is the window's caption:
+    // the OS drags the window from it, so the page must not start a tab drag.
+    if (titleRole !== null) return;
     const active = node.tabs[node.active];
     if (active !== undefined) ctrl.dragTab(e, node.id, node.active, active);
   }
@@ -729,7 +735,8 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="bar" bind:this={el} onpointerdowncapture={onBarPointerDown} oncontextmenu={(e) => contextMenu.openAt(e, paneMenu())}>
+<div class="bar" class:title-bar={titleRole !== null} class:corner={titleRole === "corner"} data-title-drag={titleRole !== null ? "" : undefined}
+  bind:this={el} onpointerdowncapture={onBarPointerDown} oncontextmenu={(e) => contextMenu.openAt(e, paneMenu())}>
   <!-- .strip owns the edge fades + the "more" control; .tabs is the
        scroller (hidden scrollbar, wheel → sideways). -->
   <div class="strip" class:clip-left={clip.left} class:clip-right={clip.right} class:over={clip.over}
@@ -1294,6 +1301,21 @@
     border-bottom: 1px solid var(--edge);
     padding: 0 4px 0 0;
     user-select: none;
+  }
+
+  /* In the Windows title bar row (windowChrome.ts) the bar is the row's
+     height, its free space is the window's caption, and the corner pane's
+     bar leaves the window buttons' room. Everything that acts stays
+     clickable: tabs, the right-hand controls, the grip. */
+  .bar.title-bar {
+    height: var(--title-bar-height);
+  }
+  .bar.title-bar.corner {
+    padding-right: calc(var(--title-controls-width) - 4px);
+  }
+  .bar.title-bar .bar-right,
+  .bar.title-bar .pane-grip {
+    -webkit-app-region: no-drag;
   }
 
   /* --- the tab strip ------------------------------------------------------

@@ -35,6 +35,7 @@ mod print_frame;
 mod restore;
 #[cfg(test)]
 mod surface_tests;
+pub(crate) mod title_bar;
 mod unsaved;
 
 pub use restore::open_ui_window;
@@ -1066,20 +1067,24 @@ pub(crate) fn show_local_home(
 /// `open_ui_window` and `report_window_scope`); false before startup, and for
 /// a login-node terminal window (`cluster_open_terminal`): daemon-served, but a
 /// bare terminal page with no settings surface and no `menu` listener.
+#[cfg(not(windows))]
 pub(crate) fn focused_daemon_open(app: &AppHandle) -> bool {
-    let Some(focused) = app
-        .webview_windows()
+    app.webview_windows()
         .into_values()
         .find(|w| w.is_focused().unwrap_or(false))
-    else {
-        return false;
-    };
+        .is_some_and(|focused| daemon_window_open(app, focused.label()))
+}
+
+/// Whether the window `label` is a managed daemon window with a settings
+/// surface (Home or a workspace): `focused_daemon_open` for the focused
+/// window, and the Windows title bar's menu for its own.
+pub(crate) fn daemon_window_open(app: &AppHandle, label: &str) -> bool {
     let Some(shell) = app.try_state::<Shell>() else {
         return false;
     };
     // Two short locks, never held together.
     let stable_id = lock(&shell.windows)
-        .get(focused.label())
+        .get(label)
         .map(|scope| scope.stable_id.clone());
     match stable_id {
         Some(id) => !lock(&shell.terminal_windows).contains_key(&id),
@@ -1269,6 +1274,8 @@ pub fn run() {
             commands::request_notification_permission,
             commands::open_notification_settings,
             commands::test_notification,
+            commands::menu_state,
+            commands::menu_action,
         ])
         .on_window_event(|window, event| {
             let Some(shell) = window.try_state::<Shell>() else {

@@ -1334,6 +1334,55 @@ export function onMenu(handler: (action: string) => void): Promise<() => void> {
     .listen<string>("menu", (e) => handler(e.payload));
 }
 
+/** What the Windows title bar draws for this window (the shell's `menu_state`). */
+export interface NativeMenuState {
+  /** Settings… is available here (not in a login-node terminal window). */
+  settings: boolean;
+  /** Edit › Paste may run from the menu (a local window). */
+  paste: boolean;
+  maximized: boolean;
+  fullscreen: boolean;
+}
+
+/** This window's menu state; null outside the shell or when it cannot answer. */
+export async function nativeMenuState(): Promise<NativeMenuState | null> {
+  const t = tauri();
+  if (t === null) return null;
+  return t.core.invoke<NativeMenuState>("menu_state").catch(() => null);
+}
+
+/**
+ * Run a shell-owned app menu item or a window button for THIS window
+ * (`menu_action`: New Window, Quit, Reload Window, Check for Updates, About,
+ * Close Window, Minimize, Maximize, the Edit keys). False when it was refused.
+ */
+export async function nativeMenuAction(action: string): Promise<boolean> {
+  const t = tauri();
+  if (t === null) return false;
+  try {
+    await t.core.invoke<void>("menu_action", { action });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The caption button under the pointer and the one held, as the shell's
+ *  caption-button window sees them (Windows; `title_bar.rs`). */
+export interface CaptionButtons {
+  hover: "minimize" | "maximize" | "close" | null;
+  pressed: "minimize" | "maximize" | "close" | null;
+}
+
+/** Follow this window's caption buttons (delivered to this window only). */
+export function onCaptionButtons(handler: (state: CaptionButtons) => void): Promise<() => void> {
+  const t = tauri();
+  if (t === null) return Promise.resolve(() => {});
+  return t.webviewWindow
+    .getCurrentWebviewWindow()
+    .listen<CaptionButtons>("caption-buttons", (e) => handler(e.payload));
+}
+
 /** Close this native window (menu Cmd+W on a home window). */
 export function closeThisWindow(): void {
   void tauri()?.window.getCurrentWindow().close();
