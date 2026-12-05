@@ -14,6 +14,7 @@
 
 pub mod cluster;
 pub mod hosts;
+pub mod relay;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

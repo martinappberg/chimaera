@@ -1,0 +1,678 @@
+//! The relay protocol end to end, in one process: a real [`serve`] and a real
+//! [`Client`] joined by an in-memory pipe, on every platform. No ssh is
+//! involved; what ssh adds (the login, the bootstrap) is tested apart.
+
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::client::{Client, StreamError};
+use super::frame::{read_frame, Frame, Hello, Kind, Reset, MAX_DATA, WINDOW};
+use super::mux::MAX_STREAMS;
+use super::server::{serve, serve_with};
+
+type Half = (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>);
+
+fn pipe() -> (Half, Half) {
+    let (a, b) = tokio::io::duplex(16 * 1024);
+    (tokio::io::split(a), tokio::io::split(b))
+}
+
+type Served = tokio::task::JoinHandle<Result<(), String>>;
+
+async fn connected() -> (Client, Served) {
+    let ((cr, cw), (sr, sw)) = pipe();
+    let served = tokio::spawn(serve(sr, sw));
+    (Client::connect(cr, cw).await.unwrap(), served)
+}
+
+fn hello(min: u16, max: u16) -> Hello {
+    Hello {
+        min,
+        max,
+        ..Hello::ours()
+    }
+}
+
+/// A command line for the relay's shell: POSIX `sh` wrapped as every real
+/// caller wraps it (the login shell here may be anything), `cmd.exe` on
+/// Windows.
+fn command(sh: &str, cmd: &str) -> String {
+    if cfg!(windows) {
+        cmd.to_string()
+    } else {
+        crate::sh_wrap(sh)
+    }
+}
+
+const CAP: usize = 8 * 1024 * 1024;
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+/// A command that prints its own pid and then sleeps for a minute.
+fn sleeper() -> String {
+    command(
+        "echo $$; exec sleep 60",
+        r#"powershell -NoProfile -Command "$PID; Start-Sleep 60""#,
+    )
+}
+
+async fn gone(pid: u32) -> bool {
+    for _ in 0..100 {
+        if !chimaera_core::proc::pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+async fn first_line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while reader.read(&mut byte).await.unwrap_or(0) == 1 {
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+    text(&line).trim().to_string()
+}
+
+#[tokio::test]
+async fn exec_returns_stdout_stderr_and_the_exit_code() {
+    let (client, _served) = connected().await;
+    let out = client
+        .exec(
+            &command(
+                "echo out; echo err >&2; exit 3",
+                "echo out& echo err 1>&2& exit 3",
+            ),
+            None,
+            CAP,
+            CAP,
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&out.stdout).trim(), "out");
+    assert_eq!(text(&out.stderr).trim(), "err");
+    assert_eq!(out.close.code, Some(3));
+    assert_eq!(
+        client.mux().stream_count(),
+        0,
+        "a finished stream is forgotten"
+    );
+
+    let ok = client
+        .exec(&command("true", "ver >NUL"), None, CAP, CAP)
+        .await
+        .unwrap();
+    assert_eq!(ok.close.code, Some(0));
+    assert!(ok.stdout.is_empty() && ok.stderr.is_empty());
+}
+
+#[tokio::test]
+async fn exec_carries_stdin_larger_than_the_window_and_all_of_the_output_back() {
+    let (client, _served) = connected().await;
+    // Several windows each way, so both directions must wait for credit and
+    // get it back.
+    let mut input = Vec::new();
+    for i in 0..60_000u32 {
+        input.extend_from_slice(format!("line {:08}\n", 99_999_999 - i).as_bytes());
+    }
+    assert!(input.len() > 3 * WINDOW as usize);
+    let out = client
+        .exec(&command("sort", "sort"), Some(&input), CAP, CAP)
+        .await
+        .unwrap();
+    assert_eq!(out.close.code, Some(0), "{}", text(&out.stderr));
+    let sorted = text(&out.stdout);
+    let lines: Vec<&str> = sorted.lines().collect();
+    assert_eq!(lines.len(), 60_000);
+    assert_eq!(lines[0], "line 99940000");
+    assert_eq!(lines[59_999], "line 99999999");
+}
+
+#[tokio::test]
+async fn a_command_that_ignores_its_stdin_still_finishes() {
+    let (client, _served) = connected().await;
+    let input = vec![b'x'; 2 * WINDOW as usize];
+    let out = client
+        .exec(&command("echo done", "echo done"), Some(&input), CAP, CAP)
+        .await
+        .unwrap();
+    assert_eq!(text(&out.stdout).trim(), "done");
+}
+
+#[tokio::test]
+async fn output_past_the_callers_limit_is_an_error_and_the_stream_is_dropped() {
+    let (client, _served) = connected().await;
+    let err = client
+        .exec(&command("echo 0123456789", "echo 0123456789"), None, 4, CAP)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StreamError::Limit(why) if why.contains("4-byte limit")),
+        "{err}"
+    );
+    assert_eq!(client.mux().stream_count(), 0);
+    // The connection is still good.
+    assert!(client
+        .exec(&command("true", "ver >NUL"), None, CAP, CAP)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_command_the_client_abandons_is_hung_up() {
+    let (client, _served) = connected().await;
+    let mut child = client.spawn(&sleeper()).await.unwrap();
+    let pid: u32 = first_line(child.stdout.as_mut().unwrap())
+        .await
+        .parse()
+        .unwrap();
+    assert!(chimaera_core::proc::pid_alive(pid));
+    drop(child);
+    assert!(gone(pid).await, "pid {pid} outlived its stream");
+}
+
+#[tokio::test]
+async fn the_relay_ends_when_its_input_closes_and_hangs_up_what_it_started() {
+    let (client, served) = connected().await;
+    let mut child = client.spawn(&sleeper()).await.unwrap();
+    let pid: u32 = first_line(child.stdout.as_mut().unwrap())
+        .await
+        .parse()
+        .unwrap();
+    // The client goes away: the relay reads end-of-file.
+    client.shutdown("test");
+    let ended = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("the relay kept running after its input closed")
+        .unwrap();
+    assert_eq!(ended, Ok(()), "a closed input is a clean end");
+    assert!(gone(pid).await, "pid {pid} outlived the relay");
+    assert!(child.wait().await.is_err());
+}
+
+#[tokio::test]
+async fn a_spawned_command_reports_how_it_ended() {
+    let (client, _served) = connected().await;
+    let mut child = client
+        .spawn(&command("echo up; exit 7", "echo up& exit 7"))
+        .await
+        .unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .await
+        .unwrap();
+    assert_eq!(out.trim(), "up");
+    assert_eq!(child.wait().await.unwrap().code, Some(7));
+}
+
+/// A listener that echoes whatever each connection sends.
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = sock.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+/// A connected local socket pair: (the application's end, the end a forward
+/// accepted).
+async fn socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (app, accepted) = tokio::join!(TcpStream::connect(("127.0.0.1", port)), listener.accept());
+    (app.unwrap(), accepted.unwrap().0)
+}
+
+#[tokio::test]
+async fn a_tcp_stream_carries_bytes_both_ways_and_ends_when_the_application_does() {
+    let (client, _served) = connected().await;
+    let port = echo_server().await;
+    let (mut app, accepted) = socket_pair().await;
+    let client = std::sync::Arc::new(client);
+    let tunnel = tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        async move { client.tunnel(accepted, "127.0.0.1", port).await }
+    });
+    // More than a window, written while reading, so credit flows both ways.
+    let payload: Vec<u8> = (0..3 * WINDOW).map(|i| (i % 251) as u8).collect();
+    let (mut r, mut w) = app.split();
+    let sent = payload.clone();
+    let write = async move {
+        w.write_all(&sent).await.unwrap();
+        w.shutdown().await.unwrap();
+    };
+    let read = async {
+        let mut back = Vec::new();
+        r.read_to_end(&mut back).await.unwrap();
+        back
+    };
+    let ((), back) = tokio::join!(write, read);
+    assert_eq!(back.len(), payload.len());
+    assert!(back == payload, "the echo came back changed");
+    assert!(tunnel.await.unwrap().is_ok());
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
+#[tokio::test]
+async fn a_tcp_stream_to_a_port_nobody_listens_on_is_refused_with_the_reason() {
+    let (client, _served) = connected().await;
+    let closed = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (_app, accepted) = socket_pair().await;
+    let err = client
+        .tunnel(accepted, "127.0.0.1", closed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StreamError::Refused(why) if why.contains(&format!("127.0.0.1:{closed}"))),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn put_writes_the_file_and_an_unwritable_path_is_refused() {
+    let (client, _served) = connected().await;
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-put");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body: Vec<u8> = (0..(2 * WINDOW + 12_345))
+        .map(|i| (i % 253) as u8)
+        .collect();
+    let dest = dir.join("copied.bin");
+    let wrote = client.put(&body[..], dest.to_str().unwrap()).await.unwrap();
+    assert_eq!(wrote, body.len() as u64);
+    assert!(std::fs::read(&dest).unwrap() == body);
+
+    let missing = dir.join("no-such-dir").join("x");
+    let err = client
+        .put(&body[..], missing.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StreamError::Refused(_)), "{err}");
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
+/// Carry bytes from `from` to `to` at `rate` bytes per second: a slow uplink.
+async fn throttle(mut from: DuplexStream, mut to: DuplexStream, rate: usize) {
+    let slice = 8 * 1024;
+    let mut buf = vec![0u8; slice];
+    let started = Instant::now();
+    let mut sent = 0usize;
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if to.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        sent += n;
+        let due = Duration::from_secs_f64(sent as f64 / rate as f64);
+        if let Some(wait) = due.checked_sub(started.elapsed()) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_copy_does_not_hold_up_interactive_traffic() {
+    // The client's uplink is 1 MiB/s. A 4 MiB copy takes four seconds on it.
+    // Without per-stream credit and the interactive-first writer, a byte
+    // typed during the copy would wait behind all of the copy still queued.
+    const RATE: usize = 1024 * 1024;
+    const COPY: usize = 4 * 1024 * 1024;
+    // Each pipe is used one way: client -> throttle -> relay, relay -> client.
+    let (client_out, throttle_in) = tokio::io::duplex(16 * 1024);
+    let (throttle_out, relay_in) = tokio::io::duplex(16 * 1024);
+    let (relay_out, client_in) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(throttle(throttle_in, throttle_out, RATE));
+    let _served = tokio::spawn(serve(relay_in, relay_out));
+    let client = std::sync::Arc::new(Client::connect(client_in, client_out).await.unwrap());
+
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-hol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("big.bin");
+    let body = vec![0xA5u8; COPY];
+    let copy_started = Instant::now();
+    let copy = tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        let dest = dest.to_str().unwrap().to_string();
+        async move { client.put(&body[..], &dest).await }
+    });
+
+    // An echo connection through the relay: what a terminal's socket is.
+    let port = echo_server().await;
+    let (mut app, accepted) = socket_pair().await;
+    tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        async move { client.tunnel(accepted, "127.0.0.1", port).await }
+    });
+    // Let the copy fill everything it can fill first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut worst = Duration::ZERO;
+    let mut during_copy = 0;
+    for i in 0..12u8 {
+        let sent = Instant::now();
+        app.write_all(&[i]).await.unwrap();
+        let mut back = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), app.read_exact(&mut back))
+            .await
+            .expect("a keystroke got no echo in 10 s")
+            .unwrap();
+        assert_eq!(back[0], i);
+        if !copy.is_finished() {
+            during_copy += 1;
+            worst = worst.max(sent.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(during_copy >= 5, "the copy ended too soon to test against");
+    // One window (256 KiB) can be ahead of the keystroke: a quarter second
+    // at this rate, plus the pipes' own buffers. All of the remaining copy
+    // would be seconds.
+    assert!(
+        worst < Duration::from_millis(1200),
+        "an echo took {worst:?} behind a copy"
+    );
+    assert_eq!(copy.await.unwrap().unwrap(), COPY as u64);
+    assert!(
+        copy_started.elapsed() > Duration::from_secs(3),
+        "the link was not throttled; the test proved nothing"
+    );
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), COPY as u64);
+}
+
+#[tokio::test]
+async fn both_ends_settle_on_the_newest_version_they_share() {
+    // A newer app against an older remote binary, then the reverse.
+    for (client_hello, relay_hello) in [(hello(1, 3), hello(1, 1)), (hello(1, 1), hello(1, 3))] {
+        let ((cr, cw), (sr, sw)) = pipe();
+        let _served = tokio::spawn(serve_with(sr, sw, relay_hello));
+        let client = Client::connect_with(cr, cw, client_hello).await.unwrap();
+        assert_eq!(client.version, 1);
+        let out = client
+            .exec(&command("echo hi", "echo hi"), None, CAP, CAP)
+            .await
+            .unwrap();
+        assert_eq!(text(&out.stdout).trim(), "hi");
+    }
+}
+
+#[tokio::test]
+async fn versions_that_do_not_meet_fail_on_both_ends_with_a_plain_message() {
+    for (client_hello, relay_hello) in [(hello(2, 3), hello(1, 1)), (hello(1, 1), hello(2, 3))] {
+        let ((cr, cw), (sr, sw)) = pipe();
+        let served = tokio::spawn(serve_with(sr, sw, relay_hello));
+        let err = Client::connect_with(cr, cw, client_hello)
+            .await
+            .err()
+            .expect("mismatched versions connected");
+        assert!(err.contains("relay protocol mismatch"), "{err}");
+        let relay = served.await.unwrap().unwrap_err();
+        assert!(relay.contains("relay protocol mismatch"), "{relay}");
+    }
+}
+
+/// A hand-driven peer: exchanges hellos with whatever is on the other end
+/// and then speaks raw frames.
+struct Raw {
+    reader: ReadHalf<DuplexStream>,
+    writer: WriteHalf<DuplexStream>,
+}
+
+impl Raw {
+    async fn hello((mut reader, mut writer): Half) -> Raw {
+        writer
+            .write_all(&Hello::ours().to_frame().encode())
+            .await
+            .unwrap();
+        let frame = read_frame(&mut reader, MAX_DATA).await.unwrap().unwrap();
+        assert_eq!(frame.kind, Kind::Hello);
+        Raw { reader, writer }
+    }
+
+    async fn send(&mut self, frame: Frame) {
+        self.writer.write_all(&frame.encode()).await.unwrap();
+    }
+
+    async fn next(&mut self) -> Option<Frame> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_frame(&mut self.reader, MAX_DATA),
+        )
+        .await
+        .expect("no frame in 10 s")
+        .ok()
+        .flatten()
+    }
+}
+
+#[tokio::test]
+async fn the_relay_refuses_any_stream_that_would_listen_and_keeps_serving() {
+    let (client_side, (sr, sw)) = pipe();
+    let _served = tokio::spawn(serve(sr, sw));
+    let mut raw = Raw::hello(client_side).await;
+    let mut id = 0;
+    for kind in ["listen", "bind", "accept", "forward-remote"] {
+        id += 1;
+        let open = format!(r#"{{"kind":"{kind}","host":"0.0.0.0","port":2222}}"#);
+        raw.send(Frame::new(Kind::Open, id, open.into_bytes()))
+            .await;
+        let answer = raw.next().await.unwrap();
+        assert_eq!((answer.kind, answer.stream), (Kind::Reset, id), "{kind}");
+        let reset: Reset = serde_json::from_slice(&answer.payload).unwrap();
+        assert!(
+            reset.reason.contains("does not support"),
+            "{}",
+            reset.reason
+        );
+    }
+    // Still alive, and still answering.
+    raw.send(Frame::new(Kind::Ping, 0, 7u64.to_be_bytes().to_vec()))
+        .await;
+    let pong = raw.next().await.unwrap();
+    assert_eq!(
+        (pong.kind, pong.payload),
+        (Kind::Pong, 7u64.to_be_bytes().to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_second_hello_ends_the_relay() {
+    // One connection is one client. Something introducing itself again on
+    // an established connection is not served.
+    let (client_side, (sr, sw)) = pipe();
+    let served = tokio::spawn(serve(sr, sw));
+    let mut raw = Raw::hello(client_side).await;
+    raw.send(Hello::ours().to_frame()).await;
+    let err = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("second hello"), "{err}");
+    assert!(raw.next().await.is_none(), "the relay closed its output");
+}
+
+#[tokio::test]
+async fn a_client_that_sends_past_its_window_is_cut_off() {
+    let (client_side, (sr, sw)) = pipe();
+    let served = tokio::spawn(serve(sr, sw));
+    let mut raw = Raw::hello(client_side).await;
+    // A command that never reads its stdin, so no credit comes back.
+    let open = serde_json::json!({"kind": "exec", "command": sleeper(), "stdin": true});
+    raw.send(Frame::new(Kind::Open, 1, open.to_string().into_bytes()))
+        .await;
+    let chunk = vec![0u8; MAX_DATA as usize];
+    let frames = WINDOW / MAX_DATA + 1;
+    let flood = async {
+        for _ in 0..frames {
+            if raw
+                .writer
+                .write_all(&Frame::new(Kind::Data, 1, chunk.clone()).encode())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    };
+    let (_, ended) = tokio::join!(flood, async {
+        tokio::time::timeout(Duration::from_secs(20), served)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let err = ended.unwrap_err();
+    assert!(err.contains("past its window"), "{err}");
+}
+
+#[tokio::test]
+async fn a_sender_stops_at_the_window_until_credit_comes_back() {
+    // The other end takes an upload and never grants credit.
+    let ((cr, cw), relay_side) = pipe();
+    let (client, mut raw) = tokio::join!(
+        async { Client::connect(cr, cw).await.unwrap() },
+        Raw::hello(relay_side)
+    );
+    let body = vec![1u8; 2 * WINDOW as usize];
+    let put = tokio::spawn(async move { client.put(&body[..], "anywhere").await });
+    let open = raw.next().await.unwrap();
+    assert_eq!(open.kind, Kind::Open);
+    raw.send(Frame::new(Kind::Opened, open.stream, Vec::new()))
+        .await;
+    let mut received = 0u32;
+    while received < WINDOW {
+        let frame = raw.next().await.unwrap();
+        assert_eq!(frame.kind, Kind::Data);
+        assert!(frame.payload.len() <= MAX_DATA as usize);
+        received += frame.payload.len() as u32;
+    }
+    assert_eq!(received, WINDOW, "exactly one window was sent");
+    let more = tokio::time::timeout(
+        Duration::from_millis(400),
+        read_frame(&mut raw.reader, MAX_DATA),
+    )
+    .await;
+    assert!(more.is_err(), "data arrived without credit");
+    // One frame's worth of credit buys exactly one more frame.
+    raw.send(Frame::new(
+        Kind::Window,
+        open.stream,
+        MAX_DATA.to_be_bytes().to_vec(),
+    ))
+    .await;
+    assert_eq!(raw.next().await.unwrap().payload.len(), MAX_DATA as usize);
+    put.abort();
+}
+
+#[tokio::test]
+async fn a_relay_that_tries_to_open_a_stream_ends_the_connection() {
+    // Streams start at the client only: nothing on the remote can reach
+    // back into the machine that connected.
+    let ((cr, cw), relay_side) = pipe();
+    let (client, mut raw) = tokio::join!(
+        async { Client::connect(cr, cw).await.unwrap() },
+        Raw::hello(relay_side)
+    );
+    let open = br#"{"kind":"tcp","host":"127.0.0.1","port":22}"#;
+    raw.send(Frame::new(Kind::Open, 2, open.to_vec())).await;
+    let why = tokio::time::timeout(Duration::from_secs(10), client.closed())
+        .await
+        .unwrap();
+    assert!(why.contains("tried to open a stream"), "{why}");
+}
+
+#[tokio::test]
+async fn streams_past_the_limit_are_refused_one_by_one() {
+    let (client, _served) = connected().await;
+    let client = std::sync::Arc::new(client);
+    // A listener that accepts and holds every connection open.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        // Each connection is held open until its client closes it.
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut sink = Vec::new();
+                let _ = sock.read_to_end(&mut sink).await;
+            });
+        }
+    });
+    let mut apps = Vec::new();
+    for _ in 0..MAX_STREAMS {
+        let (app, accepted) = socket_pair().await;
+        apps.push(app);
+        tokio::spawn({
+            let client = std::sync::Arc::clone(&client);
+            async move { client.tunnel(accepted, "127.0.0.1", port).await }
+        });
+    }
+    // Wait until the relay holds them all.
+    for _ in 0..200 {
+        if client.mux().stream_count() == MAX_STREAMS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_app, accepted) = socket_pair().await;
+    let err = client
+        .tunnel(accepted, "127.0.0.1", port)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StreamError::Refused(why) if why.contains("too many streams")),
+        "{err}"
+    );
+    // Closing one makes room again.
+    apps.pop();
+    for _ in 0..200 {
+        if client.mux().stream_count() < MAX_STREAMS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let out = client
+        .exec(&command("echo room", "echo room"), None, CAP, CAP)
+        .await
+        .unwrap();
+    assert_eq!(text(&out.stdout).trim(), "room");
+}
+
+#[tokio::test]
+async fn ping_answers_on_a_live_connection_and_fails_on_a_dead_one() {
+    let (client, served) = connected().await;
+    client.ping().await.unwrap();
+    served.abort();
+    let _ = served.await;
+    // The relay's tasks keep the pipe open until its side is torn down;
+    // shutting our end is what a killed ssh looks like.
+    client.shutdown("the link dropped");
+    let err = client.ping().await.unwrap_err();
+    assert!(err.contains("the link dropped"), "{err}");
+    let err = client
+        .exec(&command("true", "ver >NUL"), None, CAP, CAP)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StreamError::Lost(_)), "{err}");
+}
