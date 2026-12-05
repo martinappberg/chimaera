@@ -61,23 +61,26 @@ use std::time::{Duration, Instant};
 mod agent;
 pub(super) use agent::drive as agent_drive;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Webview};
 use tokio::sync::oneshot;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller3, ICoreWebView2Controller4,
     ICoreWebView2Environment, ICoreWebView2NavigationStartingEventArgs, ICoreWebView2Settings3,
-    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2_4,
+    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2_10,
+    ICoreWebView2_18, ICoreWebView2_4, ICoreWebView2_5,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::{
-    take_pwstr, CallDevToolsProtocolMethodCompletedHandler,
+    take_pwstr, BasicAuthenticationRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ClientCertificateRequestedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    DownloadStartingEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -178,12 +181,15 @@ struct Pane {
     focus_emulated: bool,
     /// The main frame's DevTools id, once asked.
     frame: Option<String>,
-    /// An agent drives it: it keeps drawing while its pane is hidden.
-    /// WebView2 answers neither input nor a capture for a view that does not
-    /// draw, and a press delivered late (once it shows again) would read as
-    /// the user's.
-    awake: bool,
-    /// Captures of it under way while it sleeps (hidden, not `awake`): it
+    /// An agent drove it (not its own view, which always draws): it keeps
+    /// drawing while its pane is hidden until then, `AWAKE_FOR` after the
+    /// agent's last action. WebView2 answers neither input nor a capture
+    /// for a view that does not draw, and a press delivered late (once it
+    /// shows again) would read as the user's.
+    awake_until: Option<Instant>,
+    /// A `rest` is on its way (one timer per view, not one per action).
+    resting: bool,
+    /// Captures of it under way while it sleeps (hidden, not awake): it
     /// draws until the last one ends.
     capturing: u32,
 }
@@ -192,7 +198,17 @@ impl Pane {
     fn agent_active(&self, now: Instant) -> bool {
         self.agent || self.quiet_until.is_some_and(|t| now < t)
     }
+
+    /// An agent's own view, or one an agent drove a moment ago.
+    fn awake(&self, now: Instant) -> bool {
+        self.agent || self.awake_until.is_some_and(|t| now < t)
+    }
 }
+
+/// How long a pane an agent drove keeps drawing while hidden after the
+/// agent's last action. An agent's actions come seconds apart; a pane it
+/// has left alone goes back to costing nothing.
+const AWAKE_FOR: Duration = Duration::from_secs(30);
 
 thread_local! {
     /// Main thread only: child label → its view.
@@ -313,7 +329,7 @@ fn placed(label: &str) -> Option<Placed> {
         clip: pane.clip,
         shown: pane.shown,
         focused: pane.focused,
-        draws: pane.awake || pane.capturing > 0,
+        draws: pane.awake(Instant::now()) || pane.capturing > 0,
     })
 }
 
@@ -442,25 +458,22 @@ unsafe extern "system" fn window_proc(
             });
         }
         WM_DPICHANGED => {
-            // After the window (and the owner's page) took the new scale:
-            // the page's rects are CSS px and do not change, so it sends
-            // nothing.
+            // The page's rects are CSS px and do not change with the scale,
+            // so it sends nothing: place the views again. Not here: the
+            // window takes its new size and scale in `DefSubclassProc`
+            // below. Once this procedure has returned, and once more a
+            // moment later (the owner's web view may take the new scale
+            // after the window does).
             let window = hwnd.0 as isize;
-            if let Some(app) = APP.get() {
+            let _ = catch_unwind(|| {
                 let again = move || {
                     for label in labels_in(HWND(window as _)) {
                         apply(&label);
                     }
                 };
-                let _ = app.run_on_main_thread(again);
-                // The owner's web view may take the new scale a moment after
-                // the window does.
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(DPI_SETTLE).await;
-                    let _ = app.run_on_main_thread(again);
-                });
-            }
+                later(Duration::ZERO, again);
+                later(DPI_SETTLE, again);
+            });
         }
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID);
@@ -512,18 +525,32 @@ fn make_host(window: HWND) -> Result<HWND, String> {
 // --- DevTools protocol --------------------------------------------------------------
 
 /// Call a DevTools method on `webview`; `done` gets its result object, or
-/// the error as text. Main thread. A call WebView2 refuses outright drops
-/// `done` unrun.
+/// the error as text. Main thread, for the shell's own small calls: the
+/// answer is parsed here. A call WebView2 refuses outright drops `done`
+/// unrun.
 fn cdp_send(
     webview: &ICoreWebView2,
     method: &str,
     params: &Value,
     done: impl FnOnce(Result<Value, String>) + 'static,
 ) {
+    cdp_send_raw(webview, method, params, move |answer| {
+        done(answer.map(|text| serde_json::from_str(&text).unwrap_or(Value::Null)))
+    });
+}
+
+/// `cdp_send`, with the answer as the text it came in: a screenshot is tens
+/// of MB of it, which the UI thread hands on unparsed.
+fn cdp_send_raw(
+    webview: &ICoreWebView2,
+    method: &str,
+    params: &Value,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
         move |status: windows::core::Result<()>, answer: String| {
             let result = match status {
-                Ok(()) => Ok(serde_json::from_str(&answer).unwrap_or(Value::Null)),
+                Ok(()) => Ok(answer),
                 Err(e) if answer.trim().is_empty() => Err(e.message()),
                 Err(_) => Err(protocol_error(&answer)),
             };
@@ -570,21 +597,33 @@ impl JsFail {
     }
 }
 
-/// Call a DevTools method on view `label` and wait for its answer.
+/// Call a DevTools method on view `label` and wait for its answer, parsed
+/// off the UI thread.
 pub(super) async fn cdp(
     app: &AppHandle,
     label: &str,
     method: &'static str,
     params: Value,
 ) -> Result<Value, JsFail> {
-    let (tx, rx) = oneshot::channel::<Result<Value, JsFail>>();
+    let text = cdp_text(app, label, method, params).await?;
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// `cdp`, with the answer as its text.
+async fn cdp_text(
+    app: &AppHandle,
+    label: &str,
+    method: &'static str,
+    params: Value,
+) -> Result<String, JsFail> {
+    let (tx, rx) = oneshot::channel::<Result<String, JsFail>>();
     let label = label.to_string();
     app.run_on_main_thread(move || {
         let Some(live) = live(&label) else {
             let _ = tx.send(Err(JsFail::Gone("no such view".into())));
             return;
         };
-        cdp_send(&live.webview, method, &params, move |result| {
+        cdp_send_raw(&live.webview, method, &params, move |result| {
             let _ = tx.send(result.map_err(JsFail::Script));
         });
     })
@@ -749,17 +788,76 @@ pub(super) fn fire(app: &AppHandle, label: &str, method: &'static str, arg: Valu
 /// A capture answers within this (a full page is the slow case).
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// An agent starts driving view `label`: from here on it draws while hidden
-/// too (`Pane::awake`). Main thread.
+/// An agent acts on view `label`: it draws while hidden too, until
+/// `AWAKE_FOR` after this (`Pane::awake`). Main thread.
 pub(super) fn wake(label: &str) {
-    let asleep = with_pane_mut(label, |pane| {
-        let was = std::mem::replace(&mut pane.awake, true);
-        pane.live.clone().filter(|_| !was && !pane.shown)
-    })
-    .flatten();
+    let now = Instant::now();
+    let Some((asleep, arm)) = with_pane_mut(label, |pane| {
+        let was = pane.awake(now) || pane.capturing > 0;
+        pane.awake_until = Some(now + AWAKE_FOR);
+        // An agent's own view gets its `rest` too: it may be the user's
+        // pane (handed over) by the time the agent stops.
+        let arm = !std::mem::replace(&mut pane.resting, true);
+        (pane.live.clone().filter(|_| !was && !pane.shown), arm)
+    }) else {
+        return;
+    };
     if let Some(live) = asleep {
+        tracing::debug!(%label, "pane view: awake while hidden (an agent drives it)");
         // SAFETY: a live controller on the main thread, no registry borrow.
         let _ = unsafe { live.controller.SetIsVisible(true) };
+    }
+    if arm {
+        let label = label.to_string();
+        later(AWAKE_FOR, move || rest(&label));
+    }
+}
+
+/// `AWAKE_FOR` after an agent's action on view `label`: back to sleep if it
+/// is hidden and the agent sent nothing since, else look again when that
+/// action's time is up. Main thread.
+fn rest(label: &str) {
+    let now = Instant::now();
+    let Some((again, sleep)) = with_pane_mut(label, |pane| {
+        pane.resting = false;
+        match pane.awake_until {
+            Some(until) if now < until => {
+                pane.resting = true;
+                (Some(until - now), None)
+            }
+            _ => {
+                pane.awake_until = None;
+                let sleeps = !pane.agent && !pane.shown && pane.capturing == 0;
+                (None, pane.live.clone().filter(|_| sleeps))
+            }
+        }
+    }) else {
+        return;
+    };
+    if let Some(wait) = again {
+        let label = label.to_string();
+        later(wait, move || rest(&label));
+    }
+    if let Some(live) = sleep {
+        tracing::debug!(%label, "pane view: asleep again (hidden, the agent left it)");
+        // SAFETY: a live controller on the main thread, no registry borrow.
+        let _ = unsafe { live.controller.SetIsVisible(false) };
+    }
+}
+
+/// The agent let go of view `label` (its pane was unlinked): it sleeps with
+/// its hidden pane again at once. A `rest` on its way finds nothing to do.
+/// Main thread.
+fn released(label: &str) {
+    let sleep = with_pane_mut(label, |pane| {
+        pane.awake_until = None;
+        let sleeps = !pane.agent && !pane.shown && pane.capturing == 0;
+        pane.live.clone().filter(|_| sleeps)
+    })
+    .flatten();
+    if let Some(live) = sleep {
+        // SAFETY: a live controller on the main thread, no registry borrow.
+        let _ = unsafe { live.controller.SetIsVisible(false) };
     }
 }
 
@@ -771,7 +869,7 @@ async fn capturing(app: &AppHandle, label: &str, on: bool) -> Result<bool, Strin
     let key = label.to_string();
     on_main(app, move || {
         let turn = with_pane_mut(&key, |pane| {
-            let sleeping = !pane.shown && !pane.awake;
+            let sleeping = !pane.shown && !pane.awake(Instant::now());
             if on {
                 if !sleeping {
                     return (false, None);
@@ -797,23 +895,43 @@ async fn capturing(app: &AppHandle, label: &str, on: bool) -> Result<bool, Strin
     .await
 }
 
-/// `Page.captureScreenshot` on view `label`. A view asleep with its hidden
-/// pane (a background tab, a menu over it) does not draw, and a capture would
-/// wait for a frame that never comes: it draws for the length of the capture,
-/// behind its hidden box.
-pub(super) async fn capture(app: &AppHandle, label: &str, params: Value) -> Result<Value, String> {
+/// `Page.captureScreenshot` on view `label`: the image, base64. A view
+/// asleep with its hidden pane (a background tab, a menu over it) does not
+/// draw, and a capture would wait for a frame that never comes: it draws for
+/// the length of the capture, behind its hidden box.
+pub(super) async fn capture(app: &AppHandle, label: &str, params: Value) -> Result<String, String> {
+    const NOTHING: &str = "the view drew nothing";
     let counted = capturing(app, label, true).await?;
     let shot = tokio::time::timeout(
         CAPTURE_TIMEOUT,
-        cdp(app, label, "Page.captureScreenshot", params),
+        cdp_text(app, label, "Page.captureScreenshot", params),
     )
     .await;
     if counted {
         // Shown or woken meanwhile: it keeps drawing.
         let _ = capturing(app, label, false).await;
     }
-    shot.map_err(|_| "the view drew nothing".to_string())?
-        .map_err(JsFail::text)
+    let text = shot
+        .map_err(|_| NOTHING.to_string())?
+        .map_err(JsFail::text)?;
+    // Tens of MB for a full page: read off the async workers too, and the
+    // image is moved out, never copied again.
+    tauri::async_runtime::spawn_blocking(move || shot_data(&text))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| NOTHING.to_string())
+}
+
+/// The image of a `Page.captureScreenshot` answer.
+fn shot_data(answer: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Shot {
+        data: String,
+    }
+    serde_json::from_str::<Shot>(answer)
+        .ok()
+        .map(|shot| shot.data)
 }
 
 /// Run `f` on the main thread and wait for its answer.
@@ -829,6 +947,25 @@ pub(super) async fn on_main<T: Send + 'static>(
     })
     .map_err(|e| e.to_string())?;
     rx.await.map_err(|_| "the view closed".to_string())?
+}
+
+/// Run `f` on the main thread after the callback under way has returned
+/// (and `after` at the earliest). `run_on_main_thread` called on the main
+/// thread runs its closure at once, which inside a WebView2 event or a
+/// window procedure is the re-entry this avoids; called from another thread
+/// it is queued, so this goes through the async runtime first.
+fn later(after: Duration, f: impl FnOnce() + Send + 'static) {
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        if !after.is_zero() {
+            tokio::time::sleep(after).await;
+        }
+        let _ = app.run_on_main_thread(move || {
+            let _ = catch_unwind(AssertUnwindSafe(f));
+        });
+    });
 }
 
 // --- the bridge and the recorder ----------------------------------------------------
@@ -849,6 +986,15 @@ fn bridge_source() -> String {
         chimaera_core::PANE_BRIDGE_JS
     )
 }
+
+/// `window.print()` does nothing in a view, as in the macOS views: WebView2
+/// would open its print preview over the page and hold the page's script
+/// until someone closes it, which in a view off screen (an agent's) nobody
+/// can. In the page's own world and the agent's (an eval there would call
+/// the native one), every frame; a page that digs the native function back
+/// out only stalls itself.
+const NO_PRINT: &str = "try { Object.defineProperty(window, 'print', \
+     { value: function print() {}, writable: true, configurable: true }); } catch (e) {}";
 
 /// The page-world recorder, main frame only.
 fn recorder_source() -> String {
@@ -935,6 +1081,7 @@ pub(super) fn uninstrument(label: &str) {
     if let (Some(live), Some(id)) = (live, id) {
         remove_script(&live.webview, &id);
     }
+    released(label);
 }
 
 // --- what the view tells the shell --------------------------------------------------
@@ -1089,12 +1236,12 @@ fn load(label: &str, url: &tauri::Url) {
     let _ = unsafe { live.webview.Navigate(&HSTRING::from(url.as_str())) };
 }
 
-/// Load `url` in view `label` once the current callback has returned:
-/// navigating from inside WebView2's own navigation event would re-enter it.
+/// Load `url` in view `label` once the event under way has returned (see
+/// `later`): a `Navigate` from inside `NavigationStarting` would start
+/// before the event's own navigation is cancelled.
 fn load_later(label: &str, url: tauri::Url) {
-    let Some(app) = APP.get() else { return };
     let label = label.to_string();
-    let _ = app.run_on_main_thread(move || load(&label, &url));
+    later(Duration::ZERO, move || load(&label, &url));
 }
 
 /// A main-frame navigation: true = cancel it.
@@ -1167,9 +1314,9 @@ fn renderer_exited(label: &str) {
     match again {
         Some(true) => {
             tracing::warn!(%label, "pane view: its renderer ended; reloading");
-            let Some(app) = APP.get() else { return };
             let label = label.to_string();
-            let _ = app.run_on_main_thread(move || {
+            // After `ProcessFailed` has returned (see `later`).
+            later(Duration::ZERO, move || {
                 if let Some(live) = live(&label) {
                     // SAFETY: a live web view on the main thread.
                     let _ = unsafe { live.webview.Reload() };
@@ -1212,6 +1359,17 @@ fn created(label: String, host: isize, controller: ICoreWebView2Controller) {
             let _ = c4.SetAllowExternalDrop(false);
         }
         if let Ok(settings) = webview.Settings() {
+            // The bridge is a DevTools binding, never a web message or a
+            // host object: both stay off, so nothing a later change adds by
+            // mistake reaches a page.
+            let _ = settings.SetIsWebMessageEnabled(false);
+            let _ = settings.SetAreHostObjectsAllowed(false);
+            // The profile is the app's own: what was typed in the workbench
+            // must not be offered to a page shown in a view.
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
             // `alert`, `confirm` and `beforeunload` would be a modal owned by
@@ -1257,6 +1415,19 @@ fn created(label: String, host: isize, controller: ICoreWebView2Controller) {
         &webview,
         "Runtime.addBinding",
         &json!({"name": BINDING, "executionContextName": WORLD}),
+        |_| {},
+    );
+    cdp_send(
+        &webview,
+        "Page.addScriptToEvaluateOnNewDocument",
+        &json!({"source": NO_PRINT}),
+        |_| {},
+    );
+    // The agent's own world has a `window.print` of its own.
+    cdp_send(
+        &webview,
+        "Page.addScriptToEvaluateOnNewDocument",
+        &json!({"source": NO_PRINT, "worldName": AGENT_WORLD}),
         |_| {},
     );
     if instrumented {
@@ -1361,28 +1532,61 @@ fn listen(label: &str, controller: &ICoreWebView2Controller, webview: &ICoreWebV
             })),
             &mut token,
         );
-        // An agent's own view asks the user for nothing: no camera or
-        // location prompt from a page they can't see, no file saved to their
-        // Downloads. A user's pane keeps the web view's own prompts.
-        let key = label.to_string();
+        // A view asks the user's machine for nothing, as the macOS views
+        // don't: no camera, microphone or location prompt (a grant would
+        // stay in the profile the app's own page shares), no file saved to
+        // Downloads, no protocol handler started, no sign-in or certificate
+        // dialog. In every view, not only an agent's own: an agent drives a
+        // pane the user shared with trusted input too. The one way out of a
+        // view is `open_external`, for http and https.
         let _ = webview.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                if with_pane(&key, |pane| pane.agent).unwrap_or(true) {
-                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
-                }
+                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
                 Ok(())
             })),
             &mut token,
         );
         if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
-            let key = label.to_string();
             let _ = w4.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
-                    if with_pane(&key, |pane| pane.agent).unwrap_or(true) {
-                        args.SetCancel(true)?;
-                    }
+                    args.SetCancel(true)?;
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        // `mailto:`, `ms-…:`, `search-ms:` from any frame.
+        if let Ok(w18) = webview.cast::<ICoreWebView2_18>() {
+            let _ = w18.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetCancel(true)?;
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        // A 401 shows the server's own page instead of a sign-in dialog
+        // (which, in a view off screen, nobody could answer).
+        if let Ok(w10) = webview.cast::<ICoreWebView2_10>() {
+            let _ = w10.add_BasicAuthenticationRequested(
+                &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetCancel(true)?;
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        // A server that asks for a client certificate is answered without
+        // one, and without the picker.
+        if let Ok(w5) = webview.cast::<ICoreWebView2_5>() {
+            let _ = w5.add_ClientCertificateRequested(
+                &ClientCertificateRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetHandled(true)?;
                     Ok(())
                 })),
                 &mut token,
@@ -1520,9 +1724,16 @@ fn show_on_main(
     }
     // SAFETY: the owner's live controller on the main thread. Its parent is
     // wry's container, whose parent is the top-level window.
+    // `native_view_show` has answered Ok by now: a view that can't be made
+    // tells its page (`crashed`), which would wait on it hidden otherwise.
+    let failed = |why: &str| {
+        tracing::warn!(%label, why, "pane view: not made");
+        notify(&label, json!({"kind": "crashed"}));
+    };
     let window = unsafe {
         let mut container = HWND::default();
         if owner.ParentWindow(&mut container).is_err() || container.is_invalid() {
+            failed("its owner has no window");
             return;
         }
         match GetParent(container) {
@@ -1533,13 +1744,13 @@ fn show_on_main(
     let host = match make_host(window) {
         Ok(host) => host,
         Err(error) => {
-            tracing::warn!(%label, %error, "pane view: no window for it");
+            failed(&error);
             return;
         }
     };
-    PANES.with(|panes| {
+    let kept = PANES.with(|panes| {
         let Ok(mut panes) = panes.try_borrow_mut() else {
-            return;
+            return false;
         };
         panes.insert(
             label.clone(),
@@ -1564,11 +1775,21 @@ fn show_on_main(
                 quiet_until: None,
                 focus_emulated: false,
                 frame: None,
-                awake: agent,
+                awake_until: None,
+                resting: false,
                 capturing: 0,
             },
         );
+        true
     });
+    if !kept {
+        // The registry is in use further up this stack: no view, and its
+        // box goes with it.
+        // SAFETY: the window just made, on its own thread.
+        let _ = unsafe { DestroyWindow(host) };
+        failed("the registry is busy");
+        return;
+    }
     let key = label.clone();
     let made_for = host.0 as isize;
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -1696,11 +1917,7 @@ pub(super) async fn snapshot(app: &AppHandle, label: String) -> Result<Snapshot,
             .ok_or_else(|| "no such view".to_string())
     })
     .await?;
-    let shot = capture(app, &label, json!({"format": "png"})).await?;
-    let png = shot["data"]
-        .as_str()
-        .ok_or("the view drew nothing")?
-        .to_string();
+    let png = capture(app, &label, json!({"format": "png"})).await?;
     Ok(Snapshot { png, width, height })
 }
 
@@ -1744,7 +1961,7 @@ pub(super) fn nav(app: &AppHandle, label: String, action: NavAction) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::super::ViewRect;
-    use super::{bridge_source, call_expression, layout, protocol_error, px_rect};
+    use super::{bridge_source, call_expression, layout, protocol_error, px_rect, shot_data};
 
     fn r(x: f64, y: f64, width: f64, height: f64) -> ViewRect {
         ViewRect {
@@ -1817,6 +2034,16 @@ mod tests {
         assert!(source.contains("globalThis.__chimaeraPanePost"));
         assert!(source.contains("messageHandlers: { chimaeraPaneView:"));
         assert!(source.contains(chimaera_core::PANE_BRIDGE_JS));
+    }
+
+    #[test]
+    fn a_capture_answer_gives_up_its_image() {
+        assert_eq!(
+            shot_data(r#"{"data":"iVBORw0KGgo="}"#).as_deref(),
+            Some("iVBORw0KGgo=")
+        );
+        assert_eq!(shot_data("{}"), None);
+        assert_eq!(shot_data(""), None);
     }
 
     #[test]

@@ -376,26 +376,115 @@
   };
   addEventListener("click", noteLink, true);
   addEventListener("auxclick", noteLink, true);
-  // Edit chords stay with the page; another ⌘/Ctrl chord reaches the
-  // workbench (close tab, split, palette…) only if the page didn't handle
-  // it itself — checked after the event has gone through the page. So does
-  // a function key (Reload Window is F5 off macOS) and, off macOS, an Alt
-  // chord (the workbench's defaults there, Alt+Shift+A). On macOS Option
-  // types characters, so an Option chord stays with the page.
-  const EDIT_KEYS = new Set(["a", "c", "v", "x", "z"]);
-  const OPTION_TYPES = /Mac|iPhone|iPad/.test(navigator.platform);
-  const FUNCTION_KEY = /^F([1-9]|1[0-2])$/;
+  // A ⌘/Ctrl chord reaches the workbench (close tab, split, palette…) only
+  // if the page didn't handle it itself — checked after the event has gone
+  // through the page — and only if it isn't the page's own to begin with:
+  // `chordRule` decides that. Off macOS a function key goes too (Reload
+  // Window is F5 there), and an Alt chord (the workbench's defaults there,
+  // Alt+Shift+A). On macOS Option types characters, so an Option chord
+  // stays with the page.
+  //
+  // The block between the two marks stands alone (no name from outside it):
+  // web-ui's `paneBridgeChord.test.ts` runs it as it is.
+  // <chord-rule>
+  const chordRule = (() => {
+    const EDIT_KEYS = new Set(["a", "c", "v", "x", "z"]);
+    const FUNCTION_KEY = /^F([1-9]|1[0-2])$/;
+    const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "AltGraph", "Shift"]);
+    // With ⌘/Ctrl held these move the caret, extend the selection or delete
+    // text in a text field (a word, a line, to the document's end).
+    const CARET_KEYS = new Set([
+      "ArrowLeft",
+      "ArrowRight",
+      "ArrowUp",
+      "ArrowDown",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+      "Backspace",
+      "Delete",
+    ]);
+    // Inputs that hold no text: their chords are nobody's editing.
+    const TEXTLESS = new Set([
+      "button",
+      "submit",
+      "reset",
+      "checkbox",
+      "radio",
+      "file",
+      "image",
+      "color",
+      "range",
+      "hidden",
+    ]);
+    const editableNode = (node) => {
+      if (node === null || node === undefined || node.nodeType !== 1) return false;
+      if (node.localName === "textarea") return true;
+      if (node.localName === "input") return !TEXTLESS.has(String(node.type).toLowerCase());
+      return node.isContentEditable === true;
+    };
+    // Whether the key goes to a text field: the event's innermost target,
+    // or the focused element through open shadow roots. A closed root hides
+    // both, so a focused custom element with no open root counts as one:
+    // its caret keys stay with it.
+    const editable = (e, doc) => {
+      if (doc.designMode === "on") return true;
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      const target = path.length > 0 ? path[0] : e.target;
+      if (editableNode(target)) return true;
+      let active = doc.activeElement;
+      while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+        active = active.shadowRoot.activeElement;
+      }
+      if (editableNode(active)) return true;
+      return (
+        !!active &&
+        typeof active.localName === "string" &&
+        active.localName.includes("-") &&
+        active.shadowRoot === null
+      );
+    };
+    // `e`: key, metaKey, ctrlKey, altKey, shiftKey, altGraph.
+    const relays = (e, inText, mac) => {
+      if (MODIFIER_KEYS.has(e.key)) return false;
+      const command = e.metaKey || e.ctrlKey;
+      const alt = e.altKey && !mac;
+      if (!(command || alt || (!mac && FUNCTION_KEY.test(e.key)))) return false;
+      // AltGr is Ctrl+Alt to Windows: the character it types (@, {, €) is
+      // the page's, not a chord.
+      if (!mac && e.altGraph) return false;
+      const key = e.key.toLowerCase();
+      // Select all, copy, paste, cut, undo: the page's, wherever the focus.
+      if (command && !e.shiftKey && !e.altKey && EDIT_KEYS.has(key)) return false;
+      if (command && inText) {
+        // The browser's own text editing never marks the event handled, so
+        // these would act twice: on the text and on the workbench (whose
+        // pane-focus chord is ⌘+Arrow, Ctrl+Shift+Arrow off macOS).
+        if (CARET_KEYS.has(e.key)) return false;
+        // Redo, and paste as plain text.
+        if (e.shiftKey && !e.altKey && (key === "z" || key === "v")) return false;
+        if (!mac && !e.shiftKey && !e.altKey && key === "y") return false;
+      }
+      return true;
+    };
+    return { relays, editable };
+  })();
+  // </chord-rule>
+  const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
   addEventListener(
     "keydown",
     (e) => {
       if (!e.isTrusted) return;
-      const alt = e.altKey && !OPTION_TYPES;
-      if (!(e.metaKey || e.ctrlKey || alt || FUNCTION_KEY.test(e.key))) return;
-      if (!e.shiftKey && !e.altKey && (e.metaKey || e.ctrlKey) && EDIT_KEYS.has(e.key.toLowerCase())) return;
-      if (e.key === "Meta" || e.key === "Control" || e.key === "Alt" || e.key === "AltGraph") return;
-      // AltGr is Ctrl+Alt to Windows: the character it types (@, {, €) is
-      // the page's, not a chord.
-      if (e.getModifierState("AltGraph")) return;
+      const chord = {
+        key: e.key,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        altGraph: e.getModifierState("AltGraph"),
+      };
+      if (!chordRule.relays(chord, chordRule.editable(e, document), MAC)) return;
       setTimeout(() => {
         if (e.defaultPrevented) return;
         post({

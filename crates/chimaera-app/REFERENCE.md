@@ -90,17 +90,27 @@ over WebView2.
   bounds in the window (`owner_metrics`, `layout`; unit-tested). A subclass on
   the top-level window tells each view when the window moves
   (`NotifyParentWindowPositionChanged`, for its popups) and re-places them
-  after `WM_DPICHANGED`.
+  after `WM_DPICHANGED` (once the window procedure has returned, and again
+  300 ms later). Nothing looks at the window's other child windows: a box is
+  found by its view, never by walking the window's children.
 - **Hidden views.** A hidden pane (a background tab, a menu over it) hides the
   box and sets the controller's `IsVisible` off, so its page stops drawing
   as a background browser tab does. WebView2 answers neither a capture nor
   injected input for a view that does not draw (a press would land late,
   when the pane shows again, and read as the user's), so: a capture
   (`capture`: the page's still, a screenshot) turns drawing on for its
-  length, behind the hidden box; and a view an agent drives stays drawing
-  while hidden from its first action on (`Pane::awake`, `wake`). An
+  length, behind the hidden box; and a pane an agent drives stays drawing
+  while hidden until 30 s after the agent's last action, or until the agent
+  lets go of it (`wake`, `rest`, `AWAKE_FOR`; `uninstrument`). An
   agent's own page is never hidden: it sits past the window's edge at full
   size and draws at full rate there, with the window minimized too.
+- **No ceiling on views here.** The shell makes every view its window's page
+  asks for and counts none: the limits are the page's and the daemon's. A
+  window has one view per visible HTML or browser pane (a background tab's
+  view is kept, asleep), a window keeps at most `LIVE_MAX` embed cards live
+  (`web-ui/src/lib/shared/embed/liveViews.svelte.ts`), and the daemon caps
+  agents' views (`APP_VIEWS_MAX`, and it closes idle ones). A second
+  ceiling in the shell would only disagree with those.
 - **The bridge's world.** WebView2 has no content worlds; its DevTools
   protocol does. The bridge is `Page.addScriptToEvaluateOnNewDocument` with
   `worldName: "chimaera"`, and its way out is `Runtime.addBinding` scoped to
@@ -116,7 +126,10 @@ over WebView2.
 - **Keys and focus.** The view's browser accelerators, zoom control and
   script dialogs are off; chords come back through the bridge's `key` event
   and the page replays them, so F5, Ctrl chords and the Alt chords reach the
-  workbench from a focused view. `nav` steps `ZoomFactor` through
+  workbench from a focused view. A text field in the page keeps its own
+  editing chords (Ctrl+Shift+Arrow, which is also the workbench's pane-focus
+  chord; Ctrl+Backspace; redo): the bridge's `chordRule` does not pass
+  those on while the focus is in one. `nav` steps `ZoomFactor` through
   `zoom_step`. A view that hides or closes while it has the keyboard gives
   focus back to the owner's page.
 - **Passive wheel.** Chromium never chains a wheel out of one window into
@@ -129,8 +142,24 @@ over WebView2.
   `FrameNavigationStarting` refuses `file:` and, in an agent's view,
   anything `agent_subframe` refuses; `NewWindowRequested` never opens a
   window. A renderer that exits is reloaded at most twice a minute, then the
-  owner gets `crashed`. An agent's own view denies permission requests and
-  cancels downloads.
+  owner gets `crashed`; so does a view the shell could not make.
+- **"After the event returns" needs `later`.** `run_on_main_thread` called
+  on the main thread runs its closure at once (tauri-runtime-wry's
+  `send_user_message`), so from a WebView2 event or a window procedure it
+  defers nothing. `later` goes through the async runtime first: the rescue's
+  `Navigate`, the reload after `ProcessFailed` and the re-layout after
+  `WM_DPICHANGED` all use it.
+- **What a view may ask of the machine: nothing.** In every view, a user's
+  pane included (an agent drives a shared pane with trusted input, and a
+  grant would stay in the profile the app's own page shares): permission
+  requests are denied, downloads cancelled, external URI schemes
+  (`mailto:`, `ms-…:`) never launched (`LaunchingExternalUriScheme`), a
+  basic-auth challenge cancelled (the server's 401 page shows), a client
+  certificate request answered without one, and `window.print()` does
+  nothing (a page-world script; WebView2's print preview would hold the
+  page's script until closed). Web messages, host objects, autofill and
+  password autosave are off. The one way out is `open_external`, http and
+  https. This matches the macOS views, which have none of these either.
 - **Agent driving** (`win/agent.rs`). Input is `Input.dispatchMouseEvent` /
   `dispatchKeyEvent` / `insertText` on the view's page, in CSS px at any
   page zoom: trusted events for the page, nothing on the desktop moves and
@@ -138,7 +167,8 @@ over WebView2.
   (`Emulation.setFocusEmulationEnabled`, turned off again in a user's pane
   when they really focus it). Screenshots are `Page.captureScreenshot`; a
   full page is captured beyond the viewport, and the clip's scale is the
-  display's scale without the page's zoom.
+  display's scale without the page's zoom. The answer (tens of MB for a full
+  page) leaves the UI thread as text and is read on a blocking worker.
   Ctrl+C / Ctrl+X / Ctrl+V and Shift+Delete are refused (`drive.rs`
   `touches_pasteboard`); the popup-`<select>` and color-input guards hold as
   on macOS. A ctrl-click is sent (it is the context-menu gesture only on

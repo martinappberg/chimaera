@@ -106,12 +106,18 @@ app-build` (never the root `cargo`).
   the page's scripts can reach neither, so a page cannot forge a chord, a link click, a
   selection or a page send. The view's own accelerators and zoom keys are off; chords the page
   leaves alone come back through the bridge, including F5 and Alt chords, and the workbench
-  steps the page's zoom. Chromium never hands a wheel from one window to another, so over a
+  steps the page's zoom. A text field in the page keeps its editing chords (Ctrl+Shift+Arrow
+  selects a word there instead of moving pane focus). Chromium never hands a wheel from one window to another, so over a
   passive embed card the bridge holds the wheel back and the shell plays it into the window's
   page. A renderer that dies is reloaded at most twice a minute. The agent browser drives a
   view through its DevTools protocol (`win/agent.rs`: input events the page sees as trusted,
   with no real pointer or keyboard focus moved; screenshots; evals in a world of the agent's
-  own), with the same refusals as macOS plus Ctrl+C / Ctrl+X / Ctrl+V. Linux has no pane views
+  own). Its refusals are the macOS ones with two differences: the clipboard chords it refuses
+  are Ctrl+C / Ctrl+X / Ctrl+V and Shift+Delete (on macOS ⌘C / ⌘X / ⌘V and ⌃V), and a
+  ctrl-click is sent as a plain modified click (on macOS it is the context-menu gesture and
+  refused). A view asks the machine for nothing: no download, permission prompt, sign-in or
+  certificate dialog, external protocol handler or print preview, in a user's pane as in an
+  agent's. Linux has no pane views
   yet: `native_view_show` refuses there and the page keeps its iframe
   ([crates/chimaera-app/REFERENCE.md](../../crates/chimaera-app/REFERENCE.md#pane-views-on-windows)).
 - **The askpass wiring stays the app's own.** The local daemon is spawned without the app's

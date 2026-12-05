@@ -68,12 +68,15 @@ pub(in crate::shell::native_view) async fn drive(
     label: String,
     action: DriveAction,
 ) -> Result<Value, String> {
-    let key = label.clone();
-    on_main(app, move || {
-        wake(&key);
-        Ok(())
-    })
-    .await?;
+    // Letting go is the one action that is not the agent at work.
+    if !matches!(action, DriveAction::Uninstrument) {
+        let key = label.clone();
+        on_main(app, move || {
+            wake(&key);
+            Ok(())
+        })
+        .await?;
+    }
     match action {
         DriveAction::Eval {
             body,
@@ -694,10 +697,7 @@ async fn screenshot(
     if format == ShotFormat::Jpeg {
         params["quality"] = quality.into();
     }
-    let shot = capture(app, &label, params).await?;
-    let Value::String(data) = shot.get("data").cloned().unwrap_or(Value::Null) else {
-        return Err("the view drew nothing".into());
-    };
+    let data = capture(app, &label, params).await?;
     let (image_width, image_height) = image_size(&data, format).unwrap_or((
         px_width as u32,
         (region.height * px_width / region.width) as u32,
