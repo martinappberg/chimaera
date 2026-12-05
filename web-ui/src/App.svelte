@@ -5384,12 +5384,12 @@
                     if (e.detail > 0) e.currentTarget.blur();
                   }}
                   oncontextmenu={(e) =>
-                    contextMenu.openAt(
-                      e,
-                      g.earlier.length > 1
-                        ? [{ label: "Archive all", onSelect: () => void recentsRail.archiveRows(g.earlier) }]
-                        : [],
-                    )}
+                    contextMenu.openAt(e, [
+                      {
+                        label: g.earlier.length > 1 ? "Archive all" : "Archive",
+                        onSelect: () => void recentsRail.archiveRows(g.earlier),
+                      },
+                    ])}
                 >
                   <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
                     <path
@@ -7152,6 +7152,10 @@
     text-align: left;
     color: var(--muted);
     cursor: pointer;
+    /* A right-click must open the row's menu, never select its word (the
+       selection would offer "reference in agent"). */
+    -webkit-user-select: none;
+    user-select: none;
     transition: color 0.12s ease;
   }
   .earlier-fold:hover {

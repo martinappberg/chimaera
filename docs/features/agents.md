@@ -598,7 +598,8 @@ which the free plans still have. Once available, the host's account-specific cat
   - **Ended threads.** A thread you close leaves the rail but stays with its parent: the group
     ends in one quiet line, "3 earlier". Click it to list them; click one to pick it back up
     under the same parent. Right-click a row → **Archive** hides one; right-click "N earlier"
-    (more than one) → **Archive all** hides them together, with the same Undo as Recents.
+    → **Archive all** (**Archive** when it is one) hides them together, with the same Undo as
+    Recents.
     `⌃⌘A` steps through the rows as drawn, so it skips the threads a fold hides.
   - **A parent that ends** takes its ended threads with it. In the short Recents list its row
     shows `+3`; the full list draws the threads under it. Reopening the parent brings them back
