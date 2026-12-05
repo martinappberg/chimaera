@@ -750,6 +750,68 @@ async fn a_loop_wakeup_fires_as_a_named_turn_and_the_row_knows_whats_next() {
     );
 }
 
+/// A resume that left a background shell unfinished: claude runs its own
+/// notice as a turn before it reads the first message, and that turn's
+/// `result` arrives between the message's `queued` and `started` frames. The
+/// turn the send opened stays open and takes the answer. Ending it on that
+/// result left the answer in a second turn with no user message, which the
+/// UI labels "Resumed on its own".
+#[tokio::test]
+async fn a_result_before_the_first_message_is_read_leaves_its_turn_open() {
+    let fx = fixture();
+    fx.manager
+        .spawn(&ClaudeAdapter, spec("s-notice", &fx.cwd, "resume-notice"))
+        .expect("spawn");
+    let att = fx.manager.attach("s-notice", 0).expect("attach");
+    let mut seen: Vec<Arc<SeqEvent>> = att.replay.clone();
+    let mut rx = att.live;
+    let turns = |seen: &[Arc<SeqEvent>]| -> Vec<String> {
+        dedup_by_seq(seen)
+            .into_iter()
+            .filter_map(|e| match &e.ev {
+                AgentEvent::UserMessage { .. } => Some("user".to_string()),
+                AgentEvent::TurnStarted { turn_id } => Some(format!("start {turn_id}")),
+                AgentEvent::TurnCompleted { turn_id, .. } => Some(format!("done {turn_id}")),
+                AgentEvent::TurnAborted { turn_id, .. } => Some(format!("aborted {turn_id}")),
+                _ => None,
+            })
+            .collect()
+    };
+
+    send_text(&fx, "s-notice", "which file did I first ask you to read?").await;
+    let done = wait_for(
+        &mut rx,
+        &mut seen,
+        "the answer's turn end",
+        |ev| matches!(ev, AgentEvent::TurnCompleted { usage, .. } if usage.output_tokens == 9),
+    )
+    .await;
+    assert_eq!(turns(&seen), ["user", "start t1", "done t1"]);
+    assert_eq!(prose(&seen, "t1"), "You first asked me to read notes.md.");
+    let AgentEvent::TurnCompleted { usage, .. } = &done.ev else {
+        unreachable!()
+    };
+    assert_eq!(
+        usage.cost_usd,
+        Some(0.43),
+        "the answer's result, not the notice's"
+    );
+
+    // The next message is an ordinary turn of its own.
+    send_text(&fx, "s-notice", "thanks").await;
+    wait_for(
+        &mut rx,
+        &mut seen,
+        "the second turn end",
+        |ev| matches!(ev, AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "t2"),
+    )
+    .await;
+    assert_eq!(
+        turns(&seen),
+        ["user", "start t1", "done t1", "user", "start t2", "done t2"]
+    );
+}
+
 /// Claude's `--resume` keeps a conversation's jobs (and goal) but no
 /// wakeup: a respawn that resumes starts from what the journal last said
 /// about them; a fresh conversation in the same journal starts with none.

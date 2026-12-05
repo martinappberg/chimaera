@@ -299,6 +299,18 @@ struct Taken {
     deadline: std::time::Instant,
 }
 
+/// The message an idle send opened a turn with, while the CLI has not yet
+/// reported reading it (`command_lifecycle started`).
+struct UnreadOpener {
+    id: String,
+    /// The CLI said it waits in its queue (`queued`), so a `result` that
+    /// does not name it belongs to a turn the CLI ran ahead of it.
+    queued: bool,
+    /// Such a result was set aside. If the CLI then drops the message, no
+    /// other frame ends the turn the send opened.
+    result_set_aside: bool,
+}
+
 /// `system/init` capability: the CLI reports each queued message's fate on
 /// `command_lifecycle` frames (`queued` → `started` → a terminal state).
 const MSG_LIFECYCLE_CAPABILITY: &str = "msg_lifecycle_v1";
@@ -1290,6 +1302,12 @@ struct ClaudeMapper {
     /// (`interrupt.for_user_message_uuids`: a Stop names its own turn, so one
     /// that lands after that turn ended spares the next).
     turn_messages: Vec<String>,
+    /// The message whose idle send opened the running turn, until the CLI
+    /// reports reading it. The turn opens at the send, but the CLI may run
+    /// a turn of its own first (after a resume, the notice for a background
+    /// shell the previous process left unfinished), and that turn's `result`
+    /// must not end this one.
+    unread_opener: Option<UnreadOpener>,
     /// Whether the latest `system/init` advertised
     /// [`WAKEUP_SOURCE_CAPABILITY`]: then a self-opened turn's `started`
     /// names its scheduler fire, and one that names none was not a fire.
@@ -1442,6 +1460,7 @@ impl ClaudeMapper {
             held_cancels: HashSet::new(),
             taken: None,
             turn_messages: Vec::new(),
+            unread_opener: None,
             next_ctl: 0,
         }
     }
@@ -1663,6 +1682,7 @@ impl ClaudeMapper {
             // (live 2.1.310: `turn: "stopped"` for a wakeup turn after A;
             // `turn: "spared"` for B, dequeued as the Stop naming A landed).
             self.turn_starting = false;
+            self.unread_opener = None;
             self.reset_compaction_for_new_turn();
             self.turn_n += 1;
             self.turn_active = true;
@@ -4330,8 +4350,13 @@ impl ClaudeMapper {
         // TurnCompleted/TurnAborted. A genuine turn always streamed content,
         // so `ensure_turn` fired and this is true — the normal case is
         // unchanged.
-        let was_active = self.turn_active;
-        self.turn_active = false;
+        // A result that lands while the message this turn was opened for
+        // still waits in the CLI's queue ends a turn the CLI ran ahead of
+        // it. The open turn goes on to that message's answer: no turn end,
+        // and no context refresh for a turn that is still running.
+        let ahead_of_opener = self.result_is_ahead_of_opener(frame);
+        let was_active = self.turn_active && !ahead_of_opener;
+        self.turn_active = ahead_of_opener;
         // Consume before settling tools: it decides whether their terminal
         // presentation is a neutral user stop or a genuine failure.
         // Consumed at EVERY result so a late interrupt can never relabel the
@@ -4414,6 +4439,59 @@ impl ClaudeMapper {
         // Messages already in the CLI's own queue need nothing here: the CLI
         // runs them itself and their lifecycle frames resolve them.
         self.flush_held_at_turn_end(step);
+    }
+
+    /// Whether this `result` ends a turn the CLI ran before reading the
+    /// message the open turn was sent for. Live 2.1.337: after a resume that
+    /// left a background shell unfinished, the CLI runs its own notice as a
+    /// turn first, with no API call, and that turn's result lands between
+    /// the message's `queued` and `started` frames. A result names every
+    /// message its turn consumed (`user_message_uuids`), so one that names
+    /// the message is its own turn even if `started` never came. Anything
+    /// else ends the open turn, as before: the CLI must have said the
+    /// message waits.
+    fn result_is_ahead_of_opener(&mut self, frame: &Value) -> bool {
+        let Some(opener) = self.unread_opener.as_mut() else {
+            return false;
+        };
+        let id = Some(opener.id.as_str());
+        let named = frame["user_message_uuid"].as_str() == id
+            || frame["user_message_uuids"]
+                .as_array()
+                .is_some_and(|read| read.iter().any(|u| u.as_str() == id));
+        if self.turn_active && self.native_queue == Some(true) && opener.queued && !named {
+            opener.result_set_aside = true;
+            return true;
+        }
+        self.unread_opener = None;
+        false
+    }
+
+    /// The lifecycle of the message an idle send opened the running turn
+    /// with: `queued` says it waits in the CLI's queue, `started` that the
+    /// CLI read it (the next result is its own). A message the CLI drops
+    /// instead never gets a result; if one was set aside for it, the turn
+    /// ends here.
+    fn note_opener_lifecycle(&mut self, id: &str, state: Option<&str>, step: &mut DriverStep) {
+        let Some(opener) = self.unread_opener.as_mut().filter(|o| o.id == id) else {
+            return;
+        };
+        match state {
+            Some("queued") => opener.queued = true,
+            Some("started") => self.unread_opener = None,
+            Some(ended @ ("completed" | "cancelled" | "discarded" | "refused")) => {
+                let stranded = opener.result_set_aside && self.turn_active;
+                self.unread_opener = None;
+                if stranded {
+                    self.on_result(
+                        &json!({ "type": "result", "is_error": ended != "completed",
+                            "result": "the message was dropped before the agent read it" }),
+                        step,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The fallback's turn-end flush. A stop/failure ends only the CURRENT
@@ -4505,6 +4583,7 @@ impl ClaudeMapper {
         let Some(id) = frame["command_uuid"].as_str() else {
             return;
         };
+        self.note_opener_lifecycle(id, frame["state"].as_str(), step);
         if self.taken.as_ref().is_some_and(|t| t.id == id) {
             match frame["state"].as_str() {
                 // Live 2.1.310: a Stop that crossed its intake reports it
@@ -4773,6 +4852,11 @@ impl ClaudeMapper {
             self.interrupt_grace = None;
             self.cli_turn = None;
             self.turn_messages = vec![uuid.clone()];
+            self.unread_opener = Some(UnreadOpener {
+                id: uuid.clone(),
+                queued: false,
+                result_set_aside: false,
+            });
             self.reset_compaction_for_new_turn();
             self.turn_n += 1;
             self.turn_active = true;
@@ -5566,6 +5650,7 @@ impl ClaudeMapper {
         }
         let turn_id = self.turn_id();
         self.turn_active = false;
+        self.unread_opener = None;
         self.turn_starting = false;
         self.settle_compaction_at_turn_end(&mut step);
         self.interrupt_requested = false;
@@ -8205,6 +8290,118 @@ pub(crate) mod tests {
             "stale interrupt cleared at the result boundary: {:?}",
             step.events
         );
+    }
+
+    fn lifecycle_init() -> Value {
+        json!({ "type": "system", "subtype": "init", "session_id": "native-1",
+            "capabilities": ["msg_lifecycle_v1"] })
+    }
+
+    /// The `result` of a turn the CLI ran by itself, with no API call (live
+    /// 2.1.283 and 2.1.337): no message uuids, the previous total cost.
+    fn own_turn_result() -> Value {
+        json!({ "type": "result", "subtype": "success", "is_error": false,
+            "num_turns": 0, "duration_ms": 1608, "duration_api_ms": 0,
+            "stop_reason": null, "total_cost_usd": 0.42, "usage": { "iterations": [] } })
+    }
+
+    fn turn_marks(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnStarted { turn_id } => Some(format!("start {turn_id}")),
+                AgentEvent::TurnCompleted { turn_id, .. } => Some(format!("done {turn_id}")),
+                AgentEvent::TurnAborted { turn_id, .. } => Some(format!("aborted {turn_id}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A resume that left a background shell unfinished (the transcript of a
+    /// real 2.1.337 session): the CLI runs its own "didn't finish before the
+    /// previous session ended" notice as a turn first, and that turn's
+    /// `result` lands between the sent message's `queued` and `started`. It
+    /// is not the message's turn: the turn the send opened stays open and
+    /// takes the answer, instead of ending empty and leaving the answer in a
+    /// turn nobody sent.
+    #[test]
+    fn a_result_before_the_sent_message_is_read_does_not_end_its_turn() {
+        let mut m = mapper();
+        let (ours, step) = send_text(&mut m, "which file did I ask for?", false);
+        let mut events = step.events;
+        for frame in [
+            lifecycle_init(),
+            lifecycle(&ours, "queued"),
+            own_turn_result(),
+            lifecycle(&ours, "started"),
+            lifecycle_init(),
+            text_frame("msg-1", "claude-sonnet-5-5", "notes.md"),
+        ] {
+            events.extend(m.on_frame(&frame).events);
+        }
+        assert_eq!(turn_marks(&events), ["start t1"], "{events:?}");
+        assert!(m.turn_active, "the message's turn is still running");
+
+        let mut answered = result_frame();
+        answered["user_message_uuids"] = json!([ours]);
+        events.extend(m.on_frame(&answered).events);
+        events.extend(m.on_frame(&lifecycle(&ours, "completed")).events);
+        assert_eq!(turn_marks(&events), ["start t1", "done t1"], "{events:?}");
+        assert!(!m.turn_active);
+    }
+
+    /// Only a message the CLI said is waiting holds its turn open: a result
+    /// with no `queued` frame before it, or one that names the message (a
+    /// `started` frame that never came), ends the turn as before.
+    #[test]
+    fn a_result_ends_the_turn_unless_the_message_is_known_to_wait() {
+        let mut m = mapper();
+        m.on_frame(&lifecycle_init());
+        send_text(&mut m, "one", false);
+        let step = m.on_frame(&own_turn_result());
+        assert_eq!(turn_marks(&step.events), ["done t1"], "no queued frame");
+
+        let (ours, _) = send_text(&mut m, "two", false);
+        m.on_frame(&lifecycle(&ours, "queued"));
+        let mut named = result_frame();
+        named["user_message_uuids"] = json!([ours]);
+        let step = m.on_frame(&named);
+        assert_eq!(turn_marks(&step.events), ["done t2"], "the result names it");
+
+        // A CLI that reports no lifecycle never says a message waits.
+        let mut old = mapper();
+        old.on_frame(&json!({ "type": "system", "subtype": "init", "session_id": "native-1" }));
+        let (ours, _) = send_text(&mut old, "three", false);
+        old.on_frame(&lifecycle(&ours, "queued"));
+        let step = old.on_frame(&own_turn_result());
+        assert_eq!(turn_marks(&step.events), ["done t1"]);
+    }
+
+    /// The CLI dropping the waiting message after its own turn's result was
+    /// set aside ends the turn the send opened: nothing else would.
+    #[test]
+    fn a_waiting_opener_the_cli_drops_ends_its_turn() {
+        let mut m = mapper();
+        m.on_frame(&lifecycle_init());
+        let (ours, _) = send_text(&mut m, "hi", false);
+        m.on_frame(&lifecycle(&ours, "queued"));
+        assert!(turn_marks(&m.on_frame(&own_turn_result()).events).is_empty());
+        let step = m.on_frame(&lifecycle(&ours, "discarded"));
+        assert_eq!(
+            turn_marks(&step.events),
+            ["aborted t1"],
+            "{:?}",
+            step.events
+        );
+        assert!(!m.turn_active);
+
+        // Dropped while the CLI's own turn still runs: that turn's result
+        // ends it.
+        let (ours, _) = send_text(&mut m, "again", false);
+        m.on_frame(&lifecycle(&ours, "queued"));
+        assert!(m.on_frame(&lifecycle(&ours, "cancelled")).events.is_empty());
+        let step = m.on_frame(&own_turn_result());
+        assert_eq!(turn_marks(&step.events), ["done t2"]);
     }
 
     /// The `was_active` guard: a result can arrive with NO turn open — e.g. the

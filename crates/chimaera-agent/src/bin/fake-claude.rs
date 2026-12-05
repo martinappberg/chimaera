@@ -41,7 +41,11 @@
 //! `FAKE_LOOP_DELAY_MS` as a turn opened by an unsent command, `FAKE_LOOP_TICKS`
 //! times, plus an every-10-minutes `CronCreate` job; `/goal <cond>` sets a goal
 //! and fails one check; `/goal clear` clears it; "Stop the loop." stops both;
-//! a message with "everything" runs the `showcase` turn instead).
+//! a message with "everything" runs the `showcase` turn instead),
+//! `resume-notice` (a resume that left a background shell unfinished, as
+//! 2.1.337 frames it: the CLI runs its own notice as a turn with no API call
+//! before it reads the first message, so that turn's `result` lands between
+//! the message's `queued` and `started`; every turn ends itself).
 
 use std::io::{BufRead, Write};
 
@@ -217,6 +221,11 @@ fn main() {
                     "loop" => {
                         run_loop_turn(&frame, &loop_stop);
                         turn_active = false;
+                    }
+                    "resume-notice" => {
+                        run_resume_notice_turn(&frame, turn_count == 0);
+                        turn_active = false;
+                        turn_count += 1;
                     }
                     _ => run_canned_turn(),
                 }
@@ -1251,6 +1260,49 @@ fn tool_result_with(id: &str, content: &str, result: Value) {
 
 /// `loop` mode's `system/init`: 2.1.310 names each scheduler fire on its
 /// `started` frame and says so with `lifecycle_wakeup_source_v1`.
+/// The first message after a resume that left a background shell unfinished
+/// (the transcript of a real 2.1.337 session; PROTOCOL.md Pass 71). The CLI
+/// has queued its own "Background shell command didn't finish before the
+/// previous session ended" notice ahead of the message and runs it as a
+/// turn: `system/init`, then a `result` with no API call and no message
+/// uuids. Only then is the message read (`started`) and answered, by a
+/// result that names it.
+fn run_resume_notice_turn(frame: &Value, first: bool) {
+    let uuid = frame["uuid"].as_str().unwrap_or_default().to_string();
+    let lifecycle = |state: &str| {
+        emit(json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state }));
+    };
+    let init = || {
+        emit(
+            json!({ "type": "system", "subtype": "init", "session_id": "fake-native-1",
+            "model": "fake-model", "permissionMode": "default", "slash_commands": ["compact"],
+            "capabilities": ["msg_lifecycle_v1"] }),
+        );
+    };
+    lifecycle("queued");
+    if first {
+        init();
+        emit(
+            json!({ "type": "result", "subtype": "success", "is_error": false,
+            "session_id": "fake-native-1", "num_turns": 0, "duration_ms": 1608,
+            "duration_api_ms": 0, "stop_reason": null, "total_cost_usd": 0.42,
+            "usage": { "input_tokens": 0, "output_tokens": 0, "iterations": [] } }),
+        );
+    }
+    lifecycle("started");
+    init();
+    stream(json!({ "type": "message_start", "message": { "id": "mr-1" } }));
+    stream_text("mr-1", "You first asked me to read notes.md.");
+    emit(
+        json!({ "type": "result", "subtype": "success", "is_error": false,
+        "session_id": "fake-native-1", "num_turns": 1, "duration_ms": 900,
+        "stop_reason": "end_turn", "total_cost_usd": 0.43,
+        "usage": { "input_tokens": 12, "output_tokens": 9 },
+        "user_message_uuid": uuid, "user_message_uuids": [uuid] }),
+    );
+    lifecycle("completed");
+}
+
 fn loop_init() -> Value {
     json!({ "type": "system", "subtype": "init", "session_id": "fake-native-1",
         "model": "fake-model", "permissionMode": "default", "slash_commands": ["compact"],

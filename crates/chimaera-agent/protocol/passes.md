@@ -2260,3 +2260,29 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 
 - Hermetic: `agent_state::tests::a_subagent_stop_sets_no_state` (with `PreCompact` / `PostCompact`), `tests::agents::agent_events_state_transitions` (the captured compaction sequence and a typed late `SubagentStop` on a finished session).
 - Live, on an isolated daemon (claude 2.1.332, haiku): a Claude terminal read `finished` after a turn and still `finished` after `/compact`.
+
+## Pass 71 — 2026-12-05: a `result` that lands before the sent message is read (claude 2.1.337, no model turn)
+
+The trigger: a Claude chat ran a `run_in_background` command, the daemon restarted, and the first message sent to the resumed conversation journaled `TurnStarted t1` → `Init` → `TurnCompleted t1` (1608 ms, the previous total cost) → `Init` → `TurnStarted t2` → the answer. The answer sat in a turn with no user message, which the UI labels "Resumed on its own". Pass 33 saw the same empty `result` and did not adopt it. Sources: that session's chat journal, the CLI's own transcript of it (`queue-operation` rows), and the 2.1.337 binary's schema text. Nothing was sent to a model.
+
+### Observed
+
+- **The order, from the CLI's transcript:** the notice (`<task-notification>… <status>stopped</status><summary>Background shell command didn't finish before the previous session ended</summary>`) is enqueued and dequeued 0.1 s later; the sent message is enqueued 0.6 s after that; the notice's `user` row (`origin: {kind: "task-notification"}`) is written 0.9 s later and the sent message is dequeued 0.16 s after it. The notice's turn made no API call. The model read the notice beside the sent message, as a `[SYSTEM NOTIFICATION - NOT USER INPUT]` reminder.
+- **So on stdout** the notice turn's `result` comes after the sent message's `command_lifecycle queued` and before its `started`. The frames themselves were not captured: the order is the transcript's, with Pass 53's live trace of an idle send (`queued`, `started`, `system/init`).
+- **Schema, 2.1.337:** `result.user_message_uuids` is how "a consumer that sent any of them can bind this result to its own send"; it and `user_message_uuid` are absent on a turn that consumed no client message and on zeroed results. `result.queued_turn_count` counts the user's sends still waiting when the result was produced ("at least one more user turn (and result) follows"), without the CLI's own queue entries.
+
+### Adopted
+
+- The driver keeps the message an idle send opened a turn with (`unread_opener`) until its `started`. A `result` that arrives after that message's `queued`, before its `started`, and does not name it is the CLI's own turn: no turn end, no context refresh, and the open turn takes the answer. A result that names the message ends the turn even without a `started`. With no `queued` frame seen (an older CLI, or a result that outran it), a result ends the turn as before.
+- If the CLI drops the waiting message after a result was set aside, the turn ends there (`TurnAborted`), since no other frame would end it.
+- Codex and ACP need nothing: Codex hands a message over as the input of `turn/start` and ends a turn by its id (`turn/completed {turn.id}`), and an ACP turn ends with the answer to its own `session/prompt` request, so neither can end the user's turn on another turn's end.
+
+### Not adopted
+
+- `queued_turn_count` is not read: the `queued` frame already says the message waits.
+- A Stop sent in the gap stops the notice's turn, and the CLI then runs the sent message (a Stop keeps the queue). The turn stays open and takes that answer; the user stops it with a second Stop.
+
+### Gate (Pass 71)
+
+- Hermetic: `claude::tests::a_result_before_the_sent_message_is_read_does_not_end_its_turn`, `a_result_ends_the_turn_unless_the_message_is_known_to_wait`, `a_waiting_opener_the_cli_drops_ends_its_turn`; `tests/manager.rs` `a_result_before_the_first_message_is_read_leaves_its_turn_open` against fake-claude's `resume-notice` mode (it failed before the change with `start t1, done t1, start t2, done t2`).
+- Live: not run. `just chat-smoke` (billed) was not run for this change, and no live case resumes a conversation with a background shell left unfinished.
