@@ -605,3 +605,11 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from the #44 
   on the site as an explicitly-labeled beta — OS-detected primary button included — rather than
   withhold it. Honesty via labeling, not hiding; don't re-hide the Windows download thinking you're
   honoring the gate.)
+
+### Why the Windows app draws its own single-row title bar — _Intent pending_
+
+Shipped 2026-12-05 after the maintainer asked whether the File / Edit / View row could look more
+modern on Windows and said to build the single-row version. Their reasons, and what about it is
+deliberate (the menu behind the mark, Alt and F10 staying with a terminal, the native-frame
+fallback), have not been captured yet: run **capture-feature-intent** with them before treating
+any of it as settled.
