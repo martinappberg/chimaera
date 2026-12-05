@@ -10,7 +10,10 @@ repo-root [AGENTS.md](../../../../AGENTS.md). The chat surface next door is
 **`schema.ts` is the single source of truth.** Every setting — its key, type,
 default, label, and grouping — is declared there once; the form (`SettingRow`,
 `AgentsSettings`) and the raw editor (`SettingsJson`) both derive from it. Add a
-setting by adding it to the schema, not by hand-wiring a control.
+setting by adding it to the schema, not by hand-wiring a control. A retired
+enum value a settings file may still hold is an entry in that setting's
+`aliases` (`sanitize` reads it as the option it became; the daemon must read it
+the same way): `agents.communication.wakes` keeps `auto` → `always`.
 
 `chat.codexSteering` is launch-scoped: its Agent default preserves the native
 Codex configuration; the Next step / Immediate choices override only newly
@@ -59,8 +62,11 @@ sessions; daemon-read: Agent default writes nothing, On/Off write the value; a c
 switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 50–90%; Claude's
 `--settings` env and Codex's thread config, from a session's next start or resume) — then **Agent communication** — `agents.communication.enabled`,
 `agents.communication.wakes` and `agents.communication.freeSubagents`, plus
-`agents.openItems.enabled` (agents note decisions and open questions) and
-`mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
+`agents.openItems.enabled` (agents note decisions and open questions),
+`agents.threads.enabled` (conversations started under an agent, shown under it
+in the rail; agents may suggest one; `threadsEnabled()` in `store.svelte.ts` is
+the reactive reader the chat uses), `agents.threads.reportsWake` (a suggested
+thread's finished turn starts its parent; off, it waits for Wake) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
 (`SettingsView` `isCommsDef`). Rows in the Agents category render only through
 these named blocks, so a new Agents row must be added to one of them. The schema has no "show only when" yet, so the
 wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chromium the
@@ -71,7 +77,9 @@ sits between Context and Agent communication; `SettingsView` picks it out by id 
 its code kept for a later return: off, `App.svelte` mounts no panel (even one a window
 remembered open), reports the chrome unavailable (so `layout/PaneTabs` draws no icon),
 lets the ⌘J chord pass through, drops the Quick Open entry and hands the dashboard no
-Mastermind; Settings hides the `keys.mastermind` row (`gates.ts` `settingRowHidden`).
+Mastermind; Settings hides both the `mastermind.enabled` switch and the `keys.mastermind` row
+(`gates.ts` `settingRowHidden`; the key is still read from the settings file, and both rows show
+where it is on).
 Rosters keep filtering out a bound Mastermind session either way.
 
 ## File map

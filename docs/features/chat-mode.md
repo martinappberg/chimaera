@@ -802,7 +802,7 @@ unused week reads 0%); an
 - **The task list is the plan card, whichever tool spells it.** Every plan source — Claude's `TodoWrite` or its incremental `TaskCreate`/`TaskUpdate`/`TaskList` family, chimaera's `update_plan`, Codex's built-in `update_plan`, an ACP agent's plan — arrives as the one `plan` level-set, and none leaves bookkeeping rows in the transcript. The Task family carries more than a checklist, so its rows can show **who owns a step** (`@name`) and **what blocks it** (a dashed checkbox and "after #1": a blocked task is still `todo`), plus a muted detail line when the task's description says more than its subject. Blockers are filtered to ones still open, so finishing a dependency visibly unblocks its dependents. The in-progress summary prefers the agent's own present-continuous `activeForm` ("Running tests"). Plans without these fields render without them.
 - **Chats are asked to keep a plan card, each in its own runtime's words.** The chimaera MCP server's `initialize` instructions ask a chat for the card on any request that edits files or runs more than one command, and the wording depends on the runtime and surface (`mcp.rs` `task_list_instructions(kind, chat)`, `plan_tool_for`). A **Claude chat** is offered chimaera's `update_plan` tool (a whole-list level-set of `{content, status}` steps that the daemon journals as the normalized `plan` event) and asked to use it: Claude Code offers no TaskCreate/TaskUpdate under `-p` (probed on 2.1.300). A **Codex chat** uses its built-in `update_plan`, explicitly enabled by the driver through `config: {"tools.update_plan.enabled": true}` on thread start, resume and fork. The native tool defaults to disabled; an app-server launch flag alone did not expose it in the live probe. No second MCP task tool is offered (PROTOCOL.md Pass 48). `update_plan` also takes `{advance: true}` — finish the step in progress, start the next — against a bounded per-session copy of the plan, and every reply names the step now in progress and how many remain, so keeping the card current costs one small call per step. Every runtime's paragraph asks for steps of a few words, no explanations, and for the whole list to be sent again, revised, when the work changes; the finish rule asks the agent to update the list itself before its final reply (completed only for finished work, in_progress only for work still running, pending for the rest). The plan paragraph leads chimaera's instructions (directly after active plugins' guidance, which has a budget of its own: [plugins](plugins.md)) so it always falls within the first 4096 characters Claude Code keeps. An **Antigravity chat** is offered the same `update_plan` and the same paragraph (it has no plan tool of its own; its calls draw no row). The other **ACP chats** are told what their runtime really has (live-probed, PROTOCOL.md Pass 45) and are not offered chimaera's tool: a **Cursor chat** is pointed at its built-in TodoWrite, whose list reaches the client as `cursor/update_todos` and draws the card (`acp.rs` folds `merge: true` by id, answers the documented `accepted` outcome, and hides the agent's own `Update TODOs` rows); a **Grok chat** at its `todo_write`, which arrives as the ACP `plan` update (its `todo_write` rows are hidden too). A **terminal session** of any kind gets neither: its own task list renders in the terminal. `update_plan` stays in `mcp::ALWAYS_ALLOWED_TOOLS` (Claude `permissions.allow`; Codex and the ACP chats `mcp_auto_approve`), harmless where the tool isn't listed, and the Claude driver hides its `mcp__chimaera__update_plan` call row (`claude.rs` `CHIMAERA_PLAN_TOOL`). A plan written as a file or prose draws nothing.
 - **A compacted chat gets its plan back.** A compaction's summary keeps no MCP tool state, and a long Claude chat whose context was compacted stopped updating its card. When a chat's context is compacted (automatically or by `/compact`) and its plan still has a step not completed, the agent is handed a short note, invisible in the transcript and starting no turn: every step with its tool status word (`completed`, `in_progress`, `pending`; each cut to 80 characters, the oldest completed steps folded past about 1.5 KB) and how to keep the card current (`chimaera_agent::model::plan_reanchor_note`). A **Claude chat** gets it as the answer of its `SessionStart` `compact` command hook (the plan `update_plan` last drew, `mcp::PLANS`), with the line to load the tool through ToolSearch should the model think it unloaded; a **Codex chat** through the driver's `thread/inject_items` right after the `contextCompaction` item completes (Codex's own last plan), together with the cluster developer note, which a compaction drops too. No plan, or every step completed: no note. The ACP chats get none (no compaction signal reaches the driver), and a daemon restart forgets the plan (PROTOCOL.md Pass 69).
-- **Pre-allowed chimaera tools are silent on every chat runtime.** `mcp::ALWAYS_ALLOWED_TOOLS` (`notify`, `highlight_result`, the document tools, `open_browser`, `update_plan`, `open_items`, the agent browser's read tools plus `browser_navigate`/`browser_show`/`browser_close`) and an active plugin's tools raise no permission card: Claude through the generated `permissions.allow`, Codex through `SpawnSpec.mcp_auto_approve` (its app-server elicits every MCP call), and since Pass 45 the ACP chats (Antigravity, Grok, Cursor) through the same `mcp_auto_approve`, which `chat.rs` sets for them and the ACP driver answers at the `session/request_permission` with the offered allow-once option. Each agent names an MCP call in its own live-captured shape, and the driver pre-approves only an exact match — one server, a listed tool, the title agreeing with the structured fields — so a shell command, another server, an unlisted tool such as `list_terminals`, or a reworded frame still asks. The agent keeps no standing grant (never allow-always), so what runs silently is exactly the daemon's list. **Verified live (2026-10-15, Pass 45)** in this worktree's isolated daemon, one turn each asking for `notify`, `open_browser` and `list_terminals`: a Cursor chat and a Grok chat each journaled three tool rows and exactly one `permission_request` — `list_terminals` — with `notify` and `open_browser` run unasked; the same Cursor turn then drew three `plan` level-sets from its TodoWrite (`alpha`/`beta`: todo → done/todo → done/done) and a kept chat showed the card with 1/3 done, the second step in flight and no `Update TODOs` rows; Grok's `todo_write` drew its `plan` (`alpha` done, `beta` todo). An Antigravity chat (its managed package copied into the isolated daemon's own root) did the same: three rows, one ask for `list_terminals`. `just chat-smoke-acp` passed for all three (the Cursor case now asks through a shell command: Cursor applies its own file edits without a permission request, and only a command outside its allowlist asks).
+- **Pre-allowed chimaera tools are silent on every chat runtime.** `mcp::ALWAYS_ALLOWED_TOOLS` (`notify`, `highlight_result`, the document tools, `open_browser`, `update_plan`, `open_items`, `suggest_thread`, the agent browser's read tools plus `browser_navigate`/`browser_show`/`browser_close`) and an active plugin's tools raise no permission card: Claude through the generated `permissions.allow`, Codex through `SpawnSpec.mcp_auto_approve` (its app-server elicits every MCP call), and since Pass 45 the ACP chats (Antigravity, Grok, Cursor) through the same `mcp_auto_approve`, which `chat.rs` sets for them and the ACP driver answers at the `session/request_permission` with the offered allow-once option. Each agent names an MCP call in its own live-captured shape, and the driver pre-approves only an exact match — one server, a listed tool, the title agreeing with the structured fields — so a shell command, another server, an unlisted tool such as `list_terminals`, or a reworded frame still asks. The agent keeps no standing grant (never allow-always), so what runs silently is exactly the daemon's list. **Verified live (2026-10-15, Pass 45)** in this worktree's isolated daemon, one turn each asking for `notify`, `open_browser` and `list_terminals`: a Cursor chat and a Grok chat each journaled three tool rows and exactly one `permission_request` — `list_terminals` — with `notify` and `open_browser` run unasked; the same Cursor turn then drew three `plan` level-sets from its TodoWrite (`alpha`/`beta`: todo → done/todo → done/done) and a kept chat showed the card with 1/3 done, the second step in flight and no `Update TODOs` rows; Grok's `todo_write` drew its `plan` (`alpha` done, `beta` todo). An Antigravity chat (its managed package copied into the isolated daemon's own root) did the same: three rows, one ask for `list_terminals`. `just chat-smoke-acp` passed for all three (the Cursor case now asks through a shell command: Cursor applies its own file edits without a permission request, and only a command outside its allowlist asks).
 - **Pinned work.** Tasks, subagents and background work distinguish what the agent plans to do,
   who is working, and what continues in the background. Only non-empty cards render. Three or more
   kinds, including goals and schedules, fold into one labelled [work strip](loops-and-goals.md#the-folded-work-strip),
@@ -1055,6 +1055,76 @@ unused week reads 0%); an
 
 **Verified live (2026-11-29, the same run):** `open_items` through a chat's MCP endpoint: a first call, a reworded item ("Updated · …" for that item only), an identical call (nothing journaled), `[]`, and every refusal (a sixth item, a missing field, over-long text, a duplicate id, line breaks and control characters, a terminal session, the setting off); no tool row for the stand-in claude's own `mcp__chimaera__open_items` calls; the folded card, one row open at a time, rows 26 px with and without hover; "raised" and "updated" links landing on their lines, also from the dashboard into a long chat that was not open yet; Reply quoting the question; after a daemon restart with a real resume the card and the roster kept the same items and stamps and a reworded item drew exactly one "Updated" line; a fork and a fresh conversation started with none; a symlink out of the workspace and files under `.venv` and `node_modules` stayed out of an episode's outputs. Not exercised live: Slurm job rows (no scheduler on the test machine), the native app's HTML tile, and real agent CLIs calling the tool (covered by the smoke suite). That run exercised the first build, which marked items with transcript lines ("Left open · …", "Updated · …"); the turn-end block described above replaced them.
 
+## Threads in the chat
+
+- **What & when.** Start a side conversation under this chat without leaving it: from an agent's
+  suggestion, from the composer, or by forking. A thread's reply can be handed back to the
+  parent. The rail side (nesting, fold, drag, ended threads) is in
+  [agents.md](agents.md#threads--conversations-under-an-agent).
+- **How it's used.**
+  - **Suggested thread.** The agent calls the chimaera MCP tool `suggest_thread {title, prompt,
+    why?, agent?, model?}` when a side task is better done apart. The chat draws a **Suggested
+    thread** card where the call landed: the title, the reason (`why`), the first message behind
+    a **First message** disclosure, and one row of actions. **Options** sets Agent, Model and
+    Worktree (the suggested agent and model when this host can run them, else this chat's own).
+    **Start thread** starts it, named by the card's title until it titles itself; the card then
+    reads "Started" and opens the thread on click. With `as: "session"` the agent proposes bigger
+    work that stands on its own: the card reads **Suggested session**, its button **Start
+    session**, and what starts is an agent row beside this one, not under it. Options' **Start
+    as** switches between the two whichever the agent proposed. **Do
+    it here** sends "Do it here: ⟨title⟩" as your message and the card reads "Doing it here".
+    The `×` dismisses it to one muted line. The agent does not wait for any of this.
+  - **The composer's thread button** (beside the mic) opens a card with an optional first message,
+    prefilled from the draft, one line saying what the thread will be ("Claude Code · Opus 5.5 ·
+    no context") that unfolds Agent, Model, Worktree and **Context**, and **Start thread**
+    (⌘/Ctrl-Enter; Enter alone while nothing is typed). A thread started from the draft clears
+    it. Escape or a press outside closes the card. The rail's **New thread…** opens the same card
+    beside the agent's row.
+  - **A thread started with Context** shows its first message as one closed line, "Context from
+    ⟨parent⟩", that opens to the quoted lines as plain text, above the bubble with your own
+    words (no bubble when you gave none). The daemon wrote that block
+    ([agents.md](agents.md#threads--conversations-under-an-agent)); it is other conversations' text, so it is never rendered
+    as markdown.
+  - **A waiting report.** A finished turn of a thread this chat's agent proposed starts the
+    chat with the thread's answer. When the user holds reports (the setting off, or wakes on
+    Never), a plain line above the composer names the thread, says "finished" and shows its
+    answer, with **Leave** · **Wake** (the wake bar without its attention tint;
+    [agent-communication.md](agent-communication.md#a-proposed-threads-report)).
+  - **Send to parent.** In a thread's chat, each agent reply has a send-to-parent action next to
+    copy. It hands the reply to the parent as a message from the thread
+    ([agent-communication.md](agent-communication.md#send-a-threads-reply-to-its-parent)). A
+    refusal (the parent is not running) is a transcript notice.
+  - **Fork wording.** While threads are on, the fork action reads "fork into a new thread from
+    here" and the fork dialog's title "continue in a new thread"; off, they say "new session" and
+    "continue in a new chat".
+- **Where it lives.** UI `web-ui/src/lib/chat/` (`ThreadSuggestionCard.svelte`,
+  `NewThreadPopover.svelte`, `ThreadOptions.svelte`, `threadOptions.ts`, `ThreadGlyph.svelte`,
+  `AgentMessageMeta.svelte` `onSendToParent`, `ForkDialog.svelte` `threads`, `Composer.svelte`
+  `newThread`, `ChatView.svelte` `onStartThread` / `onOpenThread`, the `thread_suggestion` block in
+  `store.svelte.ts`); the pane passes `LayoutCtrl.startThreadFrom` and `openByOrigin`
+  (`layout/Pane.svelte`). Daemon `crates/chimaera-server/src/mcp.rs` (`suggest_thread`,
+  `suggest_thread_tool_def`, `THREAD_SUGGESTIONS_PER_CHAT`), `api/sessions.rs`
+  (`close_thread_suggestion`; `prompt` and `suggestion` on create), `comms.rs`
+  (`post_to_parent`); engine `crates/chimaera-agent/src/model.rs`
+  (`AgentEvent::ThreadSuggestion`, `THREAD_SUGGESTION_*` caps). Wire: the chat event
+  `{"type":"thread_suggestion","id",title?,prompt?,why?,agent?,model?,started?,closed?}`;
+  Start is `POST /api/v1/sessions` with `parent`, `prompt` (sent as your first message),
+  `suggestion`, and optional `agent`, `model`, `worktree`; Dismiss and Do it here are
+  `POST /api/v1/sessions/{id}/thread-suggestions/{suggestion} {state: "dismissed" | "here"}`.
+- **Key behaviors.**
+  - **An upsert by id.** The tool journals the card; a later event with the same id carries
+    `started` (the new thread's origin) or `closed` (`dismissed` or `here`) and may leave the
+    strings empty, so the client merges and never blanks a field. The card lives in the chat
+    journal: a reload, a restart and a reopen show it in the same state, in every window.
+  - **Caps.** Title 120 and why 240 characters, prompt 8000 bytes; `agent` one of the five agent ids; `model` a
+    model id. A chat draws at most 24 cards per process; past that the agent is told to mention
+    further ideas in its reply. A terminal session is refused (it has no card).
+  - **Pre-allowed.** `suggest_thread` is in `mcp::ALWAYS_ALLOWED_TOOLS`, since it only draws a
+    card: the user's click starts anything. Unlike `open_items`, its call row still draws.
+  - **One click, one thread.** Start disables itself until the started marker arrives or 5 s pass.
+  - **Off with the setting.** With `agents.threads.enabled` off the card, the composer button and
+    send to parent are absent, and the tool is neither offered nor accepted.
+
 ## Inline artifacts
 
 - **What & when.** The output *is* the point of many jobs. Files show in the transcript as **embed
@@ -1267,7 +1337,9 @@ unused week reads 0%); an
   [Composing & sending](#composing--sending)); the terminal view remains where claude's own
   `/login` can be run by hand.
 - **Branch at any message, without stopping the source.** Hover an assistant response and choose its
-  fork action to create a new idle chat immediately after that response. The composer is empty and no
+  fork action to create a new idle chat immediately after that response. The rail shows the branch
+  under its source, as a thread ([agents.md](agents.md#threads--conversations-under-an-agent)), and
+  the action and dialog are worded as one ([Threads in the chat](#threads-in-the-chat)). The composer is empty and no
   synthetic prompt or agent turn is sent. Forking from your own message instead branches immediately
   **before** that message and restores its text into the new composer as an unsent draft, ready to
   edit. The picker is a pane-local dialog: Escape anywhere in its pane or a press in the pane outside

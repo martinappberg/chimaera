@@ -77,6 +77,15 @@
 //! Re-blessed 2026-11-30: the documents paragraph asks for spaces in a link's
 //! path as `%20` (CommonMark reads no link around a raw space). The three
 //! instruction files change; the tools and settings do not.
+//! Re-blessed 2026-12-04 (the maintainer asked for agent-suggested threads,
+//! issue #465): `suggest_thread` is pre-allowed, as `open_items` is (it only
+//! draws a card; the user's click starts anything). Only
+//! `worker_settings.json` changes: the worker in this view is a terminal
+//! session, and the tool is offered to chats.
+//! Re-blessed 2026-12-04 (#465, threads): `workspace_agents`' description says
+//! the reader's own group leads the list with where each plan stands and
+//! what each last turn concluded. `worker_tools.json` and
+//! `supervised_tools.json` change.
 
 use super::support::*;
 use crate::{lock, AppState};

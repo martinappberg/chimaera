@@ -36,7 +36,9 @@ The landing surface of a workspace. It gathers what the workspace already record
     as `WakeRequestCard`s: "⟨from⟩ wants to wake ⟨to⟩" with the message on one clamped line,
     **Wake** (its chevron wakes it "from now on") and **Leave in inbox**; past a conversation's
     wake limit, "… have been going back and forth — let them continue?" with **Continue**. A
-    refused answer stays as a card in the daemon's words with **Dismiss**.
+    refused answer stays as a card in the daemon's words with **Dismiss**. A proposed thread's
+    report ([agent-communication.md](agent-communication.md#a-proposed-threads-report))
+    asks nothing and is not listed, also while it is held and waits.
   - **One line per chat with open items** (`open.ts` `openChats`, through `chat/openItems.ts`
     `parseOpenItems`; every live chat of the workspace except the Mastermind), newest activity
     first: a chevron, the chat's name, its first question muted, the count in mono. With twelve
@@ -205,8 +207,8 @@ The landing surface of a workspace. It gathers what the workspace already record
     included) surface inline in the server's own words.
   - **Reactive, except for messages it allows**: no briefing prompt on setup, no timer, no
     event-nudged sends. It speaks when the user types or clicks one of the prompt-row
-    buttons — or, in **auto** mode, when a worker's message wakes it (within the wake caps;
-    never while the wake policy is Never).
+    buttons — or, in **auto** mode, when a worker's message wakes it (never while the
+    wake policy is Never).
   - **Senses & memory** (the Mastermind MCP tier, `crates/chimaera-server/src/mcp.rs`):
     beyond the roster digest, `workspace_status` carries each terminal's last few commands
     with exit codes (redacted heads, never output), the cached Slurm snapshot (never a cold
@@ -240,7 +242,7 @@ The landing surface of a workspace. It gathers what the workspace already record
     **ask-first** mode it waits in the panel's inbox (the chip is the comms store's unread count;
     its click hands everything over, `POST /comms/deliver`); in **auto** mode it wakes it
     ("[chimaera delivered this while you were idle: the user lets the Mastermind act on its
-    own]"), within the wake caps. With agent communication **off** the panel shows "Agent
+    own]"). With agent communication **off** the panel shows "Agent
     communication is off" with **Open Settings**, the binding is kept, its tools refuse, and
     the setup card is disabled with that reason.
   - **Honest gone-state**: a binding whose session is missing/dead says "the Mastermind

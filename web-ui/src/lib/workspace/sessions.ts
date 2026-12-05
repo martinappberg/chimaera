@@ -203,6 +203,25 @@ export interface Session {
    */
   git?: SessionGit | null;
   /**
+   * The id this agent's conversation first ran under. A Recents reopen
+   * mints a new session id and keeps this, so it is what a thread's
+   * `parent` names. The session's own id until then; null for shells and
+   * absent on old daemons (read it through `threads.ts` `originOf`).
+   */
+  origin?: string | null;
+  /**
+   * The `origin` of the conversation this agent is a thread of (started
+   * from it with "New thread", or forked from it), else null. That
+   * conversation may be live, ended or gone: `threads.ts` resolves it.
+   */
+  parent?: string | null;
+  /**
+   * The row's place in the rail once the user has moved rows there (lower is
+   * higher up); null or absent until then, and such rows follow the placed
+   * ones in the order they were started (`threads.ts` `railOrder`).
+   */
+  rank?: number | null;
+  /**
    * The Chimaera-managed worktree folder this session was started in (under
    * ~/.chimaera/worktrees), else null; absent on old daemons.
    */
@@ -610,12 +629,32 @@ export interface AgentSpawn {
   /** Start in a fresh Chimaera-managed worktree (a new branch off the
    *  repository's HEAD). Agents only; never with `resume` or `cwd`. */
   worktree?: boolean;
+  /** Start as a thread of this LIVE agent session (its id): the daemon
+   *  nests it under that session and, with no folder of its own, starts it
+   *  where the parent works. */
+  parent?: string;
+  /** Start on this model (the agent's own id for it). Omitted: a thread of
+   *  the same agent takes its parent's, anything else the agent's default. */
+  model?: string;
+  /** The first message, sent as the user's once the chat is up. Chats only. */
+  prompt?: string;
+  /** With `prompt`: the id of the thread suggestion this start answers (in
+   *  the chat of `parent`, else of `suggestedBy`), so its card shows the
+   *  new session instead of Start. */
+  suggestion?: string;
+  /** With `suggestion` and no `parent`: the chat whose card this answers,
+   *  when the user starts it as a session of its own. */
+  suggestedBy?: string;
+  /** With `parent` (a chat thread only): the daemon writes where the parent's
+   *  conversation stands into the thread's first message, ahead of `prompt`. */
+  context?: boolean;
 }
 
 /**
  * Whether a spawn should ask for its own worktree: a NEW agent (no resume,
  * no explicit folder) in a git workspace whose remembered choice is on.
- * Reopens, resumes and "+ New branch" (which carries its cwd) never do.
+ * Reopens, resumes, "+ New branch" (which carries its cwd) and threads (which
+ * work where their parent does) never do.
  */
 export function wantsWorktree(
   kind: SessionKind,
@@ -628,6 +667,7 @@ export function wantsWorktree(
     isRepo &&
     workspace?.new_in_worktree === true &&
     spawn.resume === undefined &&
+    spawn.parent === undefined &&
     (spawn.cwd === undefined || spawn.cwd === "")
   );
 }
@@ -689,6 +729,12 @@ export async function createSession(
     if (spawn.agent !== undefined && spawn.agent !== "claude") extras.agent = spawn.agent;
     if (spawn.resume !== undefined) extras.resume = spawn.resume;
     if (spawn.titleHint !== undefined && spawn.titleHint !== "") extras.title_hint = spawn.titleHint;
+    if (spawn.parent !== undefined) extras.parent = spawn.parent;
+    if (spawn.model !== undefined && spawn.model !== "") extras.model = spawn.model;
+    if (spawn.prompt !== undefined && spawn.prompt !== "") extras.prompt = spawn.prompt;
+    if (spawn.suggestion !== undefined) extras.suggestion = spawn.suggestion;
+    if (spawn.suggestedBy !== undefined && spawn.parent === undefined) extras.suggested_by = spawn.suggestedBy;
+    if (spawn.context === true && spawn.parent !== undefined) extras.context = true;
     if (spawn.worktree === true && spawn.resume === undefined && (spawn.cwd ?? "") === "") {
       extras.worktree = true;
     }
@@ -808,6 +854,54 @@ export async function forkSession(
         before_user_id: beforeUserId,
         theme: resolvedTheme(),
       }),
+    }),
+  );
+}
+
+/** Settle a thread suggestion of the chat `id` without starting it: the user
+ *  dismissed its card, or asked the agent to do the work in the conversation
+ *  itself (`here`). The card then shows that instead of its actions. */
+export async function closeThreadSuggestion(
+  id: string,
+  suggestion: string,
+  state: "dismissed" | "here",
+): Promise<void> {
+  await json<void>(
+    await api(`/sessions/${id}/thread-suggestions/${encodeURIComponent(suggestion)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state }),
+    }),
+  );
+}
+
+/** Hand `text` (a reply of the thread `id`) to the agent it is a thread of,
+ *  as a message from it. Rejects with the daemon's reason when that agent is
+ *  not running or cannot be reached. */
+export async function sendToParent(id: string, text: string): Promise<void> {
+  await json<void>(
+    await api(`/sessions/${id}/to-parent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }),
+  );
+}
+
+/** Place an agent's rail row: under the session `parent` (null: a row of its
+ *  own; absent: the parent it has, so the field is left out of the body),
+ *  just above the session `before` among the workspace's agents (null:
+ *  after the last). The daemon numbers every row again (`rank`). */
+export async function moveSession(
+  id: string,
+  move: { parent?: string | null; before: string | null },
+): Promise<void> {
+  const body = move.parent === undefined ? { before: move.before } : { parent: move.parent, before: move.before };
+  await json<void>(
+    await api(`/sessions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ move: body }),
     }),
   );
 }

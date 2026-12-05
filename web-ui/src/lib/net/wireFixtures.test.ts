@@ -28,6 +28,7 @@ import eventsBus from "./fixtures/wire/events-bus.json";
 import ptySocket from "./fixtures/wire/pty-socket.json";
 import ptyTypes from "./fixtures/wire/pty-types.json";
 import sessionRows from "./fixtures/wire/session-rows.json";
+import { groupAgents, originOf } from "../workspace/threads";
 
 /**
  * The daemon↔UI wire, consumer side. Every fixture under `fixtures/wire/` is
@@ -664,8 +665,18 @@ describe("session-rows: every row shape through the workspace helpers", () => {
       expect(isMastermind(s)).toBe(true);
       expect(isBusy(s)).toBe(true);
     },
+    chat_thread: (s) => {
+      // A thread names its parent by ORIGIN, and a reopened conversation
+      // keeps the origin of its first session.
+      expect(originOf(s)).toBe("s-thread0");
+      expect(s.parent).toBe("s-claude1");
+      const groups = groupAgents([byName.claude_tui_running, s], []);
+      expect(groups.map((g) => g.head.id)).toEqual(["s-claude1"]);
+      expect(groups[0].threads.map((t) => t.id)).toEqual(["s-chat4"]);
+    },
     chat_no_record: (s) => {
       expect(s.agent_kind).toBeNull();
+      expect(originOf(s)).toBe(s.id);
       expect(agentKind(s)).toBe("claude");
       expect(displayName(s)).toBe("claude");
     },

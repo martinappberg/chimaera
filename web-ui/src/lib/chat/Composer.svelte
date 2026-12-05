@@ -31,6 +31,9 @@
   import { CaptureError, listMicrophones } from "./voiceCapture";
   import VoiceMeter from "./VoiceMeter.svelte";
   import StopNote from "./StopNote.svelte";
+  import NewThreadPopover from "./NewThreadPopover.svelte";
+  import ThreadGlyph from "./ThreadGlyph.svelte";
+  import type { ThreadStart } from "./threadOptions";
   import { clickVia, type ConfirmVia } from "./stopConfirm";
   import { uploadChips } from "./uploadChips";
   import {
@@ -114,6 +117,9 @@
     /** ↑ in an empty composer: take the waiting messages back to edit them
      *  (the agents' own clients do the same). True = there were some. */
     onRecallWaiting?: () => boolean;
+    /** The "New thread" button and its card; absent when threads are off or
+     *  the chat cannot start one. `chatAgent` is this chat's own agent. */
+    newThread?: { chatAgent: string; chatModel?: string | null; onStart: (first: ThreadStart) => void } | null;
   }
 
   let {
@@ -139,6 +145,7 @@
     imageInput = true,
     onNativeEdit,
     onRecallWaiting,
+    newThread = null,
   }: Props = $props();
 
   const uid = $props.id();
@@ -211,6 +218,26 @@
     saveDraft(sessionId, text, imgs, draftTags(draft, uploadTokens));
   }
   let el = $state<HTMLTextAreaElement | null>(null);
+  /** The New thread card, open with the draft it was opened on. */
+  let threadDraft = $state<string | null>(null);
+  const threadShown = $derived(newThread !== null && !disabled);
+  function toggleThread(): void {
+    threadDraft = threadDraft === null ? expandUploadMentions(draft, uploadTokens).trim() : null;
+  }
+  function closeThread(reason: "outside" | "escape"): void {
+    threadDraft = null;
+    if (reason === "escape") queueMicrotask(() => el?.focus());
+  }
+  function startThread(first: ThreadStart, fromDraft: boolean): void {
+    newThread?.onStart(first);
+    threadDraft = null;
+    if (fromDraft) clearSubmittedDraft();
+    queueMicrotask(() => el?.focus());
+  }
+  // Threads switched off, or the chat ended, with the card open.
+  $effect(() => {
+    if (!threadShown) threadDraft = null;
+  });
   let nativeSuggestion = $state("");
   let nativeDecorations = $state<unknown>([]);
   let decoratedMirror = $state<HTMLDivElement | null>(null);
@@ -1252,6 +1279,16 @@
     <div class="attachment-error" role="status">{dictation.error}</div>
   {/if}
 
+  {#if threadDraft !== null && newThread !== null}
+    <NewThreadPopover
+      draft={threadDraft}
+      chatAgent={newThread.chatAgent}
+      chatModel={newThread.chatModel}
+      host={uid}
+      onStart={startThread}
+      onClose={closeThread}
+    />
+  {/if}
   <div class="input-row">
     <button
       type="button"
@@ -1302,6 +1339,7 @@
       aria-autocomplete="list"
       aria-activedescendant={popover !== null && (popover !== "term" || termMatches.length > 0) && (popover !== "agent" || agentRows.length > 0) ? `${uid}-opt-${selected}` : undefined}
       class:voice={voiceOn}
+      class:thread={threadShown && spoken === null}
       class:dictating={spoken !== null}
       class:mod-decorated={hasNativeDecorations && spoken === null}
       readonly={spoken !== null}
@@ -1334,6 +1372,23 @@
           device={dictation.device}
         />
       </span>
+    {/if}
+    {#if threadShown && spoken === null}
+      <button
+        type="button"
+        class="thread-btn"
+        class:beside-mic={voiceOn}
+        class:open={threadDraft !== null}
+        data-thread-host={uid}
+        aria-label="start a thread"
+        aria-haspopup="dialog"
+        aria-expanded={threadDraft !== null}
+        title="start a thread: a side conversation under this one"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={toggleThread}
+      >
+        <ThreadGlyph size={13} />
+      </button>
     {/if}
     {#if voiceOn}
       <button
@@ -1634,9 +1689,14 @@
     color: var(--muted);
     opacity: 0.85;
   }
-  /* Room for the mic beside the action button. */
-  textarea.voice {
+  /* Room for the mic (or the thread button) beside the action button,
+     and for both. */
+  textarea.voice,
+  textarea.thread {
     padding-right: 70px;
+  }
+  textarea.voice.thread {
+    padding-right: 98px;
   }
   /* Dictating: the textarea keeps the text (so its size, wrapping and scroll
      are the real ones) but draws none of it; .ghost draws it instead, with
@@ -1648,7 +1708,9 @@
   }
   textarea.mod-decorated { color: transparent; caret-color: var(--fg); }
   .ghost.mod-decoration { padding-right: 42px; }
-  textarea.voice ~ .ghost.mod-decoration { padding-right: 70px; }
+  textarea.voice ~ .ghost.mod-decoration,
+  textarea.thread ~ .ghost.mod-decoration { padding-right: 70px; }
+  textarea.voice.thread ~ .ghost.mod-decoration { padding-right: 98px; }
   .ghost {
     position: absolute;
     inset: 0;
@@ -1755,6 +1817,39 @@
   .mic:disabled {
     cursor: default;
     opacity: 0.6;
+  }
+  /* Quiet like the mic, left of it when both show. */
+  .thread-btn {
+    position: absolute;
+    right: 39px;
+    bottom: 7px;
+    width: 28px;
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .thread-btn.beside-mic {
+    right: 67px;
+  }
+  .thread-btn:hover,
+  .thread-btn.open {
+    color: var(--fg);
+    background: var(--row-hover);
+  }
+  .thread-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .stop {
     background: color-mix(in srgb, var(--accent) 12%, transparent);

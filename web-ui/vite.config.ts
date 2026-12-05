@@ -90,12 +90,19 @@ function entryBundleBudget(): Plugin {
         for (const output of Object.values(bundle)) {
           if (output.type !== "chunk" || !output.isEntry) continue;
           const bytes = new TextEncoder().encode(output.code).byteLength;
-          if (bytes > maxBytes) {
-            const largest = Object.entries(output.modules)
+          const top = (n: number): string =>
+            Object.entries(output.modules)
               .sort(([, a], [, b]) => b.renderedLength - a.renderedLength)
-              .slice(0, 8)
+              .slice(0, n)
               .map(([id, module]) => `  ${(module.renderedLength / 1000).toFixed(1)} kB  ${id}`)
               .join("\n");
+          // CHIMAERA_ENTRY_REPORT=1 lists what the entry is made of, to find
+          // what to move out before the limit is reached.
+          if (process.env.CHIMAERA_ENTRY_REPORT) {
+            console.log(`${output.fileName} is ${(bytes / 1000).toFixed(1)} kB\n${top(60)}`);
+          }
+          if (bytes > maxBytes) {
+            const largest = top(8);
             this.error(
               `${output.fileName} is ${(bytes / 1000).toFixed(1)} kB; the always-loaded entry budget is ${maxBytes / 1000} kB\nlargest entry modules:\n${largest}`,
             );

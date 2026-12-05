@@ -65,6 +65,12 @@ pub const ORIGIN_MASTERMIND: &str = "mastermind";
 /// transcript shows that as a tag instead. The only origin a window may ask
 /// for on a send (`ws.rs`).
 pub const ORIGIN_PAGE: &str = "page";
+/// `UserMessage.origin` for the first message of a context-linked thread:
+/// the daemon's quoted look at the conversation it was started from
+/// (`[context from "…" (…) — …]`, `> ` lines, `[end of context…]`), then the
+/// user's own first message when they gave one. The transcript shows the
+/// block as a closed disclosure; only what follows it is the user's words.
+pub const ORIGIN_THREAD: &str = "thread";
 /// Caps on an [`AgentEvent::AgentMessage`]: the Timeline's own text cap, and
 /// a one-line name.
 pub const AGENT_MESSAGE_TEXT_MAX: usize = 2 * 1024;
@@ -876,9 +882,85 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         closed: Vec<ClosedItem>,
     },
+    /// The agent proposes handing a side task to a new thread (a
+    /// conversation under this one): a card where it was said, with the
+    /// agent and model to start it on left to the user. Journal-only: the
+    /// DAEMON appends it (`ChatManager::annotate`), from the agent's
+    /// `suggest_thread` MCP tool and again when the user starts the thread;
+    /// no driver emits it. An UPSERT by `id` (unique in the chat): the first
+    /// event is the card, a later one with the same `id` updates it. The
+    /// one that marks it started carries `started` (the new thread's
+    /// `origin`), the one that settles it otherwise carries `closed`; both
+    /// may leave `title` and `prompt` empty: consumers merge, never blank. Build with [`AgentEvent::thread_suggestion`] (caps).
+    /// APPENDED last: additive.
+    ThreadSuggestion {
+        id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        /// The first message the thread gets.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+        /// The agent it proposes (an agent id), and that agent's model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started: Option<String>,
+        /// Settled without a thread: `dismissed` by the user, or `here` (the
+        /// user asked the agent to do it in this conversation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closed: Option<String>,
+        /// The agent proposes it as a session of its own (a row beside this
+        /// one) instead of a thread under it: work that stands apart. The
+        /// user may start it either way. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standalone: bool,
+    },
 }
 
+/// Bounds on [`AgentEvent::ThreadSuggestion`]'s strings.
+pub const THREAD_SUGGESTION_ID_MAX: usize = 64;
+pub const THREAD_SUGGESTION_TITLE_MAX: usize = 120;
+pub const THREAD_SUGGESTION_WHY_MAX: usize = 240;
+pub const THREAD_SUGGESTION_PROMPT_MAX: usize = 8000;
+
 impl AgentEvent {
+    /// An [`AgentEvent::ThreadSuggestion`] with its strings capped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_suggestion(
+        id: &str,
+        title: &str,
+        prompt: &str,
+        why: Option<&str>,
+        agent: Option<&str>,
+        model: Option<&str>,
+        started: Option<&str>,
+        closed: Option<&str>,
+    ) -> Self {
+        AgentEvent::ThreadSuggestion {
+            id: truncate_label(id, THREAD_SUGGESTION_ID_MAX),
+            title: truncate_label(title, THREAD_SUGGESTION_TITLE_MAX),
+            prompt: truncate_label(prompt, THREAD_SUGGESTION_PROMPT_MAX),
+            why: why.map(|w| truncate_label(w, THREAD_SUGGESTION_WHY_MAX)),
+            agent: agent.map(|a| truncate_label(a, THREAD_SUGGESTION_ID_MAX)),
+            model: model.map(|m| truncate_label(m, AGENT_MESSAGE_NAME_MAX)),
+            started: started.map(|s| truncate_label(s, THREAD_SUGGESTION_ID_MAX)),
+            closed: closed.map(|s| truncate_label(s, THREAD_SUGGESTION_ID_MAX)),
+            standalone: false,
+        }
+    }
+
+    /// A [`AgentEvent::ThreadSuggestion`] proposed as a session of its own.
+    pub fn standalone(mut self) -> Self {
+        if let AgentEvent::ThreadSuggestion { standalone, .. } = &mut self {
+            *standalone = true;
+        }
+        self
+    }
+
     /// An [`AgentEvent::AgentMessage`] with its strings capped at
     /// construction (the journal, ring and clients never see more).
     #[allow(clippy::too_many_arguments)]

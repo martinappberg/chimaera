@@ -4,17 +4,16 @@
    * policy): an agent's message would start a turn in an idle agent — a
    * turn billed to the user — so the user decides. **Wake** delivers every
    * message waiting for it as one message; **Leave in inbox** keeps them
-   * there (the agent reads them when it next looks). A thread past its hop
-   * limit asks the same question in the words of a conversation that has
-   * been going back and forth. The message is an agent's words: plain text,
+   * there (the agent reads them when it next looks). The message is an
+   * agent's words: plain text,
    * one clamped line. An answer the daemon refused stays as this card with
    * its words and a Dismiss (the request itself is gone either way). The
-   * chevron beside Wake wakes it "from now on" (`loosenChoices`), as the
+   * chevron beside Wake wakes it "from now on" (`WAKE_ALWAYS`), as the
    * idle agent's own wake bar does.
    */
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import WakeSplitButton from "../workspace/WakeSplitButton.svelte";
-  import { dismissWakeFailure, wake, wakeAsk, wakeFromNowOn, type WakeRequest } from "../workspace/comms.svelte";
+  import { dismissWakeFailure, wake, wakeFromNowOn, type WakeRequest } from "../workspace/comms.svelte";
 
   interface Props {
     request: WakeRequest;
@@ -33,20 +32,17 @@
 
   const from = $derived(names.get(request.from_sid) ?? request.from_name);
   const to = $derived(names.get(request.to_sid) ?? request.to_name);
-  const hop = $derived(request.reason === "hop_limit");
-  const ask = $derived(wakeAsk(request.reason));
-  const cont = $derived(ask.cont);
   const oneLine = $derived(request.text.replace(/\s+/g, " ").trim());
 
   let busy = $state<"wake" | "leave" | null>(null);
   let error = $state<string | null>(null);
 
-  async function answer(yes: boolean, policy?: "auto" | "always", wid = request.id): Promise<void> {
+  async function answer(yes: boolean, always = false, wid = request.id): Promise<void> {
     if (busy !== null) return;
     busy = yes ? "wake" : "leave";
     error = null;
     try {
-      if (policy !== undefined) await wakeFromNowOn(wid, policy);
+      if (always) await wakeFromNowOn(wid);
       else await wake(wid, yes);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -64,40 +60,30 @@
   </button>
 {/snippet}
 
-<div class="wcard" class:hop class:flat>
+<div class="wcard" class:flat>
   <div class="ask">
-    {#if hop}
-      {@render who(request.from_sid, from)}
-      <span class="words">and</span>
-      {@render who(request.to_sid, to)}
-      <span class="words">have been going back and forth — let them continue?</span>
-    {:else}
-      {@render who(request.from_sid, from)}
-      <span class="words">wants to wake</span>
-      {@render who(request.to_sid, to)}
-      {#if ask.words !== null}
-        <span class="words" title={ask.title}>· {ask.words}</span>
-      {/if}
-    {/if}
+    {@render who(request.from_sid, from)}
+    <span class="words">wants to wake</span>
+    {@render who(request.to_sid, to)}
   </div>
   {#if oneLine !== ""}
     <div class="text" title={request.text}>“{oneLine}”</div>
   {/if}
   {#if failure !== null}
     <div class="actions">
-      <span class="err" role="alert">couldn't {cont ? "continue" : "wake"} {to} — {failure}</span>
+      <span class="err" role="alert">couldn't wake {to} — {failure}</span>
       <button class="btn" onclick={() => dismissWakeFailure(request.id)}>Dismiss</button>
     </div>
   {:else}
     <div class="actions">
       <WakeSplitButton
         {request}
-        label={busy === "wake" ? (cont ? "continuing…" : "waking…") : cont ? "Continue" : "Wake"}
+        label={busy === "wake" ? "waking…" : "Wake"}
         title="deliver {to}'s waiting messages now — one turn, billed to your account"
         disabled={busy !== null}
         pill
         onWake={() => void answer(true)}
-        onPick={(wid, policy) => void answer(true, policy, wid)}
+        onPick={(wid) => void answer(true, true, wid)}
       />
       <button
         class="btn"

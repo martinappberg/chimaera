@@ -70,6 +70,7 @@ async fn ledger_resurrects_sessions_across_restart() {
             ui: chimaera_agent::model::SessionUi::Term,
             model: None,
             carryover: None,
+            lineage: Default::default(),
         }),
     });
     ledger::restore(&state2, boot).await;
@@ -170,6 +171,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                     ui: chimaera_agent::model::SessionUi::Term,
                     model: None,
                     carryover: None,
+                    lineage: Default::default(),
                 }),
             },
         ],
@@ -266,6 +268,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
             ui: chimaera_agent::model::SessionUi::Chat,
             model: None,
             carryover: None,
+            lineage: Default::default(),
         }),
     };
     let boot = ledger::BootLedger {
@@ -574,6 +577,7 @@ async fn mid_restore_ledger(
                 pickup_at_ms: 1_700_000_000_000,
                 ..Default::default()
             }),
+            lineage: Default::default(),
         }),
     };
     let shell = ledger::LedgerEntry {

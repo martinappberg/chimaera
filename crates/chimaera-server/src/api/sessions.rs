@@ -85,6 +85,65 @@ pub(crate) struct CreateSession {
     /// `resume` or `cwd`. Old clients never send it.
     #[serde(default)]
     worktree: bool,
+    /// Start this agent as a THREAD of the live agent session with this id
+    /// (same workspace): the rail nests it under that session. Without a
+    /// `cwd`, `worktree` or `resume` of its own it starts in the parent's
+    /// folder, and without a `model`, on the parent's (same agent only).
+    /// Agents only. Old clients never send it.
+    #[serde(default)]
+    parent: Option<String>,
+    /// The first message, sent as the user's once the chat is up (a thread
+    /// started from a suggestion card or the composer). Chats only, and
+    /// never with `resume`.
+    prompt: Option<String>,
+    /// The id of the thread suggestion this start answers, in the chat of
+    /// `parent`, or of `suggested_by` when the user starts it as a session
+    /// of its own. That card is marked started with the new session.
+    suggestion: Option<String>,
+    /// With `suggestion` and no `parent`: the live chat (same workspace)
+    /// whose card this start answers. The new session is not nested.
+    suggested_by: Option<String>,
+    /// With `parent`: start the thread context-linked. Its first message
+    /// opens with the daemon's bounded look at where the conversation it is
+    /// started from stands (`thread_context`), ahead of `prompt` when there
+    /// is one. Chats only, never with `resume`. Nothing is asked of the
+    /// parent.
+    #[serde(default)]
+    context: bool,
+}
+
+/// What a new thread takes from the session it is started from.
+struct ThreadParent {
+    lineage: crate::agent_state::Lineage,
+    kind: crate::agents::AgentKind,
+    /// Where the parent runs: a chat's recipe folder, else a terminal
+    /// agent's spawn folder.
+    cwd: Option<std::path::PathBuf>,
+    /// A chat parent's current model.
+    model: Option<String>,
+}
+
+/// The live agent session `parent` in `workspace_id`, as a new thread sees
+/// it. `None` when it is not an agent running in that workspace. Each lock
+/// is taken and dropped by itself.
+fn thread_parent(state: &AppState, workspace_id: &str, parent: &str) -> Option<ThreadParent> {
+    let lineage = crate::agents::thread_lineage(state, workspace_id, parent)?;
+    let (kind, spawn_cwd) = {
+        let agents = crate::lock(&state.agents);
+        let record = agents.get(parent)?;
+        (record.kind, record.spawn_cwd.clone())
+    };
+    let cwd = crate::lock(&state.chat_recipes)
+        .get(parent)
+        .map(|r| r.workspace_root.clone())
+        .or(spawn_cwd);
+    let model = state.chat.get(parent).and_then(|c| c.model);
+    Some(ThreadParent {
+        lineage,
+        kind,
+        cwd,
+        model,
+    })
 }
 
 /// POST /api/v1/sessions — spawn a shell (kind "shell", the default) or an
@@ -96,7 +155,7 @@ pub(crate) struct CreateSession {
 /// resurrection.
 pub(crate) async fn create_session(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateSession>,
+    Json(mut body): Json<CreateSession>,
 ) -> Response {
     // Touch doubles as the lookup: activity in a workspace is what "recently
     // used" means on the home screen.
@@ -135,6 +194,79 @@ pub(crate) async fn create_session(
         }
     }
 
+    // A thread of a live agent session. Refused when that session is gone:
+    // the rail offers it only on a running row, so this is a row that ended
+    // under the click.
+    let thread = match body.parent.as_deref() {
+        None => None,
+        Some(_) if body.kind != SessionKind::Agent => {
+            return bad_request("parent requires kind \"agent\"".to_string());
+        }
+        Some(parent) => match thread_parent(&state, &workspace.id, parent) {
+            Some(thread) => Some(thread),
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "that agent is no longer running in this workspace"})),
+                )
+                    .into_response();
+            }
+        },
+    };
+    // A first message needs a chat to say it in, and a fresh conversation.
+    let prompt = body
+        .prompt
+        .take()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(p) = &prompt {
+        if body.kind != SessionKind::Agent || body.ui.as_deref() != Some("chat") {
+            return bad_request("prompt requires an agent chat (ui \"chat\")".to_string());
+        }
+        if body.resume.is_some() {
+            return bad_request("prompt cannot be combined with resume".to_string());
+        }
+        if p.len() > chimaera_agent::model::THREAD_SUGGESTION_PROMPT_MAX || p.contains('\0') {
+            return bad_request(format!(
+                "prompt exceeds {} bytes or holds a NUL byte",
+                chimaera_agent::model::THREAD_SUGGESTION_PROMPT_MAX
+            ));
+        }
+    }
+    if body.context {
+        if thread.is_none() {
+            return bad_request("context requires a parent".to_string());
+        }
+        if body.ui.as_deref() != Some("chat") {
+            return bad_request("context requires an agent chat (ui \"chat\")".to_string());
+        }
+        if body.resume.is_some() {
+            return bad_request("context cannot be combined with resume".to_string());
+        }
+    }
+    let context_of = body.context.then(|| body.parent.clone()).flatten();
+    let suggestion = body
+        .suggestion
+        .take()
+        .filter(|s| crate::agent_state::is_lineage_id(s));
+    // The chat holding the card: the parent, or the one a session of its
+    // own names. Only a session of this workspace is ever written to.
+    let proposed_by_parent = suggestion.is_some() && body.parent.is_some();
+    let suggested_by = suggestion.as_ref().and(body.parent.clone()).or_else(|| {
+        let by = body.suggested_by.take()?;
+        suggestion.as_ref()?;
+        let here = crate::lock(&state.session_workspaces)
+            .get(&by)
+            .is_some_and(|ws| *ws == body.workspace_id);
+        here.then_some(by)
+    });
+    let same_agent = thread.as_ref().is_some_and(|t| {
+        crate::agents::AgentKind::parse(body.agent.as_deref().unwrap_or("claude")) == Some(t.kind)
+    });
+    if body.model.is_none() && body.resume.is_none() && same_agent {
+        body.model = thread.as_ref().and_then(|t| t.model.clone());
+    }
+
     // A requested starting folder must sit inside the workspace or one of
     // its worktrees; resolved (canonical) before either surface spawns.
     let mut start_cwd = match body.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -145,6 +277,19 @@ pub(crate) async fn create_session(
             Err(msg) => return bad_request(msg),
         },
     };
+    // A thread with no folder of its own works where its parent does. A
+    // parent folder that no longer passes (a worktree removed under it)
+    // leaves the thread at the root rather than refusing it.
+    let names_folder = body.cwd.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if !names_folder && !body.worktree && body.resume.is_none() {
+        if let Some(dir) = thread.as_ref().and_then(|t| t.cwd.as_ref()) {
+            let raw = dir.to_string_lossy().into_owned();
+            start_cwd = crate::git::allowed_session_cwd(&state, &workspace, &raw)
+                .await
+                .ok()
+                .filter(|path| *path != workspace.root);
+        }
+    }
 
     // A new agent in a worktree of its own. Its branch and folder are settled
     // here, before either surface spawns. A terminal waits for the checkout;
@@ -194,7 +339,37 @@ pub(crate) async fn create_session(
     // must not outlive a spawn that never happened (it is new, clean and
     // empty, so the fenced removal takes it, branch included). One still to
     // be checked out simply never is.
-    let preset_id = setup.as_ref().map(|s| s.id.clone());
+    // A chat that gets a first message is given its id here, so the message
+    // can follow the spawn.
+    let preset_id = setup.as_ref().map(|s| s.id.clone()).or_else(|| {
+        (prompt.is_some() || context_of.is_some()).then(crate::agents::fresh_session_id)
+    });
+    // A context-linked thread: the look at its parent is taken now, before
+    // the spawn, so it shows the conversation as the user left it. A parent
+    // with nothing to show yet starts the thread as a plain one.
+    let lead = match &context_of {
+        None => None,
+        Some(parent) => crate::mcp::session_digest(&state, parent, crate::thread_context::ITEMS)
+            .await
+            .map(|digest| {
+                let name = crate::session_view::display_name_now(&state, parent)
+                    .unwrap_or_else(|| parent.clone());
+                crate::thread_context::message(
+                    &name,
+                    parent,
+                    &digest,
+                    crate::comms::enabled(&state),
+                    prompt.as_deref(),
+                )
+            }),
+    };
+    let first = match (lead, prompt) {
+        (Some(lead), _) => Some((lead, Some(chimaera_agent::model::ORIGIN_THREAD))),
+        // The user's own first message (no origin: it reads as typed).
+        (None, Some(prompt)) => Some((prompt, None)),
+        (None, None) => None,
+    }
+    .zip(preset_id.clone());
     let response = spawn_requested(
         &state,
         body,
@@ -202,6 +377,11 @@ pub(crate) async fn create_session(
         theme_owned,
         start_cwd,
         preset_id,
+        thread.map(|t| crate::agent_state::Lineage {
+            // Started from the parent agent's own suggestion card.
+            proposed: proposed_by_parent,
+            ..t.lineage
+        }),
     )
     .await;
     if !response.status().is_success() {
@@ -215,6 +395,32 @@ pub(crate) async fn create_session(
     }
     if let Some(setup) = setup {
         tokio::spawn(setup.finish(Arc::clone(&state), workspace));
+    }
+    if let Some(((text, origin), id)) = first {
+        // A chat still waiting on its worktree keeps it until it starts.
+        let send = chimaera_agent::model::AgentCommand::Send {
+            blocks: vec![chimaera_agent::model::ContentBlock::Text { text }],
+        };
+        if let Err(err) = state.chat.command_as(&id, send, origin).await {
+            tracing::warn!(session = %id, %err, "a new thread's first message was not sent");
+        }
+        if let (Some(suggestion), Some(parent)) = (suggestion, suggested_by) {
+            // The card in the parent's chat now shows the thread. A fresh
+            // conversation's origin is its own id.
+            let started = chimaera_agent::model::AgentEvent::thread_suggestion(
+                &suggestion,
+                "",
+                "",
+                None,
+                None,
+                None,
+                Some(&id),
+                None,
+            );
+            if let Err(err) = state.chat.annotate(&parent, started) {
+                tracing::warn!(session = %parent, %err, "a started thread's card was not updated");
+            }
+        }
     }
     response
 }
@@ -288,10 +494,44 @@ async fn spawn_requested(
     theme_owned: String,
     start_cwd: Option<std::path::PathBuf>,
     preset_id: Option<String>,
+    thread: Option<crate::agent_state::Lineage>,
 ) -> Response {
     let bad_request =
         |msg: String| (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
     let theme: &str = &theme_owned;
+
+    // A reopened conversation comes back where it was among threads: under
+    // its own origin, so its threads find it again, and under its parent.
+    // A `parent` named by this request wins over the remembered one.
+    let remembered = body
+        .resume
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .and_then(|id| crate::lock(&state.recents).lineage_of(&workspace.id, id))
+        .unwrap_or_default();
+    let lineage = match thread {
+        Some(thread) => crate::agent_state::Lineage {
+            origin: remembered.origin,
+            parent: thread.parent,
+            rank: None,
+            proposed: thread.proposed,
+        },
+        None => {
+            let mut lineage = remembered;
+            // One level, as for a new thread: a parent that has itself
+            // become a thread since (the user nested it while this one was
+            // ended) hands this one to its own parent.
+            let parent = lineage.parent.as_ref().and_then(|origin| {
+                crate::agents::running_origins(state, &workspace.id).remove(origin)
+            });
+            if let Some(resolved) =
+                parent.and_then(|sid| crate::agents::thread_lineage(state, &workspace.id, &sid))
+            {
+                lineage.parent = resolved.parent;
+            }
+            lineage
+        }
+    };
 
     // Reopening a conversation that ran in a worktree (its Recents row
     // remembers where) resumes it there while that folder still exists and
@@ -337,7 +577,7 @@ async fn spawn_requested(
     };
     if chat_ui {
         return spawn_chat_ui(
-            state, body, workspace, theme, start_cwd, resume_cwd, preset_id,
+            state, body, workspace, theme, start_cwd, resume_cwd, preset_id, lineage,
         )
         .await;
     }
@@ -409,6 +649,7 @@ async fn spawn_requested(
         prelude: body.prelude.filter(|p| !p.trim().is_empty()),
         kind,
         started_by: crate::history::StartedBy::You,
+        lineage,
     };
     match crate::spawn::spawn_session(state, spec).await {
         Ok(session) => Json(session).into_response(),
@@ -429,6 +670,7 @@ async fn spawn_requested(
 /// settings/mcp files, AgentRecord, workspace mapping, watcher), but the
 /// process is a driver owned by the chat manager, not a PTY. The caller has
 /// already validated that this is an agent session with `ui:"chat"`.
+#[allow(clippy::too_many_arguments)] // one per settled spawn input
 async fn spawn_chat_ui(
     state: &Arc<AppState>,
     body: CreateSession,
@@ -437,6 +679,7 @@ async fn spawn_chat_ui(
     start_cwd: Option<std::path::PathBuf>,
     resume_cwd: Option<std::path::PathBuf>,
     preset_id: Option<String>,
+    lineage: crate::agent_state::Lineage,
 ) -> Response {
     let bad_request =
         |msg: String| (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
@@ -508,6 +751,7 @@ async fn spawn_chat_ui(
                 mastermind: None,
                 fork: None,
                 started_by: crate::history::StartedBy::You,
+                lineage,
             },
             start_cwd,
         )
@@ -574,6 +818,7 @@ async fn spawn_chat_ui(
 
     let mut record = crate::agents::AgentRecord::new(key, agent_kind);
     record.resumed_from = body.resume.clone();
+    record.lineage = lineage;
     // A name supplied at creation pins the row (customTitle authority), the
     // same as the TUI path's SpawnOpts.name — otherwise it is silently dropped
     // for chat sessions.
@@ -684,20 +929,118 @@ async fn spawn_chat_ui(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct CloseSuggestion {
+    state: String,
+}
+
+/// POST /api/v1/sessions/{id}/thread-suggestions/{suggestion} {state} —
+/// settle a thread suggestion of the chat `id` without starting it:
+/// `dismissed` (the user closed its card) or `here` (they asked for the
+/// work in the conversation itself). Journaled, so every window and a
+/// reopened chat show the same card.
+pub(crate) async fn close_thread_suggestion(
+    State(state): State<Arc<AppState>>,
+    Path((id, suggestion)): Path<(String, String)>,
+    Json(body): Json<CloseSuggestion>,
+) -> Response {
+    let fail =
+        |status: StatusCode, msg: &str| (status, Json(json!({"error": msg}))).into_response();
+    if !matches!(body.state.as_str(), "dismissed" | "here") {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "state is \"dismissed\" or \"here\"",
+        );
+    }
+    if !crate::agent_state::is_lineage_id(&suggestion) {
+        return fail(StatusCode::BAD_REQUEST, "not a suggestion id");
+    }
+    if state.chat.get(&id).is_none() {
+        return fail(StatusCode::NOT_FOUND, "no such chat");
+    }
+    let closed = chimaera_agent::model::AgentEvent::thread_suggestion(
+        &suggestion,
+        "",
+        "",
+        None,
+        None,
+        None,
+        None,
+        Some(&body.state),
+    );
+    match state.chat.annotate(&id, closed) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => fail(StatusCode::CONFLICT, "that chat is not running"),
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct RenameSession {
-    name: String,
+    /// Pin this display name.
+    name: Option<String>,
+    /// Move the agent's rail row (see [`MoveSession`]). One or the other.
+    #[serde(rename = "move")]
+    place: Option<MoveSession>,
+}
+
+/// Where a rail row is dropped: under the session `parent` (null: a row of
+/// its own; absent: the parent it has, so a reorder never changes whose
+/// thread it is) and just above the session `before` among the workspace's
+/// agents (absent or null: after the last).
+#[derive(Deserialize)]
+pub(crate) struct MoveSession {
+    #[serde(default, deserialize_with = "present")]
+    parent: Option<Option<String>>,
+    before: Option<String>,
+}
+
+/// A field that was sent, null included (`Some(None)`), apart from one left
+/// out (`None`, through `#[serde(default)]`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// PATCH /api/v1/sessions/{id} — pin a user-chosen display name. Works for
 /// EVERY session kind (shells, codex, gemini, agy — not just claude, whose
 /// own /rename happens to flow through OSC titles); the pin outranks every
-/// derived name on every surface.
+/// derived name on every surface. With `move` instead, it places an agent's
+/// rail row: under another agent or on its own, and where among the rest
+/// (`agents::move_session`).
 pub(crate) async fn rename_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<RenameSession>,
 ) -> Response {
-    let name = body.name.trim();
+    if let Some(place) = &body.place {
+        use crate::agents::{MoveError, Place};
+        let parent = match &place.parent {
+            None => Place::Keep,
+            Some(parent) => match parent.as_deref().filter(|p| !p.is_empty()) {
+                Some(pid) => Place::Under(pid),
+                None => Place::Own,
+            },
+        };
+        return match crate::agents::move_session(
+            &state,
+            &id,
+            parent,
+            place.before.as_deref().filter(|b| !b.is_empty()),
+        ) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(MoveError::Unknown) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("unknown agent session {id}")})),
+            )
+                .into_response(),
+            Err(MoveError::Refused(why)) => {
+                (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response()
+            }
+        };
+    }
+    let name = body.name.as_deref().unwrap_or_default().trim();
     if name.is_empty() || name.len() > 200 {
         return (
             StatusCode::BAD_REQUEST,

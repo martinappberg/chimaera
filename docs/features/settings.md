@@ -30,7 +30,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   cache within two seconds (one off-reactor poll), `GET /settings` and a new window's first
   frame re-read the file, and a PUT installs at once; the daemon's own readers use the cache
   and never touch the disk. A change bumps a content generation that `/ws/events` diffs against. Daemon-consumed keys include
-  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `mastermind.enabled`, `notifications.*`,
+  `git.path`, `agents.*.path`, `agents.communication.*`, `agents.openItems.enabled`, `agents.threads.enabled`, `agents.threads.reportsWake`, `mastermind.enabled`, `notifications.*`,
   `daemon.scrollbackLines`, `daemon.restoreSessions`, `agents.autoCompact` (Agent default, the
   default, writes nothing, leaving the user's own Claude Code settings in charge; On / Off write
   `autoCompactEnabled` into each new Claude session's generated `--settings` file; a conversation's own
@@ -48,7 +48,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 
 - **The schema is the contract.** Every typed row, default, range, category, JSON completion, and
   validation message derives from `schema.ts`; default values remain sparse (choosing a default
-  deletes that key). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
+  deletes that key). A retired choice still in a settings file reads as the one it became
+  (`aliases`: **Agents may wake each other**'s old `auto`, "Within limits", shows as Always). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another
@@ -78,9 +79,14 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Newer surfaces are represented.** `dashboard.landing` controls the workspace landing and
   `dashboard.cardDensity` picks cards or rows for the dashboard's running agents (Auto and Compact:
   one row each that unfolds to its task list; Comfortable: a card each). Under Agents, `agents.openItems.enabled` (default on) offers chats the `open_items` tool
-  ([chat-mode.md](chat-mode.md#open-items)) and `mastermind.enabled` (default off) turns the
-  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); both are daemon-read, and
-  `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
+  ([chat-mode.md](chat-mode.md#open-items)), `agents.threads.reportsWake` (default on) lets a suggested thread's finished turn start the agent that suggested it (off, the answer waits for Wake), `agents.threads.enabled` (default on) turns threads
+  on: conversations started under an agent and shown under it in the rail, the `suggest_thread`
+  card, the composer's thread button and send to parent; off, the rail is flat and nothing new
+  nests, while what is already nested keeps its record
+  ([agents.md](agents.md#threads--conversations-under-an-agent)), and `mastermind.enabled` (default off) turns the
+  Mastermind on ([dashboard.md](dashboard.md#the-mastermind-panel)); all three are daemon-read, and
+  `mastermind.enabled` and `keys.mastermind` are not shown in Settings while the Mastermind is
+  off (`settings/gates.ts`; the retired Mastermind is switched on only in the settings file). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
 

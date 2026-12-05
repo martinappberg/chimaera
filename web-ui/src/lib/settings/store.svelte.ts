@@ -125,6 +125,12 @@ export function getSetting<K extends SettingId>(id: K): SettingsMap[K] {
   return (clean ?? defaultValue(id)) as SettingsMap[K];
 }
 
+/** Whether threads are on (`agents.threads.enabled`, daemon-read): reactive
+ *  inside a `$derived` or effect, like any `getSetting` read. */
+export function threadsEnabled(): boolean {
+  return getSetting("agents.threads.enabled");
+}
+
 /** True when the user explicitly set `id` (a "modified" row in the UI). */
 export function isModified(id: string): boolean {
   return user[id] !== undefined;

@@ -1136,6 +1136,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
             ui: chimaera_agent::model::SessionUi::Chat,
             model: None,
             carryover: None,
+            lineage: Default::default(),
         }),
     };
     let boot = ledger::BootLedger {
@@ -1252,6 +1253,7 @@ async fn bound_mastermind_boot(
                 ui: chimaera_agent::model::SessionUi::Chat,
                 model: None,
                 carryover: None,
+                lineage: Default::default(),
             }),
         }],
         links: std::collections::HashMap::new(),

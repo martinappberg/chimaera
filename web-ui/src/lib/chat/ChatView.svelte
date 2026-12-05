@@ -3,7 +3,17 @@
   import { agentProductName } from "../shared/agentNames";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import { runCommandKey, type RunCommand } from "./runCommand";
-  import { displayName, forkSession, rewindSession, renameSession, type Session } from "../workspace/sessions";
+  import {
+    closeThreadSuggestion,
+    displayName,
+    forkSession,
+    rewindSession,
+    renameSession,
+    sendToParent,
+    type Session,
+  } from "../workspace/sessions";
+  import ThreadSuggestionCard from "./ThreadSuggestionCard.svelte";
+  import type { ThreadStart } from "./threadOptions";
   import { fsValidate } from "../previews/files";
   import { openPath, type OpenPathOptions, type PathKind } from "../shared/openPath";
   import type { LinkContext } from "../shared/fileRef";
@@ -81,6 +91,7 @@
   import ArtifactGallery from "./ArtifactGallery.svelte";
   import { EmbedResolver } from "./embeds";
   import { splitPageMessage } from "../shared/pageMessage";
+  import { parseThreadContext } from "./threadContext";
   import { HoverTargets } from "./hoverTargets";
   import { isMissing, rawUrl, resolveFile, resolveTargets } from "../shared/embed/embed";
   import { HoverPreviews } from "../previews/doc/hoverController.svelte";
@@ -155,9 +166,10 @@
   } from "./transcriptWindow";
   import { measureShift, rowsInReach, selectAnchor, type ReadingAnchor } from "./readingAnchor";
   import { HistoryWeights, tailWeights, unfoldedFrom, weightAt } from "./heightModel";
-  import { activeTheme, getSetting, setSetting } from "../settings/store.svelte";
+  import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
+  import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
     session: Session;
@@ -196,6 +208,11 @@
     /** Type a shell block from the transcript into this chat's terminal
      *  and run it (the block's Run button; `runCommand.ts`). */
     onRunCommand?: (command: string) => void;
+    /** Start a thread of this chat (a conversation under it): a suggestion
+     *  card's Start thread, or the composer's New thread. */
+    onStartThread?: (first: ThreadStart) => void;
+    /** Open the running thread with this origin; false when none runs. */
+    onOpenThread?: (origin: string) => boolean;
   }
 
   let {
@@ -211,6 +228,8 @@
     subagent,
     onOpenSubagent,
     onRunCommand,
+    onStartThread,
+    onOpenThread,
   }: Props = $props();
 
   // Every Markdown in this transcript reads it; set once, at init, and
@@ -235,6 +254,9 @@
   // svelte-ignore state_referenced_locally
   const readOnly = subagent !== undefined;
   const { store, socket } = acquireChat(chatId);
+  const threadsOn = $derived(threadsEnabled());
+  /** This chat's thread actions: on, writable, and still running. */
+  const threadActions = $derived(threadsOn && !readOnly && store.exited === null);
   const mods = modsFor(socket.nativeUi);
   let composerApi = $state<NativeComposer>();
   let modDockWidth = $state(0);
@@ -1627,6 +1649,48 @@
     return socket.send({ type: afterTurn ? "send_after_turn" : "send", blocks });
   }
 
+  /** A thread's reply, sent to the conversation it was started from. The
+   *  daemon's refusal (the parent is not running) is a transcript notice;
+   *  rethrown so the button does not read "sent". */
+  const isThread = $derived(typeof session.parent === "string" && session.parent !== "");
+  async function replyToParent(text: string): Promise<void> {
+    try {
+      await sendToParent(session.id, text);
+    } catch (e) {
+      store.notice(`not sent to the parent conversation: ${e instanceof Error ? e.message : String(e)}`, "error");
+      throw e;
+    }
+  }
+
+  /** Suggestions already answered "Do it here": the card loses the button
+   *  once the message is out, so a failed close can't send it twice. */
+  const doneHere = new SvelteSet<string>();
+  /** A suggested thread done in this conversation instead: a plain message
+   *  naming it (by its prompt's first line when it has no title), then the
+   *  suggestion is closed. */
+  async function doSuggestionHere(id: string, title: string, prompt: string): Promise<void> {
+    if (doneHere.has(id)) return;
+    let what = title.trim();
+    if (what === "") {
+      const line = prompt.trim().split("\n", 1)[0]?.trim() ?? "";
+      what = line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line;
+    }
+    if (!onSubmit(what === "" ? "Do it here." : `Do it here: ${what}`, [])) {
+      store.notice("message not sent — reconnecting", "error");
+      throw new Error("not sent");
+    }
+    doneHere.add(id);
+    await closeSuggestion(id, "here");
+  }
+  async function closeSuggestion(id: string, state: "dismissed" | "here"): Promise<void> {
+    try {
+      await closeThreadSuggestion(session.id, id, state);
+    } catch (e) {
+      store.notice(`suggestion not updated: ${e instanceof Error ? e.message : String(e)}`, "error");
+      throw e;
+    }
+  }
+
   // A send made outside the composer (the Mastermind panel's one-click
   // prompts) follows exactly like onSubmit below.
   $effect(() =>
@@ -1801,6 +1865,16 @@
   }
   function backgroundTool(id: string) {
     sendCommand({ type: "background_tool", tool_call_id: id }, "background request not sent");
+  }
+
+  /** A waiting message's words: a page's without its lead, a thread's
+   *  without the parent's context (its name when it has no words). */
+  function pendingText(send: { text: string; origin: string | null }): string {
+    if (send.origin === "page") return splitPageMessage(send.text)?.body ?? send.text;
+    if (send.origin !== "thread") return send.text;
+    const context = parseThreadContext(send.text);
+    if (context === null) return send.text;
+    return context.body !== "" ? context.body : context.name !== "" ? `Context from ${context.name}` : "Context";
   }
 
   /** Pull back a still-queued message before the agent consumes it. The store
@@ -3420,15 +3494,29 @@
         <!-- A click in a page the agent embedded sent this (origin `page`):
              the user's words, the page as a tag under the bubble. -->
         {@const pageSent = block.origin === "page" ? splitPageMessage(block.text) : null}
+        <!-- A thread started with context (origin `thread`, written by the
+             daemon): the parent's lines behind one closed line, as plain
+             text, then the user's own words, if any. -->
+        {@const threadContext = block.origin === "thread" ? parseThreadContext(block.text) : null}
+        {@const shownText = pageSent?.body ?? threadContext?.body ?? block.text}
         <div class="msg user" data-block-index={item.index} data-block-uid={block.uid}>
+          {#if threadContext !== null}
+            <details class="thread-context">
+              <summary>{threadContext.name !== "" ? `Context from ${threadContext.name}` : "Context"}</summary>
+              <div class="context-lines">{threadContext.lines.join("\n")}</div>
+            </details>
+          {/if}
           {#if block.attachmentPaths.length > 0 && !pictureOnly}
             {@render sentImages(block.attachmentPaths)}
           {/if}
+          {#if threadContext === null || threadContext.body !== ""}
           <div class="bubble-row">
             <button
               class="message-action fork-btn"
-              title="fork from this message into a new session (source keeps running)"
-              aria-label="fork conversation from this message"
+              title={threadsOn
+                ? "fork into a new thread from here (this conversation keeps running)"
+                : "fork from this message into a new session (source keeps running)"}
+              aria-label={threadsOn ? "fork into a new thread from this message" : "fork from this message into a new session"}
               onclick={() => askFork(block, item.index)}
             >
               ⑂
@@ -3452,13 +3540,14 @@
             {:else}
               <div class="bubble">
                 {#if agentKind === "claude" && block.checkpoint?.id}
-                  <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: pageSent?.body ?? block.text, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
-                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : (pageSent?.body ?? block.text)} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
+                  <ModSite {mods} component="UserMessage" instanceId={block.checkpoint.id} active={visible && $pageVisible} props={{ text: shownText, origin: { kind: block.origin ? "unclassified" : "composer" }, isExpanded: true }}>
+                    {#snippet children(draw)}<UserText {terminals} {onOpenTerminal} text={typeof draw.text === "string" ? draw.text : shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/snippet}
                   </ModSite>
-                {:else}<UserText {terminals} {onOpenTerminal} text={pageSent?.body ?? block.text} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
+                {:else}<UserText {terminals} {onOpenTerminal} text={shownText} onOpenPath={openProsePath} resolvePaths={prosePaths} openQuestions={store.openQuestions} />{/if}
               </div>
             {/if}
           </div>
+          {/if}
           {#if unsavedImages(block) !== "" || block.origin === "remote" || block.origin === "restart" || block.origin === "worker" || pageSent !== null}
             <span class="bubble-meta">
               {#if pageSent !== null}
@@ -3537,6 +3626,8 @@
               : "rewind the conversation to here"}
             turnTokens={turn?.tokens ?? null}
             turnDuration={turn?.duration ?? null}
+            threads={threadsOn}
+            onSendToParent={threadActions && isThread ? () => replyToParent(message.text) : undefined}
           />
         </div>
       {:else if item.block.kind === "question"}
@@ -3609,6 +3700,21 @@
             >{#if item.block.detail !== null}<span class="goal-detail">{" · "}{item.block.detail}</span>{/if}</span
           >
         </button>
+      {:else if item.block.kind === "thread_suggestion"}
+        {#if threadsOn}
+          {@const suggestion = item.block}
+          <ThreadSuggestionCard
+            block={suggestion}
+            sourceIndex={item.index}
+            chatAgent={agentKind}
+            onStart={threadActions ? onStartThread : undefined}
+            onHere={threadActions && !doneHere.has(suggestion.id)
+              ? () => doSuggestionHere(suggestion.id, suggestion.title, suggestion.prompt)
+              : undefined}
+            onDismiss={threadActions ? () => closeSuggestion(suggestion.id, "dismissed") : undefined}
+            {onOpenThread}
+          />
+        {/if}
       {:else if item.block.kind === "open_turn"}
         <OpenTurnBlock
           block={item.block}
@@ -3847,7 +3953,7 @@
               {:else}
                 <div class="bubble">
                   <UserText {terminals} {onOpenTerminal}
-                    text={send.origin === "page" ? (splitPageMessage(send.text)?.body ?? send.text) : send.text}
+                    text={pendingText(send)}
                     onOpenPath={openProsePath}
                     resolvePaths={prosePaths}
                     openQuestions={store.openQuestions}
@@ -4066,6 +4172,7 @@
       nativeAt={forkIntent.nativeAt}
       restoreDraft={forkIntent.draft !== null}
       applying={forkIntent.applying}
+      threads={threadsOn}
       onCancel={() => (forkIntent = null)}
       onConfirm={confirmFork}
     />
@@ -4151,6 +4258,9 @@
     {stopConfirm}
     onCycleMode={cycleMode}
     {onSlash}
+    newThread={threadActions && onStartThread
+      ? { chatAgent: agentKind, chatModel: currentModel?.label ?? null, onStart: onStartThread }
+      : null}
   />
   {/if}
 </div>
@@ -4374,6 +4484,61 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+  }
+  /* A thread's context from its parent: one muted line above the user's
+     words, opening to the quoted lines as plain text. */
+  .thread-context {
+    max-width: 100%;
+    margin-bottom: 6px;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+  .thread-context summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    margin-left: auto;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+  }
+  .thread-context summary::-webkit-details-marker {
+    display: none;
+  }
+  /* The app's quiet chevron, not the browser's triangle. */
+  .thread-context summary::after {
+    content: "";
+    width: 5px;
+    height: 5px;
+    margin-right: 2px;
+    border-right: 1.3px solid currentColor;
+    border-bottom: 1.3px solid currentColor;
+    opacity: 0.55;
+    transform: rotate(-45deg);
+    transition: transform 0.12s ease;
+  }
+  .thread-context[open] summary::after {
+    transform: translateY(-2px) rotate(45deg);
+  }
+  .thread-context summary:hover,
+  .thread-context[open] summary {
+    color: var(--fg);
+  }
+  .thread-context summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+  .context-lines {
+    margin-top: 6px;
+    padding: 7px 10px;
+    max-height: 16em;
+    overflow-y: auto;
+    border-left: 2px solid var(--edge);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
   }
   /* A message that arrived through the agent's Remote Control bridge (phone /
      claude.ai): a quiet accent tag under the bubble — same pill language as

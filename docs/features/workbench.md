@@ -53,10 +53,17 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
 
 ## Quick-open palette
 
-- **What & when.** A fuzzy palette to jump to any file in the workspace or any live session.
+- **What & when.** A fuzzy palette to jump to any file in the workspace or any live session, run
+  a workbench command, or reopen an ended conversation.
 - **How it's used.** `Mod+P` toggles it. Type to filter; Enter opens the highlighted row in the
   focused pane, Cmd/Ctrl+Enter in a fresh split, Esc closes. Matching sessions pin to the top.
-- **Where it lives.** `web-ui/src/lib/workspace/QuickOpen.svelte`; `fsQuickOpen` in
+  Every ended conversation in the workspace's Recents, threads included, is a command by its
+  name (hint "ended ⟨age⟩ · reopen"); it reopens as a Recents click does, and an ended thread of a
+  running agent goes back under that agent
+  ([agents.md](agents.md#threads--conversations-under-an-agent)).
+- **Where it lives.** `web-ui/src/lib/workspace/QuickOpen.svelte`, loaded on demand like the
+  folder picker (`App.svelte` `loadQuickOpen`: once the window is idle, or with the first chord
+  if that comes sooner); its commands are `App.svelte` `quickOpenCommands`; `fsQuickOpen` in
   `web-ui/src/lib/previews/files.ts`. Route: `GET /api/v1/fs/quickopen?workspace_id=&q=&limit=&dirs=`
   (server `quickopen.rs`).
 - **Key behaviors.** Cached results render instantly while the server call debounces 120ms
@@ -108,8 +115,10 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
 
 - **What & when.** Divide any pane row/column (recursively) to see surfaces side by side; each
   pane is a tab stack.
-  In the sidebar, an agent working in a linked worktree shows its branch beside its name on the same
-  line, with the full branch and path on hover. Agents in the main checkout have no branch chip.
+  In the sidebar, an agent working in a linked worktree shows a branch glyph after its name, with
+  the branch and folder on hover. Agents in the main checkout have no branch glyph. An agent's rail
+  row (or its tab) dragged over the rail's agent list moves the row there: reorder, nest under
+  another agent, or pull a thread out ([agents.md](agents.md#threads--conversations-under-an-agent)).
 - **How it's used.** Split via **Pane actions** (the tab bar’s ellipsis menu), `Mod+D` (right) / `Mod2+D` (down), or drag
   a tab to a pane edge. Drag the divider to reratio (double-click snaps 50/50; Escape restores).
   Open a surface → it appends a tab to the focused pane (VS Code "no duplicates": if already
@@ -285,7 +294,8 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   move focus and tabs by keyboard.
 - **How it's used.** Zoom a pane: bar button, double-click a tab, or `Mod2+Enter` (a "restore"
   badge appears). Focus mode (hide the left rail): `Mod+B` keeps sessions reachable through
-  a slim strip. `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
+  a slim strip of the rail's top-level rows (an agent's chip stands for its threads: lit while
+  one of them is focused, marked when one has output not looked at). `Mod+Arrow` moves pane focus spatially; `Mod2+Arrow` carries the active tab into
   the neighbor — or, when there is no pane in that direction, **auto-splits a new one** on that
   side (capped at `MAX_PANES` and a minimum pane size); `Mod+1–9` focuses that numbered pane;
   `⌘+`/`⌘−`/`⌘0` bump or reset one pane's terminal/markdown font, and zoom an HTML or browser

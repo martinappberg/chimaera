@@ -49,7 +49,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 |---|---|
 | `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`. |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
-| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). |
+| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
 | `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron. |
 | `claude.rs` | The Claude Code driver: `stream-json` + `control_response`. Pinned to `TESTED_CLAUDE_VERSION`. |

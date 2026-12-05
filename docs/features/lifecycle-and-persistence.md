@@ -56,6 +56,14 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   enumerating `state.chat` alongside the PTY roster — `plan_restore`, `resolve_resume`, `respawn`,
   `retire_to_recents`), `chat.rs::resurrect_chat` (the chat spawn recipe), `lifecycle.rs`
   (`Handoff::consume`/`rebind`), `state.rs` (the `restored` watch gate).
+- **Threads survive it.** An agent entry carries its lineage (`LedgerAgent.lineage`: the
+  conversation's `origin`, its `parent` and its rail `rank`), so a restart brings a thread back
+  under the same agent and keeps the order and nesting the user made by dragging rows
+  ([agents.md](agents.md#threads--conversations-under-an-agent)). `rank` is the session's own:
+  Recents does not keep it, so a conversation reopened from Recents is a new row at the end. A
+  thread suggestion card is a chat journal event (`AgentEvent::ThreadSuggestion`), so it comes
+  back with the chat after a restart or a reopen, in the state it was left. Additive: an older
+  ledger has none, and those sessions come back as rows of their own.
 - **Key behaviors.** The ledger stores **no argv** — resurrection rebuilds commands through the normal
   spawn path so hook URLs / shims / themes match the *new* daemon. **Session ids are preserved**, so
   persisted layout tabs and open windows rebind without id migration. Linked-terminal edges
