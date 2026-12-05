@@ -60,9 +60,20 @@ describe("pairDroppedPaths", () => {
   });
 
   it("ignores a reported entry that is not an absolute path", () => {
-    expect(pairDroppedPaths([file("a.png", 10)], [{ path: "a.png", name: "a.png", size: 10, dir: false }])).toEqual([
-      null,
-    ]);
+    for (const path of ["a.png", "Downloads\\a.png", "C:a.png", "\\a.png"]) {
+      expect(pairDroppedPaths([file("a.png", 10)], [{ path, name: "a.png", size: 10, dir: false }])).toEqual([null]);
+    }
+  });
+
+  it("pairs the Windows paths of a drop: a drive path and a share path", () => {
+    const reported = [
+      { path: "C:\\Users\\me\\Downloads\\a.png", name: "a.png", size: 10, dir: false },
+      { path: "\\\\nas\\team\\b.csv", name: "b.csv", size: 20, dir: false },
+      { path: "D:/data", name: "data", size: 0, dir: true },
+    ];
+    expect(
+      pairDroppedPaths([file("b.csv", 20), file("a.png", 10), { name: "data", size: 4096, dir: true }], reported),
+    ).toEqual([reported[1], reported[0], reported[2]]);
   });
 });
 
