@@ -154,6 +154,9 @@ struct WireNotice {
     subtitle: String,
     #[serde(default)]
     body: String,
+    /// An interim turn end (background work still running): post silently.
+    #[serde(default)]
+    quiet: bool,
     #[serde(default)]
     age_ms: u64,
 }
@@ -373,7 +376,7 @@ fn apply(app: &AppHandle, key: &Key, poll: Poll) {
                 title: n.title,
                 subtitle,
                 body: n.body,
-                sound: prefs.sound,
+                sound: (prefs.sound && !n.quiet).then(|| notify::Sound::for_kind(&n.kind)),
             });
             bounce |= n.blocking && prefs.dock_badge && !app_active;
         }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { customModelSelection, modelChoice } from "./modelPicker";
   import { agentProductName } from "../shared/agentNames";
-  import { onDestroy, setContext, tick, untrack } from "svelte";
+  import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import { runCommandKey, type RunCommand } from "./runCommand";
   import {
     closeThreadSuggestion,
@@ -169,6 +169,7 @@
   import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
+  import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
     session: Session;
@@ -179,7 +180,9 @@
     /** Workspace terminals for @term: mention grants. */
     terminals?: TerminalOption[];
     onOpenTerminal?: (id: string) => void;
-    onUnlinkTerminal?: (id: string) => void;
+    /** What the pane shows of this session in the header: its
+     *  links and its changed files (the layout owns both). */
+    headerContext?: Snippet;
     /** Open a file path in an adjacent pane (the workbench path-click flow). */
     onOpenFile?: (path: string) => void;
     /** Kind-aware open: files → viewer pane, dirs → the Finder. A fallback:
@@ -218,7 +221,7 @@
     visible = true,
     terminals = [],
     onOpenTerminal,
-    onUnlinkTerminal,
+    headerContext,
     onOpenFile,
     onOpenPath,
     onForked,
@@ -1659,13 +1662,24 @@
     }
   }
 
+  /** Suggestions already answered "Do it here": the card loses the button
+   *  once the message is out, so a failed close can't send it twice. */
+  const doneHere = new SvelteSet<string>();
   /** A suggested thread done in this conversation instead: a plain message
-   *  naming it, then the suggestion is closed. */
-  async function doSuggestionHere(id: string, title: string): Promise<void> {
-    if (!onSubmit(`Do it here: ${title}`, [])) {
+   *  naming it (by its prompt's first line when it has no title), then the
+   *  suggestion is closed. */
+  async function doSuggestionHere(id: string, title: string, prompt: string): Promise<void> {
+    if (doneHere.has(id)) return;
+    let what = title.trim();
+    if (what === "") {
+      const line = prompt.trim().split("\n", 1)[0]?.trim() ?? "";
+      what = line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line;
+    }
+    if (!onSubmit(what === "" ? "Do it here." : `Do it here: ${what}`, [])) {
       store.notice("message not sent — reconnecting", "error");
       throw new Error("not sent");
     }
+    doneHere.add(id);
     await closeSuggestion(id, "here");
   }
   async function closeSuggestion(id: string, state: "dismissed" | "here"): Promise<void> {
@@ -1789,7 +1803,7 @@
     sendCommand({ type: "interrupt" }, "stop not sent");
   }
 
-  /** Esc or a Stop button. With Clear goal waiting, Esc — the composer's
+  /** Esc or the Stop button. With Clear goal waiting, Esc — the composer's
    *  own included — cancels it: Esc is the stop key, never a yes to a
    *  different question. */
   function interrupt(via: ConfirmVia = "pointer") {
@@ -3298,8 +3312,6 @@
     onPickEffort={pickEffort}
     onToggleUltracode={toggleUltracode}
     onToggleThinking={toggleThinking}
-    onInterrupt={interrupt}
-    stopArmed={stopConfirm !== null}
     onSetRemoteControl={setRemoteControl}
     onCompact={canCompact ? compactNow : undefined}
     autoCompact={autoCompactShown}
@@ -3309,6 +3321,7 @@
     onSignIn={readOnly || !catalogAgent?.signIn ? undefined : () => (signInRequested = true)}
     accountLimits={accountUsage?.rows}
     accountLimitReached={accountUsage?.limitReached}
+    context={headerContext}
   />
   {/if}
 
@@ -3695,7 +3708,9 @@
             sourceIndex={item.index}
             chatAgent={agentKind}
             onStart={threadActions ? onStartThread : undefined}
-            onHere={threadActions ? () => doSuggestionHere(suggestion.id, suggestion.title) : undefined}
+            onHere={threadActions && !doneHere.has(suggestion.id)
+              ? () => doSuggestionHere(suggestion.id, suggestion.title, suggestion.prompt)
+              : undefined}
             onDismiss={threadActions ? () => closeSuggestion(suggestion.id, "dismissed") : undefined}
             {onOpenThread}
           />
@@ -4234,8 +4249,6 @@
     {terminals}
     context={session.git ? branchContext : undefined}
     contextEnd={sameFile.notesFor(session.id).length > 0 ? fileNotice : undefined}
-    {onOpenTerminal}
-    {onUnlinkTerminal}
     {focused}
     {visible}
     {onSubmit}

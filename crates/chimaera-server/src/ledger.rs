@@ -1701,6 +1701,7 @@ mod tests {
             origin: Some("s-first".into()),
             parent: Some("s-1".into()),
             rank: Some(3),
+            proposed: true,
         };
         chat.agent.as_mut().unwrap().carryover = Some(chimaera_agent::Carryover {
             remote_control: true,

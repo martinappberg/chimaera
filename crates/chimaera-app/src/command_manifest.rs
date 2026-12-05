@@ -54,6 +54,9 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "check_app_update",
     "app_update_status",
     "begin_update",
+    "telemetry_state",
+    "telemetry_set_enabled",
+    "telemetry_answer_notice",
     "shell_build",
     "write_clipboard",
     "copy_file_to_clipboard",
@@ -162,6 +165,11 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     ("check_app_update", Authority::AnyWindow),
     ("app_update_status", Authority::AnyWindow),
     ("begin_update", Authority::LocalOnly),
+    // The active-install count is this machine's app setting: a remote
+    // host's page neither reads nor changes it (TELEMETRY.md).
+    ("telemetry_state", Authority::LocalOnly),
+    ("telemetry_set_enabled", Authority::LocalOnly),
+    ("telemetry_answer_notice", Authority::LocalOnly),
     ("shell_build", Authority::AnyWindow),
     ("write_clipboard", Authority::AnyWindow),
     ("copy_file_to_clipboard", Authority::LocalOnly),

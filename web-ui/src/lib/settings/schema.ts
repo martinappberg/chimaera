@@ -95,6 +95,7 @@ export type SettingsMap = {
   "agents.communication.freeSubagents": boolean;
   "agents.openItems.enabled": boolean;
   "agents.threads.enabled": boolean;
+  "agents.threads.reportsWake": boolean;
   "mastermind.enabled": boolean;
   "agents.autoCompact": "agent" | "on" | "off";
   "agents.autoCompactAt": "agent" | "50" | "55" | "60" | "65" | "70" | "75" | "80" | "85" | "90";
@@ -281,15 +282,16 @@ const DEFS = {
     aliases: { auto: "always" },
     scope: "daemon",
   },
-  // Off by default: moving a subagent the user's turn waits on changes that
-  // turn's flow, and the subagent's result then arrives in a turn of its own.
+  // On by default (the daemon's `comms::free_subagents`): a message that
+  // waits out a long subagent is read too late. The cost of on: the
+  // subagent's result then arrives in a turn of its own.
   "agents.communication.freeSubagents": {
     title: "Read agent messages while waiting on a subagent",
     category: "Agents",
     description:
-      "A chat that is waiting for a subagent it started reads messages from other agents only once that subagent returns. On: the subagent carries on in the background, so the message is read right away and the subagent's result arrives afterwards.",
+      "A message from another agent reaches a chat that is waiting for a subagent it started right away: the subagent carries on in the background and its result arrives afterwards. Off: the message is read only once that subagent returns.",
     type: "boolean",
-    default: false,
+    default: true,
     scope: "daemon",
     note: "Claude chats only. Codex already reads messages while its subagents run.",
   },
@@ -308,6 +310,15 @@ const DEFS = {
     category: "Agents",
     description:
       "Conversations can be started under an agent and are shown under it in the sidebar. Agents may suggest one for a side task.",
+    type: "boolean",
+    default: true,
+    scope: "daemon",
+  },
+  "agents.threads.reportsWake": {
+    title: "A suggested thread reports back by itself",
+    category: "Agents",
+    description:
+      "When a thread an agent suggested finishes a turn, its answer starts that agent so it can carry on — a turn billed to your account. Off: the answer waits on the agent until you click Wake. Threads you start yourself never report.",
     type: "boolean",
     default: true,
     scope: "daemon",
@@ -433,7 +444,8 @@ const DEFS = {
   "notifications.sound": {
     title: "Play a Sound",
     category: "Notifications",
-    description: "Notifications play the system notification sound.",
+    description:
+      "Notifications play Chimaera's soft sounds: one when an agent finishes, one when it needs you, one for its messages. A turn that ends while work still runs in the background notifies without a sound.",
     type: "boolean",
     default: true,
     scope: "daemon",

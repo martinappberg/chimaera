@@ -23,5 +23,5 @@ nix = { workspace = true, features = ["user"] }
 [features]
 # `test_support` (temp paths that remove themselves when a test ends) for the
 # other crates' tests: their dev-dependencies turn this on. Nothing that ships
-# does, and the app workspace never needs it.
+# does; the app workspace's tests use it too (telemetry.rs).
 test-support = []

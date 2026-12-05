@@ -53,6 +53,14 @@ export function pickThreadModel(suggested: string | null, agent: ThreadAgent | u
   return agent.models.some((m) => m.id === suggested) ? suggested : null;
 }
 
+/** The model a choice keeps when the user switches to `agent`: the current
+ *  one only when that agent lists it, else none (its default). Stricter than
+ *  `pickThreadModel`: an unloaded or empty list never carries another
+ *  agent's model across. */
+export function carryThreadModel(model: string | null, agent: ThreadAgent): string | null {
+  return model !== null && agent.models.some((m) => m.id === model) ? model : null;
+}
+
 /** The model row's value: the model's own label (never relabelled), or what
  *  sending none means for this agent. */
 export function threadModelLabel(model: string | null, agent: ThreadAgent | undefined, chatAgent: string): string {

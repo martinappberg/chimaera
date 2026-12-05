@@ -193,8 +193,12 @@ selection references (see [terminals.md](terminals.md)).
   in the text the agent got (`chat/UserText.svelte`, `paths.ts::mentionChipLabel`).
 - **Where it lives.** `App.svelte` registers **window-level** `dragenter/dragover/dragleave/drop`
   in `onMount` (torn down in the returned cleanup — global listeners must not leak). Every
-  `dragover`/`drop` `preventDefault`s **unconditionally** — the browser's default for an unhandled
-  file drop is to *navigate away from the app*. `paneIdAt` (`dnd.ts`) hit-tests the drop point
+  **file** `dragover`/`drop` `preventDefault`s, over any target — the browser's default for an
+  unhandled file drop is to *navigate away from the app* — while a text/URL drag keeps its native
+  drop into inputs. The drag's lifetime is `layout/osDrag.ts`: an enter/leave depth count, plus a
+  watchdog that ends the drag after `OS_DRAG_STALE_MS` (1 s) without a `dragover`, because WebKit
+  can end a drag (Escape, the screenshot thumbnail, an entered node removed mid-drag) with neither
+  a balanced `dragleave` nor a `drop`, which used to leave the drop overlay stuck. `paneIdAt` (`dnd.ts`) hit-tests the drop point
   against registered pane geometry; `osFolderTargetAt` resolves folder targets from the
   attributes the surfaces stamp — a `[data-drop-dir]` row inside the tree, the tree root, or a
   Finder `[data-finder-dir]` column, where a `[data-drop-dir]` **dir row** inside it wins and sets

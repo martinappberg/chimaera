@@ -20,9 +20,15 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   icon) onto an agent pane/tab/rail-row; use the pane-bar "Link to agent…" menu; or type
   `@term:NAME` in a chat composer (which auto-links on send). Typing `@term` opens the picker;
   there is no permanent terminal launcher in the composer. Search by name, session ID, or directory, with current activity and
-  whether sending will link here or move access from another agent. Already-linked terminals
-  share the branch/worktree context row with open and unlink controls. A drag onto an agent pane also reveals
+  whether sending will link here or move access from another agent. A drag onto an agent pane also reveals
   the terminal beside it; mentioning alone does not rearrange the layout.
+- **Seeing the links.** An agent shows what it holds as pills in its own hue: a dot for what the
+  terminal is doing (at the prompt, running a command, the agent's command queued or running,
+  exited), its name, and on hover or keyboard focus a × that ends the link; a click opens the
+  terminal. A chat draws them in its header, ahead of the usage meter
+  ([chat-mode.md](chat-mode.md#header-controls)); an agent shown as a terminal has no second bar,
+  so its pane's tab bar draws them, and a linked terminal's tab bar shows the way back to its
+  agent. The × lies over the name's tail, so it costs no width and moves nothing when it appears.
 - **Precise references.** Picker and drag references carry `@term:SESSION_ID`, so duplicate shell
   names and later renames cannot change the selected target. Drafts show readable, atomic chips
   (`@term:“<label>”`, in curly quotes: a straight-quoted one was rewritten by macOS smart quotes
@@ -35,7 +41,9 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   the live terminal. A manually typed name remains supported and must be unique; an unavailable
   or ambiguous reference stays inert rather than opening a guessed terminal.
 - **Where it lives.** `agentLinks.ts` (`listLinks`/`putLink`/`deleteLink`, `termReference`,
-  `agentHue`), `App.svelte` (`LinkCtrl`, `doLink`), chat `terminalMentions.ts`
+  `agentHue`), `linkChips.ts` (`sessionLinkChips`: one session's pills) and `LinkChips.svelte`
+  (drawn by `layout/Pane.svelte` in a chat's header and by `layout/PaneTabs.svelte` for a terminal
+  view), `App.svelte` (`LinkCtrl`, `doLink`), chat `terminalMentions.ts`
   (identity, labels and short forms), `Composer.svelte` (picker/access controls), and
   `UserText.svelte` (sent-reference chips). Server `links.rs` (`put_link`/`delete_link`/
   `terminals_of`). Routes `GET/PUT /api/v1/links`, `DELETE /api/v1/links/{terminal_id}`.

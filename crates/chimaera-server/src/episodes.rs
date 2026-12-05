@@ -636,6 +636,16 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
     }
     entry.result = timeline::headline(&draft.text);
     entry.end = Some(draft.end.to_string());
+    // A chat thread's finished turn goes to the agent it is a thread of.
+    if tier == "protocol" && draft.end == "finished" {
+        crate::comms::report_turn(
+            state,
+            sid,
+            entry.title.as_deref(),
+            &draft.text,
+            draft.start_ts,
+        );
+    }
     entry.start_ts = (draft.start_ts > 0).then_some(draft.start_ts);
     entry.ts = draft.end_ts;
     entry.ms = draft

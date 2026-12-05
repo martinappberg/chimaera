@@ -1,7 +1,7 @@
 /**
  * Whether an action that interrupts the turn needs a second press: it ends
  * work OUTSIDE the step the turn is on, and the user should hear what before
- * it goes. Esc, either Stop and Clear goal (claude, while the turn runs) ask
+ * it goes. Esc, Stop and Clear goal (claude, while the turn runs) ask
  * the same way; Send now never does (it ends only the current step, and
  * claude's `interrupt {send_now}` spares background work).
  *
@@ -71,7 +71,7 @@ export function stopReachText(reach: StopReach): string | null {
 }
 
 /** The controls that ask, by their `data-stop-control` key: "stop" (Esc
- *  and both Stops) and "goal" (Clear goal). Send now never asks: it ends
+ *  and the Stop button) and "goal" (Clear goal). Send now never asks: it ends
  *  only the step the turn is on (a command or the foreground subagent it
  *  waits on — the step the user pressed it to cut off), and Claude's
  *  `interrupt {send_now}` spares background agents and workflows. */

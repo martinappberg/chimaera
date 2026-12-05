@@ -8,9 +8,51 @@ import {
   tokenSpans,
   type UploadTokens,
 } from "./uploadTokens";
+import { composeAgentPathReference } from "../shared/reference";
 
 const PAD = "/Users/g/.chimaera/uploads/s-92d4fb0c";
 const SHOT = `@${PAD}/Skärmavbild-2026-09-28-kl.16.55.20.png`;
+
+describe("the text leaving the composer", () => {
+  it("gives a typed or dropped mention smart quotes curled claude's straight quotes", () => {
+    const shot = "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59\u202fPM.png";
+    const tokens: UploadTokens = new Map();
+    expect(expandUploadMentions(`@"${shot}” also an image`, tokens)).toBe(`@"${shot}" also an image`);
+  });
+  it("sends a local drop's real path, curled by typing after it, as claude's mention", () => {
+    // What a drop on a local window types (App `referencePathIn` →
+    // `composeAgentPathReference`): the whole path, never a short form.
+    for (const path of [
+      "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59.png",
+      "/Users/me/Desktop/Screenshot 2026-12-04 at 10.49.59 PM.png",
+      "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59 (2).png",
+      "/Users/me/Desktop/Skärmavbild 2026-12-04 kl. 22.49.59.png",
+    ]) {
+      const typed = composeAgentPathReference(path);
+      expect(typed).toBe(`@"${path}" `);
+      const tokens: UploadTokens = new Map();
+      expect(collapseUploadMentions(typed, tokens)).toBe(typed);
+      // Two drops, then words typed after the second: smart quotes curl the
+      // close beside the typing only.
+      const draft = `${typed}${typed.slice(0, -2)}” also an image`;
+      expect(expandUploadMentions(draft, tokens)).toBe(`${typed}${typed}also an image`);
+    }
+  });
+  it("expands landing-pad names made from spaced, bracketed and unicode drops", () => {
+    // The daemon's mention-safe names (net/uploadNames.fixture.json).
+    for (const name of [
+      "Screenshot-2026-09-26-at-12.30.45-PM.png",
+      "Screenshot-2026-09-26-at-12.30-2.png",
+      "Figur-3-översikt.pdf",
+    ]) {
+      const tokens: UploadTokens = new Map();
+      const whole = `@${PAD}/${name}`;
+      const shown = collapseUploadMentions(`look ${whole} now`, tokens);
+      expect(shown).toBe(`look @${name} now`);
+      expect(expandUploadMentions(shown, tokens)).toBe(`look ${whole} now`);
+    }
+  });
+});
 
 describe("upload short forms", () => {
   it("shows a dropped file by its name, where it was referenced", () => {
@@ -32,6 +74,11 @@ describe("upload short forms", () => {
     const tokens: UploadTokens = new Map();
     expect(collapseUploadMentions(`${spacedHome} `, tokens)).toBe("@plot.png ");
     expect(expandUploadMentions("see @plot.png", tokens)).toBe(`see ${spacedHome}`);
+
+    // Smart quotes curled the close: still collapses, and leaves straight.
+    const curled = '@"/Users/a b/.chimaera/uploads/s-0a1b2c3d/chart.png”';
+    expect(collapseUploadMentions(`${curled} `, tokens)).toBe("@chart.png ");
+    expect(expandUploadMentions("see @chart.png", tokens)).toBe(`see ${curled.slice(0, -1)}"`);
 
     const nonAscii = `@"${PAD}/bild-å"`;
     const shown = collapseUploadMentions(`${nonAscii} `, tokens);

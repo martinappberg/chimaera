@@ -243,6 +243,12 @@ pub(crate) struct Lineage {
     /// session's own, so it is kept by the ledger and not by Recents: a
     /// reopened conversation is a new row at the end.
     pub(crate) rank: Option<i64>,
+    /// The parent's agent proposed this thread (`suggest_thread`) and the
+    /// user started it from that card: delegated work, whose finished turns
+    /// are reported to the parent (`comms::report_turn`). A thread the user
+    /// started themselves is theirs to hand up. Kept by the ledger; a move
+    /// to another parent and a reopen from Recents clear it.
+    pub(crate) proposed: bool,
 }
 
 impl Lineage {
@@ -258,6 +264,7 @@ impl Lineage {
             origin: None,
             parent: Some(above.unwrap_or_else(|| parent.origin_of(parent_id).to_string())),
             rank: None,
+            proposed: false,
         }
     }
 
@@ -268,7 +275,12 @@ impl Lineage {
 
     /// The store shape (the ledger and Recents); unset reads back as unset.
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "origin": self.origin, "parent": self.parent, "rank": self.rank })
+        serde_json::json!({
+            "origin": self.origin,
+            "parent": self.parent,
+            "rank": self.rank,
+            "proposed": self.proposed,
+        })
     }
 
     /// Tolerant read of [`Self::to_json`]: an older file has neither field.
@@ -284,6 +296,10 @@ impl Lineage {
             origin: text("origin"),
             parent: text("parent"),
             rank: value.and_then(|v| v.get("rank")).and_then(|v| v.as_i64()),
+            proposed: value
+                .and_then(|v| v.get("proposed"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -984,8 +1000,7 @@ mod tests {
 
         let reopened = Lineage {
             origin: Some("s-first".into()),
-            parent: None,
-            rank: None,
+            ..Lineage::default()
         };
         assert_eq!(reopened.origin_of("s-second"), "s-first");
         assert_eq!(

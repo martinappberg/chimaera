@@ -871,6 +871,7 @@ mod tests {
             origin: Some("s-thread0".into()),
             parent: Some("s-claude1".into()),
             rank: Some(2),
+            proposed: false,
         };
 
         let pty = |info: &chimaera_pty::SessionInfo,

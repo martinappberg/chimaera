@@ -13,6 +13,7 @@
     originOf,
     railSpotAt,
     type AgentGroup,
+    type RailMove,
   } from "./lib/workspace/threads";
   import { ThreadFolds } from "./lib/workspace/threads.svelte";
   import { KeptWorktreeNotice } from "./lib/workspace/worktreeNotice.svelte";
@@ -258,6 +259,7 @@
     activateCommsWorkspace,
     glyphState,
     glyphTitle,
+    waitingReportFor,
     onCommsNudge,
     onCommsReconnect,
     wakeRequestFor,
@@ -314,6 +316,7 @@
   } from "./lib/layout/dnd";
   import { createCrossWindow } from "./lib/layout/crossWindowController";
   import { createDragStart } from "./lib/layout/dragStart";
+  import { createOsDragTracker } from "./lib/layout/osDrag";
   import {
     chordDigit,
     fontChord,
@@ -477,6 +480,7 @@
   let links = $state<Link[]>([]);
   let activeWsId = $state<string | null>(getActiveWorkspaceId());
   let pickerOpen = $state(false);
+  let FolderPickerView = $state<typeof FolderPicker | null>(null);
   let quickOpenOpen = $state(false);
   /** Element focused when the quick-open palette opened; restored on close. */
   let quickOpenRestoreEl: HTMLElement | null = null;
@@ -1164,25 +1168,6 @@
         console.error("Agent setup dialog failed to load", err);
         agentSetup.set(null);
         showFlash("Agent setup couldn't open — reload the window and try again.");
-      },
-    );
-  });
-  // The folder picker is a modal opened on demand (a new workspace), so it
-  // loads with its first open instead of riding the always-loaded entry.
-  let FolderPickerView = $state<typeof FolderPicker | null>(null);
-  $effect(() => {
-    if (!pickerOpen || FolderPickerView !== null) return;
-    import("./lib/workspace/FolderPicker.svelte").then(
-      (m) => {
-        FolderPickerView = m.default;
-      },
-      (err: unknown) => {
-        // A chunk that can't load (stale assets after an update) must not
-        // leave the picker "open" with nothing on screen: close it, and say
-        // so, or the click would do nothing at all.
-        console.error("Folder picker failed to load", err);
-        closePicker();
-        showFlash("The folder picker couldn't open — reload the window and try again.");
       },
     );
   });
@@ -1907,6 +1892,7 @@
       window.removeEventListener("dragover", onWindowDragOver);
       window.removeEventListener("dragleave", onWindowDragLeave);
       window.removeEventListener("drop", onWindowDrop);
+      osDrag.end();
       stopChordHints();
       setReferenceHandler(null);
       setCommitReferenceHandler(null);
@@ -2148,8 +2134,11 @@
   }
 
   /** Depth-counted dragenter/leave so child enter/leave churn never flickers
-   *  the drop overlay off mid-drag. */
-  let osDragDepth = 0;
+   *  the drop overlay off mid-drag, plus a dragover-silence watchdog: WebKit
+   *  can end a drag with neither a balanced leave nor a drop (osDrag.ts). */
+  const osDrag = createOsDragTracker(() => {
+    if (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir") dropSpot = null;
+  });
 
   function isOsFileDrag(e: DragEvent): boolean {
     return e.dataTransfer?.types.includes("Files") ?? false;
@@ -2158,7 +2147,7 @@
   function onWindowDragEnter(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth += 1;
+    osDrag.enter();
   }
 
   function onWindowDragOver(e: DragEvent): void {
@@ -2169,6 +2158,7 @@
     // breaks text/URL drop into the composer and every other input).
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
+    osDrag.over();
     // A folder target (Finder column / FILES-tree dir) wins over the session
     // pane it may sit inside — dropping onto the file manager uploads THERE.
     const folder = folderTargetAt(e.clientX, e.clientY);
@@ -2198,10 +2188,7 @@
 
   function onWindowDragLeave(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
-    osDragDepth = Math.max(0, osDragDepth - 1);
-    if (osDragDepth === 0 && (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir")) {
-      dropSpot = null;
-    }
+    osDrag.leave();
   }
 
   function onWindowDrop(e: DragEvent): void {
@@ -2209,9 +2196,7 @@
     // input must keep its native behavior, so gate before preventDefault.
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth = 0;
-    const spot = dropSpot;
-    if (spot?.kind === "upload" || spot?.kind === "uploadDir") dropSpot = null;
+    osDrag.end();
     const dt = e.dataTransfer;
     if (dt === null) return;
     // Read files AND directory-ness synchronously — webkitGetAsEntry is only
@@ -3314,6 +3299,17 @@
     pickerRestoreEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     refreshWorkspaces();
     pickerOpen = true;
+    // The picker is its own chunk, loaded the first time it opens: it is
+    // on-demand UI that needs the daemon anyway, kept out of the entry.
+    if (FolderPickerView === null) {
+      import("./lib/workspace/FolderPicker.svelte").then(
+        (m) => (FolderPickerView = m.default),
+        () => {
+          closePicker();
+          showFlash("The folder picker couldn't load — reload the window and try again.");
+        },
+      );
+    }
   }
 
   /** Close the picker and put focus back where it was (or on the focused
@@ -4219,8 +4215,15 @@
   /** What the rail lights for the drag over it (a rail spot's `mark`). */
   const railMark = $derived(dropSpot?.kind === "rail" ? dropSpot.mark : null);
   /** The row a drag just nested or pulled out: it lights for a moment where
-   *  it landed, so the eye finds it. Cleared by the row's own animation end. */
+   *  it landed, so the eye finds it. Cleared by the row's own animation end,
+   *  or by the timer below when the row is not drawn (it landed in a folded
+   *  group) and so never animates. */
   let railLanded = $state<string | null>(null);
+  $effect(() => {
+    if (railLanded === null) return;
+    const timer = setTimeout(() => (railLanded = null), 1200);
+    return () => clearTimeout(timer);
+  });
 
   /** The rail's agent list (`nav.sessions`), for a drag's hit test. */
   let railNav: HTMLElement | undefined = $state();
@@ -4249,7 +4252,7 @@
     if (spot === null) return null;
     return {
       kind: "rail",
-      parent: spot.parent,
+      ...(spot.parent !== undefined ? { parent: spot.parent } : {}),
       before: spot.before,
       mark: `${spot.mark.kind}:${spot.mark.id}`,
     };
@@ -4259,14 +4262,15 @@
    *  (`moveInRail` is the daemon's own rule); the daemon's next session list
    *  is what stays, so a refused move puts the row back. */
   function railDrop(sessionId: string, spot: Extract<DropSpot, { kind: "rail" }>): void {
-    const move = { parent: spot.parent, before: spot.before };
+    // No `parent` keeps the row's own (a reorder): see `threads.ts` `RailMove`.
+    const move: RailMove = { ...(spot.parent !== undefined ? { parent: spot.parent } : {}), before: spot.before };
     const moved = moveInRail(agentSessions, sessionId, move);
     if (moved === null) return;
     const byId = new Map(moved.map((s) => [s.id, s]));
     const was = sessions.find((s) => s.id === sessionId)?.parent ?? null;
     sessions = sessions.map((s) => byId.get(s.id) ?? s);
     if ((byId.get(sessionId)?.parent ?? null) !== was) railLanded = sessionId;
-    if (spot.parent !== null) {
+    if (typeof spot.parent === "string") {
       const head = agentGroups.find((g) => g.head.id === sessionId || g.threads.some((t) => t.id === sessionId));
       if (head !== undefined) threadFolds.unfold(originOf(head.head));
     }
@@ -4618,7 +4622,15 @@
     },
     startThreadFrom(sessionId, first) {
       const parent = sessions.find((s) => s.id === sessionId);
-      if (parent === undefined || parent.kind !== "agent" || !parent.alive || !threadsOn) return;
+      // The card's Start only re-enables after a while: say why nothing opened.
+      if (!threadsOn) {
+        showFlash("Threads are switched off in Settings, so the thread can't start.");
+        return;
+      }
+      if (parent === undefined || parent.kind !== "agent" || !parent.alive) {
+        showFlash("That agent is no longer running, so the thread can't start under it.");
+        return;
+      }
       const { agent, own, ...rest } = first;
       if (own === true) {
         // The user starts a suggestion as a session of its own: an agent
@@ -5353,6 +5365,16 @@
                          on hover (the row's menu opens it in a window). -->
                     <span class="wt-mark"><BranchChip git={s.git} iconOnly /></span>
                   {/if}
+                  {#if s.kind === "agent" && s.alive && waitingReportFor(s.id) !== null}
+                    {@const report = waitingReportFor(s.id)}
+                    <!-- A thread it proposed finished: the report waits for
+                         its next turn (its chat has the bar with Wake). -->
+                    <span class="report-mark" title="{report?.from_name ?? 'a thread'} finished — its report waits for this agent's next turn">
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M9.5 2.5v3a1.5 1.5 0 0 1-1.5 1.5H2.5M4.5 5 2.5 7l2 2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                  {/if}
                   {#if scheduledWake(s) !== null}
                     {@const wake = scheduledWake(s)}
                     <!-- Between loop ticks: it will run again on its own. -->
@@ -5565,12 +5587,12 @@
                     if (e.detail > 0) e.currentTarget.blur();
                   }}
                   oncontextmenu={(e) =>
-                    contextMenu.openAt(
-                      e,
-                      g.earlier.length > 1
-                        ? [{ label: "Archive all", onSelect: () => void recentsRail.archiveRows(g.earlier) }]
-                        : [],
-                    )}
+                    contextMenu.openAt(e, [
+                      {
+                        label: g.earlier.length > 1 ? "Archive all" : "Archive",
+                        onSelect: () => void recentsRail.archiveRows(g.earlier),
+                      },
+                    ])}
                 >
                   <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
                     <path
@@ -6769,7 +6791,10 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
+    /* clip, not hidden: nothing may scroll the whole workbench out of place
+       (see layout/Pane.svelte's .pane). */
     overflow: hidden;
+    overflow: clip;
   }
 
   .native-drag-region {
@@ -7165,6 +7190,12 @@
       background-color: color-mix(in srgb, var(--accent) 18%, transparent);
     }
   }
+  /* No wash under reduced motion; the timer still clears the mark. */
+  @media (prefers-reduced-motion: reduce) {
+    .row.landed {
+      animation: none;
+    }
+  }
 
   .labels {
     flex: 1;
@@ -7205,6 +7236,12 @@
     flex: none;
     opacity: 0.85;
     font-size: var(--text-xs);
+  }
+  .report-mark {
+    display: flex;
+    flex: none;
+    color: var(--accent);
+    opacity: 0.85;
   }
 
   /* Remote Control badge on a rail row: an accent pill inline after the
@@ -7387,6 +7424,10 @@
     text-align: left;
     color: var(--muted);
     cursor: pointer;
+    /* A right-click must open the row's menu, never select its word (the
+       selection would offer "reference in agent"). */
+    -webkit-user-select: none;
+    user-select: none;
     transition: color 0.12s ease;
   }
   .earlier-fold:hover {

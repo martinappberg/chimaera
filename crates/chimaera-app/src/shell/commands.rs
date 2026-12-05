@@ -1279,7 +1279,7 @@ pub(super) fn test_notification() {
         title: "Chimaera".to_string(),
         subtitle: "Notifications are on".to_string(),
         body: "You'll hear from agents here when they finish or need you.".to_string(),
-        sound: true,
+        sound: Some(crate::notify::Sound::Finished),
     });
 }
 
@@ -1622,6 +1622,54 @@ pub(super) async fn begin_update(
     crate::update::write_intent().map_err(|e| format!("{e:#}"))?;
     tracing::info!("app update {} installed; relaunching", update.version);
     app.restart();
+}
+
+/// The active-install count's state for Settings and the Home notice: the
+/// switch, whether the notice is owed, an env opt-out, and the exact body a
+/// ping would carry (`telemetry.rs`). This machine's app setting, so only a
+/// window on this machine reads it; a remote host's page gets an error and
+/// shows nothing.
+#[tauri::command]
+pub(super) async fn telemetry_state(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::telemetry::View, String> {
+    super::require_local(&app, window.label())?;
+    // telemetry.json is a file: read and write it off the reactor.
+    tauri::async_runtime::spawn_blocking(move || crate::telemetry::view(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The Settings switch "Count this install as active" (also answers the
+/// notice: choosing in Settings is an informed choice).
+#[tauri::command]
+pub(super) async fn telemetry_set_enabled(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<crate::telemetry::View, String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!(enabled, "ipc: telemetry_set_enabled");
+    // telemetry.json is a file: read and write it off the reactor.
+    tauri::async_runtime::spawn_blocking(move || crate::telemetry::set_enabled(&app, enabled))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The Home notice's answer: OK (`keepOn`) or Turn off. Either removes it.
+#[tauri::command]
+pub(super) async fn telemetry_answer_notice(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    keep_on: bool,
+) -> Result<crate::telemetry::View, String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!(keep_on, "ipc: telemetry_answer_notice");
+    // telemetry.json is a file: read and write it off the reactor.
+    tauri::async_runtime::spawn_blocking(move || crate::telemetry::answer_notice(&app, keep_on))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // --- WSL setup (the Windows first-run wizard; clean errors elsewhere) -----

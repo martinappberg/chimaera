@@ -64,12 +64,13 @@ export type DropSpot =
    *  pane). See startDrag's linkSessions. */
   | { kind: "linkrow"; sessionId: string }
   /** A place in the rail's agent list, while an agent is dragged over it:
-   *  under the session `parent` (null: a row of its own), just above the
+   *  under the session `parent` (null: a row of its own; absent: the parent
+   *  it has, a plain reorder — `workspace/threads.ts` `RailMove`), just above the
    *  session `before` among its new siblings (null: after the last). `mark`
    *  names what the rail lights (`workspace/threads.ts` `railSpotAt`):
    *  `into:<id>` a row, or `top:<id>` / `bottom:<id>` / `out:<id>` a line at
    *  that row's edge. Produced by DragOptions.railTargetAt, never by spotAt. */
-  | { kind: "rail"; parent: string | null; before: string | null; mark: string }
+  | { kind: "rail"; parent?: string | null; before: string | null; mark: string }
   /** The pointer left the WINDOW (past the viewport + a small hysteresis):
    *  releasing detaches the payload into its own window at the drop point.
    *  Client coords are the last in-window frame's; screen coords are the

@@ -161,13 +161,51 @@ pub(crate) fn policy_in(map: &serde_json::Map<String, Value>) -> WakePolicy {
 }
 
 /// Whether a message may move a waiting claude chat's foreground subagent to
-/// the background (default off). Cached map, like the other two.
+/// the background. On by default (the maintainer's call, 2026-12-05: "feel
+/// like this should be on by default"): a message that waits out a long
+/// subagent is read too late to steer anything. Off, the reader's turn keeps
+/// its flow and the message is read when the subagent returns. Cached map,
+/// like the other two.
 pub(crate) fn free_subagents(state: &AppState) -> bool {
     crate::lock(&state.settings)
         .map_cached()
         .get(FREE_SUBAGENTS_KEY)
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
+}
+
+/// Whether a proposed thread's report starts its idle parent by itself
+/// (`agents.threads.reportsWake`, default on).
+pub(crate) const REPORTS_WAKE_KEY: &str = "agents.threads.reportsWake";
+
+/// Whether a report from a thread its parent proposed starts that parent
+/// when it is idle. On by default (the maintainer's call, 2026-12-05: "it
+/// should be automatic (because it was started by the parent) only if it is
+/// stil nested below the parent", "you could have it as a setting", "default
+/// on"). Off, or with the wake setting on Never, the report waits on the
+/// parent as a quiet mark until the user clicks Wake; "Always" starts the
+/// parent whatever this says.
+pub(crate) fn report_goes(state: &AppState, policy: WakePolicy) -> bool {
+    let on = crate::lock(&state.settings)
+        .map_cached()
+        .get(REPORTS_WAKE_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    policy == WakePolicy::Always || (on && policy != WakePolicy::Never)
+}
+
+/// Why a report started its parent, as the delivered message says it.
+const REPORT_WAKE: &str = "a thread you proposed finished a turn";
+
+/// The conversation a thread's reports to one parent are counted under
+/// (`thread_wakes`): a report answers nothing, so by message it would start
+/// a new count each time and a loop of reports would never reach the
+/// warning. The top bit keeps it apart from a message's seq.
+fn report_key(from: &str, to: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (from, to).hash(&mut hasher);
+    hasher.finish() | (1 << 63)
 }
 
 /// The refusal every comms tool gives while the feature is off.
@@ -216,13 +254,16 @@ pub(crate) struct WakeRequest {
     /// The newest message it covers.
     pub(crate) message: u64,
     pub(crate) text: String,
-    /// "ask" (the wake policy asks first), the one reason left; kept on the
-    /// wire so clients that know others read it as before.
+    /// [`REASON_ASK`] (the wake policy asks first) or [`REASON_REPORT`] (a
+    /// thread's report waits: shown quietly, nothing asked). On the wire.
     pub(crate) reason: &'static str,
     pub(crate) created_ms: u64,
     #[serde(skip)]
     thread: Option<(String, u64)>,
 }
+
+const REASON_ASK: &str = "ask";
+const REASON_REPORT: &str = "report";
 
 #[derive(Default)]
 struct CommsState {
@@ -249,6 +290,23 @@ struct CommsState {
     /// Per workspace: the newest message seq seen — a reader whose floor is
     /// past it has nothing to read, without scanning the Timeline.
     last_message: HashMap<String, u64>,
+    /// Per session: where its agent was last told it sits ([`told_place`],
+    /// [`place_notice`]). Hot: an agent process that starts again is told
+    /// afresh at its MCP `initialize`.
+    told: HashMap<String, Told>,
+}
+
+/// What an agent last heard about its place: the conversation it is a thread
+/// of (`Lineage::parent`, an origin id; `None` = told of none) and whether it
+/// was told its finished turns are reported there for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Told {
+    parent: Option<String>,
+    /// The session carrying that conversation when it was told: a parent
+    /// closed and reopened is the same conversation under a new id.
+    sid: Option<String>,
+    reports: bool,
+    chat: bool,
 }
 
 /// Agent communication's daemon-wide half (on `AppState.comms`).
@@ -285,6 +343,7 @@ impl Comms {
     pub(crate) fn forget_session(&self, sid: &str) {
         let mut st = crate::lock(&self.inner);
         st.posts.remove(sid);
+        st.told.remove(sid);
         st.in_flight.retain(|_, f| f.reader != sid);
         st.awaiting.retain(|(_, reader), _| reader != sid);
         let mut touched = Vec::new();
@@ -531,13 +590,19 @@ impl CommsState {
     }
 
     /// Ask the user about a wake: one request per reader (a newer message
-    /// updates it). True for a new request — the one that is announced.
+    /// updates it). True for a new request — the one that is announced. A
+    /// thread's waiting report ([`REASON_REPORT`]) never replaces an ask,
+    /// and an ask that replaces one is new to the user.
     fn request(&mut self, ws: &str, mut req: WakeRequest) -> bool {
         let list = self.requests.entry(ws.to_string()).or_default();
         let fresh = if let Some(old) = list.iter_mut().find(|r| r.to_sid == req.to_sid) {
+            if old.reason == REASON_ASK && req.reason == REASON_REPORT {
+                return false;
+            }
+            let asks_now = old.reason == REASON_REPORT && req.reason == REASON_ASK;
             req.id = old.id.clone();
             *old = req;
-            false
+            asks_now
         } else {
             list.push(req);
             while list.len() > REQUESTS_PER_WORKSPACE {
@@ -1192,6 +1257,9 @@ enum Plan {
     Direct,
     /// Ask the user (Needs you).
     Request,
+    /// A thread's report for an idle chat: it waits, shown on the reader as
+    /// waiting, with no ask and no notification ([`REASON_REPORT`]).
+    Waiting,
     /// Wait in the inbox; the words say why.
     Inbox(&'static str),
 }
@@ -1287,7 +1355,7 @@ fn error(t: String) -> Value {
 
 /// `message_agent {to, text, reply_to?, expect_reply?}`.
 pub(crate) async fn message_agent(state: &Arc<AppState>, from_sid: &str, args: &Value) -> Value {
-    post_message(state, from_sid, args, false).await
+    post_message(state, from_sid, args, Sent::ByAgent).await
 }
 
 /// How much of a reply "Send to parent" carries: a message is short
@@ -1323,6 +1391,49 @@ pub(crate) async fn post_to_parent(
     if text.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "nothing to send");
     }
+    // The reply already waits for the parent as the thread's own report:
+    // the click hands that over, instead of saying the same thing twice.
+    if let Some(reader) = reader(&state, &parent.sid).filter(|r| r.chat && r.alive) {
+        let waits = unread_now(&state, &reader).await.iter().any(|e| {
+            e.note
+                .as_ref()
+                .is_some_and(|n| n.report && n.from_sid == id && reports_reply(&n.text, text))
+        });
+        // Mid-turn a claude parent reads the report at its next step (the
+        // hook carrier), as it would have read this. A parent without that
+        // carrier would not: there the click sends the reply as asked.
+        if waits && reader.busy && reader.claude() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        if waits && !reader.busy {
+            user_stepped_in(&state, &reader.sid);
+            let why = "[chimaera delivered this while you were idle: the user sent it to you]";
+            match deliver_all(
+                &state,
+                &reader,
+                Some(why),
+                chimaera_agent::model::ORIGIN_AGENT,
+            )
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    let ws = reader.ws.clone();
+                    {
+                        let mut st = crate::lock(&state.comms.inner);
+                        if let Some(list) = st.requests.get_mut(&ws) {
+                            list.retain(|r| r.to_sid != reader.sid);
+                        }
+                        bump(&mut st, &ws);
+                    }
+                    state.changes.notify_waiters();
+                    crate::history::act(&state, &ws, "you", "wake_agent", Some(&reader.sid), None);
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                // Read meanwhile, or not deliverable: send it as asked.
+                _ => {}
+            }
+        }
+    }
     let text = if text.len() > TO_PARENT_KEEP {
         let mut cut = TO_PARENT_KEEP;
         while !text.is_char_boundary(cut) {
@@ -1335,7 +1446,13 @@ pub(crate) async fn post_to_parent(
     } else {
         text.to_string()
     };
-    let out = post_message(&state, &id, &json!({"to": parent.sid, "text": text}), true).await;
+    let out = post_message(
+        &state,
+        &id,
+        &json!({"to": parent.sid, "text": text}),
+        Sent::ByUser,
+    )
+    .await;
     if out.get("isError").and_then(Value::as_bool) == Some(true) {
         let why = out["content"][0]["text"]
             .as_str()
@@ -1345,9 +1462,174 @@ pub(crate) async fn post_to_parent(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// [`message_agent`], or the user's own hand-over of a thread's reply
-/// (`by_user`: an idle chat reader is started without asking).
-async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_user: bool) -> Value {
+/// How much of a finished turn's answer an automatic report carries, and of
+/// what was asked: a message is short, and the rest is one `read_agent` away.
+const REPORT_ANSWER_MAX: usize = 1200;
+const REPORT_ASKED_MAX: usize = 200;
+/// What leads a report's answer; [`report_answer`] reads it back.
+const REPORT_ANSWER_LEAD: &str = "Answer: ";
+
+/// Whether the report `report` carries the reply `reply` (as the user hands
+/// one up with "Send to parent"): its answer, up to where a long one was
+/// cut, is how the reply begins. Whitespace is not compared.
+fn reports_reply(report: &str, reply: &str) -> bool {
+    let fold = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let answer = report_answer(report);
+    let answer = answer.split("…\n[cut here:").next().unwrap_or(answer);
+    let answer = fold(answer);
+    !answer.is_empty() && fold(reply).starts_with(&answer)
+}
+
+/// A report's answer alone, for the one line the parent's waiting bar shows.
+fn report_answer(text: &str) -> &str {
+    text.lines()
+        .position(|line| line.starts_with(REPORT_ANSWER_LEAD))
+        .and_then(|n| text.splitn(n + 1, '\n').last())
+        .map_or(text, |rest| &rest[REPORT_ANSWER_LEAD.len()..])
+}
+
+/// A finished turn of a chat thread the parent's agent proposed, reported
+/// to that agent: it delegated the work, so the answer reaches it as a
+/// message from the thread without the user relaying it. A thread the user
+/// started themselves is not reported: they go back and forth in it, and
+/// "Send to parent" hands up the reply they mean ([`post_to_parent`]).
+///
+/// A parent mid-turn reads it at its next step; an idle one is started for
+/// it ([`report_goes`]: the parent delegated the work, so its answer is the
+/// parent's to act on). With `agents.threads.reportsWake` off, or wakes on
+/// Never, it starts no turn and shows on the parent as waiting
+/// ([`REASON_REPORT`]: Wake reads everything waiting in one turn). (Asked on
+/// #480, 2026-12-05. The issue author wanted delegated threads only, read at
+/// the parent's next turn with "a subtle badge on the parent"; the
+/// maintainer kept "delegated only" and made starting the parent the
+/// default, with the author's way as the setting.)
+///
+/// Not reported: a turn with no answer, an interim end ([`turn_is_final`]),
+/// and a turn in which the thread already messaged its parent itself. The
+/// caller (`episodes::record`) passes only turns that finished. Must be
+/// called on the runtime: the send is a task of its own, so recording a turn
+/// never waits on it.
+pub(crate) fn report_turn(
+    state: &Arc<AppState>,
+    sid: &str,
+    asked: Option<&str>,
+    answer: &str,
+    start_ts: u64,
+) {
+    if answer.trim().is_empty() || !thread_of(state, sid).is_some_and(|parent| parent.proposed) {
+        return;
+    }
+    let state = state.clone();
+    let sid = sid.to_string();
+    let asked = asked.map(str::to_string);
+    let answer = answer.to_string();
+    tokio::spawn(async move {
+        send_turn_report(&state, &sid, asked.as_deref(), &answer, start_ts).await;
+    });
+}
+
+/// A turn end with nothing of the turn's still going: no background task or
+/// subagent, and no wake the agent scheduled for itself. Anything else is an
+/// interim end, whose answer is not the thread's conclusion yet.
+pub(crate) fn turn_is_final(info: &chimaera_agent::ChatInfo) -> bool {
+    info.alive && info.background_running == 0 && info.next_wake.is_none()
+}
+
+/// The report's words: that nobody asked for it, what the thread was asked
+/// (one line), and its answer, cut where a message's size ends with where to
+/// read the rest.
+pub(crate) fn turn_report(sid: &str, asked: Option<&str>, answer: &str) -> String {
+    let answer = answer.trim();
+    let mut text =
+        String::from("Finished a turn. An automatic report, not a request: no reply is needed.\n");
+    if let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) {
+        text.push_str(&format!("Asked: {}\n", one_line(asked, REPORT_ASKED_MAX)));
+    }
+    text.push_str(REPORT_ANSWER_LEAD);
+    if answer.len() > REPORT_ANSWER_MAX {
+        let mut cut = REPORT_ANSWER_MAX;
+        while !answer.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.push_str(&format!(
+            "{}…\n[cut here: read_agent {sid} shows the whole reply]",
+            answer[..cut].trim_end()
+        ));
+    } else {
+        text.push_str(answer);
+    }
+    text
+}
+
+/// [`report_turn`]'s send; whether a report went out.
+pub(crate) async fn send_turn_report(
+    state: &Arc<AppState>,
+    sid: &str,
+    asked: Option<&str>,
+    answer: &str,
+    start_ts: u64,
+) -> bool {
+    if answer.trim().is_empty() || !enabled(state) {
+        return false;
+    }
+    let Some(parent) = thread_of(state, sid).filter(|parent| parent.proposed) else {
+        return false;
+    };
+    if !state.chat.get(sid).is_some_and(|info| turn_is_final(&info)) {
+        return false;
+    }
+    let Some(ws) = crate::lock(&state.session_workspaces).get(sid).cloned() else {
+        return false;
+    };
+    // The thread told its parent itself during this turn: once is enough.
+    ensure_loaded(state, &ws).await;
+    let told = start_ts > 0
+        && messages(state, &ws).await.iter().any(|e| {
+            e.ts >= start_ts
+                && e.note.as_ref().is_some_and(|n| {
+                    !n.report && n.from_sid == sid && n.to.as_deref() == Some(parent.sid.as_str())
+                })
+        });
+    if told {
+        return false;
+    }
+    let text = turn_report(sid, asked, answer);
+    let out = post_message(
+        state,
+        sid,
+        &json!({"to": parent.sid, "text": text}),
+        Sent::Report,
+    )
+    .await;
+    let refused = out.get("isError").and_then(Value::as_bool) == Some(true);
+    if refused {
+        // The pace refused it, or the parent just ended: the parent still
+        // reads the thread's last turn in workspace_agents.
+        tracing::debug!(
+            thread = %sid,
+            why = out["content"][0]["text"].as_str().unwrap_or(""),
+            "a thread's turn report was not sent"
+        );
+    }
+    !refused
+}
+
+/// Who put a message on its way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// An agent's own `message_agent`.
+    ByAgent,
+    /// The user's hand-over of a thread's reply: an idle chat reader is
+    /// started without asking.
+    ByUser,
+    /// A thread's finished turn, reported for it ([`report_turn`]): it
+    /// starts no turn and asks about none unless the setting is "Always".
+    Report,
+}
+
+/// [`message_agent`], the user's own hand-over of a thread's reply, or a
+/// thread's turn report ([`Sent`]).
+async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, sent: Sent) -> Value {
     if !enabled(state) {
         return error(OFF.into());
     }
@@ -1402,8 +1684,12 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             (Some(root), asked_by_addressee)
         }
     };
-    if let Err(e) = take_post_slot(state, from_sid) {
-        return error(e);
+    // The pace is for what an agent sends; the user's own "Send to parent"
+    // is not held back by how much its thread has said this minute.
+    if sent != Sent::ByUser {
+        if let Err(e) = take_post_slot(state, from_sid) {
+            return error(e);
+        }
     }
     let policy = wake_policy(state);
     let mastermind_auto = crate::lock(&state.workspaces)
@@ -1425,7 +1711,14 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
     // Read before the comms lock: the group rule looks at the agent records.
     let between: Vec<(WakePolicy, bool)> = targets
         .iter()
-        .map(|r| policy_between(state, policy, &from.sid, &r.sid))
+        .map(|r| match sent {
+            // A report starts its parent unless the user holds reports
+            // (`report_goes`); held, the ask below becomes the quiet
+            // waiting mark.
+            Sent::Report if report_goes(state, policy) => (WakePolicy::Always, false),
+            Sent::Report => (WakePolicy::Ask, false),
+            _ => policy_between(state, policy, &from.sid, &r.sid),
+        })
         .collect();
     let plans: Vec<Plan> = targets
         .iter()
@@ -1436,10 +1729,19 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             // The user sent this one by hand: an idle chat needs no
             // second yes from them, whatever the wake setting.
             let held = matches!(plan, Plan::Request | Plan::Inbox(_));
-            if by_user && held && r.chat && r.alive && !r.busy && !r.mastermind {
-                Plan::Wake("the user sent it to you")
-            } else {
-                plan
+            match (sent, plan) {
+                (Sent::ByUser, _) if held && r.chat && r.alive && !r.busy && !r.mastermind => {
+                    Plan::Wake("the user sent it to you")
+                }
+                // A report waits where the user sees it, and moves nobody's
+                // subagent to be read sooner.
+                (Sent::Report, Plan::Request) => Plan::Waiting,
+                // Held reports wait whoever reads them (a Mastermind
+                // acting on its own would otherwise be started).
+                (Sent::Report, Plan::Wake(_)) if policy == WakePolicy::Ask => Plan::Waiting,
+                (Sent::Report, Plan::Wake(_)) => Plan::Wake(REPORT_WAKE),
+                (Sent::Report, Plan::Free(_)) => Plan::Carrier,
+                (_, plan) => plan,
             }
         })
         .collect();
@@ -1455,7 +1757,7 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
             Plan::Direct if targets[0].busy => "next_step",
             Plan::Wake(_) | Plan::Direct => "woke",
             Plan::Request => "asked",
-            Plan::Carrier | Plan::Inbox(_) => "inbox",
+            Plan::Carrier | Plan::Inbox(_) | Plan::Waiting => "inbox",
         }
     };
     let to_field = if broadcast {
@@ -1481,6 +1783,7 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, by_us
         thread,
         expect_reply,
         mastermind: from.mastermind,
+        report: sent == Sent::Report,
         delivery: Some(delivery.to_string()),
     });
     let posted = state.timeline.append(&from.ws, entry).await;
@@ -1674,7 +1977,26 @@ async fn execute(
             }
         }
         Plan::Wake(reason) => {
-            let why = format!("[chimaera delivered this while you were idle: {reason}]");
+            // A fresh message starts the conversation its replies join; a
+            // thread's reports to one parent are one conversation.
+            let report = posted.note.as_ref().is_some_and(|n| n.report);
+            let key = if report {
+                (target.ws.clone(), report_key(&from.sid, &target.sid))
+            } else {
+                thread.unwrap_or((target.ws.clone(), posted.seq))
+            };
+            // Nobody sent a report, so the warning a sender would get goes
+            // to the one it keeps starting.
+            let so_far = crate::lock(&state.comms.inner).thread_wakes(&key) + 1;
+            let why = if report && so_far >= WAKE_WARN_AT {
+                format!(
+                    "[chimaera delivered this while you were idle: {reason}. This thread's \
+                     reports have started you {so_far} times since the user last stepped in: \
+                     wrap it up unless there is something new to do.]"
+                )
+            } else {
+                format!("[chimaera delivered this while you were idle: {reason}]")
+            };
             match deliver_all(
                 state,
                 target,
@@ -1684,8 +2006,6 @@ async fn execute(
             .await
             {
                 Ok(_) => {
-                    // A fresh message starts the conversation its replies join.
-                    let key = thread.unwrap_or((target.ws.clone(), posted.seq));
                     crate::lock(&state.comms.inner).count_thread_wake(key);
                     crate::history::act(
                         state,
@@ -1752,13 +2072,17 @@ async fn execute(
                     .as_ref()
                     .map(|n| timeline::cap(&n.text, 300))
                     .unwrap_or_default(),
-                reason: "ask",
+                reason: REASON_ASK,
                 created_ms: crate::timeline::now_ms(),
                 thread,
             };
             ask_user(state, &target.ws, req);
             "it's idle; the user was asked whether to wake it — until then it waits in its inbox"
                 .into()
+        }
+        Plan::Waiting => {
+            show_waiting(state, from, target, posted, thread);
+            "it's idle; it reads this at its next turn".into()
         }
     }
 }
@@ -2088,6 +2412,20 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
             }
         }
     }
+    // A thread's report it never read waits as it would have for an idle
+    // reader; only the other messages meet the policy.
+    let (reports, unread): (Vec<Arc<Entry>>, Vec<Arc<Entry>>) =
+        if report_goes(state, wake_policy(state)) {
+            (Vec::new(), unread)
+        } else {
+            unread
+                .into_iter()
+                .partition(|e| e.note.as_ref().is_some_and(|n| n.report))
+        };
+    if let Some((report, note)) = reports.last().and_then(|e| Some((e, e.note.as_ref()?))) {
+        let from = reader_or_ghost(state, &note.from_sid, &reader.ws, note);
+        show_waiting(state, &from, &reader, report, None);
+    }
     let Some(newest) = unread.last() else {
         return;
     };
@@ -2140,7 +2478,11 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
             .await
             {
                 Ok(n) if n > 0 => {
-                    let key = thread.unwrap_or((reader.ws.clone(), trigger.seq));
+                    let key = if trigger_note.report {
+                        (reader.ws.clone(), report_key(&from.sid, &reader.sid))
+                    } else {
+                        thread.unwrap_or((reader.ws.clone(), trigger.seq))
+                    };
                     crate::lock(&state.comms.inner).count_thread_wake(key);
                     crate::history::act(
                         state,
@@ -2167,13 +2509,64 @@ async fn idle_check(state: &Arc<AppState>, sid: &str) {
                 from_agent: from.agent.clone(),
                 message: trigger.seq,
                 text: timeline::cap(&trigger_note.text, 300),
-                reason: "ask",
+                reason: REASON_ASK,
                 created_ms: crate::timeline::now_ms(),
                 thread,
             };
             ask_user(state, &reader.ws, req);
         }
         _ => {}
+    }
+}
+
+/// A thread's report waits for the idle chat `target`: one quiet request on
+/// it (the bar above its composer, a mark on its row), which a real ask
+/// outranks. No notification and nothing in Needs you: nothing waits on the
+/// user. Settings that have since stopped holding reports ([`report_goes`])
+/// let it go at once, as [`ask_user`] does for an ask.
+fn show_waiting(
+    state: &Arc<AppState>,
+    from: &Reader,
+    target: &Reader,
+    posted: &Arc<Entry>,
+    thread: Option<(String, u64)>,
+) {
+    let req = WakeRequest {
+        id: format!("w-{}", chimaera_agent::model::fresh_uuid()),
+        to_sid: target.sid.clone(),
+        to_name: target.name.clone(),
+        from_sid: from.sid.clone(),
+        from_name: from.name.clone(),
+        from_agent: from.agent.clone(),
+        message: posted.seq,
+        text: posted
+            .note
+            .as_ref()
+            .map(|n| timeline::cap(report_answer(&n.text), 300))
+            .unwrap_or_default(),
+        reason: REASON_REPORT,
+        created_ms: crate::timeline::now_ms(),
+        thread,
+    };
+    let ws = target.ws.clone();
+    crate::lock(&state.comms.inner).request(&ws, req);
+    let late = if enabled(state) && report_goes(state, wake_policy(state)) {
+        let mut st = crate::lock(&state.comms.inner);
+        let list = st.requests.entry(ws.clone()).or_default();
+        let req = list
+            .iter()
+            .position(|r| r.to_sid == target.sid)
+            .map(|pos| list.remove(pos));
+        if req.is_some() {
+            bump(&mut st, &ws);
+        }
+        req
+    } else {
+        None
+    };
+    state.changes.notify_waiters();
+    if let Some(req) = late {
+        tokio::spawn(release_held(state.clone(), ws, vec![req]));
     }
 }
 
@@ -2351,6 +2744,8 @@ pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool
 pub(crate) struct ThreadOf {
     pub(crate) sid: String,
     pub(crate) name: String,
+    /// The parent's agent proposed it (`Lineage::proposed`).
+    pub(crate) proposed: bool,
 }
 
 /// The live session `sid` is a thread of (`agent_state::Lineage`): the agent
@@ -2362,11 +2757,11 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
         return None;
     }
     let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
-    let parent = crate::lock(&state.agents)
-        .get(sid)?
-        .lineage
-        .parent
-        .clone()?;
+    let (parent, proposed) = {
+        let agents = crate::lock(&state.agents);
+        let lineage = &agents.get(sid)?.lineage;
+        (lineage.parent.clone()?, lineage.proposed)
+    };
     let parent_sid = crate::agents::running_origins(state, &ws)
         .remove(&parent)
         .filter(|parent_sid| parent_sid != sid)?;
@@ -2375,27 +2770,156 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
     Some(ThreadOf {
         sid: parent_sid,
         name,
+        proposed,
     })
 }
 
 /// What a thread is told about where it came from, after the paragraph
-/// above. Said once, at its MCP `initialize`: a thread whose parent is not
-/// running then (a restart brought the thread back first; the parent was
-/// reopened later) is not told, and one the user drags elsewhere in the rail
-/// is not told again. `workspace_agents` is computed from the live rows, so
-/// the text points there for where it sits now. It starts with none of its
+/// above. Said at its MCP `initialize`. A thread whose parent is not running
+/// then (a restart brought the thread back first; the parent was reopened
+/// later) and one the user drags elsewhere in the rail hear of it in one line
+/// when they next read something from chimaera ([`place_notice`]).
+/// `workspace_agents` is computed from the live rows, so the text points
+/// there for where it sits now. It starts with none of its
 /// parent's conversation (the maintainer's call, 2026-12-04: no summary is
 /// copied in, so starting a thread costs the parent nothing); `read_agent`
 /// is how it looks when it needs to.
-pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {
+///
+/// `chat`: a chat thread its parent's agent proposed has its finished turns
+/// handed to the parent ([`report_turn`]). It is told, so it does not also
+/// message the parent to say what it concluded.
+pub(crate) fn thread_instructions(parent: &ThreadOf, chat: bool) -> String {
     format!(
         " You are a thread of {} (\"{}\"): a side conversation the user started from \
          it. You have none of its context; read_agent shows it when you need some. Unless \
          you have a worktree of your own you work in its folder, where it may be changing \
-         the same files. The user can move you; workspace_agents shows where you are now.",
+         the same files. The user can move you; workspace_agents shows where you are now.{}",
         parent.sid,
         safe_name(&parent.name),
+        if chat && parent.proposed {
+            " It proposed this task: when a turn of yours finishes, chimaera reports your \
+             answer to it for you, so do not message it only to say what you concluded."
+        } else {
+            ""
+        },
     )
+}
+
+/// The agent of `sid` has just been told where it sits (its MCP
+/// `initialize`: [`thread_instructions`] when `parent` is some, nothing
+/// otherwise). [`place_notice`] compares against this.
+pub(crate) fn told_place(state: &AppState, sid: &str, parent: Option<&ThreadOf>, chat: bool) {
+    let origin = parent.and_then(|_| {
+        crate::lock(&state.agents)
+            .get(sid)
+            .and_then(|record| record.lineage.parent.clone())
+    });
+    let told = Told {
+        parent: origin,
+        sid: parent.map(|p| p.sid.clone()),
+        reports: chat && parent.is_some_and(|p| p.proposed),
+        chat,
+    };
+    crate::lock(&state.comms.inner)
+        .told
+        .insert(sid.to_string(), told);
+}
+
+/// One line for an agent whose place is not the one it was last told of: the
+/// user dragged it under another agent or out to a row of its own, or its
+/// parent came back after it started. Asked for when the agent next reads
+/// something from chimaera (a claude hook's context, a chimaera tool's
+/// answer), so it never starts a turn, and it compares only the place now
+/// with the place last told: a row moved away and back says nothing, and
+/// five moves say one line (the maintainer's call, 2026-12-05). `None` when
+/// nothing differs, for an agent that was never told anything (no chimaera
+/// MCP handshake in this process), and while the new parent is not running
+/// (it is told once that one is).
+pub(crate) fn place_notice(state: &AppState, sid: &str) -> Option<String> {
+    let told = crate::lock(&state.comms.inner).told.get(sid).cloned()?;
+    let (parent, proposed) = {
+        let agents = crate::lock(&state.agents);
+        let lineage = &agents.get(sid)?.lineage;
+        (lineage.parent.clone(), lineage.proposed)
+    };
+    let now = thread_of(state, sid);
+    let reports = told.chat && proposed && now.is_some();
+    let named = |t: &ThreadOf| format!("{} (\"{}\")", t.sid, safe_name(&t.name));
+    let line = if parent == told.parent {
+        // The same place. Only what happens to its finished turns can have
+        // changed (a move away and back ends the reports: `move_session`).
+        let now = now.as_ref()?;
+        let stopped = told.reports && !reports;
+        let reopened = told.sid.as_ref().is_some_and(|sid| *sid != now.sid);
+        match (reopened, stopped) {
+            (false, false) => return None,
+            (false, true) => format!(
+                "[chimaera: your finished turns are no longer reported to {} for you: message \
+                 it when it should hear a result.]",
+                named(now)
+            ),
+            // The same conversation under a new session id: the one it was
+            // told would no longer reach it.
+            (true, stopped) => format!(
+                "[chimaera: the conversation you are a thread of was reopened. It is {} now: \
+                 use that id for it.{}]",
+                named(now),
+                if stopped {
+                    " chimaera no longer reports your finished turns to it for you."
+                } else {
+                    ""
+                },
+            ),
+        }
+    } else {
+        let stopped = if told.reports && !reports {
+            " chimaera no longer reports your finished turns for you: message whoever should \
+             hear a result."
+        } else {
+            ""
+        };
+        match (&parent, &now) {
+            // Its new parent is not running (or threads are off): nothing
+            // true to say yet.
+            (Some(_), None) => return None,
+            (Some(_), Some(p)) => format!(
+                "[chimaera: where this conversation sits has changed. It is now a thread of {}: \
+                 you have none of its context, and read_agent shows it when you need some.{}{}]",
+                named(p),
+                if reports {
+                    " When a turn of yours finishes, chimaera reports your answer to it for you."
+                } else {
+                    ""
+                },
+                stopped,
+            ),
+            (None, _) => {
+                let was = told.parent.as_ref().and_then(|origin| {
+                    let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
+                    let old = crate::agents::running_origins(state, &ws).remove(origin)?;
+                    let name = crate::session_view::display_name_now(state, &old)
+                        .unwrap_or_else(|| old.clone());
+                    Some(format!(" of {} (\"{}\")", old, safe_name(&name)))
+                });
+                format!(
+                    "[chimaera: where this conversation sits has changed. It is no longer a \
+                     thread{}: it stands on its own.{}]",
+                    was.unwrap_or_default(),
+                    stopped,
+                )
+            }
+        }
+    };
+    let mut st = crate::lock(&state.comms.inner);
+    let entry = st.told.get_mut(sid)?;
+    // Another reader of the same change got there first.
+    if *entry != told {
+        return None;
+    }
+    entry.parent = parent;
+    entry.sid = now.map(|p| p.sid);
+    entry.reports = reports;
+    Some(line)
 }
 
 /// Bytes of a plan step and of a last-turn sentence in `workspace_agents`
@@ -2761,6 +3285,12 @@ pub(crate) async fn post_wake(
     };
     state.changes.notify_waiters();
     if !body.wake {
+        // The ask stood where a thread's report would have: one that is
+        // still unread gets its quiet mark back.
+        if req.reason != REASON_REPORT {
+            let state = state.clone();
+            tokio::spawn(async move { show_unread_report(&state, &req.to_sid).await });
+        }
         return Json(json!({ "woke": false })).into_response();
     }
     if !enabled(&state) {
@@ -2797,6 +3327,27 @@ pub(crate) async fn post_wake(
     }
 }
 
+/// Show the newest unread report of a thread on its idle parent `sid` again
+/// (`show_waiting`), when one is left with no mark: the ask that stood in
+/// its place was dismissed.
+async fn show_unread_report(state: &Arc<AppState>, sid: &str) {
+    let Some(target) = reader(state, sid).filter(|r| r.chat && r.alive && !r.busy) else {
+        return;
+    };
+    if !enabled(state) || report_goes(state, wake_policy(state)) {
+        return;
+    }
+    let unread = unread_now(state, &target).await;
+    let report = unread
+        .iter()
+        .rev()
+        .find(|e| e.note.as_ref().is_some_and(|n| n.report));
+    if let Some((report, note)) = report.and_then(|e| Some((e, e.note.as_ref()?))) {
+        let from = reader_or_ghost(state, &note.from_sid, &target.ws, note);
+        show_waiting(state, &from, &target, report, None);
+    }
+}
+
 /// Whether `policy` no longer asks about a waiting request.
 fn lets_go(policy: WakePolicy) -> bool {
     policy == WakePolicy::Always
@@ -2817,9 +3368,11 @@ pub(crate) fn policy_changed(state: &Arc<AppState>, before: WakePolicy, after: W
         let mut st = crate::lock(&state.comms.inner);
         let mut out = Vec::new();
         for (ws, list) in st.requests.iter_mut() {
+            // A held report goes with the setting that held it (Never).
+            let reports = report_goes(state, after);
             let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(list)
                 .into_iter()
-                .partition(|_| lets_go(after));
+                .partition(|r| lets_go(after) || (reports && r.reason == REASON_REPORT));
             *list = keep;
             if !go.is_empty() {
                 out.push((ws.clone(), go));
@@ -3058,6 +3611,7 @@ pub(crate) async fn append_plugin_note(
         expect_reply: false,
         mastermind: false,
         delivery: None,
+        report: false,
     });
     let posted = state.timeline.append(ws, entry).await;
     state.changes.notify_waiters();
@@ -3118,6 +3672,7 @@ mod tests {
             expect_reply: false,
             mastermind: false,
             delivery: Some("inbox".into()),
+            report: false,
         });
         Arc::new(e)
     }

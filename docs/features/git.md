@@ -237,7 +237,12 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
 
 - **What & when.** Per-agent review: the files *this* session touched, cross-referenced with live
   git status.
+- **How it's used.** Once an agent has changed a file, its chat header shows the count ("5 files");
+  a click opens the review in the pane, ⌘/Ctrl-click in a new split. An agent shown
+  as a terminal has the same control in its pane's tab bar, and every agent pane has **Review N
+  changed files** under Pane actions.
 - **Where it lives.** `SessionChangesView.svelte`; data is `session.files_touched` × git status.
+  The control is `ChangesChip.svelte`.
 - **Key behaviors.** If the session lives in a *linked worktree* (different `workspace_id`), the view
   fetches that workspace's own status rather than mis-decorating every row "no change". An agent working in a managed branch worktree uses that worktree's status even while it
   stays in the original workspace. With several repositories each row takes the status of

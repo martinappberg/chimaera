@@ -11,6 +11,7 @@ import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte
 import {
   extractFileRefs,
   parseFileRef,
+  quotedMentionBody,
   resolveBases,
   type FileRef,
   type FoundRef,
@@ -71,7 +72,7 @@ export function uploadMentionLabel(text: string, path: string): string | null {
   const at = name === null ? -1 : text.lastIndexOf(`/${name}`);
   if (at < 1) return null;
   const tail = text.slice(at + 1);
-  return `@${text.startsWith('@"') && tail.endsWith('"') ? tail.slice(0, -1) : tail}`;
+  return `@${quotedMentionBody(text) !== null ? tail.slice(0, -1) : tail}`;
 }
 
 /**
@@ -85,7 +86,7 @@ export function uploadMentionLabel(text: string, path: string): string | null {
 export function mentionChipLabel(text: string, path: string, name: string): string {
   const upload = uploadMentionLabel(text, path);
   if (upload !== null) return upload.slice(1);
-  const body = text.startsWith('@"') && text.endsWith('"') ? text.slice(2, -1) : text.slice(1);
+  const body = quotedMentionBody(text) ?? text.slice(1);
   const segments = path.split("/").filter((s) => s !== "");
   const last = segments[segments.length - 1] ?? path;
   const at = body.lastIndexOf(last);
@@ -100,7 +101,7 @@ export function mentionChipLabel(text: string, path: string, name: string): stri
  */
 export function codeSpanRefs(text: string): { whole: FileRef | null; parts: FoundRef[] } {
   const whole = parseFileRef(text, { delimited: true });
-  const parts = /\s/.test(text.trim()) || text.includes('@"') ? extractFileRefs(text) : [];
+  const parts = /\s/.test(text.trim()) || /@["“”]/.test(text) ? extractFileRefs(text) : [];
   return { whole, parts };
 }
 

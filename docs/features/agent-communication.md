@@ -121,8 +121,65 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     with the reason that the user sent it: the click is the user's say-so. The bound Mastermind is not woken this way.
   - **Long replies are cut.** A reply longer than a message is cut, ending with
     "[cut here: read_agent ⟨thread id⟩ shows the whole reply]".
+  - **Not said twice.** When the reply already waits for the parent as the thread's own
+    report ([below](#a-proposed-threads-report)), the click hands that report over (an idle
+    parent starts and reads it; a Claude parent mid-turn reads it at its next step) and posts
+    no second message (`reports_reply`). A parent on another agent that is mid-turn has no
+    carrier for the waiting report, so there the reply is sent as asked.
   - **Refused (409)** while threads or agent communication are switched off, and when the parent
     is not running. Empty text is 400.
+
+## A proposed thread's report
+
+- **What & when.** A thread the parent's agent proposed (`suggest_thread`, started from its
+  card) is delegated work, so when one of its turns finishes the answer goes to the parent
+  without anyone sending it. A thread the user started is theirs: nothing is reported, and
+  **Send to parent** hands up the reply they mean.
+- **How it's used.** Nothing to do: an idle parent is started with the report and carries
+  on. Settings → Agents → **A suggested thread reports back by itself**
+  (`agents.threads.reportsWake`, default on) switches that off; then, and with the wake
+  setting on **Never**, the report waits: the parent's rail row shows a small return mark and
+  its chat a plain line above the composer (the thread's name, "finished", the answer on one
+  line, **Leave** · **Wake**). Wake reads everything waiting in one turn. With the wake setting
+  on **Always** the report starts the parent whatever the switch says.
+- **Where it lives.** `episodes.rs` (`record`: a chat turn that ended `finished`), `comms.rs`
+  (`report_turn`, `send_turn_report`, `turn_is_final`, `turn_report`, `Sent::Report`,
+  `Plan::Waiting`, `show_waiting`, `REASON_REPORT`), `agent_state.rs` (`Lineage.proposed`),
+  `timeline.rs` (`Note.report`), `workspace/comms.svelte.ts` (`isReport`,
+  `waitingReportFor`), `chat/WakeRequestBar.svelte`, the rail row in `App.svelte`.
+- **Key behaviors.**
+  - **What is sent.** One message from the thread: that it is an automatic report and needs no
+    reply, what the thread was asked (one line), and its answer, cut at about 1200 bytes with
+    "[cut here: read_agent ⟨thread id⟩ shows the whole reply]". It is a Timeline `note` with
+    `report: true`.
+  - **Only a real end.** Not reported: a turn that was interrupted or errored, one with no
+    answer, a turn that ends while its background work still runs or with a wake the agent
+    scheduled for itself (the turn that follows that work is reported), and a turn in which
+    the thread already messaged its parent itself. Terminal threads report nothing: their
+    turns have no answer text to send.
+  - **It starts an idle parent.** A parent mid-turn reads it at its next step, as any message
+    (no subagent is moved to the background for it). An idle chat parent is started with it:
+    the delivered message says "a thread you proposed finished a turn". A report it had not
+    read when its turn ended starts it then.
+  - **Held, it waits.** With `agents.threads.reportsWake` off, or wakes on **Never**
+    (`comms::report_goes`), it starts no turn. A Claude parent reads it with the user's next
+    prompt (the hook carrier) or on Wake; a parent on another agent has no such carrier, so
+    there it is read on Wake or when the agent calls `read_messages` (`suggest_thread`'s
+    description says so). A setting that stops holding reports lets the waiting ones go.
+  - **A loop is told.** A thread's reports to one parent count as one conversation
+    (`report_key`): from the fourth that starts the parent since the user last stepped in,
+    the delivered message asks the parent to wrap up unless there is something new to do. The
+    warning a sender would get goes to the parent, because nobody sent a report.
+  - **Shown quietly.** A held report is a wake request whose `reason` is `"report"`:
+    one per parent (a newer report updates it), no notification, no card in the dashboard's
+    Open section, no attention colour on the glyph. An ask from another agent for the same
+    parent takes its place and is announced; a report never replaces an ask, and when that ask
+    is dismissed (Leave) a report still unread gets its mark back (`show_unread_report`). A held
+    report left unread when the parent's turn ends waits the same way.
+  - **The pace still applies.** A report counts as one of the thread's 10 messages a minute
+    (the user's own **Send to parent** does not, and is never refused for it);
+    a refused one is dropped (the parent still reads the thread's last turn in
+    `workspace_agents`).
 
 ## Delivery: how a message arrives
 
@@ -137,16 +194,17 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     (it would be read there and never by the agent it was sent to). A chat session also journals an `agent_message` event so
     its transcript shows the message where the agent read it.
   - **Claude chat waiting on a subagent:** a turn blocked on a foreground subagent has no
-    next step until it returns, so by default the message is read then, and the sender is
-    told so ("waiting on a subagent for 4 min (…); it reads this when that subagent
-    returns"). With **Read agent messages while waiting on a subagent** on
-    (`agents.communication.freeSubagents`, default off), chimaera first moves that subagent to
+    next step until it returns. With **Read agent messages while waiting on a subagent** on
+    (`agents.communication.freeSubagents`, the default), chimaera first moves that subagent to
     the background (the CLI's Ctrl-B, `background_tasks`): the Agent call returns at once, the
     agent's own PostToolUse carries the message, and the subagent keeps working. The chat
     shows "subagent moved to the background to read a message from another agent; it keeps
-    working". It is off by default because it changes the flow of the user's turn, and the
-    subagent's result then arrives in a separate turn (Claude Code's own task notification) —
-    billed, and after the turn the user started has ended. Broadcasts never move anyone's
+    working". Off, the message is read when the subagent returns, and the sender is told so
+    ("waiting on a subagent for 4 min (…); it reads this when that subagent returns"). The
+    cost of on: it changes the flow of the user's turn, and the subagent's result then arrives
+    in a separate turn (Claude Code's own task notification), billed, after the turn the user
+    started has ended. It was off by default until 2026-12-05. A proposed thread's automatic
+    report never moves a subagent. Broadcasts never move anyone's
     subagent.
   - **Codex chat, mid-turn:** `send_if_running` — steered into the running turn (a queued
     user message with `origin: "agent"`), read (`sent`) at its next step. While the agent
@@ -212,7 +270,9 @@ is not moved to the background: its result may be what the next step needs.
   user's hand-over). One exception: an agent and its threads
   ([agents.md](agents.md#threads--conversations-under-an-agent)) are one piece of work, so a
   message inside such a group (thread to parent, parent to thread, thread to a sibling thread)
-  wakes as under **Always** unless the setting is **Never** (`comms.rs` `policy_between`).
+  wakes as under **Always** unless the setting is **Never** (`comms.rs` `policy_between`). A
+  proposed thread's automatic report is not such a message: it waits
+  ([above](#a-proposed-threads-report)).
 - **How it's used.** A wake request shows where the user looks: a bar above the idle agent's
   own composer — the sender, the message on one line, **Leave** · **Wake** (`WakeRequestBar`)
   with a chevron beside it whose one entry, **Always wake**, wakes it "from now on"
@@ -277,9 +337,9 @@ is not moved to the background: its result may be what the next step needs.
   (`agents.communication.enabled`, default on), **Agents may wake each other**
   (`agents.communication.wakes`: `never` · `ask` · `always`, default `ask`; a stored `auto`
   reads as `always`; a PUT that switches it to Always releases every waiting request,
-  `comms::policy_changed`) and **Messages may
-  move a waiting subagent to the background** (`agents.communication.freeSubagents`, default
-  off; Claude chats — see Delivery).
+  `comms::policy_changed`) and **Read agent
+  messages while waiting on a subagent** (`agents.communication.freeSubagents`, default on;
+  Claude chats — see Delivery).
 - **Key behaviors.** Off: new sessions get none of the four tools, no paragraph and no
   Mastermind tier, and a codex terminal no MCP injection unless a plugin needs one — the
   worker view is byte-for-byte the one from before the feature

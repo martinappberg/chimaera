@@ -4,7 +4,7 @@
   import Switch from "../shared/Switch.svelte";
   import { contextMenu, type ContextMenuEntry } from "../shared/contextMenu.svelte";
   import { agentCatalog, listAgents } from "../workspace/launcher";
-  import { pickThreadModel, threadAgents, threadModelLabel, type ThreadChoice } from "./threadOptions";
+  import { carryThreadModel, threadAgents, threadModelLabel, type ThreadChoice } from "./threadOptions";
 
   /**
    * The options a new thread starts with, as labelled rows (label left,
@@ -46,7 +46,7 @@
         checked: a.id === choice.agent,
         onSelect: () => {
           if (a.id === choice.agent) return;
-          onChange({ ...choice, agent: a.id, model: pickThreadModel(choice.model, a) });
+          onChange({ ...choice, agent: a.id, model: carryThreadModel(choice.model, a) });
         },
       })),
       { alignRight: true },

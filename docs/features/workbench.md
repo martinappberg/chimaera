@@ -215,9 +215,10 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   a target — and lands after the last visible tab past them.
 - **Shared browser panes.** A browser pane shared with an agent (app only; the chain link on its
   tab bar, like a linked terminal's) gets the agent's hue as its border, which breathes while the
-  agent drives the page, and the agent's own pane shows a chip per shared browser pane (click
+  agent drives the page, and the agent's own pane shows a chip per shared browser pane (in a
+  chat's header, or the tab bar of an agent shown as a terminal; click
   reveals it, × stops sharing). See [agent-browser.md](agent-browser.md#sharing-a-pane-the-chain-link);
-  the code is `Pane.svelte` and `PaneTabs.svelte`.
+  the code is `Pane.svelte`, `PaneTabs.svelte` and `workspace/LinkChips.svelte`.
 
 ## Detach & cross-window moves
 

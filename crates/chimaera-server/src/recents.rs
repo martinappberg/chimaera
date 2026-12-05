@@ -362,6 +362,7 @@ impl RecentsStore {
                 origin: e.origin.clone(),
                 parent: e.parent.clone(),
                 rank: None,
+                proposed: false,
             })
     }
 

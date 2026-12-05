@@ -65,7 +65,8 @@ switch wins for its conversation) and `agents.autoCompactAt` (Agent default or 5
 `agents.openItems.enabled` (agents note decisions and open questions),
 `agents.threads.enabled` (conversations started under an agent, shown under it
 in the rail; agents may suggest one; `threadsEnabled()` in `store.svelte.ts` is
-the reactive reader the chat uses) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
+the reactive reader the chat uses), `agents.threads.reportsWake` (a suggested
+thread's finished turn starts its parent; off, it waits for Wake) and `mastermind.enabled` — as ordinary `SettingRow`s under their own subheading
 (`SettingsView` `isCommsDef`). Rows in the Agents category render only through
 these named blocks, so a new Agents row must be added to one of them. The schema has no "show only when" yet, so the
 wakes row always shows. A **Browser** block (`browser.path`, the Chrome or Chromium the
@@ -101,6 +102,7 @@ Rosters keep filtering out a bound Mastermind session either way.
 | `ActivitySettings.svelte` | The Activity panel (see the exception above): this week's sessions and tokens + time worked, one 14-day sessions chart, by agent and model / by workspace, Export CSV. Fetches while Settings is visible and on the history nudge. |
 | `jump.ts` | `settingsJump` / `requestSettingsSection`: open Settings scrolled to a section (Quick Open "Activity", the dashboard's activity line) or to a setting's row by id (the Mastermind panel's "Agent communication is off"); `settingsOpen` / `openSettingsAt` for a surface that can't reach App's callbacks (a chat's usage popover → "Agents"; App watches it). |
 | `UpdatesStatus.svelte` | The Updates section's status block: app / daemon / agents, each up to date, available, or couldn't check (with why), plus "check now". Reads `workspace/update.svelte.ts`; the auto-check switch below it is a schema row. |
+| `TelemetrySetting.svelte` | Updates → "Count this install as active": the app's once-a-day anonymous ping ([feature](../../../../docs/features/telemetry.md)). Not a schema row: the shell owns the value (`net/native.ts` `telemetryState` / `setTelemetryEnabled`), so it renders only in a local native window. Shows the exact body the shell would send; an env opt-out turns it off and disables it. Its id `setting-telemetry` is the Home notice's deep link. |
 | `NotificationStatus.svelte` | The Notifications section's status line: whether the OS (native) or browser will show alerts, with Allow / Open System Settings / Send test. The switches below it are ordinary schema rows. |
 | `SettingRow.svelte` | One schema-driven control. |
 | `gates.ts` | `settingRowHidden`: rows that only mean something while their feature is on (the `keys.mastermind` row while `mastermind.enabled` is off). Never hides a feature's own switch. |
@@ -145,6 +147,11 @@ Rosters keep filtering out a bound Mastermind session either way.
   which, with the daemon's reason); clicking it re-sends now.
 - **UI quality is an acceptance criterion.** Use the theme tokens; light and dark
   both hold.
+- **A row whose control wraps to several lines is not on the shared grid.** The
+  theme-card rows are a wrapping flex row (text, then the cards full width below):
+  WebKit kept a grid row at its height from the previous width after a container
+  query moved the tracks, and the cards' last line ran over the next row
+  (`SettingRow.svelte`, `.row:has(.cards)`).
 - **Setup survives a missed catalog refresh.** `workspace/agentSetup.ts` remembers
   each pending operation in the window's session storage before POST, replacing
   its ID when it joins existing work. Clear it only after showing the result;

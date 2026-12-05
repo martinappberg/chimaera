@@ -26,6 +26,9 @@ describe("feature switches", () => {
     expect(settingDef("agents.openItems.enabled")?.scope).toBe("daemon");
     expect(defaultValue("agents.threads.enabled")).toBe(true);
     expect(settingDef("agents.threads.enabled")?.scope).toBe("daemon");
+    // A suggested thread's report starts its parent unless the user says no.
+    expect(defaultValue("agents.threads.reportsWake")).toBe(true);
+    expect(settingDef("agents.threads.reportsWake")?.scope).toBe("daemon");
   });
 
   it("drops the retired dashboard roster mode", () => {

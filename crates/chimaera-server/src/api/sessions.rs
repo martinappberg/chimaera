@@ -251,6 +251,7 @@ pub(crate) async fn create_session(
         .filter(|s| crate::agent_state::is_lineage_id(s));
     // The chat holding the card: the parent, or the one a session of its
     // own names. Only a session of this workspace is ever written to.
+    let proposed_by_parent = suggestion.is_some() && body.parent.is_some();
     let suggested_by = suggestion.as_ref().and(body.parent.clone()).or_else(|| {
         let by = body.suggested_by.take()?;
         suggestion.as_ref()?;
@@ -376,7 +377,11 @@ pub(crate) async fn create_session(
         theme_owned,
         start_cwd,
         preset_id,
-        thread.map(|t| t.lineage),
+        thread.map(|t| crate::agent_state::Lineage {
+            // Started from the parent agent's own suggestion card.
+            proposed: proposed_by_parent,
+            ..t.lineage
+        }),
     )
     .await;
     if !response.status().is_success() {
@@ -509,8 +514,23 @@ async fn spawn_requested(
             origin: remembered.origin,
             parent: thread.parent,
             rank: None,
+            proposed: thread.proposed,
         },
-        None => remembered,
+        None => {
+            let mut lineage = remembered;
+            // One level, as for a new thread: a parent that has itself
+            // become a thread since (the user nested it while this one was
+            // ended) hands this one to its own parent.
+            let parent = lineage.parent.as_ref().and_then(|origin| {
+                crate::agents::running_origins(state, &workspace.id).remove(origin)
+            });
+            if let Some(resolved) =
+                parent.and_then(|sid| crate::agents::thread_lineage(state, &workspace.id, &sid))
+            {
+                lineage.parent = resolved.parent;
+            }
+            lineage
+        }
     };
 
     // Reopening a conversation that ran in a worktree (its Recents row
@@ -962,13 +982,25 @@ pub(crate) struct RenameSession {
     place: Option<MoveSession>,
 }
 
-/// Where a rail row is dropped: under the session `parent` (absent or null:
-/// a row of its own) and just above the session `before` among the
-/// workspace's agents (absent or null: after the last).
+/// Where a rail row is dropped: under the session `parent` (null: a row of
+/// its own; absent: the parent it has, so a reorder never changes whose
+/// thread it is) and just above the session `before` among the workspace's
+/// agents (absent or null: after the last).
 #[derive(Deserialize)]
 pub(crate) struct MoveSession {
-    parent: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    parent: Option<Option<String>>,
     before: Option<String>,
+}
+
+/// A field that was sent, null included (`Some(None)`), apart from one left
+/// out (`None`, through `#[serde(default)]`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// PATCH /api/v1/sessions/{id} — pin a user-chosen display name. Works for
@@ -983,11 +1015,18 @@ pub(crate) async fn rename_session(
     Json(body): Json<RenameSession>,
 ) -> Response {
     if let Some(place) = &body.place {
-        use crate::agents::MoveError;
+        use crate::agents::{MoveError, Place};
+        let parent = match &place.parent {
+            None => Place::Keep,
+            Some(parent) => match parent.as_deref().filter(|p| !p.is_empty()) {
+                Some(pid) => Place::Under(pid),
+                None => Place::Own,
+            },
+        };
         return match crate::agents::move_session(
             &state,
             &id,
-            place.parent.as_deref().filter(|p| !p.is_empty()),
+            parent,
             place.before.as_deref().filter(|b| !b.is_empty()),
         ) {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),

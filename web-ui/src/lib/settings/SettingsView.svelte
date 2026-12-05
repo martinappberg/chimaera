@@ -25,6 +25,7 @@
   import { workspacePlugins } from "../plugins/store";
   import NotificationStatus from "./NotificationStatus.svelte";
   import UpdatesStatus from "./UpdatesStatus.svelte";
+  import TelemetrySetting from "./TelemetrySetting.svelte";
   import ActivitySettings from "./ActivitySettings.svelte";
   import { settingsJump } from "./jump";
   import { tick, untrack } from "svelte";
@@ -165,7 +166,7 @@
    *  Mastermind ride on the same tools, so they sit in that block. */
   const isCommsDef = (d: SettingDef) =>
     d.id.startsWith("agents.communication.") || d.id === "agents.openItems.enabled" ||
-    d.id === "agents.threads.enabled" ||
+    d.id.startsWith("agents.threads.") ||
     d.id === "mastermind.enabled";
   /** Agent-wide session behavior: a titled block of its own. */
   const isContextDef = (d: SettingDef) => d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt";
@@ -393,6 +394,9 @@
               {#each group.defs as def (def.id)}
                 <SettingRow {def} />
               {/each}
+              <!-- The app's active-install count: native only, app-owned
+                   (not a schema row; the daemon never sends). -->
+              <TelemetrySetting />
             </section>
           {:else}
             <section data-section={group.category}>

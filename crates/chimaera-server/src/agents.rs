@@ -96,8 +96,21 @@ pub(crate) enum MoveError {
     Refused(&'static str),
 }
 
-/// Place the agent `id` in the rail: under the session `parent` (`None`: a
-/// row of its own) and just above the session `before` in the workspace's
+/// Where a moved row's parent goes ([`move_session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place<'a> {
+    /// As it is: the row is only reordered. A thread drawn as a row of its
+    /// own (its parent ended, or threads are switched off) keeps the parent
+    /// it nests under again.
+    Keep,
+    /// A row of its own.
+    Own,
+    /// Under this session.
+    Under(&'a str),
+}
+
+/// Place the agent `id` in the rail: where `parent` says ([`Place`]) and
+/// just above the session `before` in the workspace's
 /// one flat order of agents (`None`: after the last). Every agent of the
 /// workspace is numbered again, so the order the user sees is the order
 /// kept. `web-ui` `threads.ts` `moveInRail` does the same ahead of the
@@ -109,19 +122,20 @@ pub(crate) enum MoveError {
 pub(crate) fn move_session(
     state: &AppState,
     id: &str,
-    parent: Option<&str>,
+    parent: Place<'_>,
     before: Option<&str>,
 ) -> Result<(), MoveError> {
     let workspace_id = crate::lock(&state.session_workspaces)
         .get(id)
         .cloned()
         .ok_or(MoveError::Unknown)?;
+    let keep = parent == Place::Keep;
     let new_parent = match parent {
-        None => None,
-        Some(pid) if pid == id => {
+        Place::Keep | Place::Own => None,
+        Place::Under(pid) if pid == id => {
             return Err(MoveError::Refused("a conversation cannot go under itself"));
         }
-        Some(pid) => {
+        Place::Under(pid) => {
             thread_lineage(state, &workspace_id, pid)
                 .ok_or(MoveError::Refused(
                     "that agent is no longer running in this workspace",
@@ -150,13 +164,15 @@ pub(crate) fn move_session(
     order.insert(at, (id.to_string(), None));
 
     let mut agents = crate::lock(&state.agents);
-    let own_origin = agents
-        .get(id)
-        .ok_or(MoveError::Unknown)?
-        .lineage
-        .origin_of(id)
-        .to_string();
-    if new_parent.as_deref() == Some(own_origin.as_str()) {
+    let lineage = &agents.get(id).ok_or(MoveError::Unknown)?.lineage;
+    let own_origin = lineage.origin_of(id).to_string();
+    // A reorder: the parent it has, running or not, and nothing to refuse.
+    let new_parent = if keep {
+        lineage.parent.clone()
+    } else {
+        new_parent
+    };
+    if !keep && new_parent.as_deref() == Some(own_origin.as_str()) {
         return Err(MoveError::Refused(
             "a conversation cannot go under its own thread",
         ));
@@ -165,7 +181,8 @@ pub(crate) fn move_session(
     // maintainer's call, 2026-12-04). Nested, its threads would have to
     // change parent with it or sit two deep. `order` is the workspace's
     // live agents.
-    if new_parent.is_some()
+    if !keep
+        && new_parent.is_some()
         && order.iter().any(|(sid, _)| {
             sid != id
                 && agents
@@ -183,6 +200,11 @@ pub(crate) fn move_session(
         }
     }
     if let Some(record) = agents.get_mut(id) {
+        // Under another parent (or none) it is no longer what its first
+        // parent's agent proposed.
+        if record.lineage.parent != new_parent {
+            record.lineage.proposed = false;
+        }
         record.lineage.parent = new_parent;
     }
     drop(agents);
@@ -1307,6 +1329,15 @@ pub(crate) async fn ingest(
     // session's own agent never sees — it waits for the session's next step.
     if own_hook {
         context.extend(crate::comms::hook_context(&state, &id, event).await);
+    }
+
+    // Moved in the rail since it was last told where it sits: one line, on
+    // the same carriers (`comms::place_notice`).
+    if own_hook
+        && matches!(event, "PostToolUse" | "UserPromptSubmit")
+        && crate::comms::enabled(&state)
+    {
+        context.extend(crate::comms::place_notice(&state, &id));
     }
 
     // Two live sessions here wrote the same file: this one hears about the

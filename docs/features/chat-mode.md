@@ -292,7 +292,17 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   widths, or two fixed rows below 480px: session/status above, selectors below. Long labels
   truncate with their full value in the tooltip and accessible name. Usage-limit warnings
   (80%+ or reached) and high context usage (80%+) remain visible in the header, including
-  narrow panes. Stop appears only during a turn or compaction. Pickers open at the
+  narrow panes. The header has no stop button: stopping is Esc or the composer's button, so
+  nothing in the header comes or goes with a turn. What the session holds and has
+  changed sits at the header's right, ahead of the usage meter: a pill per linked
+  terminal and per browser pane shared with the agent
+  ([linked terminals](linked-terminals.md#granting-the-leash)), then the count of files it has
+  changed, which opens their review ([git](git.md#session-scoped-changes)). The pane's tab bar
+  does not carry them for a chat, so its tabs keep their places from one chat to the next. A crowded header shortens the
+  pill names first (never below five characters), then the picker labels; no pill is ever cut.
+  Below 480px each pill is its mark alone (the dot, and a browser pane's globe) and the count
+  loses its word (`ChatHeader.svelte`'s `context` snippet, filled by
+  `layout/Pane.svelte`). Pickers open at the
   current choice; the effort selector keeps its connected faster-to-smarter scale. Arrow keys
   and Home/End move focus, Enter selects, and Escape returns
   focus to the trigger. The agent's *live* catalog (claude `initialize.models` / codex
@@ -499,7 +509,8 @@ unused week reads 0%); an
   runtime has initialized but before it receives the opening message.
   Finished turns keep their duration off the page (it is on the closing message's timestamp
   tooltip).
-- **Stopping.** Esc (or the header stop chip) interrupts the running turn. A deliberate stop is
+- **Stopping.** Esc (or the composer's stop button, which takes the send button's place while
+  the agent works) interrupts the running turn. A deliberate stop is
   not a failure: the abort event carries a structural `interrupted` flag set by the driver that
   issued the interrupt (claude's result string is free text and never said so), the transcript
   shows a quiet "Stopped" line with a stop mark at the rows' edge, dangling subagents settle neutrally instead of turning their
@@ -523,7 +534,7 @@ unused week reads 0%); an
   started it.** Claude's Stop also kills its background agents and its workflows; it leaves
   background commands, Monitor watches and the schedule running (PROTOCOL.md Pass 49). The step
   the turn is on — a running command, or the foreground subagent it waits on — is what a Stop
-  is pressed to end, so it is never named. Esc, either Stop and Clear goal (Claude clears a
+  is pressed to end, so it is never named. Esc, Stop and Clear goal (Claude clears a
   running goal by stopping the turn first) count every live background agent and workflow. A waiting message's Send now never asks: it ends only
   the step the turn is on, a command or the foreground subagent it waits on, which is what it is
   pressed for, and `interrupt {send_now}` spares background agents and workflows (Pass 44). When
@@ -1074,6 +1085,11 @@ unused week reads 0%); an
     words (no bubble when you gave none). The daemon wrote that block
     ([agents.md](agents.md#threads--conversations-under-an-agent)); it is other conversations' text, so it is never rendered
     as markdown.
+  - **A waiting report.** A finished turn of a thread this chat's agent proposed starts the
+    chat with the thread's answer. When the user holds reports (the setting off, or wakes on
+    Never), a plain line above the composer names the thread, says "finished" and shows its
+    answer, with **Leave** · **Wake** (the wake bar without its attention tint;
+    [agent-communication.md](agent-communication.md#a-proposed-threads-report)).
   - **Send to parent.** In a thread's chat, each agent reply has a send-to-parent action next to
     copy. It hands the reply to the parent as a message from the thread
     ([agent-communication.md](agent-communication.md#send-a-threads-reply-to-its-parent)). A
