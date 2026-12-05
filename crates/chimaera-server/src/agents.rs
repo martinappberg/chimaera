@@ -43,8 +43,9 @@ pub(crate) fn fresh_agent_key() -> String {
 }
 
 /// The runtime directory holding per-agent `--settings` / `--mcp-config`
-/// files. Hot state (scrubbed from `$XDG_RUNTIME_DIR`); reconstructed on
-/// respawn when absent.
+/// files. Hot state (scrubbed from `$XDG_RUNTIME_DIR` by the OS; on Windows
+/// by [`sweep_runtime_files_at_start`]); reconstructed on respawn when
+/// absent.
 fn agents_runtime_dir(runtime: &std::path::Path) -> PathBuf {
     runtime.join("agents")
 }
@@ -76,6 +77,7 @@ pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<Pat
 /// and real but group- or world-accessible (an older daemon made `agents/`
 /// 0755) instead of refusing it, and following a link of our own to its
 /// target (see [`ensure_agents_dir`]).
+#[cfg(unix)]
 fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -98,13 +100,20 @@ fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     chimaera_core::ensure_private_dir(path)
 }
 
+/// Windows: no mode bits or uid to check. The runtime dir sits in the
+/// user's profile, whose inherited ACL grants only that user, so the folder
+/// is made where it is missing (`chimaera_core::ensure_private_dir`).
+#[cfg(windows)]
+fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    chimaera_core::ensure_private_dir(path)
+}
+
 /// Write `bytes` to `path` with `mode` from the first byte: a fresh file is
 /// created under a temporary name with that mode, then renamed over `path`,
 /// so the content is never readable with wider permissions and an existing
 /// file (whatever its mode or owner) is replaced, not written through.
 fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(
@@ -112,11 +121,15 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow
         &chimaera_core::generate_token()[..12]
     ));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Windows has no mode bits: the profile's inherited ACL is the
+        // privacy (see `private_dir`).
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         std::fs::rename(&tmp, path)
     })();
@@ -243,7 +256,8 @@ const HOOK_EVENTS: [&str; 9] = [
 /// [`write_settings`]). Lives next to the settings file that references it,
 /// so the two are scrubbed and regenerated together.
 pub(crate) fn statusline_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
-    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.sh"))
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.{ext}"))
 }
 
 /// The SessionStart sources the command hook answers: a start and a resume
@@ -260,7 +274,8 @@ const SESSION_START_BUDGET: Duration = Duration::from_secs(4);
 
 /// Path to a session's SessionStart hook script ([`write_hook_script`]).
 pub(crate) fn hook_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
-    agents_runtime_dir(runtime).join(format!("{session_id}-hook.sh"))
+    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    agents_runtime_dir(runtime).join(format!("{session_id}-hook.{ext}"))
 }
 
 /// Path to a session's auth-header file (mode 0600): it holds the
@@ -271,6 +286,129 @@ pub(crate) fn hook_script_path(runtime: &std::path::Path, session_id: &str) -> P
 /// the secret as an argument. Same runtime dir / lifecycle as the scripts.
 pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
+}
+
+/// What follows `{session_id}` in each file name [`session_file_paths`]
+/// lists, on either platform (the stamps are the statusline script's own
+/// throttle files).
+const RUNTIME_FILE_SUFFIXES: [&str; 10] = [
+    "-settings.json",
+    "-mcp.json",
+    "-fork-context.txt",
+    "-statusline.sh",
+    "-statusline.ps1",
+    "-statusline.hdr",
+    "-statusline.stamp",
+    "-statusline.conv",
+    "-hook.sh",
+    "-hook.ps1",
+];
+
+/// The session a runtime file name belongs to, if it is one of ours.
+pub(crate) fn runtime_file_session(name: &str) -> Option<&str> {
+    RUNTIME_FILE_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether the daemon clears the agents runtime dir itself at start. The OS
+/// scrubs the Unix one (`$XDG_RUNTIME_DIR`, `/tmp`); nothing scrubs the
+/// Windows one (`%LOCALAPPDATA%\chimaera\run`), where every session would
+/// leave its files for good.
+const SWEEP_AT_START: bool = cfg!(windows);
+
+/// How long a session's runtime files sit untouched before the startup
+/// sweep takes them.
+pub(crate) const STALE_RUNTIME_FILE_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+/// The most directory entries one sweep reads: a bound for a pathological
+/// folder, far above what days of sessions leave. Past it a session's set
+/// may be seen only in part; the next start goes on from there.
+const SWEEP_MAX_ENTRIES: usize = 20_000;
+
+/// Clear what earlier daemons' sessions left in the agents runtime dir,
+/// where the OS never will ([`SWEEP_AT_START`]). Awaited before the ledger
+/// restores sessions, so a restored session finds its files either kept or
+/// gone (and writes them anew), never removed under it. `runtime` names the
+/// runtime dir (`AppState::runtime_dir_later`); it runs off the reactor,
+/// where resolving the dir creates it.
+pub(crate) async fn sweep_runtime_files_at_start(
+    runtime: impl FnOnce() -> PathBuf + Send + 'static,
+) {
+    if !SWEEP_AT_START {
+        return;
+    }
+    let swept = tokio::task::spawn_blocking(move || {
+        sweep_stale_runtime_files(
+            &agents_runtime_dir(&runtime()),
+            STALE_RUNTIME_FILE_AGE,
+            std::time::SystemTime::now(),
+        )
+    })
+    .await;
+    match swept {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "removed stale agent runtime files"),
+        Err(error) => tracing::warn!(%error, "the agent runtime sweep failed"),
+    }
+}
+
+/// Remove the runtime files in `dir` of every session none of whose files
+/// changed within `max_age` of `now`; returns how many went. A session's
+/// files go together: a respawn reuses the settings and MCP config when both
+/// are there, so a refreshed settings file kept beside a removed statusline
+/// script would leave the session without its statusline. Names that aren't
+/// [`runtime_file_session`]'s, and anything that isn't a plain file, stay.
+/// A file that can't be removed (on Windows, one open without delete
+/// sharing) is left for the next start.
+pub(crate) fn sweep_stale_runtime_files(
+    dir: &std::path::Path,
+    max_age: Duration,
+    now: std::time::SystemTime,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    // Per session: its files, and whether any of them is recent. An mtime
+    // that can't be read or lies ahead of `now` counts as recent.
+    let mut sessions: std::collections::HashMap<String, (Vec<PathBuf>, bool)> =
+        std::collections::HashMap::new();
+    for entry in entries.take(SWEEP_MAX_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(runtime_file_session) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let recent = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_none_or(|age| age < max_age);
+        let (files, any_recent) = sessions.entry(id.to_owned()).or_default();
+        files.push(entry.path());
+        *any_recent |= recent;
+    }
+    let mut removed = 0;
+    for path in sessions
+        .into_values()
+        .filter(|(_, any_recent)| !any_recent)
+        .flat_map(|(files, _)| files)
+    {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::debug!(%error, path = %path.display(), "stale runtime file left in place");
+            }
+        }
+    }
+    removed
 }
 
 /// What a Claude session's generated `--settings` file says about
@@ -332,7 +470,7 @@ pub(crate) fn write_settings(
         "SessionStart".into(),
         json!([{
             "matcher": SESSION_START_MATCHER,
-            "hooks": [{ "type": "command", "command": sh_quote(&script), "timeout": 10 }],
+            "hooks": [{ "type": "command", "command": script_command(&script), "timeout": 10 }],
         }]),
     );
     let mut settings = json!({ "hooks": hooks });
@@ -388,9 +526,7 @@ pub(crate) fn write_settings(
     if let Some(passthrough) = statusline_passthrough(user_statusline) {
         let script =
             write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
-        // claude runs statusLine commands through a shell: quote the path so
-        // whitespace in a user-set state home can't split the command.
-        settings["statusLine"] = json!({ "type": "command", "command": sh_quote(&script) });
+        settings["statusLine"] = json!({ "type": "command", "command": script_command(&script) });
         // Mirror the user's padding so their statusline spacing is unchanged.
         if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
             settings["statusLine"]["padding"] = padding.clone();
@@ -401,6 +537,22 @@ pub(crate) fn write_settings(
     ensure_agents_dir(runtime)?;
     write_private_file(&path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
     Ok(path)
+}
+
+/// The settings `command` running a generated script (the statusLine
+/// wrapper, the SessionStart hook). Unix: the script path, shell-quoted
+/// (claude runs it through a shell, and a user-set state home may carry
+/// whitespace). Windows: Windows PowerShell running the `.ps1` — present on
+/// every Windows, and the same string parses in PowerShell, `cmd.exe` and
+/// Git Bash, whichever claude uses.
+fn script_command(script: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{script}\""
+        )
+    } else {
+        sh_quote(script)
+    }
 }
 
 /// Write an Antigravity terminal's session settings (`agy --settings <file>`,
@@ -432,7 +584,7 @@ pub(crate) fn write_agy_settings(
         .cloned()
         .unwrap_or_default();
     statusline.insert("type".into(), json!("command"));
-    statusline.insert("command".into(), json!(sh_quote(&script)));
+    statusline.insert("command".into(), json!(script_command(&script)));
     if passthrough.is_none() {
         statusline.insert("stack_with_default".into(), json!(true));
     }
@@ -560,6 +712,10 @@ fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<Str
         None | Some("") => Some(None),
         // A multi-line command can't be embedded on the wrapper's pipe line.
         Some(cmd) if cmd.contains('\n') || cmd.contains('\r') => None,
+        // Windows: which shell claude runs the user's command through (Git
+        // Bash or PowerShell) isn't knowable here, so it is not re-run from
+        // the wrapper; theirs applies untouched.
+        Some(_) if cfg!(windows) => None,
         Some(cmd) => Some(Some(cmd.to_string())),
     }
 }
@@ -613,11 +769,23 @@ pub(crate) fn write_hook_script(
     key: &str,
     port: u16,
 ) -> anyhow::Result<String> {
-    let hdr_q = sh_quote(&write_header_file(runtime, session_id, key)?.to_string_lossy());
-    let url_q = sh_quote(&format!(
-        "http://127.0.0.1:{port}/api/v1/agent-events/{session_id}"
-    ));
-    let script = format!(
+    let hdr_path = write_header_file(runtime, session_id, key)?;
+    let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}");
+    #[cfg(windows)]
+    let script = hook_powershell(&url, &hdr_path);
+    #[cfg(not(windows))]
+    let script = hook_sh(&url, &hdr_path);
+    let path = hook_script_path(runtime, session_id);
+    write_private_file(&path, script.as_bytes(), 0o700)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The POSIX SessionStart hook (see [`write_hook_script`]).
+#[cfg_attr(windows, allow(dead_code))]
+fn hook_sh(url: &str, hdr_path: &std::path::Path) -> String {
+    let hdr_q = sh_quote(&hdr_path.to_string_lossy());
+    let url_q = sh_quote(url);
+    format!(
         "#!/bin/sh\n\
          # generated by chimaera — do not edit (rewritten on session spawn)\n\
          # Hands this Claude Code SessionStart hook to the chimaera daemon and\n\
@@ -625,10 +793,43 @@ pub(crate) fn write_hook_script(
          {CURL} -sf --connect-timeout 2 -m 8 -H @{hdr_q} -H 'Content-Type: application/json' \
          --data-binary @- {url_q} 2>/dev/null || :\n\
          exit 0\n"
-    );
-    let path = hook_script_path(runtime, session_id);
-    write_private_file(&path, script.as_bytes(), 0o700)?;
-    Ok(path.to_string_lossy().into_owned())
+    )
+}
+
+/// The Windows SessionStart hook (Windows PowerShell 5.1, present on every
+/// Windows), the sh one's twin: post the hook input with the key from the
+/// header file, write the answer's bytes to stdout unchanged (no console
+/// encoding in between), print nothing when the daemon is away or refuses,
+/// and exit 0. .NET bypasses any system proxy for the loopback address.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hook_powershell(url: &str, hdr_path: &std::path::Path) -> String {
+    let ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let url = ps(url);
+    let hdr = ps(&hdr_path.to_string_lossy());
+    format!(
+        // ASCII only: Windows PowerShell reads a BOM-less script in the
+        // ANSI code page.
+        "# generated by chimaera - do not edit (rewritten on session spawn)\r\n\
+         # Hands this Claude Code SessionStart hook to the chimaera daemon and\r\n\
+         # prints the context it adds; prints nothing when the daemon is away.\r\n\
+         $ErrorActionPreference = 'SilentlyContinue'\r\n\
+         try {{ [Console]::InputEncoding = [System.Text.Encoding]::UTF8 }} catch {{ }}\r\n\
+         $payload = [Console]::In.ReadToEnd()\r\n\
+         try {{\r\n\
+         \x20 $line = (Get-Content -LiteralPath {hdr} -Raw).Trim()\r\n\
+         \x20 $auth = $line.Substring($line.IndexOf(':') + 1).Trim()\r\n\
+         \x20 $body = [System.Text.Encoding]::UTF8.GetBytes($payload)\r\n\
+         \x20 $r = Invoke-WebRequest -Uri {url} -Method Post -UseBasicParsing -TimeoutSec 8 \
+         -Headers @{{ Authorization = $auth }} -ContentType 'application/json' -Body $body\r\n\
+         \x20 if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 300) {{\r\n\
+         \x20   $bytes = $r.RawContentStream.ToArray()\r\n\
+         \x20   $out = [Console]::OpenStandardOutput()\r\n\
+         \x20   $out.Write($bytes, 0, $bytes.Length)\r\n\
+         \x20   $out.Flush()\r\n\
+         \x20 }}\r\n\
+         }} catch {{ }}\r\n\
+         exit 0\r\n"
+    )
 }
 
 /// Returns the script path as the string the settings `command` carries.
@@ -647,14 +848,80 @@ fn write_statusline_script(
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?event=statusline");
     let hdr_path = write_header_file(runtime, session_id, key)?;
     let stamp = statusline_script_path(runtime, session_id).with_extension("stamp");
-    let conv_stamp = statusline_script_path(runtime, session_id).with_extension("conv");
+    #[cfg(windows)]
+    let script = {
+        let _ = passthrough;
+        statusline_powershell(&url, &hdr_path, &stamp)
+    };
+    #[cfg(not(windows))]
+    let script = statusline_sh(&url, &hdr_path, &stamp, passthrough);
+    let path = statusline_script_path(runtime, session_id);
+    write_private_file(&path, script.as_bytes(), 0o700)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The Windows wrapper (Windows PowerShell 5.1, present on every Windows):
+/// the same throttled POST as the sh one, authenticated from the same header
+/// file, posting at once when the conversation id changed (agy's, as the sh
+/// one). It runs in the foreground — a PowerShell process can't leave a
+/// request behind — so the request is bounded to 2 s against the loopback
+/// daemon. No passthrough: see `statusline_passthrough`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn statusline_powershell(url: &str, hdr_path: &std::path::Path, stamp: &std::path::Path) -> String {
+    let ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let url = ps(url);
+    let hdr = ps(&hdr_path.to_string_lossy());
+    let conv_stamp = ps(&stamp.with_extension("conv").to_string_lossy());
+    let stamp = ps(&stamp.to_string_lossy());
+    format!(
+        // ASCII only: Windows PowerShell reads a BOM-less script in the
+        // ANSI code page.
+        "# generated by chimaera - do not edit (rewritten on session spawn)\r\n\
+         # Sends the agent's statusline JSON to the chimaera daemon (usage and\r\n\
+         # conversation id, at most one POST per 2s unless the id changed).\r\n\
+         $ErrorActionPreference = 'SilentlyContinue'\r\n\
+         try {{ [Console]::InputEncoding = [System.Text.Encoding]::UTF8 }} catch {{ }}\r\n\
+         $payload = [Console]::In.ReadToEnd()\r\n\
+         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\r\n\
+         [long]$last = 0\r\n\
+         if (Test-Path -LiteralPath {stamp}) {{\r\n\
+         \x20 $raw = Get-Content -LiteralPath {stamp} -Raw\r\n\
+         \x20 if (-not [long]::TryParse(\"$raw\".Trim(), [ref]$last)) {{ $last = 0 }}\r\n\
+         }}\r\n\
+         $conv = ''\r\n\
+         if ($payload -match '\"conversation_id\"\\s*:\\s*\"([^\"]*)\"') {{ $conv = $Matches[1] }}\r\n\
+         $lastconv = ''\r\n\
+         if (Test-Path -LiteralPath {conv_stamp}) {{ $lastconv = \"$(Get-Content -LiteralPath {conv_stamp} -Raw)\".Trim() }}\r\n\
+         if ((($now - $last) -ge 2) -or ($conv -ne $lastconv)) {{\r\n\
+         \x20 Set-Content -LiteralPath {stamp} -Value \"$now\" -NoNewline\r\n\
+         \x20 Set-Content -LiteralPath {conv_stamp} -Value \"$conv\" -NoNewline\r\n\
+         \x20 try {{\r\n\
+         \x20   $line = (Get-Content -LiteralPath {hdr} -Raw).Trim()\r\n\
+         \x20   $auth = $line.Substring($line.IndexOf(':') + 1).Trim()\r\n\
+         \x20   $body = [System.Text.Encoding]::UTF8.GetBytes($payload)\r\n\
+         \x20   Invoke-WebRequest -Uri {url} -Method Post -UseBasicParsing -TimeoutSec 2 \
+         -Headers @{{ Authorization = $auth }} -ContentType 'application/json' -Body $body | Out-Null\r\n\
+         \x20 }} catch {{ }}\r\n\
+         }}\r\n"
+    )
+}
+
+/// The POSIX wrapper (see [`write_statusline_script`]).
+#[cfg_attr(windows, allow(dead_code))]
+fn statusline_sh(
+    url: &str,
+    hdr_path: &std::path::Path,
+    stamp: &std::path::Path,
+    passthrough: Option<&str>,
+) -> String {
+    let conv_stamp = stamp.with_extension("conv");
     // The runtime dir usually has a safe charset, but a user-set
     // CHIMAERA_HOME (or a dev build's home dir) can carry spaces or quotes —
     // embed it shell-quoted so the script never breaks on its own path.
     // The URL is generated hex/digits; quoted anyway for uniformity.
     let stamp = sh_quote(&stamp.to_string_lossy());
     let conv_stamp = sh_quote(&conv_stamp.to_string_lossy());
-    let url_q = sh_quote(&url);
+    let url_q = sh_quote(url);
     let hdr_q = sh_quote(&hdr_path.to_string_lossy());
     // The POST is throttled to one per 2s via an epoch stamp file: claude
     // repaints the statusline continuously while streaming, and an
@@ -701,9 +968,7 @@ fn write_statusline_script(
         // treats EOF-without-newline as failure and renders nothing.
         script.push_str(&format!("printf '%s\\n' \"$input\" | {cmd}\n"));
     }
-    let path = statusline_script_path(runtime, session_id);
-    write_private_file(&path, script.as_bytes(), 0o700)?;
-    Ok(path.to_string_lossy().into_owned())
+    script
 }
 
 /// The per-session MCP endpoint URL with key-in-URL auth — for the claude
@@ -1547,40 +1812,61 @@ mod tests {
         let script_path = hook_script_path(&rt, &sid);
         assert_eq!(
             start["hooks"][0]["command"],
-            json!(sh_quote(&script_path.to_string_lossy()))
+            json!(script_command(&script_path.to_string_lossy()))
         );
         let script = std::fs::read_to_string(&script_path).unwrap();
         assert!(!script.contains(&key) && !contents.contains(&format!("{key}'")));
-        assert!(
-            script.contains(&format!(
-                "'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
-            )),
-            "{script}"
-        );
         let hdr_path = statusline_header_path(&rt, &sid);
-        assert!(
-            script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
-            "{script}"
-        );
-        assert!(
-            script.contains("|| :") && script.ends_with("exit 0\n"),
-            "{script}"
-        );
-        // Neither generated curl reads the user's `.curlrc` (`-q` first) or
-        // goes through a proxy from the environment.
-        let statusline = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
-        for text in [&script, &statusline] {
-            assert!(text.contains("curl -q --noproxy '*' -s"), "{text}");
-            assert_eq!(text.matches("curl ").count(), 1, "{text}");
-        }
         assert_eq!(
             std::fs::read_to_string(&hdr_path).unwrap(),
             format!("Authorization: Bearer {key}\n")
         );
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&hdr_path), 0o600);
-        assert_eq!(mode(&script_path), 0o700);
+        #[cfg(unix)]
+        {
+            assert!(
+                script.contains(&format!(
+                    "'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
+                )),
+                "{script}"
+            );
+            assert!(
+                script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
+                "{script}"
+            );
+            assert!(
+                script.contains("|| :") && script.ends_with("exit 0\n"),
+                "{script}"
+            );
+            // Neither generated curl reads the user's `.curlrc` (`-q` first)
+            // or goes through a proxy from the environment.
+            let statusline = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
+            for text in [&script, &statusline] {
+                assert!(text.contains("curl -q --noproxy '*' -s"), "{text}");
+                assert_eq!(text.matches("curl ").count(), 1, "{text}");
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&hdr_path), 0o600);
+            assert_eq!(mode(&script_path), 0o700);
+        }
+        // Windows: the PowerShell twin, reading the key from the same file
+        // and always exiting 0.
+        #[cfg(windows)]
+        {
+            assert!(
+                script.contains(&format!(
+                    "-Uri 'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
+                )),
+                "{script}"
+            );
+            assert!(
+                script.contains(&format!("-LiteralPath '{}'", hdr_path.to_string_lossy())),
+                "{script}"
+            );
+            assert!(script.ends_with("exit 0\r\n"), "{script}");
+            assert!(script.is_ascii(), "{script}");
+        }
         // No theme requested: the settings stay hooks-only (a user with an
         // explicit theme choice is never overridden).
         assert!(value.get("theme").is_none());
@@ -1612,7 +1898,12 @@ mod tests {
                 "mcp__chimaera__browser_pages",
             ])
         );
-        assert_eq!(mode(&path), 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     /// The session files' folders are private: a folder of ours that is too
@@ -1621,6 +1912,9 @@ mod tests {
     /// replaced with its mode from the first byte, whatever the old one was
     /// (a link included). Another user's folder needs root to set up: that
     /// refusal is `chimaera_core::ensure_private_dir`'s own, tested there.
+    // Modes, uids and links are Unix's; on Windows the profile's ACL is the
+    // privacy (`private_dir`).
+    #[cfg(unix)]
     #[test]
     fn session_files_go_only_into_private_folders() {
         use std::os::unix::fs::PermissionsExt;
@@ -1872,7 +2166,7 @@ mod tests {
             value,
             json!({"statusLine": {
                 "type": "command",
-                "command": format!("'{}'", script_path.to_string_lossy()),
+                "command": script_command(&script_path.to_string_lossy()),
                 "stack_with_default": true,
             }})
         );
@@ -1888,15 +2182,24 @@ mod tests {
         // other keys (and its own stacking choice) as they were.
         let sid = fresh_session_id();
         let user = json!({"type": "command", "command": "my-line --short", "padding": 1});
-        let path = write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
+        // Windows: which shell would run their command can't be known, so
+        // it is not re-run from the wrapper and their line stays theirs.
+        #[cfg(windows)]
+        assert!(write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
             .unwrap()
-            .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["statusLine"]["padding"], 1);
-        assert!(value["statusLine"].get("stack_with_default").is_none());
-        let script = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
-        assert!(script.contains("| my-line --short"), "{script}");
+            .is_none());
+        #[cfg(unix)]
+        {
+            let path = write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
+                .unwrap()
+                .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(value["statusLine"]["padding"], 1);
+            assert!(value["statusLine"].get("stack_with_default").is_none());
+            let script = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
+            assert!(script.contains("| my-line --short"), "{script}");
+        }
         for sid in [first, sid] {
             std::fs::remove_file(settings_path(&rt, &sid)).ok();
             std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
@@ -1915,6 +2218,8 @@ mod tests {
     /// The wrapper's throttle lets a changed conversation id through at
     /// once (agy names it on the paint after the first prompt, which may
     /// fall inside the 2 s window), parsed with no fork in either spacing.
+    // Runs the sh wrapper.
+    #[cfg(unix)]
     #[test]
     fn a_changed_conversation_id_passes_the_statusline_throttle() {
         let rt = run_dir();
@@ -1982,6 +2287,7 @@ mod tests {
     /// background. With no user statusline the wrapper prints nothing; a
     /// user command is piped the same stdin (their TUI looks unchanged); an
     /// un-embeddable user statusLine suppresses injection entirely.
+    #[cfg(unix)]
     #[test]
     fn settings_statusline_wrapper_preserves_user_statusline() {
         let rt = run_dir();
@@ -2115,6 +2421,146 @@ mod tests {
             assert!(value.get("statusLine").is_none(), "{user}");
             assert!(!statusline_script_path(&rt, &sid).exists());
             std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// The Windows wrapper keeps the sh one's contract: secret-free URL, the
+    /// key read from the header file, a 2 s stamp throttle, and nothing but
+    /// ASCII (Windows PowerShell reads a BOM-less script in the ANSI code
+    /// page).
+    #[test]
+    fn powershell_statusline_wrapper_is_secret_free_and_throttled() {
+        let url = "http://127.0.0.1:43999/api/v1/agent-events/s-1?event=statusline";
+        let script = statusline_powershell(
+            url,
+            std::path::Path::new(r"C:\Users\o'brien\s-1-statusline.hdr"),
+            std::path::Path::new(r"C:\Users\o'brien\s-1-statusline.stamp"),
+        );
+        assert!(script.is_ascii(), "{script}");
+        assert!(script.contains(&format!("-Uri '{url}'")), "{script}");
+        assert!(
+            script.contains(r"-LiteralPath 'C:\Users\o''brien\s-1-statusline.hdr'"),
+            "{script}"
+        );
+        assert!(script.contains("-ge 2"), "{script}");
+        assert!(script.contains("-TimeoutSec 2"), "{script}");
+        assert!(!script.contains("?key="), "{script}");
+        assert_eq!(
+            script_command(r"C:\state\s-1-statusline.ps1"),
+            if cfg!(windows) {
+                r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\state\s-1-statusline.ps1""#.to_string()
+            } else {
+                r"'C:\state\s-1-statusline.ps1'".to_string()
+            }
+        );
+    }
+
+    /// Live on Windows: the exact `statusLine` command, run the way a shell
+    /// would run it, POSTs claude's JSON to the daemon with the session key
+    /// from the header file, prints nothing, and throttles a second repaint.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_statusline_wrapper_posts_to_the_daemon() {
+        use std::io::{Read, Write};
+        use std::os::windows::process::CommandExt;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let rt = run_dir();
+        let sid = fresh_session_id();
+        let key = fresh_agent_key();
+        let path = write_settings(
+            &rt,
+            &sid,
+            &key,
+            port,
+            None,
+            None,
+            None,
+            &[],
+            Compaction::default(),
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let command = value["statusLine"]["command"].as_str().unwrap().to_string();
+        let run = || {
+            let mut child = std::process::Command::new("cmd.exe")
+                .raw_arg(format!("/d /s /c \"{command}\""))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(r#"{"model":{"id":"opus"},"cwd":"C:\\proj"}"#.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let out = run();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with(&format!(
+                "POST /api/v1/agent-events/{sid}?event=statusline "
+            )),
+            "{request}"
+        );
+        assert!(request.contains(&format!("Bearer {key}")), "{request}");
+        assert!(
+            request.ends_with(r#"{"model":{"id":"opus"},"cwd":"C:\\proj"}"#),
+            "{request}"
+        );
+        // Within 2 s: throttled, no second request (the listener is gone, so
+        // a POST would fail — silently — either way; the run must stay quiet).
+        let again = run();
+        assert!(
+            again.status.success() && again.stdout.is_empty(),
+            "{again:?}"
+        );
+        for p in [
+            path,
+            statusline_script_path(&rt, &sid),
+            statusline_header_path(&rt, &sid),
+            statusline_script_path(&rt, &sid).with_extension("stamp"),
+        ] {
+            std::fs::remove_file(p).ok();
         }
     }
 }

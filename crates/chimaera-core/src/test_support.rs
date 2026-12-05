@@ -141,16 +141,15 @@ fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
         return;
     }
-    if std::fs::remove_dir_all(path).is_ok() {
-        return;
-    }
     // A test that took a folder's write or search bit away, and panicked
-    // before giving it back.
+    // before giving it back (Unix: Windows has no such bits to take).
     #[cfg(unix)]
-    {
+    if std::fs::remove_dir_all(path).is_err() {
         unlock(path);
         let _ = std::fs::remove_dir_all(path);
     }
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_dir_all(path);
 }
 
 /// Give the owner back read, write and search on every folder under `dir`,

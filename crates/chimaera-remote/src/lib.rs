@@ -54,8 +54,9 @@ pub const ASKPASS_CANCELLED: &str = "authentication cancelled";
 /// app's master never collides with the real app's. A normal home is
 /// unaffected — it keeps `data_dir()/cm/%C`.
 fn control_path() -> String {
-    if let Some(t) = wsl_transport() {
-        return wsl_control_path(&t.home);
+    // Win32-OpenSSH has no ControlMaster; there is no socket to place.
+    if !multiplexing() {
+        return "none".to_string();
     }
     let data_dir = chimaera_core::data_dir();
     let dir = control_dir(&data_dir);
@@ -128,48 +129,15 @@ fn tighten_own_dir(dir: &Path, ours: &Path) -> bool {
     }
 }
 
-/// On Windows every ssh/scp runs INSIDE the WSL2 distro that hosts the local
-/// daemon: `connect`'s whole architecture rides on ControlMaster, which
-/// Win32-OpenSSH does not implement — Linux OpenSSH in the distro does. The
-/// shell wires this once the distro is known; `None` (always, on unix) means
-/// spawn the system ssh directly.
-#[derive(Clone, Debug)]
-pub struct WslTransport {
-    /// The distro whose ssh (and daemon) we ride.
-    pub distro: String,
-    /// The distro user every spawn pins with `-u` (the default user can
-    /// change under us — Ubuntu's OOBE flips it on first interactive run).
-    pub user: String,
-    /// The distro-side `$HOME`, anchoring the ControlMaster sockets — a
-    /// socket ssh creates inside the distro cannot live on a Windows path.
-    pub home: String,
+/// Whether ssh calls share a ControlMaster. Windows' built-in OpenSSH does not
+/// implement ControlMaster, so there every call is its own connection and the
+/// `-O` control operations have no master to address.
+const fn multiplexing() -> bool {
+    !cfg!(windows)
 }
 
-static WSL_TRANSPORT: std::sync::RwLock<Option<WslTransport>> = std::sync::RwLock::new(None);
-
-pub fn set_wsl_transport(t: Option<WslTransport>) {
-    *WSL_TRANSPORT.write().unwrap_or_else(|p| p.into_inner()) = t;
-}
-
-fn wsl_transport() -> Option<WslTransport> {
-    WSL_TRANSPORT
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-}
-
-/// Whether the WSL transport is wired and remote connects can work at all
-/// on this host — the shell refuses a connect when wiring failed rather
-/// than silently spawning Win32-OpenSSH (which lacks ControlMaster).
-pub fn wsl_transport_ready() -> bool {
-    wsl_transport().is_some()
-}
-
-/// The ssh/scp process builder, transport-aware. `--exec` bypasses the
-/// distro's login shell; env the ssh children need (`SSH_ASKPASS` et al)
-/// crosses the boundary via `WSLENV`, which the shell exports. The user is
-/// pinned with `-u` so a later change of the distro's default user (Ubuntu
-/// OOBE) can never silently re-home ssh's config/keys/sockets mid-flight.
+/// The ssh/scp process builder. Windows children get no console window (the
+/// app is a GUI process).
 fn transport_command(program: &str) -> Command {
     #[cfg(test)]
     if let Some(fake) = FAKE_TRANSPORT.with(|f| f.borrow().clone()) {
@@ -177,20 +145,11 @@ fn transport_command(program: &str) -> Command {
         c.arg(program);
         return c;
     }
-    match wsl_transport() {
-        Some(t) => {
-            let mut c = Command::new("wsl.exe");
-            c.args(["-d", &t.distro, "-u", &t.user, "--exec", program]);
-            // wsl.exe's own diagnostics are UTF-16LE without this; every
-            // caller decodes stderr as UTF-8 (legacy inbox WSL ignores the
-            // var — its errors stay mojibake, acceptably rare).
-            c.env("WSL_UTF8", "1");
-            #[cfg(windows)]
-            c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-            c
-        }
-        None => Command::new(program),
-    }
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
+    c
 }
 
 #[cfg(test)]
@@ -274,9 +233,9 @@ async fn collect_child_bounded(
     }
 }
 
-/// Collect a command's output with hard byte and time bounds. Under the WSL
-/// transport a wedged wsl.exe would otherwise hang forever — ssh's own
-/// `ConnectTimeout` only bounds the TCP connect *inside* the distro.
+/// Collect a command's output with hard byte and time bounds, so a wedged
+/// child cannot hang a caller forever (ssh's own `ConnectTimeout` only bounds
+/// the TCP connect).
 async fn output_bounded(
     cmd: &mut Command,
     secs: u64,
@@ -293,40 +252,6 @@ async fn output_bounded(
         .spawn()
         .with_context(|| format!("failed to run {what}"))?;
     collect_child_bounded(child, secs, what).await
-}
-
-/// ssh runs inside the distro, so its ControlMaster socket must live on a
-/// distro-side path (the shell `mkdir -p`s the dir when wiring the
-/// transport). Deliberately the same `~/.chimaera/cm` an in-distro `connect`
-/// would use: the app and the distro share one authenticated master per
-/// host. Pure so the shape is testable without touching the global.
-fn wsl_control_path(home: &str) -> String {
-    format!("{home}/.chimaera/cm/%C")
-}
-
-/// How a local file path is spelled for a process inside WSL (`C:\x\y` →
-/// `/mnt/c/x/y`) — scp's "local" side runs in the distro under the transport.
-pub fn local_path_for_scp(path: &std::path::Path) -> String {
-    if wsl_transport().is_none() {
-        return path.to_string_lossy().into_owned();
-    }
-    windows_path_as_wsl(&path.to_string_lossy())
-}
-
-/// How a Windows path is spelled for a process inside WSL: drive-letter
-/// absolutes (including `\\?\`-verbatim ones, which `current_exe`/
-/// canonicalize can produce) become `/mnt/<drive>/…`; UNC and other shapes
-/// pass through untouched — callers must treat an un-translated result as
-/// "not reachable from the distro", not silently use it. Shared by scp's
-/// local side AND the shell's askpass-wrapper exe path, so the two can't
-/// drift.
-pub fn windows_path_as_wsl(s: &str) -> String {
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/");
-    if s.len() >= 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'/' {
-        format!("/mnt/{}{}", s[..1].to_ascii_lowercase(), &s[2..])
-    } else {
-        s
-    }
 }
 
 /// The ControlMaster socket DIRECTORY for a given state dir: `<data_dir>/cm`
@@ -377,15 +302,27 @@ fn control_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// tunnel keeps its local listener open for hours, so every liveness probe
 /// lies "up" and reconnect becomes a no-op.
 fn ssh_opts(host: &str) -> Vec<String> {
-    let mut opts: Vec<String> = vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={}", control_path()),
-        "-o".into(),
-        "ControlPersist=10m".into(),
-    ];
+    let mut opts: Vec<String> = if multiplexing() {
+        vec![
+            "-o".into(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            format!("ControlPath={}", control_path()),
+            "-o".into(),
+            "ControlPersist=10m".into(),
+        ]
+    } else {
+        // Explicit, so a `ControlMaster` in the user's config (which Win32
+        // OpenSSH rejects or ignores) cannot reach these calls.
+        vec![
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+        ]
+    };
     opts.extend(host_key_opts(host));
+    opts.extend(mac_opts(host));
     opts.extend([
         "-o".into(),
         "ConnectTimeout=15".into(),
@@ -422,14 +359,76 @@ fn host_key_opts(host: &str) -> Vec<String> {
     }
 }
 
+/// MACs the ssh client Windows ships computes wrongly. OpenSSH_for_Windows
+/// 9.5p2 (LibreSSL 3.8.2; reports name builds back to 8.6) gets the umac-128
+/// pair wrong: when one is negotiated the connection dies before
+/// authentication with "Corrupted MAC on input" / "message authentication
+/// code incorrect". A MAC
+/// is only negotiated beside a cipher that carries none of its own, so this
+/// bites servers whose cipher list has no chacha20 and puts aes-ctr first —
+/// found live on such a server, which another OpenSSH client on the same
+/// machine reached with the very same cipher and MAC. The umac-64 pair is
+/// left in: nothing here offered it, and no report names it.
+const WINDOWS_BROKEN_MACS: [&str; 2] = ["umac-128-etm@openssh.com", "umac-128@openssh.com"];
+
+/// The `MACs=` option that keeps a Windows connection off
+/// [`WINDOWS_BROKEN_MACS`], given the host's effective list from `ssh -G`
+/// (`None` = not learned). Learned: that list without them, so a `MACs`
+/// line in the user's own config keeps its choices and its order; nothing
+/// when the list has none of them, or nothing else (the user chose exactly
+/// those — ssh's own error is the honest answer). Not learned: they are
+/// taken out of ssh's default list, which does replace a `MACs` line the
+/// config may have.
+fn mac_option(effective: Option<&str>) -> Option<String> {
+    let Some(list) = effective else {
+        return Some(format!("MACs=-{}", WINDOWS_BROKEN_MACS.join(",")));
+    };
+    let all: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|mac| !mac.is_empty())
+        .collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|mac| !WINDOWS_BROKEN_MACS.contains(mac))
+        .collect();
+    (kept.len() != all.len() && !kept.is_empty()).then(|| format!("MACs={}", kept.join(",")))
+}
+
+/// [`mac_option`] as `-o` arguments for `host`, on Windows; nothing anywhere
+/// else. Every ssh and scp this crate starts carries it, the node leg
+/// included (that leg has no config stanza of its own to learn, so it goes
+/// by the alias's).
+fn mac_opts(host: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let learned = HOST_MACS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(host)
+        .cloned();
+    match mac_option(learned.as_deref()) {
+        Some(option) => vec!["-o".into(), option],
+        None => Vec::new(),
+    }
+}
+
+/// Per alias: the effective `MACs` list (from `ssh -G`), learned with
+/// [`HOST_KEY_STRICT`].
+static HOST_MACS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Per alias: whether the user's effective `StrictHostKeyChecking` (from
 /// `ssh -G`) is stricter than trust-on-first-use. Absent = not learned yet.
 static HOST_KEY_STRICT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, bool>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Learn `host`'s effective ssh settings this crate defers to — today, whether
-/// its `StrictHostKeyChecking` is `yes` — once per alias per process. `ssh -G`
+/// Learn `host`'s effective ssh settings this crate defers to — whether its
+/// `StrictHostKeyChecking` is `yes`, and its `MACs` list (see
+/// [`mac_option`]) — once per alias per process. `ssh -G`
 /// only resolves the config locally (no connection, no prompt). A failure is
 /// not cached: the next connect asks again, and until then the TOFU default
 /// applies. Every public entry point that dials calls this first.
@@ -443,13 +442,22 @@ pub async fn learn_ssh_config(host: &str) {
     }
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host).arg("-G").arg(host);
-    let stricter = match output_bounded(&mut cmd, 15, "ssh -G").await {
-        Ok(out) if out.status.success() => stricter_than_tofu(ssh_g_value(
-            &String::from_utf8_lossy(&out.stdout),
-            "stricthostkeychecking",
-        )),
+    let (stricter, macs) = match output_bounded(&mut cmd, 15, "ssh -G").await {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            (
+                stricter_than_tofu(ssh_g_value(&stdout, "stricthostkeychecking")),
+                ssh_g_value(&stdout, "macs").map(str::to_string),
+            )
+        }
         _ => return,
     };
+    if let Some(macs) = macs {
+        HOST_MACS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), macs);
+    }
     if stricter {
         tracing::info!("{host}: StrictHostKeyChecking is on in your ssh config; chimaera won't add new host keys for it");
     }
@@ -944,6 +952,10 @@ impl Tunnel {
 /// forward must cancel it by the exact spec it was opened with, on the
 /// master (the `route`) it was registered with.
 async fn cancel_master_forward(host: &str, route: &Route, spec: &str) {
+    if !multiplexing() {
+        // No master holds the forward: it dies with its own ssh child.
+        return;
+    }
     if bounded_mux_ssh(host, route, &["-O", "cancel", "-L", spec], &[], 10)
         .await
         .is_none()
@@ -990,6 +1002,9 @@ pub async fn clear_wedged_master(host: &str, session_bound_secs: u64) -> bool {
 }
 
 async fn clear_wedged_master_via(host: &str, route: &Route, session_bound_secs: u64) -> bool {
+    if !multiplexing() {
+        return false;
+    }
     match bounded_mux_ssh(host, route, &["-O", "check"], &[], 10).await {
         // No master (or ssh cannot even run): nothing to clear.
         Some(false) => return false,
@@ -1660,12 +1675,9 @@ pub async fn connect(
     let tunnel = open_proven_tunnel(host, local_port, manifest.port, &manifest.token).await;
     let (child, mux_delegated) = match tunnel {
         Ok(tunnel) => tunnel,
-        // The availability probe binds on OUR side, but under the WSL
-        // transport ssh's -L binds inside the distro — a different port
-        // namespace — so the first pick can collide with an in-distro
-        // listener the probe cannot see. A stale mux forward can also accept
-        // locally without reaching this daemon. One retry on a fresh
-        // OS-assigned port covers both; an EXPLICITLY requested port stays a
+        // A stale mux forward can accept locally without reaching this
+        // daemon, and the availability probe can race another bind. One
+        // retry on a fresh OS-assigned port covers both; an EXPLICITLY requested port stays a
         // hard error, and so is anything but a forward failure (a refused
         // sign-in would fail the same way on any port).
         Err(e) if opts.local_port.is_none() && e.downcast_ref::<TunnelPhaseError>().is_some() => {
@@ -2546,8 +2558,8 @@ fn download_cache_path(triple: &str, version: &str) -> PathBuf {
 /// [`resolve_release_asset`] for version-vs-latest selection), caching it under
 /// [`download_cache_path`] keyed by the resolved version. This is the end-user
 /// auto-install path — the app ships no repo and no `just dist` stash. Public
-/// for the Windows shell, which provisions a WSL distro exactly the way
-/// `connect` provisions a remote host: same assets, same cache, same verify.
+/// for the native shell, which provisions a host exactly the way `connect`
+/// provisions a remote one: same assets, same cache, same verify.
 ///
 /// Downloads with the system `curl` (kept dependency-free, like every other
 /// ssh/scp/curl shell-out here) and verifies the bytes against the release's
@@ -2745,9 +2757,7 @@ async fn deploy_binary(
     ssh_run(host, &format!("mkdir -p {}", home.bin_dir())).await?;
     let output = output_bounded(
         scp_cmd(host)
-            // Under the WSL transport scp itself runs in the distro, so the
-            // "local" side must be spelled as a /mnt path.
-            .arg(local_path_for_scp(path))
+            .arg(path)
             .arg(format!("{host}:{}", home.scp_staged_bin())),
         600,
         "scp",
@@ -3028,11 +3038,7 @@ fn pick_local_port(requested: Option<u16>, remote_port: u16) -> anyhow::Result<u
         }
         return Ok(port);
     }
-    // Under the WSL transport the -L bind happens inside the distro, where
-    // the remote port number is often ALREADY taken (the WSL-hosted local
-    // daemon) — and this Windows-side probe can't see that. Skip straight to
-    // an ephemeral pick there; matching the remote port is only a nicety.
-    if wsl_transport().is_none() && loopback_free(remote_port) {
+    if loopback_free(remote_port) {
         return Ok(remote_port);
     }
     ephemeral_port()
@@ -3416,13 +3422,30 @@ fn master_proxy_command(host: &str, pin: Option<&str>) -> String {
             .iter()
             .map(|opt| format!("\"{}\"", opt.replace('%', "%%"))),
     );
-    // The alias is user input that reaches a shell: single-quoted, with `%`
-    // doubled for the outer ssh's own token expansion.
-    words.push(format!(
-        "-W %h:%p '{}'",
-        host.replace('%', "%%").replace('\'', r"'\''")
-    ));
+    words.push(format!("-W %h:%p {}", quote_alias_for_proxy(host)));
     words.join(" ")
+}
+
+/// The alias is user input that reaches a shell: single-quoted for `sh`, with
+/// `%` doubled for the outer ssh's own token expansion.
+#[cfg(not(windows))]
+fn quote_alias_for_proxy(host: &str) -> String {
+    format!("'{}'", host.replace('%', "%%").replace('\'', r"'\''"))
+}
+
+/// Windows ssh hands ProxyCommand to `cmd.exe`, which has no single quotes
+/// and no way to escape its metacharacters inside double quotes (`%`, `^`,
+/// `&`, `|`, `<`, `>`, `!`). An alias containing any of them gets a command
+/// that fails at once, so the rung reads as unavailable rather than running
+/// attacker-shaped text. (Without a ControlMaster the inner ssh dials its
+/// own connection, so this rung re-authenticates; it works, just slowly.)
+#[cfg(windows)]
+fn quote_alias_for_proxy(host: &str) -> String {
+    if host.contains(['"', '%', '^', '&', '|', '<', '>', '!', '\r', '\n']) {
+        "chimaera-invalid-alias".to_string()
+    } else {
+        format!("\"{host}\"")
+    }
 }
 
 /// [`master_proxy_command`] over whichever master the login alias's `route`
@@ -3445,6 +3468,7 @@ fn node_ssh_base(host: &str, route: &Route) -> Command {
     c.env(ASKPASS_ALIAS_ENV, host);
     c.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
     c.args(host_key_opts(host));
+    c.args(mac_opts(host));
     c.args([
         "-o",
         "ConnectTimeout=15",
@@ -4243,6 +4267,7 @@ mod tests {
     /// unix-socket path limit: the socket falls back to a short /tmp dir keyed
     /// by the home, still ending in `/cm` (so `…/cm/%C` holds), and distinct
     /// homes never collide (a dev master never rides the real app's).
+    #[cfg(unix)]
     #[test]
     fn control_dir_stays_under_sun_path_for_a_deep_home() {
         use std::path::Path;
@@ -4287,33 +4312,139 @@ mod tests {
         );
     }
 
-    /// The WSL transport's path vocabulary, pure halves only (the global
-    /// transport switch is never flipped in tests — other tests exercise the
-    /// direct-ssh path concurrently).
+    #[cfg(windows)]
     #[test]
-    fn wsl_transport_path_spelling() {
-        // scp's "local" side runs in the distro: drive-letter absolutes
-        // become /mnt paths, spaces survive, non-drive paths pass through.
+    fn windows_ssh_opts_never_multiplex() {
+        let opts = ssh_opts("cluster");
         assert_eq!(
-            windows_path_as_wsl(r"C:\Users\First Last\bin\chimaera.exe"),
-            "/mnt/c/Users/First Last/bin/chimaera.exe"
+            &opts[..4],
+            ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
         );
-        assert_eq!(windows_path_as_wsl(r"D:\x"), "/mnt/d/x");
-        // \\?\-verbatim paths (current_exe / canonicalize can produce them).
-        assert_eq!(
-            windows_path_as_wsl(r"\\?\C:\Users\x\chimaera.exe"),
-            "/mnt/c/Users/x/chimaera.exe"
+        assert!(
+            !opts
+                .iter()
+                .any(|o| o.contains("ControlPersist") || o.contains("ControlMaster=auto")),
+            "{opts:?}"
         );
-        // UNC passes through — callers must treat that as unreachable.
-        assert_eq!(windows_path_as_wsl(r"\\server\share\f"), "//server/share/f");
-        assert_eq!(windows_path_as_wsl("/already/unixy"), "/already/unixy");
-        // The in-distro master socket: same ~/.chimaera/cm shape an
-        // in-distro connect uses, comfortably under the sun_path cap.
-        let cp = wsl_control_path("/home/someuser");
-        assert_eq!(cp, "/home/someuser/.chimaera/cm/%C");
-        assert!(cp.len() <= 100);
+        assert_eq!(control_path(), "none");
     }
 
+    /// What OpenSSH_for_Windows 9.5p2 offers by default, as its `ssh -G`
+    /// prints it.
+    const DEFAULT_MACS: &str = "umac-64-etm@openssh.com,umac-128-etm@openssh.com,\
+        hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,\
+        umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512";
+
+    #[test]
+    fn the_mac_option_drops_only_what_the_windows_client_gets_wrong() {
+        // Not learned: out of ssh's default list.
+        assert_eq!(
+            mac_option(None).as_deref(),
+            Some("MACs=-umac-128-etm@openssh.com,umac-128@openssh.com")
+        );
+        // Learned: the same list, in the same order, without the two.
+        assert_eq!(
+            mac_option(Some(DEFAULT_MACS)).as_deref(),
+            Some(
+                "MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm@openssh.com,\
+                 hmac-sha2-512-etm@openssh.com,umac-64@openssh.com,hmac-sha2-256,hmac-sha2-512"
+            )
+        );
+        // The user's own list: kept when it is already clear of them …
+        assert_eq!(
+            mac_option(Some("hmac-sha2-512,hmac-sha2-256-etm@openssh.com")),
+            None
+        );
+        // … trimmed, order kept, when it is not …
+        assert_eq!(
+            mac_option(Some("umac-128@openssh.com, hmac-sha2-512,hmac-sha2-256")).as_deref(),
+            Some("MACs=hmac-sha2-512,hmac-sha2-256")
+        );
+        // … and left alone when nothing else is in it.
+        assert_eq!(mac_option(Some("umac-128-etm@openssh.com")), None);
+        assert_eq!(mac_option(Some("")), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_gets_a_mac_option() {
+        assert!(mac_opts("never-learned.example.edu").is_empty());
+        assert!(!ssh_opts("never-learned.example.edu")
+            .iter()
+            .any(|opt| opt.starts_with("MACs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_windows_ssh_carries_the_mac_option() {
+        let args = |command: &Command| -> Vec<String> {
+            command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let follows_o = |argv: &[String], option: &str| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == option)
+        };
+        let removed = "MACs=-umac-128-etm@openssh.com,umac-128@openssh.com";
+        let host = "never-learned-macs.example.edu";
+        assert!(follows_o(&ssh_opts(host), removed), "{:?}", ssh_opts(host));
+        assert!(follows_o(&args(&ssh_cmd(host)), removed));
+        assert!(follows_o(&args(&scp_cmd(host)), removed));
+        assert!(follows_o(&interactive_ssh_argv(host), removed));
+        assert!(follows_o(
+            &args(&node_ssh_base(host, &Route::Alias)),
+            removed
+        ));
+        // The inner ssh of a ProxyCommand is one more client.
+        assert!(
+            master_proxy_command(host, None).contains(&format!("\"{removed}\"")),
+            "{}",
+            master_proxy_command(host, None)
+        );
+
+        // Learned from `ssh -G`: the host's own list, minus the two.
+        let learned = "learned-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(learned.to_string(), DEFAULT_MACS.to_string());
+        let opts = ssh_opts(learned);
+        let option = opts
+            .iter()
+            .find(|opt| opt.starts_with("MACs="))
+            .expect("a MACs option");
+        assert!(option.starts_with("MACs=umac-64-etm@openssh.com,hmac-sha2-256-etm"));
+        assert!(!option.contains("umac-128"), "{option}");
+
+        // A list of the user's that is already clear: not a word from us.
+        let own = "own-macs.example.edu";
+        HOST_MACS
+            .lock()
+            .unwrap()
+            .insert(own.to_string(), "hmac-sha2-512".to_string());
+        assert!(!ssh_opts(own).iter().any(|opt| opt.starts_with("MACs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_proxy_command_quotes_for_cmd() {
+        let proxy = master_proxy_command("pool", None);
+        assert!(proxy.ends_with(r#"-W %h:%p "pool""#), "{proxy}");
+        // cmd.exe metacharacters cannot be escaped: the rung fails closed.
+        assert!(master_proxy_command("a&b", None).ends_with("-W %h:%p chimaera-invalid-alias"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mux_control_operations_find_nothing() {
+        assert!(!clear_wedged_master_via("cluster", &Route::Alias, 1).await);
+        cancel_master_forward("cluster", &Route::Alias, "1:127.0.0.1:2").await;
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ssh_opts_multiplex_and_accept_new_hosts() {
         let opts = ssh_opts("cluster");
@@ -5744,6 +5875,7 @@ mod tests {
     /// The route's ssh options: a node route overrides only `HostName`; the
     /// via-alias route adds a `-W` first leg over the alias's own master,
     /// with its `%` escaped for the outer ssh's expansion.
+    #[cfg(unix)]
     #[test]
     fn route_options_pin_the_node() {
         assert!(route_opts("pool", &Route::Alias).is_empty());
@@ -6041,6 +6173,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn interactive_and_node_proxy_commands_ride_the_right_master() {
         let argv = interactive_ssh_argv("login.example.edu");
@@ -6085,7 +6218,7 @@ mod tests {
             |args: Vec<String>| args.iter().any(|a| a.starts_with("StrictHostKeyChecking"));
         let fake = FakeSsh::install(
             "strict",
-            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
+            r#"case "$*" in *strict.example.edu*) printf 'user jane\nstricthostkeychecking true\nmacs hmac-sha2-512,umac-128@openssh.com\n';; *) printf 'stricthostkeychecking ask\n';; esac"#,
         );
         learn_ssh_config("strict.example.edu").await;
         learn_ssh_config("tofu.example.edu").await;
@@ -6097,6 +6230,16 @@ mod tests {
             fake.calls()
         );
         assert!(!has_tofu(ssh_opts("strict.example.edu")));
+        // The same pass learns the MACs list (only Windows acts on it).
+        assert_eq!(
+            HOST_MACS
+                .lock()
+                .unwrap()
+                .get("strict.example.edu")
+                .map(String::as_str),
+            Some("hmac-sha2-512,umac-128@openssh.com")
+        );
+        assert!(!HOST_MACS.lock().unwrap().contains_key("tofu.example.edu"));
         let node = node_ssh_base("strict.example.edu", &Route::Alias);
         assert!(!has_tofu(
             node.as_std()

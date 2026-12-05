@@ -925,7 +925,7 @@ pub(crate) fn spawn_jobs_task(state: Arc<AppState>) {
     {
         return;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = chimaera_core::paths::home_dir();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(JOBS_TICK).await;
@@ -1426,9 +1426,10 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
     if rel.as_os_str().is_empty() || in_machine_folder(rel) {
         return None;
     }
+    // In wire form, as the UI reads every path (`C:/x`, `a/b` on Windows).
     Some(match path.strip_prefix(root) {
-        Ok(under_root) => under_root.to_string_lossy().into_owned(),
-        Err(_) => path.to_string_lossy().into_owned(),
+        Ok(under_root) => chimaera_core::paths::wire_path(under_root),
+        Err(_) => chimaera_core::paths::wire_path(path),
     })
 }
 
@@ -1764,7 +1765,7 @@ async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -
 
 fn relative_to(root: Option<&Path>, path: &str) -> String {
     root.and_then(|r| Path::new(path).strip_prefix(r).ok())
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(chimaera_core::paths::wire_path)
         .unwrap_or_else(|| path.to_string())
 }
 
@@ -2115,7 +2116,9 @@ mod tests {
         let real_outer = std::fs::canonicalize(&outer).unwrap();
         assert_eq!(
             confirm_outputs("ws-wt-out", job(&root, &outer, &candidates), window).await,
-            [real_outer.join("figs/a.png").to_string_lossy().into_owned()]
+            [chimaera_core::paths::wire_path(
+                &real_outer.join("figs/a.png")
+            )]
         );
         // Lexically too, for an edit file in each.
         let edit = [("figs/a.png", true), (".venv/x.png", true)];
@@ -2125,7 +2128,7 @@ mod tests {
         );
         assert_eq!(
             lexical_outputs(&job(&root, &outer, &edit)).outputs,
-            [outer.join("figs/a.png").to_string_lossy().into_owned()]
+            [chimaera_core::paths::wire_path(&outer.join("figs/a.png"))]
         );
         // A chat at the root does not list what lies in its `.claude`.
         assert!(confirm_outputs(
@@ -2399,10 +2402,7 @@ mod tests {
             confirmed.outputs,
             ["other/new.png", "other/edited_old.png", "figs/old.png"].map(|p| {
                 if p.starts_with("other/") {
-                    std::fs::canonicalize(cwd.join(p))
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
+                    chimaera_core::paths::wire_path(&std::fs::canonicalize(cwd.join(p)).unwrap())
                 } else {
                     p.to_string()
                 }

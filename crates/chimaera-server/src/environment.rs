@@ -425,6 +425,13 @@ pub(crate) fn materialize_probe_prelude(
     write_prelude(&state.runtime_dir(), &name, &text)
 }
 
+/// Whether a composed prelude reaches a spawn. Prelude text is POSIX shell,
+/// sourced by the shell-integration rc and the agent login-wrapper; Windows
+/// sessions run neither (no login-shell wrap there), so nothing would ever
+/// source the file. The profiles stay stored and editable there; a Windows
+/// session starts without them.
+const PRELUDES_APPLY: bool = cfg!(unix);
+
 /// The text [`materialize_probe_prelude`] would write: what a probe's
 /// environment depends on (`agent_probe::probe_env` keys its reuse on it).
 /// Blocking, like the materialization.
@@ -436,7 +443,7 @@ pub(crate) fn probe_prelude_text(state: &AppState, workspace_id: Option<&str>) -
 }
 
 fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf> {
-    if text.is_empty() {
+    if text.is_empty() || !PRELUDES_APPLY {
         return None;
     }
     let dir = runtime.join("preludes");

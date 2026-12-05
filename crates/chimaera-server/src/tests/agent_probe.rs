@@ -64,6 +64,7 @@ fn row<'a>(rows: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
         .unwrap_or_else(|| panic!("{id} not in {rows:?}"))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn connections_are_workspace_scoped_cached_and_redacted() {
     let state = test_state();
@@ -183,6 +184,7 @@ else
 fi
 "#;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn connector_dialog_revalidates_and_completes_both_cli_callbacks() {
     for kind in [AgentKind::Claude, AgentKind::Codex] {
@@ -265,6 +267,7 @@ async fn connector_dialog_revalidates_and_completes_both_cli_callbacks() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hosted_connector_uses_settings_without_forcing_oauth_and_is_workspace_scoped() {
     let state = test_state();
@@ -325,6 +328,7 @@ async fn hosted_connector_uses_settings_without_forcing_oauth_and_is_workspace_s
     assert!(!root.join("login-args").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn connector_dialog_cancels_and_retries_without_accepting_failure() {
     let state = test_state();
@@ -359,6 +363,7 @@ async fn connector_dialog_cancels_and_retries_without_accepting_failure() {
 
 const THREE_PLUGINS: &str = r#"[{"id":"alpha@m","enabled":true},{"id":"beta@m","enabled":true},{"id":"gamma@m","enabled":true}]"#;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn host_prelude_reaches_claude_plugin_list() {
     let state = test_state();
@@ -390,6 +395,7 @@ esac
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_details_and_the_list_share_one_prelude_run() {
     let state = test_state();
@@ -434,6 +440,7 @@ esac
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn forged_markers_and_a_failed_details_call_stay_contained() {
     let state = test_state();
@@ -482,6 +489,7 @@ esac
     assert_eq!(row(&rows, "gamma@m")["skills_n"], 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn probe_prelude_file_is_removed_after_the_probe() {
     let state = test_state();
@@ -544,6 +552,7 @@ esac
 
 /// A fake claude whose `plugin list` takes `delay` seconds and names its own
 /// run (`run-<n>@m`), counting runs in `list-runs`.
+#[cfg(unix)]
 fn counting_claude(root: &std::path::Path, delay: &str) -> PathBuf {
     fake_cli(
         root,
@@ -565,6 +574,7 @@ esac
     )
 }
 
+#[cfg(unix)]
 fn list_runs(root: &std::path::Path) -> usize {
     std::fs::read_to_string(root.join("list-runs"))
         .unwrap_or_default()
@@ -574,6 +584,7 @@ fn list_runs(root: &std::path::Path) -> usize {
 
 /// A stale answer is served at once, to every reader, while ONE background
 /// probe — joined by all of them — asks again; the next read has its answer.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_stale_answer_serves_at_once_and_one_probe_revalidates_it() {
     let state = test_state();
@@ -934,6 +945,7 @@ done
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn new_agent_inventory_routes_preserve_identity_and_native_provenance() {
     let state = test_state();
@@ -1030,6 +1042,7 @@ esac
 /// A failed `claude plugin list` (no plugin skills) and a codex that never
 /// answered (no codex skills) are said in fixed words, never read as "no
 /// skills" and never as the CLI's own stderr.
+#[cfg(unix)] // bash stand-ins for the agents
 #[tokio::test]
 async fn skills_say_which_agent_could_not_list() {
     let state = test_state();
@@ -1066,6 +1079,7 @@ async fn skills_say_which_agent_could_not_list() {
     assert!(!body.to_string().contains("secret"), "{body}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn skill_retry_recovers_a_failed_version_check_without_prompting_unknown_builds() {
     let state = test_state();
@@ -1115,6 +1129,7 @@ esac
     assert_eq!(detection.version.as_deref(), Some("1.2.14"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn native_extension_action_preserves_arguments_and_invalidates_inventory() {
     let state = test_state();

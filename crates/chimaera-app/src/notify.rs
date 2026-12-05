@@ -33,6 +33,7 @@ pub(crate) struct Toast {
     /// Unique per notice; built by [`toast_id`] so it round-trips the route.
     pub(crate) id: String,
     /// Grouping key (Notification Center stacks a workspace's alerts).
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) thread: String,
     pub(crate) title: String,
     pub(crate) subtitle: String,
@@ -54,6 +55,8 @@ pub(crate) enum Sound {
 }
 
 impl Sound {
+    /// Windows toasts play only system sounds (`platform::windows_sound`).
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn file(self) -> &'static str {
         match self {
             Sound::Finished => "chimaera-finished.wav",
@@ -111,6 +114,8 @@ pub(crate) fn parse_route(id: &str) -> Option<Route> {
 /// What the OS currently allows, for the settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+// WinRT toasts report no permission state: Windows only ever says Granted.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Permission {
     Granted,
     Denied,
@@ -417,12 +422,20 @@ mod platform {
     }
 
     /// The bundled sound file's absolute path, if this install has it.
-    /// Windows toasts can't play an arbitrary file, so there the system's
-    /// notification sound plays instead.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn sound_path(sound: super::Sound) -> Option<String> {
         let path = APP.get()?.path().resource_dir().ok()?.join(sound.file());
         path.is_file().then(|| path.to_string_lossy().into_owned())
+    }
+
+    /// The system toast sound standing in for `sound` on Windows.
+    #[cfg(windows)]
+    fn windows_sound(sound: super::Sound) -> &'static str {
+        match sound {
+            super::Sound::Finished => "Default",
+            super::Sound::NeedsYou => "Reminder",
+            super::Sound::Message => "IM",
+        }
     }
 
     pub(crate) fn post(toast: Toast) {
@@ -435,6 +448,14 @@ mod platform {
             };
             let mut n = notify_rust::Notification::new();
             n.appname("Chimaera").summary(&toast.title).body(&body);
+            // Windows: a toast from an unpackaged app plays only the
+            // system's sounds, never a file, so each kind takes its own
+            // system sound and still sounds apart. No sound name is a silent
+            // toast (`<audio silent="true"/>`).
+            #[cfg(windows)]
+            if let Some(sound) = toast.sound {
+                n.sound_name(windows_sound(sound));
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 n.action("default", "Open");

@@ -167,7 +167,7 @@ impl Installs {
         }
         DEADLINE
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_deadline_for_tests(&self, deadline: Duration) {
         *crate::lock(&self.deadline) = Some(deadline);
     }

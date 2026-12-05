@@ -78,7 +78,7 @@ Rosters keep filtering out a bound Mastermind session either way.
 
 | File | What it owns |
 |---|---|
-| `SettingsView.svelte` | The surface itself, loaded lazily (`layout/lazyViews.ts`). Mounted in two places: a singleton layout tab in a workspace, and a full page over Home (`App.svelte` `homeSettingsOpen`) where no workspace is open, so it must not assume one. |
+| `SettingsView.svelte` | The surface itself, loaded lazily (`layout/lazyViews.ts`). Mounted in two places: a singleton layout tab in a workspace, and a full page over Home (`App.svelte` `homeSettingsOpen`) where no workspace is open, so it must not assume one. Keyboard also lists the native app menu's fixed chords read-only (`appMenuRows`, from `shared/keys.ts` `APP_MENU`); an item with no chord on this platform (New Window on Windows) gets no row. |
 | `schema.ts` | The settings schema: keys, types, defaults, labels, groups. Ground truth. |
 | `store.svelte.ts` | The reactive settings store: load/patch against `/api/v1/settings`, sparse-map semantics, the echo-guard, `settingsSaveState()`, and document-wide theme/interface/editor CSS variables. |
 | `settingsWriter.ts` | The single writer behind `PUT /api/v1/settings`: `idle → pending → inflight → idle`, `failed` (no answer; bounded, visibility-floored backoff via `net/reconnect.ts` `retryDelayMs`) or `rejected` (refused, with the daemon's reason). The map is the queue: one body, the current one. |

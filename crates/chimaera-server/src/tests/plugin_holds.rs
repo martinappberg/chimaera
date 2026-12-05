@@ -239,6 +239,8 @@ async fn a_watch_whose_plugin_or_workspace_went_is_dropped_silently() {
 /// A link anywhere in the path answers "not held" for both halves: a
 /// plugin cannot learn through `held` whether a deck outside the workspace
 /// is open (by an owner file there, or by the app).
+// Symlinks need privileges on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hold_is_never_looked_up_through_a_symlink() {
     let state = test_state();

@@ -17,9 +17,11 @@ import type { MarkedExtension } from "marked";
  * Only a local file URL is rewritten: no host or `localhost`, an absolute
  * path that does not start with `//` (which a browser reads as another
  * host), holds no character reference (marked leaves `&#x2F;` for the HTML
- * parser to decode, which would make `/&#x2F;host` a `//host`), and is not
- * a Windows drive (`/C:/…` never resolves here; left alone, the link falls
- * back to its label as before). Its percent escapes stay as written and
+ * parser to decode, which would make `/&#x2F;host` a `//host`). A Windows
+ * drive, `file:///C:/Users/me/x.png` (or `c%3A`), is the drive path in the
+ * daemon's own spelling, `C:/Users/me/x.png`: what a Windows host's agent
+ * writes, and on another host a path that is simply not there; a bare
+ * `/C:` names no file and is left alone. Its percent escapes stay as written and
  * are decoded where a local link's are (`parseFileRef`, the embed card), so
  * an escaped `#` (`%23`) stays part of the name. A query is dropped, as
  * `parseFileRef` drops one; a fragment (`#L12`, `#slide=3`) is kept. Every
@@ -44,7 +46,11 @@ export function fileUrlPath(href: string): string | null {
   if (host !== "" && host !== "localhost") return null;
   if (path === undefined || path.startsWith("//")) return null;
   const out = path + (m[3] ?? "");
-  if (/&(?:#|[a-z][a-z0-9]*;)/i.test(out) || /^\/[a-z](?::|%3a)/i.test(out)) return null;
+  if (/&(?:#|[a-z][a-z0-9]*;)/i.test(out)) return null;
+  if (/^\/[a-z](?::|%3a)/i.test(out)) {
+    const drive = /^\/([a-z])(?::|%3a)(?=\/)/i.exec(out);
+    return drive === null ? null : `${drive[1].toUpperCase()}:${out.slice(drive[0].length)}`;
+  }
   return out;
 }
 

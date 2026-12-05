@@ -668,6 +668,8 @@ async fn claude_exit_plan_mode_approval_roundtrip() {
 /// hook, and `SessionStart` as the command hook `agents::write_settings`
 /// generates (Claude Code runs no http SessionStart hook, Pass 69), whose
 /// curl reads its key from a header file.
+// Its SessionStart hook is an sh script, as the daemon writes it on Unix.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn claude_hooks_fire_alongside_stream_json() {

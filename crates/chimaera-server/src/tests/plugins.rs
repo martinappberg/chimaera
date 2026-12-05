@@ -8,6 +8,7 @@
 use super::support::*;
 use crate::{lock, AppState};
 
+#[cfg(unix)]
 /// Exercise the route's exact shell program in a real PTY. A fast success
 /// or failure must still be readable by a client attaching after completion.
 #[tokio::test]
@@ -134,6 +135,8 @@ async fn agent_plugin_install_keeps_success_and_failure_until_acknowledged() {
     }
 }
 
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 /// `update: true` runs the agent's own update in the same visible terminal:
 /// the marketplace refreshed first (claude `update`, codex `upgrade`), then
 /// claude's `plugin update` / codex's `plugin add` again; the completion
@@ -212,6 +215,8 @@ async fn agent_plugin_update_runs_the_agents_own_update() {
 
 /// Positional only, like the install: the update's refresh failing is said
 /// and the update still runs, with the scope claude reported.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[test]
 fn agent_plugin_update_script_continues_past_a_failed_refresh() {
     use std::os::unix::fs::PermissionsExt;
@@ -262,6 +267,8 @@ fn agent_plugin_update_script_continues_past_a_failed_refresh() {
     assert!(!root.join("injected").exists());
 }
 
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[test]
 fn agent_plugin_install_treats_names_as_data() {
     let root = test_dir("plugin-install-quoting");
@@ -295,6 +302,7 @@ fn agent_plugin_install_treats_names_as_data() {
     assert!(!root.join("injected-too").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn agent_plugin_install_explains_claude_git_without_blocking_cached_installs() {
     use std::os::unix::fs::PermissionsExt;
@@ -354,6 +362,7 @@ fn agent_plugin_install_explains_claude_git_without_blocking_cached_installs() {
     }
 }
 
+#[cfg(unix)]
 /// The Git binary path setting's git reaches the agent's plugin manager
 /// ahead of an old system git — seen on a login node
 /// whose /usr/bin/git is 1.8.3 while the setting pointed at a module's 2.45.
@@ -412,6 +421,7 @@ fn agent_plugin_install_puts_the_resolved_git_first_on_path() {
     assert!(!screen.contains("--shallow-submodules."), "{screen}");
 }
 
+#[cfg(unix)]
 /// A CLI (or a manifest name echoed by the installer) can set any terminal
 /// title. It must not retire the completion watcher before the install ends.
 #[tokio::test]
@@ -895,6 +905,7 @@ async fn worker_settings_pre_allow_only_active_plugin_tools() {
 /// probe (and counts it), `marketplace` and `install`/`add`/`update` are
 /// recorded; an install waits for `release-<agent>` and exits with its
 /// contents. It refuses to run without the host Environment prelude.
+#[cfg(unix)]
 fn background_stub(root: &std::path::Path, name: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = root.join(name);
@@ -924,6 +935,7 @@ esac
     bin
 }
 
+#[cfg(unix)]
 async fn background_state(label: &str) -> (Arc<AppState>, String, PathBuf) {
     let state = test_state();
     install_first_party(&state, "mycelium").await;
@@ -940,6 +952,7 @@ async fn background_state(label: &str) -> (Arc<AppState>, String, PathBuf) {
     (state, ws, root)
 }
 
+#[cfg(unix)]
 async fn post_background(
     state: &Arc<AppState>,
     ws: &str,
@@ -961,6 +974,7 @@ async fn post_background(
 }
 
 /// The report's job for `agent` once `done` says so.
+#[cfg(unix)]
 async fn job_when(
     state: &Arc<AppState>,
     agent: &str,
@@ -986,6 +1000,8 @@ async fn job_when(
 /// the report while it runs and after, a second identical click joins, a
 /// different one is refused, completion clears the probe cache and advances
 /// the epoch, and an acknowledgement takes it out of the report.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_install_runs_without_a_terminal() {
     use crate::agents::AgentKind;
@@ -1095,6 +1111,8 @@ async fn agent_plugin_background_install_runs_without_a_terminal() {
 
 /// A failure keeps the script's own words and the CLI's output (controls
 /// stripped) on the job; an update runs the update arguments.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_failure_carries_its_output() {
     use crate::agents::AgentKind;
@@ -1130,6 +1148,8 @@ async fn agent_plugin_background_failure_carries_its_output() {
 
 /// Different agents run at once; a cancel stops only its own job and its
 /// whole process group; the deadline stops a hung one and says so.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_cancel_and_deadline_stop_the_group() {
     use crate::agents::AgentKind;
@@ -1200,6 +1220,8 @@ async fn agent_plugin_background_cancel_and_deadline_stop_the_group() {
 
 /// The terminal path's validation, plus a held plugin's manifest is never
 /// acted on.
+// The install script is bash; agent-plugin installs are not offered on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn agent_plugin_background_refusals() {
     use crate::agents::AgentKind;

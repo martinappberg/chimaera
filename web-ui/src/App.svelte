@@ -210,7 +210,8 @@
   import { setChatLinkContext } from "./lib/chat/linkContext";
   import type { UrlTarget } from "./lib/terminal/urlLinks";
   import { setUrlPaneOpener, urlMenuEntries } from "./lib/shared/urlOpen";
-  import { basename, fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { basename, relativeTo } from "./lib/shared/paths";
   import {
     CLOSE_SAVE_DEADLINE_MS,
     dirtyFiles,
@@ -305,7 +306,9 @@
     fontChord,
     isMac,
     isReloadWindowKey,
+    isWindows,
     matchChord,
+    menuChord,
     REFERENCE_CHORD,
   } from "./lib/shared/keys";
   import {
@@ -924,7 +927,7 @@
               ? $gitStatus
               : ($gitRepoStatuses.get(repo.path) ?? null);
           if (status !== null && status.repo) {
-            const name = repo.path.split("/").filter(Boolean).pop() ?? repo.path;
+            const name = basename(repo.path) || repo.path;
             return { status, label: repo.kind === "root" ? null : name, path: repo.path };
           }
         }
@@ -1547,31 +1550,7 @@
       );
       // Build-skew + app-update signals for the update toast.
       unlistenAppUpdate = conn.listenAppUpdate();
-      unlistenMenu = asyncDisposer(
-        onMenu((action) => {
-          // Workbench commands wait while a modal asks something.
-          if (modalOpen() && action !== "check-updates") return;
-          switch (action) {
-            case "close-view":
-              if (homeSettingsOpen) homeSettingsOpen = false;
-              else if (activeWsId === null) closeThisWindow();
-              else if (layoutReady) closeView(layout.focusedPaneId);
-              break;
-            case "new-terminal":
-              newShell();
-              break;
-            case "new-agent":
-              launcher.newAgentPrimary();
-              break;
-            case "settings":
-              openSettingsSurface();
-              break;
-            case "check-updates":
-              void checkForUpdates(true);
-              break;
-          }
-        }),
-      );
+      unlistenMenu = asyncDisposer(onMenu(runMenuAction));
       // The local daemon was replaced (self-update): re-home or reload.
       unlistenDaemonMoved = conn.listenLocalDaemonUpdated();
       // This remote window's tunnel dropped or came back.
@@ -2610,8 +2589,33 @@
    * platform (tmux Ctrl+B, EOF Ctrl+D, zsh/vim Ctrl+O all reach the PTY
    * untouched). Only the reference chord, Mod+1–9, and the font chords are
    * spec-pinned. Cmd+W/Cmd+T never reach a browser page (the native app
-   * menu carries them instead).
+   * menu carries them instead; on Windows the page runs them, `menuChord`).
    */
+  /** A native menu item, clicked or (Windows) pressed as its chord. */
+  function runMenuAction(action: string): void {
+    // Workbench commands wait while a modal asks something.
+    if (modalOpen() && action !== "check-updates") return;
+    switch (action) {
+      case "close-view":
+        if (homeSettingsOpen) homeSettingsOpen = false;
+        else if (activeWsId === null) closeThisWindow();
+        else if (layoutReady) closeView(layout.focusedPaneId);
+        break;
+      case "new-terminal":
+        newShell();
+        break;
+      case "new-agent":
+        launcher.newAgentPrimary();
+        break;
+      case "settings":
+        openSettingsSurface();
+        break;
+      case "check-updates":
+        void checkForUpdates(true);
+        break;
+    }
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     // A settings row is recording a chord — the press is the recorder's.
     if (isCapturing()) return;
@@ -2682,6 +2686,18 @@
       return;
     }
     if (pickerOpen) return;
+    // The menu's accelerators on Windows, where WebView2 keeps them from the
+    // menu. A page action on the same chord wins (it is the user's binding);
+    // a focused terminal keeps Ctrl+W/Ctrl+T (menuChord).
+    if (hit === null && isNativeShell() && isWindows) {
+      const target = e.target;
+      const menu = menuChord(e, target instanceof HTMLElement && target.classList.contains("xterm-helper-textarea"));
+      if (menu !== null) {
+        intercept();
+        runMenuAction(menu);
+        return;
+      }
+    }
     if (homeSettingsOpen && e.key === "Escape" && !escapeBelongsElsewhere(e.target)) {
       intercept();
       homeSettingsOpen = false;
@@ -3405,10 +3421,11 @@
     if (openRequest === null || !layoutReady || workspace === null) return;
     const path = openRequest;
     openRequest = null;
-    const root = workspace.root.replace(/\/+$/, "");
     // Inside this workspace only (the shell copies peeks into the folder it
-    // opened this window on); a `..` segment can't climb back out.
-    if (!path.startsWith(`${root}/`) || path.split("/").includes("..")) return;
+    // opened this window on); a `..` segment (either separator, for a Windows
+    // daemon) can't climb back out.
+    const rel = relativeTo(path, workspace.root);
+    if (rel === null || rel === "." || rel.split(/[\\/]/).includes("..")) return;
     void fsProbe(path).then((found) => {
       if (found === "ok") untrack(() => openFilePath(path));
     });

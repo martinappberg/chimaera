@@ -81,6 +81,7 @@ const DETAILS_TIMEOUT: Duration = Duration::from_secs(45);
 /// as positional arguments, never as shell source. Each marker starts its
 /// own line (the leading newline) and carries the probe's random nonce, so
 /// no text a plugin ships can open, close or re-attribute a section.
+#[cfg(unix)]
 const DETAILS_SCRIPT: &str = r#"nonce=$1 bin=$2
 shift 2
 i=0
@@ -262,7 +263,7 @@ impl ProbeState {
     }
 
     /// Tests: every cached answer is `by` older (past [`CACHE_TTL`]: stale).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn age_for_tests(&self, by: Duration) {
         for entry in crate::lock(&self.cache).values_mut() {
             entry.at = entry.at.checked_sub(by).unwrap_or(entry.at);
@@ -270,13 +271,13 @@ impl ProbeState {
     }
 
     /// Tests: probes running now.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn flights_for_tests(&self) -> usize {
         crate::lock(&self.flights).len()
     }
 
     /// Tests: take every gate slot (a probe queued behind it waits).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn hold_gate_for_tests(&self) -> tokio::sync::SemaphorePermit<'_> {
         self.gate.0.acquire_many(GATE_WIDE).await.unwrap()
     }
@@ -468,19 +469,40 @@ async fn run_bounded(mut cmd: tokio::process::Command, name: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Kills a batch's whole process group when dropped: the shell AND the
-/// call it has in flight, which `kill_on_drop` (the shell alone) misses — a
-/// `claude` hung on a stalled NFS read would outlive the probe on a shared
-/// login node. Dropped before the shell is reaped, so the group id can't
-/// have been reused.
-struct GroupKill(Option<nix::unistd::Pid>);
+/// Kills a batch's whole process group (Windows: its Job Object) when
+/// dropped: the shell AND the call it has in flight, which `kill_on_drop`
+/// (the shell alone) misses — a `claude` hung on a stalled NFS read would
+/// outlive the probe on a shared login node. Dropped before the shell is
+/// reaped, so the group id can't have been reused.
+pub(crate) struct GroupKill(Option<chimaera_core::proc::ProcessTree>);
+
+impl GroupKill {
+    /// The tree of `child`, spawned from a command given [`own_tree`].
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| chimaera_core::proc::ProcessTree::adopt(pid).ok()),
+        )
+    }
+}
 
 impl Drop for GroupKill {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        if let Some(tree) = &self.0 {
+            tree.kill();
         }
     }
+}
+
+/// Make `cmd`'s child lead its own kill tree: a process group on Unix, the
+/// creation flags a Job Object needs on Windows ([`GroupKill::of`]).
+pub(crate) fn own_tree(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    cmd
 }
 
 /// Run a batch under one overall deadline and return the stdout that
@@ -492,14 +514,16 @@ impl Drop for GroupKill {
 /// login shell (`login_shell`: the probe environment couldn't be captured),
 /// since an rc tool killed mid-work leaves its lock for every later shell
 /// start to wait out (`launcher::end_shell_group`).
+#[cfg(unix)]
 async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shell: bool) -> String {
     // Each call's failure is in its end marker's status; nothing reads stderr.
     cmd.stderr(Stdio::null());
     // Its own group: the login shell execs into the batch shell, whose
     // children are the calls (see `GroupKill`).
-    cmd.process_group(0);
+    own_tree(&mut cmd);
+    // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
+    #[cfg(unix)]
     if login_shell {
-        // A detached daemon's ignored SIGHUP would make the hang-up a no-op.
         crate::launcher::default_signals(&mut cmd);
     }
     let mut child = match cmd.spawn() {
@@ -510,13 +534,20 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
         }
     };
     // Declared after `child`, so on an abandoned probe they drop first; only
-    // one of them holds the group.
-    let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
+    // one of them holds the group. Windows starts no login shell
+    // (`probe_env`), so a batch there is always killed outright.
+    #[cfg(unix)]
     let (kill, shell) = if login_shell {
+        let pid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
         (GroupKill(None), crate::launcher::ShellProbeGroup(pid))
     } else {
-        (GroupKill(pid), crate::launcher::ShellProbeGroup(None))
+        (
+            GroupKill::of(&child),
+            crate::launcher::ShellProbeGroup(None),
+        )
     };
+    #[cfg(not(unix))]
+    let kill = GroupKill::of(&child);
     let Some(mut stdout) = child.stdout.take() else {
         return String::new();
     };
@@ -525,11 +556,19 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
     let mut chunk = vec![0u8; 64 * 1024];
     // `read` is cancel-safe: the deadline never loses bytes already read.
     let mut ended = read_until(&mut stdout, &mut out, &mut chunk, deadline).await;
+    #[cfg(unix)]
     let child = if login_shell {
         // Reaped by its own task after the grace; no caller waits on it.
         crate::launcher::end_shell_group(shell, child);
         None
     } else {
+        drop(kill);
+        let _ = child.start_kill();
+        Some(child)
+    };
+    #[cfg(not(unix))]
+    let child = {
+        let _ = login_shell;
         drop(kill);
         let _ = child.start_kill();
         Some(child)
@@ -555,9 +594,11 @@ async fn run_until(mut cmd: tokio::process::Command, limit: Duration, login_shel
 }
 
 /// How long a stopped batch's pipe is drained.
+#[cfg(unix)]
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Read into `out` until EOF (true), the cap, an error or `until` (false).
+#[cfg(unix)]
 async fn read_until(
     stdout: &mut tokio::process::ChildStdout,
     out: &mut Vec<u8>,
@@ -600,13 +641,11 @@ impl CodexRpc {
 
     async fn start(mut cmd: tokio::process::Command) -> Result<Self, String> {
         let started = Instant::now();
-        cmd.stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
+        own_tree(cmd.stdin(Stdio::piped()).stderr(Stdio::null()));
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not start codex app-server: {e}"))?;
-        let group = GroupKill(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+        let group = GroupKill::of(&child);
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let mut rpc = CodexRpc {
@@ -782,6 +821,7 @@ fn parse_claude_details(text: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
 /// sections that carry this probe's nonce on both markers and ended with
 /// status 0 count; anything else (the login profile's chatter, a forged
 /// marker, a section cut off by the deadline) is None or plain text.
+#[cfg(any(unix, test))]
 fn split_details(out: &str, nonce: &str, count: usize) -> Vec<Option<String>> {
     let start = format!("\u{1e}{nonce} start ");
     let end = format!("\u{1e}{nonce} end ");
@@ -824,31 +864,52 @@ async fn claude_details(
     if ids.is_empty() {
         return Vec::new();
     }
-    let per = ids.len().div_ceil(batches.max(1));
-    let asks = ids.chunks(per).map(|chunk| async move {
-        let nonce = chimaera_core::generate_token();
-        let mut argv = vec![
-            "/bin/bash".to_string(),
-            "-c".to_string(),
-            DETAILS_SCRIPT.to_string(),
-            "chimaera-probe".to_string(),
-            nonce.clone(),
-            bin.to_string_lossy().into_owned(),
-        ];
-        argv.extend(chunk.iter().map(|id| id.to_string()));
-        let out = run_until(
-            launch.command(argv, Some(root)),
-            DETAILS_TIMEOUT,
-            launch.via_login_shell(),
-        )
-        .await;
-        split_details(&out, &nonce, chunk.len())
-    });
-    futures::future::join_all(asks)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    #[cfg(windows)]
+    {
+        // No POSIX shell to batch them in: one call after another, under
+        // the same overall deadline.
+        let _ = batches;
+        let deadline = Instant::now() + DETAILS_TIMEOUT;
+        let mut sections = Vec::with_capacity(ids.len());
+        for id in ids {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let cmd = launch.cli(bin, &["plugin", "details", id], Some(root));
+            let text = tokio::time::timeout(left, run_bounded(cmd, "claude plugin details"))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            sections.push(text);
+        }
+        sections
+    }
+    #[cfg(unix)]
+    {
+        let per = ids.len().div_ceil(batches.max(1));
+        let asks = ids.chunks(per).map(|chunk| async move {
+            let nonce = chimaera_core::generate_token();
+            let mut argv = vec![
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                DETAILS_SCRIPT.to_string(),
+                "chimaera-probe".to_string(),
+                nonce.clone(),
+                bin.to_string_lossy().into_owned(),
+            ];
+            argv.extend(chunk.iter().map(|id| id.to_string()));
+            let out = run_until(
+                launch.command(argv, Some(root)),
+                DETAILS_TIMEOUT,
+                launch.via_login_shell(),
+            )
+            .await;
+            split_details(&out, &nonce, chunk.len())
+        });
+        futures::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 }
 
 /// `claude plugin details` totals (skills, hooks, always-on tokens).
@@ -1898,7 +1959,7 @@ pub(crate) async fn skills(
     };
     let (claude, codex, agy, grok) = (answer(0), answer(1), answer(2), answer(3));
     let codex_pending = views[1].value(0).is_none();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = chimaera_core::paths::home_dir();
     // (full id, the folder claude loads it from) of each enabled plugin.
     let plugin_dirs: Vec<(String, PathBuf)> = claude
         .get("plugins")
@@ -2018,8 +2079,8 @@ pub(crate) async fn skills(
                 "source": if row.source.is_empty() { "system" } else { row.source },
                 "plugin": row.plugin,
                 "paths": {
-                    "claude": row.claude.as_ref().and_then(|c| c.2.clone()),
-                    "codex": row.codex.as_ref().and_then(|c| c.2.clone()),
+                    "claude": row.claude.as_ref().and_then(|c| c.2.as_deref()).map(chimaera_core::paths::wire_path),
+                    "codex": row.codex.as_ref().and_then(|c| c.2.as_deref()).map(chimaera_core::paths::wire_path),
                 },
                 "agents": {
                     "claude": side(&row.claude, '/', claude_available, "claude"),
@@ -2403,6 +2464,7 @@ mod tests {
         assert_eq!(split_details(&crossed, n, 2), vec![None, None]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_batch_past_its_deadline_keeps_the_finished_sections() {
         use std::os::unix::fs::PermissionsExt;
@@ -2476,6 +2538,8 @@ mod tests {
 
     /// A batch under a login shell that runs out of time is hung up on (its
     /// HUP trap runs), never killed first; what it wrote still comes back.
+    // A bash batch hung up on: Unix's login-shell path.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_login_shell_batch_past_its_deadline_is_hung_up_on() {
         let dir = std::env::temp_dir().join(format!(
