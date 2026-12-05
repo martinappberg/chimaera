@@ -3,6 +3,10 @@
  * conversations, how many rows the collapsed section fits, expand/collapse,
  * archive (one, or all with a ~6 s Undo), and reopening a row.
  *
+ * Ended THREADS are not rows of the list (`threads.ts`): a running agent's
+ * show under it in the rail, and an ended conversation's stay with its row
+ * (`under`), archived with it and back under it when it is reopened.
+ *
  * App constructs one `RecentsRail` and calls `trackFit()` and
  * `trackWorkspace()` where those effects used to be declared (the fit
  * observer early, the workspace-switch refetch later), so the window's effect
@@ -14,10 +18,13 @@ import { tick } from "svelte";
 import { archiveRecents, unarchiveRecents } from "./history";
 import { listRecents, type RecentConvo } from "./launcher";
 import { displayName, worktreeInUse, type AgentSpawn, type Session } from "./sessions";
+import { splitRecents } from "./threads";
 
 export interface RecentsDeps {
   activeWsId: () => string | null;
   sessions: () => Session[];
+  /** The active workspace's agent rows (the rail's roster). */
+  agents: () => Session[];
   /** Start an agent (App's spawn path). */
   startAgent: (spawn: AgentSpawn) => void;
   /** An archived row's managed worktree is no longer in use. */
@@ -72,6 +79,20 @@ export class RecentsRail {
     );
     return this.recents.filter((r) => r.title === "" || !liveTitles.has(r.title));
   });
+
+  /** `visible`, split into the list's own rows and the ended threads kept
+   *  with them. */
+  readonly #rows = $derived.by(() => splitRecents(this.visible, this.#deps.agents()));
+
+  /** The rows of the Recents list. */
+  get top(): RecentConvo[] {
+    return this.#rows.top;
+  }
+
+  /** The ended threads kept with row `r`. */
+  under(r: RecentConvo): RecentConvo[] {
+    return this.#rows.under.get(r.key) ?? [];
+  }
 
   /** Monotone fetch counter: a slow early /recents response must not
    *  clobber a newer one. */
@@ -166,12 +187,16 @@ export class RecentsRail {
   async archive(r: RecentConvo): Promise<void> {
     const ws = this.#deps.activeWsId();
     if (ws === null) return;
-    this.recents = this.recents.filter((x) => x.key !== r.key);
+    // Its ended threads go with it: left behind, they would turn up in the
+    // list as conversations of their own.
+    const rows = [r, ...this.under(r)];
+    const gone = new Set(rows.map((x) => x.key));
+    this.recents = this.recents.filter((x) => !gone.has(x.key));
     if (r.worktree !== null && !worktreeInUse(this.#deps.sessions(), r.worktree)) {
       this.#deps.offerWorktreeRemoval(ws, r.worktree, null);
     }
     try {
-      await archiveRecents(ws, [archiveEntry(r)]);
+      await archiveRecents(ws, rows.map(archiveEntry));
     } catch {
       this.refresh();
     }
@@ -179,7 +204,9 @@ export class RecentsRail {
 
   async archiveAll(): Promise<void> {
     const ws = this.#deps.activeWsId();
-    const rows = this.visible;
+    // The list, with the threads kept under its rows; a running agent's
+    // ended threads are not this section's.
+    const rows = this.top.flatMap((r) => [r, ...this.under(r)]);
     if (ws === null || rows.length === 0) return;
     const gone = new Set(rows.map((r) => r.key));
     this.recents = this.recents.filter((x) => !gone.has(x.key));
@@ -214,22 +241,27 @@ export class RecentsRail {
    *  handle, else an honest fresh start (the tooltip says why). The row's
    *  title rides along so the restored conversation keeps its name instead of
    *  showing a bare "claude" until a new turn regenerates one. */
-  open = (r: RecentConvo): void => {
+  open = (r: RecentConvo, parent?: string): void => {
     const titleHint = r.title !== "" ? r.title : undefined;
     // Reopening is independent of the preference for NEW conversations.
     // Legacy/scanned CLI histories predate an explicit chat choice.
     // Preserve their terminal surface instead of migrating them on an update.
     const ui = r.ui ?? "term";
+    // An ended thread reopened from under its running parent names it, so a
+    // row with no handle (a fresh start) still lands there.
+    const under = parent !== undefined ? { parent } : {};
     this.#deps.startAgent(
       r.resume !== null
-        ? { agent: r.kind, resume: r.resume, titleHint, ui }
-        : { agent: r.kind, titleHint, ui },
+        ? { agent: r.kind, resume: r.resume, titleHint, ui, ...under }
+        : { agent: r.kind, titleHint, ui, ...under },
     );
   };
 
   tooltip(r: RecentConvo): string {
+    const kept = this.under(r).length;
+    const threads = kept === 0 ? "" : ` · with ${kept} thread${kept === 1 ? "" : "s"}`;
     return r.resume !== null
-      ? `resume “${r.title}”`
+      ? `resume “${r.title}”${threads}`
       : `no saved conversation handle was recorded — starts a fresh ${r.kind} session`;
   }
 

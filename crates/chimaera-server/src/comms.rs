@@ -2433,6 +2433,53 @@ pub(crate) fn instructions(sid: &str, mastermind_here: bool, is_mastermind: bool
     )
 }
 
+/// The running session a thread was started from, as agents are told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThreadOf {
+    pub(crate) sid: String,
+    pub(crate) name: String,
+}
+
+/// The live session `sid` is a thread of (`agent_state::Lineage`): the agent
+/// in its workspace whose conversation its `parent` names. `None` for a
+/// conversation of its own, and for a thread whose parent has ended.
+pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
+    let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
+    // Lock order as `sessions_json`: session_workspaces, then agents.
+    let parent_sid = {
+        let workspaces = crate::lock(&state.session_workspaces);
+        let agents = crate::lock(&state.agents);
+        let parent = agents.get(sid)?.lineage.parent.clone()?;
+        agents
+            .iter()
+            .find(|(id, record)| {
+                id.as_str() != sid
+                    && workspaces.get(*id) == Some(&ws)
+                    && record.lineage.origin_of(id) == parent
+            })
+            .map(|(id, _)| id.clone())?
+    };
+    let name = crate::session_view::display_name_now(state, &parent_sid)
+        .unwrap_or_else(|| parent_sid.clone());
+    Some(ThreadOf {
+        sid: parent_sid,
+        name,
+    })
+}
+
+/// What a thread is told about where it came from, after the paragraph
+/// above. It starts with none of its parent's conversation (the maintainer's
+/// call, 2026-12-04: no summary is copied in, so starting a thread costs the
+/// parent nothing); `read_agent` is how it looks when it needs to.
+pub(crate) fn thread_instructions(parent: &ThreadOf) -> String {
+    format!(
+        " You are a thread of {} (\"{}\"): a side conversation the user started from \
+         it. You have none of its context; read_agent shows it when you need some.",
+        parent.sid,
+        safe_name(&parent.name),
+    )
+}
+
 /// `workspace_agents {include_exited?}`.
 pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Value) -> Value {
     if !enabled(state) {
@@ -2462,8 +2509,19 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         .filter(|r| r.sid != me.sid && (r.alive || include_exited))
         .collect();
     let surface = |r: &Reader| if r.chat { "chat" } else { "terminal" };
+    // Threads, from the same rows: which live session each row's `parent`
+    // names (by origin), so the listing says who is a side conversation of
+    // whom.
+    let by_origin: HashMap<&str, &str> = rows
+        .iter()
+        .filter_map(|(id, row)| Some((row["origin"].as_str()?, id.as_str())))
+        .collect();
+    let parent_of = |sid: &str| -> Option<&str> {
+        let parent = rows.get(sid)?["parent"].as_str()?;
+        by_origin.get(parent).copied().filter(|p| *p != sid)
+    };
     let mut out = format!(
-        "You are {} (\"{}\", {} {}{}).\n",
+        "You are {} (\"{}\", {} {}{}{}).\n",
         me.sid,
         safe_name(&me.name),
         me.agent,
@@ -2472,6 +2530,10 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
             ", the workspace Mastermind"
         } else {
             ""
+        },
+        match parent_of(&me.sid) {
+            Some(parent) => format!(", a thread of {parent}"),
+            None => String::new(),
         }
     );
     if others.is_empty() {
@@ -2494,6 +2556,11 @@ pub(crate) async fn workspace_agents(state: &Arc<AppState>, sid: &str, args: &Va
         );
         if r.mastermind {
             line.push_str(" · the workspace Mastermind");
+        }
+        match parent_of(&r.sid) {
+            Some(parent) if parent == me.sid => line.push_str(" · your thread"),
+            Some(parent) => line.push_str(&format!(" · a thread of {parent}")),
+            None => {}
         }
         let doing = if !r.alive {
             "exited".to_string()

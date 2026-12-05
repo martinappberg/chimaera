@@ -222,6 +222,76 @@ impl AgentUsage {
     }
 }
 
+/// Where a conversation sits among threads. A thread is an ordinary agent
+/// session started from another one (the rail's "New thread", a fork); the
+/// rail nests it under that session. One level only: a thread's own threads
+/// become its siblings (`Lineage::under`).
+///
+/// Both ids are ORIGINS, never live session ids: reopening a conversation
+/// from Recents mints a new session id, and a link by session id would lose
+/// every thread of a parent that was closed and reopened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lineage {
+    /// The session id this conversation first ran under. `None` = the id of
+    /// the session carrying the record (it has never been reopened).
+    pub(crate) origin: Option<String>,
+    /// The `origin` of the conversation this one is a thread of.
+    pub(crate) parent: Option<String>,
+}
+
+impl Lineage {
+    /// The lineage of a new thread under the session `parent_id`, whose own
+    /// lineage is `parent`: the parent's origin, or the parent's parent when
+    /// it is a thread itself.
+    pub(crate) fn under(parent_id: &str, parent: &Lineage) -> Lineage {
+        Lineage {
+            origin: None,
+            parent: Some(
+                parent
+                    .parent
+                    .clone()
+                    .unwrap_or_else(|| parent.origin_of(parent_id).to_string()),
+            ),
+        }
+    }
+
+    /// This conversation's origin, for the session `id` carrying it.
+    pub(crate) fn origin_of<'a>(&'a self, id: &'a str) -> &'a str {
+        self.origin.as_deref().unwrap_or(id)
+    }
+
+    /// The store shape (the ledger and Recents): only what is set.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "origin": self.origin, "parent": self.parent })
+    }
+
+    /// Tolerant read of [`Self::to_json`]: an older file has neither field.
+    pub(crate) fn from_json(value: Option<&serde_json::Value>) -> Lineage {
+        let text = |key: &str| {
+            value
+                .and_then(|v| v.get(key))
+                .and_then(|v| v.as_str())
+                .filter(|s| is_lineage_id(s))
+                .map(str::to_string)
+        };
+        Lineage {
+            origin: text("origin"),
+            parent: text("parent"),
+        }
+    }
+}
+
+/// A lineage id is a session id: short, printable, no separators. Checked
+/// where one is read from a file or a request, since it is echoed onto the
+/// wire and into agents' instructions.
+pub(crate) fn is_lineage_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Server-side wrapper state for one agent session.
 #[derive(Clone, Debug)]
 pub(crate) struct AgentRecord {
@@ -248,6 +318,9 @@ pub(crate) struct AgentRecord {
     /// continues the same thread id; Recents needs the ancestor to recognize
     /// the live continuation.
     pub(crate) resumed_from: Option<String>,
+    /// Where this conversation sits among threads (see [`Lineage`]). Kept by
+    /// the ledger across a restart and by Recents across a close.
+    pub(crate) lineage: Lineage,
     /// The conversation id the agent itself reports for this session, where
     /// it reports one apart from a transcript path: an Antigravity terminal's
     /// statusLine input (`conversation_id`, empty until the first prompt;
@@ -407,6 +480,7 @@ impl AgentRecord {
             ai_title: None,
             first_prompt: None,
             resumed_from: None,
+            lineage: Lineage::default(),
             native_id: None,
             // Until a spawn judges it: true where every chat shares the store.
             shares_conversations: matches!(kind, AgentKind::Claude | AgentKind::Codex),
@@ -885,6 +959,30 @@ mod tests {
     }
 
     use super::*;
+
+    /// One level: a thread's own thread names the thread's parent, and a
+    /// reopened conversation is known by the id it first ran under.
+    #[test]
+    fn lineage_under_keeps_threads_one_level_deep() {
+        let top = Lineage::default();
+        let thread = Lineage::under("s-top", &top);
+        assert_eq!(thread.parent.as_deref(), Some("s-top"));
+        assert_eq!(thread.origin_of("s-thread"), "s-thread");
+        let sibling = Lineage::under("s-thread", &thread);
+        assert_eq!(sibling.parent.as_deref(), Some("s-top"));
+
+        let reopened = Lineage {
+            origin: Some("s-first".into()),
+            parent: None,
+        };
+        assert_eq!(reopened.origin_of("s-second"), "s-first");
+        assert_eq!(
+            Lineage::under("s-second", &reopened).parent.as_deref(),
+            Some("s-first")
+        );
+        assert_eq!(Lineage::from_json(Some(&thread.to_json())), thread);
+        assert_eq!(Lineage::from_json(None), Lineage::default());
+    }
     use serde_json::json;
 
     #[test]

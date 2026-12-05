@@ -228,6 +228,9 @@
         "crates/chimaera-server/src/recents.rs",
         "web-ui/src/lib/workspace/Launcher.svelte",
         "web-ui/src/lib/workspace/launcher.ts",
+        "web-ui/src/lib/workspace/threads.ts",
+        "web-ui/src/lib/workspace/threads.svelte.ts",
+        "crates/chimaera-server/src/agent_state.rs",
         "web-ui/src/lib/shared/SessionGlyph.svelte"
       ],
       "maps": [

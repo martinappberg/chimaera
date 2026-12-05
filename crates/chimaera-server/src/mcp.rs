@@ -436,6 +436,11 @@ pub(crate) async fn mcp(
             mastermind,
             mastermind_here,
             &plugin_guidance,
+            // Only at initialize: the lookup walks the workspace's agents.
+            (comms_on && method == "initialize")
+                .then(|| crate::comms::thread_of(&state, &agent_id))
+                .flatten()
+                .as_ref(),
         )),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
@@ -510,6 +515,7 @@ fn initialize_result(
     mastermind: bool,
     mastermind_here: bool,
     plugin_guidance: &[crate::plugins::lead::Guidance],
+    thread_of: Option<&crate::comms::ThreadOf>,
 ) -> Value {
     // Echo a protocol version we can serve; the shapes we use are stable
     // across all published revisions.
@@ -564,6 +570,9 @@ fn initialize_result(
             mastermind_here || mastermind,
             mastermind,
         ));
+        if let Some(parent) = thread_of {
+            instructions.push_str(&crate::comms::thread_instructions(parent));
+        }
     }
     instructions.push_str(DOCUMENTS_INSTRUCTIONS);
     if mastermind {
@@ -2959,6 +2968,7 @@ async fn spawn_agent(
             mastermind: None,
             fork: None,
             started_by: crate::history::StartedBy::Mastermind,
+            lineage: crate::agent_state::Lineage::default(),
         },
         place.map(|p| p.path),
     )
@@ -3027,6 +3037,7 @@ async fn spawn_terminal(
         prelude: None,
         kind: crate::spawn::SpawnKind::Shell,
         started_by: crate::history::StartedBy::Mastermind,
+        lineage: crate::agent_state::Lineage::default(),
     };
     match crate::spawn::spawn_session(state, spec).await {
         Ok(row) => {
@@ -3493,6 +3504,7 @@ mod tests {
                     false,
                     false,
                     &[],
+                    None,
                 );
                 let instructions = result["instructions"].as_str().unwrap();
                 assert_eq!(instructions.contains(TASK_LIST_FINISH_INSTRUCTIONS), chat);
@@ -3509,6 +3521,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(result["instructions"]
             .as_str()
@@ -3556,6 +3569,7 @@ mod tests {
                     false,
                     false,
                     &deck,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), chat);
@@ -3604,6 +3618,7 @@ mod tests {
                     true,
                     true,
                     plugins,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), true);
@@ -3655,6 +3670,7 @@ mod tests {
                     true,
                     true,
                     plugins,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), true);
@@ -3675,6 +3691,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(!off["instructions"].as_str().unwrap().contains(sentence));
     }
@@ -3696,6 +3713,7 @@ mod tests {
                 false,
                 false,
                 &[],
+                None,
             );
             let text = result["instructions"].as_str().unwrap();
             let plan = task_list_instructions(Some(kind), true);
@@ -3716,6 +3734,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(plain["instructions"]
             .as_str()
@@ -3766,11 +3785,21 @@ mod tests {
                         false,
                         false,
                         plugins,
+                        None,
                     );
                     result["instructions"].as_str().unwrap().to_string()
                 };
                 let none = init(&[]);
                 assert!(none.chars().count() < CLAUDE_WINDOW, "{kind:?} chat={chat}");
+                // A thread's one more sentence, at its longest, still fits.
+                let thread = crate::comms::thread_instructions(&crate::comms::ThreadOf {
+                    sid: "s-0123abcd".into(),
+                    name: "n".repeat(200),
+                });
+                assert!(
+                    none.chars().count() + thread.chars().count() < CLAUDE_WINDOW,
+                    "{kind:?} chat={chat}"
+                );
                 let one = init(&deck);
                 assert!(
                     end_of(&one, INSTRUCTIONS) < CLAUDE_WINDOW,

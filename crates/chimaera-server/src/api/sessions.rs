@@ -85,6 +85,56 @@ pub(crate) struct CreateSession {
     /// `resume` or `cwd`. Old clients never send it.
     #[serde(default)]
     worktree: bool,
+    /// Start this agent as a THREAD of the live agent session with this id
+    /// (same workspace): the rail nests it under that session. Without a
+    /// `cwd`, `worktree` or `resume` of its own it starts in the parent's
+    /// folder, and without a `model`, on the parent's (same agent only).
+    /// Agents only. Old clients never send it.
+    #[serde(default)]
+    parent: Option<String>,
+}
+
+/// What a new thread takes from the session it is started from.
+struct ThreadParent {
+    lineage: crate::agent_state::Lineage,
+    kind: crate::agents::AgentKind,
+    /// Where the parent runs: a chat's recipe folder, else a terminal
+    /// agent's spawn folder.
+    cwd: Option<std::path::PathBuf>,
+    /// A chat parent's current model.
+    model: Option<String>,
+}
+
+/// The live agent session `parent` in `workspace_id`, as a new thread sees
+/// it. `None` when it is not an agent running in that workspace. Each lock
+/// is taken and dropped by itself.
+fn thread_parent(state: &AppState, workspace_id: &str, parent: &str) -> Option<ThreadParent> {
+    let here = crate::lock(&state.session_workspaces)
+        .get(parent)
+        .is_some_and(|ws| ws == workspace_id);
+    if !here {
+        return None;
+    }
+    let (lineage, kind, spawn_cwd) = {
+        let agents = crate::lock(&state.agents);
+        let record = agents.get(parent)?;
+        (
+            crate::agent_state::Lineage::under(parent, &record.lineage),
+            record.kind,
+            record.spawn_cwd.clone(),
+        )
+    };
+    let cwd = crate::lock(&state.chat_recipes)
+        .get(parent)
+        .map(|r| r.workspace_root.clone())
+        .or(spawn_cwd);
+    let model = state.chat.get(parent).and_then(|c| c.model);
+    Some(ThreadParent {
+        lineage,
+        kind,
+        cwd,
+        model,
+    })
 }
 
 /// POST /api/v1/sessions — spawn a shell (kind "shell", the default) or an
@@ -96,7 +146,7 @@ pub(crate) struct CreateSession {
 /// resurrection.
 pub(crate) async fn create_session(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateSession>,
+    Json(mut body): Json<CreateSession>,
 ) -> Response {
     // Touch doubles as the lookup: activity in a workspace is what "recently
     // used" means on the home screen.
@@ -135,6 +185,32 @@ pub(crate) async fn create_session(
         }
     }
 
+    // A thread of a live agent session. Refused when that session is gone:
+    // the rail offers it only on a running row, so this is a row that ended
+    // under the click.
+    let thread = match body.parent.as_deref() {
+        None => None,
+        Some(_) if body.kind != SessionKind::Agent => {
+            return bad_request("parent requires kind \"agent\"".to_string());
+        }
+        Some(parent) => match thread_parent(&state, &workspace.id, parent) {
+            Some(thread) => Some(thread),
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "that agent is no longer running in this workspace"})),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let same_agent = thread.as_ref().is_some_and(|t| {
+        crate::agents::AgentKind::parse(body.agent.as_deref().unwrap_or("claude")) == Some(t.kind)
+    });
+    if body.model.is_none() && body.resume.is_none() && same_agent {
+        body.model = thread.as_ref().and_then(|t| t.model.clone());
+    }
+
     // A requested starting folder must sit inside the workspace or one of
     // its worktrees; resolved (canonical) before either surface spawns.
     let mut start_cwd = match body.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -145,6 +221,18 @@ pub(crate) async fn create_session(
             Err(msg) => return bad_request(msg),
         },
     };
+    // A thread with no folder of its own works where its parent does. A
+    // parent folder that no longer passes (a worktree removed under it)
+    // leaves the thread at the root rather than refusing it.
+    if body.cwd.is_none() && !body.worktree && body.resume.is_none() {
+        if let Some(dir) = thread.as_ref().and_then(|t| t.cwd.as_ref()) {
+            let raw = dir.to_string_lossy().into_owned();
+            start_cwd = crate::git::allowed_session_cwd(&state, &workspace, &raw)
+                .await
+                .ok()
+                .filter(|path| *path != workspace.root);
+        }
+    }
 
     // A new agent in a worktree of its own. Its branch and folder are settled
     // here, before either surface spawns. A terminal waits for the checkout;
@@ -202,6 +290,7 @@ pub(crate) async fn create_session(
         theme_owned,
         start_cwd,
         preset_id,
+        thread.map(|t| t.lineage),
     )
     .await;
     if !response.status().is_success() {
@@ -288,10 +377,28 @@ async fn spawn_requested(
     theme_owned: String,
     start_cwd: Option<std::path::PathBuf>,
     preset_id: Option<String>,
+    thread: Option<crate::agent_state::Lineage>,
 ) -> Response {
     let bad_request =
         |msg: String| (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
     let theme: &str = &theme_owned;
+
+    // A reopened conversation comes back where it was among threads: under
+    // its own origin, so its threads find it again, and under its parent.
+    // A `parent` named by this request wins over the remembered one.
+    let remembered = body
+        .resume
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .and_then(|id| crate::lock(&state.recents).lineage_of(&workspace.id, id))
+        .unwrap_or_default();
+    let lineage = match thread {
+        Some(thread) => crate::agent_state::Lineage {
+            origin: remembered.origin,
+            parent: thread.parent,
+        },
+        None => remembered,
+    };
 
     // Reopening a conversation that ran in a worktree (its Recents row
     // remembers where) resumes it there while that folder still exists and
@@ -337,7 +444,7 @@ async fn spawn_requested(
     };
     if chat_ui {
         return spawn_chat_ui(
-            state, body, workspace, theme, start_cwd, resume_cwd, preset_id,
+            state, body, workspace, theme, start_cwd, resume_cwd, preset_id, lineage,
         )
         .await;
     }
@@ -409,6 +516,7 @@ async fn spawn_requested(
         prelude: body.prelude.filter(|p| !p.trim().is_empty()),
         kind,
         started_by: crate::history::StartedBy::You,
+        lineage,
     };
     match crate::spawn::spawn_session(state, spec).await {
         Ok(session) => Json(session).into_response(),
@@ -429,6 +537,7 @@ async fn spawn_requested(
 /// settings/mcp files, AgentRecord, workspace mapping, watcher), but the
 /// process is a driver owned by the chat manager, not a PTY. The caller has
 /// already validated that this is an agent session with `ui:"chat"`.
+#[allow(clippy::too_many_arguments)] // one per settled spawn input
 async fn spawn_chat_ui(
     state: &Arc<AppState>,
     body: CreateSession,
@@ -437,6 +546,7 @@ async fn spawn_chat_ui(
     start_cwd: Option<std::path::PathBuf>,
     resume_cwd: Option<std::path::PathBuf>,
     preset_id: Option<String>,
+    lineage: crate::agent_state::Lineage,
 ) -> Response {
     let bad_request =
         |msg: String| (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
@@ -508,6 +618,7 @@ async fn spawn_chat_ui(
                 mastermind: None,
                 fork: None,
                 started_by: crate::history::StartedBy::You,
+                lineage,
             },
             start_cwd,
         )
@@ -574,6 +685,7 @@ async fn spawn_chat_ui(
 
     let mut record = crate::agents::AgentRecord::new(key, agent_kind);
     record.resumed_from = body.resume.clone();
+    record.lineage = lineage;
     // A name supplied at creation pins the row (customTitle authority), the
     // same as the TUI path's SpawnOpts.name — otherwise it is silently dropped
     // for chat sessions.

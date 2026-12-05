@@ -46,7 +46,7 @@ REST, split by resource: `workspaces`/`sessions`/`exec`/`shutdown`/`env` + `mod.
 
 ## session_view.rs
 
-The session-row JSON builders, shared by `api/` and `ws.rs` (so `ws` doesn't depend on `api`): `session_json` (the PTY row body), `pty_row` (+ `ui`/`chat_capable`/`view_switchable`), `switching_row` (the mid-switch placeholder), `finish_row` (the `git`/`cwd_current`/`managed_worktree` tail every row gets), `sessions_json` (the whole roster; chat rows come from `chat::chat_session_json`). Its tests write `web-ui/src/lib/net/fixtures/wire/session-rows.json` (see `ws/frames.rs`).
+The session-row JSON builders, shared by `api/` and `ws.rs` (so `ws` doesn't depend on `api`): `session_json` (the PTY row body), `pty_row` (+ `ui`/`chat_capable`/`view_switchable`), `switching_row` (the mid-switch placeholder), `finish_row` (the `git`/`cwd_current`/`managed_worktree` tail every row gets), `origin_json` / `parent_json` (an agent row's place among threads, `agent_state::Lineage`), `sessions_json` (the whole roster; chat rows come from `chat::chat_session_json`). Its tests write `web-ui/src/lib/net/fixtures/wire/session-rows.json` (see `ws/frames.rs`).
 
 ## ws/frames.rs
 
@@ -103,6 +103,8 @@ What the user's rc files export, for agents ([feature](../../docs/features/agent
 ## agent_state.rs
 
 The pure state core: `AgentKind`/`AgentState`/`AgentRecord` + the hook→state / title helpers. A leaf (no transport/fs/`AppState`) — this is what lets `chat.rs` depend on it without the old agents↔chat cycle.
+
+`Lineage` (on every `AgentRecord`) is where a conversation sits among threads: `origin`, the session id it first ran under (`None` = the carrying session's own id), and `parent`, the origin of the conversation it is a thread of. Both are origins, never live session ids: a Recents reopen mints a new session id, and a link by session id would lose every thread of a parent that was closed and reopened. `Lineage::under` is the one-level rule (a thread's thread names the thread's parent). It is set at spawn (`api/sessions.rs`: the create route's `parent`, or the reopened conversation's Recents row through `RecentsStore::lineage_of`; `chat::fork_session`: a fork is a thread of its source), carried across a restart by `LedgerAgent.lineage`, written into the Recents row when the session retires, and read by the row builders (`session_view::origin_json` / `parent_json`) and by `comms::thread_of`. Ids read from a file pass `is_lineage_id`, since they reach agents' instructions.
 
 ## agents.rs
 

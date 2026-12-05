@@ -1256,7 +1256,8 @@ unused week reads 0%); an
   [Composing & sending](#composing--sending)); the terminal view remains where claude's own
   `/login` can be run by hand.
 - **Branch at any message, without stopping the source.** Hover an assistant response and choose its
-  fork action to create a new idle chat immediately after that response. The composer is empty and no
+  fork action to create a new idle chat immediately after that response. The rail shows the branch
+  under its source, as a thread ([agents.md](agents.md#threads--conversations-under-an-agent)). The composer is empty and no
   synthetic prompt or agent turn is sent. Forking from your own message instead branches immediately
   **before** that message and restores its text into the new composer as an unsent draft, ready to
   edit. The picker is a pane-local dialog: Escape anywhere in its pane or a press in the pane outside

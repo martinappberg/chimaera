@@ -29,7 +29,9 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
 - **What & when.** Four tools on the chimaera MCP server for every agent while the feature is
   on: `workspace_agents {include_exited?}` (who is here: id, name, vendor, chat or terminal,
   working / idle / waiting on the user, its now-line, branch and worktree, recent files, whether it
-  is the Mastermind (while one is on), and how a message reaches it), `read_agent {agent, lines?}` (a chat's
+  is the Mastermind (while one is on), whether it is a thread of another session ("your thread",
+  "a thread of s-…"; [agents.md](agents.md#threads--conversations-under-an-agent)), and how a
+  message reaches it), `read_agent {agent, lines?}` (a chat's
   transcript tail, a terminal's screen, an ended session's record — costs the other agent
   nothing), `message_agent {to, text, reply_to?, expect_reply?}` (`to` = an id, a unique name,
   `"mastermind"` where the workspace has an enabled, bound Mastermind, or `"everyone"`),

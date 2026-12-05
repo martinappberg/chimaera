@@ -1168,6 +1168,9 @@ pub(crate) fn chat_session_json(
         "remote_control_url": info.remote_control_url,
         "mastermind": if mastermind { json!(true) } else { serde_json::Value::Null },
     });
+    // Past the literal: one more key in it overruns `json!`'s recursion limit.
+    row["origin"] = crate::session_view::origin_json(&info.id, agent);
+    row["parent"] = crate::session_view::parent_json(agent);
     // And the task list at a glance and the agent's open items, for the
     // dashboard's Running and Open rows. Null (like `goal`) when there is no
     // plan, no item, or the process is gone. Set after the literal, which is
@@ -3361,6 +3364,9 @@ pub(crate) async fn fork_session(
             mastermind: None,
             fork: Some(bootstrap),
             started_by: crate::history::StartedBy::Session(id.clone()),
+            // A fork is a thread of its source (of the source's parent when
+            // the source is a thread itself).
+            lineage: crate::agent_state::Lineage::under(&id, &source_record.lineage),
         },
     )
     .await
@@ -3505,6 +3511,8 @@ pub(crate) struct FreshChat {
     pub(crate) fork: Option<ForkBootstrap>,
     /// Who started it, for the session's history record.
     pub(crate) started_by: crate::history::StartedBy,
+    /// Where it sits among threads (default: a conversation of its own).
+    pub(crate) lineage: crate::agent_state::Lineage,
 }
 
 pub(crate) struct ForkBootstrap {
@@ -3618,6 +3626,7 @@ pub(crate) async fn spawn_fresh_chat_at(
     };
 
     let mut record = crate::agents::AgentRecord::new(key, spec.kind);
+    record.lineage = spec.lineage.clone();
     // Started while the CLI says signed out (codex's app-server starts anyway
     // and 401s at the first turn): the sign-in that lands later relaunches it.
     record.signed_out_at_start = crate::agent_auth::cached_verdict(state, spec.kind) == Some(false);
@@ -4320,6 +4329,7 @@ pub(crate) async fn resurrect_chat(
     // chat is dropped from the following snapshot and lost on the NEXT restart.
     let mut record = crate::agents::AgentRecord::new(key, agent.kind);
     record.resumed_from = resume.clone();
+    record.lineage = agent.lineage.clone();
     record.transcript_path = found_transcript;
     record.custom_title = entry.pinned_name.clone();
     if record.custom_title.is_none() && agent.title != agent.kind.as_str() {

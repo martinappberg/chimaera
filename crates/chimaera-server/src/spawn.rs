@@ -57,6 +57,9 @@ pub(crate) struct SpawnSpec {
     /// Who started it, for an agent session's history record (shells keep
     /// none).
     pub(crate) started_by: crate::history::StartedBy,
+    /// Where an agent session sits among threads (default: a conversation of
+    /// its own). Ignored for shells.
+    pub(crate) lineage: crate::agent_state::Lineage,
 }
 
 /// Why a spawn could not happen.
@@ -313,6 +316,7 @@ pub(crate) async fn spawn_session(
             // keeps it); remember the ancestor so recents can hide (and later
             // supersede) the old conversation either way.
             record.resumed_from = resume.clone();
+            record.lineage = spec.lineage.clone();
             record.shares_conversations = shares_conversations;
             // A carried-over title slots in as the provisional first-prompt
             // name: it loses to any real title the agent produces, exactly

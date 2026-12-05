@@ -203,6 +203,19 @@ export interface Session {
    */
   git?: SessionGit | null;
   /**
+   * The id this agent's conversation first ran under. A Recents reopen
+   * mints a new session id and keeps this, so it is what a thread's
+   * `parent` names. The session's own id until then; null for shells and
+   * absent on old daemons (read it through `threads.ts` `originOf`).
+   */
+  origin?: string | null;
+  /**
+   * The `origin` of the conversation this agent is a thread of (started
+   * from it with "New thread", or forked from it), else null. That
+   * conversation may be live, ended or gone: `threads.ts` resolves it.
+   */
+  parent?: string | null;
+  /**
    * The Chimaera-managed worktree folder this session was started in (under
    * ~/.chimaera/worktrees), else null; absent on old daemons.
    */
@@ -610,12 +623,17 @@ export interface AgentSpawn {
   /** Start in a fresh Chimaera-managed worktree (a new branch off the
    *  repository's HEAD). Agents only; never with `resume` or `cwd`. */
   worktree?: boolean;
+  /** Start as a thread of this LIVE agent session (its id): the daemon
+   *  nests it under that session and, with no folder of its own, starts it
+   *  where the parent works. */
+  parent?: string;
 }
 
 /**
  * Whether a spawn should ask for its own worktree: a NEW agent (no resume,
  * no explicit folder) in a git workspace whose remembered choice is on.
- * Reopens, resumes and "+ New branch" (which carries its cwd) never do.
+ * Reopens, resumes, "+ New branch" (which carries its cwd) and threads (which
+ * work where their parent does) never do.
  */
 export function wantsWorktree(
   kind: SessionKind,
@@ -628,6 +646,7 @@ export function wantsWorktree(
     isRepo &&
     workspace?.new_in_worktree === true &&
     spawn.resume === undefined &&
+    spawn.parent === undefined &&
     (spawn.cwd === undefined || spawn.cwd === "")
   );
 }
@@ -689,6 +708,7 @@ export async function createSession(
     if (spawn.agent !== undefined && spawn.agent !== "claude") extras.agent = spawn.agent;
     if (spawn.resume !== undefined) extras.resume = spawn.resume;
     if (spawn.titleHint !== undefined && spawn.titleHint !== "") extras.title_hint = spawn.titleHint;
+    if (spawn.parent !== undefined) extras.parent = spawn.parent;
     if (spawn.worktree === true && spawn.resume === undefined && (spawn.cwd ?? "") === "") {
       extras.worktree = true;
     }

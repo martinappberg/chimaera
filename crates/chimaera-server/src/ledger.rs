@@ -98,6 +98,9 @@ pub(crate) struct LedgerAgent {
     /// re-establish or report it. `None` for a TUI agent and for an older
     /// ledger (resurrection then falls back to the at-start settings).
     pub(crate) carryover: Option<chimaera_agent::Carryover>,
+    /// Where the conversation sits among threads, so a restart keeps a
+    /// thread under its parent. Additive: an older ledger has none.
+    pub(crate) lineage: crate::agent_state::Lineage,
 }
 
 /// What the previous daemon left behind.
@@ -130,6 +133,7 @@ impl LedgerEntry {
                 "ui": a.ui,
                 "model": a.model,
                 "carryover": a.carryover,
+                "lineage": a.lineage.to_json(),
             })),
         })
     }
@@ -156,6 +160,7 @@ impl LedgerEntry {
                     .get("carryover")
                     .filter(|c| !c.is_null())
                     .and_then(|c| serde_json::from_value(c.clone()).ok()),
+                lineage: crate::agent_state::Lineage::from_json(a.get("lineage")),
             }),
         };
         Some(LedgerEntry {
@@ -596,6 +601,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                 ui: SessionUi::Term,
                 model: None,
                 carryover: None,
+                lineage: record.lineage.clone(),
             });
             Some(LedgerEntry {
                 id: info.id.clone(),
@@ -665,6 +671,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                     ui: SessionUi::Chat,
                     model: c.model.clone(),
                     carryover: carries.get(&c.id).cloned(),
+                    lineage: record.map(|r| r.lineage.clone()).unwrap_or_default(),
                 }),
             })
         })
@@ -1318,6 +1325,11 @@ async fn respawn(
         prelude: None,
         kind,
         started_by: crate::history::StartedBy::Restart,
+        lineage: entry
+            .agent
+            .as_ref()
+            .map(|a| a.lineage.clone())
+            .unwrap_or_default(),
     };
     if stopping(state) {
         return Err(RestoreStopped.into());
@@ -1387,6 +1399,8 @@ fn retire_to_recents(state: &Arc<AppState>, entry: &LedgerEntry, last_active: u6
         }),
         transcript: agent.transcript.clone(),
         cwd: (root.as_ref() != Some(&entry.cwd)).then(|| entry.cwd.clone()),
+        origin: Some(agent.lineage.origin_of(&entry.id).to_string()),
+        parent: agent.lineage.parent.clone(),
     };
     crate::lock(&state.recents).push(&entry.workspace_id, recent, None);
     true
@@ -1420,6 +1434,7 @@ mod tests {
                 ui: SessionUi::Term,
                 model: None,
                 carryover: None,
+                lineage: Default::default(),
             }),
             ..shell_entry()
         }
@@ -1681,6 +1696,11 @@ mod tests {
 
         let mut chat = chat_entry(AgentKind::Claude, Some("conv-2"));
         chat.id = "s-3".into();
+        // A reopened conversation that is a thread: both ids survive.
+        chat.agent.as_mut().unwrap().lineage = crate::agent_state::Lineage {
+            origin: Some("s-first".into()),
+            parent: Some("s-1".into()),
+        };
         chat.agent.as_mut().unwrap().carryover = Some(chimaera_agent::Carryover {
             remote_control: true,
             ultracode: true,
