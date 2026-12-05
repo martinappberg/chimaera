@@ -57,6 +57,8 @@ remote server over SSH, or inside a Slurm cluster job.
 [Installation and platform setup](https://chimaera.sh/docs.html#platforms) ·
 [All releases](https://github.com/martinappberg/chimaera/releases)
 
+The app counts active installs with one anonymous ping a day; [what it sends and how to turn it off](TELEMETRY.md).
+
 ## Inside the workspace
 
 ### Use the agents and accounts you already have

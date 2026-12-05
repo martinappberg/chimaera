@@ -1204,6 +1204,7 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
     if fresh {
         restore::spawn_health_monitor(handle.clone());
         crate::update::spawn_update_watch(handle.clone());
+        crate::telemetry::spawn_startup(handle.clone());
         // Slow flush for the geometry dirty flag (window drags).
         let flush = handle.clone();
         tauri::async_runtime::spawn(async move {
@@ -1319,6 +1320,9 @@ pub fn run() {
             commands::check_app_update,
             commands::app_update_status,
             commands::begin_update,
+            commands::telemetry_state,
+            commands::telemetry_set_enabled,
+            commands::telemetry_answer_notice,
             commands::shell_build,
             commands::write_clipboard,
             commands::copy_file_to_clipboard,

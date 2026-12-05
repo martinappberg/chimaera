@@ -212,6 +212,10 @@ pub fn spawn_update_watch(app: AppHandle) {
             if let Some(version) = check(&app).await.available {
                 let _ = app.emit("app-update", version);
             }
+            // The active-install count rides this loop, so an app left
+            // running for days still counts on each of them (at most once a
+            // day; see telemetry.rs).
+            crate::telemetry::tick(&app).await;
             tokio::time::sleep(CHECK_INTERVAL).await;
         }
     });
