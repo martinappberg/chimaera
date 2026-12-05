@@ -263,6 +263,11 @@ type TreeSlot = Mutex<Option<Arc<chimaera_core::proc::ProcessTree>>>;
 pub(crate) struct Jobs {
     inner: Mutex<Inner>,
     envs: tokio::sync::Mutex<HashMap<String, Captured>>,
+    /// Bumped by `forget_envs` under the `envs` lock: a capture that began
+    /// before a re-check (Windows, where the lock is let go across it) is
+    /// never put in the cache afterwards.
+    #[cfg(windows)]
+    envs_generation: std::sync::atomic::AtomicU64,
     /// Tests only: each login-environment capture first waits this long.
     #[cfg(all(test, unix))]
     capture_delay_ms: std::sync::atomic::AtomicU64,
@@ -482,6 +487,31 @@ pub(crate) async fn warm_env(state: &Arc<AppState>, ws: &str) {
     }
 }
 
+/// The user asked to look again (Extensions' re-check): a job's next start
+/// captures its environment afresh, as sessions do. Windows only, where the
+/// lock is never held across a capture; on Unix it is, and clearing it
+/// would make the re-check wait out a running login shell.
+#[cfg(windows)]
+pub(crate) async fn forget_envs(state: &AppState) {
+    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    envs.clear();
+}
+
+/// The jobs cache's generation (read under the `envs` lock by callers).
+#[cfg(windows)]
+fn jobs_generation(state: &AppState) -> u64 {
+    state
+        .plugin_platform
+        .jobs
+        .envs_generation
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
 async fn login_env_cached(
     state: &Arc<AppState>,
     ws: Option<&str>,
@@ -499,11 +529,31 @@ async fn login_env_cached(
         }
     };
     let key = format!("{}\u{0}{prelude_text}", crate::launcher::login_shell());
-    let mut envs = state.plugin_platform.jobs.envs.lock().await;
+    let envs = state.plugin_platform.jobs.envs.lock().await;
     if let Some(c) = envs.get(&key).filter(|c| c.at.elapsed() < ENV_TTL) {
         return Ok(c.env.clone());
     }
+    // Windows: the PowerShell run is already one per prelude and folder,
+    // shared by whoever asks (`environment::powershell`), so this lock need
+    // not be held across it, and a hung prelude must not hold every other
+    // workspace's job start behind it. (Unix keeps it: the lock is what
+    // makes concurrent starts share one login shell.)
+    #[cfg(windows)]
+    let generation = {
+        let generation = jobs_generation(state);
+        drop(envs);
+        generation
+    };
     let env = Arc::new(capture_env(state, ws).await?);
+    #[cfg(windows)]
+    let envs = state.plugin_platform.jobs.envs.lock().await;
+    // A re-check came while this captured: this caller gets what it asked
+    // for, but nothing stale is kept to serve the next.
+    #[cfg(windows)]
+    if jobs_generation(state) != generation {
+        return Ok(env);
+    }
+    let mut envs = envs;
     envs.retain(|_, c| c.at.elapsed() < ENV_TTL);
     envs.insert(
         key,
@@ -516,14 +566,18 @@ async fn login_env_cached(
 }
 
 /// Windows has no login shell to ask: the daemon's own environment is the
-/// one its terminals and agents get, so it is a job's too.
+/// one its terminals and agents get, with what the PowerShell prelude set
+/// laid over it, so it is a job's too. A prelude that did not apply is an
+/// error, as a login shell that failed is on Unix: never kept as the job
+/// environment, so the next start tries again (after the capture's own
+/// retry wait).
 #[cfg(windows)]
 async fn capture_env(
-    _state: &Arc<AppState>,
-    _ws: Option<&str>,
+    state: &Arc<AppState>,
+    ws: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     let launcher = crate::api::launcher_context_env();
-    let env: Vec<(String, String)> = std::env::vars()
+    let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
             !k.is_empty()
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -541,6 +595,12 @@ async fn capture_env(
         .collect();
     if env.is_empty() {
         return Err("the daemon has no environment".into());
+    }
+    let prelude = crate::agent_probe::ProbePrelude::write(state, ws).await;
+    if let Some(path) = prelude.path() {
+        let applied = crate::environment::applied_prelude(path)
+            .ok_or("the environment prelude did not apply (the daemon log says why)")?;
+        applied.apply_to(&mut env);
     }
     Ok(env)
 }

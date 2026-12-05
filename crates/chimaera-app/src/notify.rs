@@ -11,12 +11,16 @@
 //!   The Dock badge/bounce go straight to `NSApp`'s dock tile rather than
 //!   through a window, so they don't depend on which windows exist.
 //! - **Linux / Windows** — `notify-rust` (freedesktop D-Bus / WinRT toasts);
-//!   a bounded number of shown notifications wait for their click.
+//!   a bounded number of shown notifications wait for their click. Windows
+//!   toasts go out under the app's own AppUserModelID ([`toast_identity`]).
 //!
 //! A notification's identifier carries its route (host, workspace, session),
 //! so a click on an alert posted by an earlier run of the app still lands.
 
 use tauri::AppHandle;
+
+#[cfg(windows)]
+mod toast_identity;
 
 /// Where a notification's click should take the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,9 +420,30 @@ mod platform {
     /// click route rather than growing threads without bound.
     static WAITING: AtomicUsize = AtomicUsize::new(0);
     const MAX_WAITING: usize = 8;
+    /// The AppUserModelID toasts are posted under. Without one notify-rust
+    /// posts as Windows PowerShell (`appname` means nothing on Windows).
+    #[cfg(windows)]
+    static APP_ID: OnceLock<String> = OnceLock::new();
 
     pub(crate) fn init(app: &AppHandle) {
         let _ = APP.set(app.clone());
+        #[cfg(windows)]
+        {
+            use tauri::utils::{config::BundleType, platform::bundle_type};
+            let config = app.config();
+            let installed = matches!(bundle_type(), Some(BundleType::Nsis | BundleType::Msi));
+            let identity = super::toast_identity::decide(
+                &config.identifier,
+                config.product_name.as_deref(),
+                installed,
+                super::toast_identity::checkout().as_deref(),
+            );
+            // Left unset when no shortcut carries the id: Windows would drop
+            // every toast, where PowerShell's id at least shows them.
+            if let Some(app_id) = super::toast_identity::apply(&identity) {
+                let _ = APP_ID.set(app_id);
+            }
+        }
     }
 
     /// The bundled sound file's absolute path, if this install has it.
@@ -456,6 +481,10 @@ mod platform {
             if let Some(sound) = toast.sound {
                 n.sound_name(windows_sound(sound));
             }
+            #[cfg(windows)]
+            if let Some(app_id) = APP_ID.get() {
+                n.app_id(app_id);
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 n.action("default", "Open");
@@ -482,13 +511,28 @@ mod platform {
                 return;
             }
             let id = toast.id;
+            let click = || {
+                if let Some(app) = APP.get() {
+                    super::clicked(app, &id);
+                }
+            };
+            #[cfg(all(unix, not(target_os = "macos")))]
             handle.wait_for_action(|action| {
                 if action != "__closed" {
-                    if let Some(app) = APP.get() {
-                        super::clicked(app, &id);
-                    }
+                    click();
                 }
             });
+            // A click on a toast's body (it has no buttons) is
+            // `NotificationResponse::Default`, which notify-rust's Windows
+            // `wait_for_action` reports as "__closed".
+            #[cfg(windows)]
+            {
+                let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
+                    if !matches!(response, notify_rust::NotificationResponse::Closed(_)) {
+                        click();
+                    }
+                });
+            }
             WAITING.fetch_sub(1, Ordering::Relaxed);
         });
     }

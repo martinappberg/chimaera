@@ -111,7 +111,12 @@ webview2-com = "0.39"
 windows-core = "0.62"
 # The clip-box child window a pane view sits in, the window subclass that
 # follows moves and DPI changes, and the types webview2-com's API takes.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The toast identity (notify/toast_identity.rs): a dev build's Start-menu
+# shortcut carrying its AppUserModelID (IShellLinkW + IPropertyStore, COM
+# interfaces windows-sys has no bindings for) and the process's explicit id.
+# The same windows release tao/wry/WebView2 already link: features only, no
+# new crate in the build.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # Agent screenshots: the size is read from the encoded image's header.
 base64 = "0.22"
 

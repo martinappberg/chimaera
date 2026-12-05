@@ -30,8 +30,9 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
 - **Hot state on Windows.** Per-session agent files (settings, MCP config, statusline) live in the
   runtime dir, which the OS scrubs on Unix. Nothing scrubs `%LOCALAPPDATA%\chimaera\run`, so past
   the one-daemon refusal and before resurrection, `serve` removes every session's set whose files
-  all sat untouched for 3 days (`agents::sweep_runtime_files_at_start`); a resurrected session
-  writes any file it lacks.
+  all sat untouched for 3 days (`agents::sweep_runtime_files_at_start`), and prelude files a crash
+  left under `preludes\` once untouched for an hour (`environment::sweep_stale_preludes`); a
+  resurrected session writes any file it lacks.
 
 ## Session ledger + restart handoff
 

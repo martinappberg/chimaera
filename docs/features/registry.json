@@ -472,6 +472,7 @@
       "page": "docs/features/environment.md",
       "paths": [
         "crates/chimaera-server/src/environment.rs",
+        "crates/chimaera-server/src/environment/powershell.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
@@ -657,6 +658,7 @@
         "crates/chimaera-server/src/notices.rs",
         "crates/chimaera-app/src/shell/notices.rs",
         "crates/chimaera-app/src/notify.rs",
+        "crates/chimaera-app/src/notify/**",
         "web-ui/src/lib/workspace/notices.ts",
         "web-ui/src/lib/settings/NotificationStatus.svelte",
         "web-ui/public/sounds/*.wav",

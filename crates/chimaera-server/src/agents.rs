@@ -330,11 +330,12 @@ pub(crate) async fn sweep_runtime_files_at_start(
         return;
     }
     let swept = tokio::task::spawn_blocking(move || {
-        sweep_stale_runtime_files(
-            &agents_runtime_dir(&runtime()),
-            STALE_RUNTIME_FILE_AGE,
-            std::time::SystemTime::now(),
-        )
+        let runtime = runtime();
+        let now = std::time::SystemTime::now();
+        // A prelude file lives for one spawn or probe; what a crash or kill
+        // left of them goes too (`environment::sweep_stale_preludes`).
+        crate::environment::sweep_stale_preludes(&runtime, now)
+            + sweep_stale_runtime_files(&agents_runtime_dir(&runtime), STALE_RUNTIME_FILE_AGE, now)
     })
     .await;
     match swept {

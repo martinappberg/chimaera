@@ -3,7 +3,10 @@
    * The Environment settings section: the daemon's prelude map — opaque shell
    * text run once at the start of every NEW session, after the user's own rc
    * files and before the shell prompt or agent starts (reconnect reuses the
-   * live PTY, so a prelude never re-runs).
+   * live PTY, so a prelude never re-runs). On a Windows daemon (GET's
+   * `shell`: "powershell") the text is PowerShell, run once with only the
+   * variables it sets carried into sessions, and the copy says so: `module
+   * load` is offered on Linux/HPC hosts only.
    *
    * Bespoke rather than generic SettingRows because it edits a different store
    * than settings.json: /api/v1/environment (env-profiles.json on the daemon),
@@ -21,11 +24,13 @@
     getEnvironment,
     patchEnvironment,
     planEnvironmentSave,
+    type PreludeShell,
   } from "./environment";
 
   // The window's workspace identity is fixed for the pane's lifetime
   // (window = workspace), so a mount-time read is enough.
   const wsId = getActiveWorkspaceId();
+  const HOST_PLACEHOLDER_PS = '$env:FOO = "bar"\n$env:Path = "C:\\tools;" + $env:Path';
 
   let wsName = $state<string | null>(null);
   let loading = $state(true);
@@ -33,6 +38,8 @@
   let saving = $state(false);
   let saveError = $state<string | null>(null);
 
+  let shell = $state<PreludeShell>("posix");
+  const powershell = $derived(shell === "powershell");
   let hostText = $state("");
   let wsText = $state("");
   // Last-saved baselines; an editor is dirty when it differs from its baseline.
@@ -51,8 +58,9 @@
         getEnvironment(),
         wsId !== null ? listWorkspaces() : Promise.resolve([]),
       ]);
-      hostText = env.host?.text ?? "";
-      wsText = wsId !== null ? (env.workspaces?.[wsId]?.text ?? "") : "";
+      shell = env.shell;
+      hostText = env.map.host?.text ?? "";
+      wsText = wsId !== null ? (env.map.workspaces?.[wsId]?.text ?? "") : "";
       savedHost = hostText;
       savedWs = wsText;
       wsName = workspaces.find((w) => w.id === wsId)?.name ?? null;
@@ -89,12 +97,25 @@
 
 <section class="env">
   <h2 class="cat">Environment</h2>
-  <p class="intro">
-    Prelude commands run once when a new session starts — after your own rc files, before the
-    shell prompt or agent. Plain POSIX (bash) lines, run verbatim:
-    <code>ml bcftools</code>, <code>micromamba activate env</code>, <code>export FOO=bar</code>.
-    The host prelude runs first, then the workspace's.
-  </p>
+  {#if loading || loadError !== null}
+    <!-- The copy depends on the daemon's host: wait for it rather than guess. -->
+  {:else if powershell}
+    <p class="intro">
+      Prelude commands run in PowerShell before a new session starts, and the environment
+      variables they leave reach every terminal, agent and extension check:
+      <code>$env:FOO = "bar"</code>, <code>$env:Path = "C:\tools;" + $env:Path</code>,
+      <code>conda activate env</code>. Functions and aliases stay behind; a prelude that throws
+      or runs past 30 seconds is skipped. The host prelude runs first, then the workspace's.
+      <code>module load</code> is for Linux and HPC hosts only.
+    </p>
+  {:else}
+    <p class="intro">
+      Prelude commands run once when a new session starts — after your own rc files, before the
+      shell prompt or agent. Plain POSIX (bash) lines, run verbatim:
+      <code>ml bcftools</code>, <code>micromamba activate env</code>, <code>export FOO=bar</code>.
+      The host prelude runs first, then the workspace's.
+    </p>
+  {/if}
 
   {#if loading}
     <p class="state">loading…</p>
@@ -113,7 +134,7 @@
       <textarea
         class="prelude"
         bind:value={hostText}
-        placeholder={"ml bcftools\nexport FOO=bar"}
+        placeholder={powershell ? HOST_PLACEHOLDER_PS : "ml bcftools\nexport FOO=bar"}
         rows="4"
         spellcheck="false"
         autocapitalize="off"
@@ -133,7 +154,7 @@
         <textarea
           class="prelude"
           bind:value={wsText}
-          placeholder={"micromamba activate env"}
+          placeholder={powershell ? "conda activate env" : "micromamba activate env"}
           rows="4"
           spellcheck="false"
           autocapitalize="off"
