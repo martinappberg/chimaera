@@ -173,7 +173,8 @@ comes. An idle connection (no streams, no forwards) closes after 10 minutes, the
   command that raised it; a relay does not, so each CLI invocation logs in once. The
   app is one process and logs in once per host.
 - **Login-node terminals** (`interactive_ssh_argv`) stay a plain ssh in a local PTY and
-  log in themselves; a relay-backed PTY stream is follow-up work.
+  log in themselves, with ssh's own prompts in the terminal (a second password and second
+  factor where the host asks for them); a relay-backed PTY stream is follow-up work.
 - **An attached job has no pty.** Over `ssh -tt` the kernel hangs the job up when the
   session ends. Over the relay, the relay sends the hangup to the command's process
   group when the stream or the connection ends; a relay that is killed outright

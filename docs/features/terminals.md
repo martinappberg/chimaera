@@ -23,6 +23,11 @@ while no client is attached. A terminal is named after its program, in lower cas
 ("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
 daemon (kill-on-close job), the analogue of the Unix PTY hangup.
 
+**A terminal that runs one program.** `POST /api/v1/sessions` `{"argv": [...]}` (kind "shell")
+runs that program in the terminal in place of the user's shell: no shell integration, no
+prelude, and the session ends when the program exits. The native app's login-node terminal
+uses it on Windows, where a session sources no startup text; no UI offers it otherwise.
+
 ## Persistent sessions & server-side state
 
 - **What & when.** Every terminal is a long-lived daemon child. Reopen a window/tab and the

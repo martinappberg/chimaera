@@ -18,6 +18,9 @@ use crate::AppState;
 pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
+    /// A program in the terminal in place of the shell (`argv` on the create
+    /// route): run as given, with no shell integration and nothing sourced.
+    Program(Vec<String>),
     /// An agent TUI. `resume` is a native conversation id; callers
     /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
     Agent {
@@ -137,6 +140,13 @@ pub(crate) async fn spawn_session(
                     tracing::warn!(%err, "shell integration unavailable; spawning plain shell");
                 }
             }
+        }
+        SpawnKind::Program(argv) => {
+            usage = crate::runtime_retention::acquire(state, None, vec![])
+                .await
+                .map_err(SpawnFailure::Internal)?
+                .0;
+            opts.command = Some(argv.clone());
         }
         // Agent sessions: resolve the agent binary (cached, via the login
         // shell; user install first, managed fallback), and — for claude —

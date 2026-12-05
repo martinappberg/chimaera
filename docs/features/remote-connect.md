@@ -179,7 +179,9 @@ app closes every connection: no ssh of the app's and no `chimaera relay` on a ho
 
 **Limits.** The relay connection belongs to the process that opened it: the app signs in once
 per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command
-that raised it). A login-node terminal is still its own ssh in a local PTY and signs in itself.
+that raised it). A login-node terminal is still its own ssh in a local PTY and signs in itself, in the terminal
+(on Windows that ssh is the terminal session's own program, since a session there sources no
+startup text).
 A login-node pool routes as before: a pinned node gets its own relay connection, and a node
 reached through the alias rides the alias's connection. Design and reasons:
 [SSH relay](../design/ssh-relay-plan.md).

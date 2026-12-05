@@ -16,7 +16,8 @@ route + per-session materialization) and `crates/chimaera-core/src/shellint.rs`
 `POST /api/v1/sessions`.
 
 **On Windows**, preludes do not run: they are POSIX shell snippets and Windows sessions have no
-login shell to run them in.
+login shell to run them in. (A caller that needs one program in a terminal there sends it as the
+session's `argv`; see [terminals](terminals.md).)
 
 ## The prelude model
 

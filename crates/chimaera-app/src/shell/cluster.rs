@@ -1990,17 +1990,10 @@ pub(super) async fn cluster_open_terminal(
         let local = lock(&state.local);
         (local.port, local.token.clone())
     };
-    let argv = chimaera_remote::interactive_ssh_argv(&alias);
-    let prelude = format!(
-        "exec {}",
-        argv.iter()
-            .map(|a| chimaera_core::slurm::sh_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
     let name = format!("{alias} · login node");
+    let session = terminal_session(&chimaera_remote::interactive_ssh_argv(&alias), &name);
     let (ws, session) = {
-        let (token, name) = (token.clone(), name.clone());
+        let token = token.clone();
         tokio::task::spawn_blocking(move || {
             let ws = terminals_workspace(port, &token)?;
             let v = local_api(
@@ -2008,7 +2001,7 @@ pub(super) async fn cluster_open_terminal(
                 &token,
                 "POST",
                 "/api/v1/sessions",
-                json!({ "workspace_id": ws, "kind": "shell", "name": name, "prelude": prelude }),
+                with_workspace(session, &ws),
             )?;
             let session = v
                 .get("id")
@@ -2128,6 +2121,30 @@ pub(crate) fn end_all_terminals(app: &AppHandle) {
     }
 }
 
+/// The session a login-node terminal asks the local daemon for: `ssh` (as
+/// `argv`) in a terminal, named `name`. On Unix the user's shell starts
+/// first and its last startup line replaces it with the ssh, so the ssh has
+/// what their profile sets (an agent's socket, a PATH). Windows sessions
+/// source no startup text, so there the ssh is the session's own program.
+fn terminal_session(argv: &[String], name: &str) -> serde_json::Value {
+    if cfg!(windows) {
+        return json!({ "kind": "shell", "name": name, "argv": argv });
+    }
+    let prelude = format!(
+        "exec {}",
+        argv.iter()
+            .map(|a| chimaera_core::slurm::sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    json!({ "kind": "shell", "name": name, "prelude": prelude })
+}
+
+fn with_workspace(mut session: serde_json::Value, ws: &str) -> serde_json::Value {
+    session["workspace_id"] = json!(ws);
+    session
+}
+
 /// At launch, end login-node terminal sessions a crash or force quit left
 /// without a window (their windows are never restored, so every live one is
 /// an orphan). Nothing when no terminal was ever opened here.
@@ -2165,6 +2182,30 @@ pub(crate) fn sweep_terminals(port: u16, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows sessions source no startup text, so a terminal's ssh must be
+    /// the session's program there; elsewhere the user's shell becomes it.
+    #[test]
+    fn a_login_node_terminal_runs_ssh_on_every_platform() {
+        let argv = vec!["ssh".to_string(), "-t".to_string(), "it's".to_string()];
+        let session = with_workspace(terminal_session(&argv, "a · login node"), "w-1");
+        assert_eq!(session["workspace_id"], "w-1");
+        assert_eq!(session["kind"], "shell");
+        assert_eq!(session["name"], "a · login node");
+        if cfg!(windows) {
+            assert_eq!(session["argv"], json!(["ssh", "-t", "it's"]));
+            assert!(session.get("prelude").is_none());
+        } else {
+            let prelude = session["prelude"].as_str().unwrap();
+            assert!(prelude.starts_with("exec "), "{prelude}");
+            assert!(prelude.contains("-t"), "{prelude}");
+            assert!(
+                !prelude.contains(" it's"),
+                "the words are quoted: {prelude}"
+            );
+            assert!(session.get("argv").is_none());
+        }
+    }
 
     #[test]
     fn an_unclear_start_never_reads_as_a_failure_to_retry_blindly() {
