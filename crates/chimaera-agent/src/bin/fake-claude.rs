@@ -1277,8 +1277,8 @@ fn unfinished_shell_notification() -> Value {
 /// shell the previous process left unfinished (PROTOCOL.md Pass 71). The CLI
 /// writes a `result` for that close (no API call, no message uuids,
 /// `origin: task-notification`; captured live) before it reads the message,
-/// so the result lands between the message's `queued` and `started` (the
-/// order of the CLI's own transcript of the session that showed the bug).
+/// so the result lands between the message's `queued` and `started`
+/// (captured live too).
 /// The message is then answered by a result that names it.
 fn run_resume_notice_turn(frame: &Value, first: bool) {
     let uuid = frame["uuid"].as_str().unwrap_or_default().to_string();

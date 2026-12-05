@@ -2263,7 +2263,7 @@ Claude: a command hook logging every event in a throwaway `--settings`, `-p --re
 
 ## Pass 71 — 2026-12-05: a `result` that lands before the sent message is read (claude 2.1.337)
 
-The trigger: a Claude chat ran a `run_in_background` command, the daemon restarted, and the first message sent to the resumed conversation journaled `TurnStarted t1` → `Init` → `TurnCompleted t1` (1608 ms, no API call) → `Init` → `TurnStarted t2` → the answer. The answer sat in a turn with no user message, which the UI labels "Resumed on its own". Pass 33 saw the same empty `result` and did not adopt it. Sources: that session's chat journal, the CLI's own transcript of it (`queue-operation` rows), the 2.1.337 binary's schema text, and a live probe: a stream-json claude (haiku) in a scratch folder, every stdout frame logged with its arrival time. Three Haiku turns, $0.012 in all.
+The trigger: a Claude chat ran a `run_in_background` command, the daemon restarted, and the first message sent to the resumed conversation journaled `TurnStarted t1` → `Init` → `TurnCompleted t1` (1608 ms, no API call) → `Init` → `TurnStarted t2` → the answer. The answer sat in a turn with no user message, which the UI labels "Resumed on its own". Pass 33 saw the same empty `result` and did not adopt it. Sources: that session's chat journal, the CLI's own transcript of it (`queue-operation` rows), the 2.1.337 binary's schema text, and a live probe: a stream-json claude (haiku) in a scratch folder, every stdout frame logged with its arrival time. Four Haiku turns, $0.013 in all.
 
 ### Observed
 
@@ -2271,7 +2271,7 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 - **Probe 1 (billed, $0.009):** one turn that started `ping -n 287 127.0.0.1` in the background. An idle send gets `command_lifecycle queued` and `started` (14 ms apart) before `system/init`; the result names it (`user_message_uuid`, `user_message_uuids`), `queued_turn_count: 0`, then `completed`.
 - **Probe 2 (billed, $0.0005):** the process tree was ended children first (`taskkill /T /F`). Claude saw the shell end and wrote its `task-notification` row before it died, so the resume showed no notice: one ordinary turn.
 - **Probe 3:** a copy of that transcript cut before the completion row, resumed. At startup, before any send: `system/task_notification {status: "stopped", reason: "unfinished_at_resume", summary: "Background shell command didn't finish before the previous session ended"}` 2.3 s after spawn (before the `initialize` answer), then `system/init`, `commands_changed`, and a `result` with `num_turns: 0`, `duration_ms: 1103`, `duration_api_ms: 0`, `stop_reason: null`, `total_cost_usd: 0`, `usage.iterations: []`, `origin: {kind: "task-notification"}`, `queued_turn_count: 0`, `result_index: 0` and no message uuids. A message sent 3 s after the handshake then ran as an ordinary turn (`queued`, `started`, `system/init`, a result naming it with `result_index: 1` and no `origin`), in which the model was told of the stopped shell. That message was meant to be the local `/context` command; Git Bash rewrote the argument to a path, so it went to the model as text (billed, $0.0019). A slash command sent as a message was therefore not probed.
-- **Not captured:** a message sent before the startup result. The order there (the result before the message's `started`) is the real session's transcript.
+- **Probe 4 (billed, $0.0008):** a second cut copy, resumed, with "Reply with just: ok" written with the `initialize` answer. `task_notification` (1.03 s after spawn), the `initialize` answer (1.24 s), the message written, `command_lifecycle queued` (1.41 s), `system/init` and `commands_changed` (2.00 s), the startup `result` (2.01 s; `origin: {kind: "task-notification"}`, `num_turns: 0`, `queued_turn_count: 0` although the message was waiting), `started` (2.01 s, 5 ms after the result), a second `system/init`, `status: requesting` naming the message, the reply, a result naming it (4.37 s), `completed`. The order the real session's transcript implied.
 - **Schema, 2.1.337:** `result.user_message_uuids` is how "a consumer that sent any of them can bind this result to its own send"; it and `user_message_uuid` are absent on a turn that consumed no client message and on zeroed results. `result.queued_turn_count` counts the user's sends still waiting when the result was produced, without the CLI's own queue entries. `task_notification.reason: "unfinished_at_resume"`: "Claude Code starts no turn for this row."
 
 ### Adopted
@@ -2282,7 +2282,7 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 ### Not adopted
 
-- `queued_turn_count` and `result_index` are not read.
+- `queued_turn_count` and `result_index` are not read. `queued_turn_count` was `0` on the startup result while a message waited, so it could not have told the two apart.
 - The startup `task_notification` (`reason: "unfinished_at_resume"`) goes through the existing task mapping; nothing new is drawn for it.
 - A Stop sent in the gap stops only what runs then, and the CLI still runs the sent message (a Stop keeps the queue). The turn stays open and takes that answer; the user stops it with a second Stop.
 
