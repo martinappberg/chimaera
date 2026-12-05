@@ -292,7 +292,9 @@ enum AgentTree {
 }
 
 fn take_agent_tree(path: &Path) -> anyhow::Result<AgentTree> {
-    match activation::take_unused_tree(path) {
+    // Patient: the answer goes to the user, and a refusal tells them to
+    // close their sessions.
+    match activation::take_unused_tree(path, activation::IN_USE_SETTLE) {
         Ok(Some(taken)) => Ok(AgentTree::Taken(taken)),
         Ok(None) => Ok(AgentTree::InUse),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentTree::Gone),

@@ -71,8 +71,14 @@ const ERROR_MAX: usize = 300;
 const MAX_REQUESTS: usize = 500;
 /// The default CDP call timeout.
 const CALL: Duration = Duration::from_secs(10);
-/// From spawn to the first answer (a cold Chrome on a slow disk).
-const LAUNCH: Duration = Duration::from_secs(20);
+/// From spawn to the first answer (a cold Chrome on a slow disk). Longer on
+/// Windows: every launch is a first run on a fresh profile, and Defender
+/// scans the browser's images as they load and each profile file as it is
+/// written. On a loaded 4-core host (CI's Windows runner during the test
+/// suite) Chrome passed 20 s with nothing on stderr: slow, not broken. Only
+/// a browser that hangs waits this out; one that crashes closes the pipe
+/// and is reported at once.
+const LAUNCH: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 20 });
 /// How long a navigation may take to settle before the result says it is
 /// still loading.
 const LOAD: Duration = Duration::from_secs(15);
@@ -1491,10 +1497,10 @@ fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 fn explain_startup(exe: &Path, stderr: &str, err: &CdpError) -> String {
     let lower = stderr.to_ascii_lowercase();
     let mut out = format!("The headless browser ({}) didn't start", exe.display());
-    out.push_str(match err {
-        CdpError::Timeout => " within 20 s.",
-        _ => ": it exited.",
-    });
+    match err {
+        CdpError::Timeout => out.push_str(&format!(" within {} s.", LAUNCH.as_secs())),
+        _ => out.push_str(": it exited."),
+    }
     if lower.contains("running as root without --no-sandbox") {
         out.push_str(
             " The daemon runs as root, and Chromium won't start its sandbox as root. Run \

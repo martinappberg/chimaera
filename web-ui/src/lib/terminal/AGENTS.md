@@ -11,7 +11,7 @@ Orientation for coding agents. This area owns the browser half of a terminal: th
 | `parkedBuffer.ts` | Pure state machine for a parked terminal's output: buffering, awaiting-snapshot, desynced. |
 | `ws.ts` | `SessionSocket`: the per-session PTY WebSocket (auth with grid dims, binary output, resize, park/unpark, resync). Reconnect policy comes from `net/reconnect.ts`. |
 | `Terminal.svelte` | The pane view: mounts the pooled terminal into its host element, plus find. |
-| `TerminalWindow.svelte` | A terminal-only window (`term=` hash param) for a cluster login-node shell. Links are off. `main.ts` loads it with a dynamic import, so it is not in every window's entry. |
+| `TerminalWindow.svelte` | A terminal-only window (`term=` hash param) for a cluster login-node shell. Links are off. `main.ts` loads it with a dynamic import, so it is not in every window's entry. In the Windows app the stage starts below the page-drawn title bar (`layout/windowChrome.ts`). |
 | `links.ts` | File-path links: parse with `shared/fileRef.ts`, validate in batches with `POST /fs/validate`, cache verdicts, open on click. |
 | `urlLinks.ts` | Underlines only proxyable URLs (loopback, or a host with an explicit port) and opens them in a browser pane. |
 | `localEcho.ts` | Predictive local echo as a ghost overlay on high-RTT remote links (`LOCAL_ECHO_MIN_RTT_MS = 45`). |

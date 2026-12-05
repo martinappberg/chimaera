@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wsl-beta-dismiss"
+description = "Enables the wsl_beta_dismiss command without any pre-configured scope."
+commands.allow = ["wsl_beta_dismiss"]
+
+[[permission]]
+identifier = "deny-wsl-beta-dismiss"
+description = "Denies the wsl_beta_dismiss command without any pre-configured scope."
+commands.deny = ["wsl_beta_dismiss"]

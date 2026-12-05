@@ -644,6 +644,11 @@
         "scripts/windows-release-signing.mjs",
         "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-app/windows-app-manifest.xml",
+        "web-ui/src/lib/layout/windowChrome.ts",
+        "web-ui/src/lib/layout/appMenu.ts",
+        "web-ui/src/lib/layout/AppMenu.svelte",
+        "web-ui/src/lib/layout/WindowTitleBar.svelte",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/HomeScreen.svelte",
@@ -652,10 +657,12 @@
         "web-ui/src/lib/shared/project.ts",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/layout/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],

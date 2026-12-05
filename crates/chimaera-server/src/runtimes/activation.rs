@@ -190,7 +190,7 @@ fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
 /// nothing new can start from it), look again for one that started in
 /// between and put the folder back if there is one, and only then remove.
 pub(crate) fn remove_unused_tree(path: &Path) -> io::Result<bool> {
-    match take_unused_tree(path)? {
+    match take_unused_tree(path, std::time::Duration::ZERO)? {
         Some(taken) => taken.remove().map(|()| true),
         None => Ok(false),
     }
@@ -234,13 +234,28 @@ impl Taken {
     }
 }
 
+/// How long an uninstall keeps looking before it calls a tree in use
+/// (Windows; [`take_unused_tree`]'s `settle`). A program that has just
+/// exited keeps its image mapped until Windows has torn the process down,
+/// and a virus scanner reading a file just written keeps it open: both for
+/// a moment, longer on a loaded host. An install's own `--version` run and
+/// a catalog refresh's are such programs, and an uninstall right after one
+/// was refused as in use. A program that really runs is still there after
+/// this.
+pub(crate) const IN_USE_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The first half of [`remove_unused_tree`] (blocking): `Ok(None)` leaves
 /// `path` exactly as it was because something is still using it. Unix only
 /// looks that it is there; Windows renames it aside, so nothing new starts
-/// from it while the caller decides.
-pub(crate) fn take_unused_tree(path: &Path) -> io::Result<Option<Taken>> {
+/// from it while the caller decides, and looks again for up to `settle`
+/// before it answers that the tree is in use.
+pub(crate) fn take_unused_tree(
+    path: &Path,
+    settle: std::time::Duration,
+) -> io::Result<Option<Taken>> {
     #[cfg(unix)]
     {
+        let _ = settle;
         std::fs::symlink_metadata(path)?;
         Ok(Some(Taken {
             path: path.to_path_buf(),
@@ -248,33 +263,47 @@ pub(crate) fn take_unused_tree(path: &Path) -> io::Result<Option<Taken>> {
     }
     #[cfg(windows)]
     {
-        let Some(parent) = path.parent() else {
-            return Err(io::Error::other("a folder with no parent"));
-        };
-        std::fs::symlink_metadata(path)?;
-        if has_running_image(path) {
-            return Ok(None);
+        let deadline = std::time::Instant::now() + settle;
+        loop {
+            match take_if_unused(path)? {
+                Some(taken) => return Ok(Some(taken)),
+                None if std::time::Instant::now() >= deadline => return Ok(None),
+                None => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
         }
-        let aside = parent.join(format!(
-            "{GONE_PREFIX}{}",
-            &chimaera_core::generate_token()[..12]
-        ));
-        match std::fs::rename(path, &aside) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
-            // Access denied or a sharing violation: a file in it is open.
-            Err(_) => return Ok(None),
-        }
-        if has_running_image(&aside) {
-            // Started between the look and the rename: it finds its
-            // companions by its own path, so the folder goes back.
-            return std::fs::rename(&aside, path).map(|()| None);
-        }
-        Ok(Some(Taken {
-            path: path.to_path_buf(),
-            aside,
-        }))
     }
+}
+
+/// One look of [`take_unused_tree`] (Windows).
+#[cfg(windows)]
+fn take_if_unused(path: &Path) -> io::Result<Option<Taken>> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::other("a folder with no parent"));
+    };
+    std::fs::symlink_metadata(path)?;
+    if has_running_image(path) {
+        return Ok(None);
+    }
+    let aside = parent.join(format!(
+        "{GONE_PREFIX}{}",
+        &chimaera_core::generate_token()[..12]
+    ));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+        // Access denied or a sharing violation: a file in it is open.
+        Err(_) => return Ok(None),
+    }
+    if has_running_image(&aside) {
+        // Started between the look and the rename: it finds its companions
+        // by its own path, so the folder goes back (past a scanner that
+        // opened a file meanwhile).
+        return rename_settled(&aside, path).map(|()| None);
+    }
+    Ok(Some(Taken {
+        path: path.to_path_buf(),
+        aside,
+    }))
 }
 
 /// The most files [`has_running_image`] looks at: the unpacker's own

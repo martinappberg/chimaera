@@ -214,6 +214,42 @@ export function onLocalDaemonUpdated(
 }
 
 /**
+ * What the Windows app found of its WSL2 beta (`wsl_beta.rs`): the distro
+ * the old daemon lived in, and whether WSL still has it. Shown on local Home
+ * until dismissed.
+ */
+export interface WslBetaStatus {
+  distro: string | null;
+  registered: boolean;
+}
+
+/** The WSL2 beta landing's facts; null when there is nothing to say, in a
+ *  browser, or on a shell without the command. */
+export async function wslBetaStatus(): Promise<WslBetaStatus | null> {
+  const t = tauri();
+  if (t === null) return null;
+  try {
+    return await t.core.invoke<WslBetaStatus | null>("wsl_beta_status");
+  } catch {
+    return null;
+  }
+}
+
+/** The WSL2 beta notice was read: the shell remembers it. */
+export async function dismissWslBeta(): Promise<void> {
+  const t = tauri();
+  if (t === null) return;
+  await t.core.invoke<void>("wsl_beta_dismiss");
+}
+
+/** Stop the WSL2 beta's daemon in its distro. Rejects with the shell's words. */
+export async function stopWslBetaDaemon(): Promise<"stopped" | "not-running"> {
+  const t = tauri();
+  if (t === null) throw new Error("not running in the native shell");
+  return t.core.invoke<"stopped" | "not-running">("wsl_beta_stop");
+}
+
+/**
  * Check GitHub releases for a newer signed app build (native shell only).
  * Returns the new version string, or null when up to date / not in the app.
  * The download+verify happens entirely in the Rust shell.
@@ -1423,6 +1459,62 @@ export function onMenu(handler: (action: string) => void): Promise<() => void> {
   return t.webviewWindow
     .getCurrentWebviewWindow()
     .listen<string>("menu", (e) => handler(e.payload));
+}
+
+/** What the Windows title bar draws for this window (the shell's `menu_state`). */
+export interface NativeMenuState {
+  /** Settings… is available here (not in a login-node terminal window). */
+  settings: boolean;
+  /** Edit › Paste may run from the menu (a local window). */
+  paste: boolean;
+  maximized: boolean;
+}
+
+/** This window's menu state; null outside the shell or when it cannot answer. */
+export async function nativeMenuState(): Promise<NativeMenuState | null> {
+  const t = tauri();
+  if (t === null) return null;
+  return t.core.invoke<NativeMenuState>("menu_state").catch(() => null);
+}
+
+/**
+ * Run a shell-owned app menu item or a window button for THIS window
+ * (`menu_action`: New Window, Quit, Reload Window, Help's pages, Check for
+ * Updates, About, Close Window, Minimize, Maximize, the Edit keys). False when it was refused.
+ */
+export async function nativeMenuAction(action: string): Promise<boolean> {
+  const t = tauri();
+  if (t === null) return false;
+  try {
+    await t.core.invoke<void>("menu_action", { action });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Tell the shell whether this window's title bar is showing, so its
+ *  caption-button window lies over the buttons only then (Windows;
+ *  `title_bar_shown`): never over an HTML fullscreen element or a page
+ *  without the bar. */
+export async function nativeTitleBarShown(shown: boolean): Promise<void> {
+  await tauri()?.core.invoke<void>("title_bar_shown", { shown }).catch(() => {});
+}
+
+/** The caption button under the pointer and the one held, as the shell's
+ *  caption-button window sees them (Windows; `title_bar.rs`). */
+export interface CaptionButtons {
+  hover: "minimize" | "maximize" | "close" | null;
+  pressed: "minimize" | "maximize" | "close" | null;
+}
+
+/** Follow this window's caption buttons (delivered to this window only). */
+export function onCaptionButtons(handler: (state: CaptionButtons) => void): Promise<() => void> {
+  const t = tauri();
+  if (t === null) return Promise.resolve(() => {});
+  return t.webviewWindow
+    .getCurrentWebviewWindow()
+    .listen<CaptionButtons>("caption-buttons", (e) => handler(e.payload));
 }
 
 /** Close this native window (menu Cmd+W on a home window). */
