@@ -85,6 +85,11 @@ pub(crate) struct Operation<P> {
     /// Lines for the process's stdin (a pasted code), one at a time.
     input: mpsc::Sender<String>,
     lines: Mutex<Option<mpsc::Receiver<String>>>,
+    /// The last lines typed into a console, which echoes them into the
+    /// output the record keeps ([`Unecho`]): a pasted one-time code must not
+    /// land in a card or a failure's tail.
+    #[cfg(windows)]
+    typed: Mutex<Vec<Vec<u8>>>,
 }
 
 impl<P: Progress> Operation<P> {
@@ -95,6 +100,8 @@ impl<P: Progress> Operation<P> {
             cancel: watch::channel(false).0,
             input,
             lines: Mutex::new(Some(lines)),
+            #[cfg(windows)]
+            typed: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn snapshot(&self) -> P {
@@ -162,6 +169,11 @@ impl<P: Progress> Operation<P> {
                     _ = &mut deadline => break None,
                     line = next_line(&mut lines), if stdin.is_some() => {
                         let Some(input) = stdin.as_mut() else { continue };
+                        // Before it is typed: the echo can come back at once.
+                        #[cfg(windows)]
+                        if matches!(input, Input::Console(_)) {
+                            Unecho::remember(&mut lock(&self.typed), &line);
+                        }
                         if input.line(&line).await.is_err() {
                             if let Stdin::Lines { closed } | Stdin::Terminal { closed } = run.stdin {
                                 self.set_message(closed);
@@ -176,7 +188,12 @@ impl<P: Progress> Operation<P> {
                 // The leader is reaped: never signal a possibly recycled
                 // group id.
                 child.release();
-                if let OutputEnd::Grace(grace) = run.output {
+                if child.on_console() {
+                    // A console's output ends only after it is closed, a
+                    // grace past the exit, and its last words (a failure's
+                    // cause) come in that window: wait for the end, bounded.
+                    settle_reads(&mut reads, CONSOLE_END).await;
+                } else if let OutputEnd::Grace(grace) = run.output {
                     settle_reads(&mut reads, grace).await;
                 }
                 Exit::Exited(code)
@@ -228,7 +245,7 @@ impl<P: Progress> Operation<P> {
                 .ok_or_else(|| io::Error::other("the console has no output"))?;
             let input = Input::Console(process.input());
             let op = self.clone();
-            let reads = tokio::spawn(async move { drain(output, Stream::Stdout, &op).await });
+            let reads = tokio::spawn(async move { drain_console(output, &op).await });
             return Ok((Child::Console(process), Some(input), reads));
         }
         let mut terminal = None;
@@ -306,8 +323,10 @@ impl Child {
     }
     /// Ask the tree to stop (SIGTERM on Unix; nothing on Windows).
     fn terminate(&self) {
-        if let Child::Piped { group, .. } = self {
-            group.terminate();
+        match self {
+            Child::Piped { group, .. } => group.terminate(),
+            #[cfg(windows)]
+            Child::Console(_) => {}
         }
     }
     /// End the whole tree now.
@@ -322,8 +341,10 @@ impl Child {
     /// it. A console's processes still end with the console, as a Unix
     /// terminal's do with its hangup.
     fn release(&mut self) {
-        if let Child::Piped { group, .. } = self {
-            group.release();
+        match self {
+            Child::Piped { group, .. } => group.release(),
+            #[cfg(windows)]
+            Child::Console(_) => {}
         }
     }
 }
@@ -352,7 +373,11 @@ impl Input {
 
 /// The console a sign-in's CLI runs on under Windows (an operation's
 /// [`Stdin::Terminal`], Claude's connector sign-in). Wide, so a sign-in URL
-/// stays on one line; short, since nothing keeps its screen.
+/// stays on one line; short, since nothing keeps its screen. `command`'s
+/// environment changes apply on top of the daemon's; an `env_clear()` does
+/// not ([`chimaera_pty::PtyProcess::spawn`]). Started in place on the async
+/// worker, as `tokio::process::Command::spawn` is: brief, and never waiting
+/// on the program.
 #[cfg(windows)]
 pub(crate) fn console(command: &std::process::Command) -> io::Result<chimaera_pty::PtyProcess> {
     chimaera_pty::PtyProcess::spawn(command, CONSOLE_COLS, CONSOLE_ROWS)
@@ -361,6 +386,11 @@ pub(crate) fn console(command: &std::process::Command) -> io::Result<chimaera_pt
 const CONSOLE_COLS: u16 = chimaera_pty::MAX_TERMINAL_COLS;
 #[cfg(windows)]
 const CONSOLE_ROWS: u16 = 24;
+/// How long a console's output may take to end after its program exited:
+/// the console's own close grace, then as long as a pipe gets after a stop
+/// (closing a console waits for its host to finish drawing). A program that
+/// left a descendant on the console never holds the result longer.
+const CONSOLE_END: Duration = chimaera_pty::PtyProcess::CLOSE_GRACE.saturating_add(TERM_GRACE);
 
 /// Every operation of one kind: at most one per agent, and the last result
 /// kept until a new start replaces it or the daemon restarts.
@@ -483,28 +513,39 @@ pub(crate) fn append_bytes_capped(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Terminal output minus its controls: ANSI CSI/OSC sequences and other
-/// control characters, newlines and tabs kept. A cursor move to another line
+/// control characters, newlines and tabs kept. A cursor move to another row
 /// counts as a newline: a ConPTY draws line breaks and blank lines that way
-/// (`ESC[3;1H`), and a URL must not run into the next line's words.
+/// (`ESC[3;1H`), and a URL must not run into the next line's words. A move
+/// within the row (a column, or an absolute move to the row the text is
+/// known to be on) adds nothing, so a URL redrawn in pieces stays whole; an
+/// absolute move while the row is unknown counts as another row.
 pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    // The cursor's row as far as the moves seen tell it (1-based); text
+    // that wraps at the terminal's width goes unnoticed.
+    let mut row: Option<u32> = None;
+    let mut params = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             match chars.peek() {
                 Some('[') => {
                     chars.next();
-                    // CSI: parameters/intermediates, then one final byte:
-                    // CUP, HVP, CNL, CPL or VPA move to another line.
+                    // CSI: parameters/intermediates, then one final byte.
+                    params.clear();
                     for c in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&c) {
-                            if matches!(c, 'H' | 'f' | 'E' | 'F' | 'd')
-                                && !out.is_empty()
-                                && !out.ends_with('\n')
-                            {
-                                out.push('\n');
+                            if let Some((to, breaks)) = row_move(c, &params, row) {
+                                if breaks && !out.is_empty() && !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                row = to;
                             }
                             break;
+                        }
+                        // Bounded: a cursor move's parameters are short.
+                        if params.len() < 32 {
+                            params.push(c);
                         }
                     }
                 }
@@ -527,11 +568,43 @@ pub(crate) fn strip_controls(text: &str) -> String {
             }
             continue;
         }
+        if c == '\n' {
+            row = row.map(|r| r.saturating_add(1));
+        }
         if !c.is_control() || matches!(c, '\n' | '\t') {
             out.push(c);
         }
     }
     out
+}
+
+/// What the CSI sequence ending in `fin` with `params` does to the cursor's
+/// row, from `row`: the row it lands on (`None` when unknown) and whether
+/// that is a line break in the text. `None` for anything but a row move.
+/// CUP, HVP and VPA move absolutely (a break unless the row is known to be
+/// the same), CNL and CPL to the start of another line (always a break), CUU
+/// and CUD up or down within a column (never one: a redraw, not a new line).
+fn row_move(fin: char, params: &str, row: Option<u32>) -> Option<(Option<u32>, bool)> {
+    // A private sequence (`ESC[?25h`) moves nothing.
+    if params.starts_with(['?', '<', '=', '>']) {
+        return None;
+    }
+    // The first parameter: missing or 0 means 1.
+    let first = params.split(';').next().unwrap_or("");
+    let n = if first.is_empty() {
+        Some(1)
+    } else {
+        first.parse::<u32>().ok().map(|n| n.max(1))
+    };
+    match fin {
+        'H' | 'f' | 'd' => Some((n, n.is_none() || row != n)),
+        'E' | 'B' => Some((row.zip(n).map(|(r, n)| r.saturating_add(n)), fin == 'E')),
+        'F' | 'A' => Some((
+            row.zip(n).map(|(r, n)| r.saturating_sub(n).max(1)),
+            fin == 'F',
+        )),
+        _ => None,
+    }
 }
 
 // --------------------------------------------------------------- process --
@@ -556,8 +629,10 @@ pub(crate) enum Stdin {
     /// CLI that treats a piped stdin as its input and stops asking (agy's
     /// print-mode login). Unix: echo is off; stdout and stderr stay pipes.
     /// Windows: the whole process runs on a ConPTY ([`console`]), whose
-    /// output is stdout and stderr in one ([`Stream::Stdout`]); whether a
-    /// typed line echoes is the CLI's console mode.
+    /// output is stdout and stderr in one ([`Stream::Stdout`]); a typed line
+    /// the console echoes is taken out of that output (`Unecho`), and the
+    /// output is waited for past a clean exit, since it ends only once the
+    /// console closes.
     Terminal { closed: &'static str },
 }
 
@@ -674,6 +749,91 @@ async fn drain<P: Progress>(mut pipe: impl AsyncRead + Unpin, stream: Stream, op
     }
 }
 
+/// [`drain`] for a console: its one stream, minus the echo of each line
+/// typed into it.
+#[cfg(windows)]
+async fn drain_console<P: Progress>(mut output: impl AsyncRead + Unpin, op: &Operation<P>) {
+    let mut buf = [0; 4096];
+    let mut unecho = Unecho::default();
+    while let Ok(n) = output.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let kept = unecho.filter(&buf[..n], &lock(&op.typed));
+        if !kept.is_empty() {
+            op.update(|p| p.on_output(Stream::Stdout, &kept));
+        }
+    }
+    let rest = unecho.finish();
+    if !rest.is_empty() {
+        op.update(|p| p.on_output(Stream::Stdout, &rest));
+    }
+}
+
+/// Takes the lines typed into a console out of what the console prints: a
+/// console in its usual (cooked) mode echoes a pasted code, and the output
+/// is kept and shown. Exact bytes only, never a pattern; an occurrence split
+/// across two reads is held back until the next one decides it.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Unecho {
+    /// The output's tail that is the start of a typed line, held back.
+    carry: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl Unecho {
+    /// Lines kept to take out: a sign-in types one code, perhaps a retry.
+    const LINES: usize = 4;
+    /// Bytes kept of each: a code is far shorter, and the scan's cost and
+    /// the carry stay bounded. A longer line loses only its start.
+    const LINE_BYTES: usize = 512;
+    /// Shorter lines are left in the output: they are no secret, and taking
+    /// them out would eat ordinary words.
+    const MIN_BYTES: usize = 4;
+
+    fn remember(typed: &mut Vec<Vec<u8>>, line: &str) {
+        let line = &line.as_bytes()[..line.len().min(Self::LINE_BYTES)];
+        if line.len() < Self::MIN_BYTES || typed.iter().any(|t| t == line) {
+            return;
+        }
+        if typed.len() == Self::LINES {
+            typed.remove(0);
+        }
+        typed.push(line.to_vec());
+    }
+
+    /// `chunk` without any typed line, minus a tail that may still become
+    /// one (kept for the next call).
+    fn filter(&mut self, chunk: &[u8], typed: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(buf.len());
+        let mut at = 0;
+        'scan: while at < buf.len() {
+            let rest = &buf[at..];
+            for line in typed {
+                if rest.starts_with(line) {
+                    at += line.len();
+                    continue 'scan;
+                }
+            }
+            if typed.iter().any(|line| line.starts_with(rest)) {
+                self.carry = rest.to_vec();
+                break;
+            }
+            out.push(buf[at]);
+            at += 1;
+        }
+        out
+    }
+
+    /// The output ended: a held-back tail was not a typed line after all.
+    fn finish(self) -> Vec<u8> {
+        self.carry
+    }
+}
+
 /// The next stdin line, or forever when there is no channel (the sender
 /// lives as long as the operation, so a closed channel is the same).
 async fn next_line(lines: &mut Option<mpsc::Receiver<String>>) -> String {
@@ -726,5 +886,53 @@ mod tests {
             ),
             "sign in:\nhttps://a.test/x\nEnter code: "
         );
+    }
+
+    #[test]
+    fn a_move_within_the_row_never_splits_a_url() {
+        let url = format!("https://a.test/{}", "x".repeat(300));
+        // An absolute move to the row the text is on, after a known row and
+        // after a newline counted from it.
+        assert_eq!(
+            strip_controls(&format!("\x1b[2;1H{url}\x1b[2;316Hrest")),
+            format!("{url}rest")
+        );
+        assert_eq!(
+            strip_controls(&format!(
+                "\x1b[1;1Hsign in:\n{url}\x1b[2;316Hrest\x1b[4;1Hdone"
+            )),
+            format!("sign in:\n{url}rest\ndone")
+        );
+        // Column-only moves and a redraw up or down a column add nothing.
+        assert_eq!(
+            strip_controls(&format!("{url}\x1b[316Gr\x1b[1Ce\x1b[1A\x1b[1Bst")),
+            format!("{url}rest")
+        );
+        // The next line is always another row, known or not.
+        assert_eq!(
+            strip_controls("one\x1b[Etwo\x1b[1Fthree"),
+            "one\ntwo\nthree"
+        );
+    }
+
+    #[test]
+    fn typed_lines_are_taken_out_of_the_echo_even_split_across_reads() {
+        let mut typed = Vec::new();
+        Unecho::remember(&mut typed, "4/0Abc_def");
+        // Too short to be a secret, left in the output.
+        Unecho::remember(&mut typed, "y");
+        assert_eq!(typed, [b"4/0Abc_def".to_vec()]);
+
+        let mut unecho = Unecho::default();
+        let mut out = unecho.filter(b"Enter the code: 4/0A", &typed);
+        out.extend(unecho.filter(b"bc_def\r\nok 4/0Abc_def 4/0", &typed));
+        out.extend(unecho.finish());
+        assert_eq!(out, b"Enter the code: \r\nok  4/0");
+
+        // A held-back start that never became the line is not lost.
+        let mut unecho = Unecho::default();
+        let mut out = unecho.filter(b"go 4/0", &typed);
+        out.extend(unecho.filter(b"x", &typed));
+        assert_eq!(out, b"go 4/0x");
     }
 }

@@ -316,7 +316,9 @@ app-build` (never the root `cargo`).
   Job Object for the tree, the console's startup cursor query answered by the daemon, Ctrl+C taken
   back before the spawn. The console merges stdout and stderr; a typed line ends with CR (Return);
   a cancel ends the tree at once (no polite stop), and the console host goes when its console
-  closes. Whether a typed code echoes is the CLI's own console mode (Unix turns echo off).
+  closes. A console echoes a typed code (Unix turns echo off), so the operation takes the exact
+  typed line out of the output it keeps; and since a console's output ends only once it closes, a
+  clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
   PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
   snippets), a per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its

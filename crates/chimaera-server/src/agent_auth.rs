@@ -1853,7 +1853,7 @@ mod tests {
             AgentKind::Antigravity,
             request("one"),
             console_script(&format!(
-                "[Console]::Out.WriteLine('visit {page}'); [Console]::Out.WriteLine(''); [Console]::Out.Write('Enter the code: '); $c = [Console]::In.ReadLine(); [Console]::Out.WriteLine('got ' + $c); exit 0"
+                "[Console]::Out.WriteLine('visit {page}'); [Console]::Out.WriteLine(''); [Console]::Out.Write('Enter the code: '); $c = [Console]::In.ReadLine(); [Console]::Out.WriteLine('got the code: ' + ($c -eq '4/0Abc_def')); exit 0"
             )),
         )
         .await;
@@ -1875,11 +1875,36 @@ mod tests {
             .operations
             .get(AgentKind::Antigravity)
             .unwrap();
-        let cli = strip_controls(&String::from_utf8_lossy(&op.snapshot().cli));
-        assert!(cli.contains("got 4/0Abc_def"), "{cli}");
+        let raw = String::from_utf8_lossy(&op.snapshot().cli).into_owned();
+        let cli = strip_controls(&raw);
+        // The line printed just before the exit, past the console's close.
+        assert!(cli.contains("got the code: True"), "{cli}");
+        // The console echoed the pasted code; the kept output never has it.
+        assert!(!raw.contains("4/0Abc_def"), "{raw}");
         // It exited 0, so the status command had the last word.
         assert_eq!(p.phase, Phase::Failed);
         assert!(p.message.contains("didn't confirm"), "{}", p.message);
+        assert!(!p.message.contains("4/0Abc_def"), "{}", p.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_console_sign_in_s_last_words_reach_the_failure() {
+        let state = state();
+        agy_stand_in(&state);
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(
+                "[Console]::Out.WriteLine('working'); \
+                 [Console]::Out.WriteLine('Error: the sign-in service said no'); exit 3",
+            ),
+        )
+        .await;
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        assert_eq!(p.phase, Phase::Failed);
+        assert!(p.message.contains("said no"), "{}", p.message);
     }
 
     #[cfg(windows)]

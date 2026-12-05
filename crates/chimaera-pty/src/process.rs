@@ -33,11 +33,6 @@ use crate::lock_unpoisoned;
 const OUTPUT_CHUNKS: usize = 64;
 /// Writes queued for the writer thread (lines of typed input).
 const INPUT_CHUNKS: usize = 8;
-/// After the program exits, how long the console is kept before it is
-/// closed: closing it is what ends the output stream on Windows (ConPTY keeps
-/// the pipe open for as long as the console lives), and the console needs a
-/// moment to draw the program's last words.
-const CLOSE_GRACE: Duration = Duration::from_millis(150);
 
 /// A cursor position report request (DSR 6). ConPTY sends one before
 /// anything else and draws nothing until it is answered; a CLI may send its
@@ -64,9 +59,25 @@ pub struct PtyProcess {
 }
 
 impl PtyProcess {
+    /// After the program exits, how long the console is kept before it is
+    /// closed: closing it is what ends the output stream on Windows (ConPTY
+    /// keeps the pipe open for as long as the console lives), and the console
+    /// needs a moment to draw the program's last words. A reader that wants
+    /// those words waits at least this long past the exit for the output's end.
+    pub const CLOSE_GRACE: Duration = Duration::from_millis(150);
+
     /// Run `command` (its program, arguments, working directory and
     /// environment changes; its stdio settings mean nothing here) on a new
     /// pseudo-terminal of `cols` x `rows`.
+    ///
+    /// The environment is the daemon's own plus `command`'s changes: an
+    /// `env_clear()` on `command` cannot be seen through `std::process::Command`
+    /// and is lost, so a caller that needs a clean environment removes each
+    /// name it must not pass instead.
+    ///
+    /// Blocking but brief (open the console, create the process, adopt it into
+    /// its job, start three threads), like `tokio::process::Command::spawn`,
+    /// which async callers run in place too; nothing here waits on the program.
     pub fn spawn(command: &std::process::Command, cols: u16, rows: u16) -> io::Result<Self> {
         crate::validate_dimensions(cols, rows).map_err(io::Error::other)?;
         let pty = native_pty_system()
@@ -160,7 +171,7 @@ impl PtyProcess {
                 .spawn(move || {
                     let code = child.wait().ok().map(|s| s.exit_code() as i32);
                     let _ = exit_tx.send(Some(code));
-                    std::thread::sleep(CLOSE_GRACE);
+                    std::thread::sleep(PtyProcess::CLOSE_GRACE);
                     // ClosePseudoConsole can wait for the console host to
                     // finish; this thread is the place to wait.
                     drop(lock_unpoisoned(&console).take());
@@ -277,7 +288,8 @@ impl PtyInput {
 
 /// `command` as portable-pty's builder: program, arguments, working
 /// directory, and each environment change (a removal included) on top of
-/// the inherited environment.
+/// the inherited environment. `get_envs` reports changes only, never an
+/// `env_clear()`: a cleared command gets the daemon's full environment here.
 fn builder(command: &std::process::Command) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(command.get_program());
     cmd.args(command.get_args());
