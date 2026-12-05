@@ -17,6 +17,7 @@ mod shell;
 mod tray;
 mod update;
 mod windows;
+mod wsl_beta;
 
 fn main() {
     // `chimaera-app agent-hook …`: this executable is the daemon (`--daemon`

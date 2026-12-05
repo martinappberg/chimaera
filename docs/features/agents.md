@@ -67,7 +67,7 @@ which the free plans still have. Once available, the host's account-specific cat
   restart the daemon looks for the agents it is about to bring back once, with a 75 s budget,
   so a shell that is slow just then does not retire the chats (one it still cannot ask retires
   them as before, without a further shell per chat). The shell is started with the signals that
-  end it at their defaults, because a detached daemon (a remote host, WSL) ignores the hang-up
+  end it at their defaults, because a detached daemon (on a remote host, say) ignores the hang-up
   and its children would inherit that.
   One login shell answers for every agent at once, and detections running together share it
   (`launcher::ShellProbes`), so a catalog read starts one shell rather than one per agent.

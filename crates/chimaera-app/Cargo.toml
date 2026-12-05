@@ -61,6 +61,10 @@ chimaera-remote = { path = "../chimaera-remote" }
 # `--daemon` embeds the server: the app is self-contained on every platform.
 chimaera-server = { path = "../chimaera-server" }
 
+[dev-dependencies]
+# Temp paths that remove themselves when a test ends (AGENTS.md).
+chimaera-core = { path = "../chimaera-core", features = ["test-support"] }
+
 # nix delivers the graceful SIGTERM in stop_local (Windows asks the daemon to
 # stop over its API instead).
 [target.'cfg(unix)'.dependencies]
@@ -97,9 +101,10 @@ notify-rust = "4.18"
 # Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
 # askpass helper's parent lookup (ToolHelp snapshot), and window state the
 # shell reads itself (maximized/minimized, the foreground window, the drawn
-# frame; shell.rs and shell/restore.rs).
+# frame; shell.rs and shell/restore.rs), and the WSL2 beta's distro in the
+# registry (wsl_beta.rs: read, never wsl.exe, at launch).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
 # Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
 # owns, made from the window's own environment, its events and its DevTools
 # protocol. And the paths of the files a page posts to the shell at a drop

@@ -75,6 +75,9 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "answer_askpass",
     "list_askpass",
     "cache_appearance",
+    "wsl_beta_status",
+    "wsl_beta_dismiss",
+    "wsl_beta_stop",
 ];
 
 /// Who may invoke a daemon-window command. Every daemon page holds the same
@@ -176,4 +179,8 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     ("answer_askpass", Authority::AnyWindow),
     ("list_askpass", Authority::AnyWindow),
     ("cache_appearance", Authority::AnyWindow),
+    // Names a distro on this machine and runs wsl.exe here.
+    ("wsl_beta_status", Authority::LocalOnly),
+    ("wsl_beta_dismiss", Authority::LocalOnly),
+    ("wsl_beta_stop", Authority::LocalOnly),
 ];

@@ -631,6 +631,7 @@
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [
