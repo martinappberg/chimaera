@@ -94,10 +94,12 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = "4.18"
 
-# Windows-only: the atomic replace in appearance.rs (MoveFileExW) and the
-# askpass helper's parent lookup (ToolHelp snapshot).
+# Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
+# askpass helper's parent lookup (ToolHelp snapshot), and window state the
+# shell reads itself (maximized/minimized, the foreground window, the drawn
+# frame; shell.rs and shell/restore.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
 # Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
 # owns, made from the window's own environment, its events and its DevTools
 # protocol. Must stay the webview2-com (and the `windows` it is built on) that
