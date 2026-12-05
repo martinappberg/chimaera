@@ -61,6 +61,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 | `transcript.rs` · `subagent.rs` | Bounded offline import of Claude's native transcripts (off the reactor); one subagent's conversation (`DriverQuery`, never journaled). |
 | `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is close stdin, the grace, then end the tree). |
 | `bin/fake-claude.rs` | The scripted fake claude for hermetic and live-UI tests. |
+| `bin/fake-login.rs` | A stand-in for agent CLIs' sign-in surfaces (Claude `auth`/`mcp`, agy's print-mode login and `models`) whose logins refuse a non-terminal stdin, for live checks of the daemon's sign-ins (an agent's custom executable). |
 | `tests/` | `wire_contract.rs` (golden shapes + the `chat-events.json` fixture), `manager.rs` (hermetic), `live.rs` / `acp_live.rs` (`just chat-smoke` / `just chat-smoke-acp`, billed). |
 
 ## Invariants (breaking these is a review failure)

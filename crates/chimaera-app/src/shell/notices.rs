@@ -414,7 +414,7 @@ fn focused_view(app: &AppHandle) -> Option<(WindowScope, Vec<WindowScope>)> {
     let focused = app
         .webview_windows()
         .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))?;
+        .find(crate::shell::window_has_focus)?;
     let windows = lock(&shell.windows);
     let scope = windows.get(focused.label())?.clone();
     let others = windows

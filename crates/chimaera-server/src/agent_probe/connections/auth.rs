@@ -333,21 +333,23 @@ async fn run(
             Some(&root),
             prelude.path(),
         );
-        let terminal = if attempt.kind == AgentKind::Claude {
-            Some(AuthPty::prepare(&mut command).map_err(|_| AuthPty::UNAVAILABLE)?)
+        // Claude's callback prompt needs a terminal on both ends; Codex reads
+        // the callback from a pipe.
+        let (mut terminal, mut child, group) = if attempt.kind == AgentKind::Claude {
+            (Some(AuthPty::spawn(command)?), None, None)
         } else {
             command.stdin(Stdio::piped());
-            None
+            own_tree(&mut command);
+            let child = command
+                .spawn()
+                .map_err(|_| "Couldn't start the agent's sign-in flow.")?;
+            drop(command);
+            let group = GroupKill::of(&child);
+            (None, Some(child), Some(group))
         };
-        own_tree(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|_| "Couldn't start the agent's sign-in flow.")?;
-        drop(command);
-        let group = GroupKill::of(&child);
-        let mut stdin = child.stdin.take();
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
+        let mut stdin = child.as_mut().and_then(|c| c.stdin.take());
+        let mut stdout = child.as_mut().and_then(|c| c.stdout.take());
+        let mut stderr = child.as_mut().and_then(|c| c.stderr.take());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let (mut out_done, mut err_done) = (false, terminal.is_some());
@@ -355,7 +357,7 @@ async fn run(
         while !out_done || !err_done {
             tokio::select! {
                 read = async {
-                    match &terminal {
+                    match &mut terminal {
                         Some(pty) => pty.read(&mut out_buf).await,
                         None => stdout.as_mut().expect("piped stdout").read(&mut out_buf).await,
                     }
@@ -368,7 +370,7 @@ async fn run(
                     err_done = n == 0; err.extend_from_slice(&err_buf[..n]);
                 }
                 Some(Input::Callback(url)) = input.recv() => {
-                    let result = if let Some(pty) = &terminal {
+                    let result = if let Some(pty) = &mut terminal {
                         // Claude's terminal readline treats Return as CR.
                         pty.write_all(format!("{url}\r").as_bytes()).await
                     } else {
@@ -402,12 +404,19 @@ async fn run(
                 }
             }
         }
-        let exit = child
-            .wait()
-            .await
-            .map_err(|_| "Couldn't finish the sign-in flow.")?;
+        let success = match &mut terminal {
+            Some(pty) => pty.wait().await,
+            None => child
+                .as_mut()
+                .expect("spawned without a terminal")
+                .wait()
+                .await
+                .map(|s| s.success()),
+        }
+        .map_err(|_| "Couldn't finish the sign-in flow.")?;
         drop(group);
-        if !exit.success() {
+        drop(terminal);
+        if !success {
             return Err("The provider sign-in did not complete. Try again, or check the connection in the agent.");
         }
         attempt.update("verifying", None);

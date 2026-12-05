@@ -1579,8 +1579,7 @@ mod tests {
         assert!(failure_tail(&"x".repeat(1000)).chars().count() <= 301);
     }
 
-    // The login stand-ins are shell scripts.
-    #[cfg(unix)]
+    // The login stand-ins are shell scripts on Unix, PowerShell on Windows.
     fn state() -> Arc<AppState> {
         let root = chimaera_core::test_support::temp_path(format!(
             "chimaera-auth-{}",
@@ -1595,7 +1594,6 @@ mod tests {
             root.join("config"),
         ))
     }
-    #[cfg(unix)]
     fn request(id: &str) -> Request {
         Request {
             workspace_id: "test".into(),
@@ -1615,7 +1613,6 @@ mod tests {
             no_browser: false,
         }
     }
-    #[cfg(unix)]
     async fn wait_for(
         state: &AppState,
         kind: AgentKind,
@@ -1794,6 +1791,167 @@ mod tests {
         let cli = String::from_utf8_lossy(&op.snapshot().cli).into_owned();
         assert!(cli.contains("got 4/0Abc_def"), "{cli}");
         assert!(!cli.contains("4/0Abc_def\ngot"), "echo is off: {cli}");
+    }
+
+    /// A PowerShell login stand-in on a terminal (`Stdin::Terminal`): like
+    /// agy's print mode, a stdin that isn't a terminal ends it.
+    #[cfg(windows)]
+    fn console_script(body: &str) -> Launch {
+        Launch::Browser {
+            argv: vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "if ([Console]::IsInputRedirected) {{ [Console]::Out.WriteLine('stdin is not a terminal'); exit 4 }}; {body}"
+                ),
+            ],
+            env: vec![],
+            stdin: true,
+            terminal: true,
+            cwd: std::env::temp_dir(),
+            no_browser: false,
+        }
+    }
+
+    /// The verdict's status command: a stand-in that answers nothing
+    /// readable, never the host's real agy.
+    #[cfg(windows)]
+    fn agy_stand_in(state: &AppState) {
+        let stand_in = chimaera_core::test_support::temp_path(format!(
+            "chimaera-auth-agy-{}.cmd",
+            chimaera_core::generate_token()
+        ));
+        std::fs::write(&stand_in, "@exit /b 0\r\n").unwrap();
+        lock(&state.agent_bins).insert(
+            AgentKind::Antigravity,
+            crate::launcher::AgentDetection {
+                path: Ok(stand_in),
+                version: None,
+                managed: false,
+                explicit: false,
+                mtime: None,
+                unchecked: None,
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn antigravity_s_pasted_code_reaches_it_through_a_console() {
+        let state = state();
+        agy_stand_in(&state);
+        // A page longer than the console is wide, then a blank line (which
+        // a ConPTY draws as a cursor move) and the prompt: the page must
+        // still come out whole, and alone.
+        let page = format!(
+            "https://accounts.google.com/o/oauth2/auth?state={}",
+            "a".repeat(600)
+        );
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(&format!(
+                "[Console]::Out.WriteLine('visit {page}'); [Console]::Out.WriteLine(''); [Console]::Out.Write('Enter the code: '); $c = [Console]::In.ReadLine(); [Console]::Out.WriteLine('got the code: ' + ($c -eq '4/0Abc_def')); exit 0"
+            )),
+        )
+        .await;
+        let p = wait_for(&state, AgentKind::Antigravity, |p| p.url.is_some()).await;
+        assert_eq!(p.url.as_deref(), Some(page.as_str()));
+        assert!(p.accepts_code && p.running());
+        let fed = code(
+            State(state.clone()),
+            AxPath(("agy".into(), "one".into())),
+            Json(Code {
+                code: "4/0Abc_def".into(),
+            }),
+        )
+        .await;
+        assert_eq!(fed.status(), StatusCode::OK);
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        let op = state
+            .agent_auth
+            .operations
+            .get(AgentKind::Antigravity)
+            .unwrap();
+        let raw = String::from_utf8_lossy(&op.snapshot().cli).into_owned();
+        let cli = strip_controls(&raw);
+        // The line printed just before the exit, past the console's close.
+        assert!(cli.contains("got the code: True"), "{cli}");
+        // The console echoed the pasted code; the kept output never has it.
+        assert!(!raw.contains("4/0Abc_def"), "{raw}");
+        // It exited 0, so the status command had the last word.
+        assert_eq!(p.phase, Phase::Failed);
+        assert!(p.message.contains("didn't confirm"), "{}", p.message);
+        assert!(!p.message.contains("4/0Abc_def"), "{}", p.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_console_sign_in_s_last_words_reach_the_failure() {
+        let state = state();
+        agy_stand_in(&state);
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(
+                "[Console]::Out.WriteLine('working'); \
+                 [Console]::Out.WriteLine('Error: the sign-in service said no'); exit 3",
+            ),
+        )
+        .await;
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        assert_eq!(p.phase, Phase::Failed);
+        assert!(p.message.contains("said no"), "{}", p.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_a_console_sign_in_leaves_no_process_behind() {
+        let state = state();
+        agy_stand_in(&state);
+        start_operation(
+            state.clone(),
+            AgentKind::Antigravity,
+            request("one"),
+            console_script(
+                "$p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','120','127.0.0.1'; \
+                 [Console]::Out.WriteLine('pids ' + $PID + ' ' + $p.Id + ' https://accounts.google.com/o/x '); \
+                 [Console]::In.ReadLine()",
+            ),
+        )
+        .await;
+        wait_for(&state, AgentKind::Antigravity, |p| p.url.is_some()).await;
+        let op = state
+            .agent_auth
+            .operations
+            .get(AgentKind::Antigravity)
+            .unwrap();
+        let cli = strip_controls(&String::from_utf8_lossy(&op.snapshot().cli));
+        let pids: Vec<u32> = cli
+            .split("pids ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .take(2)
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        let cancelled = cancel(State(state.clone()), AxPath(("agy".into(), "one".into()))).await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        let p = wait_for(&state, AgentKind::Antigravity, |p| !p.running()).await;
+        assert_eq!(p.phase, Phase::Cancelled);
+        // A job's termination lands a moment after it is asked for.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(pid) = pids
+            .iter()
+            .find(|pid| chimaera_core::proc::pid_alive(**pid))
+        {
+            assert!(Instant::now() < deadline, "{pid} outlived the cancel");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[cfg(unix)]
