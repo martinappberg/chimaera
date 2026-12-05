@@ -7,14 +7,20 @@
 //! zero attached clients. Clients are ephemeral: [`SessionManager::attach`]
 //! returns a snapshot escape stream that reconstructs the terminal in a fresh
 //! xterm.js instance, plus live output/event receivers and an input sender.
+//!
+//! [`PtyProcess`] is the other shape: one short-lived program on its own
+//! pty with no session around it, for a daemon job that must give a CLI a
+//! terminal (a sign-in) and only reads its output.
 
 pub mod exec;
 pub mod marks;
+mod process;
 mod session;
 mod snapshot;
 
 pub use exec::{ExecError, ExecMode, ExecOptions, ExecOutcome, ExecStage};
 pub use marks::{CommandMeta, CommandSource, CommandView, Marks, ShellPhase};
+pub use process::{PtyInput, PtyOutput, PtyProcess};
 pub use session::KILL_ESCALATION_GRACE;
 
 #[cfg(test)]

@@ -29,9 +29,7 @@ fn main() {
         .nth(1)
         .is_some_and(|a| a == chimaera_server::AGENT_HOOK_SUBCOMMAND)
     {
-        std::process::exit(chimaera_server::run_agent_hook(
-            std::env::args_os().skip(2),
-        ));
+        std::process::exit(chimaera_server::run_agent_hook(std::env::args_os().skip(2)));
     }
 
     // The other three roles. `--askpass <prompt>` (on Windows: ssh running

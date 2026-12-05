@@ -1394,19 +1394,23 @@ const DROPPED_PATHS_MAX: usize = 32;
 /// daemon's machine, so the page asks here and references the file where it
 /// is instead of copying it into the workspace.
 ///
-/// macOS only: AppKit keeps the drag pasteboard's contents after a drop
-/// until the next drag begins. Elsewhere the answer is empty and the page
-/// uploads, as before. The pasteboard is the system's, so it may describe a
+/// macOS: AppKit keeps the drag pasteboard's contents after a drop until the
+/// next drag begins. The pasteboard is the system's, so it may describe a
 /// drag that was not this drop (one synthesized by a page, say): the page
 /// pairs each entry with its `File` by name and size and uploads what it
-/// cannot pair. Local windows only (`require_local`): a remote host's page
-/// has no claim on this machine's file names.
+/// cannot pair. Windows: the page posted the dropped `File`s to the shell
+/// under `drop_id`, in `posts` posts, just before asking (`webview_drop`),
+/// and the answer is their paths. Linux: empty, and the page uploads. Local
+/// windows only (`require_local`): a remote host's page has no claim on this
+/// machine's file names.
 #[tauri::command]
 pub(super) async fn dropped_paths(
     webview: tauri::WebviewWindow,
+    drop_id: Option<String>,
+    posts: Option<u32>,
 ) -> Result<Vec<DroppedPath>, String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let paths = drag_pasteboard_paths();
+    let paths = drag_paths(&webview, drop_id, posts.unwrap_or(1)).await;
     tauri::async_runtime::spawn_blocking(move || {
         paths
             .into_iter()
@@ -1476,8 +1480,54 @@ fn drag_pasteboard_paths() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
-fn drag_pasteboard_paths() -> Vec<std::path::PathBuf> {
+#[cfg(target_os = "macos")]
+async fn drag_paths(
+    _webview: &tauri::WebviewWindow,
+    _drop_id: Option<String>,
+    _posts: u32,
+) -> Vec<std::path::PathBuf> {
+    drag_pasteboard_paths()
+}
+
+/// The paths the page posted under `drop_id`. The posts and this command
+/// reach the shell on separate channels (web messages, the IPC request),
+/// so a post may land a moment after the question; past `DROP_POST_WAIT`
+/// the answer is what arrived, and the page uploads the rest. One drop per
+/// window waits at a time: a later drop's post replaces it, and it gets
+/// nothing.
+#[cfg(windows)]
+async fn drag_paths(
+    webview: &tauri::WebviewWindow,
+    drop_id: Option<String>,
+    posts: u32,
+) -> Vec<std::path::PathBuf> {
+    const DROP_POST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    const DROP_POST_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+    let Some(id) = drop_id.filter(|id| super::webview_drop::valid_id(id)) else {
+        return Vec::new();
+    };
+    let deadline = tokio::time::Instant::now() + DROP_POST_WAIT;
+    loop {
+        let late = tokio::time::Instant::now() >= deadline;
+        let taken = webview
+            .try_state::<super::webview_drop::DropStash>()
+            .and_then(|stash| stash.take(webview.label(), &id, if late { 0 } else { posts }));
+        if let Some(paths) = taken {
+            return paths;
+        }
+        if late {
+            return Vec::new();
+        }
+        tokio::time::sleep(DROP_POST_TICK).await;
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn drag_paths(
+    _webview: &tauri::WebviewWindow,
+    _drop_id: Option<String>,
+    _posts: u32,
+) -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
