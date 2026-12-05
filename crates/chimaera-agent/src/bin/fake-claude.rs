@@ -43,9 +43,10 @@
 //! and fails one check; `/goal clear` clears it; "Stop the loop." stops both;
 //! a message with "everything" runs the `showcase` turn instead),
 //! `resume-notice` (a resume that left a background shell unfinished, as
-//! 2.1.337 frames it: the CLI runs its own notice as a turn with no API call
-//! before it reads the first message, so that turn's `result` lands between
-//! the message's `queued` and `started`; every turn ends itself).
+//! 2.1.337 frames it: the CLI closes the shell at startup and writes a
+//! `result` for that, with no API call, before it reads the first message,
+//! so the result lands between the message's `queued` and `started`; every
+//! turn ends itself).
 
 use std::io::{BufRead, Write};
 
@@ -133,6 +134,10 @@ fn main() {
                 emit(
                     json!({"type":"system","subtype":"hook_response","hook_id":"hook-2","outcome":"cancelled"}),
                 );
+            }
+            // Live 2.1.337: it lands before the answer to `initialize`.
+            if mode == "resume-notice" {
+                emit(unfinished_shell_notification());
             }
             emit(json!({
                 "type": "control_response",
@@ -1258,15 +1263,23 @@ fn tool_result_with(id: &str, content: &str, result: Value) {
     );
 }
 
-/// `loop` mode's `system/init`: 2.1.310 names each scheduler fire on its
-/// `started` frame and says so with `lifecycle_wakeup_source_v1`.
-/// The first message after a resume that left a background shell unfinished
-/// (the transcript of a real 2.1.337 session; PROTOCOL.md Pass 71). The CLI
-/// has queued its own "Background shell command didn't finish before the
-/// previous session ended" notice ahead of the message and runs it as a
-/// turn: `system/init`, then a `result` with no API call and no message
-/// uuids. Only then is the message read (`started`) and answered, by a
-/// result that names it.
+/// What a resumed 2.1.337 writes at startup for a background shell the
+/// previous process left unfinished (captured live, PROTOCOL.md Pass 71).
+fn unfinished_shell_notification() -> Value {
+    json!({ "type": "system", "subtype": "task_notification", "task_id": "b52mbecjc",
+        "tool_use_id": "toolu_0156Xpb3rigEuPofnkwkcqHZ", "status": "stopped",
+        "reason": "unfinished_at_resume", "output_file": "",
+        "summary": "Background shell command didn't finish before the previous session ended",
+        "session_id": "fake-native-1" })
+}
+
+/// A message sent while a resumed 2.1.337 is still closing a background
+/// shell the previous process left unfinished (PROTOCOL.md Pass 71). The CLI
+/// writes a `result` for that close (no API call, no message uuids,
+/// `origin: task-notification`; captured live) before it reads the message,
+/// so the result lands between the message's `queued` and `started` (the
+/// order of the CLI's own transcript of the session that showed the bug).
+/// The message is then answered by a result that names it.
 fn run_resume_notice_turn(frame: &Value, first: bool) {
     let uuid = frame["uuid"].as_str().unwrap_or_default().to_string();
     let lifecycle = |state: &str| {
@@ -1284,8 +1297,9 @@ fn run_resume_notice_turn(frame: &Value, first: bool) {
         init();
         emit(
             json!({ "type": "result", "subtype": "success", "is_error": false,
-            "session_id": "fake-native-1", "num_turns": 0, "duration_ms": 1608,
-            "duration_api_ms": 0, "stop_reason": null, "total_cost_usd": 0.42,
+            "session_id": "fake-native-1", "num_turns": 0, "duration_ms": 1103,
+            "duration_api_ms": 0, "stop_reason": null, "total_cost_usd": 0, "result": "",
+            "result_index": 0, "origin": { "kind": "task-notification" },
             "usage": { "input_tokens": 0, "output_tokens": 0, "iterations": [] } }),
         );
     }
@@ -1296,13 +1310,15 @@ fn run_resume_notice_turn(frame: &Value, first: bool) {
     emit(
         json!({ "type": "result", "subtype": "success", "is_error": false,
         "session_id": "fake-native-1", "num_turns": 1, "duration_ms": 900,
-        "stop_reason": "end_turn", "total_cost_usd": 0.43,
+        "stop_reason": "end_turn", "total_cost_usd": 0.43, "result_index": 1,
         "usage": { "input_tokens": 12, "output_tokens": 9 },
         "user_message_uuid": uuid, "user_message_uuids": [uuid] }),
     );
     lifecycle("completed");
 }
 
+/// `loop` mode's `system/init`: 2.1.310 names each scheduler fire on its
+/// `started` frame and says so with `lifecycle_wakeup_source_v1`.
 fn loop_init() -> Value {
     json!({ "type": "system", "subtype": "init", "session_id": "fake-native-1",
         "model": "fake-model", "permissionMode": "default", "slash_commands": ["compact"],

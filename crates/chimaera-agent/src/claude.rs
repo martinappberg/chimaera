@@ -4442,14 +4442,16 @@ impl ClaudeMapper {
     }
 
     /// Whether this `result` ends a turn the CLI ran before reading the
-    /// message the open turn was sent for. Live 2.1.337: after a resume that
-    /// left a background shell unfinished, the CLI runs its own notice as a
-    /// turn first, with no API call, and that turn's result lands between
-    /// the message's `queued` and `started` frames. A result names every
-    /// message its turn consumed (`user_message_uuids`), so one that names
-    /// the message is its own turn even if `started` never came. Anything
-    /// else ends the open turn, as before: the CLI must have said the
-    /// message waits.
+    /// message the open turn was sent for. Live 2.1.337 (Pass 71): a resumed
+    /// process that finds a background shell with no record of its end
+    /// closes it at startup and writes a `result` for that, with no API call
+    /// and `origin: {kind: "task-notification"}`. A message sent before that
+    /// result is read after it. A result names every message its turn
+    /// consumed (`user_message_uuids`), so one that names the message is its
+    /// own turn even if `started` never came. One that does not is the
+    /// CLI's own when it says so (`origin`), or when the CLI has said the
+    /// message still waits (`queued` without `started`). Anything else ends
+    /// the open turn, as before.
     fn result_is_ahead_of_opener(&mut self, frame: &Value) -> bool {
         let Some(opener) = self.unread_opener.as_mut() else {
             return false;
@@ -4459,7 +4461,9 @@ impl ClaudeMapper {
             || frame["user_message_uuids"]
                 .as_array()
                 .is_some_and(|read| read.iter().any(|u| u.as_str() == id));
-        if self.turn_active && self.native_queue == Some(true) && opener.queued && !named {
+        let own = frame["origin"]["kind"] == "task-notification";
+        let waits = self.native_queue == Some(true) && opener.queued;
+        if self.turn_active && !named && (own || waits) {
             opener.result_set_aside = true;
             return true;
         }
@@ -8297,12 +8301,14 @@ pub(crate) mod tests {
             "capabilities": ["msg_lifecycle_v1"] })
     }
 
-    /// The `result` of a turn the CLI ran by itself, with no API call (live
-    /// 2.1.283 and 2.1.337): no message uuids, the previous total cost.
+    /// The `result` a resumed 2.1.337 writes for closing a background shell
+    /// the previous process left unfinished (captured live, Pass 71): no API
+    /// call, no message uuids, and its own word for what it was.
     fn own_turn_result() -> Value {
         json!({ "type": "result", "subtype": "success", "is_error": false,
-            "num_turns": 0, "duration_ms": 1608, "duration_api_ms": 0,
-            "stop_reason": null, "total_cost_usd": 0.42, "usage": { "iterations": [] } })
+            "num_turns": 0, "duration_ms": 1103, "duration_api_ms": 0,
+            "stop_reason": null, "total_cost_usd": 0, "result": "", "result_index": 0,
+            "origin": { "kind": "task-notification" }, "usage": { "iterations": [] } })
     }
 
     fn turn_marks(events: &[AgentEvent]) -> Vec<String> {
@@ -8317,49 +8323,52 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A resume that left a background shell unfinished (the transcript of a
-    /// real 2.1.337 session): the CLI runs its own "didn't finish before the
-    /// previous session ended" notice as a turn first, and that turn's
-    /// `result` lands between the sent message's `queued` and `started`. It
-    /// is not the message's turn: the turn the send opened stays open and
-    /// takes the answer, instead of ending empty and leaving the answer in a
-    /// turn nobody sent.
+    /// A resume that left a background shell unfinished (live 2.1.337): the
+    /// CLI closes the shell at startup and writes a `result` for that. A
+    /// message sent before that result is read only after it, so the result
+    /// lands before the message's `started`, and it can outrun its `queued`
+    /// too. It is not the message's turn: the turn the send opened stays
+    /// open and takes the answer, instead of ending empty and leaving the
+    /// answer in a turn nobody sent.
     #[test]
     fn a_result_before_the_sent_message_is_read_does_not_end_its_turn() {
-        let mut m = mapper();
-        let (ours, step) = send_text(&mut m, "which file did I ask for?", false);
-        let mut events = step.events;
-        for frame in [
-            lifecycle_init(),
-            lifecycle(&ours, "queued"),
-            own_turn_result(),
-            lifecycle(&ours, "started"),
-            lifecycle_init(),
-            text_frame("msg-1", "claude-sonnet-5-5", "notes.md"),
-        ] {
-            events.extend(m.on_frame(&frame).events);
-        }
-        assert_eq!(turn_marks(&events), ["start t1"], "{events:?}");
-        assert!(m.turn_active, "the message's turn is still running");
+        for queued_first in [true, false] {
+            let mut m = mapper();
+            let (ours, step) = send_text(&mut m, "which file did I ask for?", false);
+            let mut events = step.events;
+            let mut frames = vec![lifecycle_init(), own_turn_result()];
+            frames.insert(if queued_first { 1 } else { 2 }, lifecycle(&ours, "queued"));
+            frames.extend([
+                lifecycle(&ours, "started"),
+                lifecycle_init(),
+                text_frame("msg-1", "claude-sonnet-5-5", "notes.md"),
+            ]);
+            for frame in frames {
+                events.extend(m.on_frame(&frame).events);
+            }
+            assert_eq!(turn_marks(&events), ["start t1"], "{events:?}");
+            assert!(m.turn_active, "the message's turn is still running");
 
-        let mut answered = result_frame();
-        answered["user_message_uuids"] = json!([ours]);
-        events.extend(m.on_frame(&answered).events);
-        events.extend(m.on_frame(&lifecycle(&ours, "completed")).events);
-        assert_eq!(turn_marks(&events), ["start t1", "done t1"], "{events:?}");
-        assert!(!m.turn_active);
+            let mut answered = result_frame();
+            answered["user_message_uuids"] = json!([ours]);
+            events.extend(m.on_frame(&answered).events);
+            events.extend(m.on_frame(&lifecycle(&ours, "completed")).events);
+            assert_eq!(turn_marks(&events), ["start t1", "done t1"], "{events:?}");
+            assert!(!m.turn_active);
+        }
     }
 
-    /// Only a message the CLI said is waiting holds its turn open: a result
-    /// with no `queued` frame before it, or one that names the message (a
-    /// `started` frame that never came), ends the turn as before.
+    /// A result that does not say it is the CLI's own holds the turn open
+    /// only while the CLI has said the message waits (`queued`, no
+    /// `started`). One that names the message (a `started` frame that never
+    /// came), or one with neither sign, ends the turn as before.
     #[test]
-    fn a_result_ends_the_turn_unless_the_message_is_known_to_wait() {
+    fn a_result_ends_the_turn_unless_it_is_known_to_be_the_clis_own() {
         let mut m = mapper();
         m.on_frame(&lifecycle_init());
         send_text(&mut m, "one", false);
-        let step = m.on_frame(&own_turn_result());
-        assert_eq!(turn_marks(&step.events), ["done t1"], "no queued frame");
+        let step = m.on_frame(&result_frame());
+        assert_eq!(turn_marks(&step.events), ["done t1"], "no sign at all");
 
         let (ours, _) = send_text(&mut m, "two", false);
         m.on_frame(&lifecycle(&ours, "queued"));
@@ -8368,13 +8377,30 @@ pub(crate) mod tests {
         let step = m.on_frame(&named);
         assert_eq!(turn_marks(&step.events), ["done t2"], "the result names it");
 
-        // A CLI that reports no lifecycle never says a message waits.
+        let (ours, _) = send_text(&mut m, "three", false);
+        m.on_frame(&lifecycle(&ours, "queued"));
+        let step = m.on_frame(&result_frame());
+        assert!(turn_marks(&step.events).is_empty(), "it still waits");
+        m.on_frame(&lifecycle(&ours, "started"));
+        let step = m.on_frame(&result_frame());
+        assert_eq!(
+            turn_marks(&step.events),
+            ["done t3"],
+            "read: the next is its own"
+        );
+
+        // A CLI that reports no lifecycle never says a message waits, but
+        // its own word for a result still counts.
         let mut old = mapper();
         old.on_frame(&json!({ "type": "system", "subtype": "init", "session_id": "native-1" }));
-        let (ours, _) = send_text(&mut old, "three", false);
-        old.on_frame(&lifecycle(&ours, "queued"));
-        let step = old.on_frame(&own_turn_result());
+        send_text(&mut old, "four", false);
+        assert!(turn_marks(&old.on_frame(&own_turn_result()).events).is_empty());
+        let step = old.on_frame(&result_frame());
         assert_eq!(turn_marks(&step.events), ["done t1"]);
+        let (ours, _) = send_text(&mut old, "five", false);
+        old.on_frame(&lifecycle(&ours, "queued"));
+        let step = old.on_frame(&result_frame());
+        assert_eq!(turn_marks(&step.events), ["done t2"]);
     }
 
     /// The CLI dropping the waiting message after its own turn's result was
