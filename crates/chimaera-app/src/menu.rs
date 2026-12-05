@@ -4,6 +4,13 @@
 //! (or focuses the one unused launcher). Items the page handles are forwarded
 //! as a "menu" event to the focused window (see onMenu in native.ts); Reload
 //! Window instead runs a fixed script in it (see [`RELOAD_WINDOW_JS`]).
+//!
+//! On Windows, WebView2 keeps keystrokes from the menu while the page has
+//! focus, so the page runs these accelerators itself (`menuChord` in web-ui's
+//! keys.ts; a focused terminal keeps Ctrl+W/Ctrl+T). There New Window and Quit
+//! carry no accelerator: Ctrl+Shift+N is the page's New Empty Pane, Ctrl+Q
+//! belongs to shells (zsh push-line), and Quit is the File menu's item (Alt+F4
+//! closes a window, as in VS Code).
 
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, Wry};
@@ -23,6 +30,17 @@ pub(crate) struct MenuState {
 const RELOAD_WINDOW_CHORD: &str = "CmdOrCtrl+R";
 #[cfg(not(target_os = "macos"))]
 const RELOAD_WINDOW_CHORD: &str = "F5";
+
+/// New Window's and Quit's chords; none on Windows (see the module doc).
+/// Mirrored in web-ui's keys.ts `APP_MENU`.
+#[cfg(not(windows))]
+const NEW_WINDOW_CHORD: Option<&str> = Some("CmdOrCtrl+Shift+N");
+#[cfg(windows)]
+const NEW_WINDOW_CHORD: Option<&str> = None;
+#[cfg(not(windows))]
+const QUIT_CHORD: Option<&str> = Some("CmdOrCtrl+Q");
+#[cfg(windows)]
+const QUIT_CHORD: Option<&str> = None;
 
 /// Reload Window runs in the page, not as a webview reload: the page's gate
 /// holds it while unsaved edits or unsent chat drafts would be lost (a native
@@ -55,9 +73,12 @@ pub fn install(app: &App) -> tauri::Result<()> {
     // deciding anything) so it routes through `request_quit`: windows with
     // unsaved edits are asked first (shell/unsaved.rs), and the quit intent is
     // flagged so the window set survives for the next launch.
-    let quit = MenuItemBuilder::with_id("quit", "Quit Chimaera")
-        .accelerator("CmdOrCtrl+Q")
-        .build(handle)?;
+    let quit = MenuItemBuilder::with_id("quit", "Quit Chimaera");
+    let quit = match QUIT_CHORD {
+        Some(chord) => quit.accelerator(chord),
+        None => quit,
+    }
+    .build(handle)?;
 
     // The platform convention beside About: an explicit ask that always
     // answers — the page checks the app and its daemon and shows the result,
@@ -83,12 +104,14 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .item(&quit)
         .build()?;
 
+    let new_window = MenuItemBuilder::with_id("new-window", "New Window");
+    let new_window = match NEW_WINDOW_CHORD {
+        Some(chord) => new_window.accelerator(chord),
+        None => new_window,
+    }
+    .build(handle)?;
     let file = SubmenuBuilder::new(handle, "File")
-        .item(
-            &MenuItemBuilder::with_id("new-window", "New Window")
-                .accelerator("CmdOrCtrl+Shift+N")
-                .build(handle)?,
-        )
+        .item(&new_window)
         .separator()
         .item(
             &MenuItemBuilder::with_id("new-terminal", "New Terminal")
