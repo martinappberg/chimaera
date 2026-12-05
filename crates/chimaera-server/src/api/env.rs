@@ -22,7 +22,10 @@ pub(crate) fn session_env(
         ("CHIMAERA_THEME".to_string(), theme.to_string()),
         ("CHIMAERA_SHIMS".to_string(), shims),
     ];
-    if let Some(path) = prelude {
+    // Windows has no shell that would source it: the spawn lays the
+    // prelude's captured environment over this instead
+    // (`environment::overlay_prelude`), and the variable is scrubbed.
+    if let Some(path) = prelude.filter(|_| cfg!(unix)) {
         env.push(("CHIMAERA_PRELUDE".to_string(), path.display().to_string()));
     }
     env

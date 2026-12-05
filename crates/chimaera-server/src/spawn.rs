@@ -92,7 +92,8 @@ pub(crate) async fn spawn_session(
         spec.prelude.as_deref(),
         startup.as_deref(),
     );
-    let env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    crate::environment::overlay_prelude(prelude.as_deref(), &cwd, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let mut opts = chimaera_pty::SpawnOpts {
         cwd,

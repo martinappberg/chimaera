@@ -516,14 +516,16 @@ async fn login_env_cached(
 }
 
 /// Windows has no login shell to ask: the daemon's own environment is the
-/// one its terminals and agents get, so it is a job's too.
+/// one its terminals and agents get, with what the PowerShell prelude set
+/// laid over it, so it is a job's too. A prelude that did not apply adds
+/// nothing, as for a session.
 #[cfg(windows)]
 async fn capture_env(
-    _state: &Arc<AppState>,
-    _ws: Option<&str>,
+    state: &Arc<AppState>,
+    ws: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     let launcher = crate::api::launcher_context_env();
-    let env: Vec<(String, String)> = std::env::vars()
+    let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
             !k.is_empty()
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -541,6 +543,10 @@ async fn capture_env(
         .collect();
     if env.is_empty() {
         return Err("the daemon has no environment".into());
+    }
+    let prelude = crate::agent_probe::ProbePrelude::write(state, ws).await;
+    if let Some(applied) = prelude.path().and_then(crate::environment::applied_prelude) {
+        applied.apply_to(&mut env);
     }
     Ok(env)
 }

@@ -352,6 +352,12 @@ impl ProbePrelude {
         .await
         .ok()
         .flatten();
+        // Windows runs it here, once per prelude text (reused after), for
+        // `base_command` to lay over each command.
+        #[cfg(windows)]
+        if let Some(path) = &path {
+            crate::environment::apply_probe_prelude(path).await;
+        }
         // Every probe holds one of these before it builds its command, so
         // this is where the login shell's environment is made ready for
         // `base_command`.
@@ -374,6 +380,8 @@ impl Drop for ProbePrelude {
         let Some(path) = self.0.take() else {
             return;
         };
+        #[cfg(windows)]
+        crate::environment::forget_applied(&path);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn_blocking(move || crate::environment::remove_prelude_path(&path));
@@ -408,7 +416,10 @@ pub(crate) fn base_command(
     // A probe reads; it never updates an install. agy's updater would
     // otherwise spawn from a `/usage` read and overwrite the binary it was
     // started from (a managed activation link included), whoever owns it.
+    // Windows: what the prelude set, captured when the `ProbePrelude` was
+    // written; nothing there sources the file.
     let mut env: Vec<(String, String)> = prelude
+        .filter(|_| cfg!(unix))
         .map(|path| ("CHIMAERA_PRELUDE".to_string(), path.display().to_string()))
         .into_iter()
         .chain([crate::runtimes::agy_no_self_update()])
@@ -416,6 +427,10 @@ pub(crate) fn base_command(
     // The same rc exports a chat gets (`CLAUDE_CONFIG_DIR`, a proxy): a probe
     // that read a different environment would answer for a different install.
     crate::shell_env::overlay_current(&mut env);
+    #[cfg(windows)]
+    if let Some(applied) = prelude.and_then(crate::environment::applied_prelude) {
+        applied.overlay(&mut env, &std::env::var("PATH").unwrap_or_default());
+    }
     for name in crate::api::spawn_env_remove(&env) {
         cmd.env_remove(name);
     }
@@ -1400,6 +1415,9 @@ pub(crate) async fn refresh_probes(state: &AppState) {
     state.probes.envs.invalidate();
     // "Check again" covers what the user's rc files export too.
     crate::shell_env::invalidate();
+    // And, on Windows, what the PowerShell prelude sets (it may compute it).
+    #[cfg(windows)]
+    crate::environment::forget_captures();
     // "Check again" means the agents too: a cached detection miss must not
     // outlive the user's explicit ask.
     crate::launcher::forget_misses(state);

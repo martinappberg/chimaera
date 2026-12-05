@@ -6,9 +6,7 @@ async fn environment_round_trip_and_validation() {
     let state = test_state();
 
     // Fresh daemon: empty map (scopes absent, not null husks).
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(env_of(&state).await, serde_json::json!({}));
 
     // PUT the whole map; entries are objects (future-proofed for profiles).
     let map = serde_json::json!({
@@ -23,9 +21,7 @@ async fn environment_round_trip_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, map);
+    assert_eq!(env_of(&state).await, map);
 
     // Empty-text entries are normalized away, not persisted as husks.
     let (status, _) = request(
@@ -39,9 +35,8 @@ async fn environment_round_trip_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (_, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
     assert_eq!(
-        body,
+        env_of(&state).await,
         serde_json::json!({"workspaces": {"w-keep": {"text": "ml git"}}})
     );
 
@@ -101,14 +96,17 @@ async fn environment_hand_edit_on_disk_is_picked_up() {
     // Corrupt on-disk content degrades to empty, never an error.
     std::fs::write(&path, "not json").unwrap();
     lock(&state.env_preludes).force_stale_for_tests();
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(env_of(&state).await, serde_json::json!({}));
 }
 
+/// GET /environment's map, after checking the `shell` it names: what
+/// this host runs prelude text as.
 async fn env_of(state: &Arc<AppState>) -> serde_json::Value {
-    let (status, body) = request(state, Method::GET, "/api/v1/environment", None).await;
+    let (status, mut body) = request(state, Method::GET, "/api/v1/environment", None).await;
     assert_eq!(status, StatusCode::OK);
+    let shell = body.as_object_mut().unwrap().remove("shell");
+    let expected = if cfg!(windows) { "powershell" } else { "posix" };
+    assert_eq!(shell, Some(serde_json::json!(expected)));
     body
 }
 
@@ -484,8 +482,6 @@ async fn hand_edits_of_both_stores_land_after_one_poll() {
         lock(&state.env_preludes).data_cached().workspaces["w-1"].text,
         "ml hand-edited"
     );
-    // Preludes are POSIX shell: a Windows spawn never gets one.
-    #[cfg(unix)]
     {
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)
             .expect("the polled workspace prelude");
@@ -526,8 +522,6 @@ async fn environment_prelude_answers_from_the_cache_while_the_read_is_stalled() 
     });
     stall.wait_entered().await;
 
-    // Preludes are POSIX shell: a Windows spawn never gets one.
-    #[cfg(unix)]
     {
         let session = format!("env-prelude-stalled-{}", std::process::id());
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)

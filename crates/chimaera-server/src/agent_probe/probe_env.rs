@@ -202,15 +202,19 @@ async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env>
 }
 
 /// Windows has no login shell to read: a variable the user sets lives in
-/// the registry, which the daemon's own environment already carries (and
-/// Environment preludes are POSIX, applied nowhere there). So a probe's CLIs
-/// get that environment and run directly.
+/// the registry, which the daemon's own environment already carries. So a
+/// probe's CLIs get that environment, with what the PowerShell prelude set
+/// laid over it (run when `prelude` was written, `ProbePrelude::write`), and
+/// run directly. A prelude that did not apply is a failed capture.
 #[cfg(windows)]
-async fn capture(_shell: &str, _prelude: Option<&Path>, _cwd: &Path) -> Option<Env> {
-    let env: Vec<(String, String)> = std::env::vars_os()
+async fn capture(_shell: &str, prelude: Option<&Path>, _cwd: &Path) -> Option<Env> {
+    let mut env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(name, _)| !spawn_owned(name))
         .collect();
+    if let Some(prelude) = prelude {
+        crate::environment::applied_prelude(prelude)?.apply_to(&mut env);
+    }
     // Windows spells it `Path`.
     env.iter()
         .any(|(name, value)| name.eq_ignore_ascii_case("PATH") && !value.is_empty())
