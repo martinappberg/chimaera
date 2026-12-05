@@ -433,7 +433,8 @@ const DEFS = {
   "notifications.sound": {
     title: "Play a Sound",
     category: "Notifications",
-    description: "Notifications play the system notification sound.",
+    description:
+      "Notifications play Chimaera's soft sounds: one when an agent finishes, one when it needs you, one for its messages. A turn that ends while work still runs in the background notifies without a sound.",
     type: "boolean",
     default: true,
     scope: "daemon",

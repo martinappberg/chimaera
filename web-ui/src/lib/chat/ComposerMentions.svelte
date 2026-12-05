@@ -15,7 +15,7 @@
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import { mentionableAgents } from "./agentMentions";
   import FileIcon from "../shared/FileIcon.svelte";
-  import { extractFileRefs } from "../shared/fileRef";
+  import { extractFileRefs, quotedMentionBody } from "../shared/fileRef";
   import { mayHoldTokens, tokenSpans, type UploadTokens } from "./uploadTokens";
   import { replyTagKind, type ReplyTagKind } from "./replyTags";
 
@@ -162,8 +162,7 @@
 
   /** The whole mention's path, without its `@` and quotes. */
   function pathOf(mention: string): string {
-    const body = mention.slice(1);
-    return body.startsWith('"') && body.endsWith('"') ? body.slice(1, -1) : body;
+    return quotedMentionBody(mention) ?? mention.slice(1);
   }
 
   // Hover is read off the textarea (the mirror takes no pointer events):

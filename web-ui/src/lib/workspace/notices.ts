@@ -17,6 +17,13 @@
  *   per-notice `tag`, so two tabs posting the same notice collapse into one
  *   alert (the browser replaces same-tag notifications silently).
  * - A newer alert about the same session closes this tab's older one.
+ *
+ * Sound: Chimaera's own (`public/sounds/`, one per kind of news, made by
+ * `scripts/gen-notification-sounds.mjs`). A Web Lock per notice picks the one
+ * tab that sounds it: it plays the sound and posts silently, or, where the
+ * page may not play audio (no user activation yet), posts with the system's
+ * sound. Its siblings post only once it has, silently: a same-tag
+ * replacement makes no sound. An interim notice (`quiet`) plays nothing.
  */
 
 import { getSetting } from "../settings/store.svelte";
@@ -46,6 +53,8 @@ export interface Notice {
   title: string;
   subtitle: string;
   body: string;
+  /** An interim turn end (background work still running): no sound. */
+  quiet: boolean;
   at_ms: number;
   age_ms: number;
 }
@@ -145,13 +154,100 @@ export function deliverBrowserNotices(notices: readonly Notice[], ctx: NoticeCon
 }
 
 function post(n: Notice, ctx: NoticeContext): void {
+  if (!getSetting("notifications.sound") || n.quiet) {
+    show(n, ctx, true);
+    return;
+  }
+  void soundOnce(n).then((silent) => show(n, ctx, silent));
+}
+
+/** How long the sounding tab holds a notice's lock after it posted: past
+ *  every sibling's claim wait, so none of them takes the lock after it. */
+const SOUND_HOLD_MS = 3000;
+/** How long an AudioContext may take to start before the system sound plays. */
+const SOUND_START_MS = 250;
+
+/** The sound file for a kind of news (the native shell maps kinds the same). */
+function soundFile(kind: NoticeKind): string {
+  if (kind === "done") return "chimaera-finished.wav";
+  if (kind === "agent") return "chimaera-message.wav";
+  return "chimaera-needs-you.wav";
+}
+
+function canPlayOwnSound(): boolean {
+  // Autoplay needs the page to have been interacted with at least once.
+  return typeof AudioContext !== "undefined" && navigator.userActivation?.hasBeenActive !== false;
+}
+
+/** Sound this notice once across this daemon's tabs; resolves whether this
+ *  tab's notification should be silent. The lock holder sounds it (its own
+ *  sound, else the system's through its notification); a sibling waits for
+ *  the holder to post and release, then posts silently, so the holder's
+ *  notification is the one that makes the sound. */
+function soundOnce(n: Notice): Promise<boolean> {
+  const locks = navigator.locks;
+  if (locks === undefined) return startSound(n.kind);
+  const name = `chimaera-notice-sound:${location.host}:${n.id}`;
+  return new Promise((resolve) => {
+    locks
+      .request(name, { ifAvailable: true }, async (lock) => {
+        if (lock === null) {
+          await locks.request(name, async () => {});
+          resolve(true);
+          return;
+        }
+        resolve(await startSound(n.kind));
+        await new Promise((r) => setTimeout(r, SOUND_HOLD_MS));
+      })
+      .catch(() => resolve(false));
+  });
+}
+
+const soundBytes = new Map<string, Promise<ArrayBuffer>>();
+
+/** Start the sound in a context of its own, closed when it ends: an idle
+ *  AudioContext keeps the audio device awake. False = it can't play here. */
+async function startSound(kind: NoticeKind): Promise<boolean> {
+  if (!canPlayOwnSound()) return false;
+  const audio = new AudioContext();
+  await Promise.race([audio.resume().catch(() => {}), new Promise((r) => setTimeout(r, SOUND_START_MS))]);
+  if (audio.state !== "running") {
+    void audio.close();
+    return false;
+  }
+  const url = new URL(`${import.meta.env.BASE_URL}sounds/${soundFile(kind)}`, location.href).href;
+  try {
+    let bytes = soundBytes.get(url);
+    if (bytes === undefined) {
+      bytes = fetch(url).then((r) => {
+        if (!r.ok) throw new Error(`${r.status}`);
+        return r.arrayBuffer();
+      });
+      soundBytes.set(url, bytes);
+    }
+    // decodeAudioData detaches its argument; the cache keeps the original.
+    const buffer = await audio.decodeAudioData((await bytes).slice(0));
+    const source = audio.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audio.destination);
+    source.onended = () => void audio.close();
+    source.start();
+    return true;
+  } catch {
+    soundBytes.delete(url);
+    void audio.close();
+    return false;
+  }
+}
+
+function show(n: Notice, ctx: NoticeContext, silent: boolean): void {
   const body = [n.subtitle, n.body].filter((s) => s !== "").join("\n");
   let alert: Notification;
   try {
     alert = new Notification(n.title, {
       body,
       tag: `chimaera:${location.host}:${n.id}`,
-      silent: !getSetting("notifications.sound"),
+      silent,
     });
   } catch {
     return; // e.g. a browser that only allows notifications from a service worker

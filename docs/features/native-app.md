@@ -223,8 +223,8 @@ app-build` (never the root `cargo`).
 
 ## Notifications
 
-- Native OS notifications (agent finished / awaiting approval / error / an agent's own `notify`),
-  the Dock badge + bounce, and click-to-session routing live in the shell (`shell/notices.rs` over
+- Native OS notifications (agent finished / awaiting approval / error / an agent's own `notify`)
+  with Chimaera's own sounds (`bundle.resources` in `tauri.conf.json`), the Dock badge + bounce, and click-to-session routing live in the shell (`shell/notices.rs` over
   `notify.rs`) — see [notifications.md](notifications.md) for the whole feature.
 
 ## Signed self-update (app + daemon)

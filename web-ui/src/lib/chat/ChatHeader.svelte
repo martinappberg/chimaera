@@ -1,10 +1,13 @@
 <script lang="ts">
   /**
    * The chat header strip: identity chip, the model / permission-mode / effort
-   * pickers, ultracode + thinking toggles, and the live status (stop, and the
-   * usage meter: context and plan limits). It renders and toggles the shared `menu` state but
+   * pickers, ultracode + thinking toggles, and the live status (the session's
+   * links and changed files, and the usage meter: context and plan limits).
+   * Stopping a turn is the composer's: nothing here comes or goes with a
+   * turn, so the bar never moves. It renders and toggles the shared `menu` state but
    * the picks themselves are the host's callbacks (they ride socket.send).
    */
+  import type { Snippet } from "svelte";
   import { toolbarPopover } from "../shared/toolbarPopover";
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import EffortPopover from "./EffortPopover.svelte";
@@ -18,7 +21,6 @@
   import type { ModelChoice } from "./modelPicker";
   import ModelPicker from "./ModelPicker.svelte";
   import UsageMeter from "./UsageMeter.svelte";
-  import { clickVia } from "./stopConfirm";
   import type { UsageRow } from "../shared/usage";
 
   interface Props {
@@ -48,10 +50,6 @@
     onPickEffort: (id: string) => void;
     onToggleUltracode: () => void;
     onToggleThinking: () => void;
-    /** The Stop, pressed by keyboard or pointer (the hint names which). */
-    onInterrupt: (via: "key" | "pointer") => void;
-    /** A Stop is waiting for its second press (the composer says why). */
-    stopArmed?: boolean;
     /** Turn the agent's Remote Control bridge on/off (claude: the
      *  `remote_control` control; codex answers with a pointer to its daemon). */
     onSetRemoteControl: (enabled: boolean) => void;
@@ -72,6 +70,9 @@
      *  own stream has reported none. */
     accountLimits?: UsageRow[];
     accountLimitReached?: boolean;
+    /** The session's links and changed files (the pane supplies them),
+     *  ahead of the usage meter. */
+    context?: Snippet;
   }
 
   let {
@@ -89,6 +90,7 @@
     onSignIn,
     accountLimits = [],
     accountLimitReached = false,
+    context,
     canPickModel,
     allowCustomModel = false,
     canPickMode,
@@ -107,8 +109,6 @@
     onPickEffort,
     onToggleUltracode,
     onToggleThinking,
-    onInterrupt,
-    stopArmed = false,
     onSetRemoteControl,
   }: Props = $props();
 
@@ -351,9 +351,7 @@
   </div>
   <span class="spacer"></span>
   <div class="session-status">
-  {#if store.running || store.compacting}
-    <button class="stop" class:armed={stopArmed} data-stop-control="stop" onclick={(e) => onInterrupt(clickVia(e))} aria-label="Stop" title="interrupt the agent (Esc)"><span class="stop-mark" aria-hidden="true"></span><span class="stop-label">Stop</span></button>
-  {/if}
+  {#if context}<div class="session-context">{@render context()}</div>{/if}
   <UsageMeter
     contextPct={store.contextPct}
     contextTokens={store.contextTokens}
@@ -588,7 +586,13 @@
     color: var(--accent);
   }
   .spacer { flex: 1; }
-  .session-status { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  /* A crowded bar shortens the link names here first, down to their floors
+     (this group's own minimum width, so no min-width: 0); past that the
+     pickers shorten, and nothing here is cut. */
+  .session-status { flex: 0 2 auto; display: flex; align-items: center; gap: 6px; }
+  /* The pills stand a little taller here than in a tab bar, to sit level
+     with the model pill. */
+  .session-context { --link-chip-height: 20px; flex: 0 1 auto; display: flex; align-items: center; gap: 4px; }
   .primary-picker { flex: 0 1 auto; min-width: 0; }
   .primary-picker .chip { max-width: 100%; }
   .pick-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -598,14 +602,10 @@
   .options-menu .menu-row { display: flex; gap: 16px; justify-content: space-between; }
   .options-menu .menu-row span { color: var(--muted); }
   .options-heading { padding: 8px 12px; font-size: var(--text-xs); color: var(--muted); white-space: normal; }
-  .chip:focus-visible, .stop:focus-visible, .menu-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
-  .stop { flex: none; white-space: nowrap; }
-  .stop { height: var(--pane-control-size); }
+  .chip:focus-visible, .menu-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
   @container pane-chrome (max-width: 620px) {
     .agent-name { display: none; }
     .agent-id { border: 0; margin: 0; padding: 0; }
-    .stop { width: var(--pane-control-size); padding: 0; }
-    .stop-label { display: none; }
   }
   /* Small chat panes have two deliberate rows: session/status, then selectors.
      Their height stays fixed as a turn starts, stops, or reports a limit. */
@@ -618,34 +618,11 @@
     .effort-picker { grid-row: 2; grid-column: 3; }
     .extras { grid-row: 2; grid-column: 4; }
     .primary-picker .chip { width: 100%; justify-content: space-between; }
-    .session-status { grid-row: 1; grid-column: 2 / 5; justify-self: end; max-width: 100%; }
+    .session-status { grid-row: 1; grid-column: 2 / 5; justify-self: end; min-width: 0; max-width: 100%; }
     .spacer { display: none; }
     .strip.no-mode .model-picker,
     .strip.no-effort .model-picker { grid-column: 1 / 3; }
     .strip.no-effort .mode-picker { grid-column: 3; }
     .strip.no-mode.no-effort .model-picker { grid-column: 1 / 4; }
-  }
-  .stop {
-    font: inherit;
-    font-size: var(--text-xs);
-    border: 1px solid var(--edge);
-    color: var(--fg);
-    background: var(--term-bg);
-    border-radius: 6px;
-    padding: 0 9px;
-    line-height: 1.35;
-    cursor: pointer;
-    transition: background-color 0.12s ease;
-  }
-  .stop { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
-  .stop-mark { width: 6px; height: 6px; border-radius: 1px; background: currentColor; }
-  .stop:hover {
-    background: var(--row-hover);
-  }
-  /* Waiting for the second press: the composer's note says what else stops. */
-  .stop.armed {
-    color: var(--warn);
-    border-color: color-mix(in srgb, var(--warn) 55%, var(--edge));
-    background: color-mix(in srgb, var(--warn) 10%, var(--term-bg));
   }
 </style>

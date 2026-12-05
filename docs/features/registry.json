@@ -450,7 +450,8 @@
         "web-ui/src/lib/net/localDrop.ts",
         "web-ui/src/lib/chat/images.ts",
         "web-ui/src/lib/shared/reference.ts",
-        "web-ui/src/lib/shared/fileHandle.ts"
+        "web-ui/src/lib/shared/fileHandle.ts",
+        "web-ui/src/lib/layout/osDrag.ts"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -526,7 +527,8 @@
         "crates/chimaera-server/src/git/**",
         "web-ui/src/lib/workspace/Git*",
         "web-ui/src/lib/workspace/git*.ts",
-        "web-ui/src/lib/workspace/SessionChangesView.svelte"
+        "web-ui/src/lib/workspace/SessionChangesView.svelte",
+        "web-ui/src/lib/workspace/ChangesChip.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -573,7 +575,9 @@
       "paths": [
         "crates/chimaera-server/src/mcp.rs",
         "crates/chimaera-server/src/links.rs",
-        "web-ui/src/lib/workspace/agentLinks.ts"
+        "web-ui/src/lib/workspace/agentLinks.ts",
+        "web-ui/src/lib/workspace/linkChips.ts",
+        "web-ui/src/lib/workspace/LinkChips.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -660,7 +664,9 @@
         "crates/chimaera-app/src/shell/notices.rs",
         "crates/chimaera-app/src/notify.rs",
         "web-ui/src/lib/workspace/notices.ts",
-        "web-ui/src/lib/settings/NotificationStatus.svelte"
+        "web-ui/src/lib/settings/NotificationStatus.svelte",
+        "web-ui/public/sounds/*.wav",
+        "scripts/gen-notification-sounds.mjs"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",

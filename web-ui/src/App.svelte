@@ -313,6 +313,7 @@
   } from "./lib/layout/dnd";
   import { createCrossWindow } from "./lib/layout/crossWindowController";
   import { createDragStart } from "./lib/layout/dragStart";
+  import { createOsDragTracker } from "./lib/layout/osDrag";
   import {
     chordDigit,
     fontChord,
@@ -1744,6 +1745,7 @@
       window.removeEventListener("dragover", onWindowDragOver);
       window.removeEventListener("dragleave", onWindowDragLeave);
       window.removeEventListener("drop", onWindowDrop);
+      osDrag.end();
       stopChordHints();
       setReferenceHandler(null);
       setCommitReferenceHandler(null);
@@ -1985,8 +1987,11 @@
   }
 
   /** Depth-counted dragenter/leave so child enter/leave churn never flickers
-   *  the drop overlay off mid-drag. */
-  let osDragDepth = 0;
+   *  the drop overlay off mid-drag, plus a dragover-silence watchdog: WebKit
+   *  can end a drag with neither a balanced leave nor a drop (osDrag.ts). */
+  const osDrag = createOsDragTracker(() => {
+    if (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir") dropSpot = null;
+  });
 
   function isOsFileDrag(e: DragEvent): boolean {
     return e.dataTransfer?.types.includes("Files") ?? false;
@@ -1995,7 +2000,7 @@
   function onWindowDragEnter(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth += 1;
+    osDrag.enter();
   }
 
   function onWindowDragOver(e: DragEvent): void {
@@ -2006,6 +2011,7 @@
     // breaks text/URL drop into the composer and every other input).
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
+    osDrag.over();
     // A folder target (Finder column / FILES-tree dir) wins over the session
     // pane it may sit inside — dropping onto the file manager uploads THERE.
     const folder = folderTargetAt(e.clientX, e.clientY);
@@ -2035,10 +2041,7 @@
 
   function onWindowDragLeave(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
-    osDragDepth = Math.max(0, osDragDepth - 1);
-    if (osDragDepth === 0 && (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir")) {
-      dropSpot = null;
-    }
+    osDrag.leave();
   }
 
   function onWindowDrop(e: DragEvent): void {
@@ -2046,9 +2049,7 @@
     // input must keep its native behavior, so gate before preventDefault.
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth = 0;
-    const spot = dropSpot;
-    if (spot?.kind === "upload" || spot?.kind === "uploadDir") dropSpot = null;
+    osDrag.end();
     const dt = e.dataTransfer;
     if (dt === null) return;
     // Read files AND directory-ness synchronously — webkitGetAsEntry is only
@@ -6568,7 +6569,10 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
+    /* clip, not hidden: nothing may scroll the whole workbench out of place
+       (see layout/Pane.svelte's .pane). */
     overflow: hidden;
+    overflow: clip;
   }
 
   .native-drag-region {

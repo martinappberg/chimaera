@@ -129,7 +129,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   and Graphite Dark. Terracotta (ivory and charcoal, a clay accent) and Graphite (true neutrals, a
   soft green accent) are Chimaera's own pairs; the rest start from their canonical palettes with
   surfaces stepped for the rail/pane layering. A stored id the registry no longer knows falls back to
-  the mode's Chimaera default.
+  the mode's Chimaera default. The Light Theme and Dark Theme rows show the palettes as cards on an
+  even grid under the row's text (two to four columns by width), at every width
+  (`SettingRow.svelte`).
 - **Legibility contract** (`themes.contrast.test.ts`) — every color a theme uses as text holds
   WCAG 4.5:1 on its pane sheet (comments 3.8, muted also 4:1 on a selected row, terminal ANSI 4.5 /
   bright 3.5); a canonical tone that misses is moved by OKLab lightness only, hue and chroma kept,

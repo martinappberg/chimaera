@@ -15,7 +15,8 @@
  *   paper.pdf#page=3&xywh=72,90,200,120  data.csv#row=5-9  demo.mp4#t=12,20
  *   (a locator: `locator.ts` parses it into the spot the viewer reveals)
  *   @src/x.ts (a Claude mention)  @"raw data/qc report.tsv" (Claude's quoted
- *   mention, what its completion writes for a spaced path)  a/src/x.rs (a
+ *   mention, what its completion writes for a spaced path; also when smart
+ *   quotes curled it: `quotedMentions`)  a/src/x.rs (a
  *   diff side: sent as written, the daemon strips the prefix when the path
  *   misses)  …/figs/plot.png (a TUI abbreviation: the tail is sent, the
  *   daemon suffix-matches it).
@@ -384,11 +385,141 @@ const LOCATOR_TAIL_RE = /#([A-Za-z]{1,8})$/;
 const LOCATOR_REST_RE = /[^\s|、，；。「」『』【】〈〉《》]*/y;
 /** Python tracebacks: `File "x.py", line 12` carries its line outside. */
 const TRACEBACK_LINE_RE = /^["']?,\s*line\s+(\d{1,7})\b/;
-/** Claude's quoted mention, `@"raw data/qc report.tsv"`, led in the way its
- *  prompt-attachment extractor requires (start, whitespace, `。、？！`). Its
- *  extractor lets the quotes span lines; no path holds a line break, so
- *  here they don't, and a stray `@"` never swallows the next line. */
-const QUOTED_MENTION_RE = /(^|[\s。、？！])@"([^"\r\n]+)"/gu;
+/** What may stand before a quoted mention's `@`, as claude's
+ *  prompt-attachment extractor requires (or the start of the text). */
+const MENTION_LEAD_RE = /[\s。、？！]/u;
+
+/** Claude's quoted mention, `@"raw data/qc report.tsv"`, found in `text`. */
+export interface QuotedMention {
+  /** [start, end) of the whole mention, `@` through its closing quote. */
+  start: number;
+  end: number;
+  /** Between the quotes, verbatim. */
+  body: string;
+  /** Written in claude's exact form: straight quotes at both ends. */
+  straight: boolean;
+}
+
+/** A quoted mention's body is a path, and no path is longer than the
+ *  daemon's ceiling: a scan for the closing quote stops there, so a long
+ *  line of unclosed `@“` costs one bounded scan each, never one to its end. */
+const QUOTED_BODY_MAX = FILE_REF_MAX_BYTES;
+/** A body that already reads as a whole path: `…/shot.png`, `…/dir/`. */
+const WHOLE_PATH_RE = /(?:\/|\.[\p{L}][\p{L}\p{N}_]{0,15})$/u;
+const SPACE_RE = /\s/;
+
+/** Whether the `”` at `i` stands where smart quotes curl a closing quote:
+ *  before whitespace or the end of the line, sentence punctuation and
+ *  closing wrappers aside. One inside a name (`Offert ”Lund”.pdf`) is not. */
+function endsMention(text: string, i: number): boolean {
+  let j = i + 1;
+  while (j < text.length && (TRAIL.has(text[j]) || CLOSERS.has(text[j]))) j++;
+  return j >= text.length || SPACE_RE.test(text[j]);
+}
+
+/**
+ * Every quoted mention in `text`, in order. Claude's grammar is
+ * `@"…"`, straight quotes only; macOS smart-quote substitution (on in the
+ * native app's web view, which checks the words around the caret as the
+ * user types on past a mention) rewrites the closing `"` into `”` — and, if
+ * its range reaches back, the opening one into `“` or `”`. So a mention
+ * opened by any of them closes at the first `"`, or at the first `”` that
+ * does not pair with a `“` inside the name (`@"my “best” plot.png"` stays
+ * one path). `straightenQuotedMentions` puts claude's form back before the
+ * text reaches the agent.
+ *
+ * A mention whose opening quote is still straight was written whole
+ * (`@"path"`), so a `”` in it is the closing quote only where smart quotes
+ * would have put one (`endsMention`); any other is part of the name, which
+ * `"` then closes as written. A name may even hold such a `”` before a
+ * space (`Offert ”Lund” final.pdf`): unless the text up to it already reads
+ * as a whole path, a `"` that ends a word further on, before any other
+ * mention, is the closing quote instead.
+ *
+ * Claude's extractor lets the quotes span lines; no path holds a line
+ * break, so here they don't, and a stray `@"` never swallows the next line.
+ */
+export function quotedMentions(text: string): QuotedMention[] {
+  const out: QuotedMention[] = [];
+  // The line being scanned, and its last quote that could close a mention:
+  // an opener past it has no closing quote and is not scanned at all.
+  let lineEnd = -1;
+  let lastCloser = -1;
+  for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
+    const open = text[at + 1];
+    if (open !== '"' && open !== "“" && open !== "”") continue;
+    if (at > 0 && !MENTION_LEAD_RE.test(text[at - 1])) continue;
+    if (at >= lineEnd) {
+      const nl = text.indexOf("\n", at);
+      const cr = text.indexOf("\r", at);
+      lineEnd = Math.min(nl < 0 ? text.length : nl, cr < 0 ? text.length : cr);
+      lastCloser = Math.max(text.lastIndexOf('"', lineEnd - 1), text.lastIndexOf("”", lineEnd - 1));
+    }
+    if (lastCloser < at + 3) continue;
+    const straightOpen = open === '"';
+    const stop = Math.min(lastCloser, at + 2 + QUOTED_BODY_MAX);
+    let depth = 0;
+    let close = -1;
+    let curled = -1;
+    for (let i = at + 2; i <= stop; i++) {
+      const c = text[i];
+      if (c === '"') {
+        if (curled < 0) close = i;
+        else if (text[i - 1] !== "@" && !SPACE_RE.test(text[i - 1])) close = i;
+        break;
+      }
+      if (c === "“") depth += 1;
+      else if (c === "”") {
+        if (depth > 0) depth -= 1;
+        else if (!straightOpen) {
+          close = i;
+          break;
+        } else if (curled < 0 && endsMention(text, i)) {
+          curled = i;
+          if (WHOLE_PATH_RE.test(text.slice(at + 2, i))) break;
+        }
+      }
+    }
+    if (close < 0) close = curled;
+    if (close <= at + 2) continue;
+    out.push({
+      start: at,
+      end: close + 1,
+      body: text.slice(at + 2, close),
+      straight: straightOpen && text[close] === '"',
+    });
+    at = close;
+  }
+  return out;
+}
+
+/** The body of `mention` when the whole of it is one quoted mention
+ *  (`@"a b.png"`, or one smart quotes rewrote), else null. */
+export function quotedMentionBody(mention: string): string | null {
+  const [q] = quotedMentions(mention);
+  return q !== undefined && q.start === 0 && q.end === mention.length ? q.body : null;
+}
+
+/**
+ * `text` with every quoted mention smart quotes rewrote put back in
+ * claude's form, `@"…"` — the one normalization, applied to the text that
+ * leaves the composer. One whose opening quote is still straight was
+ * written as a mention (a drop, a pick, claude's completion) and is always
+ * fixed; one opened by a typographic quote only when it names a path, so
+ * curly-quoted prose after an `@` is never turned into a mention.
+ */
+export function straightenQuotedMentions(text: string): string {
+  if (!text.includes("@")) return text;
+  let out = "";
+  let last = 0;
+  for (const q of quotedMentions(text)) {
+    if (q.straight) continue;
+    if (text[q.start + 1] !== '"' && quotedRef(q.body, false) === null) continue;
+    out += `${text.slice(last, q.start)}@"${q.body}"`;
+    last = q.end;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
 
 /**
  * A quoted mention's body as the reference it names. Claude reads the body
@@ -419,11 +550,9 @@ export function extractFileRefs(text: string, opts: { bare?: boolean } = {}): Fo
   const out: FoundRef[] = [];
   const bare = opts.bare === true;
   let from = 0;
-  for (const q of text.matchAll(QUOTED_MENTION_RE)) {
-    const start = q.index + q[1].length;
-    const end = q.index + q[0].length;
+  for (const { start, end, body } of text.includes("@") ? quotedMentions(text) : []) {
     tokenRefs(text.slice(from, start), from, bare, out);
-    const ref = quotedRef(q[2], bare);
+    const ref = quotedRef(body, bare);
     if (ref !== null) out.push({ ref, start, end });
     from = end;
   }
