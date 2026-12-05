@@ -9,7 +9,7 @@
    * fixed height with an expand toggle; nothing loads until the card is
    * near.
    *
-   * In the macOS app the page runs in a web view of its own laid over the
+   * In the macOS and Windows apps the page runs in a web view of its own laid over the
    * card (`shared/paneView.ts`, embedded): an iframe here shares the
    * window's web process, and one 50 MB report took that process past 8 GB
    * and froze the window, chat included (2026-11-04). The view is cropped to

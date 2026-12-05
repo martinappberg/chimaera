@@ -40,7 +40,7 @@ One line each; the full ownership per file is in the
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
-| `shell/native_view.rs` + `shell/native_view/mac.rs` | Pane views as shell-owned `WKWebView`s (macOS), and the agent browser's app engine (`native_view_drive`). |
+| `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
 | `shell/mission_control.rs` · `shell/print_frame.rs` | macOS: Mission Control detection; a frame's `window.print()`. |
 | `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
