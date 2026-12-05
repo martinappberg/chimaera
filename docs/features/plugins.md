@@ -322,7 +322,11 @@ login node up to three agents are asked side by side
     it everywhere. The daemon (`plugins/agent_install.rs`) runs `plugins/install-agent.sh` with
     the same arguments, login shell and Environment as the terminal path, as a bounded job per
     agent: no terminal, its own process group, output capped and stripped of terminal
-    controls, stopped after 5 minutes. A second click for the same install joins it; another
+    controls, stopped after 5 minutes. On Windows, which has no POSIX shell for that script, the
+    job runs the same commands itself, one after another (`<agent> plugin marketplace add` or
+    `update`, then `plugin install` or `update`), each started directly with its arguments
+    inside the job's Job Object, with the same output cap, deadline and cancel; an install
+    there is always this background job, never a terminal. A second click for the same install joins it; another
     install for that agent while one runs is refused (409); different agents run at once. The
     jobs ride the agent-plugins report (`installs`), so a reload or another window mid-install
     shows the row busy; a start, a finish and an acknowledgement advance the `agent_plugins`
@@ -1067,8 +1071,8 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   - **Wiring.** Routes `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install` and `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}` (the tool routes answer 400 on a data tool); `GET /plugins/{pid}/tools` lists one row per pack (`kind: "data"`, `pack`, `tool_name`). On disk a pack is the slot `<tools>/<plugin>/<tool>+<pack>/<version>` behind `current`, like a tool's but with one version kept. The plugin-lock workflow fetches each pack once (`platform: "any"`) and requires its sha256 and exact size (`.github/scripts/plugin-lock.mjs`). Tests: `tests/plugin_packs.rs` (every refusal), `tests/plugin_jobs.rs` (the fixture component reads its pack only once installed), `plugins/packs.rs` (a link planted at every component; placing, sweeping and removing a version, and what is never removed).
 - **On Windows**, plugin jobs run in a Job Object with per-process memory, CPU-time and below-normal
   priority limits (no per-file size limit), and the `current` activation pointer is a small pointer
-  file instead of a symlink. Agent-plugin installs are not available (run the agent's own `plugin`
-  commands).
+  file instead of a symlink. Agent-plugin installs run as the same background job, with the
+  agent's `plugin` commands started directly instead of through the install script.
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
     POSIX `sh` preamble that sets them, the captured login environment, process-group kills,

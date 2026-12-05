@@ -310,8 +310,14 @@ app-build` (never the root `cargo`).
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
-- **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
-  PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
+- **Agent installs.** Chimaera installs and updates its own copy of each agent as on macOS and
+  Linux (Settings → Agents, or the launcher): the vendor's Windows build, checksum-verified where
+  the vendor publishes one, under `%USERPROFILE%\.chimaera\agents`. The active package is named by
+  a small pointer file (`agents\bin\<agent>`) instead of a symlink; an update lands in a new
+  folder and never replaces a running session's files, and the old folder goes once no program runs from it
+  and nothing has a file in it open. Agent-plugin installs from Extensions run in the background with the agent's own commands.
+  Details: [agents](agents.md#managed-runtimes--install--update--theming-shims).
+- **Not on Windows yet.** Environment preludes (POSIX
   snippets), the Claude MCP connector sign-in through a PTY (use `/mcp` in a Claude session), a
   per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its tools refuse and
   say why), pasting Antigravity's sign-in code (it reads it from a terminal; sign in from one), and

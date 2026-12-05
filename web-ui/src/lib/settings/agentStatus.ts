@@ -16,10 +16,3 @@ export function agentUpdateStatus(a: AgentInfo): { text: string | null; current:
   }
   return { text: "Up to date", current: true };
 }
-
-export function installationResult(session: { running: boolean; exitStatus: number | null } | undefined): "running" | "done" | "failed" | "unknown" {
-  if (!session) return "unknown";
-  if (session.running) return "running";
-  if (session.exitStatus === null) return "unknown";
-  return session.exitStatus === 0 ? "done" : "failed";
-}
