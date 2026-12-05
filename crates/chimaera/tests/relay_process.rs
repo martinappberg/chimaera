@@ -30,6 +30,59 @@ fn chimaera(test: &str) -> PathBuf {
     copy
 }
 
+/// The binary under test in a folder of its own on every platform, for the
+/// tests of what a relay leaves beside itself.
+fn chimaera_alone(test: &str) -> PathBuf {
+    if cfg!(windows) {
+        return chimaera(test);
+    }
+    let dir = chimaera_core::test_support::temp_path(format!(
+        "chimaera-relay-process-{test}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("chimaera");
+    std::fs::copy(env!("CARGO_BIN_EXE_chimaera"), &copy).unwrap();
+    copy
+}
+
+/// The files of copies under way in `dir`.
+fn staged(dir: &std::path::Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().flatten();
+    names
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".part-"))
+        .collect()
+}
+
+/// Start a copy to `dest` that stops half way, and wait for its file. The
+/// returned end keeps the copy's source open.
+async fn half_a_copy(
+    client: &std::sync::Arc<Client>,
+    dest: &std::path::Path,
+) -> tokio::io::DuplexStream {
+    let (mut feed, body) = tokio::io::duplex(64 * 1024);
+    feed.write_all(&[7u8; 40_000]).await.unwrap();
+    tokio::spawn({
+        let client = std::sync::Arc::clone(client);
+        let dest = dest.to_str().unwrap().to_string();
+        async move { client.put(body, &dest).await }
+    });
+    let dir = dest.parent().unwrap();
+    for _ in 0..400 {
+        if !staged(dir).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        staged(dir).len(),
+        1,
+        "the copy is written beside its target"
+    );
+    feed
+}
+
 fn relay(exe: &PathBuf) -> Child {
     Command::new(exe)
         .arg("relay")
@@ -150,6 +203,57 @@ async fn what_it_started_ends_with_it() {
     tokio::time::timeout(Duration::from_secs(10), gone)
         .await
         .expect("the command outlived the relay that ran it");
+}
+
+#[tokio::test]
+async fn a_copy_cut_off_with_the_connection_is_gone_when_the_relay_has_exited() {
+    let exe = chimaera("put-cut");
+    let mut child = relay(&exe);
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let client = std::sync::Arc::new(Client::connect(stdout, stdin).await.unwrap());
+    let dir = chimaera_core::test_support::temp_path(format!(
+        "chimaera-relay-process-put-cut-to-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("chimaera");
+    std::fs::write(&dest, b"the build in use").unwrap();
+    let _feed = half_a_copy(&client, &dest).await;
+
+    // The link drops mid-copy. Once the process is gone nothing is left to
+    // remove the file, so it is gone by then.
+    client.shutdown("the link dropped");
+    assert!(exited(&mut child, 10).await.success());
+    assert_eq!(staged(&dir), Vec::<String>::new());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the build in use");
+}
+
+#[tokio::test]
+async fn what_a_killed_relay_was_copying_is_removed_by_the_next_relay() {
+    let exe = chimaera_alone("put-killed");
+    let dir = exe.parent().unwrap().to_path_buf();
+    let dest = dir.join("chimaera-sent");
+    let mut child = relay(&exe);
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let client = std::sync::Arc::new(Client::connect(stdout, stdin).await.unwrap());
+    let _feed = half_a_copy(&client, &dest).await;
+
+    // Killed outright: it removes nothing.
+    child.kill().await.unwrap();
+    assert_eq!(staged(&dir).len(), 1);
+
+    // The next relay installed there does, before it serves anything.
+    let mut next = relay(&exe);
+    let stdin = next.stdin.take().unwrap();
+    let stdout = BufReader::new(next.stdout.take().unwrap());
+    let client = Client::connect(stdout, stdin).await.unwrap();
+    assert_eq!(staged(&dir), Vec::<String>::new());
+    assert!(!dest.exists(), "half a copy never takes its target's name");
+    client.shutdown("done");
+    drop(client);
+    assert!(exited(&mut next, 10).await.success());
 }
 
 #[tokio::test]

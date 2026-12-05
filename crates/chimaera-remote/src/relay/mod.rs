@@ -44,6 +44,9 @@ pub fn run_stdio() -> Result<(), String> {
                 .to_string(),
         );
     }
+    // A relay killed outright removes nothing it staged: the next one does,
+    // here, before it has staged anything of its own.
+    server::sweep_staged_at_start();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -51,7 +54,9 @@ pub fn run_stdio() -> Result<(), String> {
     let served = runtime.block_on(serve(tokio::io::stdin(), tokio::io::stdout()));
     // Not a plain drop: tokio reads stdin on a blocking thread, and when the
     // relay ends on its own (a protocol error) that thread is still parked
-    // in a read the runtime would wait on forever.
+    // in a read the runtime would wait on forever. `serve` has waited for
+    // the copies it cut off to remove their files, so nothing that matters
+    // is cut off here.
     runtime.shutdown_background();
     served
 }

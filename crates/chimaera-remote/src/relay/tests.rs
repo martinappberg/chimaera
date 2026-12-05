@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::client::{Client, StreamError};
 use super::frame::{read_frame, Frame, Hello, Kind, Open, Reset, MAX_DATA, WINDOW};
 use super::mux::{Mux, Role, MAX_BUFFERED, MAX_STREAMS};
-use super::server::{serve, serve_with, Targets};
+use super::server::{serve, serve_with, staged_node, sweep_staged, Refusal, Targets};
 
 type Half = (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>);
 
@@ -289,62 +289,135 @@ async fn a_tcp_stream_to_a_port_nobody_listens_on_is_refused_with_the_reason() {
     );
 }
 
-#[test]
-fn the_relay_connects_only_where_chimaera_itself_goes() {
-    let home = chimaera_core::test_support::temp_path("chimaera-relay-targets");
-    let record = |job: &str, node: &str| {
-        let dir = home.join("cluster").join("j").join(job);
-        std::fs::create_dir_all(&dir).unwrap();
-        let host = chimaera_core::cluster::HostRecord {
-            job: job.into(),
-            node: node.into(),
-            port: 4100,
-            ..Default::default()
-        };
-        std::fs::write(dir.join("host.json"), serde_json::to_string(&host).unwrap()).unwrap();
+/// A relay's home with a cluster folder in it: the folder, and a way to
+/// record a job's node there as job-host does.
+fn job_records(name: &str) -> (std::path::PathBuf, impl Fn(&str, &str)) {
+    let home = chimaera_core::test_support::temp_path(name);
+    let record = {
+        let home = home.clone();
+        move |job: &str, node: &str| {
+            let dir = home.join("cluster").join("j").join(job);
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = chimaera_core::cluster::HostRecord {
+                job: job.into(),
+                node: node.into(),
+                port: 4100,
+                ..Default::default()
+            };
+            std::fs::write(dir.join("host.json"), serde_json::to_string(&host).unwrap()).unwrap();
+        }
     };
+    (home, record)
+}
+
+#[tokio::test]
+async fn the_relay_connects_only_where_chimaera_itself_goes() {
+    let (home, record) = job_records("chimaera-relay-targets");
     record("j-0000aaaa", "Node7.Example");
-    // The relay copy beside the binary serves the same home.
-    let targets = Targets::of_install(Some(&home.join("bin").join("chimaera-relay")));
+    // The relay copy beside the binary serves the same home. No wait
+    // between reads here: what is asked is where, not how often.
+    let targets = Targets::of_install(Some(&home.join("bin").join("chimaera-relay")))
+        .rereading_every(Duration::ZERO);
 
     // This machine's own unprivileged ports: the user's daemon.
     for host in ["127.0.0.1", "localhost", "LocalHost", "::1", "127.0.0.9"] {
-        assert!(targets.allows(host, 4100), "{host}");
-        assert!(!targets.allows(host, 80), "{host}");
-        assert!(!targets.allows(host, 631), "{host}");
+        assert_eq!(targets.allows(host, 4100).await, Ok(()), "{host}");
+        assert_eq!(targets.allows(host, 80).await, Err(Refusal::Port), "{host}");
+        assert_eq!(
+            targets.allows(host, 631).await,
+            Err(Refusal::Port),
+            "{host}"
+        );
     }
     // Any machine's sshd: a login or compute node's, the first leg of an ssh.
     for host in ["127.0.0.1", "node9.example", "192.0.2.10"] {
-        assert!(targets.allows(host, 22), "{host}");
+        assert_eq!(targets.allows(host, 22).await, Ok(()), "{host}");
     }
+    assert_eq!(targets.reads(), 0, "none of that needs the job folders");
     // A node one of this account's jobs runs on: unprivileged ports only.
-    assert!(targets.allows("node7.example", 4100));
-    assert!(targets.allows("NODE7.example", 51_234));
-    assert!(!targets.allows("node7.example", 80));
-    assert!(!targets.allows("node7.example", 443));
+    assert_eq!(targets.allows("node7.example", 4100).await, Ok(()));
+    assert_eq!(targets.allows("NODE7.example", 51_234).await, Ok(()));
+    assert_eq!(
+        targets.allows("node7.example", 80).await,
+        Err(Refusal::Port)
+    );
+    assert_eq!(
+        targets.allows("node7.example", 443).await,
+        Err(Refusal::Port)
+    );
+    assert_eq!(targets.reads(), 1, "a node once read is not read for again");
     // Nowhere else: not another node, not an address, not a service a
     // forward could have been pointed at.
-    for (host, port) in [
-        ("node8.example", 4100),
-        ("192.0.2.10", 8080),
-        ("169.254.169.254", 80),
-        ("db.internal.example", 5432),
-        ("node7.example.evil.example", 4100),
+    for (host, port, why) in [
+        ("node8.example", 4100, Refusal::Node),
+        ("192.0.2.10", 8080, Refusal::Node),
+        ("169.254.169.254", 80, Refusal::Port),
+        ("db.internal.example", 5432, Refusal::Node),
+        ("node7.example.evil.example", 4100, Refusal::Node),
     ] {
-        assert!(!targets.allows(host, port), "{host}:{port}");
+        assert_eq!(targets.allows(host, port).await, Err(why), "{host}:{port}");
     }
-    // A job that starts later is found: its record is read again, though
-    // not for every refused connection (the folder is a network filesystem).
-    record("j-0000bbbb", "node8.example");
-    assert!(!targets.allows("node8.example", 4100), "read again at once");
-    std::thread::sleep(Duration::from_millis(2100));
-    assert!(targets.allows("node8.example", 4100));
 
     // A relay that cannot tell where it is installed knows no nodes.
-    let nowhere = Targets::of_install(None);
-    assert!(nowhere.allows("127.0.0.1", 4100));
-    assert!(nowhere.allows("node7.example", 22));
-    assert!(!nowhere.allows("node7.example", 4100));
+    let nowhere = Targets::of_install(None).rereading_every(Duration::ZERO);
+    assert_eq!(nowhere.allows("127.0.0.1", 4100).await, Ok(()));
+    assert_eq!(nowhere.allows("node7.example", 22).await, Ok(()));
+    assert_eq!(
+        nowhere.allows("node7.example", 4100).await,
+        Err(Refusal::Node)
+    );
+}
+
+/// Every assertion on time here is a least time, which a slow machine can
+/// only add to, or a count of reads, which no clock enters.
+#[tokio::test]
+async fn a_node_not_seen_yet_is_answered_from_a_read_made_for_it_and_the_reads_are_spaced() {
+    const SPACE: Duration = Duration::from_millis(300);
+    let (home, record) = job_records("chimaera-relay-targets-reread");
+    record("j-0000aaaa", "node7.example");
+    let targets =
+        Targets::of_install(Some(&home.join("bin").join("chimaera"))).rereading_every(SPACE);
+    let before = Instant::now();
+    assert_eq!(targets.allows("node7.example", 4100).await, Ok(()));
+    assert_eq!(targets.reads(), 1);
+
+    // A job that starts right after a read is not refused from that read:
+    // the stream waits out the space between reads and is found by the next.
+    record("j-0000bbbb", "node8.example");
+    assert_eq!(targets.allows("node8.example", 4100).await, Ok(()));
+    assert!(
+        before.elapsed() >= SPACE,
+        "the folder was read twice in a row"
+    );
+    assert_eq!(targets.reads(), 2);
+
+    // Streams to unknown nodes asked for together share one read, however
+    // many they are, and each is refused from that read, not an older one.
+    // (Asked for is when `allows` is called: all three before any read.)
+    let before = Instant::now();
+    let asked = (
+        targets.allows("node20.example", 4100),
+        targets.allows("node21.example", 4100),
+        targets.allows("node22.example", 4100),
+    );
+    let answers = tokio::join!(asked.0, asked.1, asked.2);
+    assert_eq!(
+        answers,
+        (Err(Refusal::Node), Err(Refusal::Node), Err(Refusal::Node))
+    );
+    assert_eq!(targets.reads(), 3, "one read for the three of them");
+
+    // The next unknown node is read for again, and no sooner than the space.
+    assert_eq!(
+        targets.allows("node23.example", 4100).await,
+        Err(Refusal::Node)
+    );
+    assert_eq!(targets.reads(), 4);
+    assert!(before.elapsed() >= SPACE);
+
+    // A node known from any read costs no wait and no read.
+    assert_eq!(targets.allows("node8.example", 9000).await, Ok(()));
+    assert_eq!(targets.reads(), 4);
 }
 
 #[tokio::test]
@@ -360,6 +433,12 @@ async fn a_tcp_stream_to_anywhere_else_is_refused_and_says_what_is_allowed() {
                     && why.contains("the nodes this account's jobs run on")),
             "{err}"
         );
+        // A node that is none of the account's job nodes is told so, and
+        // what to do if its job is new: a refused port is not.
+        let says_retry = matches!(&err, StreamError::Refused(why)
+            if why.contains(&format!("{host} is not one of them"))
+                && why.contains("if its job has only just started, try again"));
+        assert_eq!(says_retry, port >= 1024, "{err}");
         // Refused before any connection was tried: 192.0.2.0/24 answers
         // nobody, and a try would have sat in its timeout.
         assert!(started.elapsed() < Duration::from_secs(5), "{host}");
@@ -426,6 +505,140 @@ async fn a_copy_takes_its_name_only_when_whole_and_one_cut_short_leaves_what_was
     assert_eq!(std::fs::read(&dest).unwrap(), b"the new build");
     assert_eq!(staged_files(&dir), 0);
     assert_eq!(client.mux().stream_count(), 0);
+}
+
+#[tokio::test]
+async fn a_copy_the_connection_cut_off_is_gone_when_the_relay_returns() {
+    let ((cr, cw), (sr, sw)) = pipe();
+    let served = tokio::spawn(serve(sr, sw));
+    let client = std::sync::Arc::new(Client::connect(cr, cw).await.unwrap());
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-put-cut");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("chimaera");
+    std::fs::write(&dest, b"the build in use").unwrap();
+
+    // Two copies half way, their sources open and sending no more.
+    let mut feeds = Vec::new();
+    for _ in 0..2 {
+        let (mut feed, body) = tokio::io::duplex(64 * 1024);
+        feed.write_all(&[7u8; 40_000]).await.unwrap();
+        feeds.push(feed);
+        tokio::spawn({
+            let client = std::sync::Arc::clone(&client);
+            let dest = dest.to_str().unwrap().to_string();
+            async move { client.put(body, &dest).await }
+        });
+    }
+    for _ in 0..200 {
+        if staged_files(&dir) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(staged_files(&dir), 2);
+
+    // The link drops. `serve` returning is the relay process about to end
+    // (`run_stdio` ends its runtime next), so the files are gone by then,
+    // not some time after.
+    client.shutdown("the link dropped");
+    served.await.unwrap().unwrap();
+    assert_eq!(staged_files(&dir), 0, "a cut-off copy left its file");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the build in use");
+}
+
+#[test]
+fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-sweep");
+    std::fs::create_dir_all(&dir).unwrap();
+    let here = staged_node();
+    assert!(!here.is_empty(), "this machine has a name");
+    let me = std::process::id();
+    // A process of this node that is gone.
+    let mut ended = if cfg!(windows) {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "exit"]);
+        cmd
+    } else {
+        std::process::Command::new("true")
+    };
+    let mut ended = ended.spawn().unwrap();
+    let dead = ended.id();
+    ended.wait().unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let file = |name: &str, old: bool| {
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        if old {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+    };
+    let names = || {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let fill = || {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        // What stays whoever asks: the target, a copy this process is
+        // writing, another node's copy written to a moment ago, the
+        // bootstrap's copy still arriving, and files that only look alike.
+        file("chimaera", true);
+        file(&format!("chimaera.part-{here}-{me}-0"), false);
+        file("chimaera.part-another-node-77-0", false);
+        file("chimaera.new.4242", false);
+        file("notes.part-two", true);
+        file("chimaera.part-", true);
+        file("chimaera.new.old", true);
+        // What goes: a dead relay's copy on this node, any copy nothing has
+        // written to for hours (this node's or not), and the bootstrap's
+        // when it is that old.
+        file(&format!("chimaera.part-{here}-{dead}-3"), false);
+        file("chimaera.part-another-node-77-1", true);
+        file(&format!("other.part-{here}-{me}-9"), true);
+        file("chimaera-relay.new.4243", true);
+    };
+    let kept = |extra: &[&str]| {
+        let mut kept = vec![
+            "chimaera".to_string(),
+            "chimaera.new.4242".to_string(),
+            "chimaera.new.old".to_string(),
+            "chimaera.part-".to_string(),
+            "chimaera.part-another-node-77-0".to_string(),
+            format!("chimaera.part-{here}-{me}-0"),
+            "notes.part-two".to_string(),
+        ];
+        kept.extend(extra.iter().map(|name| name.to_string()));
+        kept.sort();
+        kept
+    };
+
+    // Every target, as a relay sweeps where it is installed when it starts.
+    fill();
+    assert_eq!(sweep_staged(&dir, None, false), 4);
+    assert_eq!(names(), kept(&[]));
+
+    // One target's only, as a copy sweeps before it stages its own: other
+    // targets' files and the bootstrap's are not its to judge.
+    fill();
+    assert_eq!(sweep_staged(&dir, Some("chimaera"), false), 2);
+    let other = format!("other.part-{here}-{me}-9");
+    assert_eq!(names(), kept(&["chimaera-relay.new.4243", &other]));
+
+    // A relay that has staged nothing yet: a file under its own pid is a
+    // dead relay's, whose pid it was.
+    fill();
+    assert_eq!(sweep_staged(&dir, None, true), 5);
+    assert!(!names().contains(&format!("chimaera.part-{here}-{me}-0")));
+
+    // A folder that is not there is nothing to sweep.
+    assert_eq!(sweep_staged(&dir.join("absent"), None, true), 0);
 }
 
 #[tokio::test]
