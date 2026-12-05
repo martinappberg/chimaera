@@ -360,7 +360,10 @@ pub(super) fn open_shell_window(
     // The slides' and documents' print buttons call `print()` in a frame.
     #[cfg(target_os = "macos")]
     super::print_frame::install(&window);
-    #[cfg(not(target_os = "macos"))]
+    // Where a file dropped on the page lives (`dropped_paths`).
+    #[cfg(windows)]
+    super::webview_drop::install(&window);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = window;
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered

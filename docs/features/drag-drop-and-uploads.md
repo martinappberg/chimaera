@@ -170,10 +170,11 @@ selection references (see [terminals.md](terminals.md)).
   **"@ reference in ⟨session⟩"**. A picture dropped on a chat still attaches its pixels. A remote
   window, a browser, a paste of image bytes, and a drop whose path the shell cannot name (a file
   promised by another app) upload as before. A web view never tells the page where a dropped file
-  lives, so the page asks the shell (`dropped_paths`: the system drag pasteboard, macOS only) and
-  pairs each answer with its dropped `File` by name, kind and size (`net/localDrop.ts`
-  `pairDroppedPaths`, `routeDrop`); an entry it cannot pair is ignored. Linux has no such
-  report, so there a local drop uploads and the wash says so
+  lives, so the page asks the shell (`dropped_paths`: the system drag pasteboard on macOS; on
+  Windows the paths of the dropped files themselves, which the page hands the shell through
+  WebView2) and pairs each answer with its dropped `File` by name, kind and size
+  (`net/localDrop.ts` `pairDroppedPaths`, `routeDrop`); an entry it cannot pair is ignored. Linux
+  has no such report, so there a local drop uploads and the wash says so
   (`native.ts::referencesLocalDrops`). A drop on a
   file-manager folder is still a copy into that folder.
 - **In a chat, a dropped file reads as its name, where you referenced it.** The composer shows the
@@ -278,8 +279,16 @@ selection references (see [terminals.md](terminals.md)).
   would carry is meaningless on a *remote* host, whereas the upload path streams the bytes to the
   owning daemon regardless. One addition for local windows: `shell/commands.rs::dropped_paths`
   (local-only, `require_local`) reads the file URLs of AppKit's drag pasteboard, which keeps the
-  last drag's contents after the drop, so the page can reference a dropped file in place. It
-  reports each entry's path, name, size and kind, at most 32, and nothing off macOS. An entry
+  last drag's contents after the drop, so the page can reference a dropped file in place. On
+  Windows the page, at the drop, posts the dropped `File`s with a fresh id
+  (`chrome.webview.postMessageWithAdditionalObjects`, `native.ts::droppedPaths`), each reaching
+  the shell as an `ICoreWebView2File` with its path (`shell/webview_drop.rs`), and then asks
+  `dropped_paths` with that id; the post and the question travel apart, so the command waits up to
+  1 s for the post. Wry's drag-drop handler, the other way to a drop's `CF_HDROP`, is not used: on
+  Windows it disables WebView2's external drop and replaces the page's drop target, so the page
+  would get no drop at all. On Linux the same handler (tauri's, the only one it exposes) consumes
+  the GTK drop as well, so Linux reports nothing and uploads. `dropped_paths` reports each entry's
+  path, name, size and kind, at most 32. An entry
   the app cannot open is not reported (a file in Downloads, Desktop or Documents before macOS
   was told the app may read that folder: the open is what makes macOS ask), so it uploads
   instead of becoming a reference the agent cannot read.

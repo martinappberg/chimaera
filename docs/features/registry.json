@@ -440,6 +440,7 @@
         "web-ui/src/lib/net/uploads.ts",
         "web-ui/src/lib/net/chunkedUpload.ts",
         "web-ui/src/lib/net/localDrop.ts",
+        "crates/chimaera-app/src/shell/webview_drop.rs",
         "web-ui/src/lib/chat/images.ts",
         "web-ui/src/lib/shared/reference.ts",
         "web-ui/src/lib/shared/fileHandle.ts"

@@ -131,7 +131,8 @@ app-build` (never the root `cargo`).
   coordinate math in `shell/drag.rs` — logical space on macOS, physical elsewhere).
   Quit cancels in-flight connects and closes every tunnel at once within 5 s.
   An OS file drop is the page's to handle (`disable_drag_drop_handler`); on a local window the
-  page asks `dropped_paths` where the dropped files live and references them in place
+  page asks `dropped_paths` where the dropped files live (macOS: the drag pasteboard; Windows: the
+  dropped files posted to the shell through WebView2, `shell/webview_drop.rs`) and references them in place
   ([drag-drop-and-uploads.md](drag-drop-and-uploads.md#native-app-tauri)).
   Closing a window removes its record (macOS convention) **except during quit** (guarded by an
   `AtomicBool quitting` so teardown doesn't forget every window). Geometry is stored in logical pixels

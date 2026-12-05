@@ -329,28 +329,53 @@ export async function copyFileToClipboard(path: string): Promise<boolean> {
   }
 }
 
+/** WebView2's channel for handing the shell `File` objects: each reaches it
+ *  with its path (`webview_drop.rs` in crates/chimaera-app). */
+interface WebView2Files {
+  postMessageWithAdditionalObjects: (message: unknown, objects: readonly File[]) => void;
+}
+
+/** The WebView2 file channel, or null in any other web view. */
+function webview2Files(): WebView2Files | null {
+  const view = (window as { chrome?: { webview?: Partial<WebView2Files> } }).chrome?.webview;
+  return typeof view?.postMessageWithAdditionalObjects === "function" ? (view as WebView2Files) : null;
+}
+
 /**
  * Whether an OS file drop on this window is referenced where the file is
  * instead of uploaded (`localDrop.ts`): the window's files are this
  * computer's, and the shell can say where a dropped one lives. That is
- * macOS only (`dropped_paths` reads AppKit's drag pasteboard), so a Linux
+ * macOS (`dropped_paths` reads AppKit's drag pasteboard) and Windows (the
+ * page posts the dropped files to the shell through WebView2), so a Linux
  * window uploads and must not promise otherwise.
  */
 export function referencesLocalDrops(): boolean {
-  return hasLocalFiles() && /\bMac/.test(navigator.userAgent);
+  return hasLocalFiles() && (/\bMac/.test(navigator.userAgent) || webview2Files() !== null);
 }
 
 /**
- * Where the files of the OS drag that just ended on this window live: the
- * shell's reading of the system drag pasteboard, as it answered (decoded by
- * `localDrop.ts::decodeDroppedPaths`, which loads with the first drop).
- * Null in a browser, on a remote window, off macOS and on any shell error,
- * so a caller that gets nothing uploads as before.
+ * Where the files of the OS drag that just ended on this window live, as the
+ * shell answered (decoded by `localDrop.ts::decodeDroppedPaths`, which loads
+ * with the first drop): on macOS its reading of the system drag pasteboard;
+ * on Windows the paths of `files`, the drop's own, posted to the shell under
+ * a fresh id that the question then names. Call it while the drop event
+ * dispatches. Null in a browser, on a remote window, on Linux and on any
+ * shell error, so a caller that gets nothing uploads as before.
  */
-export async function droppedPaths(): Promise<unknown> {
+export async function droppedPaths(files: readonly File[]): Promise<unknown> {
   const t = tauri();
   if (t === null || !referencesLocalDrops()) return null;
-  return t.core.invoke<unknown>("dropped_paths").catch(() => null);
+  const channel = webview2Files();
+  if (channel === null) return t.core.invoke<unknown>("dropped_paths").catch(() => null);
+  if (files.length === 0) return null;
+  const dropId = crypto.randomUUID();
+  try {
+    // An object, not a string: the shell's IPC owns string messages.
+    channel.postMessageWithAdditionalObjects({ chimaeraDrop: dropId }, files);
+  } catch {
+    return null;
+  }
+  return t.core.invoke<unknown>("dropped_paths", { dropId }).catch(() => null);
 }
 
 /** Show a file or folder in the OS file manager. Only where `hasLocalFiles()`. */
