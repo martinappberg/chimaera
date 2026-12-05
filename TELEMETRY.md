@@ -37,7 +37,7 @@ The endpoint does not read or store your IP address or the request headers. Its 
 
 - Only from the desktop app. The daemon never sends anything, on any host: not on your computer, not on a remote server, not on a cluster login node or in a Slurm job. `chimaera serve` in a browser never sends it either.
 - Only from a release build. A development build never sends it, and it cannot answer the notice or change the setting for the release app (the two share a data folder): Settings shows the switch disabled with "Development builds never send".
-- Not before you have seen the notice. On first launch, Home shows a card, "Chimaera counts active installs". Nothing is sent until you answer it with OK or Turn off.
+- On by default, and you can turn it off at any time. On first launch, Home shows a card, "Chimaera counts active installs", with **Turn off** and **OK**. The count does not wait for an answer: the first ping can go out about 30 seconds after the first launch, or as soon as you press OK.
 - Shortly after the app starts (about 30 seconds), and again every few hours (every 6 hours) while it stays open, so an app left open for days still counts on each day. It sends at most once a day whatever the number of attempts. This schedule is its own: it does not depend on the update-check setting. Turning the switch on also makes one attempt. A failed send is not retried in a loop; the next attempt is the next scheduled one or the next launch.
 - The switch and the environment are checked again right before the request goes out, so turning it off stops a ping that was about to be sent.
 
