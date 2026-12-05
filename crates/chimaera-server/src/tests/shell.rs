@@ -22,11 +22,12 @@ async fn shell_display_name_tracks_foreground_command() {
 
     // A running foreground command takes over the name...
     let att = state.sessions.attach(&id).expect("attach");
-    // Windows has no `sleep` program; ping is the stock stand-in.
+    // Windows has no `sleep` program; ping is the stock stand-in. Its
+    // `PING.EXE` shows as "ping", as a Unix program name would.
     #[cfg(unix)]
     let (command, program) = ("sleep 5", "sleep");
     #[cfg(windows)]
-    let (command, program) = ("ping -n 11 127.0.0.1", "PING");
+    let (command, program) = ("ping -n 11 127.0.0.1", "ping");
     att.input
         .send(bytes::Bytes::from(format!("{command}{ENTER}")))
         .await
