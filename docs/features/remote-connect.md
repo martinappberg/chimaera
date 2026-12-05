@@ -7,7 +7,8 @@ and the native app uses the exact same library. This is what makes Chimaera an H
 just a local one.
 
 **Where it lives (shared):** the library is `crates/chimaera-remote/src/{lib.rs,hosts.rs}`
-(thorough in-code docs); the CLI driver is `crates/chimaera/src/connect.rs`; the native app's
+(thorough in-code docs), with the two ssh transports behind `transport.rs` and the relay in
+`relay/`; the CLI driver is `crates/chimaera/src/connect.rs`; the native app's
 host management wraps it in `crates/chimaera-app/src/shell/connect.rs` + `askpass.rs`. UI:
 `web-ui/src/lib/net/native.ts` (the Tauri bridge), `web-ui/src/lib/workspace/{AskpassModal,
 ReauthOverlay}.svelte`, and the remote-hosts section of `HomeScreen.svelte`. This crate **can't
@@ -38,7 +39,7 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
 - **What & when.** Connect to (and stand up a daemon on) a remote host, then open a tunnelled
   window onto it.
 - **How it's used (CLI).** `chimaera connect <host> [--local-port N] [--binary PATH] [--no-open]
-  [--update-daemon]`. The tunnel's local end is the remote port when it is free locally on both
+  [--update-daemon] [--transport relay|controlmaster|direct|default]`. The tunnel's local end is the remote port when it is free locally on both
   `127.0.0.1` and `[::1]`, else a free one; a `--local-port` another process holds on `[::1]` is
   refused, since the window's browser panes look there first for their app origins
   ([browser pane](browser-pane.md#app-origins-each-app-on-an-origin-of-its-own)). Progress phases (probing / updating / downloading / installing /
@@ -92,14 +93,77 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
   The CLI and the app change `hosts.json` under one lock (`hosts.json.lock`), each change
   re-read from disk first, so neither writes back a stale copy over the other's.
 
-**On Windows**, the built-in OpenSSH has no ControlMaster, so every ssh call is its own connection
-(`ControlMaster=no`, `ControlPath=none`): key auth works but is slower, and password/2FA hosts
-prompt once per ssh call. Askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
-over a token-gated loopback relay. The "one ControlMaster per host" behavior below does not apply.
+## One connection per host: the two transports
+
+Everything chimaera does on a host — the probe, the binary copy, the daemon start, the tunnel,
+every cluster command, the hop to a compute node — shares one authenticated ssh connection, so a
+password or 2FA host asks **once** per connect. Two transports do the sharing, behind one
+interface (`crates/chimaera-remote/src/transport.rs`); callers ask for a command's output, a
+file copy, a port forward or a long-lived command and never build an ssh command line.
+
+- **ControlMaster** (the default on macOS and Linux). Each call is its own `ssh`/`scp` process
+  riding one OpenSSH master per host. Details under *One ControlMaster per host* below.
+- **Relay** (the default on Windows, whose built-in OpenSSH has no ControlMaster; opt-in
+  elsewhere). The client runs **one** long-lived `ssh <host>`, whose remote command is a small
+  `sh` script that becomes `chimaera relay`. Commands, file copies and tunnels are streams
+  multiplexed over that connection's stdin and stdout. The login is still the system `ssh`, so
+  `~/.ssh/config` (ProxyJump, keys, 2FA) applies unchanged.
+- **Direct**: one ssh login per call (`ControlMaster=no`, `ControlPath=none`). What Windows did
+  before the relay; kept as a way out for a host where the relay cannot run. Password and 2FA
+  hosts prompt once per call.
+
+**Choosing.** `chimaera connect <host> --transport relay|controlmaster|direct` saves the choice
+on the host (`"transport"` in `hosts.json`, shared with the app; `default` forgets it). The
+`CHIMAERA_SSH_TRANSPORT` environment variable overrides it for one process. Asking for
+`controlmaster` on Windows gets `direct`.
+
+**What the relay is.** `chimaera relay` is a hidden subcommand of the same binary. It serves the
+one ssh that started it and nothing else: it listens on no socket (the protocol has no stream
+kind that listens, binds or accepts), runs commands through the login shell as sshd does, sleeps
+in `read` while idle (no timers, one thread), and exits when the connection closes, hanging up
+whatever it was still running. A daemon started through it has detached and keeps running. On a
+cluster it is the one chimaera process on the login node while a window is connected, beside the
+read-only `browse`.
+
+**How the relay starts.** The script checks `<home>/bin/chimaera relay --probe`. If the host has
+no chimaera, or one too old to relay for this client, the script asks for one and the client
+sends it over the same connection — the release asset `connect` would deploy (sha256 verified)
+or `--binary` — so a first connect is still one sign-in. An older daemon binary is left in
+place and the relay copy goes beside it (`bin/chimaera-relay`): replacing a daemon's binary
+stays the connect flow's decision. Both ends announce the protocol versions they speak and
+settle on the newest one they share.
+
+**What rides it.** Commands (`exec`: stdin, stdout, stderr, exit code, the same deadlines and
+output caps as an ssh call). The binary copy (`put`). The tunnel to the daemon, the direct
+forward to a compute node, and the first leg of an ssh into a compute node (`tcp`: a local
+listener in the client whose connections become streams the relay dials out for — the node
+ssh checks the node's host key under its own name, with no `ProxyCommand`). An attached job's
+`srun` (a long-lived `exec`; the relay hangs it up when its stream or the connection ends).
+Each stream has its own flow-control window and interactive streams are written before file
+copies, so a large copy does not hold up a terminal.
+
+**When it drops.** The relay holds no state. A dropped connection fails every stream at once
+and closes the forwards (their local listeners go with it, so nothing keeps accepting on a
+dead link); the daemon and its sessions are untouched. The next call dials again — one prompt —
+and the tunnel is proven with an authenticated request as always. A failure is reported the way
+a failed `ssh` is (exit 255 with ssh's own words), so a refused sign-in, a cancelled prompt and
+a changed host key read the same over both transports. A connection nothing has used for
+10 minutes is closed.
+
+**Limits.** The relay connection belongs to the process that opened it: the app signs in once
+per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command
+that raised it). A login-node terminal is still its own ssh in a local PTY and signs in itself.
+A login-node pool routes as before: a pinned node gets its own relay connection, and a node
+reached through the alias rides the alias's connection. Design and reasons:
+[SSH relay](../design/ssh-relay-plan.md).
+
+**On Windows**, askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
+over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above). The
+"one ControlMaster per host" behavior below describes the ControlMaster transport.
 
 ## Key behaviors & gotchas
 
-- **One ControlMaster per host.** Every ssh/scp call rides one chimaera-owned master
+- **One ControlMaster per host** (the ControlMaster transport). Every ssh/scp call rides one chimaera-owned master
   (`ControlMaster=auto`, `ControlPersist=10m`, `Compression=yes`): the user authenticates **once**
   (password or 2FA/Duo, inherited from `~/.ssh/config` — the ssh client is never reimplemented),
   and every subsequent command/tunnel/window multiplexes it. Compression is negotiated at master
@@ -341,6 +405,11 @@ over a token-gated loopback relay. The "one ControlMaster per host" behavior bel
 > skill when a `feat:` ships in this area. **Never** inferred from code. Everything above
 > this line is derived and may be regenerated; everything below is deliberate and must not
 > be "helpfully" changed without asking.
+
+### Why the relay transport exists — _Intent pending_
+
+_Shipped for issue #466 (part of #282); not yet captured from the maintainer. What must not
+change about it, and whether it should become the default on macOS and Linux, are **pending**._
 
 ### Why connect works this way
 _Captured 2026-07-09 — drafted from docs/design/README.md + code, confirmed live with the maintainer._

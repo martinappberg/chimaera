@@ -121,7 +121,10 @@ Nothing site-specific is ever coded.
   (`j/<id>/`: `job.sh`, `job.json`, `startup.sh`, `agent-rules.md`, `facts.json`) written
   on the cluster — every file rides the ssh exec's stdin, never argv. Partitions that take
   only interactive jobs get an `srun` held in the foreground by the app's own ssh
-  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so.
+  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so. Over the
+  [relay transport](remote-connect.md#one-connection-per-host-the-two-transports) the
+  `srun` is a stream on the host's one connection, and the relay hangs it up when that
+  stream or the connection ends.
 - **A start is recorded or not at all.** The start script is one brace group, so a
   connection cut while it still arrives runs none of it; once it runs it ignores hangups
   and closed output, and it writes `job.json` (with the cluster's clock as the submit
@@ -149,6 +152,9 @@ Nothing site-specific is ever coded.
   through the login node — one to job-host, one per open workspace window — for as long
   as the job runs and the app is open. Fallback: ssh into the node; else "can't reach
   compute nodes here". Every rung is proven by an authenticated 200 through our forward.
+  Over the relay transport both rungs ride the login connection the cluster commands
+  already use — a stream to `<node>:<port>`, or to the node's sshd for the fallback — so
+  reaching a job asks for no further sign-in to the login node.
 - **Stop.** `scancel`; "Invalid job id" is success; the record says "stopped by you" only
   when the stop took. Confirming closes the dialog immediately; progress and any
   retryable error appear on the job card. The card and its workspace rows switch to
