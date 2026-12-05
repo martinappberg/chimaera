@@ -6,9 +6,7 @@ async fn environment_round_trip_and_validation() {
     let state = test_state();
 
     // Fresh daemon: empty map (scopes absent, not null husks).
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(env_of(&state).await, serde_json::json!({}));
 
     // PUT the whole map; entries are objects (future-proofed for profiles).
     let map = serde_json::json!({
@@ -23,9 +21,7 @@ async fn environment_round_trip_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, map);
+    assert_eq!(env_of(&state).await, map);
 
     // Empty-text entries are normalized away, not persisted as husks.
     let (status, _) = request(
@@ -39,9 +35,8 @@ async fn environment_round_trip_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (_, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
     assert_eq!(
-        body,
+        env_of(&state).await,
         serde_json::json!({"workspaces": {"w-keep": {"text": "ml git"}}})
     );
 
@@ -101,14 +96,17 @@ async fn environment_hand_edit_on_disk_is_picked_up() {
     // Corrupt on-disk content degrades to empty, never an error.
     std::fs::write(&path, "not json").unwrap();
     lock(&state.env_preludes).force_stale_for_tests();
-    let (status, body) = request(&state, Method::GET, "/api/v1/environment", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(env_of(&state).await, serde_json::json!({}));
 }
 
+/// GET /environment's map, after checking the `shell` it names: what
+/// this host runs prelude text as.
 async fn env_of(state: &Arc<AppState>) -> serde_json::Value {
-    let (status, body) = request(state, Method::GET, "/api/v1/environment", None).await;
+    let (status, mut body) = request(state, Method::GET, "/api/v1/environment", None).await;
     assert_eq!(status, StatusCode::OK);
+    let shell = body.as_object_mut().unwrap().remove("shell");
+    let expected = if cfg!(windows) { "powershell" } else { "posix" };
+    assert_eq!(shell, Some(serde_json::json!(expected)));
     body
 }
 
@@ -484,8 +482,6 @@ async fn hand_edits_of_both_stores_land_after_one_poll() {
         lock(&state.env_preludes).data_cached().workspaces["w-1"].text,
         "ml hand-edited"
     );
-    // Preludes are POSIX shell: a Windows spawn never gets one.
-    #[cfg(unix)]
     {
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)
             .expect("the polled workspace prelude");
@@ -526,8 +522,6 @@ async fn environment_prelude_answers_from_the_cache_while_the_read_is_stalled() 
     });
     stall.wait_entered().await;
 
-    // Preludes are POSIX shell: a Windows spawn never gets one.
-    #[cfg(unix)]
     {
         let session = format!("env-prelude-stalled-{}", std::process::id());
         let prelude = crate::environment::materialize_prelude(&state, &session, "w-1", None, None)
@@ -551,4 +545,49 @@ async fn environment_prelude_answers_from_the_cache_while_the_read_is_stalled() 
             .map(|e| e.text.as_str()),
         Some("ml fresh")
     );
+}
+
+/// A probe abandoned while its Windows prelude runs (a client gone, a
+/// timeout) leaves nothing behind: no applied values kept in memory, no
+/// `probe-*.ps1` left in the runtime dir.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_probe_dropped_mid_prelude_leaves_nothing_behind() {
+    let data_dir = test_dir("env-probe-dropped");
+    let state = test_state_with_data_dir(0, data_dir.clone());
+    let (status, _) = request(
+        &state,
+        Method::PUT,
+        "/api/v1/environment",
+        Some(serde_json::json!({"host": {"text": "Start-Sleep -Seconds 2\n$env:DROPPED = '1'"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let preludes = state.runtime_dir().join("preludes");
+    let probe_files = || {
+        std::fs::read_dir(&preludes)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("probe-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let write = crate::agent_probe::ProbePrelude::write(&state, None);
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(500), write).await;
+    assert!(
+        dropped.is_err(),
+        "the prelude ran before the probe was dropped"
+    );
+    // The file goes off the reactor, a moment after the drop.
+    for _ in 0..100 {
+        if probe_files() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(probe_files(), 0, "the dropped probe's prelude file stayed");
+    assert_eq!(crate::environment::applied_under(&preludes), 0);
 }

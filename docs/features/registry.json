@@ -471,6 +471,7 @@
       "page": "docs/features/environment.md",
       "paths": [
         "crates/chimaera-server/src/environment.rs",
+        "crates/chimaera-server/src/environment/powershell.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
