@@ -37,6 +37,181 @@ pub(crate) fn fresh_session_id() -> String {
     format!("s-{}", &chimaera_core::generate_token()[..8])
 }
 
+/// The conversations running in `workspace_id`, by origin
+/// (`agent_state::Lineage`), each with the session carrying it: what a
+/// thread's `parent` is resolved against. Lock order as
+/// `session_view::sessions_json`: session_workspaces, then agents.
+pub(crate) fn running_origins(
+    state: &AppState,
+    workspace_id: &str,
+) -> std::collections::HashMap<String, String> {
+    let workspaces = crate::lock(&state.session_workspaces);
+    let agents = crate::lock(&state.agents);
+    agents
+        .iter()
+        .filter(|(id, _)| workspaces.get(*id).is_some_and(|ws| ws == workspace_id))
+        .map(|(id, record)| (record.lineage.origin_of(id).to_string(), id.clone()))
+        .collect()
+}
+
+/// The lineage of a new thread started from the live session `parent_id`
+/// in `workspace_id` (`Lineage::under`); `None` when that is no agent
+/// session there.
+pub(crate) fn thread_lineage(
+    state: &AppState,
+    workspace_id: &str,
+    parent_id: &str,
+) -> Option<crate::agent_state::Lineage> {
+    // Switched off, nothing new is nested: a fork, a create or a move that
+    // names a parent gets none.
+    if !crate::mcp::threads_enabled(state) {
+        return None;
+    }
+    let here = crate::lock(&state.session_workspaces)
+        .get(parent_id)
+        .is_some_and(|ws| ws == workspace_id);
+    if !here {
+        return None;
+    }
+    let running = running_origins(state, workspace_id);
+    let agents = crate::lock(&state.agents);
+    let parent = &agents.get(parent_id)?.lineage;
+    let grandparent_runs = parent
+        .parent
+        .as_ref()
+        .is_some_and(|above| running.contains_key(above));
+    Some(crate::agent_state::Lineage::under(
+        parent_id,
+        parent,
+        grandparent_runs,
+    ))
+}
+
+/// Why [`move_session`] did not move a row.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MoveError {
+    /// No such agent session.
+    Unknown,
+    /// The move makes no sense; the reason is for the user.
+    Refused(&'static str),
+}
+
+/// Where a moved row's parent goes ([`move_session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place<'a> {
+    /// As it is: the row is only reordered. A thread drawn as a row of its
+    /// own (its parent ended, or threads are switched off) keeps the parent
+    /// it nests under again.
+    Keep,
+    /// A row of its own.
+    Own,
+    /// Under this session.
+    Under(&'a str),
+}
+
+/// Place the agent `id` in the rail: where `parent` says ([`Place`]) and
+/// just above the session `before` in the workspace's
+/// one flat order of agents (`None`: after the last). Every agent of the
+/// workspace is numbered again, so the order the user sees is the order
+/// kept. `web-ui` `threads.ts` `moveInRail` does the same ahead of the
+/// answer; change the two together.
+///
+/// One level, as at spawn: dropped on a thread it goes under that thread's
+/// parent. Its own threads keep naming it, and the rail draws them beside it
+/// under the new parent until it is pulled out again.
+pub(crate) fn move_session(
+    state: &AppState,
+    id: &str,
+    parent: Place<'_>,
+    before: Option<&str>,
+) -> Result<(), MoveError> {
+    let workspace_id = crate::lock(&state.session_workspaces)
+        .get(id)
+        .cloned()
+        .ok_or(MoveError::Unknown)?;
+    let keep = parent == Place::Keep;
+    let new_parent = match parent {
+        Place::Keep | Place::Own => None,
+        Place::Under(pid) if pid == id => {
+            return Err(MoveError::Refused("a conversation cannot go under itself"));
+        }
+        Place::Under(pid) => {
+            thread_lineage(state, &workspace_id, pid)
+                .ok_or(MoveError::Refused(
+                    "that agent is no longer running in this workspace",
+                ))?
+                .parent
+        }
+    };
+    // The order on the wire now: placed rows by rank, then the rest as the
+    // session list gives them (by start time).
+    let mut order: Vec<(String, Option<i64>)> = crate::session_view::sessions_json(state)
+        .iter()
+        .filter(|row| {
+            row.get("kind").and_then(|k| k.as_str()) == Some("agent")
+                && row.get("workspace_id").and_then(|w| w.as_str()) == Some(workspace_id.as_str())
+        })
+        .filter_map(|row| {
+            let sid = row.get("id")?.as_str()?.to_string();
+            Some((sid, row.get("rank").and_then(|r| r.as_i64())))
+        })
+        .collect();
+    order.sort_by_key(|(_, rank)| (rank.is_none(), rank.unwrap_or(0)));
+    order.retain(|(sid, _)| sid != id);
+    let at = before
+        .and_then(|b| order.iter().position(|(sid, _)| sid == b))
+        .unwrap_or(order.len());
+    order.insert(at, (id.to_string(), None));
+
+    let mut agents = crate::lock(&state.agents);
+    let lineage = &agents.get(id).ok_or(MoveError::Unknown)?.lineage;
+    let own_origin = lineage.origin_of(id).to_string();
+    // A reorder: the parent it has, running or not, and nothing to refuse.
+    let new_parent = if keep {
+        lineage.parent.clone()
+    } else {
+        new_parent
+    };
+    if !keep && new_parent.as_deref() == Some(own_origin.as_str()) {
+        return Err(MoveError::Refused(
+            "a conversation cannot go under its own thread",
+        ));
+    }
+    // One level: an agent with running threads stays a row of its own (the
+    // maintainer's call, 2026-12-04). Nested, its threads would have to
+    // change parent with it or sit two deep. `order` is the workspace's
+    // live agents.
+    if !keep
+        && new_parent.is_some()
+        && order.iter().any(|(sid, _)| {
+            sid != id
+                && agents
+                    .get(sid)
+                    .is_some_and(|r| r.lineage.parent.as_deref() == Some(own_origin.as_str()))
+        })
+    {
+        return Err(MoveError::Refused(
+            "an agent with threads of its own cannot become a thread",
+        ));
+    }
+    for (n, (sid, _)) in order.iter().enumerate() {
+        if let Some(record) = agents.get_mut(sid) {
+            record.lineage.rank = Some(n as i64);
+        }
+    }
+    if let Some(record) = agents.get_mut(id) {
+        // Under another parent (or none) it is no longer what its first
+        // parent's agent proposed.
+        if record.lineage.parent != new_parent {
+            record.lineage.proposed = false;
+        }
+        record.lineage.parent = new_parent;
+    }
+    drop(agents);
+    state.changes.notify_waiters();
+    Ok(())
+}
+
 /// Fresh per-session hook secret.
 pub(crate) fn fresh_agent_key() -> String {
     chimaera_core::generate_token()[..32].to_string()
@@ -1217,6 +1392,15 @@ pub(crate) async fn ingest(
         context.extend(crate::comms::hook_context(&state, &id, event).await);
     }
 
+    // Moved in the rail since it was last told where it sits: one line, on
+    // the same carriers (`comms::place_notice`).
+    if own_hook
+        && matches!(event, "PostToolUse" | "UserPromptSubmit")
+        && crate::comms::enabled(&state)
+    {
+        context.extend(crate::comms::place_notice(&state, &id));
+    }
+
     // Two live sessions here wrote the same file: this one hears about the
     // other, once per file per pair (claude reads PostToolUse and
     // UserPromptSubmit context alike). Nothing locks; with no overlap this
@@ -1660,6 +1844,7 @@ mod tests {
                 "mcp__chimaera__open_browser",
                 "mcp__chimaera__update_plan",
                 "mcp__chimaera__open_items",
+                "mcp__chimaera__suggest_thread",
                 "mcp__chimaera__browser_snapshot",
                 "mcp__chimaera__browser_screenshot",
                 "mcp__chimaera__browser_inspect",
@@ -1849,6 +2034,7 @@ mod tests {
                 "mcp__chimaera__open_browser",
                 "mcp__chimaera__update_plan",
                 "mcp__chimaera__open_items",
+                "mcp__chimaera__suggest_thread",
                 "mcp__chimaera__browser_snapshot",
                 "mcp__chimaera__browser_screenshot",
                 "mcp__chimaera__browser_inspect",

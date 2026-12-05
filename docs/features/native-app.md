@@ -216,19 +216,27 @@ app-build` (never the root `cargo`).
 
 - **What & when.** Home is workspace-first: **Open folder** registers an existing folder;
   recent workspaces on this machine show their path, live-session or approval state, and last-opened
-  time. Remote machines are grouped separately, with their own connection status and workspaces.
+  time. Live workspaces come first; resting ones follow under **Recent**, the first three shown (five when
+  nothing is live) and the rest behind an **N more** row that toggles to **Show less** (a filter
+  shows every match); resting names read in a regular weight, live ones semibold. Remote machines are
+  grouped separately: connected ones first, the rest under **Not connected**, each a one-line row.
 - **How it's used.** A workspace row opens in the launcher. A workspace with live sessions shows
   **End sessions** beside the row on hover, and the same entry in its "…" menu (the keyboard
   route), which also offers a new window or removing the registration (the folder stays untouched). Cmd/Ctrl-click
-  still opens a new window. Connected remote rows show their loopback port, and a pool alias pinned
-  to one login node says so on hover. Remote menus keep **Disconnect** separate from confirmed
+  still opens a new window. A connected remote row shows its node and live sessions and opens with
+  **Open →**; its loopback port, and a pool alias pinned to one login node, show on hover. A resting
+  remote shows its last-connected age, which turns into **Connect →** on hover. Remote menus keep **Disconnect** separate from confirmed
   **End sessions**, **Shut down**, and **Forget machine**. Cluster compute sessions remain on that
-  host's detail page, their actions revealed on hover. The daemon version stamp sits in the corner.
+  host's detail page, their actions revealed on hover. The rail's footer holds the daemon version stamp
+  (a click checks for updates) and links to the GitHub repository and to a bug report pre-filled
+  with that version and the OS name.
 - **Navigation.** A quiet column keeps Workspaces and Settings in the same place across Home's
   surfaces, collapsing to a compact top bar at narrow widths. Settings opens from Home as a full
   page (the column, ⌘, or the native menu); Escape or **Home** returns, and the page drops its
   breadcrumb and frame on a phone.
-- **Where it lives.** `web-ui/src/lib/workspace/{HomeScreen,HomeNavigation,HomeActions}.svelte` and
+- **Where it lives.** `web-ui/src/lib/workspace/{HomeScreen,HomeNavigation,HomeActions}.svelte`,
+  `homeGroups.ts` (the live/resting split), `web-ui/src/lib/shared/project.ts` (repository and
+  bug-report links, the form is `.github/ISSUE_TEMPLATE/bug_report.yml`) and
   `App.svelte` (`homeSettingsOpen`). Home preserves the native titlebar drag lane. Action
   disclosures support Tab, Escape, and outside-click dismissal; existing destructive confirmations
   remain in place.
@@ -348,9 +356,8 @@ app-build` (never the root `cargo`).
   that record exists and the notice wasn't dismissed, local Home shows "Chimaera now runs
   natively on Windows": WSL is no longer needed; the WSL version's workspaces, chat history and
   agent sign-ins stayed in the distro and aren't carried over; agents run from their Windows
-  installs (a link to Settings → Agents, which shows each vendor's install command and the
-  sign-in); folders open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote
-  machines, that they are still listed (the hosts list was always Windows-side) but that SSH
+  installs (a link to Settings → Agents, where each one is installed and signed in); folders
+  open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote machines, that they are still listed (the hosts list was always Windows-side) but that SSH
   now reads the Windows `.ssh` folder, so keys and config kept only in WSL need copying; and,
   when the distro is still registered, **Stop it** for the old daemon and how to remove the
   distro yourself (`wsl --unregister <distro>`, which deletes everything in it; Chimaera never
@@ -431,7 +438,11 @@ app-build` (never the root `cargo`).
   Close View ⌘W · Close Window; +Settings…/Quit on Windows/Linux, which have no app submenu),
   **Edit**, **View** (Reload Window ⌘R — F5 on Windows/Linux · Toggle Full Screen), **Window** (Minimize · Zoom · on macOS Bring All to Front, and —
   registered as the app's Windows menu — AppKit's live list of every window by title, so any one,
-  minimized or not, is a click away), and **Help** (About, non-macOS only). Items the page
+  minimized or not, is a click away), and **Help**, last on every platform (Chimaera on GitHub ·
+  Report an Issue… · Release Notes, opened in the default browser by `open`; +Check for Updates… and
+  About on Windows/Linux; on macOS registered as the app's Help menu, so AppKit adds its search
+  field). Report an Issue… opens the `bug_report.yml` issue form with only the app's version and the
+  OS name filled in (`menu.rs` `help_url`). Items the page
   owns — `close-view`/`new-terminal`/`new-agent`/`settings` — are `emit_to`'d as a `menu` event to the
   focused window (`onMenu` in `App.svelte`, via `native.ts`); New Window is handled shell-side, and
   Reload Window evaluates a fixed script in the focused window instead (see below).

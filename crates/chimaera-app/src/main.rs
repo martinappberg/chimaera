@@ -14,6 +14,7 @@ mod http;
 mod menu;
 mod notify;
 mod shell;
+mod telemetry;
 mod tray;
 mod update;
 mod windows;

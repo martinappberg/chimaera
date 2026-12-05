@@ -20,7 +20,10 @@
    */
   interface Props {
     messages: AgentMessage[];
-    /** The send's "why" line, if any. */
+    /** The send's "why" line, if any: why chimaera delivered it when it
+     *  did. Not drawn as a line (the cards say who wrote to whom; the
+     *  maintainer found the sentence superfluous, 2026-12-04): it is the
+     *  hover text of each card's "#id · to you". */
     caption?: string | null;
     /** The raw text: the plain card when no header parsed. */
     text: string;
@@ -71,7 +74,7 @@
     {/if}
     <span class="from" title={senderTitle(m)}>{m.fromName}</span>
     {#if m.mastermind}<span class="role">Mastermind</span>{/if}
-    <span class="meta">
+    <span class="meta" title={caption !== null && caption !== "" ? caption : null}>
       <span class="id">#{m.id}</span>
       <span>{m.to === "everyone" ? "to everyone" : "to you"}</span>
       {#if m.replyTo !== null}<span>re #{m.replyTo}</span>{/if}
@@ -86,9 +89,6 @@
   data-block-index={sourceIndex}
   data-block-uid={sourceUid}
 >
-  {#if caption !== null && caption !== ""}
-    <div class="caption">{caption}</div>
-  {/if}
   {#if messages.length === 0}
     <!-- No header parsed: the text as it came, so nothing is lost. -->
     <div class="card" class:direction={mastermind}>
@@ -141,11 +141,6 @@
     .agent-msgs {
       animation: none;
     }
-  }
-  .caption {
-    font-size: var(--text-xs);
-    line-height: 1.4;
-    color: var(--activity-fg, var(--muted));
   }
   .card {
     min-width: 0;

@@ -630,7 +630,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Who is working in this chimaera workspace: every agent session (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) with its id, what it is doing right now, its branch and recent files, and how a message reaches it. Not your harness's own peers or subagents. Check it before starting work that could overlap someone else's.",
+      "description": "Who is working in this chimaera workspace: every agent session (Claude, Codex, Antigravity, Grok or Cursor; chat or terminal) with its id, what it is doing right now, its branch and recent files, and how a message reaches it. Your own group comes first (your threads, or the agent you are a thread of and its other threads), each with where its plan stands and what its last turn concluded: look here for how that work is going. Not your harness's own peers or subagents. Check it before starting work that could overlap someone else's.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

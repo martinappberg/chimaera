@@ -2,9 +2,20 @@
   import { RecentSessions } from "./lib/workspace/recentSessions";
   import type AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
   import { agentSetup } from "./lib/workspace/agentSetup";
-  import { agentCatalog } from "./lib/workspace/launcher";
+  import { agentCatalog, watchCatalogOnFocus } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
   import { RecentsRail } from "./lib/workspace/recents.svelte";
+  import {
+    flatOrder,
+    foldMark,
+    groupAgents,
+    moveInRail,
+    originOf,
+    railSpotAt,
+    type AgentGroup,
+    type RailMove,
+  } from "./lib/workspace/threads";
+  import { ThreadFolds } from "./lib/workspace/threads.svelte";
   import { KeptWorktreeNotice } from "./lib/workspace/worktreeNotice.svelte";
   import { needsAppend, SessionRoster } from "./lib/workspace/sessionRoster";
   import { nextInGroup } from "./lib/workspace/sessionCycle";
@@ -12,6 +23,7 @@
   import { paneTabHasKeyboardFocus } from "./lib/shared/tabNavigation";
   import { flip } from "svelte/animate";
   import { fade } from "svelte/transition";
+  import { fold } from "./lib/chat/motion";
   import { runStallDrive, stallDriveSpec } from "./lib/perf/tabSwitchDrive";
   import {
     ApiError,
@@ -41,6 +53,7 @@
     listSessions,
     listWorkspaces,
     renameSession,
+    moveSession,
     setNewInWorktree,
     wantsWorktree,
     worktreeInUse,
@@ -93,6 +106,7 @@
   import { volatileChatDrafts } from "./lib/chat/drafts";
   import { imageToAttachment, type ImageAttachment } from "./lib/chat/images";
   import {
+    loadUploadTransport,
     reportUploadError,
     setUploadPathInserter,
     trackFileOp,
@@ -246,20 +260,22 @@
     activateCommsWorkspace,
     glyphState,
     glyphTitle,
+    waitingReportFor,
     onCommsNudge,
     onCommsReconnect,
+    wakeAskFor,
   } from "./lib/workspace/comms.svelte";
+  import { stripChips as chipsFor } from "./lib/workspace/stripChips";
   import {
     activateKnowledgeWorkspace,
     focusKnowledgeEntry,
+    knowledge,
     registerKnowledgeOpener,
     setKnowledgeRoot,
   } from "./lib/workspace/knowledge";
-  // Register the active workspace's id-reference sources (chat chips,
-  // previews): its knowledge, then plugins' `references/1` — side-effect
-  // imports.
-  import "./lib/knowledge/references";
-  import "./lib/plugins/references";
+  // The active workspace's id-reference sources (chat chips, previews), its
+  // knowledge and plugins' `references/1`, load on first need: see
+  // `referenceSourceLoader` below.
   import { registerAskAgent } from "./lib/shared/askAgent";
   // From the start: a page's activation is told from the app's own input
   // (`shared/paneFrame.ts`), including input before the page mounted.
@@ -301,6 +317,7 @@
   } from "./lib/layout/dnd";
   import { createCrossWindow } from "./lib/layout/crossWindowController";
   import { createDragStart } from "./lib/layout/dragStart";
+  import { createOsDragTracker } from "./lib/layout/osDrag";
   import {
     chordDigit,
     fontChord,
@@ -373,17 +390,19 @@
     getSetting,
     loadSettings,
     settingsLoaded,
+    threadsEnabled,
   } from "./lib/settings/store.svelte";
   import type { DashCtx } from "./lib/dashboard/dash";
   import { flushViewState, windowKey } from "./lib/layout/viewState";
   import { loadRailChrome, saveRailChrome } from "./lib/layout/railState";
   import { createRailResize } from "./lib/layout/railResize";
+  import { RailPeek } from "./lib/layout/railPeek.svelte";
   import {
     createViewPersistence,
     pruneDeadFiles as pruneDeadFileTabs,
   } from "./lib/layout/windowPersistence";
   import { hintsActive, initChordHints } from "./lib/shared/chordHints.svelte";
-  import FolderPicker from "./lib/workspace/FolderPicker.svelte";
+  import type FolderPicker from "./lib/workspace/FolderPicker.svelte";
   import HomeNavigation from "./lib/workspace/HomeNavigation.svelte";
   import { loadPaneView, retryPaneView } from "./lib/layout/lazyViews";
   import AskpassModal from "./lib/workspace/AskpassModal.svelte";
@@ -417,8 +436,8 @@
   import { installAssetGate } from "./lib/layout/assetGate.svelte";
   import { Connection } from "./lib/net/connection.svelte";
   import { focusOnMount } from "./lib/shared/focusOnMount";
-  import { InlineRename } from "./lib/shared/inlineRename.svelte";
-  import Launcher from "./lib/workspace/Launcher.svelte";
+  import { InlineRename, renameFocus } from "./lib/shared/inlineRename.svelte";
+  import type Launcher from "./lib/workspace/Launcher.svelte";
   import SessionGlyph from "./lib/shared/SessionGlyph.svelte";
   import BranchChip from "./lib/shared/BranchChip.svelte";
   import WakeRing from "./lib/shared/WakeRing.svelte";
@@ -426,7 +445,8 @@
   import { sameFile, setSameFileOpener } from "./lib/workspace/sameFile.svelte";
   import { requestSettingsSection, settingsOpen } from "./lib/settings/jump";
   import { setAgentNames } from "./lib/chat/agentNameLookup";
-  import QuickOpen from "./lib/workspace/QuickOpen.svelte";
+  import type QuickOpen from "./lib/workspace/QuickOpen.svelte";
+  import type NewThreadPopover from "./lib/chat/NewThreadPopover.svelte";
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
@@ -463,6 +483,7 @@
   let links = $state<Link[]>([]);
   let activeWsId = $state<string | null>(getActiveWorkspaceId());
   let pickerOpen = $state(false);
+  let FolderPickerView = $state<typeof FolderPicker | null>(null);
   let quickOpenOpen = $state(false);
   /** Element focused when the quick-open palette opened; restored on close. */
   let quickOpenRestoreEl: HTMLElement | null = null;
@@ -541,6 +562,12 @@
     },
   });
   $effect(() => { launcher.adoptCatalog($agentCatalog); });
+  // The rail's new-agent row shows whether its agent is installed: re-read
+  // the catalog when the window regains focus (an install in another
+  // terminal), while a workspace — and so the rail — is on screen.
+  $effect(() => {
+    if (activeWsId !== null) return watchCatalogOnFocus();
+  });
   // --- the rail's Recents section (ended agent conversations) ---
   /** Recents rows, their fit, expand, archive and reopen
    *  (workspace/recents.svelte.ts). Its fit observer is declared here; the
@@ -548,10 +575,16 @@
   const recentsRail = new RecentsRail({
     activeWsId: () => activeWsId,
     sessions: () => sessions,
+    agents: () => agentSessions,
+    threads: () => threadsOn,
     startAgent: (spawn) => startAgent(spawn),
     offerWorktreeRemoval: (ws, path, branch) => keptWorktree.offer(ws, path, branch),
   });
   recentsRail.trackFit();
+  /** Which agent groups the rail shows folded, and which list their ended
+   *  threads (workspace/threads.svelte.ts). */
+  const threadFolds = new ThreadFolds(() => activeWsId);
+  threadFolds.trackWorkspace();
   /** Rail row currently showing the inline kill confirmation. */
   let confirmKillId = $state<string | null>(null);
   /** Inline rename of a rail row (double-click / F2), keyed by session id:
@@ -663,6 +696,8 @@
     linkTargetsFor: (tab, linkIntent) => linkTargetsFor(tab, linkIntent),
     linkSessionsFor: (tab, linkIntent) => linkSessionsFor(tab, linkIntent),
     linkBrowser: (tabId, agentId) => linkBrowserTo(tabId, agentId),
+    railTargetAt: (tab, x, y) => railTargetAt(tab, x, y),
+    railDrop: (sessionId, spot) => railDrop(sessionId, spot),
     referenceFileDrop: (paneId, path, kind) => referenceFileDrop(paneId, path, kind),
     referenceCommitDrop: (paneId, tab) => referenceCommitDrop(paneId, tab),
     agentRefTargetsFor: (tab) => agentRefTargetsFor(tab),
@@ -704,6 +739,143 @@
     setRailWidth: (width) => (railWidth = width),
     setRailDividerActive: (active) => (railDividerActive = active),
     setDragging: pool.setDragging,
+  });
+
+  /** The strip's workspace name: what the rail peeks from. */
+  let peekTriggerEl = $state<HTMLElement | null>(null);
+  /** A menu, the launcher, the New thread card, a dialog or an inline edit
+   *  opened from the peeked rail still needs it, wherever the pointer went:
+   *  each is anchored to a rail row or gives focus back to one. */
+  function railPeekHeld(): boolean {
+    if (contextMenu.open || launcher.open || railRename.target !== null || railThread !== null) return true;
+    if (modalOpen()) return true;
+    const at = document.activeElement;
+    return (
+      (at instanceof HTMLInputElement || at instanceof HTMLTextAreaElement) &&
+      railEl !== null &&
+      railEl.contains(at)
+    );
+  }
+  /** Focus mode's rail, shown over the stage from the strip (layout/railPeek.svelte.ts). */
+  const railPeek = new RailPeek({
+    available: () => layout.focusMode && !detachedWindow && activeWsId !== null,
+    hovered: () => (railEl?.matches(":hover") ?? false) || (peekTriggerEl?.matches(":hover") ?? false),
+    held: railPeekHeld,
+    // Focus inside the peek has nowhere to stay once the rail is inert: it
+    // goes to the pane, or back to the name when the keyboard closed it.
+    onClose: () => {
+      const to = peekFocusTo;
+      peekFocusTo = "pane";
+      if (railEl === null || !railEl.contains(document.activeElement)) return;
+      if (to === "trigger") peekTriggerEl?.focus();
+      else focusPaneAfterPeek();
+    },
+  });
+  /** Focus for the focused pane once the peek is gone. A pick that opened
+   *  something takes focus itself; a close that changed nothing (the leave
+   *  timer, a row already showing) mounts nothing that would, and a chat has
+   *  no terminal for `focusFocusedPane` to reach: its composer, else the
+   *  pane, takes it, so focus never rests on the inert rail. */
+  function focusPaneAfterPeek(): void {
+    const paneId = layout.focusedPaneId;
+    focusFocusedPane();
+    void tick().then(() => {
+      const at = document.activeElement;
+      if (at !== null && at !== document.body && !(railEl?.contains(at) ?? false)) return;
+      const root = paneRootEl(paneId);
+      const composer = [...(root?.querySelectorAll<HTMLElement>("textarea[data-pane-arrows]") ?? [])].find(
+        (t) => t.closest("[inert]") === null,
+      );
+      (composer ?? root)?.focus({ preventScroll: true });
+    });
+  }
+  let peekFocusTo: "pane" | "trigger" = "pane";
+  /** Close the peek, saying where focus inside it should go. */
+  function closeRailPeek(focusTo: "pane" | "trigger" = "pane"): void {
+    if (!railPeek.open) return;
+    peekFocusTo = focusTo;
+    railPeek.close();
+  }
+  /** A press on the name. A pointer only ever opens it (its hover already
+   *  has, and a click that closed it again would fight that). The keyboard
+   *  toggles, and on opening moves focus into the rail: it sits before the
+   *  stage in the document, out of Tab's reach from here. */
+  function onPeekTriggerClick(e: MouseEvent): void {
+    if (e.detail !== 0) {
+      railPeek.show();
+      return;
+    }
+    if (railPeek.open) {
+      closeRailPeek("trigger");
+      return;
+    }
+    railPeek.show();
+    void tick().then(() => {
+      railEl?.querySelector<HTMLElement>("button:not([disabled]), [tabindex='0']")?.focus();
+    });
+  }
+  function onRailFocusOut(e: FocusEvent): void {
+    if (!railPeek.open) return;
+    const to = e.relatedTarget;
+    if (to instanceof Node) {
+      if (railEl?.contains(to) || peekTriggerEl?.contains(to)) return;
+    } else if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+      // Focus went nowhere (a removed row, another app): only an inline
+      // edit ending is a hold ending.
+      return;
+    }
+    railPeek.settle();
+  }
+  // Docked again, or no rail to show: the peek is over.
+  $effect(() => {
+    if (!layout.focusMode || detachedWindow || activeWsId === null) untrack(() => railPeek.reset());
+  });
+  // A hold ending is no pointer event: ask again whether the peek should go.
+  $effect(() => {
+    void contextMenu.open;
+    void launcher.open;
+    void railRename.target;
+    void railThread;
+    void pickerOpen;
+    void quickOpenOpen;
+    untrack(() => railPeek.settle());
+  });
+  /** A drag that began in the peeked rail has left it: the rail slides off
+   *  so the stage's drop spots show. Moved, never hidden — the dragged row
+   *  holds the pointer capture, and the rail's own drop spots are found by
+   *  where its rows are, so off-screen is out of the way for both. */
+  let railPeekAway = $state(false);
+  $effect(() => {
+    if (!railPeek.open) return;
+    // A press anywhere else closes it (touch has no hover to leave with).
+    const onDown = (e: PointerEvent): void => {
+      const t = e.target;
+      if (t instanceof Node && (railEl?.contains(t) || peekTriggerEl?.contains(t))) return;
+      if (railPeekHeld()) return;
+      closeRailPeek();
+    };
+    const onMove = (e: PointerEvent): void => {
+      const away = document.body.classList.contains("dragging") && e.clientX > railWidth;
+      if (away !== railPeekAway) railPeekAway = away;
+    };
+    // The drag ended out there: the pointer is not over the rail, and
+    // sliding it back in under a finished drop would only flash. Closed a
+    // task later: this listener runs before the drag's own, and the close
+    // hands focus to whichever pane the drop made the focused one.
+    const onEnd = (): void => {
+      if (railPeekAway) setTimeout(() => closeRailPeek(), 0);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+      railPeekAway = false;
+    };
   });
 
   const winKey = windowKey();
@@ -868,11 +1040,43 @@
   // The rail and focus-mode strip share the terminal-then-agent order.
   const shellSessions = $derived(wsSessions.filter((s) => s.kind !== "agent"));
   const agentSessions = $derived(wsSessions.filter((s) => s.kind === "agent"));
-  const railSessions = $derived([...shellSessions, ...agentSessions]);
+  /** Threads can be switched off in Settings: then the rail is a flat list
+   *  (rows still reorder), and nothing offers or starts a thread. */
+  const threadsOn = $derived(threadsEnabled());
+  /** The agents as the rail draws them: each one with its threads (running,
+   *  and ended ones from Recents) under it (workspace/threads.ts). */
+  const agentGroups = $derived(groupAgents(agentSessions, recentsRail.visible, threadsOn));
+  /** Agents in drawn order (a head, then its threads). */
+  const railAgents = $derived(flatOrder(agentGroups));
+  const railSessions = $derived([...shellSessions, ...railAgents]);
   const sessionsById = $derived(new Map(sessions.map((s) => [s.id, s])));
   /** terminal session id -> agent session id (one agent per terminal). */
   const linksByTerminal = $derived(new Map(links.map((l) => [l.terminal_id, l.agent_id])));
   const focusedSessionId = $derived(focusedSessionOf(layout));
+  /** The focus strip's chips: only agents with news, each standing for its
+   *  threads too (workspace/stripChips.ts). */
+  const stripChips = $derived(
+    chipsFor(agentGroups, focusedSessionId, {
+      isUnread,
+      // Never a thread's waiting report: it asks nothing of the user.
+      asks: (s) => wakeAskFor(s.id) !== null,
+    }),
+  );
+  // A pick from the peeked rail shows in the focused pane: that closes it,
+  // whichever row it was (a session, a file, the dashboard, a recent).
+  const focusedTabId = $derived.by(() => {
+    const p = findPane(layout.root, layout.focusedPaneId);
+    const t = p?.tabs[p.active];
+    return p === null || t === undefined ? "" : `${p.id} ${tabKey(t)}`;
+  });
+  $effect(() => {
+    void focusedTabId;
+    // Not under an open edit or card: a tab an agent opened meanwhile is
+    // no pick, and closing would end the edit.
+    untrack(() => {
+      if (!railPeekHeld()) closeRailPeek();
+    });
+  });
 
   /** Sessions on screen in this window (each pane's active tab). */
   const visibleSessions = $derived(
@@ -977,6 +1181,92 @@
       },
     );
   });
+  // Quick open is a chord away, never on screen at start: its code loads
+  // once the window is idle (so the first chord finds it there), or with
+  // that first chord if it comes sooner.
+  let QuickOpenView = $state<typeof QuickOpen | null>(null);
+  function loadQuickOpen(): void {
+    if (QuickOpenView !== null) return;
+    import("./lib/workspace/QuickOpen.svelte").then(
+      (m) => {
+        QuickOpenView = m.default;
+      },
+      (err: unknown) => {
+        console.error("Quick open failed to load", err);
+        if (quickOpenOpen) {
+          closeQuickOpen();
+          showFlash("Quick open couldn't open — reload the window and try again.");
+        }
+      },
+    );
+  }
+  $effect(() => {
+    if (quickOpenOpen) loadQuickOpen();
+  });
+  $effect(() => {
+    const idle = setTimeout(loadQuickOpen, 2500);
+    return () => clearTimeout(idle);
+  });
+  // The new-agent popover is never on screen at start either: it loads with
+  // quick open once the window is idle (so a hover on the chevron finds it),
+  // or with its first open if that comes sooner.
+  let LauncherView = $state<typeof Launcher | null>(null);
+  function loadLauncher(): void {
+    if (LauncherView !== null) return;
+    import("./lib/workspace/Launcher.svelte").then(
+      (m) => {
+        LauncherView = m.default;
+      },
+      (err: unknown) => {
+        console.error("Agent launcher failed to load", err);
+        if (launcher.open) {
+          launcher.closeMenu();
+          showFlash("The agent menu couldn't open — reload the window and try again.");
+        }
+      },
+    );
+  }
+  $effect(() => {
+    if (launcher.open) loadLauncher();
+  });
+  // Ids become chips only once a source has something to answer from: a
+  // knowledge provider's snapshot with id shapes, or a plugin switched on
+  // here. Both need the daemon, so each source's module loads then. It
+  // subscribes to its store on load and so registers from the current value
+  // at once, as the static import did once the snapshot or plugin list came;
+  // a frame before that is covered by the full read it starts with. A failed
+  // load says so and retries with the store's next change.
+  function referenceSourceLoader(load: () => Promise<unknown>, what: string): () => void {
+    let loading: Promise<unknown> | null = null;
+    return () => {
+      loading ??= load().catch((err: unknown) => {
+        loading = null;
+        console.error(`${what} references failed to load`, err);
+        showFlash(`${what} links couldn't load — reload the window to see them.`);
+      });
+    };
+  }
+  const loadKnowledgeReferences = referenceSourceLoader(() => import("./lib/knowledge/references"), "Knowledge");
+  const loadPluginReferences = referenceSourceLoader(() => import("./lib/plugins/references"), "Extension");
+  $effect(() => {
+    const k = $knowledge;
+    if (k !== null && k.provider !== null && k.id_shapes.length > 0) loadKnowledgeReferences();
+  });
+  $effect(() => {
+    if ($workspacePlugins?.plugins.some((p) => p.active) === true) loadPluginReferences();
+  });
+  // Once idle, the launcher and the upload transport load: an upload started
+  // while the link is down must find its transport here, as a chunk can't
+  // load then.
+  $effect(() => {
+    const idle = setTimeout(() => {
+      loadLauncher();
+      loadUploadTransport().catch(() => {
+        // Logged there; the next upload asks again and its chip says so.
+      });
+    }, 2500);
+    return () => clearTimeout(idle);
+  });
   let MastermindPanelView = $state<typeof MastermindPanel | null>(null);
   $effect(() => {
     if (!mastermindOn || !mastermindPanel.open || MastermindPanelView !== null) return;
@@ -1050,10 +1340,18 @@
   // so its row still wears the red glyph — but nobody can answer a dead
   // session, and a pill/title saying 1 while the dashboard says 0 is exactly
   // the stale state this count exists to prevent.
-  const needsYou = $derived.by(() => {
-    if (!detachedWindow) return wsSessions.filter((s) => s.alive && needsApproval(s)).length;
+  const waitingSessions = $derived.by(() => {
+    if (!detachedWindow) return wsSessions.filter((s) => s.alive && needsApproval(s));
     const mine = new Set(allSessionIds(layout));
-    return wsSessions.filter((s) => s.alive && mine.has(s.id) && needsApproval(s)).length;
+    return wsSessions.filter((s) => s.alive && mine.has(s.id) && needsApproval(s));
+  });
+  const needsYou = $derived(waitingSessions.length);
+  /** The waiting session the strip's count opens: the first as the rail
+   *  lists them. */
+  const firstWaiting = $derived.by(() => {
+    if (waitingSessions.length === 0) return null;
+    const waiting = new Set(waitingSessions.map((s) => s.id));
+    return railSessions.find((s) => waiting.has(s.id)) ?? waitingSessions[0];
   });
 
   /** The focused pane is showing the dashboard (its rail row highlights). */
@@ -1117,7 +1415,7 @@
   const dashCtx = $derived<DashCtx>({
     wsName: workspace?.name ?? "",
     ready: gotSessions,
-    recents: recentsRail.visible,
+    recents: recentsRail.top,
     mastermind: mastermindOn ? (workspace?.mastermind ?? null) : null,
     refreshWorkspaces,
     onOpenRecent: recentsRail.open,
@@ -1580,6 +1878,7 @@
       window.removeEventListener("dragover", onWindowDragOver);
       window.removeEventListener("dragleave", onWindowDragLeave);
       window.removeEventListener("drop", onWindowDrop);
+      osDrag.end();
       stopChordHints();
       setReferenceHandler(null);
       setCommitReferenceHandler(null);
@@ -1821,8 +2120,11 @@
   }
 
   /** Depth-counted dragenter/leave so child enter/leave churn never flickers
-   *  the drop overlay off mid-drag. */
-  let osDragDepth = 0;
+   *  the drop overlay off mid-drag, plus a dragover-silence watchdog: WebKit
+   *  can end a drag with neither a balanced leave nor a drop (osDrag.ts). */
+  const osDrag = createOsDragTracker(() => {
+    if (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir") dropSpot = null;
+  });
 
   function isOsFileDrag(e: DragEvent): boolean {
     return e.dataTransfer?.types.includes("Files") ?? false;
@@ -1831,7 +2133,7 @@
   function onWindowDragEnter(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth += 1;
+    osDrag.enter();
   }
 
   function onWindowDragOver(e: DragEvent): void {
@@ -1842,6 +2144,7 @@
     // breaks text/URL drop into the composer and every other input).
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
+    osDrag.over();
     // A folder target (Finder column / FILES-tree dir) wins over the session
     // pane it may sit inside — dropping onto the file manager uploads THERE.
     const folder = folderTargetAt(e.clientX, e.clientY);
@@ -1871,10 +2174,7 @@
 
   function onWindowDragLeave(e: DragEvent): void {
     if (!isOsFileDrag(e)) return;
-    osDragDepth = Math.max(0, osDragDepth - 1);
-    if (osDragDepth === 0 && (dropSpot?.kind === "upload" || dropSpot?.kind === "uploadDir")) {
-      dropSpot = null;
-    }
+    osDrag.leave();
   }
 
   function onWindowDrop(e: DragEvent): void {
@@ -1882,9 +2182,7 @@
     // input must keep its native behavior, so gate before preventDefault.
     if (!isOsFileDrag(e)) return;
     e.preventDefault();
-    osDragDepth = 0;
-    const spot = dropSpot;
-    if (spot?.kind === "upload" || spot?.kind === "uploadDir") dropSpot = null;
+    osDrag.end();
     const dt = e.dataTransfer;
     if (dt === null) return;
     // Read files AND directory-ness synchronously — webkitGetAsEntry is only
@@ -2635,6 +2933,16 @@
     // A shown modal owns the keyboard: workbench chords stand down behind it
     // (the picker and Quick Open handle their own chords below).
     if (modalOpen() && !pickerOpen && !quickOpenOpen) return;
+    // Escape closes the rail peek and goes no further: passed on, the same
+    // press would also interrupt a chat's running turn. A menu, a card or
+    // an inline edit opened from the peek takes the key first, and so do
+    // the picker and Quick Open, which sit above it.
+    if (e.key === "Escape" && railPeek.open && !pickerOpen && !quickOpenOpen && !railPeekHeld()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRailPeek("trigger");
+      return;
+    }
     // Per-pane text size (Cmd/Ctrl +/−/0, spec-pinned chords): intercepted
     // ONLY while the focused pane shows a font-sizable surface (a terminal or
     // a rendered markdown document) or a page in its own view (page zoom), so
@@ -2686,7 +2994,15 @@
       else openPicker();
       return;
     }
-    if (pickerOpen) return;
+    if (pickerOpen) {
+      // Still loading (its chunk is fetched on first open): nothing is on
+      // screen to take Escape, so it is answered here.
+      if (FolderPickerView === null && e.key === "Escape") {
+        intercept();
+        closePicker();
+      }
+      return;
+    }
     // The menu's accelerators on Windows, where WebView2 keeps them from the
     // menu. A page action on the same chord wins (it is the user's binding);
     // a focused terminal keeps Ctrl+W/Ctrl+T (menuChord).
@@ -3007,6 +3323,17 @@
     pickerRestoreEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     refreshWorkspaces();
     pickerOpen = true;
+    // The picker is its own chunk, loaded the first time it opens: it is
+    // on-demand UI that needs the daemon anyway, kept out of the entry.
+    if (FolderPickerView === null) {
+      import("./lib/workspace/FolderPicker.svelte").then(
+        (m) => (FolderPickerView = m.default),
+        () => {
+          closePicker();
+          showFlash("The folder picker couldn't load — reload the window and try again.");
+        },
+      );
+    }
   }
 
   /** Close the picker and put focus back where it was (or on the focused
@@ -3352,6 +3679,9 @@
   /** Open/focus a session in the layout (rail click, strip chip, mod+N). */
   function openSess(id: string): void {
     layout = openSession(layout, id);
+    // After the layout write: closing hands focus to the focused pane, and
+    // that must be the pane this pick chose, not the one it left.
+    closeRailPeek();
     pool.focusTerminal(id);
   }
 
@@ -3450,6 +3780,8 @@
     // it (belt-and-braces with the dirty-edit promotion effect).
     layout = pinPaths(layout, get(dirtyFiles));
     layout = openFile(layout, path, !pinned);
+    // After the layout write, as in `openSess`.
+    closeRailPeek();
     // The pane now shows a file: pull DOM focus off any terminal so plain
     // keys stop reaching a PTY that is no longer visible.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -3608,6 +3940,15 @@
         ]
       : []),
     ...gitQuickOpenCommands(),
+    // Ended conversations, threads included: typed by name, picked back up
+    // where they were (a thread of a running agent goes back under it).
+    ...recentsRail.recents.map((r) => ({
+      id: `recent:${r.key}`,
+      label: r.title,
+      hint: `ended ${relativeAge(r.lastActive)} · reopen`,
+      run: () =>
+        void recentsRail.open(r, agentGroups.find((g) => g.earlier.some((e) => e.key === r.key))?.head.id),
+    })),
     {
       id: "reload-window",
       label: "Reload Window",
@@ -3663,10 +4004,23 @@
   function cycleRail(agents: boolean): void {
     // A detached window has no roster to step through (its chips are gone).
     if (detachedWindow) return;
-    const group = agents ? agentSessions : shellSessions;
+    // The agents' rows as shown: a folded group is its head, so the chord
+    // never lands on a row the rail does not draw. From a thread a fold
+    // hides, it steps on from that thread's head.
+    const shown = agentGroups.flatMap((g) =>
+      threadFolds.isFolded(originOf(g.head)) ? [g.head] : [g.head, ...g.threads],
+    );
+    const group = agents ? shown : shellSessions;
+    const hiddenUnder = agents
+      ? agentGroups.find(
+          (g) =>
+            threadFolds.isFolded(originOf(g.head)) &&
+            g.threads.some((t) => t.id === focusedSessionId),
+        )
+      : undefined;
     const next = nextInGroup(
       group.map((s) => s.id),
-      focusedSessionId,
+      hiddenUnder?.head.id ?? focusedSessionId,
     );
     if (next !== null) {
       openSess(next);
@@ -3883,6 +4237,110 @@
     void spawnSession("agent", spawn);
   }
 
+  /** What the rail lights for the drag over it (a rail spot's `mark`). */
+  const railMark = $derived(dropSpot?.kind === "rail" ? dropSpot.mark : null);
+  /** The row a drag just nested or pulled out: it lights for a moment where
+   *  it landed, so the eye finds it. Cleared by the row's own animation end,
+   *  or by the timer below when the row is not drawn (it landed in a folded
+   *  group) and so never animates. */
+  let railLanded = $state<string | null>(null);
+  $effect(() => {
+    if (railLanded === null) return;
+    const timer = setTimeout(() => (railLanded = null), 1200);
+    return () => clearTimeout(timer);
+  });
+
+  /** The rail's agent list (`nav.sessions`), for a drag's hit test. */
+  let railNav: HTMLElement | undefined = $state();
+
+  /** Where a dragged agent would go in the rail (`threads.ts` `railSpotAt`):
+   *  only for an agent of this workspace, and only over the agent rows. */
+  function railTargetAt(tab: Tab, x: number, y: number): DropSpot | null {
+    if (tab.surface !== "terminal" || railNav === undefined) return null;
+    const dragId = tab.sessionId;
+    if (!agentSessions.some((s) => s.id === dragId)) return null;
+    const nav = railNav.getBoundingClientRect();
+    if (x < nav.left || x > nav.right || y < nav.top || y > nav.bottom) return null;
+    const boxes = [...railNav.querySelectorAll<HTMLElement>("[data-rail-agent]")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { id: el.dataset.railAgent ?? "", top: r.top, bottom: r.bottom, left: r.left };
+    });
+    const spot = railSpotAt(
+      agentGroups,
+      (g) => threadFolds.isFolded(originOf(g.head)),
+      boxes,
+      dragId,
+      x,
+      y,
+      threadsOn,
+    );
+    if (spot === null) return null;
+    return {
+      kind: "rail",
+      ...(spot.parent !== undefined ? { parent: spot.parent } : {}),
+      before: spot.before,
+      mark: `${spot.mark.kind}:${spot.mark.id}`,
+    };
+  }
+
+  /** Drop an agent's row at a rail spot. The rail shows the move at once
+   *  (`moveInRail` is the daemon's own rule); the daemon's next session list
+   *  is what stays, so a refused move puts the row back. */
+  function railDrop(sessionId: string, spot: Extract<DropSpot, { kind: "rail" }>): void {
+    // No `parent` keeps the row's own (a reorder): see `threads.ts` `RailMove`.
+    const move: RailMove = { ...(spot.parent !== undefined ? { parent: spot.parent } : {}), before: spot.before };
+    const moved = moveInRail(agentSessions, sessionId, move);
+    if (moved === null) return;
+    const byId = new Map(moved.map((s) => [s.id, s]));
+    const was = sessions.find((s) => s.id === sessionId)?.parent ?? null;
+    sessions = sessions.map((s) => byId.get(s.id) ?? s);
+    if ((byId.get(sessionId)?.parent ?? null) !== was) railLanded = sessionId;
+    if (typeof spot.parent === "string") {
+      const head = agentGroups.find((g) => g.head.id === sessionId || g.threads.some((t) => t.id === sessionId));
+      if (head !== undefined) threadFolds.unfold(originOf(head.head));
+    }
+    moveSession(sessionId, move).catch((err) => {
+      showFlash(`Couldn't move that agent: ${err instanceof Error ? err.message : String(err)}`);
+      void listSessions().then(applySessions, () => {});
+    });
+  }
+
+  /** A new thread of `parent`: a fresh conversation with the same agent, on
+   *  the same surface, nested under it (under its own parent when it is a
+   *  thread itself; the daemon settles that and where it runs). Its group
+   *  unfolds so the new row is seen. */
+  function startThread(
+    parent: Session,
+    agent: string | null = null,
+    first: {
+      model?: string;
+      prompt?: string;
+      suggestion?: string;
+      worktree?: boolean;
+      title?: string;
+      context?: boolean;
+    } = {},
+  ): void {
+    const group = agentGroups.find(
+      (g) => g.head.id === parent.id || g.threads.some((t) => t.id === parent.id),
+    );
+    threadFolds.unfold(originOf(group?.head ?? parent));
+    const own = parent.agent_kind ?? "claude";
+    const canChat = launcher.agents?.find((a) => a.id === (agent ?? own))?.chatCapable === true;
+    // A thread is on its parent's surface, except that a first message or
+    // context needs a chat, which any agent that can chat gets; another
+    // agent's thread is a chat only where it can be one.
+    const wantsChat = first.prompt !== undefined || first.context === true;
+    const ui =
+      canChat && (parent.ui === "chat" || wantsChat)
+        ? "chat"
+        : agent === null || agent === own
+          ? (parent.ui ?? "term")
+          : "term";
+    const { title, ...rest } = first;
+    startAgent({ agent: agent ?? own, ui, parent: parent.id, ...rest, ...(title ? { titleHint: title } : {}) });
+  }
+
   /** Flip the workspace's "new agents start in a new worktree" choice:
    *  optimistic, reverted when the daemon refuses. */
   async function toggleNewInWorktree(on: boolean): Promise<void> {
@@ -3941,6 +4399,63 @@
     } finally {
       armTombstoneExpiry([id]);
     }
+  }
+
+  /** The rail's "New thread…": the composer's card, beside the row it was
+   *  asked from, loaded with the first ask (it stays out of the entry). */
+  let NewThreadView = $state<typeof NewThreadPopover | null>(null);
+  let railThread = $state<{ id: string; agent: string; model: string | null; row: HTMLElement } | null>(null);
+  function openRailThread(s: Session, row: HTMLElement): void {
+    // A terminal agent's row carries its model (the statusline heartbeat); a
+    // chat's does not, and the card then says "same model".
+    railThread = { id: s.id, agent: s.agent_kind ?? "claude", model: s.usage?.model ?? null, row };
+    if (NewThreadView !== null) return;
+    import("./lib/chat/NewThreadPopover.svelte").then(
+      (m) => {
+        NewThreadView = m.default;
+      },
+      (err: unknown) => {
+        console.error("New thread failed to load", err);
+        railThread = null;
+        showFlash("New thread couldn't open — reload the window and try again.");
+      },
+    );
+  }
+  /** Close the card; focus goes back to its row. */
+  function closeRailThread(): void {
+    const id = railThread?.id;
+    railThread = null;
+    if (id === undefined) return;
+    railNav?.querySelector<HTMLElement>(`[data-rail-agent="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  }
+
+  /** The running threads under an agent's row (none for a thread, or with
+   *  threads switched off). */
+  function runningThreadsOf(s: Session): Session[] {
+    return agentGroups.find((g) => g.head.id === s.id)?.threads ?? [];
+  }
+
+  /** Kill an agent and the threads running under it, as one act: left
+   *  alone, the threads would jump out as rows of their own with nothing to
+   *  report to. Always behind the row's confirm (`requestKill`). Ended
+   *  threads are not touched: they stay with the conversation in Recents. */
+  async function killWithThreads(s: Session): Promise<void> {
+    const threads = runningThreadsOf(s);
+    if (threads.length === 0) return killSession(s.id);
+    confirmKillId = null;
+    const dying = [...threads, s];
+    const ids = dying.map((d) => d.id);
+    const staying = sessions.filter((x) => !ids.includes(x.id));
+    for (const d of dying) {
+      const kept = d.managed_worktree ?? null;
+      if (kept !== null && !worktreeInUse(staying, kept, d.id)) {
+        keptWorktree.offer(d.workspace_id, kept, d.git?.branch ?? null);
+      }
+      chatPool.disposeChat(d.id);
+    }
+    tombstone(ids);
+    await Promise.allSettled(ids.map((id) => deleteSession(id)));
+    armTombstoneExpiry(ids);
   }
 
   /** End every live session in a workspace — the home-screen "stop". The
@@ -4003,7 +4518,11 @@
    *  waiting/finished/not-running agent closes straight away. (A hook-less TUI
    *  reads as not-busy until its activity signal lands — a separate change.) */
   function requestKill(s: Session): void {
-    if (isBusy(s)) {
+    // An agent with running threads takes them with it: always asked, with
+    // the group open so what goes is in view (the rows it marks).
+    const taken = runningThreadsOf(s).length > 0;
+    if (taken) threadFolds.unfold(originOf(s));
+    if (isBusy(s) || taken) {
       confirmKillId = s.id;
     } else {
       void killSession(s.id);
@@ -4125,6 +4644,39 @@
     },
     revealWorktreeSession(sessionId, workspaceId) {
       void revealWorktreeSession(sessionId, workspaceId);
+    },
+    startThreadFrom(sessionId, first) {
+      const parent = sessions.find((s) => s.id === sessionId);
+      // The card's Start only re-enables after a while: say why nothing opened.
+      if (!threadsOn) {
+        showFlash("Threads are switched off in Settings, so the thread can't start.");
+        return;
+      }
+      if (parent === undefined || parent.kind !== "agent" || !parent.alive) {
+        showFlash("That agent is no longer running, so the thread can't start under it.");
+        return;
+      }
+      const { agent, own, ...rest } = first;
+      if (own === true) {
+        // The user starts a suggestion as a session of its own: an agent
+        // row beside this one, with the card still marked started.
+        const { title, ...start } = rest;
+        startAgent({
+          agent: agent ?? parent.agent_kind ?? "claude",
+          ui: "chat",
+          suggestedBy: parent.id,
+          ...start,
+          ...(title ? { titleHint: title } : {}),
+        });
+        return;
+      }
+      startThread(parent, agent ?? null, rest);
+    },
+    openByOrigin(origin) {
+      const s = sessions.find((x) => x.kind === "agent" && originOf(x) === origin);
+      if (s === undefined) return false;
+      openSess(s.id);
+      return true;
     },
     adjustFont(paneId, delta) {
       adjustFont(paneId, delta);
@@ -4601,12 +5153,24 @@
     {/if}
   {:else}
   <div class="body" bind:clientWidth={bodyWidth}>
+    <!-- In focus mode the rail is collapsed and inert until the strip peeks
+         it: then it is drawn over the stage, out of flow, so showing it moves
+         nothing. `data-overlay` + the `inert` flip tell a native pane view
+         underneath to stand down (shared/paneView.ts OverlayWatch). -->
     <aside
       class="rail"
       class:collapsed={layout.focusMode}
+      class:peek={railPeek.open}
+      class:away={railPeekAway}
+      class:peeked={railPeek.used}
       class:resizing={railDividerActive}
-      style:width={layout.focusMode ? undefined : `${railWidth}px`}
-      style:--rail-w={layout.focusMode ? undefined : `${railWidth}px`}
+      style:width={layout.focusMode && !railPeek.open ? undefined : `${railWidth}px`}
+      style:--rail-w={layout.focusMode && !railPeek.open ? undefined : `${railWidth}px`}
+      inert={layout.focusMode && !railPeek.open}
+      data-overlay={railPeek.open ? "" : undefined}
+      onpointerenter={() => railPeek.railEnter()}
+      onpointerleave={(e) => railPeek.railLeave(e.pointerType)}
+      onfocusout={onRailFocusOut}
       bind:this={railEl}
     >
       <div class="workspace">
@@ -4668,12 +5232,17 @@
         </button>
       </div>
 
-      <nav class="sessions sidebar-scrollbar">
-        {#snippet sessionRow(s: Session)}
+      <nav class="sessions sidebar-scrollbar" bind:this={railNav}>
+        {#snippet sessionRow(s: Session, group: AgentGroup | null = null, thread: boolean = false)}
+          {@const folds = group !== null && group.threads.length + group.earlier.length > 0}
+          {@const folded = folds && threadFolds.isFolded(originOf(s))}
           {#if confirmKillId === s.id}
+            {@const taken = runningThreadsOf(s)}
+            {@const working = taken.filter((t) => isBusy(t)).length}
             <div
               class="row confirm"
               class:agent-row={s.kind === "agent"}
+              class:thread
               role="alertdialog"
               tabindex="-1"
               aria-label="kill session?"
@@ -4686,8 +5255,18 @@
               }}
             >
               <SessionGlyph kind={s.kind} agentKind={s.agent_kind} state={dotState(s)} size={11} />
-              <span class="confirm-label">kill session?</span>
-              <button class="confirm-kill" use:focusOnMount onclick={() => void killSession(s.id)}>
+              <span
+                class="confirm-label"
+                title={taken.length === 0
+                  ? null
+                  : `Ends this agent and the ${taken.length === 1 ? "thread" : `${taken.length} threads`} under it${
+                      working > 0 ? ` (${working} still working)` : ""
+                    }. They stay in Recents.`}
+                >{taken.length === 0
+                  ? "kill session?"
+                  : `kill all ${taken.length + 1}?`}</span
+              >
+              <button class="confirm-kill" use:focusOnMount onclick={() => void killWithThreads(s)}>
                 kill
               </button>
               <button class="confirm-cancel" onclick={() => (confirmKillId = null)}>cancel</button>
@@ -4696,9 +5275,20 @@
             <div
               class="row"
               class:agent-row={s.kind === "agent"}
-              class:active={s.id === focusedSessionId}
+              class:thread
+              class:active={s.id === focusedSessionId ||
+                (folded && group !== null && group.threads.some((t) => t.id === focusedSessionId))}
               class:unread={railRename.target !== s.id && isUnread(s.id)}
               class:link-target={dropSpot?.kind === "linkrow" && dropSpot.sessionId === s.id}
+              class:drop-into={railMark === `into:${s.id}`}
+              class:drop-top={railMark === `top:${s.id}`}
+              class:drop-bottom={railMark === `bottom:${s.id}` || railMark === `out:${s.id}`}
+              class:drop-out={railMark === `out:${s.id}`}
+              class:landed={railLanded === s.id}
+              onanimationend={(e) => {
+                if (e.target === e.currentTarget && railLanded === s.id) railLanded = null;
+              }}
+              data-rail-agent={s.kind === "agent" ? s.id : null}
               style:--hue={s.kind === "agent" ? agentHue(s.id) : null}
               use:linkRow={s}
               role="button"
@@ -4708,7 +5298,7 @@
                 // the rename input stay plain interactive targets.
                 if (
                   e.target instanceof Element &&
-                  e.target.closest(".close, .rename-input")
+                  e.target.closest(".close, .rename-input, .thread-fold")
                 )
                   return;
                 onRailRowDown(e, s.id);
@@ -4725,11 +5315,29 @@
               }}
               oncontextmenu={(e) => {
                 const wt = s.kind === "agent" ? (s.managed_worktree ?? null) : null;
+                const row = e.currentTarget;
                 contextMenu.openAt(e, [
+                  // On an agent's own row only: a thread's row offers none
+                  // (one level; its chat's thread button starts a sibling).
+                  ...(s.kind === "agent" && s.alive && threadsOn && !thread
+                    ? [
+                        { label: "New thread…", onSelect: () => openRailThread(s, row) },
+                        "separator" as const,
+                      ]
+                    : []),
+                  ...(folds
+                    ? [
+                        {
+                          label: folded ? "Show threads" : "Hide threads",
+                          onSelect: () => threadFolds.toggle(originOf(s)),
+                        },
+                      ]
+                    : []),
                   { label: "Rename…", onSelect: () => startRename(s) },
                   ...(wt !== null
                     ? [{ label: "Open worktree in new window", onSelect: () => void keptWorktree.openWindow(wt) }]
                     : []),
+                  { label: "Kill session", onSelect: () => requestKill(s) },
                 ]);
               }}
             >
@@ -4748,11 +5356,13 @@
                 backgrounded={backgrounded(s)}
               />
               {#if railRename.target === s.id}
-                <!-- svelte-ignore a11y_autofocus -->
+                <!-- `renameFocus`, not `autofocus`: Svelte honors that only
+                     while nothing holds focus, and a rename picked from the
+                     row's menu starts with focus back on the row. -->
                 <input
                   class="rename-input"
                   type="text"
-                  autofocus
+                  use:renameFocus={false}
                   bind:value={railRename.draft}
                   onkeydown={(e) => railRename.keydown(e)}
                   onblur={() => railRename.blur()}
@@ -4776,7 +5386,19 @@
                     {/if}
                   </span>
                   {#if s.kind === "agent" && s.git && s.git.worktree !== s.git.repo}
-                    <span class="wt-mark"><BranchChip git={s.git} /></span>
+                    <!-- In a worktree: the glyph alone, its branch and folder
+                         on hover (the row's menu opens it in a window). -->
+                    <span class="wt-mark"><BranchChip git={s.git} iconOnly /></span>
+                  {/if}
+                  {#if s.kind === "agent" && s.alive && waitingReportFor(s.id) !== null}
+                    {@const report = waitingReportFor(s.id)}
+                    <!-- A thread it proposed finished: the report waits for
+                         its next turn (its chat has the bar with Wake). -->
+                    <span class="report-mark" title="{report?.from_name ?? 'a thread'} finished — its report waits for this agent's next turn">
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M9.5 2.5v3a1.5 1.5 0 0 1-1.5 1.5H2.5M4.5 5 2.5 7l2 2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
                   {/if}
                   {#if scheduledWake(s) !== null}
                     {@const wake = scheduledWake(s)}
@@ -4790,15 +5412,66 @@
                      the readable half). Yields to the close button on hover. -->
                 <span class="unread-dot" aria-hidden="true"></span>
               {/if}
-              <button
-                class="close"
-                aria-label="kill session"
-                title="kill session"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  requestKill(s);
-                }}>&times;</button
-              >
+              {#if !(folds && group !== null)}
+                <!-- One control at a row's edge: this, or the fold on a row
+                     with threads (whose kill is in its context menu). -->
+                <button
+                  class="close"
+                  aria-label="kill session"
+                  title="kill session"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    requestKill(s);
+                  }}>&times;</button
+                >
+              {/if}
+              {#if folds && group !== null}
+                {@const mark = folded ? foldMark(group.threads, isUnread) : null}
+                <!-- The row's one control, where other rows have their
+                     close button. Open, it is a faint chevron (the rows below
+                     say the rest). Folded, it counts
+                     the running threads and carries their loudest state:
+                     amber for one waiting on an approval, accent for one
+                     with output not looked at yet. -->
+                <button
+                  class="thread-fold"
+                  class:folded
+                  class:counted={folded && group.threads.length > 0}
+                  class:approval={mark === "approval"}
+                  class:news={mark === "unread"}
+                  aria-expanded={!folded}
+                  aria-label={folded ? "show threads" : "hide threads"}
+                  title={folded
+                    ? mark === "approval"
+                      ? "a thread is waiting on you — show threads"
+                      : mark === "unread"
+                        ? "a thread finished — show threads"
+                        : "show threads"
+                    : "hide threads"}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    threadFolds.toggle(originOf(s));
+                    // A pointer click leaves no focus behind, or the row
+                    // would keep showing its hover actions after the mouse
+                    // has gone (a key press has detail 0 and keeps focus).
+                    if (e.detail > 0) e.currentTarget.blur();
+                  }}
+                >
+                  {#if folded && group.threads.length > 0}
+                    <span class="thread-count">{group.threads.length}</span>
+                  {/if}
+                  <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                    <path
+                      d="M4 6l4 4 4-4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+              {/if}
             </div>
           {/if}
         {/snippet}
@@ -4912,8 +5585,72 @@
         >
 
         <div class="rail-sec agents-sec">agents</div>
-        {#each agentSessions as s (s.id)}
-          {@render sessionRow(s)}
+        {#each agentGroups as g (g.head.id)}
+          {@const origin = originOf(g.head)}
+          {@render sessionRow(g.head, g)}
+          {#if !threadFolds.isFolded(origin) && g.threads.length + g.earlier.length > 0}
+            <!-- One block under its agent, so it folds as one thing; a thread
+                 that starts or ends eases in or out of it in place. -->
+            <div class="threads" class:doomed={confirmKillId === g.head.id} transition:fold>
+              {#each g.threads as t (t.id)}
+                <div class="thread-slot" transition:fold>
+                  {@render sessionRow(t, null, true)}
+                </div>
+              {/each}
+              {#if g.earlier.length > 0}
+                <!-- Its ended threads: one quiet line until asked for, then
+                     Recents rows in place (same reopen, same Archive). -->
+                <button
+                  class="earlier-fold"
+                  class:open={threadFolds.showsEarlier(origin)}
+                  aria-expanded={threadFolds.showsEarlier(origin)}
+                  title={threadFolds.showsEarlier(origin)
+                    ? "hide ended threads"
+                    : "show ended threads — click one to pick it back up"}
+                  onclick={(e) => {
+                    threadFolds.toggleEarlier(origin);
+                    if (e.detail > 0) e.currentTarget.blur();
+                  }}
+                  oncontextmenu={(e) =>
+                    contextMenu.openAt(e, [
+                      {
+                        label: g.earlier.length > 1 ? "Archive all" : "Archive",
+                        onSelect: () => void recentsRail.archiveRows(g.earlier),
+                      },
+                    ])}
+                >
+                  <svg viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
+                    <path
+                      d="M4 6l4 4 4-4"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                  {g.earlier.length} earlier
+                </button>
+                {#if threadFolds.showsEarlier(origin)}
+                  <div class="earlier-list" transition:fold>
+                    {#each g.earlier as r (r.key)}
+                      <button
+                        class="recent-row thread"
+                        title={recentsRail.tooltip(r)}
+                        onclick={() => recentsRail.open(r, g.head.id)}
+                        oncontextmenu={(e) =>
+                          contextMenu.openAt(e, [{ label: "Archive", onSelect: () => void recentsRail.archive(r) }])}
+                      >
+                        <SessionGlyph kind="agent" agentKind={r.kind} size={11} />
+                        <span class="recent-title">{r.title}</span>
+                        <span class="recent-age">{relativeAge(r.lastActive)}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              {/if}
+            </div>
+          {/if}
         {/each}
         <!-- One split button: the main surface starts the saved default
              agent instantly (the shortcut's target too); its CHEVRON — hover
@@ -5037,14 +5774,14 @@
             <div
               class="recents-head"
               oncontextmenu={(e) => {
-                if (recentsRail.visible.length > 0) {
+                if (recentsRail.top.length > 0) {
                   contextMenu.openAt(e, [{ label: "Archive all", onSelect: () => void recentsRail.archiveAll() }]);
                 }
               }}
             >
               <span>recent</span>
               <span class="recents-actions">
-              {#if recentsRail.expanded || recentsRail.visible.length > recentsRail.fit}
+              {#if recentsRail.expanded || recentsRail.top.length > recentsRail.fit}
                 <!-- In the header, not below the rows: on a short column the
                      rows may sit under the fold, the header never does. -->
                 <button
@@ -5052,7 +5789,7 @@
                   aria-expanded={recentsRail.expanded}
                   title={recentsRail.expanded
                     ? "show only what fits"
-                    : `show all ${recentsRail.visible.length} recent conversations`}
+                    : `show all ${recentsRail.top.length} recent conversations`}
                   onclick={recentsRail.toggle}
                 >
                   {recentsRail.expanded ? "less" : "more"}
@@ -5096,9 +5833,10 @@
               </span>
             </div>
             <div class="recents-list sidebar-scrollbar" class:expanded={recentsRail.expanded} bind:this={recentsRail.listEl}>
-              {#each recentsRail.expanded ? recentsRail.visible : recentsRail.visible.slice(0, recentsRail.fit) as r (r.key)}
+              {#each recentsRail.drawn as { r, nested } (r.key)}
                 <button
                   class="recent-row"
+                  class:nested
                   title={recentsRail.tooltip(r)}
                   onclick={() => recentsRail.open(r)}
                   oncontextmenu={(e) =>
@@ -5108,6 +5846,12 @@
                 >
                   <SessionGlyph kind="agent" agentKind={r.kind} size={11} />
                   <span class="recent-title">{r.title}</span>
+                  {#if !recentsRail.expanded && recentsRail.under(r).length > 0}
+                    <!-- Its ended threads stay with it (the tooltip says so;
+                         the full list draws them under it): reopened, they
+                         are back under it. -->
+                    <span class="recent-threads" aria-hidden="true">+{recentsRail.under(r).length}</span>
+                  {/if}
                   <span class="recent-age">{relativeAge(r.lastActive)}</span>
                 </button>
               {/each}
@@ -5116,7 +5860,7 @@
                   Archived {recentsRail.archivedUndo.keys.length} ·
                   <button class="recents-undo" onclick={() => void recentsRail.undoArchiveAll()}>Undo</button>
                 </div>
-              {:else if recentsRail.visible.length === 0}
+              {:else if recentsRail.top.length === 0}
                 <div class="recents-note">No recent conversations</div>
               {/if}
             </div>
@@ -5559,12 +6303,28 @@
             />
           </svg>
         </button>
+        <!-- The name and the agent count are one target: hover or press
+             it and the rail peeks over the stage; focus mode stays. No
+             tooltip — the rail itself is the answer to the hover. -->
         <button
           class="strip-ws"
-          title="show sidebar ({keyHint("focusMode")})"
-          onclick={() => (layout = { ...layout, focusMode: false })}
-          >{workspace?.name ?? "chimaera"}</button
+          class:open={railPeek.open}
+          aria-expanded={railPeek.open}
+          aria-label="{workspace?.name ?? "chimaera"}: {agentGroups.length === 1
+            ? "1 agent"
+            : `${agentGroups.length} agents`}. Peek the sidebar"
+          bind:this={peekTriggerEl}
+          onpointerenter={(e) => railPeek.triggerEnter(e.pointerType)}
+          onpointerleave={(e) => railPeek.triggerLeave(e.pointerType)}
+          onclick={onPeekTriggerClick}
         >
+          <span class="strip-ws-name">{workspace?.name ?? "chimaera"}</span>
+          {#if agentGroups.length > 0}
+            <span class="strip-count">
+              <SessionGlyph kind="agent" size={10} />{agentGroups.length}
+            </span>
+          {/if}
+        </button>
       {:else}
         <!-- Same place, same look — but a plain label: nothing in a solo
              window opens the rail. The spacer replaces the hidden chips row
@@ -5577,32 +6337,34 @@
         <div class="strip-spacer" data-tauri-drag-region aria-hidden="true"></div>
       {/if}
       {#if !detachedWindow}
-        <!-- The workspace's session chips are the MAIN window's wayfinding; a
-             detached solo window is just its own tabs — the roster following
-             it in reads as the whole workbench tagging along (found live). -->
+        <!-- Only agents with news get a chip: at work, finished with output
+             not looked at, or waiting on the user. A calm workspace shows
+             none, and a detached solo window never does (it is just its own
+             tabs). The row stays as the strip's flex grower. -->
         <div class="chips">
-          {#each railSessions as s (s.id)}
+          {#each stripChips as c (c.row.id)}
+            {@const via = c.carrier.id === c.row.id ? null : (displayNames.get(c.carrier.id) ?? displayName(c.carrier))}
             <button
-              class="chip"
-              class:focused={s.id === focusedSessionId}
-              class:unread={isUnread(s.id)}
-              title={isUnread(s.id) ? "finished — output you haven't looked at" : (s.title ?? undefined)}
-              onclick={() => openSess(s.id)}
+              class="chip {c.news}"
+              class:focused={c.focused}
+              title="{via !== null ? `${via}: ` : ""}{c.news === "unread"
+                ? "finished — output you haven't looked at"
+                : glyphTitle(c.carrier)}"
+              onclick={() => openSess(c.carrier.id)}
             >
-              <!-- The type glyph replaces both the dot and the old "$ "
-                   prefix — same mark as tabs and rail rows (parity), breathing
-                   while alive or working in the background. -->
+              <!-- The agent's own mark, as on tabs and rail rows, in the
+                   state of whichever session carries the news; it breathes
+                   while that one works. -->
               <SessionGlyph
-                kind={s.kind}
-                agentKind={s.agent_kind}
-                state={glyphState(s)}
+                kind={c.row.kind}
+                agentKind={c.row.agent_kind}
+                state={glyphState(c.carrier)}
                 size={10}
-                title={glyphTitle(s)}
                 pulse
-                backgrounded={backgrounded(s)}
+                backgrounded={backgrounded(c.carrier)}
               />
-              <span class="chip-name">{displayNames.get(s.id) ?? displayName(s)}</span>
-              {#if isUnread(s.id)}
+              <span class="chip-name">{displayNames.get(c.row.id) ?? displayName(c.row)}</span>
+              {#if c.news === "unread"}
                 <span class="chip-unread" aria-hidden="true"></span>
               {/if}
             </button>
@@ -5619,8 +6381,14 @@
         <!-- Scoped upstream: in a detached window this counts only the
              sessions THIS window shows, so it never false-alarms for the
              rest of the workspace. -->
-        <span class="strip-needs" title="a permission or a question is waiting on you"
-          >{needsYou} awaiting approval</span
+        <button
+          class="strip-needs"
+          title={firstWaiting !== null
+            ? `open ${displayNames.get(firstWaiting.id) ?? displayName(firstWaiting)}`
+            : undefined}
+          onclick={() => {
+            if (firstWaiting !== null) openSess(firstWaiting.id);
+          }}>{needsYou} awaiting approval</button
         >
       {/if}
       {#if detachedWindow && detachOrigin !== null}
@@ -5647,8 +6415,8 @@
   {/if}
 </div>
 
-{#if launcher.open && activeWsId !== null && launcher.anchor !== null}
-  <Launcher
+{#if launcher.open && activeWsId !== null && launcher.anchor !== null && LauncherView !== null}
+  <LauncherView
     anchor={launcher.anchor}
     initial={launcher.agents}
     onPick={launcher.pick}
@@ -5663,10 +6431,10 @@
 {/if}
 
 
-{#if pickerOpen}
+{#if pickerOpen && FolderPickerView !== null}
   <!-- Home row: raises (or opens) this host's Home launcher without leaving
        this window's workspace — a promoted window never turns back into Home. -->
-  <FolderPicker
+  <FolderPickerView
     recents={workspaces}
     onOpened={activateWorkspace}
     onClose={closePicker}
@@ -5679,8 +6447,8 @@
   />
 {/if}
 
-{#if quickOpenOpen && activeWsId !== null}
-  <QuickOpen
+{#if quickOpenOpen && activeWsId !== null && QuickOpenView !== null}
+  <QuickOpenView
     workspaceId={activeWsId}
     sessions={wsSessions}
     sessionNames={displayNames}
@@ -5689,6 +6457,26 @@
     onOpenSession={quickOpenSession}
     onClose={closeQuickOpen}
   />
+{/if}
+
+{#if railThread !== null && NewThreadView !== null && threadsOn && sessions.some((x) => x.id === railThread?.id && x.alive)}
+  {#key railThread.id}
+    {@const from = railThread}
+    <NewThreadView
+      draft=""
+      chatAgent={from.agent}
+      chatModel={from.model}
+      host="rail-thread"
+      anchor={from.row}
+      onClose={closeRailThread}
+      onStart={(first) => {
+        // `from` follows `railThread`: read the id before clearing it.
+        const id = from.id;
+        railThread = null;
+        ctrl.startThreadFrom(id, first);
+      }}
+    />
+  {/key}
 {/if}
 
 {#if $attachRequest !== null && activeWsId !== null}
@@ -6028,7 +6816,10 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
+    /* clip, not hidden: nothing may scroll the whole workbench out of place
+       (see layout/Pane.svelte's .pane). */
     overflow: hidden;
+    overflow: clip;
   }
 
   .native-drag-region {
@@ -6095,6 +6886,50 @@
     padding-right: 0;
     opacity: 0;
     visibility: hidden;
+  }
+
+  /* After a peek the collapsed rail must not ease its width shut: that ease
+     runs in flow and would push the stage for its 120ms. Docking again
+     removes .collapsed, so the rail's own ease still opens it. */
+  .rail.collapsed.peeked {
+    transition: none;
+  }
+
+  /* The peek: the same rail, at its own width, drawn over the stage instead
+     of beside it. Out of flow, so showing and hiding it moves nothing. Above
+     the panes and their drop previews, under menus and the launcher. */
+  .rail.collapsed.peek {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: var(--rail-w, 230px);
+    max-width: 100%;
+    opacity: 1;
+    visibility: visible;
+    border-right: 1px solid var(--edge);
+    box-shadow: var(--overlay-shadow);
+    transition:
+      opacity 0.1s ease,
+      transform 0.14s ease;
+  }
+
+  /* A drag carried out of the peek: slid off the window's edge, not hidden
+     (see railPeekAway). */
+  .rail.collapsed.peek.away {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+
+  /* The strip holds the way to dock the rail, right beside the name. A
+     second copy here would also land in the native titlebar lane. */
+  .rail.collapsed .rail-collapse {
+    display: none;
+  }
+
+  /* Under the titlebar overlay the strip is the titlebar while the rail is
+     collapsed: no traffic lights to clear. */
+  .native-titlebar-overlay .rail.collapsed {
+    padding-top: 16px;
   }
 
   /* Sidebar width handle: a thin invisible hit-strip sitting on the seam, with
@@ -6296,6 +7131,9 @@
   .confirm-label {
     flex: 1;
     min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: var(--text-sm);
     color: var(--fg);
   }
@@ -6342,6 +7180,48 @@
     box-shadow: inset 0 0 0 1px hsl(var(--hue) 55% 55% / 0.6);
   }
 
+  /* An agent dragged over the rail: the row it would become a thread of, or
+     a line where it would land (`out`: one step out of the group). */
+  .row.drop-into {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .row.drop-top::after,
+  .row.drop-bottom::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+  .row.drop-top::after {
+    top: -2px;
+  }
+  .row.drop-bottom::after {
+    bottom: -2px;
+  }
+  .row.drop-out::after {
+    left: -12px;
+  }
+  /* Just nested or pulled out by a drag: one soft wash that fades. */
+  .row.landed {
+    animation: rail-landed 0.9s ease-out;
+  }
+  @keyframes rail-landed {
+    from {
+      background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    }
+  }
+  /* No wash under reduced motion; the timer still clears the mark. */
+  @media (prefers-reduced-motion: reduce) {
+    .row.landed {
+      animation: none;
+    }
+  }
+
   .labels {
     flex: 1;
     min-width: 0;
@@ -6375,13 +7255,18 @@
     font-family: var(--name-font);
     font-size: var(--text-md);
   }
-  /* A branch shares the name's line without taking its full width. */
+  /* A worktree's mark: the branch glyph after the name. */
   .wt-mark {
     display: flex;
-    min-width: 0;
-    max-width: 45%;
+    flex: none;
     opacity: 0.85;
     font-size: var(--text-xs);
+  }
+  .report-mark {
+    display: flex;
+    flex: none;
+    color: var(--accent);
+    opacity: 0.85;
   }
 
   /* Remote Control badge on a rail row: an accent pill inline after the
@@ -6425,6 +7310,181 @@
 
   .close:hover {
     color: var(--fg);
+  }
+
+  /* --- Threads: agents started from the one above them --- */
+
+  /* One block under its agent: a hairline drops from the agent's glyph (its
+     centre: the row's 8px inset + half the 11px glyph) and the rows sit one
+     step in, their hover and active fills included, so the line is never
+     crossed and the group reads as one thing without a box around it. */
+  .threads {
+    position: relative;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .threads::before {
+    content: "";
+    position: absolute;
+    left: 13px;
+    top: 0;
+    bottom: 5px;
+    width: 1px;
+    border-radius: 1px;
+    background: var(--edge);
+    pointer-events: none;
+  }
+  /* Its agent is asking "kill all?": the running threads that go with it. */
+  .threads.doomed::before {
+    background: color-mix(in srgb, var(--err) 55%, var(--edge));
+  }
+  .threads.doomed .row.thread {
+    background: color-mix(in srgb, var(--err) 7%, transparent);
+  }
+  .earlier-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .row.thread,
+  .recent-row.thread,
+  .earlier-fold {
+    margin-left: 18px;
+  }
+  /* Agents stand a little apart, their threads sit close under them: the
+     spacing says which rows are the work and which belong to it. A thread's
+     row is the same type and nearly the same height, still an easy target. */
+  .row.agent-row:not(.thread) {
+    margin-top: 3px;
+  }
+  .row.agent-row.thread {
+    height: calc(var(--text-md) * 1.3 + 11px);
+  }
+  .recent-row.thread {
+    --recent-row-h: 26px;
+    width: calc(100% - 18px);
+  }
+
+  /* The fold on a row that has threads: in flow at the row's edge, so
+     neither folding nor hovering moves the name or the fold itself. */
+  .thread-fold {
+    appearance: none;
+    border: none;
+    background: none;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    box-sizing: border-box;
+    min-width: 16px;
+    height: 16px;
+    margin-right: -4px;
+    padding: 0 3px;
+    border-radius: 999px;
+    font: inherit;
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--muted);
+    cursor: pointer;
+    opacity: 0.45;
+    transition:
+      opacity 0.12s ease,
+      color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .row:hover .thread-fold,
+  .row:focus-within .thread-fold,
+  .thread-fold.folded {
+    opacity: 1;
+  }
+  .thread-fold:hover {
+    color: var(--fg);
+  }
+  .thread-fold svg,
+  .earlier-fold svg {
+    flex: none;
+    transition: transform var(--motion-fold, 0.18s) var(--ease-fold, ease);
+  }
+  .thread-fold.folded svg,
+  .earlier-fold:not(.open) svg {
+    transform: rotate(-90deg);
+  }
+  /* Folded, the count speaks for the threads it hides: one quiet chip. */
+  .thread-fold.counted {
+    padding: 0 4px 0 6px;
+    background: color-mix(in srgb, var(--fg) 7%, transparent);
+  }
+  .thread-fold.approval {
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+    font-weight: 600;
+  }
+  .thread-fold.news {
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    font-weight: 600;
+  }
+
+  /* "3 earlier": a group's ended threads, one quiet line until opened. Its
+     chevron stands where the rows' glyphs do. */
+  .earlier-fold {
+    appearance: none;
+    border: none;
+    background: none;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    width: calc(100% - 18px);
+    height: 22px;
+    padding: 0 8px 0 9px;
+    border-radius: 5px;
+    font: inherit;
+    font-size: var(--text-xs);
+    text-align: left;
+    color: var(--muted);
+    cursor: pointer;
+    /* A right-click must open the row's menu, never select its word (the
+       selection would offer "reference in agent"). */
+    -webkit-user-select: none;
+    user-select: none;
+    transition: color 0.12s ease;
+  }
+  .earlier-fold:hover {
+    color: var(--fg);
+  }
+
+  /* In the full Recents list an ended conversation's ended threads sit
+     under it, as a running agent's threads do. One element per row (the list
+     animates its rows), so each draws its own stretch of the hairline. */
+  .recent-row.nested {
+    position: relative;
+    margin-left: 18px;
+    width: calc(100% - 18px);
+  }
+  .recent-row.nested::before {
+    content: "";
+    position: absolute;
+    left: -5px;
+    top: -1px;
+    bottom: 0;
+    width: 1px;
+    background: var(--edge);
+    pointer-events: none;
+  }
+
+  /* An ended conversation's ended threads, kept with its Recents row. */
+  .recent-threads {
+    flex: none;
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    opacity: 0.8;
   }
 
   /* Which-key digit badge: anchored at the row's right so it never nudges the
@@ -7374,34 +8434,61 @@
     color: var(--fg);
   }
 
-  /* The workspace name doubles as the mouse exit from focus mode. */
+  /* The workspace name and its agent count: one target that peeks the rail.
+     It stays lit while the rail is out, so the two read as one thing. */
   .strip-ws {
     flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
     appearance: none;
     border: none;
     background: none;
-    padding: 2px 6px;
+    height: 22px;
+    padding: 0 6px;
     margin: 0 -6px;
-    border-radius: 4px;
+    border-radius: 5px;
     font: inherit;
     font-size: var(--text-xs);
-    font-weight: 600;
     color: var(--fg);
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: 220px;
     cursor: pointer;
     transition: background-color 0.12s ease;
   }
 
-  .strip-ws:hover {
+  .strip-ws:hover,
+  .strip-ws.open {
     background: var(--row-hover);
+  }
+
+  .strip-ws-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  /* How many agents the rail holds: a mark and a number, no word. */
+  .strip-count {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
 
   /* The detached window's plain workspace label: same slot, no affordance.
      It doubles as titlebar drag surface, so its text must never select. */
   .strip-ws.inert {
+    display: block;
+    line-height: 22px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: default;
     user-select: none;
   }
   .strip-ws.inert:hover {
@@ -7413,7 +8500,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 2px;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -7422,18 +8509,21 @@
     display: none;
   }
 
+  /* A chip is an agent with news; its state is in its mark and its name's
+     tone, never in a block of color. Fixed height, and hover only tints:
+     nothing in the strip moves under the pointer. */
   .chip {
-    position: relative;
     flex: none;
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 6px;
     appearance: none;
     border: none;
     background: none;
-    padding: 0.15rem 0.55rem;
-    border-radius: 4px;
-    font-family: var(--mono);
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-family: var(--name-font);
     font-size: var(--text-xs);
     color: var(--muted);
     cursor: pointer;
@@ -7441,6 +8531,14 @@
     transition:
       background-color 0.12s ease,
       color 0.12s ease;
+    animation: chip-in 0.18s ease-out;
+  }
+
+  /* One-shot arrival, like the unread dot's: nothing to pause while hidden. */
+  @keyframes chip-in {
+    from {
+      opacity: 0;
+    }
   }
 
   .chip:hover {
@@ -7448,15 +8546,26 @@
     color: var(--fg);
   }
 
-  /* The focused session's chip is inverted — findable at a glance. */
-  .chip.focused {
-    background: var(--fg);
-    color: var(--bg);
+  /* The agent in the focused pane: the rail's own active-row wash, with the
+     mark and the name in their ordinary inks. */
+  .chip.focused,
+  .chip.focused:hover {
+    background: var(--row-active);
   }
 
-  .chip.focused:hover {
-    background: var(--fg);
-    color: var(--bg);
+  /* Waiting on the user: amber, the one tone the count beside the host
+     shares. */
+  .chip.waiting,
+  .chip.waiting:hover {
+    color: var(--warn);
+  }
+
+  .chip.waiting:not(.focused) {
+    background: color-mix(in srgb, var(--warn) 9%, transparent);
+  }
+
+  .chip.waiting:not(.focused):hover {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
   }
 
   .chip-name {
@@ -7466,10 +8575,27 @@
     white-space: nowrap;
   }
 
+  /* The count is the way in: it opens the first session waiting. */
   .strip-needs {
     flex: none;
+    appearance: none;
+    border: none;
+    background: none;
+    height: 22px;
+    padding: 0 7px;
+    margin: 0 -7px;
+    border-radius: 5px;
+    font: inherit;
+    font-size: var(--text-xs);
     color: var(--warn);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+
+  .strip-needs:hover {
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
   }
 
   .strip-host {

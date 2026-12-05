@@ -297,6 +297,51 @@ export async function beginUpdate(): Promise<void> {
   await t.core.invoke<void>("begin_update");
 }
 
+/**
+ * The anonymous active-install count (crates/chimaera-app/src/telemetry.rs,
+ * TELEMETRY.md). The app sends it, never a daemon, so it exists only in the
+ * native shell, and only a window on this machine may read or change it.
+ */
+export interface TelemetryState {
+  /** The Settings switch (an env opt-out still wins: see `env_override`). */
+  enabled: boolean;
+  /** The one-time Home notice is still owed. */
+  notice_pending: boolean;
+  /** The environment variable that turned the count off, if any. */
+  env_override: null | "DO_NOT_TRACK" | "CHIMAERA_TELEMETRY";
+  /** The exact JSON body a ping from this install would carry now. */
+  payload: string;
+  endpoint: string;
+  dev_build: boolean;
+  /** A dev build without CHIMAERA_TELEMETRY_DEBUG: it never sends, and the
+   *  set/answer commands leave the stored state untouched. */
+  dev_locked: boolean;
+}
+
+/** Null in a browser and in a remote host's window (the shell refuses). */
+export async function telemetryState(): Promise<TelemetryState | null> {
+  const t = tauri();
+  if (t === null) return null;
+  try {
+    return await t.core.invoke<TelemetryState>("telemetry_state");
+  } catch {
+    return null;
+  }
+}
+
+export async function setTelemetryEnabled(enabled: boolean): Promise<TelemetryState> {
+  const t = tauri();
+  if (t === null) throw new Error("not running in the native shell");
+  return t.core.invoke<TelemetryState>("telemetry_set_enabled", { enabled });
+}
+
+/** The Home notice's answer: OK keeps the count on, Turn off turns it off. */
+export async function answerTelemetryNotice(keepOn: boolean): Promise<TelemetryState> {
+  const t = tauri();
+  if (t === null) throw new Error("not running in the native shell");
+  return t.core.invoke<TelemetryState>("telemetry_answer_notice", { keepOn });
+}
+
 /** This app binary's build id (null in a browser), for skew detection
  *  against the daemon's `/health` build. */
 export async function shellBuild(): Promise<string | null> {

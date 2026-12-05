@@ -709,6 +709,7 @@ async fn a_failed_spawn_removes_its_runtime_files() {
             resume: None,
         },
         started_by: crate::history::StartedBy::You,
+        lineage: crate::agent_state::Lineage::default(),
     };
     let failed = crate::spawn::spawn_session(&state, spec).await;
     assert!(

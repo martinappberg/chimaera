@@ -18,7 +18,9 @@ mod workspaces;
 pub(crate) use env::spawn_path;
 pub(crate) use env::{launcher_context_env, session_env, spawn_env_remove};
 pub(crate) use exec::{exec_session, session_journal};
-pub(crate) use sessions::{create_session, delete_session, list_sessions, rename_session};
+pub(crate) use sessions::{
+    close_thread_suggestion, create_session, delete_session, list_sessions, rename_session,
+};
 pub(crate) use shutdown::{delete_all_sessions, shutdown};
 pub(crate) use workspaces::{
     create_workspace, delete_mastermind, delete_workspace, list_workspaces, open_workspace,

@@ -124,6 +124,8 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// harmless where it isn't listed. `open_items` likewise only draws the
 /// chat's Open card (a journaled level-set the user reads; the agent never
 /// waits on it), so a prompt per call would make a note into a question.
+/// `suggest_thread` likewise only draws a card: the user's click on it is
+/// what starts anything.
 /// `highlight_result` only picks which of the workspace's own files the
 /// dashboard shows first (the user removes it with one click), so it needs
 /// no prompt either.
@@ -135,7 +137,7 @@ pub(crate) const MASTERMIND_READ_TOOLS: [&str; 8] = [
 /// it can navigate or reload a pane the user shared, logged in. It and the
 /// act tools (`click`, `type`, `press`, `scroll`, `select`, `eval`) follow
 /// the user's permission mode: a click can run a notebook cell.
-pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 17] = [
+pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 18] = [
     "notify",
     "highlight_result",
     "document_guide",
@@ -143,6 +145,7 @@ pub(crate) const ALWAYS_ALLOWED_TOOLS: [&str; 17] = [
     "open_browser",
     "update_plan",
     "open_items",
+    "suggest_thread",
     "browser_snapshot",
     "browser_screenshot",
     "browser_inspect",
@@ -305,6 +308,22 @@ instead of listing them in your text, and carry on with what does not \
 depend on them; send the list without one once it is answered or no longer \
 applies.";
 
+/// When a chat proposes a thread by itself (`suggest_thread`, offered with
+/// this sentence). Here and not only in the tool's description: Claude Code
+/// loads a description for the tool it already chose, and across eight
+/// ordinary tasks on Sonnet (2026-12-05) no agent proposed a thread without
+/// it. The bar is the maintainer's: work "sufficiently different from the
+/// current work" and substantial ("if the task is huge"); never what the
+/// user asks for after a turn ("it shouldnt just suggest to do that in a new
+/// thread"), never a small one ("should be a subagent first and foremost"),
+/// and a problem merely noticed is mentioned. Each clause answers a card an
+/// earlier wording drew; the measurements are in docs/features/agents.md.
+const THREADS_INSTRUCTIONS: &str = "\n\n\
+Threads: a side task nobody asked for now that is substantial work of its \
+own, apart from the task at hand, you propose with the suggest_thread TOOL \
+(chimaera MCP server). A small one you do yourself or give a subagent; a \
+problem you merely notice, you mention. What the user asks for, you do here.";
+
 /// Extra instructions when the session is its workspace's Mastermind.
 const MASTERMIND_INSTRUCTIONS: &str = "\n\n\
 This session is the workspace's Mastermind: the one agent the user \
@@ -426,22 +445,33 @@ pub(crate) async fn mcp(
             _ => (Vec::new(), Vec::new()),
         };
     let result = match method {
-        "initialize" => Ok(initialize_result(
-            &params,
-            &agent_id,
-            kind,
-            chat,
-            open_items,
-            comms_on,
-            mastermind,
-            mastermind_here,
-            &plugin_guidance,
-        )),
+        "initialize" => {
+            let thread_of = comms_on
+                .then(|| crate::comms::thread_of(&state, &agent_id))
+                .flatten();
+            if comms_on {
+                crate::comms::told_place(&state, &agent_id, thread_of.as_ref(), chat);
+            }
+            Ok(initialize_result(
+                &params,
+                &agent_id,
+                kind,
+                chat,
+                open_items,
+                chat && threads_enabled(&state),
+                comms_on,
+                mastermind,
+                mastermind_here,
+                &plugin_guidance,
+                thread_of.as_ref(),
+            ))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tool_defs(
                 plan_tool_for(kind, chat),
                 open_items,
+                chat && threads_enabled(&state),
                 comms_on,
                 mastermind,
                 mastermind_here || mastermind,
@@ -452,7 +482,19 @@ pub(crate) async fn mcp(
             )
         })),
         "tools/call" => {
-            tools_call(&state, &agent_id, comms_on, mastermind, &plugins, &params).await
+            let mut result =
+                tools_call(&state, &agent_id, comms_on, mastermind, &plugins, &params).await;
+            // An agent whose place in the rail changed hears of it with the
+            // next answer chimaera gives it (`comms::place_notice`): the one
+            // carrier every agent CLI has, and never a turn of its own.
+            if let (true, Ok(value)) = (comms_on, result.as_mut()) {
+                if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
+                    if let Some(line) = crate::comms::place_notice(&state, &agent_id) {
+                        content.push(json!({ "type": "text", "text": line }));
+                    }
+                }
+            }
+            result
         }
         other => Err((-32601, format!("method not found: {other}"))),
     };
@@ -506,10 +548,12 @@ fn initialize_result(
     kind: Option<crate::agents::AgentKind>,
     chat: bool,
     open_items: bool,
+    suggest_thread: bool,
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
     plugin_guidance: &[crate::plugins::lead::Guidance],
+    thread_of: Option<&crate::comms::ThreadOf>,
 ) -> Value {
     // Echo a protocol version we can serve; the shapes we use are stable
     // across all published revisions.
@@ -549,6 +593,13 @@ fn initialize_result(
             OPEN_ITEMS_INSTRUCTIONS
         });
     }
+    if suggest_thread {
+        top.push_str(if top.is_empty() {
+            THREADS_INSTRUCTIONS.trim_start()
+        } else {
+            THREADS_INSTRUCTIONS
+        });
+    }
     if !top.is_empty() {
         instructions.push_str(&top);
         instructions.push_str("\n\n");
@@ -564,6 +615,9 @@ fn initialize_result(
             mastermind_here || mastermind,
             mastermind,
         ));
+        if let Some(parent) = thread_of {
+            instructions.push_str(&crate::comms::thread_instructions(parent, chat));
+        }
     }
     instructions.push_str(DOCUMENTS_INSTRUCTIONS);
     if mastermind {
@@ -714,9 +768,11 @@ fn plan_tool_for(kind: Option<crate::agents::AgentKind>, chat: bool) -> bool {
     chat && matches!(kind, Some(AgentKind::Claude | AgentKind::Antigravity))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_defs(
     plan_tool: bool,
     open_items: bool,
+    suggest_thread: bool,
     comms_on: bool,
     mastermind: bool,
     mastermind_here: bool,
@@ -735,6 +791,9 @@ fn tool_defs(
     }
     if open_items {
         tools.push(open_items_tool_def());
+    }
+    if suggest_thread {
+        tools.push(suggest_thread_tool_def());
     }
     if comms_on {
         tools.extend(crate::comms::tool_defs(mastermind_here));
@@ -801,6 +860,12 @@ fn tool_annotations(name: &str) -> Option<Value> {
             "destructiveHint": false,
             "idempotentHint": true,
         })),
+        // Each call draws a new card.
+        "suggest_thread" => Some(json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+        })),
         // A repeat of the workspace's newest highlight changes nothing.
         "highlight_result" => Some(json!({
             "readOnlyHint": false,
@@ -823,7 +888,7 @@ fn tool_annotations(name: &str) -> Option<Value> {
 pub(crate) fn is_core_tool(name: &str) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
         std::sync::LazyLock::new(|| {
-            tool_defs(true, true, true, true, true, true, Vec::new())
+            tool_defs(true, true, true, true, true, true, true, Vec::new())
                 .as_array()
                 .expect("tool definitions are an array")
                 .iter()
@@ -1382,6 +1447,236 @@ pub(crate) fn open_items_enabled(state: &AppState) -> bool {
         .get(OPEN_ITEMS_ENABLED_KEY)
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// Threads (conversations under an agent: the rail's nesting, "New thread",
+/// `suggest_thread`, a thread's note about its parent, "Send to parent") are
+/// on unless this setting turns them off. Off, what is already nested keeps
+/// its record and is drawn flat.
+pub(crate) const THREADS_ENABLED_KEY: &str = "agents.threads.enabled";
+
+pub(crate) fn threads_enabled(state: &AppState) -> bool {
+    crate::lock(&state.settings)
+        .map_cached()
+        .get(THREADS_ENABLED_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Cards a chat may draw before its agent is told to stop (a runaway loop
+/// would otherwise fill the transcript); forgotten with the chat's process.
+const THREAD_SUGGESTIONS_PER_CHAT: usize = 24;
+
+/// How many `suggest_thread` cards each chat has drawn (process-local).
+static THREAD_SUGGESTIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drop a chat's `suggest_thread` count (its process ended).
+pub(crate) fn forget_thread_suggestions(agent_id: &str) {
+    crate::lock(&THREAD_SUGGESTIONS).remove(agent_id);
+}
+
+/// The `suggest_thread` tool def (every chat session while threads are on).
+fn suggest_thread_tool_def() -> Value {
+    use chimaera_agent::model::{
+        THREAD_SUGGESTION_PROMPT_MAX, THREAD_SUGGESTION_TITLE_MAX, THREAD_SUGGESTION_WHY_MAX,
+    };
+    json!({
+        "name": "suggest_thread",
+        "description": "Propose handing a side task to a new thread: a separate conversation \
+            under this one, in the same folder, which the user starts with one click. Use it \
+            when work is better done apart from this conversation (a failed job to look into, a \
+            literature check, a second opinion from another agent) and you would otherwise have \
+            asked whether to. It shows the user a card here with the agent and model to run it \
+            on; nothing starts until they click, and you do not wait for it: carry on. The \
+            thread starts with NONE of your context, so `prompt` must stand on its own (the \
+            task, the files, what to report back); it can read this conversation with \
+            read_agent when it needs more. Once started it shows in workspace_agents as your \
+            thread, and read_agent shows its work. When a turn of it finishes, its answer is \
+            sent to you as a message (an automatic report: do not wait or poll for it; \
+            read_messages shows it if it has not reached you). A thread is for an adjacent task that \
+            belongs under this conversation. For bigger work that stands on its own, set `as` \
+            to \"session\": the card then offers a new agent session beside this one, not \
+            under it. The user can start it either way. Not for work you should simply do \
+            yourself, and only a few at a time.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "prompt"],
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "maxLength": THREAD_SUGGESTION_TITLE_MAX,
+                    "description": "The thread's name: a few plain words."
+                },
+                "prompt": {
+                    "type": "string",
+                    "maxLength": THREAD_SUGGESTION_PROMPT_MAX,
+                    "description": "The first message the thread gets. Self-contained."
+                },
+                "why": {
+                    "type": "string",
+                    "maxLength": THREAD_SUGGESTION_WHY_MAX,
+                    "description": "One line for the user: why this is better as a thread (optional)."
+                },
+                "agent": {
+                    "type": "string",
+                    "enum": ["claude", "codex", "agy", "grok", "cursor"],
+                    "description": "The agent you would run it on (optional; yours when left out). The user can change it."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "That agent's own id for a model, when one fits better than its default (optional). The user can change it."
+                },
+                "as": {
+                    "type": "string",
+                    "enum": ["thread", "session"],
+                    "description": "thread (default): a side task under this conversation. session: bigger work that stands on its own, as a session beside this one. The user can change it."
+                }
+            }
+        }
+    })
+}
+
+/// `suggest_thread`: journal a card in the caller's chat. Nothing is
+/// spawned here: `POST /sessions` with `suggestion` is the user's click.
+fn suggest_thread(state: &AppState, agent_id: &str, args: &Value) -> Value {
+    use chimaera_agent::model::{
+        AgentEvent, THREAD_SUGGESTION_PROMPT_MAX, THREAD_SUGGESTION_TITLE_MAX,
+        THREAD_SUGGESTION_WHY_MAX,
+    };
+    if !threads_enabled(state) {
+        return tool_error(
+            "threads are switched off in Chimaera's settings: mention the idea in your reply \
+             instead"
+                .to_string(),
+        );
+    }
+    if state.chat.get(agent_id).is_none() {
+        return tool_error(
+            "this session has no chat to show a card in (a terminal session): mention the idea \
+             in your reply instead"
+                .to_string(),
+        );
+    }
+    const FIELDS: [&str; 6] = ["title", "prompt", "why", "agent", "model", "as"];
+    if let Some(unknown) = args
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !FIELDS.contains(&k.as_str())))
+    {
+        return tool_error(format!(
+            "suggest_thread has no `{unknown}`: it takes title, prompt, why, agent, model, as"
+        ));
+    }
+    let title = match open_item_text(
+        "title",
+        args.get("title"),
+        THREAD_SUGGESTION_TITLE_MAX,
+        true,
+    ) {
+        Ok(Some(t)) if !t.is_empty() => t,
+        Ok(_) => return tool_error("suggest_thread needs a `title`".to_string()),
+        Err(e) => return tool_error(e),
+    };
+    let why = match open_item_text("why", args.get("why"), THREAD_SUGGESTION_WHY_MAX, false) {
+        Ok(w) => w.filter(|w| !w.is_empty()),
+        Err(e) => return tool_error(e),
+    };
+    // The prompt is a message, so it keeps its lines; nothing else that a
+    // terminal or a transcript would act on.
+    let prompt: String = match args.get("prompt").and_then(Value::as_str) {
+        Some(p) => p
+            .trim()
+            .chars()
+            .filter(|c| !is_invisible_format(*c))
+            .collect(),
+        None => return tool_error("suggest_thread needs a `prompt`".to_string()),
+    };
+    if prompt.is_empty() {
+        return tool_error("suggest_thread needs a `prompt`".to_string());
+    }
+    if prompt.len() > THREAD_SUGGESTION_PROMPT_MAX {
+        return tool_error(format!(
+            "prompt is {} bytes; at most {THREAD_SUGGESTION_PROMPT_MAX}: name the files to read \
+             instead of pasting them",
+            prompt.len()
+        ));
+    }
+    if prompt
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return tool_error("prompt is plain text: drop the control characters".to_string());
+    }
+    let agent = match args.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(a)) => match crate::agents::AgentKind::parse(a) {
+            Some(kind) => Some(kind.as_str().to_string()),
+            None => {
+                return tool_error(format!(
+                    "unknown agent `{a}`: one of claude, codex, agy, grok, cursor"
+                ));
+            }
+        },
+        Some(_) => return tool_error("agent must be a string".to_string()),
+    };
+    let model = match args.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) if crate::launcher::safe_model_arg(m) => Some(m.clone()),
+        Some(_) => return tool_error("model is not a model id".to_string()),
+    };
+    let standalone = match args.get("as") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s == "thread" => false,
+        Some(Value::String(s)) if s == "session" => true,
+        Some(_) => return tool_error("as is \"thread\" or \"session\"".to_string()),
+    };
+    let n = {
+        let mut drawn = crate::lock(&THREAD_SUGGESTIONS);
+        let n = drawn.entry(agent_id.to_string()).or_insert(0);
+        if *n >= THREAD_SUGGESTIONS_PER_CHAT {
+            return tool_error(
+                "this conversation has suggested many threads already: mention further ideas in \
+                 your reply instead"
+                    .to_string(),
+            );
+        }
+        *n += 1;
+        *n
+    };
+    // Unique in the chat across restarts: the count starts over with the
+    // process, the clock does not.
+    let id = format!("ts-{:x}-{n}", crate::session_view::now_ms());
+    let event = AgentEvent::thread_suggestion(
+        &id,
+        &title,
+        &prompt,
+        why.as_deref(),
+        agent.as_deref(),
+        model.as_deref(),
+        None,
+        None,
+    );
+    let event = if standalone {
+        event.standalone()
+    } else {
+        event
+    };
+    if state.chat.annotate(agent_id, event).is_err() {
+        return tool_error(
+            "the card could not be shown just now: try again in a moment".to_string(),
+        );
+    }
+    tool_text(format!(
+        "Shown to the user as a card (\"{title}\"). Nothing starts unless they click, and you do \
+         not wait for it: carry on. If they start it, it appears in workspace_agents{}.",
+        if standalone {
+            ", as a session of its own unless they chose a thread"
+        } else {
+            " as your thread"
+        }
+    ))
 }
 
 /// The `open_items` tool def (every chat session while the setting is on).
@@ -2075,6 +2370,7 @@ async fn tools_call(
         "highlight_result" => Ok(highlight_result(state, agent_id, &args).await),
         "update_plan" => Ok(update_plan(state, agent_id, &args)),
         "open_items" => Ok(open_items(state, agent_id, &args)),
+        "suggest_thread" => Ok(suggest_thread(state, agent_id, &args)),
         "open_browser" => Ok(open_browser(state, agent_id, &args).await),
         name if crate::agent_browser::tools::TOOL_NAMES.contains(&name) => {
             Ok(crate::agent_browser::tools::call(state, agent_id, name, &args).await)
@@ -2386,6 +2682,27 @@ async fn read_agent(
         };
     }
     tool_error(format!("session {sid} is gone"))
+}
+
+/// The bounded look `read_agent` gives at a LIVE session, for the daemon's
+/// own use (a context-linked thread's first message): a terminal agent's
+/// screen text, a chat's journal tail. `None` when there is nothing to show.
+pub(crate) async fn session_digest(
+    state: &Arc<AppState>,
+    sid: &str,
+    items: usize,
+) -> Option<String> {
+    if state.sessions.get(sid).is_some() {
+        let screen = screen_text_blocking(state, sid.to_string(), items).await;
+        return (!screen.trim().is_empty()).then_some(screen);
+    }
+    let info = state.chat.get(sid)?;
+    let pending = info.pending_permission;
+    let path = state.chat.journal_dir().join(format!("{sid}.jsonl"));
+    match tokio::task::spawn_blocking(move || render_journal_tail(&path, items, pending)).await {
+        Ok(Ok(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
 }
 
 /// Render the last `max_items` conversation items of a chat journal as
@@ -2959,6 +3276,7 @@ async fn spawn_agent(
             mastermind: None,
             fork: None,
             started_by: crate::history::StartedBy::Mastermind,
+            lineage: crate::agent_state::Lineage::default(),
         },
         place.map(|p| p.path),
     )
@@ -3027,6 +3345,7 @@ async fn spawn_terminal(
         prelude: None,
         kind: crate::spawn::SpawnKind::Shell,
         started_by: crate::history::StartedBy::Mastermind,
+        lineage: crate::agent_state::Lineage::default(),
     };
     match crate::spawn::spawn_session(state, spec).await {
         Ok(row) => {
@@ -3489,10 +3808,12 @@ mod tests {
                     Some(kind),
                     chat,
                     chat,
+                    chat,
                     false,
                     false,
                     false,
                     &[],
+                    None,
                 );
                 let instructions = result["instructions"].as_str().unwrap();
                 assert_eq!(instructions.contains(TASK_LIST_FINISH_INSTRUCTIONS), chat);
@@ -3505,10 +3826,12 @@ mod tests {
             Some(AgentKind::Antigravity),
             true,
             true,
+            true,
             false,
             false,
             false,
             &[],
+            None,
         );
         assert!(result["instructions"]
             .as_str()
@@ -3552,10 +3875,12 @@ mod tests {
                     Some(kind),
                     chat,
                     chat,
+                    chat,
                     true,
                     false,
                     false,
                     &deck,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), chat);
@@ -3570,6 +3895,9 @@ mod tests {
                     let after = after
                         .strip_prefix(OPEN_ITEMS_INSTRUCTIONS)
                         .expect("the open-items sentence follows the plan");
+                    let after = after
+                        .strip_prefix(THREADS_INSTRUCTIONS)
+                        .expect("the threads sentence follows it");
                     assert!(after.starts_with(&format!("\n\n{INSTRUCTIONS}")));
                     // The whole paragraph and the whole plan are inside
                     // what Claude Code keeps.
@@ -3603,7 +3931,9 @@ mod tests {
                     true,
                     true,
                     true,
+                    true,
                     plugins,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), true);
@@ -3654,7 +3984,9 @@ mod tests {
                     true,
                     true,
                     true,
+                    true,
                     plugins,
+                    None,
                 );
                 let text = result["instructions"].as_str().unwrap();
                 let plan = task_list_instructions(Some(kind), true);
@@ -3674,7 +4006,9 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
+            None,
         );
         assert!(!off["instructions"].as_str().unwrap().contains(sentence));
     }
@@ -3692,10 +4026,12 @@ mod tests {
                 Some(kind),
                 true,
                 true,
+                true,
                 false,
                 false,
                 false,
                 &[],
+                None,
             );
             let text = result["instructions"].as_str().unwrap();
             let plan = task_list_instructions(Some(kind), true);
@@ -3715,7 +4051,9 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
+            None,
         );
         assert!(plain["instructions"]
             .as_str()
@@ -3762,15 +4100,30 @@ mod tests {
                         Some(kind),
                         chat,
                         chat,
+                        chat,
                         true,
                         false,
                         false,
                         plugins,
+                        None,
                     );
                     result["instructions"].as_str().unwrap().to_string()
                 };
                 let none = init(&[]);
                 assert!(none.chars().count() < CLAUDE_WINDOW, "{kind:?} chat={chat}");
+                // A thread's one more sentence, at its longest, still fits.
+                let thread = crate::comms::thread_instructions(
+                    &crate::comms::ThreadOf {
+                        sid: "s-0123abcd".into(),
+                        name: "n".repeat(200),
+                        proposed: true,
+                    },
+                    chat,
+                );
+                assert!(
+                    none.chars().count() + thread.chars().count() < CLAUDE_WINDOW,
+                    "{kind:?} chat={chat}"
+                );
                 let one = init(&deck);
                 assert!(
                     end_of(&one, INSTRUCTIONS) < CLAUDE_WINDOW,
@@ -4130,7 +4483,7 @@ mod tests {
         assert!(plan_tool_for(Some(AgentKind::Claude), true));
         assert!(!plan_tool_for(Some(AgentKind::Codex), true));
         let listed = |plan: bool| {
-            tool_defs(plan, false, false, false, false, true, Vec::new())
+            tool_defs(plan, false, false, false, false, false, true, Vec::new())
                 .as_array()
                 .unwrap()
                 .iter()

@@ -96,9 +96,9 @@ describe("parseAgentText", () => {
 
   it("keeps the leading why-line as a caption, brackets removed", () => {
     const parsed = parseAgentText(
-      `[chimaera delivered these while you were idle: 2 messages, your wake policy is "Within limits"]\n${PEER}\n> one\n${PEER.replace("#12", "#15")}\n> two`,
+      `[chimaera delivered these when your turn ended: the user lets agents in this workspace wake each other]\n${PEER}\n> one\n${PEER.replace("#12", "#15")}\n> two`,
     );
-    expect(parsed.caption).toBe('chimaera delivered these while you were idle: 2 messages, your wake policy is "Within limits"');
+    expect(parsed.caption).toBe('chimaera delivered these when your turn ended: the user lets agents in this workspace wake each other');
     expect(parsed.messages.map((m) => [m.id, m.body])).toEqual([
       [12, "one"],
       [15, "two"],

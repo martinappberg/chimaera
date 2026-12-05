@@ -19,7 +19,7 @@
  * form that was deleted, and it must still expand.
  */
 
-import { extractFileRefs } from "../shared/fileRef";
+import { extractFileRefs, quotedMentionBody, straightenQuotedMentions } from "../shared/fileRef";
 import { agentMention } from "../shared/reference";
 import { regexEscape } from "./composer";
 import { uploadName } from "./paths";
@@ -121,7 +121,7 @@ export function collapseUploadMentions(text: string, tokens: UploadTokens, conte
     const span = text.slice(found.start, found.end);
     const name = uploadName(found.ref.path);
     if (!span.startsWith("@") || name === null) continue;
-    if (!span.endsWith(`/${name}`) && !span.endsWith(`/${name}"`)) continue;
+    if (!(quotedMentionBody(span) ?? span).endsWith(`/${name}`)) continue;
     const short = agentMention(name);
     const known = tokens.get(short);
     if (known !== undefined ? known !== span : tokenRe([short]).test(`${context}\n${text}`)) continue;
@@ -144,6 +144,13 @@ export function collapseUploadMentions(text: string, tokens: UploadTokens, conte
  * after it start the next one (the spaces between dropped). `keepTags`: the
  * saved draft's form, every tag left as the short form the user sees (its
  * pair is saved beside it, `drafts.ts`).
+ *
+ * Every text leaving the composer passes here, so this is also where a
+ * quoted mention macOS smart quotes curled gets claude's straight quotes
+ * back (`straightenQuotedMentions`). A short form needs no such help (a
+ * substitution inside one is undone as it happens, `settleEdit`); a whole
+ * `@"…"` mention in the draft — a local drop's real path, a typed or
+ * pasted one — is plain text the user may edit, so it is fixed here, once.
  */
 export function expandUploadMentions(text: string, tokens: UploadTokens, keepTags = false): string {
   let out = "";
@@ -185,7 +192,7 @@ export function expandUploadMentions(text: string, tokens: UploadTokens, keepTag
     last = span.end;
   }
   emit(text.slice(last));
-  return out;
+  return straightenQuotedMentions(out);
 }
 
 /**
