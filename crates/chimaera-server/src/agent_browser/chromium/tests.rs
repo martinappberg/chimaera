@@ -593,8 +593,8 @@ pub(super) async fn profiles_removed(profiles: &[PathBuf], unix_bound: Duration,
     eprintln!(
         "NOTE (not a failure): {} browser profile(s) still held by Windows' process teardown after \
          {:?}: {left:?}. The daemon's start sweep removes a profile like this. This test's temp \
-         folder {} may stay in the system temp folder (its cleanup can't delete a locked file \
-         and says nothing): delete it by hand if it is there.",
+         folder {} is retried in the background for about 2 minutes once the test ends, and \
+         only if Windows still holds it then does it stay in the system temp folder.",
         left.len(),
         t0.elapsed(),
         test_root.display()
