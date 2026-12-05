@@ -34,7 +34,7 @@ fn tmpdir() -> tempfile::TempDir {
 /// Unix: python3, present on every macOS and Linux dev machine. Windows has
 /// no python3 (at most the Store alias, which exits 49 at once), but Node is
 /// a repo prerequisite; Claude Code's Bash tool there is Git Bash, so the
-/// single quotes hold (Pass 71).
+/// single quotes hold (Pass 72).
 fn sleeper(secs: u32) -> String {
     if cfg!(windows) {
         format!("node -e 'setTimeout(()=>{{}},{})'", secs * 1000)
@@ -93,7 +93,7 @@ struct Proc {
 /// Windows parent (the shell's forked child) has already exited, so only the
 /// MSYS process table links it to the shell. So: every process whose command
 /// line contains `marker`, with all of its descendants by Windows parent and
-/// by MSYS parent (Pass 71).
+/// by MSYS parent (Pass 72).
 async fn command_processes(marker: &str) -> Vec<Proc> {
     #[cfg(windows)]
     {
@@ -3439,7 +3439,7 @@ async fn driver_initial_ultracode_applies_without_a_pick() {
 /// background process behind — a bare stdin close left it running (and a
 /// SIGKILL orphans it on the host). Windows has no SIGTERM: claude outlives
 /// the closed stdin and the grace, and ending its Job Object ends the Git
-/// Bash shell and the command with it (Pass 71).
+/// Bash shell and the command with it (Pass 72).
 #[tokio::test]
 #[ignore = "live: spawns real claude, needs auth, bills one tiny turn"]
 async fn driver_stop_ends_claudes_detached_background_work() {

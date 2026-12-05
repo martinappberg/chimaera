@@ -19,7 +19,8 @@ pages and the reaper, `tools.rs` the tools, `channel.rs` the window request chan
 (the page-world recorder) and `pane_bridge.js` (rings, agent cursor, input reports). UI
 `web-ui/src/lib/browser/agentBrowser.ts` + `agentBrowserRuntime.ts` (the window half),
 `net/browserWire.ts` + `net/events.ts` (the wire), `browser/BrowserView.svelte` (the driving
-marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_request` frames and
+marker), `layout/PaneTabs.svelte` (the chain link), `workspace/linkChips.ts` +
+`LinkChips.svelte` (the agent's chips). Wire: `browser_request` frames and
 `browser_hello` / `browser_reply` / `browser_event` client messages on `/ws/events`;
 `browser_links` in the `sessions` frame; `GET/PUT /api/v1/links/browser`,
 `DELETE /api/v1/links/browser/{tab}` (bearer-authed). Map rows:
@@ -227,7 +228,7 @@ marker), `layout/PaneTabs.svelte` (the chain link and chips). Wire: `browser_req
   reloading after the agent changed its code) and Chimaera window reloads. The first use from a window installs the
   page-world recorder and the agent cursor in the pane (`instrument`, `cursor`).
 - **Where it lives.** `links.rs` (`link_browser`, `unlink_browser`, `panes_of`, the routes),
-  `PaneTabs.svelte` (menu, chips), `App.svelte` (`LinkCtrl.linkBrowser`/`unlinkBrowser`,
+  `PaneTabs.svelte` (menu), `workspace/LinkChips.svelte` (chips), `App.svelte` (`LinkCtrl.linkBrowser`/`unlinkBrowser`,
   unlink on tab close), `workspace/agentLinks.ts` (the route client), `agentBrowserRuntime.ts`
   (the `browserLinks` store fed by the sessions frame).
 

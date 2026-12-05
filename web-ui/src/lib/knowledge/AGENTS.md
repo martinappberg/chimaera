@@ -24,7 +24,7 @@ refetched off the Timeline epoch nudge and on visibility return — never polled
 | `list.ts` | `filtersFor`, `listGroups`, `todoRest`. Vitest. |
 | `render.ts` | `entrySource` (file text per snapshot), `entryMarkdown` (a span's lines, heading dropped), `drawMarkdown` (the reading renderer into an element). |
 | `store.ts` | `knowledgeLookup`: the active snapshot + its index, derived once per snapshot (Knowledge view, dashboard). |
-| `references.ts` | Registers the snapshot as the first source of `shared/references.ts` (its `id_shapes`; targets open Knowledge at the entry). Imported once by `App.svelte`. |
+| `references.ts` | Registers the snapshot as the first source of `shared/references.ts` (its `id_shapes`; targets open Knowledge at the entry). `App.svelte` loads it (a dynamic import) with the first snapshot whose provider names id shapes, not with the window. |
 | `snapshot.fixture.ts` | The `knowledge/1`-shaped snapshot the pure tests share (test-only). |
 
 ## Invariants / gotchas

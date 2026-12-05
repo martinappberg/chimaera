@@ -5,15 +5,20 @@ import {
   commsStore,
   deliver,
   dismissWakeFailure,
-  loosenChoices,
+  glyphState,
+  glyphTitle,
+  isReport,
   onCommsNudge,
   onCommsReconnect,
   parseComms,
   unreadFor,
+  waitingReportFor,
   wake,
-  wakeAsk,
+  wakeAskFor,
   wakeRequestFor,
 } from "./comms.svelte";
+import type { Session } from "./sessions";
+import { sanitize, settingDef } from "../settings/schema";
 
 const REQ = {
   id: "w-1",
@@ -28,50 +33,67 @@ const REQ = {
   created_ms: 1,
 };
 
+describe("a thread's waiting report", () => {
+  const idle = { id: "s-2", kind: "agent", alive: true, agent_state: "finished" } as unknown as Session;
+  afterEach(() => {
+    commsStore.wakeRequests = [];
+  });
+
+  it("asks nothing: the glyph keeps its state and the tooltip says what waits", () => {
+    commsStore.wakeRequests = parseComms({ wake_requests: [{ ...REQ, reason: "report" }] }).wake_requests;
+    const r = waitingReportFor("s-2");
+    expect(r !== null && isReport(r)).toBe(true);
+    expect(wakeAskFor("s-2")).toBeNull();
+    expect(glyphState(idle)).toBe("done");
+    expect(glyphTitle(idle)).toBe("loader refactor finished — its report waits here");
+  });
+
+  it("is not what an ask is: that one turns the glyph to attention", () => {
+    commsStore.wakeRequests = parseComms({ wake_requests: [REQ] }).wake_requests;
+    expect(waitingReportFor("s-2")).toBeNull();
+    expect(wakeAskFor("s-2")?.id).toBe("w-1");
+    expect(glyphState(idle)).toBe("attn");
+    expect(glyphTitle(idle)).toBe("loader refactor sent a message — wake it?");
+  });
+});
+
 describe("parseComms", () => {
   it("keeps the wire shape, dropping what can't render", () => {
     const snap = parseComms({
       enabled: true,
-      wakes: "auto",
+      wakes: "always",
       unread: { "s-1": 2, "s-2": 0, "s-3": "x", "s-4": 1.7 },
-      wake_requests: [REQ, { ...REQ }, { id: "", to_sid: "s-2" }, { id: "w-2" }, null, { ...REQ, id: "w-3", reason: "hop_limit" }],
+      wake_requests: [REQ, { ...REQ }, { id: "", to_sid: "s-2" }, { id: "w-2" }, null, { ...REQ, id: "w-3", reason: undefined }],
     });
-    expect(snap.wakes).toBe("auto");
+    expect(snap.wakes).toBe("always");
     expect(snap.unread).toEqual({ "s-1": 2, "s-4": 1 });
     // A repeated id would throw in a keyed list; an id-less or recipient-less
     // row has nothing to answer.
     expect(snap.wake_requests.map((r) => [r.id, r.reason])).toEqual([
       ["w-1", "ask"],
-      ["w-3", "hop_limit"],
+      ["w-3", "ask"],
     ]);
   });
 
   it("defaults to on, Ask me, and nothing waiting", () => {
     expect(parseComms(null)).toEqual({ enabled: true, wakes: "ask", unread: {}, wake_requests: [] });
     expect(parseComms({ enabled: false, wakes: "sometimes" })).toMatchObject({ enabled: false, wakes: "ask" });
-    expect(parseComms({ wakes: "auto" }).wakes).toBe("auto");
+    expect(parseComms({ wakes: "auto" }).wakes).toBe("always");
     expect(parseComms({ wakes: "always" }).wakes).toBe("always");
   });
 });
 
-describe("loosenChoices", () => {
-  it("offers Within limits and Always under Ask me, only Always past a limit", () => {
-    expect(loosenChoices("ask").map((c) => [c.policy, c.label])).toEqual([
-      ["auto", "Wake within limits"],
-      ["always", "Always wake"],
+describe("the wake setting", () => {
+  it("offers Never, Ask me and Always, and shows a stored auto as Always", () => {
+    const def = settingDef("agents.communication.wakes");
+    expect(def?.options?.map((o) => [o.value, o.label])).toEqual([
+      ["never", "Never"],
+      ["ask", "Ask me"],
+      ["always", "Always"],
     ]);
-    for (const reason of ["hop_limit", "unattended"]) {
-      expect(loosenChoices(reason).map((c) => [c.policy, c.label])).toEqual([["always", "Always continue"]]);
-    }
-  });
-});
-
-describe("wakeAsk", () => {
-  it("asks to continue past either limit, to wake otherwise", () => {
-    expect(wakeAsk("hop_limit")).toMatchObject({ cont: true, words: "back and forth" });
-    expect(wakeAsk("unattended")).toMatchObject({ cont: true, words: "agents kept going" });
-    expect(wakeAsk("ask")).toEqual({ cont: false, words: null, title: null });
-    expect(wakeAsk("a reason from a newer daemon").cont).toBe(false);
+    expect(def && sanitize(def, "auto")).toBe("always");
+    expect(def && sanitize(def, "always")).toBe("always");
+    expect(def && sanitize(def, "sometimes")).toBeNull();
   });
 });
 

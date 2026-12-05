@@ -312,6 +312,7 @@ pub(crate) async fn put_mastermind(
             mastermind: Some(mode),
             fork: None,
             started_by: crate::history::StartedBy::You,
+            lineage: crate::agent_state::Lineage::default(),
         },
     )
     .await

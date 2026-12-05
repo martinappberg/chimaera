@@ -102,8 +102,24 @@ impl ChatEpisodes {
         let acc = self.sessions.entry(sid.to_string()).or_default();
         match ev {
             AgentEvent::UserMessage {
-                text, id, queued, ..
+                text,
+                id,
+                queued,
+                origin,
+                ..
             } => {
+                // A context-linked thread's first message: its headline is
+                // the user's words, or that it began from context.
+                let text = match origin.as_deref() {
+                    Some(chimaera_agent::model::ORIGIN_THREAD) => {
+                        match crate::thread_context::body(text) {
+                            "" => "Started with context from its parent conversation".to_string(),
+                            body => body.to_string(),
+                        }
+                    }
+                    _ => text.clone(),
+                };
+                let text = &text;
                 if *queued {
                     if let Some(id) = id {
                         if acc.queued.len() >= QUEUED_MAX {
@@ -620,6 +636,16 @@ pub(crate) fn record(state: &Arc<AppState>, sid: &str, draft: Draft, tier: &'sta
     }
     entry.result = timeline::headline(&draft.text);
     entry.end = Some(draft.end.to_string());
+    // A chat thread's finished turn goes to the agent it is a thread of.
+    if tier == "protocol" && draft.end == "finished" {
+        crate::comms::report_turn(
+            state,
+            sid,
+            entry.title.as_deref(),
+            &draft.text,
+            draft.start_ts,
+        );
+    }
     entry.start_ts = (draft.start_ts > 0).then_some(draft.start_ts);
     entry.ts = draft.end_ts;
     entry.ms = draft

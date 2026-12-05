@@ -268,6 +268,7 @@ async fn a_resurrected_chat_opens_a_restart_record() {
                 ui: chimaera_agent::model::SessionUi::Chat,
                 model: None,
                 carryover: None,
+                lineage: Default::default(),
             }),
         }],
         links: std::collections::HashMap::new(),

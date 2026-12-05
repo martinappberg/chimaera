@@ -661,6 +661,8 @@ fn recent(title: &str) -> recents::RecentEntry {
         ui: None,
         transcript: None,
         cwd: None,
+        origin: None,
+        parent: None,
     }
 }
 

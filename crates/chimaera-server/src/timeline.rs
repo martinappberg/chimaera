@@ -224,6 +224,11 @@ pub(crate) struct Note {
     /// Sent by the workspace Mastermind: direction, not a peer's note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) mastermind: bool,
+    /// A thread's finished turn, reported for it (`comms::report_turn`):
+    /// nobody chose to send it, so it never starts a turn or asks about one
+    /// unless the wake setting is "Always". Additive; absent = false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) report: bool,
     /// How it reached its reader when sent: "next_step" | "now" (the reader
     /// waited on a subagent and the message reached it at once — Pass 44) |
     /// "inbox" | "woke" | "asked". Set on every agent message and on nothing else — a

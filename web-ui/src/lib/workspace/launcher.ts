@@ -432,6 +432,12 @@ export interface RecentConvo {
   /** The Chimaera-managed worktree the conversation ran in, only while it
    *  still exists (reopening resumes there server-side); else null. */
   worktree: string | null;
+  /** The id the conversation first ran under (what a thread's `parent`
+   *  names); null for older rows and scanned transcripts. */
+  origin: string | null;
+  /** The `origin` of the conversation this one is a thread of, only while
+   *  that conversation is running or is itself in this list; else null. */
+  parent: string | null;
 }
 
 /** GET /api/v1/recents — the workspace's ended agent conversations. */
@@ -460,6 +466,8 @@ export function parseRecents(body: unknown): RecentConvo[] {
         lastActive: typeof r.last_active === "number" ? r.last_active : 0,
         ui: r.ui === "chat" || r.ui === "term" ? r.ui : null,
         worktree: typeof r.worktree === "string" && r.worktree !== "" ? r.worktree : null,
+        origin: typeof r.origin === "string" && r.origin !== "" ? r.origin : null,
+        parent: typeof r.parent === "string" && r.parent !== "" ? r.parent : null,
       },
     ];
   });

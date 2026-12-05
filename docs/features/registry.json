@@ -229,12 +229,20 @@
         "crates/chimaera-server/src/recents.rs",
         "web-ui/src/lib/workspace/Launcher.svelte",
         "web-ui/src/lib/workspace/launcher.ts",
+        "web-ui/src/lib/workspace/threads.ts",
+        "web-ui/src/lib/workspace/threads.svelte.ts",
+        "crates/chimaera-server/src/agent_state.rs",
+        "web-ui/src/lib/chat/ThreadSuggestionCard.svelte",
+        "web-ui/src/lib/chat/NewThreadPopover.svelte",
+        "web-ui/src/lib/chat/ThreadOptions.svelte",
+        "web-ui/src/lib/chat/threadOptions.ts",
         "web-ui/src/lib/shared/SessionGlyph.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md",
-        "web-ui/src/lib/shared/AGENTS.md"
+        "web-ui/src/lib/shared/AGENTS.md",
+        "web-ui/src/lib/chat/AGENTS.md"
       ],
       "rules": [
         ".claude/rules/daemon.md",
@@ -445,7 +453,8 @@
         "crates/chimaera-app/src/shell/webview_drop.rs",
         "web-ui/src/lib/chat/images.ts",
         "web-ui/src/lib/shared/reference.ts",
-        "web-ui/src/lib/shared/fileHandle.ts"
+        "web-ui/src/lib/shared/fileHandle.ts",
+        "web-ui/src/lib/layout/osDrag.ts"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -525,7 +534,8 @@
         "crates/chimaera-server/src/git/**",
         "web-ui/src/lib/workspace/Git*",
         "web-ui/src/lib/workspace/git*.ts",
-        "web-ui/src/lib/workspace/SessionChangesView.svelte"
+        "web-ui/src/lib/workspace/SessionChangesView.svelte",
+        "web-ui/src/lib/workspace/ChangesChip.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -572,7 +582,9 @@
       "paths": [
         "crates/chimaera-server/src/mcp.rs",
         "crates/chimaera-server/src/links.rs",
-        "web-ui/src/lib/workspace/agentLinks.ts"
+        "web-ui/src/lib/workspace/agentLinks.ts",
+        "web-ui/src/lib/workspace/linkChips.ts",
+        "web-ui/src/lib/workspace/LinkChips.svelte"
       ],
       "maps": [
         "crates/chimaera-server/AGENTS.md",
@@ -630,6 +642,11 @@
         "crates/chimaera-app/src/**",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
+        "web-ui/src/lib/workspace/HomeScreen.svelte",
+        "web-ui/src/lib/workspace/HomeNavigation.svelte",
+        "web-ui/src/lib/workspace/homeGroups.ts",
+        "web-ui/src/lib/shared/project.ts",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
@@ -920,6 +937,7 @@
       "page": "docs/features/workbench.md",
       "paths": [
         "web-ui/src/lib/layout/**",
+        "web-ui/src/lib/workspace/stripChips.ts",
         "crates/chimaera-server/src/workspaces.rs",
         "crates/chimaera-server/src/view_state.rs",
         "crates/chimaera-server/src/quickopen.rs",
@@ -936,6 +954,32 @@
       ],
       "checks": [
         "cargo test -p chimaera-server",
+        "npm --prefix web-ui run check",
+        "npm --prefix web-ui run test"
+      ]
+    },
+    {
+      "id": "telemetry",
+      "name": "Active-install count (telemetry)",
+      "page": "docs/features/telemetry.md",
+      "paths": [
+        "TELEMETRY.md",
+        "crates/chimaera-app/src/telemetry.rs",
+        "infra/active-ping/**",
+        "web-ui/src/lib/settings/TelemetrySetting.svelte",
+        "web-ui/src/lib/workspace/TelemetryNotice.svelte"
+      ],
+      "maps": [
+        "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/settings/AGENTS.md",
+        "web-ui/src/lib/workspace/AGENTS.md"
+      ],
+      "rules": [
+        ".claude/rules/native-app.md",
+        ".claude/rules/web-ui.md"
+      ],
+      "checks": [
+        "just app-check",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

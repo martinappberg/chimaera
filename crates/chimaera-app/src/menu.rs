@@ -166,19 +166,26 @@ pub fn install(app: &App) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::bring_all_to_front(handle, None)?);
     let window = window.build()?;
 
-    // macOS carries About in the application submenu; Windows/Linux lost it
-    // with that submenu, so give them the conventional Help menu — About is
-    // the only in-app version display, which bug triage depends on.
-    #[cfg(not(target_os = "macos"))]
+    // Help is last on every platform: the project's page, a bug report that
+    // arrives with the version filled in, and the release notes. macOS keeps
+    // About and Check for Updates in the application submenu; Windows/Linux
+    // have no such submenu, so they sit here — About is the only in-app
+    // version display, which bug triage depends on.
     let help = SubmenuBuilder::new(handle, "Help")
+        .item(&MenuItemBuilder::with_id("help-github", "Chimaera on GitHub").build(handle)?)
+        .item(&MenuItemBuilder::with_id("help-issue", "Report an Issue…").build(handle)?)
+        .item(&MenuItemBuilder::with_id("help-release-notes", "Release Notes").build(handle)?);
+    #[cfg(not(target_os = "macos"))]
+    let help = help
+        .separator()
         .item(&check_updates)
         .separator()
-        .item(&PredefinedMenuItem::about(handle, None, None)?)
-        .build()?;
+        .item(&PredefinedMenuItem::about(handle, None, None)?);
+    let help = help.build()?;
 
     let menu = MenuBuilder::new(handle);
     #[cfg(target_os = "macos")]
-    let menu = menu.items(&[&app_menu, &file, &edit, &view, &window]);
+    let menu = menu.items(&[&app_menu, &file, &edit, &view, &window, &help]);
     #[cfg(not(target_os = "macos"))]
     let menu = menu.items(&[&file, &edit, &view, &window, &help]);
     let menu = menu.build()?;
@@ -188,6 +195,9 @@ pub fn install(app: &App) -> tauri::Result<()> {
     // the conventional way back to one specific, possibly minimized, window.
     #[cfg(target_os = "macos")]
     window.set_as_windows_menu_for_nsapp()?;
+    // Registered as the app's Help menu, AppKit adds its search field there.
+    #[cfg(target_os = "macos")]
+    help.set_as_help_menu_for_nsapp()?;
     app.manage(MenuState { settings });
 
     app.on_menu_event(|app: &AppHandle, event| {
@@ -218,6 +228,14 @@ pub fn install(app: &App) -> tauri::Result<()> {
                     }
                 }
             }
+            "help-github" | "help-issue" | "help-release-notes" => {
+                let version = app.package_info().version.to_string();
+                if let Some(url) = help_url(id, &version, os_name()) {
+                    if let Err(err) = open::that_detached(url) {
+                        tracing::warn!(%err, "could not open the browser for {id}");
+                    }
+                }
+            }
             "reload-window" => {
                 // Only the focused window.
                 if let Some(window) = focused_window(app) {
@@ -238,6 +256,34 @@ pub fn install(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
+const REPO_URL: &str = "https://github.com/martinappberg/chimaera";
+
+/// The OS name a bug report's form field takes.
+fn os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
+/// The page a Help item opens. The issue form is prefilled with the app's
+/// version and OS name only: never a path, hostname or username.
+fn help_url(id: &str, version: &str, os: &str) -> Option<String> {
+    match id {
+        "help-github" => Some(REPO_URL.to_string()),
+        "help-release-notes" => Some(format!("{REPO_URL}/releases")),
+        "help-issue" => Some(format!(
+            "{REPO_URL}/issues/new?template=bug_report.yml&version={}&os={}",
+            urlencoding::encode(version),
+            urlencoding::encode(os)
+        )),
+        _ => None,
+    }
+}
+
 /// The window a menu command acts on: the focused one, if any.
 fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.webview_windows()
@@ -255,5 +301,39 @@ pub(crate) fn sync_settings_enabled(app: &AppHandle) {
         let _ = state
             .settings
             .set_enabled(crate::shell::focused_daemon_open(app));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_urls_point_at_the_repo_and_prefill_only_version_and_os() {
+        assert_eq!(
+            help_url("help-github", "1.2.3", "macOS").as_deref(),
+            Some("https://github.com/martinappberg/chimaera")
+        );
+        assert_eq!(
+            help_url("help-release-notes", "1.2.3", "Linux").as_deref(),
+            Some("https://github.com/martinappberg/chimaera/releases")
+        );
+        assert_eq!(
+            help_url("help-issue", "0.80.1", "Windows").as_deref(),
+            Some(
+                "https://github.com/martinappberg/chimaera/issues/new\
+                 ?template=bug_report.yml&version=0.80.1&os=Windows"
+            )
+        );
+        // Anything odd in the version is encoded, never spliced in raw.
+        assert_eq!(
+            help_url("help-issue", "1.0 beta&x=y", "macOS").as_deref(),
+            Some(
+                "https://github.com/martinappberg/chimaera/issues/new\
+                 ?template=bug_report.yml&version=1.0%20beta%26x%3Dy&os=macOS"
+            )
+        );
+        assert_eq!(help_url("quit", "1", "Linux"), None);
+        assert!(["macOS", "Windows", "Linux"].contains(&os_name()));
     }
 }

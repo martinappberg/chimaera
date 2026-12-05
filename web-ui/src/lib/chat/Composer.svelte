@@ -31,6 +31,9 @@
   import { CaptureError, listMicrophones } from "./voiceCapture";
   import VoiceMeter from "./VoiceMeter.svelte";
   import StopNote from "./StopNote.svelte";
+  import NewThreadPopover from "./NewThreadPopover.svelte";
+  import ThreadGlyph from "./ThreadGlyph.svelte";
+  import type { ThreadStart } from "./threadOptions";
   import { clickVia, type ConfirmVia } from "./stopConfirm";
   import { uploadChips } from "./uploadChips";
   import {
@@ -84,8 +87,6 @@
     terminals: TerminalOption[];
     context?: Snippet;
     contextEnd?: Snippet;
-    onOpenTerminal?: (id: string) => void;
-    onUnlinkTerminal?: (id: string) => void;
     focused: boolean;
     /** False while the owning retained chat tab is hidden. The draft remains
      *  mounted, but invisible running chrome must stay still. */
@@ -116,6 +117,9 @@
     /** ↑ in an empty composer: take the waiting messages back to edit them
      *  (the agents' own clients do the same). True = there were some. */
     onRecallWaiting?: () => boolean;
+    /** The "New thread" button and its card; absent when threads are off or
+     *  the chat cannot start one. `chatAgent` is this chat's own agent. */
+    newThread?: { chatAgent: string; chatModel?: string | null; onStart: (first: ThreadStart) => void } | null;
   }
 
   let {
@@ -129,8 +133,6 @@
     terminals,
     context,
     contextEnd,
-    onOpenTerminal,
-    onUnlinkTerminal,
     focused,
     visible = true,
     onSubmit,
@@ -143,10 +145,10 @@
     imageInput = true,
     onNativeEdit,
     onRecallWaiting,
+    newThread = null,
   }: Props = $props();
 
   const uid = $props.id();
-  const linkedTerminals = $derived(terminals.filter((t) => t.linkedAgentId === sessionId));
   /** One line of the default text inside the card's padding (the CSS
    *  `min-height` of the textarea). */
   const COMPOSER_MIN_HEIGHT = 42;
@@ -216,6 +218,26 @@
     saveDraft(sessionId, text, imgs, draftTags(draft, uploadTokens));
   }
   let el = $state<HTMLTextAreaElement | null>(null);
+  /** The New thread card, open with the draft it was opened on. */
+  let threadDraft = $state<string | null>(null);
+  const threadShown = $derived(newThread !== null && !disabled);
+  function toggleThread(): void {
+    threadDraft = threadDraft === null ? expandUploadMentions(draft, uploadTokens).trim() : null;
+  }
+  function closeThread(reason: "outside" | "escape"): void {
+    threadDraft = null;
+    if (reason === "escape") queueMicrotask(() => el?.focus());
+  }
+  function startThread(first: ThreadStart, fromDraft: boolean): void {
+    newThread?.onStart(first);
+    threadDraft = null;
+    if (fromDraft) clearSubmittedDraft();
+    queueMicrotask(() => el?.focus());
+  }
+  // Threads switched off, or the chat ended, with the card open.
+  $effect(() => {
+    if (!threadShown) threadDraft = null;
+  });
   let nativeSuggestion = $state("");
   let nativeDecorations = $state<unknown>([]);
   let decoratedMirror = $state<HTMLDivElement | null>(null);
@@ -1225,20 +1247,9 @@
     </div>
   {/if}
 
-  {#if context || contextEnd || linkedTerminals.length > 0}
+  {#if context || contextEnd}
     <div class="context-row">
       {#if context}<div class="context-start">{@render context()}</div>{/if}
-      {#if linkedTerminals.length > 0}
-        <div class="terminal-links" aria-label="Terminal access">
-          {#each linkedTerminals as t (t.id)}
-            <span class="terminal-link">
-              <button class="terminal-open" title={[t.cwd, t.status, "Open linked terminal"].filter(Boolean).join(" · ")}
-                onclick={() => onOpenTerminal?.(t.id)}>{terminalLabel(t, terminals)}</button>
-              {#if onUnlinkTerminal}<button class="terminal-unlink" aria-label={`Unlink ${terminalLabel(t, terminals)}`} title="Remove this agent's terminal access" onclick={() => onUnlinkTerminal?.(t.id)}>×</button>{/if}
-            </span>
-          {/each}
-        </div>
-      {/if}
       {#if contextEnd}<div class="context-end">{@render contextEnd()}</div>{/if}
     </div>
   {/if}
@@ -1268,6 +1279,16 @@
     <div class="attachment-error" role="status">{dictation.error}</div>
   {/if}
 
+  {#if threadDraft !== null && newThread !== null}
+    <NewThreadPopover
+      draft={threadDraft}
+      chatAgent={newThread.chatAgent}
+      chatModel={newThread.chatModel}
+      host={uid}
+      onStart={startThread}
+      onClose={closeThread}
+    />
+  {/if}
   <div class="input-row">
     <button
       type="button"
@@ -1318,6 +1339,7 @@
       aria-autocomplete="list"
       aria-activedescendant={popover !== null && (popover !== "term" || termMatches.length > 0) && (popover !== "agent" || agentRows.length > 0) ? `${uid}-opt-${selected}` : undefined}
       class:voice={voiceOn}
+      class:thread={threadShown && spoken === null}
       class:dictating={spoken !== null}
       class:mod-decorated={hasNativeDecorations && spoken === null}
       readonly={spoken !== null}
@@ -1334,6 +1356,7 @@
             : nativeSuggestion ? `${nativeSuggestion} (Tab to accept)` : "Message the agent… · / commands · @ files"}
       rows={1}
       {disabled}
+      class="quiet-scrollbar"
     ></textarea>
     {#if hasNativeDecorations && spoken === null}
       <div class="ghost mod-decoration" bind:this={decoratedMirror} aria-hidden="true">{#each decoratedRuns as run, index (index)}<span style={uiStyle(run.props, "Text")}>{run.text}</span>{/each}&#8203;</div>
@@ -1349,6 +1372,23 @@
           device={dictation.device}
         />
       </span>
+    {/if}
+    {#if threadShown && spoken === null}
+      <button
+        type="button"
+        class="thread-btn"
+        class:beside-mic={voiceOn}
+        class:open={threadDraft !== null}
+        data-thread-host={uid}
+        aria-label="start a thread"
+        aria-haspopup="dialog"
+        aria-expanded={threadDraft !== null}
+        title="start a thread: a side conversation under this one"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={toggleThread}
+      >
+        <ThreadGlyph size={13} />
+      </button>
     {/if}
     {#if voiceOn}
       <button
@@ -1388,44 +1428,44 @@
     <!-- The action button morphs with the turn: send when idle, stop while the
          agent works. Enter-to-send and Esc-to-stop keep working unchanged;
          mousedown is swallowed so a click never steals the textarea's focus
-         (the popovers' pick-time caret logic is focus-fragile). Hidden when
-         the chat has ended, matching the disabled textarea. -->
-    {#if !disabled}
-      {#if running}
-        <button
-          class="action stop"
-          class:armed={stopConfirm !== null}
-          data-stop-control="stop"
-          aria-label="interrupt the agent"
-          title="interrupt the agent (Esc)"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={(e) => onInterrupt(clickVia(e))}
-        >
-          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-            <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
-          </svg>
-        </button>
-      {:else}
-        <button
-          class="action send"
-          aria-label="send message"
-          title="send message (Enter)"
-          disabled={draft.trim().length === 0 && images.length === 0}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => submit()}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-            <path
-              d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-      {/if}
+         (the popovers' pick-time caret logic is focus-fragile). Send is
+         hidden when the chat takes no message, matching the disabled
+         textarea; Stop is the chat's only stop button, so it shows whenever
+         the agent works. -->
+    {#if running}
+      <button
+        class="action stop"
+        class:armed={stopConfirm !== null}
+        data-stop-control="stop"
+        aria-label="interrupt the agent"
+        title="interrupt the agent (Esc)"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={(e) => onInterrupt(clickVia(e))}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+        </svg>
+      </button>
+    {:else if !disabled}
+      <button
+        class="action send"
+        aria-label="send message"
+        title="send message (Enter)"
+        disabled={draft.trim().length === 0 && images.length === 0}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => submit()}
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+          <path
+            d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
     {/if}
   </div>
 </div>
@@ -1466,43 +1506,6 @@
   }
   .context-end {
     margin-left: auto;
-  }
-  .terminal-links {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    overflow-x: auto;
-  }
-  .terminal-links button {
-    font: inherit;
-    font-size: var(--text-xs);
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-  }
-  .terminal-links button:hover {
-    color: var(--fg);
-    background: var(--hover-tint);
-  }
-  .terminal-link {
-    display: inline-flex;
-    min-width: 0;
-    max-width: 100%;
-    border: 1px solid var(--edge);
-    border-radius: 5px;
-  }
-  .terminal-open {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 2px 5px;
-  }
-  .terminal-unlink {
-    flex: none;
-    padding: 2px 5px;
-    border-left: 1px solid var(--edge) !important;
   }
   .terminal-choice {
     display: flex;
@@ -1671,15 +1674,29 @@
   textarea:focus {
     border-color: var(--focus-edge);
   }
+  /* A long draft scrolls on the shared quiet thumb (app.css), not the
+     system's wide bar, and its track stops short of the rounded corners and
+     of the send and mic buttons that sit on the field's bottom edge. */
+  textarea::-webkit-scrollbar-track {
+    /* 38 = the 28px action button + 7px below + 3px clear. Physical sides:
+       the form WebKit's scrollbar parts are known to take. */
+    margin-top: 6px;
+    margin-bottom: 38px;
+  }
   /* The hint in the empty box: the theme's muted ink, not the browser's
      default grey, so both curated themes hold. */
   textarea::placeholder {
     color: var(--muted);
     opacity: 0.85;
   }
-  /* Room for the mic beside the action button. */
-  textarea.voice {
+  /* Room for the mic (or the thread button) beside the action button,
+     and for both. */
+  textarea.voice,
+  textarea.thread {
     padding-right: 70px;
+  }
+  textarea.voice.thread {
+    padding-right: 98px;
   }
   /* Dictating: the textarea keeps the text (so its size, wrapping and scroll
      are the real ones) but draws none of it; .ghost draws it instead, with
@@ -1691,7 +1708,9 @@
   }
   textarea.mod-decorated { color: transparent; caret-color: var(--fg); }
   .ghost.mod-decoration { padding-right: 42px; }
-  textarea.voice ~ .ghost.mod-decoration { padding-right: 70px; }
+  textarea.voice ~ .ghost.mod-decoration,
+  textarea.thread ~ .ghost.mod-decoration { padding-right: 70px; }
+  textarea.voice.thread ~ .ghost.mod-decoration { padding-right: 98px; }
   .ghost {
     position: absolute;
     inset: 0;
@@ -1798,6 +1817,39 @@
   .mic:disabled {
     cursor: default;
     opacity: 0.6;
+  }
+  /* Quiet like the mic, left of it when both show. */
+  .thread-btn {
+    position: absolute;
+    right: 39px;
+    bottom: 7px;
+    width: 28px;
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .thread-btn.beside-mic {
+    right: 67px;
+  }
+  .thread-btn:hover,
+  .thread-btn.open {
+    color: var(--fg);
+    background: var(--row-hover);
+  }
+  .thread-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .stop {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
