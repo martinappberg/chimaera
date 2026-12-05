@@ -331,9 +331,11 @@ pub(super) fn open_shell_window(
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
     }
-    if let (Some(w), Some(h)) = (record.width, record.height) {
-        builder = builder.inner_size(w, h);
-    }
+    let inner_size = match (record.width, record.height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => (1280.0, 840.0),
+    };
+    builder = builder.inner_size(inner_size.0, inner_size.1);
     if let (Some(x), Some(y)) = (record.x, record.y) {
         builder = builder.position(x, y);
     }
@@ -360,17 +362,218 @@ pub(super) fn open_shell_window(
     // The slides' and documents' print buttons call `print()` in a frame.
     #[cfg(target_os = "macos")]
     super::print_frame::install(&window);
-    #[cfg(not(target_os = "macos"))]
-    let _ = window;
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered
     // above has an authoritative scope before its first native command.
     if let Some(shell) = app.try_state::<Shell>() {
         lock(&shell.registry).upsert(record.clone());
     }
+    // After the upsert, which would undo the frame this records.
+    #[cfg(windows)]
+    place_on_screen(app, &window, record, inner_size);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = window;
     // A new window changes the tray's open-windows list.
     crate::tray::rebuild(app);
     Ok(())
+}
+
+/// Put a just-built window where it was, fitted onto one monitor's work
+/// area, then maximize it if it was maximized when last seen. Windows puts
+/// a window where its frame says even when that is taller than the screen,
+/// under the taskbar, or on a monitor that is gone (tao falls back to the
+/// system's default position, at the saved size); macOS and the Linux window
+/// managers constrain a new window themselves. Fitting first makes the
+/// fitted frame the one an un-maximize returns to. Fitted by the visible
+/// frame, not the outer one, which carries invisible resize borders past a
+/// snapped window's edges.
+///
+/// In order:
+/// - the saved physical position, when tao's reading of the logical one
+///   landed elsewhere (it converts at the first scale whose monitor contains
+///   the result, so on mixed scales it can pick the wrong monitor);
+/// - `inner_size` (logical) again: the window is created before the app
+///   menu is attached, so the menu bar took its height out of the size, and
+///   a saved window came back one menu bar shorter at every launch;
+/// - the fit, onto the monitor a maximized window was last on when that
+///   monitor is still there (`restore_areas`).
+///
+/// The placed frame and state go to the registry here, not through the
+/// Moved/Resized handler: the windows launch restore opens during setup get
+/// no window events for these moves (seen live: the record kept the unfitted
+/// frame).
+#[cfg(windows)]
+fn place_on_screen(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    record: &WindowRecord,
+    inner_size: (f64, f64),
+) {
+    use crate::windows::{fit_to_work_area, restore_areas};
+    // A move onto a monitor of another scale changes the title and menu
+    // bars and the invisible borders with it, so each pass measures again
+    // after its move before sizing; one more pass corrects what the rescale
+    // shifted. Bounded: a pass that finds the frame fitted stops.
+    const FIT_PASSES: usize = 3;
+    if let (Some(x), Some(y)) = (record.physical_x, record.physical_y) {
+        if window
+            .outer_position()
+            .is_ok_and(|pos| (pos.x, pos.y) != (x, y))
+        {
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+    // After the move: a logical size converts at the monitor it is now on.
+    let _ = window.set_size(tauri::LogicalSize::new(inner_size.0, inner_size.1));
+    let areas = restore_areas(
+        &work_areas(window),
+        record.maximized.then_some(record.maximized_on).flatten(),
+    );
+    for _ in 0..FIT_PASSES {
+        let Some(placed) = measure(window) else {
+            break;
+        };
+        let Some(fit) = fit_to_work_area(placed.visible, &areas) else {
+            break;
+        };
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            fit.x - (placed.visible.x - placed.outer.x),
+            fit.y - (placed.visible.y - placed.outer.y),
+        ));
+        let Some(moved) = measure(window) else {
+            break;
+        };
+        // Only the visible frame's size changes: the bars and borders keep
+        // theirs, as measured on the monitor the window is now on.
+        let width = moved.inner_width + fit.width - moved.visible.width;
+        let height = moved.inner_height + fit.height - moved.visible.height;
+        let _ = window.set_size(tauri::PhysicalSize::new(
+            u32::try_from(width.max(1)).unwrap_or(1),
+            u32::try_from(height.max(1)).unwrap_or(1),
+        ));
+    }
+    // Read back before maximizing: these getters queue behind the moves
+    // above (off the main thread too), so this is the normal frame placed.
+    if let Some(shell) = app.try_state::<Shell>() {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            let physical = (pos.x, pos.y);
+            let pos = pos.to_logical::<f64>(scale);
+            let size = size.to_logical::<f64>(scale);
+            let on = window.current_monitor().ok().flatten().map(|monitor| {
+                let origin = monitor.work_area().position;
+                (origin.x, origin.y)
+            });
+            let mut registry = lock(&shell.registry);
+            registry.set_geometry(
+                &record.id,
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                Some(physical),
+            );
+            if record.maximized {
+                registry.set_maximized(&record.id, on);
+            }
+        }
+    }
+    if record.maximized {
+        let _ = window.maximize();
+    }
+}
+
+/// Every monitor's work area (the screen minus the taskbar), physical
+/// pixels, the primary monitor's first: where a frame on no present monitor
+/// goes.
+#[cfg(windows)]
+fn work_areas(window: &tauri::WebviewWindow) -> Vec<crate::windows::ScreenRect> {
+    let area_of = |monitor: &tauri::Monitor| {
+        let area = monitor.work_area();
+        crate::windows::ScreenRect {
+            x: area.position.x,
+            y: area.position.y,
+            width: i32::try_from(area.size.width).unwrap_or(i32::MAX),
+            height: i32::try_from(area.size.height).unwrap_or(i32::MAX),
+        }
+    };
+    let mut areas: Vec<_> = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .iter()
+        .map(area_of)
+        .collect();
+    for monitor in window.available_monitors().unwrap_or_default() {
+        let area = area_of(&monitor);
+        if !areas.contains(&area) {
+            areas.push(area);
+        }
+    }
+    areas
+}
+
+/// A window's frame as it stands, physical pixels.
+#[cfg(windows)]
+struct Measured {
+    outer: crate::windows::ScreenRect,
+    visible: crate::windows::ScreenRect,
+    inner_width: i32,
+    inner_height: i32,
+}
+
+#[cfg(windows)]
+fn measure(window: &tauri::WebviewWindow) -> Option<Measured> {
+    // The getters first: they queue behind any move asked for before, so
+    // the drawn frame read after them is the moved one.
+    let pos = window.outer_position().ok()?;
+    let size = window.outer_size().ok()?;
+    let inner = window.inner_size().ok()?;
+    let outer = crate::windows::ScreenRect {
+        x: pos.x,
+        y: pos.y,
+        width: i32::try_from(size.width).ok()?,
+        height: i32::try_from(size.height).ok()?,
+    };
+    Some(Measured {
+        outer,
+        visible: visible_frame(window).unwrap_or(outer),
+        inner_width: i32::try_from(inner.width).ok()?,
+        inner_height: i32::try_from(inner.height).ok()?,
+    })
+}
+
+/// The window's frame as drawn (DWM's extended frame bounds), in physical
+/// pixels; `None` when DWM cannot say.
+#[cfg(windows)]
+fn visible_frame(window: &tauri::WebviewWindow) -> Option<crate::windows::ScreenRect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let hwnd = window.hwnd().ok()?.0 as windows_sys::Win32::Foundation::HWND;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: a RECT-sized out buffer for a RECT attribute of a live window
+    // this process owns.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    (hr == 0 && rect.right > rect.left && rect.bottom > rect.top).then_some(
+        crate::windows::ScreenRect {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        },
+    )
 }
 
 /// Watch live tunnels and broadcast confirmed `host-status` up↔down
