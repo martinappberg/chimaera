@@ -1317,6 +1317,17 @@
   .bar.title-bar .pane-grip {
     -webkit-app-region: no-drag;
   }
+  /* A narrow corner pane (three panes in a row at the window's minimum
+     width): its right-hand controls give way from the start, keeping the
+     actions menu, rather than slide under the window buttons. */
+  @container pane-chrome (max-width: 160px) {
+    .bar.title-bar.corner .bar-right {
+      flex-shrink: 1;
+      min-width: 0;
+      justify-content: flex-end;
+      overflow-x: clip;
+    }
+  }
 
   /* --- the tab strip ------------------------------------------------------
      .strip is the positioned frame (edge fades, the "more" control); .tabs

@@ -385,11 +385,14 @@ app-build` (never the root `cargo`).
   flyout. Click the mark, press **Alt** alone or **F10** for the app menu: File, Edit, View, Window
   and Help as cascading sections with the native menu's items, labels, enabled states and shortcut
   hints; arrows, Home/End, Enter/Space, Escape and first-letter type-ahead move through it. F10
-  stays with a focused terminal (htop, mc).
+  and Alt alone stay with a focused terminal (htop, mc, a shell's Meta). Alt counts as alone only
+  when no other key goes down or up between its press and release and no modifier is held with
+  it, so Left Alt+Shift (the input-language switch), Alt+Tab and a click never open the menu.
 - **Where it lives.** `shell/title_bar.rs` (the undecorated, shadowed window and the caption-button
-  window; `show_about`, `edit_command`), `shell/restore.rs` (two calls into it per window),
-  `menu.rs` (`run`, `run_for_window`), the `menu_state` / `menu_action` commands
-  (`shell/commands.rs`); `web-ui/src/lib/layout/{windowChrome.ts,appMenu.ts,AppMenu.svelte,WindowTitleBar.svelte}`,
+  window; `show_about`, `edit_command`), `shell/restore.rs` (three calls into it per window:
+  the style, the caption window, each page load), `menu.rs` (`run`, `run_for_window`), the
+  `menu_state` / `menu_action` / `title_bar_shown` commands (`shell/commands.rs`; the first two
+  are an error off Windows, where the native menu bar runs these items); `web-ui/src/lib/layout/{windowChrome.ts,appMenu.ts,AppMenu.svelte,WindowTitleBar.svelte}`,
   the row's rules in `App.svelte`, `layout/PaneTabs.svelte` (a top pane's bar becomes row-high)
   and `app.css` (`html.windows-title-bar`, `[data-title-drag]`).
 - **Key behaviors.**
@@ -405,12 +408,31 @@ app-build` (never the root `cargo`).
     `HTTOP` along the top edge while restored), runs the click as `SC_MINIMIZE`/`SC_MAXIMIZE`/
     `SC_RESTORE`/`SC_CLOSE`, and tells the page which button the pointer is over or holds
     (`caption-buttons`) so the page draws the hover. A layered child window needs the app manifest's
-    Windows 8+ `supportedOS` (`windows-app-manifest.xml`). If it can't be made the page's own
-    buttons still work, without the flyout.
+    Windows 8+ `supportedOS` (`windows-app-manifest.xml`). It is made on the event loop's thread
+    whichever thread opened the window (a subclass of the window keeps it in the corner through
+    every resize and maximize, and only works from the thread that owns the window); if it can't be
+    made, or the window can't be subclassed, the page's own buttons still work, without the flyout.
+    A press feels native: it holds the mouse capture, lets go while the pointer is off its button
+    and holds again when it comes back, and acts only on a release over it. A double-click on the
+    top edge maximizes vertically, as on a native frame.
+  - *Only over a title bar.* The caption window exists only while the page says its title bar is
+    showing (`title_bar_shown`): the bar says so when it mounts and takes it back on teardown and
+    while an HTML fullscreen element (a slide show) fills the web view, and every main-frame
+    navigation hides it until the new page says so again. So a WebView2 error page, a page that
+    failed to boot, or a slide show never has invisible buttons over its corner. A page that says
+    nothing about a title bar within 5 s of loading (the daemon or the tunnel is down) gets the
+    native frame back, so the window can still be moved and closed; the page's bar takes it away
+    again. A slide show that hid the bar has said so, and keeps its frameless window.
+  - *Overlays over the row.* Menus, popovers, dialogs, scrims and toasts are `no-drag` under
+    `html.windows-title-bar` (one rule in `app.css` on the shared overlay classes and roles), so
+    a context menu opened over the row's free space takes its clicks instead of dragging the window.
   - *Close* is `WM_CLOSE` either way, so the unsaved-edits prompt guards it like Alt+F4.
   - *Menu items* run where the native menu's would: the page's own (New Terminal, New Agent, Close
     View, Settings…) through `runMenuAction`, the rest through `menu_action` into `menu::run`, the
-    handler a native click runs. `menu_state` gives the caller's own window state: Settings…
+    handler a native click runs. What reaches beyond the calling window is a local page's only:
+    Quit and New Window are refused to another host's page (a native click was the person's own; a
+    remote page could otherwise quit the app or open windows at will), as menu Paste is. Check for
+    Updates, Reload Window and the window's own buttons work from any page. One About box at a time. `menu_state` gives the caller's own window state: Settings…
     (`daemon_window_open`), whether menu Paste may act (local windows only: it types Ctrl+V into
     the focused field, and a remote page must not read the local clipboard that way), and whether
     the window is maximized. Undo, Redo, Cut, Copy, Paste and Select All type their key into the
@@ -418,7 +440,9 @@ app-build` (never the root `cargo`).
     Screen stays disabled, as the native item is on Windows; Minimize has no hint (Ctrl+M does
     nothing on Windows).
   - *Layout.* A top-row pane's card meets the window's top edge without a top border, its tab bar
-    is row-high, and the one in the top-right corner leaves the buttons' room; a tab drag starts on a
+    is row-high, and the one in the top-right corner leaves the buttons' room (at the window's
+    minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
+    actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
     tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
     there. An open Mastermind panel holds the corner below the row instead. Focus mode and a
     detached window promote the strip into the row, as on macOS.
@@ -426,7 +450,11 @@ app-build` (never the root `cargo`).
   - *Every window, however it opened.* The row is the page's and the frame is set in
     `open_shell_window`, so Home at launch, a Home opened later (closing the last workspace),
     every workspace, detached and cluster window, and the login-node terminal window get the same
-    bar and menu; there is no per-window native menu to install.
+    bar and menu, whether a command, a reconnect or a notification click opened them on a worker
+    thread; there is no per-window native menu to install.
+  - *Colours.* The close button's red is `--title-close-hover` / `--title-close-press` (Windows 11
+    draws one red in light and dark); under `forced-colors: active` every button's hover and press
+    use the system's Highlight colours, a held one outlined.
   - *First paint.* A new window's web view starts in its host's last theme background
     (`appearance-bootstrap.json`, `AppearanceBootstrap::first_paint_rgb`), so it is never white for
     the seconds before the page paints.

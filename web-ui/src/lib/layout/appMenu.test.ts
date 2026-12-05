@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appMenuSections, opensAppMenu, PAGE_ITEMS, rowLabels, stepRow, typeAhead, type AppMenuEntry, type AppMenuItem } from "./appMenu";
+import { appMenuSections, nextAltAlone, opensAppMenu, PAGE_ITEMS, rowLabels, stepRow, typeAhead, type AppMenuEntry, type AppMenuItem } from "./appMenu";
 
 const items = (entries: AppMenuEntry[]): AppMenuItem[] => entries.filter((e): e is AppMenuItem => e !== "separator");
 const find = (id: string, ctx = { settings: true, paste: true, pageItems: true }): AppMenuItem => {
@@ -101,5 +101,37 @@ describe("opensAppMenu", () => {
     expect(opensAppMenu(key("keyup", "Alt"), false)).toBe(false);
     expect(opensAppMenu(key("keyup", "Alt", { ctrlKey: true }), true)).toBe(false);
     expect(opensAppMenu(key("keydown", "Alt"), true)).toBe(false);
+  });
+
+  /** Alt is alone at its key-up after these events, from rest. */
+  const aloneAfter = (...events: KeyboardEvent[]) => events.reduce((alone, e) => nextAltAlone(alone, e), false);
+
+  it("counts Alt alone only with nothing pressed or released between", () => {
+    expect(aloneAfter(key("keydown", "Alt", { altKey: true }), key("keyup", "Alt"))).toBe(true);
+    // Auto-repeat keeps it.
+    expect(aloneAfter(key("keydown", "Alt"), key("keydown", "Alt", { repeat: true }), key("keyup", "Alt"))).toBe(true);
+    // Alt+Tab, Alt+F4 and the like.
+    expect(aloneAfter(key("keydown", "Alt"), key("keydown", "Tab"), key("keyup", "Tab"), key("keyup", "Alt"))).toBe(false);
+  });
+
+  it("never counts Left Alt+Shift, the input-language switch, in either order", () => {
+    // Shift down, Alt down, Shift up, Alt up.
+    expect(
+      aloneAfter(
+        key("keydown", "Shift", { shiftKey: true }),
+        key("keydown", "Alt", { shiftKey: true, altKey: true }),
+        key("keyup", "Shift", { altKey: true }),
+        key("keyup", "Alt"),
+      ),
+    ).toBe(false);
+    // Alt down, Shift down, Shift up, Alt up.
+    expect(
+      aloneAfter(
+        key("keydown", "Alt", { altKey: true }),
+        key("keydown", "Shift", { shiftKey: true, altKey: true }),
+        key("keyup", "Shift", { altKey: true }),
+        key("keyup", "Alt"),
+      ),
+    ).toBe(false);
   });
 });

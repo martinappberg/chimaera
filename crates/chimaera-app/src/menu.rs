@@ -249,7 +249,19 @@ pub(crate) fn run(app: &AppHandle, target: Option<WebviewWindow>, id: &str) {
 pub(crate) fn run_for_window(window: &WebviewWindow, action: &str) -> Result<(), String> {
     let app = window.app_handle();
     match action {
-        "new-window" | "quit" | "check-updates" | "reload-window" => {
+        // Beyond the calling window: Quit ends every window and New Window
+        // opens this computer's Home. A native menu click was the person's
+        // own; a page asking for it is a local page only, as the comparable
+        // commands are (`begin_update`, `reveal_in_file_manager`): another
+        // host's page could otherwise quit the app or open windows at will.
+        "new-window" | "quit" => {
+            crate::shell::require_local(app, window.label())?;
+            run(app, Some(window.clone()), action);
+            Ok(())
+        }
+        // The calling window's own: Check for Updates answers in it (any
+        // window may ask, as `check_app_update`), Reload Window reloads it.
+        "check-updates" | "reload-window" => {
             run(app, Some(window.clone()), action);
             Ok(())
         }
@@ -267,6 +279,7 @@ pub(crate) fn run_for_window(window: &WebviewWindow, action: &str) -> Result<(),
                 window.maximize().map_err(|e| e.to_string())
             }
         }
+        // One About box at a time (`show_about`).
         "about" => {
             crate::shell::title_bar::show_about(window);
             Ok(())

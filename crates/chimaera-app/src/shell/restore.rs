@@ -295,8 +295,9 @@ pub(super) fn open_shell_window(
                 || daemon_navigation_allowed(&navigation_app, &navigation_label, url)
                 || app_navigation_allowed(&navigation_app, &navigation_label, url)
         })
-        .on_page_load(move |_window, payload| {
+        .on_page_load(move |window, payload| {
             super::native_view::owner_page_load(&page_load_app, &page_load_label, payload.event());
+            super::title_bar::page_load(&window, payload.event());
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
                 || !daemon_navigation_allowed(&page_load_app, &page_load_label, payload.url())
             {

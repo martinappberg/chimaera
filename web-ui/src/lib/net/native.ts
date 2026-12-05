@@ -1341,7 +1341,6 @@ export interface NativeMenuState {
   /** Edit › Paste may run from the menu (a local window). */
   paste: boolean;
   maximized: boolean;
-  fullscreen: boolean;
 }
 
 /** This window's menu state; null outside the shell or when it cannot answer. */
@@ -1365,6 +1364,14 @@ export async function nativeMenuAction(action: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Tell the shell whether this window's title bar is showing, so its
+ *  caption-button window lies over the buttons only then (Windows;
+ *  `title_bar_shown`): never over an HTML fullscreen element or a page
+ *  without the bar. */
+export async function nativeTitleBarShown(shown: boolean): Promise<void> {
+  await tauri()?.core.invoke<void>("title_bar_shown", { shown }).catch(() => {});
 }
 
 /** The caption button under the pointer and the one held, as the shell's

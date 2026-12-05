@@ -18,24 +18,25 @@
   import {
     nativeMenuAction,
     nativeMenuState,
+    nativeTitleBarShown,
     onCaptionButtons,
     type CaptionButtons,
     type NativeMenuState,
   } from "../net/native";
   import { asyncDisposer } from "../shared/asyncDisposer";
   import AppMenu from "./AppMenu.svelte";
-  import { appMenuSections, opensAppMenu, PAGE_ITEMS, type AppMenuId, type AppMenuItem } from "./appMenu";
+  import { appMenuSections, nextAltAlone, opensAppMenu, PAGE_ITEMS, type AppMenuId, type AppMenuItem } from "./appMenu";
 
   interface Props {
     /** Runs the page's own items (`PAGE_ITEMS`); absent in a terminal-only window. */
     onPageAction?: (id: AppMenuId) => void;
-    /** A terminal has focus: F10 stays with it (htop, mc). */
+    /** A terminal has focus: F10 and Alt alone stay with it (htop, mc). */
     terminalFocused?: () => boolean;
   }
 
   let { onPageAction, terminalFocused = () => false }: Props = $props();
 
-  let shown = $state<NativeMenuState>({ settings: false, paste: false, maximized: false, fullscreen: false });
+  let shown = $state<NativeMenuState>({ settings: false, paste: false, maximized: false });
   let active = $state(typeof document === "undefined" || document.hasFocus());
   let caption = $state<CaptionButtons>({ hover: null, pressed: null });
   let menuOpen = $state(false);
@@ -65,19 +66,26 @@
     const onFocusChange = () => queueMicrotask(() => (active = document.hasFocus()));
     let altAlone = false;
     const onKeydown = (e: KeyboardEvent) => {
-      altAlone = e.key === "Alt" && !e.repeat ? true : e.key === "Alt" ? altAlone : false;
+      altAlone = nextAltAlone(altAlone, e);
       if (opensAppMenu(e, false) && !terminalFocused()) {
         e.preventDefault();
         toggleMenu(true);
       }
     };
     const onKeyup = (e: KeyboardEvent) => {
-      if (opensAppMenu(e, altAlone)) {
+      const alone = nextAltAlone(altAlone, e);
+      altAlone = false;
+      if (opensAppMenu(e, alone) && !terminalFocused()) {
         e.preventDefault();
         toggleMenu(true);
       }
-      if (e.key === "Alt") altAlone = false;
     };
+    // The shell's caption-button window lies over the buttons only while
+    // the bar shows: an HTML fullscreen element (a slide show) covers the
+    // whole web view, and its top-right corner must not close the window.
+    const showBar = () => void nativeTitleBarShown(document.fullscreenElement === null);
+    showBar();
+    document.addEventListener("fullscreenchange", showBar);
     const breakAlt = () => (altAlone = false);
     window.addEventListener("resize", onResize);
     window.addEventListener("focus", onFocusChange);
@@ -88,6 +96,8 @@
     window.addEventListener("keyup", onKeyup, true);
     const stopCaption = asyncDisposer(onCaptionButtons((next) => (caption = next)));
     return () => {
+      document.removeEventListener("fullscreenchange", showBar);
+      void nativeTitleBarShown(false);
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("focus", onFocusChange);
@@ -274,14 +284,45 @@
 
   .caption.close:hover,
   .caption.close.hover {
-    background: #c42b1c;
-    color: #fff;
+    background: var(--title-close-hover);
+    color: var(--title-close-fg);
   }
 
   .caption.close:active,
   .caption.close.pressed {
-    background: color-mix(in srgb, #c42b1c 90%, transparent);
-    color: color-mix(in srgb, #fff 70%, transparent);
+    background: var(--title-close-press);
+    color: var(--title-close-press-fg);
+  }
+
+  /* High contrast: the system's colours, which would otherwise flatten every
+     state to the window's background. A held button keeps an outline. */
+  @media (forced-colors: active) {
+    button {
+      forced-color-adjust: none;
+      background: Canvas;
+      color: CanvasText;
+    }
+
+    .title-menu-btn:hover,
+    .title-menu-btn.open,
+    .caption:hover,
+    .caption.hover,
+    .caption.close:hover,
+    .caption.close.hover {
+      background: Highlight;
+      color: HighlightText;
+    }
+
+    .title-menu-btn:active,
+    .caption:active,
+    .caption.pressed,
+    .caption.close:active,
+    .caption.close.pressed {
+      background: Highlight;
+      color: HighlightText;
+      outline: 1px solid CanvasText;
+      outline-offset: -2px;
+    }
   }
 
   /* An inactive window's caption: dimmed glyphs, as Windows draws them. */

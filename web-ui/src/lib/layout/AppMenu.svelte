@@ -8,6 +8,11 @@
    * step to the next or previous one, Home/End, a letter jumps to the next
    * row it starts, Enter or Space picks. Focus goes back to whatever held it
    * at open before a pick runs, so an Edit key lands in that field.
+   *
+   * Focus stays on the open panel and names its marked row through
+   * `aria-activedescendant`, as the context menu does, so a screen reader
+   * reads each row the keys move to; a submenu is labelled by, and
+   * controlled from, its section's row.
    */
   import { onMount, tick } from "svelte";
   import { rowLabels, stepRow, typeAhead, type AppMenuItem, type AppMenuSection } from "./appMenu";
@@ -40,6 +45,10 @@
   let inSub = $state(false);
   /** The keyboard has moved in the section list: its row shows marked. */
   let keyed = $state(false);
+
+  const sectionId = (i: number) => `app-menu-section-${i}`;
+  const rowId = (i: number) => `app-menu-row-${i}`;
+  const topMarked = $derived(keyed || sub !== null);
 
   // Seeded once per mount; later changes are the user's. From the keyboard
   // (Alt, F10) the section list takes the keys with its first row marked, as
@@ -185,6 +194,7 @@
   role="menu"
   aria-label="App menu"
   aria-orientation="vertical"
+  aria-activedescendant={topMarked ? sectionId(top) : undefined}
   tabindex="-1"
   bind:this={rootEl}
   onkeydown={onTopKey}
@@ -193,11 +203,13 @@
   {#each sections as section, i (section.label)}
     <button
       class="overlay-row app-menu-row"
-      class:active={i === top && (keyed || sub !== null) && (!inSub || sub === i)}
+      class:active={i === top && topMarked && (!inSub || sub === i)}
       class:open={sub === i}
       role="menuitem"
       aria-haspopup="menu"
       aria-expanded={sub === i}
+      aria-controls={sub === i ? "app-submenu" : undefined}
+      id={sectionId(i)}
       tabindex="-1"
       data-section={i}
       onpointerenter={() => {
@@ -218,8 +230,10 @@
   {@const entries = sections[sub].entries}
   <div
     class="app-menu app-submenu overlay-surface"
+    id="app-submenu"
     role="menu"
-    aria-label={sections[sub].label}
+    aria-labelledby={sectionId(sub)}
+    aria-activedescendant={row >= 0 ? rowId(row) : undefined}
     tabindex="-1"
     bind:this={subEl}
     style:left={`${subLeft}px`}
@@ -235,6 +249,7 @@
           class="overlay-row app-menu-row"
           class:active={i === row}
           role="menuitem"
+          id={rowId(i)}
           tabindex="-1"
           disabled={!entry.enabled}
           title={entry.enabled ? undefined : entry.hint}

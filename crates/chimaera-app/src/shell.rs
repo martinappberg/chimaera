@@ -1276,6 +1276,7 @@ pub fn run() {
             commands::test_notification,
             commands::menu_state,
             commands::menu_action,
+            commands::title_bar_shown,
         ])
         .on_window_event(|window, event| {
             let Some(shell) = window.try_state::<Shell>() else {

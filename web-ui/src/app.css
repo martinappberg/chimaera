@@ -920,6 +920,12 @@ html.windows-title-bar {
   --title-controls-width: 138px;
   --title-button-hover: color-mix(in srgb, var(--fg) 9%, transparent);
   --title-button-press: color-mix(in srgb, var(--fg) 6%, transparent);
+  /* The close button's hover and press. Windows 11 draws one close red in
+     light and dark alike, so a theme does not re-tint it. */
+  --title-close-hover: #c42b1c;
+  --title-close-press: color-mix(in srgb, #c42b1c 90%, transparent);
+  --title-close-fg: #fff;
+  --title-close-press-fg: color-mix(in srgb, #fff 70%, transparent);
 }
 /* Free space in the row moves the window (a real caption through WebView2:
    snap, double-click maximize and the system menu come with it); anything
@@ -928,6 +934,27 @@ html.windows-title-bar [data-title-drag] {
   -webkit-app-region: drag;
 }
 html.windows-title-bar [data-title-drag] :is(button, a[href], input, select, textarea, [role="tab"], [role="button"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
+/* Anything that floats over the row takes its clicks back from the drag
+   area under it: menus, popovers, dialogs, scrims and toasts. WebView2 adds
+   and subtracts regions in document order, not by z-order, so this holds
+   for overlays rendered after the row (App's hosts, portals); an overlay
+   that never names a region would leave the row's drag under it. */
+html.windows-title-bar :is(
+  .overlay-surface,
+  [role="menu"],
+  [role="listbox"],
+  [role="dialog"],
+  [role="alertdialog"],
+  [role="tooltip"],
+  [role="status"],
+  [role="alert"],
+  [aria-modal="true"],
+  dialog,
+  .scrim,
+  .backdrop
+) {
   -webkit-app-region: no-drag;
 }
 

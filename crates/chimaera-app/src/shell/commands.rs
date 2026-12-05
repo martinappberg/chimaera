@@ -1255,13 +1255,16 @@ pub(super) struct MenuStateWire {
     /// Edit › Paste is enabled: a local window only (`title_bar::edit_command`).
     paste: bool,
     maximized: bool,
-    fullscreen: bool,
 }
 
 /// The calling window's menu state, read when its title bar menu opens and
 /// when the window resizes.
 #[tauri::command]
 pub(super) fn menu_state(webview: tauri::WebviewWindow) -> Result<MenuStateWire, String> {
+    // Elsewhere the native menu bar is the app menu.
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
     let app = webview.app_handle();
     let scope = app
         .state::<Shell>()
@@ -1271,12 +1274,13 @@ pub(super) fn menu_state(webview: tauri::WebviewWindow) -> Result<MenuStateWire,
         settings: super::daemon_window_open(app, webview.label()),
         paste: super::caller_is_local(&scope),
         maximized: webview.is_maximized().unwrap_or(false),
-        fullscreen: webview.is_fullscreen().unwrap_or(false),
     })
 }
 
 /// Run a shell-owned item of the Windows title bar's menu, or one of its
-/// window buttons, for the calling window (`menu::run_for_window`).
+/// window buttons, for the calling window (`menu::run_for_window`, which
+/// keeps what reaches beyond that window to local pages). Windows only:
+/// elsewhere the native menu bar runs these items.
 ///
 /// Async on purpose: a synchronous command runs inside WebView2's message
 /// callback on the event loop's thread, and New Window builds a web view
@@ -1287,6 +1291,9 @@ pub(super) async fn menu_action(
     webview: tauri::WebviewWindow,
     action: String,
 ) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
     if webview
         .app_handle()
         .state::<Shell>()
@@ -1296,6 +1303,14 @@ pub(super) async fn menu_action(
         return Err("this window is not registered".to_string());
     }
     crate::menu::run_for_window(&webview, &action)
+}
+
+/// The calling window's page shows its title bar, or hides it (an HTML
+/// fullscreen element, or the bar going away): the caption buttons' window
+/// follows, so it never lies over content (`title_bar::set_bar_shown`).
+#[tauri::command]
+pub(super) fn title_bar_shown(webview: tauri::WebviewWindow, shown: bool) {
+    super::title_bar::set_bar_shown(&webview, shown);
 }
 
 /// The session a notification click opened this window for (see

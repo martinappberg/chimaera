@@ -63,12 +63,39 @@ pub(crate) fn style<'a, M: Manager<Wry>>(
     }
 }
 
-/// After the window is built: the caption buttons' input sink (Windows).
+/// After the window is built: the caption buttons' input sink (Windows),
+/// made on the event loop's thread whichever thread opened the window.
 pub(crate) fn install(window: &WebviewWindow) {
     #[cfg(windows)]
-    caption::install(window);
+    {
+        let target = window.clone();
+        if let Err(error) = window.run_on_main_thread(move || caption::install(&target)) {
+            tracing::warn!("caption buttons: {error}");
+        }
+    }
     #[cfg(not(windows))]
     let _ = window;
+}
+
+/// The page shows its title bar, or hides it (an HTML fullscreen element, or
+/// the bar going away): the caption buttons' window follows (Windows).
+pub(crate) fn set_bar_shown(window: &WebviewWindow, shown: bool) {
+    #[cfg(windows)]
+    {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || caption::set_bar_shown(&target, shown));
+    }
+    #[cfg(not(windows))]
+    let _ = (window, shown);
+}
+
+/// A main-frame navigation of a daemon window started or finished (its
+/// `on_page_load`, on the event loop's thread).
+pub(crate) fn page_load(window: &WebviewWindow, event: tauri::webview::PageLoadEvent) {
+    #[cfg(windows)]
+    caption::page_load(window, event);
+    #[cfg(not(windows))]
+    let _ = (window, event);
 }
 
 /// Help › About: the name, version and build, which bug triage asks for.
@@ -77,6 +104,7 @@ pub(crate) fn install(window: &WebviewWindow) {
 pub(crate) fn show_about(window: &WebviewWindow) {
     #[cfg(windows)]
     {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION};
         let version = window.app_handle().package_info().version.to_string();
         let text = wide(&format!(
@@ -85,15 +113,23 @@ pub(crate) fn show_about(window: &WebviewWindow) {
         ));
         let title = wide("About chimaera");
         let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        // One About box at a time, however often a page asks.
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        if OPEN.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // A message box runs its own modal loop: off the event loop's thread,
         // as muda's About does, so the app keeps painting behind it.
-        std::thread::spawn(move || unsafe {
-            MessageBoxW(
-                owner as _,
-                text.as_ptr(),
-                title.as_ptr(),
-                MB_ICONINFORMATION,
-            );
+        std::thread::spawn(move || {
+            unsafe {
+                MessageBoxW(
+                    owner as _,
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+            }
+            OPEN.store(false, Ordering::Release);
         });
     }
     #[cfg(not(windows))]
@@ -167,32 +203,46 @@ fn wide(text: &str) -> Vec<u16> {
 /// The caption buttons' input sink: a child window over the page's three
 /// buttons, above WebView2's window, that draws nothing (layered, with no
 /// redirection bitmap) and answers the hit test the way a native caption
-/// does. Its non-client mouse messages become the buttons' hover and press
-/// state, which the page draws (`caption-buttons` events), and a release over
-/// the pressed button posts the system command a native button would.
+/// does. Its mouse messages become the buttons' hover and press state, which
+/// the page draws (`caption-buttons` events), and a release over the pressed
+/// button posts the system command a native button would.
+///
+/// It lives on the event loop's thread whatever thread opened the window:
+/// a subclass and a mouse capture only work from the thread that owns the
+/// window, and that thread runs the message loop the sink needs. It is shown
+/// only while the page says its title bar is (`title_bar_shown`): hidden from
+/// each main-frame navigation's start, so a WebView2 error page or an HTML
+/// fullscreen element is never under invisible buttons. A page that never
+/// shows its bar (the daemon or tunnel is down) gets the native frame back
+/// after [`FRAME_FALLBACK`], so the window can still be moved and closed.
 #[cfg(windows)]
 mod caption {
-    use std::sync::OnceLock;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
 
     use serde::Serialize;
+    use tauri::webview::PageLoadEvent;
     use tauri::{AppHandle, Manager, WebviewWindow};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+        GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+        TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, IsZoomed, LoadCursorW,
-        PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        CREATESTRUCTW, GWLP_USERDATA, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE, HTTOP,
-        HWND_TOP, IDC_ARROW, LWA_ALPHA, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CYFRAME,
-        SWP_NOACTIVATE, SWP_NOOWNERZORDER, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-        WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsZoomed,
+        LoadCursorW, PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
+        HTNOWHERE, HTTOP, HWND_TOP, IDC_ARROW, LWA_ALPHA, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
+        SC_RESTORE, SM_CYFRAME, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA,
+        WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
         WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-        WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+        WS_EX_NOREDIRECTIONBITMAP,
     };
 
     use super::{wide, CAPTION_BUTTON_WIDTH, TITLE_BAR_HEIGHT};
@@ -200,7 +250,12 @@ mod caption {
     /// The parent subclass that keeps the sink in the top-right corner.
     const SUBCLASS_ID: usize = 0x6368_6d63;
 
-    #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+    /// How long after a page finishes loading it may take to show its title
+    /// bar before the window gets the native frame (the page loads its title
+    /// bar as a chunk of its own, over a tunnel too).
+    const FRAME_FALLBACK: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
     #[serde(rename_all = "lowercase")]
     enum Button {
         Minimize,
@@ -220,10 +275,19 @@ mod caption {
     }
 
     /// What the page draws: the button under the pointer, and the one held.
-    #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize)]
     struct Shown {
         hover: Option<Button>,
         pressed: Option<Button>,
+    }
+
+    /// A native button's press feel: held while the pointer is over it, let
+    /// go (but still held) while it is off, held again when it comes back.
+    fn shown_while_held(held: Option<Button>, over: Option<Button>) -> Shown {
+        Shown {
+            hover: over,
+            pressed: held.filter(|button| Some(*button) == over),
+        }
     }
 
     struct Sink {
@@ -231,6 +295,8 @@ mod caption {
         label: String,
         parent: HWND,
         shown: Shown,
+        /// The button the mouse went down on, while the sink holds the capture.
+        held: Option<Button>,
         tracking: bool,
     }
 
@@ -242,6 +308,32 @@ mod caption {
             self.shown = next;
             let _ = crate::shell::deliver_to(&self.app, &self.label, "caption-buttons", &next);
         }
+    }
+
+    /// Per window: its sink, whether the page shows its title bar, and the
+    /// native frame fallback.
+    #[derive(Default)]
+    struct State {
+        sink: Option<isize>,
+        bar_shown: bool,
+        /// The page has said whether its bar shows since its navigation: a
+        /// bar hidden by HTML fullscreen is still a page that has one.
+        spoke: bool,
+        /// Bumped by each main-frame navigation; a fallback timer acts only
+        /// on the navigation it was started for.
+        load: u64,
+        /// The native frame is on: no page title bar came.
+        framed: bool,
+    }
+
+    fn states() -> &'static Mutex<HashMap<String, State>> {
+        static STATES: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
+        STATES.get_or_init(Default::default)
+    }
+
+    fn with_state<T>(label: &str, f: impl FnOnce(&mut State) -> T) -> T {
+        let mut states = crate::shell::lock(states());
+        f(states.entry(label.to_string()).or_default())
     }
 
     fn class_name() -> &'static [u16] {
@@ -268,13 +360,15 @@ mod caption {
         })
     }
 
+    /// Create the window's sink, hidden until the page shows its title bar.
+    /// On the event loop's thread only (`title_bar::install` sends it there).
     pub(super) fn install(window: &WebviewWindow) {
         let Ok(parent) = window.hwnd() else {
             return;
         };
         let parent = parent.0 as HWND;
         if !register_class() {
-            tracing::debug!("caption buttons: window class not registered");
+            tracing::warn!("caption buttons: window class not registered");
             return;
         }
         let sink = Box::into_raw(Box::new(Sink {
@@ -282,6 +376,7 @@ mod caption {
             label: window.label().to_string(),
             parent,
             shown: Shown::default(),
+            held: None,
             tracking: false,
         }));
         let hwnd = unsafe {
@@ -289,7 +384,7 @@ mod caption {
                 WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP,
                 class_name().as_ptr(),
                 std::ptr::null(),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
                 0,
@@ -310,13 +405,92 @@ mod caption {
             );
             return;
         }
-        unsafe {
-            // A layered window is hit-tested only once its attributes are set;
-            // with no redirection bitmap it still draws nothing.
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            SetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, hwnd as usize);
+        // A layered window is hit-tested only once its attributes are set;
+        // with no redirection bitmap it still draws nothing.
+        unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+        // Without the subclass the sink would stay where it was first placed
+        // while the window resizes, over the page's content.
+        if unsafe { SetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, hwnd as usize) } == 0
+        {
+            tracing::warn!("caption buttons: the window could not be subclassed");
+            unsafe { DestroyWindow(hwnd) };
+            return;
         }
         place(parent, hwnd);
+        let shown = with_state(window.label(), |state| {
+            state.sink = Some(hwnd as isize);
+            state.bar_shown
+        });
+        set_visible(hwnd, parent, shown);
+    }
+
+    fn set_visible(sink: HWND, parent: HWND, visible: bool) {
+        if visible {
+            place(parent, sink);
+        }
+        unsafe { ShowWindow(sink, if visible { SW_SHOWNA } else { SW_HIDE }) };
+    }
+
+    /// The page shows or hides its title bar (on the event loop's thread).
+    pub(super) fn set_bar_shown(window: &WebviewWindow, shown: bool) {
+        let (sink, unframe) = with_state(window.label(), |state| {
+            state.bar_shown = shown;
+            state.spoke = true;
+            let unframe = shown && state.framed;
+            if unframe {
+                state.framed = false;
+            }
+            (state.sink, unframe)
+        });
+        if unframe {
+            let _ = window.set_decorations(false);
+        }
+        if let (Some(sink), Ok(parent)) = (sink, window.hwnd()) {
+            set_visible(sink as HWND, parent.0 as HWND, shown);
+        }
+    }
+
+    /// A main-frame navigation started or finished (on the event loop's
+    /// thread). A new document has no title bar until it says so; one that
+    /// never does gets the native frame.
+    pub(super) fn page_load(window: &WebviewWindow, event: PageLoadEvent) {
+        match event {
+            PageLoadEvent::Started => {
+                let sink = with_state(window.label(), |state| {
+                    state.load += 1;
+                    state.bar_shown = false;
+                    state.spoke = false;
+                    state.sink
+                });
+                if let (Some(sink), Ok(parent)) = (sink, window.hwnd()) {
+                    set_visible(sink as HWND, parent.0 as HWND, false);
+                }
+            }
+            PageLoadEvent::Finished => {
+                let load = with_state(window.label(), |state| state.load);
+                let window = window.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(FRAME_FALLBACK);
+                    let target = window.clone();
+                    let _ = window.run_on_main_thread(move || {
+                        let frame = with_state(target.label(), |state| {
+                            let frame = state.load == load && !state.spoke && !state.framed;
+                            if frame {
+                                state.framed = true;
+                            }
+                            frame
+                        });
+                        if frame {
+                            tracing::info!(
+                                window = target.label(),
+                                "no title bar from the page: native frame"
+                            );
+                            let _ = target.set_decorations(true);
+                        }
+                    });
+                });
+            }
+        }
     }
 
     /// The buttons' rect in the parent's client area: the top-right corner,
@@ -373,13 +547,13 @@ mod caption {
 
     /// The caption part under a screen point: a button, or the top resize
     /// border above them while the window is restored, as a native caption.
-    unsafe fn hit(hwnd: HWND, parent: HWND, lparam: LPARAM) -> u32 {
-        let mut at = POINT {
-            x: (lparam & 0xffff) as i16 as i32,
-            y: ((lparam >> 16) & 0xffff) as i16 as i32,
-        };
+    unsafe fn hit_at(hwnd: HWND, parent: HWND, screen: POINT) -> u32 {
+        let mut at = screen;
         let mut rect: RECT = std::mem::zeroed();
         if ScreenToClient(hwnd, &mut at) == 0 || GetClientRect(hwnd, &mut rect) == 0 {
+            return HTNOWHERE;
+        }
+        if at.x < 0 || at.y < 0 || at.x >= rect.right || at.y >= rect.bottom {
             return HTNOWHERE;
         }
         if IsZoomed(parent) == 0
@@ -388,11 +562,28 @@ mod caption {
             return HTTOP;
         }
         let width = rect.right.max(1);
-        match (at.x.clamp(0, width - 1) * 3) / width {
+        match (at.x * 3) / width {
             0 => HTMINBUTTON,
             1 => HTMAXBUTTON,
             _ => HTCLOSE,
         }
+    }
+
+    fn point(lparam: LPARAM) -> POINT {
+        POINT {
+            x: (lparam & 0xffff) as i16 as i32,
+            y: ((lparam >> 16) & 0xffff) as i16 as i32,
+        }
+    }
+
+    /// The button under a client-area point of the sink (mouse messages
+    /// while it holds the capture come in its client coordinates).
+    unsafe fn button_at_client(hwnd: HWND, parent: HWND, lparam: LPARAM) -> Option<Button> {
+        let mut at = point(lparam);
+        if ClientToScreen(hwnd, &mut at) == 0 {
+            return None;
+        }
+        Button::from_hit(hit_at(hwnd, parent, at))
     }
 
     unsafe extern "system" fn sink_proc(
@@ -410,7 +601,7 @@ mod caption {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         match msg {
-            WM_NCHITTEST => hit(hwnd, sink.parent, lparam) as LRESULT,
+            WM_NCHITTEST => hit_at(hwnd, sink.parent, point(lparam)) as LRESULT,
             WM_NCMOUSEMOVE => {
                 if !sink.tracking {
                     let mut track = TRACKMOUSEEVENT {
@@ -421,41 +612,53 @@ mod caption {
                     };
                     sink.tracking = TrackMouseEvent(&mut track) != 0;
                 }
-                let hover = Button::from_hit(wparam as u32);
-                let pressed = sink.shown.pressed.filter(|p| Some(*p) == hover);
-                sink.show(Shown { hover, pressed });
+                sink.show(shown_while_held(sink.held, Button::from_hit(wparam as u32)));
                 0
             }
             WM_NCMOUSELEAVE => {
                 sink.tracking = false;
-                sink.show(Shown::default());
+                // Off the buttons with the mouse down: the capture's moves
+                // carry the press on.
+                if GetCapture() != hwnd {
+                    sink.show(Shown::default());
+                }
                 0
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 if wparam as u32 == HTTOP {
-                    // The top border's resize belongs to the window itself.
-                    PostMessageW(sink.parent, WM_NCLBUTTONDOWN, wparam, lparam);
+                    // The top border's resize, and its double-click (which
+                    // maximizes vertically), belong to the window itself.
+                    PostMessageW(sink.parent, msg, wparam, lparam);
                     return 0;
                 }
                 let button = Button::from_hit(wparam as u32);
-                sink.show(Shown {
-                    hover: button,
-                    pressed: button,
-                });
+                if button.is_some() {
+                    // A native button's capture: the press follows the pointer
+                    // off the button and back until the mouse comes up.
+                    sink.held = button;
+                    SetCapture(hwnd);
+                }
+                sink.show(shown_while_held(button, button));
                 0
             }
-            WM_NCLBUTTONUP => {
-                let button = Button::from_hit(wparam as u32);
-                let pressed = sink.shown.pressed;
+            WM_MOUSEMOVE if GetCapture() == hwnd => {
+                let over = button_at_client(hwnd, sink.parent, lparam);
+                sink.show(shown_while_held(sink.held, over));
+                0
+            }
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                let over = button_at_client(hwnd, sink.parent, lparam);
+                let held = sink.held.take();
+                ReleaseCapture();
                 sink.show(Shown {
-                    hover: button,
+                    hover: over,
                     pressed: None,
                 });
-                if pressed.is_some() && pressed == button {
+                if held.is_some() && held == over {
                     // What a native caption button sends: the system command,
                     // posted so it runs after this message. SC_CLOSE becomes
                     // WM_CLOSE, whose CloseRequested asks about unsaved edits.
-                    let command = match button {
+                    let command = match held {
                         Some(Button::Minimize) => SC_MINIMIZE,
                         Some(Button::Maximize) if IsZoomed(sink.parent) != 0 => SC_RESTORE,
                         Some(Button::Maximize) => SC_MAXIMIZE,
@@ -465,12 +668,52 @@ mod caption {
                 }
                 0
             }
+            WM_CAPTURECHANGED => {
+                // The capture went elsewhere (a window came up, Escape): no
+                // press survives it.
+                if sink.held.take().is_some() {
+                    sink.show(Shown::default());
+                }
+                0
+            }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(sink as *mut Sink));
+                let sink = Box::from_raw(sink as *mut Sink);
+                crate::shell::lock(states()).remove(&sink.label);
+                drop(sink);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_press_follows_the_pointer_off_its_button_and_back() {
+            let held = Some(Button::Close);
+            assert_eq!(
+                shown_while_held(held, held),
+                Shown {
+                    hover: held,
+                    pressed: held
+                }
+            );
+            // Off the button (or onto another): let go, still held.
+            assert_eq!(shown_while_held(held, None), Shown::default());
+            assert_eq!(
+                shown_while_held(held, Some(Button::Minimize)),
+                Shown {
+                    hover: Some(Button::Minimize),
+                    pressed: None
+                }
+            );
+            // Back on it: pressed again.
+            assert_eq!(shown_while_held(held, held).pressed, held);
+            // Nothing held: hover only.
+            assert_eq!(shown_while_held(None, held).pressed, None);
         }
     }
 }

@@ -158,8 +158,20 @@ export function rowLabels(entries: readonly AppMenuEntry[]): (string | null)[] {
   return entries.map((entry) => (usable(entry) ? entry.label : null));
 }
 
+/**
+ * Whether Alt is still "alone" after `e`: Alt went down with no other
+ * modifier held, and no other key has gone down or up since. Left Alt+Shift
+ * (the input-language switch) never counts, in either order. A click breaks
+ * it too (the caller's pointerdown).
+ */
+export function nextAltAlone(altAlone: boolean, e: KeyboardEvent): boolean {
+  if (e.key !== "Alt") return false;
+  if (e.type === "keydown") return e.repeat ? altAlone : !e.shiftKey && !e.ctrlKey && !e.metaKey;
+  return altAlone;
+}
+
 /** The keys that open the app menu: F10, or Alt pressed and released alone
- *  (`altAlone` tracks that no other key or click came between). */
+ *  (`altAlone`, from `nextAltAlone`). */
 export function opensAppMenu(e: KeyboardEvent, altAlone: boolean): boolean {
   if (e.type === "keydown") {
     return e.key === "F10" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;

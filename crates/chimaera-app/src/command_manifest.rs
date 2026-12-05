@@ -53,6 +53,7 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "test_notification",
     "menu_state",
     "menu_action",
+    "title_bar_shown",
     "check_app_update",
     "app_update_status",
     "begin_update",
@@ -150,13 +151,14 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     ("request_notification_permission", Authority::AnyWindow),
     ("open_notification_settings", Authority::AnyWindow),
     ("test_notification", Authority::AnyWindow),
-    // The Windows title bar: the caller's own window only (its buttons, its
-    // menu's state), or what any window's menu click already does (New
-    // Window opens local Home; Quit asks windows holding unsaved edits).
-    // Paste, which would hand a page this machine's clipboard, is
-    // `title_bar::edit_command`'s own local-only check.
+    // The Windows title bar (an error elsewhere): the caller's own window
+    // (its buttons, its menu's state, its caption window). What reaches
+    // beyond it is checked per item as local-only: Quit and New Window in
+    // `menu::run_for_window`, Paste (this machine's clipboard) in
+    // `title_bar::edit_command`.
     ("menu_state", Authority::AnyWindow),
     ("menu_action", Authority::AnyWindow),
+    ("title_bar_shown", Authority::AnyWindow),
     ("check_app_update", Authority::AnyWindow),
     ("app_update_status", Authority::AnyWindow),
     ("begin_update", Authority::LocalOnly),
