@@ -162,6 +162,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     }
     let state = Arc::new(state);
 
+    // Past the one-daemon refusal, no live daemon's sessions own the agents
+    // runtime files; Windows clears the stale ones here, since its OS never
+    // does. Before the ledger restores anything: a restored session then
+    // writes its files anew instead of losing them mid-sweep.
+    crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
+
     // A cluster workspace job registers the workspace it was started for
     // (under the cluster's id) before anything — the ledger's resurrection
     // included — looks the workspace up.

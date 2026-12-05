@@ -310,6 +310,9 @@ app-build` (never the root `cargo`).
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC").
+- **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
+  daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
+  untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
   PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
   snippets), the Claude MCP connector sign-in through a PTY (use `/mcp` in a Claude session), a
@@ -332,6 +335,14 @@ app-build` (never the root `cargo`).
   owns — `close-view`/`new-terminal`/`new-agent`/`settings` — are `emit_to`'d as a `menu` event to the
   focused window (`onMenu` in `App.svelte`, via `native.ts`); New Window is handled shell-side, and
   Reload Window evaluates a fixed script in the focused window instead (see below).
+- **Menu chords on Windows** (VS Code's way, issue #475): WebView2 keeps keystrokes from the menu
+  while the page has focus, so the page runs Ctrl+W, Ctrl+T, Ctrl+Shift+T and Ctrl+, itself
+  (`menuChord` in `shared/keys.ts`, then the same `runMenuAction` a click runs in `App.svelte`). A
+  page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
+  Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
+  Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
+  item (Alt+F4 closes a window, as in VS Code). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
+  from a terminal there. The Windows path is unit-tested and compile-checked only so far.
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
   (Home's Settings page) and disabled for a login-node terminal window
