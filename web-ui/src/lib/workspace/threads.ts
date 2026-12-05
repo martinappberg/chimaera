@@ -43,10 +43,12 @@ export function railOrder<T extends Pick<Session, "rank">>(rows: readonly T[]): 
 }
 
 /** Where a dragged row is dropped. `parent` is the session it goes under
- *  (null: a row of its own); `before` the session it is placed just above
- *  among its new siblings (null: after the last of them). */
+ *  (null: a row of its own; absent: whatever parent the row has now, so a
+ *  plain reorder never erases a thread link the rail is not drawing);
+ *  `before` the session it is placed just above among its new siblings
+ *  (null: after the last of them). Sent as is in `PATCH /sessions/{id}`. */
 export interface RailMove {
-  parent: string | null;
+  parent?: string | null;
   before: string | null;
 }
 
@@ -54,14 +56,15 @@ export interface RailMove {
  * The roster after `id` is moved (the daemon's `agents::move_session` does
  * the same, so the rail can show the move before the daemon answers): `id`
  * gets its new parent and is placed just above `before` in the one flat
- * order, and every row is numbered again. Null when the move is refused:
- * an unknown row, or one dropped under itself or its own thread.
+ * order, and every row is numbered again. Without a `parent` it only moves
+ * and keeps the parent it has. Null when the move is refused: an unknown
+ * row, or one dropped under itself or its own thread.
  */
 export function moveInRail(roster: readonly Session[], id: string, move: RailMove): Session[] | null {
   const moved = roster.find((s) => s.id === id);
   if (moved === undefined) return null;
-  let parent: string | null = null;
-  if (move.parent !== null) {
+  let parent: string | null = move.parent === undefined ? (moved.parent ?? null) : null;
+  if (typeof move.parent === "string") {
     const target = roster.find((s) => s.id === move.parent);
     if (target === undefined || target.id === id) return null;
     // One level: dropped on a thread, it goes under that thread's parent,
@@ -110,8 +113,27 @@ const OUTDENT_PX = 10;
  * With `nest` false (threads switched off) rows only reorder, and so does an
  * agent that has running threads of its own (it cannot become a thread):
  * over another group it lands above or below the whole group.
+ *
+ * A row drawn as a head (every row, with `nest` false) that lands at head
+ * level sends no `parent`: it may still be a thread whose parent is not
+ * running or not shown, and a reorder must not erase that. Only a row drawn
+ * as a thread and dragged out sends null.
  */
 export function railSpotAt(
+  groups: readonly AgentGroup[],
+  isFolded: (group: AgentGroup) => boolean,
+  boxes: readonly RailRowBox[],
+  dragId: string,
+  x: number,
+  y: number,
+  nest = true,
+): RailSpot | null {
+  const spot = spotAt(groups, isFolded, boxes, dragId, x, y, nest);
+  if (spot === null || spot.parent !== null || !groups.some((g) => g.head.id === dragId)) return spot;
+  return { before: spot.before, mark: spot.mark };
+}
+
+function spotAt(
   groups: readonly AgentGroup[],
   isFolded: (group: AgentGroup) => boolean,
   boxes: readonly RailRowBox[],

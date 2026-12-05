@@ -345,6 +345,14 @@ async fn a_reopened_thread_goes_back_under_its_parent() {
     assert_eq!(row["origin"], "s-thr", "{row}");
     assert_eq!(row["parent"], "s-other", "{row}");
     state.sessions.kill(row["id"].as_str().unwrap()).ok();
+
+    // Its parent became a thread itself while it was ended: one level, so
+    // it comes back beside its parent, under that one's parent.
+    lock(&state.agents).get_mut("s-par").unwrap().lineage.parent = Some("s-other".into());
+    let (status, row) = reopen(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["parent"], "s-other", "{row}");
+    state.sessions.kill(row["id"].as_str().unwrap()).ok();
 }
 
 /// One level, as the rail draws it: started from a thread, a new thread is
@@ -486,6 +494,14 @@ async fn a_moved_row_keeps_its_parent_and_place() {
     assert_eq!(back, record);
     assert_eq!(back.parent.as_deref(), Some(a.as_str()));
     assert_eq!(back.rank, Some(1));
+
+    // A reorder names no parent: the row keeps the one it has, also where
+    // it is drawn as a row of its own (threads off, or its parent ended).
+    let (status, out) = place(&b, serde_json::json!({"before": a})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    let record = lock(&state.agents).get(&b).unwrap().lineage.clone();
+    assert_eq!(record.parent.as_deref(), Some(a.as_str()));
+    assert_eq!(record.rank, Some(0));
 }
 
 /// The journal lines of chat `sid` holding `needle`, once there are `want`.
@@ -1358,5 +1374,151 @@ async fn a_suggested_thread_starts_with_its_prompt_and_reports_back() {
         row["parent"],
         p.as_str(),
         "the record stays for when it is switched on again"
+    );
+}
+
+/// An agent the user moves in the rail hears where it sits now, once, with
+/// the next thing it reads from chimaera, and only when that differs from
+/// what it was last told: away and back says nothing, several moves say one
+/// line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_agent_hears_where_it_sits_once() {
+    let state = test_state();
+    let ws = make_workspace(&state, "threads-told").await;
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(write_fake_claude("threads-told-bin")),
+        Some("9.9.9-fake"),
+    );
+    let chat = |extra: serde_json::Value| {
+        let state = state.clone();
+        let ws = ws.clone();
+        async move {
+            let (status, row) = start_chat(&state, &ws, extra).await;
+            assert_eq!(status, StatusCode::OK, "{row}");
+            row["id"].as_str().unwrap().to_string()
+        }
+    };
+    let a = chat(serde_json::json!({})).await;
+    let b = chat(serde_json::json!({})).await;
+    let t = chat(serde_json::json!({"parent": a})).await;
+    let place = |id: &str, parent: Option<&str>| {
+        let state = state.clone();
+        let path = format!("/api/v1/sessions/{id}");
+        let body = serde_json::json!({"move": {"parent": parent}});
+        async move {
+            let (status, out) = request(&state, Method::PATCH, &path, Some(body)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+        }
+    };
+    // What a chimaera tool's answer says about the caller's place ("" = nothing).
+    let heard = |id: &str| {
+        let state = state.clone();
+        let id = id.to_string();
+        async move {
+            let out = tool(&state, &id, "workspace_agents", serde_json::json!({})).await;
+            let content = out["content"].as_array().unwrap().clone();
+            assert!(content.len() <= 2, "{out}");
+            content
+                .get(1)
+                .and_then(|c| c["text"].as_str())
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let hook = |id: &str| {
+        let state = state.clone();
+        let id = id.to_string();
+        async move {
+            let key = key_of(&state, &id);
+            let (status, answer) = request(
+                &state,
+                Method::POST,
+                &format!("/api/v1/agent-events/{id}?key={key}"),
+                Some(serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+
+    // Never told anything (no handshake yet): a move says nothing.
+    place(&t, None).await;
+    assert_eq!(heard(&t).await, "");
+    place(&t, Some(&a)).await;
+
+    // Told at the handshake: a thread of a. Nothing has changed since.
+    assert!(instructions(&state, &t)
+        .await
+        .contains(&format!("You are a thread of {a}")));
+    assert!(!instructions(&state, &b)
+        .await
+        .contains("You are a thread of"));
+    assert_eq!(heard(&t).await, "");
+
+    // Away and back: where it sits is what it knows.
+    place(&t, None).await;
+    place(&t, Some(&a)).await;
+    assert_eq!(heard(&t).await, "");
+
+    // Out, under b: one line for the two moves, naming only where it is now.
+    place(&t, None).await;
+    place(&t, Some(&b)).await;
+    let line = heard(&t).await;
+    assert!(
+        line.starts_with("[chimaera: where this conversation sits has changed."),
+        "{line}"
+    );
+    assert!(line.contains(&format!("now a thread of {b}")), "{line}");
+    assert!(!line.contains(&a), "{line}");
+    assert_eq!(heard(&t).await, "", "said once");
+    assert_eq!(hook(&t).await, "", "and not again with its next prompt");
+
+    // Out to a row of its own: with the user's next prompt.
+    place(&t, None).await;
+    let line = hook(&t).await;
+    assert!(
+        line.contains(&format!("no longer a thread of {b}")),
+        "{line}"
+    );
+    assert!(line.contains("stands on its own"), "{line}");
+    assert_eq!(hook(&t).await, "");
+    assert_eq!(heard(&t).await, "");
+
+    // An agent of its own, nested: it has a parent now.
+    place(&t, Some(&a)).await;
+    let line = heard(&t).await;
+    assert!(line.contains(&format!("now a thread of {a}")), "{line}");
+
+    // A thread its parent proposed was told its turns are reported. Away and
+    // back it sits where it knows, but the reports ended with the move.
+    let p = start_proposed(&state, &ws, &a, "Why did job 7 fail").await;
+    assert!(instructions(&state, &p)
+        .await
+        .contains("It proposed this task"));
+    assert_eq!(heard(&p).await, "");
+    place(&p, None).await;
+    place(&p, Some(&a)).await;
+    let line = heard(&p).await;
+    assert!(
+        line.contains(&format!("no longer reported to {a}")) && !line.contains("has changed"),
+        "{line}"
+    );
+    assert_eq!(heard(&p).await, "");
+
+    // Pulled out for good: one line says both.
+    let q = start_proposed(&state, &ws, &a, "Check the cutoff").await;
+    instructions(&state, &q).await;
+    place(&q, None).await;
+    let line = heard(&q).await;
+    assert!(line.contains("stands on its own"), "{line}");
+    assert!(
+        line.contains("no longer reports your finished turns"),
+        "{line}"
     );
 }

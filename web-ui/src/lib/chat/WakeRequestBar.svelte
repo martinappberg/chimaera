@@ -12,8 +12,9 @@
    * dismissed. The message is an agent's words: plain text, one line.
    *
    * A thread's report waiting for this agent (`isReport`) is the same bar
-   * without the attention tint: nothing is asked, the agent reads it at its
-   * next turn, and Wake reads everything waiting now.
+   * without the attention tint: nothing is asked, it stays in the agent's
+   * inbox (a Claude chat reads it with the next prompt), and Wake reads
+   * everything waiting now.
    */
   import SessionGlyph from "../shared/SessionGlyph.svelte";
   import WakeSplitButton from "../workspace/WakeSplitButton.svelte";
@@ -73,7 +74,7 @@
       <button
         class="opt quiet"
         disabled={busy !== null}
-        title={report ? "hide this — it reads the report at its next turn" : "keep it in the inbox — it reads it when it next works"}
+        title={report ? "hide this — the report stays in its inbox" : "keep it in the inbox — it reads it when it next works"}
         onclick={() => void answer(false)}>{busy === "leave" ? "Leaving…" : "Leave"}</button
       >
       <WakeSplitButton

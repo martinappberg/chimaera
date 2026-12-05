@@ -2714,6 +2714,9 @@ export class ChatStore {
       if (ev.standalone === true) b.standalone = true;
       return;
     }
+    // A started/closed marker for a card that is not loaded (an older page,
+    // or a trimmed transcript) carries no proposal: drawn, it is an empty card.
+    if (title === "") return;
     this.blocks.push(
       this.stamp({
         kind: "thread_suggestion",

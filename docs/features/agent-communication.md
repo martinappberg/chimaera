@@ -154,16 +154,20 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     the thread already messaged its parent itself. Terminal threads report nothing: their
     turns have no answer text to send.
   - **It starts no turn.** A parent mid-turn reads it at its next step, as any message (no
-    subagent is moved to the background for it). For an idle chat parent it waits: read with
-    the user's next prompt, or on Wake. Only under **Always** does it start the parent at
-    once. The group rule that lets an agent and its threads wake each other is for messages
+    subagent is moved to the background for it). For an idle chat parent it waits. A Claude
+    parent reads it with the user's next prompt (the hook carrier) or on Wake; a parent on
+    another agent has no such carrier, so there it is read on Wake or when the agent calls
+    `read_messages` (`suggest_thread`'s description says so). Only under **Always** does it
+    start the parent at once. The group rule that lets an agent and its threads wake each other is for messages
     an agent chose to send, not for this.
   - **Shown quietly.** The waiting report is a wake request whose `reason` is `"report"`:
     one per parent (a newer report updates it), no notification, no card in the dashboard's
     Open section, no attention colour on the glyph. An ask from another agent for the same
-    parent takes its place and is announced; a report never replaces an ask. A report left
-    unread when the parent's turn ends waits the same way.
-  - **The pace still applies.** A report counts as one of the thread's 10 messages a minute;
+    parent takes its place and is announced; a report never replaces an ask, and when that ask
+    is dismissed (Leave) a report still unread gets its mark back (`show_unread_report`). A
+    report left unread when the parent's turn ends waits the same way.
+  - **The pace still applies.** A report counts as one of the thread's 10 messages a minute
+    (the user's own **Send to parent** does not, and is never refused for it);
     a refused one is dropped (the parent still reads the thread's last turn in
     `workspace_agents`).
 

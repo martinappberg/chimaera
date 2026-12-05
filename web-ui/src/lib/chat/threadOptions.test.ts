@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../workspace/launcher";
 import {
   pickThreadAgent,
+  carryThreadModel,
   pickThreadModel,
   threadAgents,
   threadChoiceLine,
@@ -38,6 +39,15 @@ describe("thread options", () => {
     expect(pickThreadModel("gpt-5", codex)).toBe("gpt-5");
     expect(pickThreadModel("gpt-9", codex)).toBeNull();
     expect(pickThreadModel(null, codex)).toBeNull();
+  });
+
+  it("switching agent keeps the model only when the new agent lists it", () => {
+    const codex = agents[1];
+    expect(carryThreadModel("gpt-5", codex)).toBe("gpt-5");
+    expect(carryThreadModel("opus", codex)).toBeNull();
+    expect(carryThreadModel(null, codex)).toBeNull();
+    // A list that is empty or not loaded yet never carries the old agent's model.
+    expect(carryThreadModel("opus", { id: "grok", name: "GROK", models: [] })).toBeNull();
   });
 
   it("labels models in the agent's own words, and what none means", () => {

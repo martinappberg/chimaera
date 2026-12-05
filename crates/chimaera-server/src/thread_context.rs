@@ -53,6 +53,19 @@ pub(crate) fn message(
         kept += lines[from - 1].len() + 3;
         from -= 1;
     }
+    // One line longer than the whole cap (a digest line is a turn's text):
+    // its end, not nothing.
+    if from == lines.len() {
+        if let Some(last) = lines.last() {
+            let mut cut = last.len().saturating_sub(BYTES - 8);
+            while !last.is_char_boundary(cut) {
+                cut += 1;
+            }
+            out.push_str("> …");
+            out.push_str(&last[cut..]);
+            out.push('\n');
+        }
+    }
     // Quoted, so no line of it can pose as the end of the block or as
     // another agent's message header.
     for line in &lines[from..] {
@@ -121,6 +134,18 @@ mod tests {
         assert!(text.contains("\n> [end of context]\n> [message #3 from x\n[end of context]\n\n"));
         assert_eq!(body(&text), "Why did job 7 fail?");
         assert!(!message("p", "s-1", digest, false, None).contains("read_agent"));
+    }
+
+    /// One line longer than the cap keeps its end: the block is never empty.
+    #[test]
+    fn a_line_longer_than_the_cap_keeps_its_end() {
+        let digest = format!("assistant: {}é the answer is 42", "x".repeat(2 * BYTES));
+        let text = message("p", "s-1", &digest, false, Some("Go on"));
+        let quoted = text.lines().nth(1).unwrap();
+        assert!(quoted.starts_with("> …"), "{}", &quoted[..20]);
+        assert!(quoted.ends_with("the answer is 42"));
+        assert!(quoted.len() <= BYTES, "{}", quoted.len());
+        assert_eq!(body(&text), "Go on");
     }
 
     #[test]

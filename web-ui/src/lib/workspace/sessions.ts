@@ -889,17 +889,19 @@ export async function sendToParent(id: string, text: string): Promise<void> {
 }
 
 /** Place an agent's rail row: under the session `parent` (null: a row of its
- *  own), just above the session `before` among the workspace's agents (null:
+ *  own; absent: the parent it has, so the field is left out of the body),
+ *  just above the session `before` among the workspace's agents (null:
  *  after the last). The daemon numbers every row again (`rank`). */
 export async function moveSession(
   id: string,
-  move: { parent: string | null; before: string | null },
+  move: { parent?: string | null; before: string | null },
 ): Promise<void> {
+  const body = move.parent === undefined ? { before: move.before } : { parent: move.parent, before: move.before };
   await json<void>(
     await api(`/sessions/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ move }),
+      body: JSON.stringify({ move: body }),
     }),
   );
 }

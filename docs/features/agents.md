@@ -661,10 +661,15 @@ which the free plans still have. Once available, the host's account-specific cat
     of its own, and say that the user can move it and `workspace_agents` shows where it is now;
     `workspace_agents` marks threads for both sides
     ([agent-communication.md](agent-communication.md#the-tools)). The instructions are written
-    once, when the agent connects: a thread whose parent is not running at that moment (a restart
-    brought the thread back first, or the parent is reopened later) is not told there, and one
-    dragged under another agent or out of its group is not told again. `workspace_agents` reads
-    the live rows, so it always shows the relation as the rail does. Nesting is placement, not a
+    once, when the agent connects. **An agent whose place changes afterwards hears of it in one
+    line** (`comms::place_notice`): one dragged under another agent or out to a row of its own,
+    and a thread whose parent was not running when it connected and is reopened later. The line
+    comes with the next thing the agent reads from chimaera, never as a turn of its own: for
+    Claude the hook context of its next step or of the user's next prompt, for every agent the
+    answer of its next chimaera tool call. It compares where the conversation sits now with what
+    the agent was last told, so a row moved away and back says nothing and several moves say one
+    line; a thread its parent proposed also hears that its finished turns are no longer reported.
+    `workspace_agents` reads the live rows, so it always shows the relation as the rail does. Nesting is placement, not a
     boundary: every agent still sees and reaches every other one in the workspace, and
     `workspace_agents` lists the reader's own group first (its parent, its threads, its parent's
     other threads). A fork is the way to start with the history.
@@ -723,7 +728,14 @@ which the free plans still have. Once available, the host's account-specific cat
     thread. The web UI parses the same shape (`chat/threadContext.ts`); change the two together.
   - **A reopened thread goes back where it was.** `POST /sessions` with `resume` reads the
     conversation's Recents row (`lineage_of`) and restores its origin and parent. A `parent` in
-    the request wins over the remembered one.
+    the request wins over the remembered one. One level holds here too: when the remembered
+    parent has itself been nested under another agent meanwhile, the thread comes back beside
+    it, under that agent (`thread_lineage`).
+  - **A reorder never changes whose thread a row is.** The move request leaves `parent` out
+    for a row that is only reordered (`RailMove.parent` undefined, `agents::Place::Keep`), so a
+    thread drawn as a row of its own (its parent ended, or threads are switched off) keeps the
+    parent it nests under again. Only a drop under an agent, or a thread dragged out of a
+    running group, changes it.
   - **Recents keeps threads apart.** Ended threads do not count against the 20-row Recents cap
     (their own cap is 60 per workspace). `GET /recents` leaves `parent` on a row only while that
     parent is running or is itself a listed conversation; any other thread is listed as a
@@ -1034,6 +1046,7 @@ _Captured 2026-12-04 from the maintainer: his comments on [issue #465](https://g
 - **How a parent knows what its threads did (verbatim, 2026-12-04):** offered a one-line note left for the parent when a thread finishes, he answered "it could just check too. why not let them have like a shared state machine they can look into ? I thought we already had this. where they both know their rules and the state of what is going on", and agreed to adding the plan step and last conclusion to the agent list for an agent's own group: "ok fine with me".
 - **A thread reporting back (verbatim, 2026-12-04 and 05):** he first wanted every thread to report and wake its parent: "when a thread finishes a turn it should report back to its orchestrator ?", "this should not be interim but I do believe the main session should wake right ?". He then asked the issue's author on the PR, who answered "delegated (agent-proposed) threads only" with user-started threads "quiet by default", and "read on its next turn" with "a subtle badge on the parent showing it has a queued report from a thread (so I can trigger the parent when ready, or optionally opt into immediate wake for delegated tasks)", because reporting every turn "would burn unnecessary parent tokens and feed half-baked intermediate answers back to the parent". His decision: "I think that is the way to do it".
 - **When an agent should suggest a thread (verbatim, 2026-12-05):** asked whether suggestions could go "bananas here and will be miscalibrated and just suggested all the time", then, shown that agents never suggested one unasked: "yeah just try it, but it should really be where it is sufficiently different from the _current_ work in some sense ? … And if the task is huge", "I dont know if it is too risky", of a first wording: "imagine agent finished a full turn and now you want it to do something else, then it shouldnt just suggest to do that in a new thread ? if we can keep it lightweight", and of a card it drew for a quick literature check: "this should be a subagent first and foremost ? very small task". When a third wording drew an unasked card in a plain task (failed jobs the agent noticed), he asked for one more: "yeah something like this, because I think that was not necessarily bad", with the clause that a problem merely noticed is mentioned. That fourth wording ships (the measurements are under Key behaviors).
+- **A moved agent learns of it (verbatim, 2026-12-05):** he moved a thread out of its group in the rail and asked it where it sat; it had not noticed until it looked. He asked whether "this looks like it could be an issue or am I overthinking it", and then: "could be next turn but only if the move is current if that makes sense ? like just the last change from what it knew before (if you move it around a lot)".
 - **Grade — addition, provisional:** nothing here is a core bet and nothing is marked "do not change". The decisions above are how it is built today, open to change once it has been used.
 - **Scope added in the session, 2026-12-04, at his request (no reasons captured):** agent-suggested threads (the `suggest_thread` card, with the agent and model to start it on), a thread started from the chat composer, "Send to parent" on a thread's reply, drag to reorder, nest and pull out rail rows, ended threads nested in the full Recents list with "Archive all" on "N earlier", and the `agents.threads.enabled` switch. Later the same day, from his notes while trying it: thread rows nearly as tall as agent rows with agents a little apart ("to make the distinction"); no confirmation on a drag ("that just makes it too hard"), a brief wash where the row lands instead; killing an agent with threads "should DEF have a confirmation"; an agent and its threads wake each other without asking, "so things dont get stuck for no reason"; agents see the live hierarchy at each message instead of being restricted by it; a suggestion can be a thread ("an adjacent task that fits in under") or a session ("something more and bigger"); rows do not reorder themselves by activity; "I dont think you should be allowed to nest a main session with nested sessions".
 

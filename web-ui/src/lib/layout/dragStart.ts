@@ -108,7 +108,7 @@ export function createDragStart(host: DragStartHost): DragStart {
     }
     if (spot.kind === "rail") {
       // A line says where; only nesting needs words.
-      return spot.mark.startsWith("into:") && spot.parent !== null
+      return spot.mark.startsWith("into:") && typeof spot.parent === "string"
         ? `thread of ${host.tabLabel({ surface: "terminal", sessionId: spot.parent })}`
         : null;
     }

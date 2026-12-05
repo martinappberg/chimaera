@@ -445,22 +445,27 @@ pub(crate) async fn mcp(
             _ => (Vec::new(), Vec::new()),
         };
     let result = match method {
-        "initialize" => Ok(initialize_result(
-            &params,
-            &agent_id,
-            kind,
-            chat,
-            open_items,
-            chat && threads_enabled(&state),
-            comms_on,
-            mastermind,
-            mastermind_here,
-            &plugin_guidance,
-            comms_on
+        "initialize" => {
+            let thread_of = comms_on
                 .then(|| crate::comms::thread_of(&state, &agent_id))
-                .flatten()
-                .as_ref(),
-        )),
+                .flatten();
+            if comms_on {
+                crate::comms::told_place(&state, &agent_id, thread_of.as_ref(), chat);
+            }
+            Ok(initialize_result(
+                &params,
+                &agent_id,
+                kind,
+                chat,
+                open_items,
+                chat && threads_enabled(&state),
+                comms_on,
+                mastermind,
+                mastermind_here,
+                &plugin_guidance,
+                thread_of.as_ref(),
+            ))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tool_defs(
@@ -477,7 +482,19 @@ pub(crate) async fn mcp(
             )
         })),
         "tools/call" => {
-            tools_call(&state, &agent_id, comms_on, mastermind, &plugins, &params).await
+            let mut result =
+                tools_call(&state, &agent_id, comms_on, mastermind, &plugins, &params).await;
+            // An agent whose place in the rail changed hears of it with the
+            // next answer chimaera gives it (`comms::place_notice`): the one
+            // carrier every agent CLI has, and never a turn of its own.
+            if let (true, Ok(value)) = (comms_on, result.as_mut()) {
+                if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
+                    if let Some(line) = crate::comms::place_notice(&state, &agent_id) {
+                        content.push(json!({ "type": "text", "text": line }));
+                    }
+                }
+            }
+            result
         }
         other => Err((-32601, format!("method not found: {other}"))),
     };
@@ -1476,9 +1493,9 @@ fn suggest_thread_tool_def() -> Value {
             thread starts with NONE of your context, so `prompt` must stand on its own (the \
             task, the files, what to report back); it can read this conversation with \
             read_agent when it needs more. Once started it shows in workspace_agents as your \
-            thread, and read_agent shows its work. When a turn of it finishes, its answer comes \
-            back to you as a message (an automatic report: you read it at your next turn, so do \
-            not wait or poll for it). A thread is for an adjacent task that \
+            thread, and read_agent shows its work. When a turn of it finishes, its answer is \
+            sent to you as a message (an automatic report: do not wait or poll for it; \
+            read_messages shows it if it has not reached you). A thread is for an adjacent task that \
             belongs under this conversation. For bigger work that stands on its own, set `as` \
             to \"session\": the card then offers a new agent session beside this one, not \
             under it. The user can start it either way. Not for work you should simply do \

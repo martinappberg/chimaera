@@ -234,8 +234,8 @@ describe("railSpotAt", () => {
 
   it("a head's middle nests, its edges place a line", () => {
     expect(at("c", 3, 0.5)).toEqual({ parent: "b", before: null, mark: { kind: "into", id: "b" } });
-    expect(at("c", 3, 0.1)).toEqual({ parent: null, before: "b", mark: { kind: "top", id: "b" } });
-    expect(at("a", 3, 0.9)).toEqual({ parent: null, before: "c", mark: { kind: "bottom", id: "b" } });
+    expect(at("c", 3, 0.1)).toEqual({ before: "b", mark: { kind: "top", id: "b" } });
+    expect(at("a", 3, 0.9)).toEqual({ before: "c", mark: { kind: "bottom", id: "b" } });
   });
 
   it("under an open head the line is its first thread", () => {
@@ -249,7 +249,7 @@ describe("railSpotAt", () => {
   });
 
   it("never lands a row above itself, on itself or under its own threads", () => {
-    expect(at("b", 3, 0.1)).toEqual({ parent: null, before: "c", mark: { kind: "top", id: "b" } });
+    expect(at("b", 3, 0.1)).toEqual({ before: "c", mark: { kind: "top", id: "b" } });
     expect(at("b", 3, 0.5)).toBeNull();
     expect(at("a", 1, 0.2)).toBeNull();
     expect(at("a", 0, 0.9)).toBeNull();
@@ -257,27 +257,57 @@ describe("railSpotAt", () => {
 
   it("an agent carrying threads only lands above or below a whole group", () => {
     // Over another agent's middle: a line, never "into".
-    expect(at("a", 3, 0.6)).toEqual({ parent: null, before: "c", mark: { kind: "bottom", id: "b" } });
-    expect(at("a", 3, 0.3)).toEqual({ parent: null, before: "b", mark: { kind: "top", id: "b" } });
+    expect(at("a", 3, 0.6)).toEqual({ before: "c", mark: { kind: "bottom", id: "b" } });
+    expect(at("a", 3, 0.3)).toEqual({ before: "b", mark: { kind: "top", id: "b" } });
     // b carries a thread too: dragged over a's group it goes below all of it.
     const both = [...rows, agent("b1", { parent: "b" })];
     const spot = (n: number, part: number) =>
       railSpotAt(groupAgents(both, []), open, boxes, "b", 120, 100 + n * 31 + part * 30);
-    expect(spot(0, 0.7)).toEqual({ parent: null, before: "c", mark: { kind: "out", id: "a2" } });
-    expect(spot(0, 0.2)).toEqual({ parent: null, before: "a", mark: { kind: "top", id: "a" } });
+    expect(spot(0, 0.7)).toEqual({ before: "c", mark: { kind: "out", id: "a2" } });
+    expect(spot(0, 0.2)).toEqual({ before: "a", mark: { kind: "top", id: "a" } });
     const c = (n: number, part: number) =>
       railSpotAt(groupAgents([...rows, agent("c1", { parent: "c" })], []), open, boxes, "c", 120, 100 + n * 31 + part * 30);
-    expect(c(1, 0.5)).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
-    expect(c(0, 0.6)).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
+    expect(c(1, 0.5)).toEqual({ before: "b", mark: { kind: "out", id: "a2" } });
+    expect(c(0, 0.6)).toEqual({ before: "b", mark: { kind: "out", id: "a2" } });
   });
 
   it("a folded head takes a drop below it as a row of its own, and nothing counts off the list", () => {
     expect(railSpotAt(groups, () => true, boxes, "c", 120, 100 + 0.9 * 30)).toEqual({
-      parent: null,
       before: "b",
       mark: { kind: "bottom", id: "a" },
     });
     expect(railSpotAt(groups, open, boxes, "c", 120, 40)).toBeNull();
     expect(railSpotAt(groups, open, [], "c", 120, 110)).toBeNull();
+  });
+
+  it("a row drawn as a head sends no parent when it only reorders", () => {
+    // Threads switched off: the rail is flat, and moving a thread keeps its link.
+    const flat = groupAgents(rows, [], false);
+    const flatBoxes = rows.map((r, n) => box(r.id, n));
+    const spot = railSpotAt(flat, open, flatBoxes, "a1", 120, 100 + 4 * 31 + 0.9 * 30, false);
+    expect(spot).toEqual({ before: null, mark: { kind: "bottom", id: "c" } });
+    const moved = moveInRail(rows, "a1", { before: spot?.before ?? null }) ?? [];
+    expect(moved.find((s) => s.id === "a1")?.parent).toBe("a");
+    expect(ids(railOrder(moved))).toEqual(["a", "a2", "b", "c", "a1"]);
+  });
+
+  it("an orphan thread drawn as a head keeps its parent on a reorder", () => {
+    // t's parent "gone" is not running: t is drawn as a head of its own.
+    const orphans = [agent("t", { parent: "gone" }), agent("b"), agent("c")];
+    const drawn = groupAgents(orphans, []);
+    expect(drawn.map((g) => g.head.id)).toEqual(["t", "b", "c"]);
+    const spot = railSpotAt(drawn, open, [box("t", 0), box("b", 1), box("c", 2)], "t", 120, 100 + 2 * 31 + 0.1 * 30);
+    expect(spot).toEqual({ before: "c", mark: { kind: "top", id: "c" } });
+    const moved = moveInRail(orphans, "t", { before: "c" }) ?? [];
+    expect(moved.find((s) => s.id === "t")?.parent).toBe("gone");
+    expect(ids(railOrder(moved))).toEqual(["b", "t", "c"]);
+  });
+
+  it("a thread dragged out of a running group still sends null", () => {
+    const spot = at("a1", 2, 0.8, 10);
+    expect(spot).toEqual({ parent: null, before: "b", mark: { kind: "out", id: "a2" } });
+    expect(spot !== null && "parent" in spot).toBe(true);
+    const moved = moveInRail(rows, "a1", { parent: null, before: "b" }) ?? [];
+    expect(moved.find((s) => s.id === "a1")?.parent).toBeNull();
   });
 });

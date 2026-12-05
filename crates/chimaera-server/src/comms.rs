@@ -256,6 +256,23 @@ struct CommsState {
     /// Per workspace: the newest message seq seen — a reader whose floor is
     /// past it has nothing to read, without scanning the Timeline.
     last_message: HashMap<String, u64>,
+    /// Per session: where its agent was last told it sits ([`told_place`],
+    /// [`place_notice`]). Hot: an agent process that starts again is told
+    /// afresh at its MCP `initialize`.
+    told: HashMap<String, Told>,
+}
+
+/// What an agent last heard about its place: the conversation it is a thread
+/// of (`Lineage::parent`, an origin id; `None` = told of none) and whether it
+/// was told its finished turns are reported there for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Told {
+    parent: Option<String>,
+    /// The session carrying that conversation when it was told: a parent
+    /// closed and reopened is the same conversation under a new id.
+    sid: Option<String>,
+    reports: bool,
+    chat: bool,
 }
 
 /// Agent communication's daemon-wide half (on `AppState.comms`).
@@ -292,6 +309,7 @@ impl Comms {
     pub(crate) fn forget_session(&self, sid: &str) {
         let mut st = crate::lock(&self.inner);
         st.posts.remove(sid);
+        st.told.remove(sid);
         st.in_flight.retain(|_, f| f.reader != sid);
         st.awaiting.retain(|(_, reader), _| reader != sid);
         let mut touched = Vec::new();
@@ -1630,8 +1648,12 @@ async fn post_message(state: &Arc<AppState>, from_sid: &str, args: &Value, sent:
             (Some(root), asked_by_addressee)
         }
     };
-    if let Err(e) = take_post_slot(state, from_sid) {
-        return error(e);
+    // The pace is for what an agent sends; the user's own "Send to parent"
+    // is not held back by how much its thread has said this minute.
+    if sent != Sent::ByUser {
+        if let Err(e) = take_post_slot(state, from_sid) {
+            return error(e);
+        }
     }
     let policy = wake_policy(state);
     let mastermind_auto = crate::lock(&state.workspaces)
@@ -2690,11 +2712,12 @@ pub(crate) fn thread_of(state: &AppState, sid: &str) -> Option<ThreadOf> {
 }
 
 /// What a thread is told about where it came from, after the paragraph
-/// above. Said once, at its MCP `initialize`: a thread whose parent is not
-/// running then (a restart brought the thread back first; the parent was
-/// reopened later) is not told, and one the user drags elsewhere in the rail
-/// is not told again. `workspace_agents` is computed from the live rows, so
-/// the text points there for where it sits now. It starts with none of its
+/// above. Said at its MCP `initialize`. A thread whose parent is not running
+/// then (a restart brought the thread back first; the parent was reopened
+/// later) and one the user drags elsewhere in the rail hear of it in one line
+/// when they next read something from chimaera ([`place_notice`]).
+/// `workspace_agents` is computed from the live rows, so the text points
+/// there for where it sits now. It starts with none of its
 /// parent's conversation (the maintainer's call, 2026-12-04: no summary is
 /// copied in, so starting a thread costs the parent nothing); `read_agent`
 /// is how it looks when it needs to.
@@ -2717,6 +2740,123 @@ pub(crate) fn thread_instructions(parent: &ThreadOf, chat: bool) -> String {
             ""
         },
     )
+}
+
+/// The agent of `sid` has just been told where it sits (its MCP
+/// `initialize`: [`thread_instructions`] when `parent` is some, nothing
+/// otherwise). [`place_notice`] compares against this.
+pub(crate) fn told_place(state: &AppState, sid: &str, parent: Option<&ThreadOf>, chat: bool) {
+    let origin = parent.and_then(|_| {
+        crate::lock(&state.agents)
+            .get(sid)
+            .and_then(|record| record.lineage.parent.clone())
+    });
+    let told = Told {
+        parent: origin,
+        sid: parent.map(|p| p.sid.clone()),
+        reports: chat && parent.is_some_and(|p| p.proposed),
+        chat,
+    };
+    crate::lock(&state.comms.inner)
+        .told
+        .insert(sid.to_string(), told);
+}
+
+/// One line for an agent whose place is not the one it was last told of: the
+/// user dragged it under another agent or out to a row of its own, or its
+/// parent came back after it started. Asked for when the agent next reads
+/// something from chimaera (a claude hook's context, a chimaera tool's
+/// answer), so it never starts a turn, and it compares only the place now
+/// with the place last told: a row moved away and back says nothing, and
+/// five moves say one line (the maintainer's call, 2026-12-05). `None` when
+/// nothing differs, for an agent that was never told anything (no chimaera
+/// MCP handshake in this process), and while the new parent is not running
+/// (it is told once that one is).
+pub(crate) fn place_notice(state: &AppState, sid: &str) -> Option<String> {
+    let told = crate::lock(&state.comms.inner).told.get(sid).cloned()?;
+    let (parent, proposed) = {
+        let agents = crate::lock(&state.agents);
+        let lineage = &agents.get(sid)?.lineage;
+        (lineage.parent.clone(), lineage.proposed)
+    };
+    let now = thread_of(state, sid);
+    let reports = told.chat && proposed && now.is_some();
+    let named = |t: &ThreadOf| format!("{} (\"{}\")", t.sid, safe_name(&t.name));
+    let line = if parent == told.parent {
+        // The same place. Only what happens to its finished turns can have
+        // changed (a move away and back ends the reports: `move_session`).
+        let now = now.as_ref()?;
+        let stopped = told.reports && !reports;
+        let reopened = told.sid.as_ref().is_some_and(|sid| *sid != now.sid);
+        match (reopened, stopped) {
+            (false, false) => return None,
+            (false, true) => format!(
+                "[chimaera: your finished turns are no longer reported to {} for you: message \
+                 it when it should hear a result.]",
+                named(now)
+            ),
+            // The same conversation under a new session id: the one it was
+            // told would no longer reach it.
+            (true, stopped) => format!(
+                "[chimaera: the conversation you are a thread of was reopened. It is {} now: \
+                 use that id for it.{}]",
+                named(now),
+                if stopped {
+                    " chimaera no longer reports your finished turns to it for you."
+                } else {
+                    ""
+                },
+            ),
+        }
+    } else {
+        let stopped = if told.reports && !reports {
+            " chimaera no longer reports your finished turns for you: message whoever should \
+             hear a result."
+        } else {
+            ""
+        };
+        match (&parent, &now) {
+            // Its new parent is not running (or threads are off): nothing
+            // true to say yet.
+            (Some(_), None) => return None,
+            (Some(_), Some(p)) => format!(
+                "[chimaera: where this conversation sits has changed. It is now a thread of {}: \
+                 you have none of its context, and read_agent shows it when you need some.{}{}]",
+                named(p),
+                if reports {
+                    " When a turn of yours finishes, chimaera reports your answer to it for you."
+                } else {
+                    ""
+                },
+                stopped,
+            ),
+            (None, _) => {
+                let was = told.parent.as_ref().and_then(|origin| {
+                    let ws = crate::lock(&state.session_workspaces).get(sid).cloned()?;
+                    let old = crate::agents::running_origins(state, &ws).remove(origin)?;
+                    let name = crate::session_view::display_name_now(state, &old)
+                        .unwrap_or_else(|| old.clone());
+                    Some(format!(" of {} (\"{}\")", old, safe_name(&name)))
+                });
+                format!(
+                    "[chimaera: where this conversation sits has changed. It is no longer a \
+                     thread{}: it stands on its own.{}]",
+                    was.unwrap_or_default(),
+                    stopped,
+                )
+            }
+        }
+    };
+    let mut st = crate::lock(&state.comms.inner);
+    let entry = st.told.get_mut(sid)?;
+    // Another reader of the same change got there first.
+    if *entry != told {
+        return None;
+    }
+    entry.parent = parent;
+    entry.sid = now.map(|p| p.sid);
+    entry.reports = reports;
+    Some(line)
 }
 
 /// Bytes of a plan step and of a last-turn sentence in `workspace_agents`
@@ -3082,6 +3222,12 @@ pub(crate) async fn post_wake(
     };
     state.changes.notify_waiters();
     if !body.wake {
+        // The ask stood where a thread's report would have: one that is
+        // still unread gets its quiet mark back.
+        if req.reason != REASON_REPORT {
+            let state = state.clone();
+            tokio::spawn(async move { show_unread_report(&state, &req.to_sid).await });
+        }
         return Json(json!({ "woke": false })).into_response();
     }
     if !enabled(&state) {
@@ -3115,6 +3261,27 @@ pub(crate) async fn post_wake(
         }
         Ok(Err(err)) => fail(StatusCode::CONFLICT, err),
         Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "the wake didn't finish"),
+    }
+}
+
+/// Show the newest unread report of a thread on its idle parent `sid` again
+/// (`show_waiting`), when one is left with no mark: the ask that stood in
+/// its place was dismissed.
+async fn show_unread_report(state: &Arc<AppState>, sid: &str) {
+    let Some(target) = reader(state, sid).filter(|r| r.chat && r.alive && !r.busy) else {
+        return;
+    };
+    if !enabled(state) || lets_go(wake_policy(state)) {
+        return;
+    }
+    let unread = unread_now(state, &target).await;
+    let report = unread
+        .iter()
+        .rev()
+        .find(|e| e.note.as_ref().is_some_and(|n| n.report));
+    if let Some((report, note)) = report.and_then(|e| Some((e, e.note.as_ref()?))) {
+        let from = reader_or_ghost(state, &note.from_sid, &target.ws, note);
+        show_waiting(state, &from, &target, report, None);
     }
 }
 

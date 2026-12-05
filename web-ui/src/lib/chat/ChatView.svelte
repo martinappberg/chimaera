@@ -169,6 +169,7 @@
   import { activeTheme, getSetting, setSetting, threadsEnabled } from "../settings/store.svelte";
   import { hostCanDictate, voiceProblem } from "./voice.svelte";
   import { keyHint } from "../shared/keybindings";
+  import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
     session: Session;
@@ -1661,13 +1662,24 @@
     }
   }
 
+  /** Suggestions already answered "Do it here": the card loses the button
+   *  once the message is out, so a failed close can't send it twice. */
+  const doneHere = new SvelteSet<string>();
   /** A suggested thread done in this conversation instead: a plain message
-   *  naming it, then the suggestion is closed. */
-  async function doSuggestionHere(id: string, title: string): Promise<void> {
-    if (!onSubmit(`Do it here: ${title}`, [])) {
+   *  naming it (by its prompt's first line when it has no title), then the
+   *  suggestion is closed. */
+  async function doSuggestionHere(id: string, title: string, prompt: string): Promise<void> {
+    if (doneHere.has(id)) return;
+    let what = title.trim();
+    if (what === "") {
+      const line = prompt.trim().split("\n", 1)[0]?.trim() ?? "";
+      what = line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line;
+    }
+    if (!onSubmit(what === "" ? "Do it here." : `Do it here: ${what}`, [])) {
       store.notice("message not sent — reconnecting", "error");
       throw new Error("not sent");
     }
+    doneHere.add(id);
     await closeSuggestion(id, "here");
   }
   async function closeSuggestion(id: string, state: "dismissed" | "here"): Promise<void> {
@@ -3696,7 +3708,9 @@
             sourceIndex={item.index}
             chatAgent={agentKind}
             onStart={threadActions ? onStartThread : undefined}
-            onHere={threadActions ? () => doSuggestionHere(suggestion.id, suggestion.title) : undefined}
+            onHere={threadActions && !doneHere.has(suggestion.id)
+              ? () => doSuggestionHere(suggestion.id, suggestion.title, suggestion.prompt)
+              : undefined}
             onDismiss={threadActions ? () => closeSuggestion(suggestion.id, "dismissed") : undefined}
             {onOpenThread}
           />

@@ -13,6 +13,7 @@
     originOf,
     railSpotAt,
     type AgentGroup,
+    type RailMove,
   } from "./lib/workspace/threads";
   import { ThreadFolds } from "./lib/workspace/threads.svelte";
   import { KeptWorktreeNotice } from "./lib/workspace/worktreeNotice.svelte";
@@ -4042,8 +4043,15 @@
   /** What the rail lights for the drag over it (a rail spot's `mark`). */
   const railMark = $derived(dropSpot?.kind === "rail" ? dropSpot.mark : null);
   /** The row a drag just nested or pulled out: it lights for a moment where
-   *  it landed, so the eye finds it. Cleared by the row's own animation end. */
+   *  it landed, so the eye finds it. Cleared by the row's own animation end,
+   *  or by the timer below when the row is not drawn (it landed in a folded
+   *  group) and so never animates. */
   let railLanded = $state<string | null>(null);
+  $effect(() => {
+    if (railLanded === null) return;
+    const timer = setTimeout(() => (railLanded = null), 1200);
+    return () => clearTimeout(timer);
+  });
 
   /** The rail's agent list (`nav.sessions`), for a drag's hit test. */
   let railNav: HTMLElement | undefined = $state();
@@ -4072,7 +4080,7 @@
     if (spot === null) return null;
     return {
       kind: "rail",
-      parent: spot.parent,
+      ...(spot.parent !== undefined ? { parent: spot.parent } : {}),
       before: spot.before,
       mark: `${spot.mark.kind}:${spot.mark.id}`,
     };
@@ -4082,14 +4090,15 @@
    *  (`moveInRail` is the daemon's own rule); the daemon's next session list
    *  is what stays, so a refused move puts the row back. */
   function railDrop(sessionId: string, spot: Extract<DropSpot, { kind: "rail" }>): void {
-    const move = { parent: spot.parent, before: spot.before };
+    // No `parent` keeps the row's own (a reorder): see `threads.ts` `RailMove`.
+    const move: RailMove = { ...(spot.parent !== undefined ? { parent: spot.parent } : {}), before: spot.before };
     const moved = moveInRail(agentSessions, sessionId, move);
     if (moved === null) return;
     const byId = new Map(moved.map((s) => [s.id, s]));
     const was = sessions.find((s) => s.id === sessionId)?.parent ?? null;
     sessions = sessions.map((s) => byId.get(s.id) ?? s);
     if ((byId.get(sessionId)?.parent ?? null) !== was) railLanded = sessionId;
-    if (spot.parent !== null) {
+    if (typeof spot.parent === "string") {
       const head = agentGroups.find((g) => g.head.id === sessionId || g.threads.some((t) => t.id === sessionId));
       if (head !== undefined) threadFolds.unfold(originOf(head.head));
     }
@@ -4441,7 +4450,15 @@
     },
     startThreadFrom(sessionId, first) {
       const parent = sessions.find((s) => s.id === sessionId);
-      if (parent === undefined || parent.kind !== "agent" || !parent.alive || !threadsOn) return;
+      // The card's Start only re-enables after a while: say why nothing opened.
+      if (!threadsOn) {
+        showFlash("Threads are switched off in Settings, so the thread can't start.");
+        return;
+      }
+      if (parent === undefined || parent.kind !== "agent" || !parent.alive) {
+        showFlash("That agent is no longer running, so the thread can't start under it.");
+        return;
+      }
       const { agent, own, ...rest } = first;
       if (own === true) {
         // The user starts a suggestion as a session of its own: an agent
@@ -6922,6 +6939,12 @@
   @keyframes rail-landed {
     from {
       background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    }
+  }
+  /* No wash under reduced motion; the timer still clears the mark. */
+  @media (prefers-reduced-motion: reduce) {
+    .row.landed {
+      animation: none;
     }
   }
 
