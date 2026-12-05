@@ -172,9 +172,11 @@ app-build` (never the root `cargo`).
 
 - **What & when.** Home is workspace-first: **Open folder** registers an existing folder;
   recent workspaces on this machine show their path, live-session or approval state, and last-opened
-  time. Live workspaces come first; resting ones follow under **Recent**, the first five shown and
-  the rest behind an **N more** row (a filter shows every match). Remote machines are grouped
-  separately: connected ones first, the rest under **Not connected**, each a one-line row.
+  time. Live workspaces come first; resting ones follow under **Recent**, the first three shown (five when
+  nothing is live) and the rest behind an **N more** row that toggles to **Show less** (a filter
+  shows every match); resting names read in a regular weight, live ones semibold. Remote machines are
+  grouped separately: connected ones first, the rest under **Not connected**, each a one-line row.
+  On a wide local Home the two lists sit side by side; a narrow window stacks them.
 - **How it's used.** A workspace row opens in the launcher. A workspace with live sessions shows
   **End sessions** beside the row on hover, and the same entry in its "…" menu (the keyboard
   route), which also offers a new window or removing the registration (the folder stays untouched). Cmd/Ctrl-click

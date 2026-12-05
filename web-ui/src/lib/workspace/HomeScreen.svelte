@@ -1,6 +1,6 @@
 <script lang="ts">
   import RemoteSettingsDialog from "./RemoteSettingsDialog.svelte";
-  import { onMount, tick } from "svelte";
+  import { onMount } from "svelte";
   import TelemetryNotice from "./TelemetryNotice.svelte";
   import HomeNavigation, { type VersionStamp } from "./HomeNavigation.svelte";
   import HomeActions from "./HomeActions.svelte";
@@ -146,24 +146,16 @@
   /** Live work first; the resting rest under "Recent". */
   const wsGroups = $derived(splitWorkspaces(shownWorkspaces, liveByWs));
   /** Idle rows shown before the "N more" fold, so the remote machines
-   *  below stay in reach. A filter shows every match. */
-  const IDLE_FOLD = 5;
-  /** The fold, once opened, stays open for the page's life. */
+   *  below stay in reach: only a few under live work, a handful when the
+   *  list is all there is. A filter shows every match. */
+  const idleFold = $derived(wsGroups.active.length > 0 ? 3 : 5);
+  /** The fold toggles ("N more" / "Show less") and resets with the page. */
   let idleExpanded = $state(false);
+  const idleFolds = $derived(query === "" && wsGroups.idle.length > idleFold);
   const shownIdle = $derived(
-    query !== "" || idleExpanded ? wsGroups.idle : wsGroups.idle.slice(0, IDLE_FOLD),
+    idleFolds && !idleExpanded ? wsGroups.idle.slice(0, idleFold) : wsGroups.idle,
   );
-  let wsRows = $state<HTMLElement | null>(null);
 
-  /** Open the fold and hand focus to the first row it revealed: the
-   *  "N more" button that held it is gone. */
-  async function expandIdle(): Promise<void> {
-    const first = wsGroups.idle[IDLE_FOLD];
-    idleExpanded = true;
-    await tick();
-    if (first === undefined) return;
-    wsRows?.querySelector<HTMLElement>(`[data-ws="${CSS.escape(first.id)}"] button.row`)?.focus();
-  }
 
   /** Confirm target for workspace removal (one at a time, Escape cancels). */
   let confirmRemoveId = $state<string | null>(null);
@@ -1065,7 +1057,7 @@
     {/if}
     </div>
   {:else}
-  <div class="inner">
+  <div class="inner" class:wide={ownAlias === null}>
     <header class="masthead">
       <div class="masthead-leading">
         {#if showBackToHome}
@@ -1126,6 +1118,7 @@
       <ComputeBanner self={$computeStatus.self} receivedAt={$computeStatus.received_at_ms} />
     {/if}
 
+    <div class="lists">
     <section class="workspaces" aria-label="Workspaces on this machine">
       <div class="sec-head">
         <h2 class="sec-title">{ownAlias === null ? (native && isMac ? "This Mac" : "This computer") : "On this machine"}</h2>
@@ -1166,7 +1159,7 @@
           <button class="cta" onclick={onOpenFolder}>Open folder</button>
         </div>
       {:else}
-        <div class="rows" bind:this={wsRows}>
+        <div class="rows">
           {#if shownWorkspaces.length === 0}
             <p class="no-match">No workspace matches “{filter.trim()}”.</p>
           {/if}
@@ -1175,10 +1168,10 @@
             <div class="group-label" role="presentation"><span>Recent</span></div>
           {/if}
           {#each shownIdle as w (w.id)}{@render workspaceRow(w)}{/each}
-          {#if shownIdle.length < wsGroups.idle.length}
+          {#if idleFolds}
             <div class="rowwrap" role="presentation">
-              <button class="row browse more" aria-expanded="false" onclick={() => void expandIdle()}>
-                <span class="name">{wsGroups.idle.length - shownIdle.length} more</span>
+              <button class="row browse more" aria-expanded={idleExpanded} onclick={() => (idleExpanded = !idleExpanded)}>
+                <span class="name">{idleExpanded ? "Show less" : `${wsGroups.idle.length - idleFold} more`}</span>
               </button>
             </div>
           {/if}
@@ -1258,6 +1251,7 @@
         {/if}
       </section>
     {/if}
+    </div>
   </div>
   {/if}
 
@@ -1279,6 +1273,16 @@
   .cluster-surface { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
   .inner { flex: 1; min-width: 0; overflow-y: auto; padding: 56px clamp(24px, 4vw, 64px) 24px; display: flex; flex-direction: column; gap: 36px; }
   .inner > :global(*) { width: 100%; max-width: 860px; margin-left: auto; margin-right: auto; box-sizing: border-box; }
+  .lists { display: flex; flex-direction: column; gap: 36px; }
+  /* Local Home on a wide window: this machine and the remote ones side by
+     side, so neither waits below the fold. Keyed to the column's own width. */
+  .inner.wide { container-type: inline-size; }
+  @container (min-width: 940px) {
+    .inner.wide > :global(*) { max-width: 1180px; }
+    .inner.wide .lists { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; align-items: start; }
+    /* The filter makes one heading taller; both lists start on one line. */
+    .inner.wide .lists .sec-head { min-height: 44px; }
+  }
   .masthead { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 8px; }
   .masthead-leading { display: flex; flex-direction: column; align-items: flex-start; gap: 18px; min-width: 0; }
   .welcome p { margin: 8px 0 0; color: var(--muted); font-size: var(--text-md); }
@@ -1888,7 +1892,9 @@
   .workspace-row .row, .host-row .row { padding: 9px 12px; gap: 14px; }
   .workspace-row:hover, .host-row:hover { background: color-mix(in srgb, var(--row-hover) 45%, transparent); }
   .workspace-label { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .workspace-label .name { max-width: none; font-family: inherit; font-weight: 550; font-size: var(--text-md); }
+  /* Weight follows state: resting rows read regular, live work carries the emphasis. */
+  .workspace-label .name { max-width: none; font-family: inherit; font-weight: 450; font-size: var(--text-md); }
+  .workspace-row.live .name, .workspace-row.attn .name, .host-row.connected .name { font-weight: 550; }
   .workspace-label .path { flex: none; font-size: var(--text-xs); }
   /* One quiet line ("1 live session · 2m ago"), vertically centred with the
      row's "…" trigger. On hover the live count turns into the End sessions
@@ -1945,7 +1951,7 @@
   .host-card { border: 1px solid var(--edge); border-radius: 10px; padding: 5px; }
   .remotes .rows { gap: 10px; }
   /* A host row is one line, the same height as a workspace row. */
-  .host-row .name { max-width: 40%; font-family: inherit; font-weight: 550; font-size: var(--text-md); }
+  .host-row .name { max-width: 40%; font-family: inherit; font-weight: 450; font-size: var(--text-md); }
   .host-row .phase.quiet { flex: 1; }
   .host-open { flex: none; font-size: var(--text-sm); color: var(--muted); white-space: nowrap; }
   .host-open span { margin-left: 4px; }
