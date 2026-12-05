@@ -436,7 +436,7 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> std::path::PathBuf {
-        let d = chimaera_core::test_support::temp_path(&format!("chimaera-wsl-beta-{name}"));
+        let d = chimaera_core::test_support::temp_path(format!("chimaera-wsl-beta-{name}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
