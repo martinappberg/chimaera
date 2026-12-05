@@ -1613,6 +1613,10 @@ pub fn run() {
                         }
                         close_all_within(closes, QUIT_TUNNEL_DEADLINE).await;
                     });
+                    // The relay connections last: the closes above may ride
+                    // them. Each is one ssh of ours and, on the host, one
+                    // `chimaera relay` that must not outlive this app.
+                    chimaera_remote::transport::disconnect_all();
                 }
             }
             _ => {}
