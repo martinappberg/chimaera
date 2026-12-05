@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { extractFileRefs, FILE_REF_MAX_BYTES, findFileRef, parseFileRef, type FileRef } from "./fileRef";
+import {
+  extractFileRefs,
+  FILE_REF_MAX_BYTES,
+  findFileRef,
+  parseFileRef,
+  quotedMentionBody,
+  quotedMentions,
+  straightenQuotedMentions,
+  type FileRef,
+} from "./fileRef";
 import fixture from "./fileRefs.fixture.json";
 
 interface Expected {
@@ -91,6 +100,99 @@ describe("quoted mentions", () => {
       ["src/a.ts", "src/a.ts"],
       ["src/b.ts:4", "src/b.ts"],
     ]);
+  });
+});
+
+describe("quoted mentions smart quotes rewrote", () => {
+  // macOS smart quotes in the native app's web view curl the closing quote
+  // of a dropped mention once the user types on past it.
+  const shot = "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59.png";
+  const spans = (t: string) => extractFileRefs(t).map((f) => [t.slice(f.start, f.end), f.ref.path]);
+
+  it("reads a curled closing quote as the mention's end", () => {
+    const t = `@"${shot}” also an image`;
+    expect(spans(t)).toEqual([[`@"${shot}”`, shot]]);
+  });
+  it("reads curled opening quotes too, either way round", () => {
+    expect(spans(`see @“${shot}” now`)).toEqual([[`@“${shot}”`, shot]]);
+    expect(spans(`see @”${shot}” now`)).toEqual([[`@”${shot}”`, shot]]);
+  });
+  it("keeps a typographic pair inside a name, closed by either quote", () => {
+    const name = "my “best” plot.png";
+    expect(spans(`@"${name}" and more`)).toEqual([[`@"${name}"`, name]]);
+    expect(spans(`@"${name}” and more`)).toEqual([[`@"${name}”`, name]]);
+  });
+  it("is not swallowed by straight quotes later in the sentence", () => {
+    const t = `@"${shot}” said "hi" there`;
+    expect(spans(t)).toEqual([[`@"${shot}”`, shot]]);
+  });
+  it("reads two in a row, the first straight and the second curled", () => {
+    const a = "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.52.png";
+    const t = `@"${a}" @"${shot}” also`;
+    expect(spans(t).map((s) => s[1])).toEqual([a, shot]);
+  });
+  it("handles names with parentheses, unicode and a narrow no-break space", () => {
+    for (const name of [
+      "/Users/me/Desktop/Screenshot 2026-12-04 at 10.49.59\u202fPM.png",
+      "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59 (2).png",
+      "/Users/me/Desktop/Skärmavbild 2026-12-04 kl. 22.49.59.png",
+    ]) {
+      expect(spans(`@"${name}” x`)).toEqual([[`@"${name}”`, name]]);
+    }
+  });
+  it("keeps a typographic quote that is part of the name", () => {
+    // Swedish quotes ”like this”: the mention was written whole, so its own
+    // straight quote closes it.
+    for (const name of ["/Users/me/Offert ”Lund”.pdf", "/a/it’s ”x.png", "/Users/me/Offert ”Lund” final.pdf"]) {
+      expect(spans(`@"${name}" thanks`)).toEqual([[`@"${name}"`, name]]);
+      expect(straightenQuotedMentions(`@"${name}" thanks`)).toBe(`@"${name}" thanks`);
+    }
+  });
+  it("closes a curled mention before sentence punctuation, and a folder before later quotes", () => {
+    expect(spans(`see @"${shot}”, then`)).toEqual([[`@"${shot}”`, shot]]);
+    expect(spans(`(see @"${shot}”).`)).toEqual([[`@"${shot}”`, shot]]);
+    expect(spans(`@"/a/My Folder” and "this" too`)).toEqual([[`@"/a/My Folder”`, "/a/My Folder"]]);
+    expect(spans(`@"/a/My Folder” and @"/b/c d.txt"`).map((s) => s[1])).toEqual(["/a/My Folder", "/b/c d.txt"]);
+  });
+  it("stays quick on a long line of mentions that never close", () => {
+    for (const unit of ["@“x ", '@"x ', "@“x “y ”"]) {
+      const long = unit.repeat(60_000);
+      const started = performance.now();
+      quotedMentions(long);
+      // Linear in practice: a scan to the end of the line per opener took seconds.
+      expect(performance.now() - started).toBeLessThan(1500);
+    }
+  });
+  it("still needs a lead and a closing quote on the same line", () => {
+    expect(spans(`x@"${shot}”`).map((s) => s[1])).not.toContain(shot);
+    expect(spans(`@"${shot}\nmore”`).map((s) => s[1])).not.toContain(shot);
+  });
+  it("gives the body of a whole quoted mention, straight or curled", () => {
+    expect(quotedMentionBody('@"a b.png"')).toBe("a b.png");
+    expect(quotedMentionBody("@\"a b.png”")).toBe("a b.png");
+    expect(quotedMentionBody("@“a b.png”")).toBe("a b.png");
+    expect(quotedMentionBody("@a.png")).toBeNull();
+    expect(quotedMentionBody('@"a b.png" x')).toBeNull();
+  });
+});
+
+describe("straightenQuotedMentions", () => {
+  const shot = "/Users/me/Desktop/Screenshot 2026-12-04 at 22.49.59.png";
+  it("puts claude's straight quotes back on a curled mention", () => {
+    expect(straightenQuotedMentions(`@"${shot}” also an image`)).toBe(`@"${shot}" also an image`);
+    expect(straightenQuotedMentions(`look @“${shot}”.`)).toBe(`look @"${shot}".`);
+    expect(straightenQuotedMentions(`@"${shot}” and @"b c.txt”`)).toBe(`@"${shot}" and @"b c.txt"`);
+  });
+  it("keeps a curly pair inside the name", () => {
+    expect(straightenQuotedMentions("@\"my “best” plot.png” x")).toBe('@"my “best” plot.png" x');
+  });
+  it("leaves straight mentions, plain text and curly-quoted prose alone", () => {
+    for (const t of [`@"${shot}" fine`, "no mention here", "ask @“John” about it", "mail “hi”"]) {
+      expect(straightenQuotedMentions(t)).toBe(t);
+    }
+  });
+  it("fixes a straight-opened agent mention too: the opener says it was written as one", () => {
+    expect(straightenQuotedMentions("@\"reviewer (agent)” go")).toBe('@"reviewer (agent)" go');
   });
 });
 

@@ -354,6 +354,7 @@ describe("uploadMentionLabel", () => {
     const spaced = "/Users/Jo Smith/.chimaera/uploads/s-10705a93";
     expect(uploadMentionLabel(`@"${spaced}/plot.png"`, `${spaced}/plot.png`)).toBe("@plot.png");
     expect(uploadMentionLabel(`@"${spaced}/notes.md#L3-L9"`, `${spaced}/notes.md`)).toBe("@notes.md#L3-L9");
+    expect(uploadMentionLabel(`@"${spaced}/plot.png”`, `${spaced}/plot.png`)).toBe("@plot.png");
   });
   it("leaves any other mention alone", () => {
     expect(uploadMentionLabel("@src/plot.png", "src/plot.png")).toBeNull();
@@ -368,6 +369,8 @@ describe("mentionChipLabel", () => {
     expect(mentionChipLabel("@src/lib/", "src/lib/", "lib")).toBe("lib/");
     expect(mentionChipLabel("@src/a.ts#L3-L9", "src/a.ts", "a.ts")).toBe("a.ts#L3-L9");
     expect(mentionChipLabel('@"my dir/a b.ts#L3"', "my dir/a b.ts", "a b.ts")).toBe("a b.ts#L3");
+    // Smart quotes curled the closing quote: still the name, never the quote.
+    expect(mentionChipLabel('@"my dir/a b.ts#L3”', "my dir/a b.ts", "a b.ts")).toBe("a b.ts#L3");
     // A name two files share, widened by the caller.
     expect(mentionChipLabel("@docs/README.md", "docs/README.md", "docs/README.md")).toBe("docs/README.md");
   });
