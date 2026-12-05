@@ -289,6 +289,16 @@ official `@xterm/addon-search`; shared routing is described in
   palette — a UI theme without a terminal palette is "half a theme". Metrics-affecting changes
   trigger a refit.
 
+## Terminal-only window
+
+- **What & when.** A cluster login-node shell opens in a window of its own (`term=` in the
+  hash), with no workbench around it ([compute](compute.md)).
+- **Where it lives.** `web-ui/src/lib/terminal/TerminalWindow.svelte`, mounted by `main.ts`
+  as a lazy chunk so the workbench's entry bundle does not carry it.
+- **Key behaviors.** Links are off. In the Windows app it gets the same single-row title bar as
+  every other window ([native app](native-app.md#windows-title-bar)): the stage starts below
+  the 34px row, which carries the app menu and the window buttons.
+
 ## The exec engine and command journal
 
 - **What & when.** Type a command into a live shell and wait for its outcome (exit, output, cwd) —

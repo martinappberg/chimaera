@@ -479,6 +479,71 @@ mod windows {
         unsafe { TerminateProcess(process.0, 1) != 0 }
     }
 
+    /// The pids of the processes running in `job`, at most 64 (tests).
+    #[cfg(test)]
+    pub(super) fn job_pids(job: &OwnedHandle) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        // The struct's two counts, then the pid array it declares as `[usize; 1]`.
+        const MAX: usize = 64;
+        let mut buf = [0usize; 2 + MAX];
+        // SAFETY: the job handle is open; `buf` is usize-aligned, outlives
+        // the call, and its size is what is passed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        // SAFETY: the call filled the header of the struct at the buffer's start.
+        let list = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let n = (list.NumberOfProcessIdsInList as usize).min(MAX);
+        let ids = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+            / std::mem::size_of::<usize>();
+        buf[ids..ids + n]
+            .iter()
+            .filter_map(|&pid| u32::try_from(pid).ok())
+            .collect()
+    }
+
+    /// The file name of `pid`'s executable (tests).
+    #[cfg(test)]
+    pub(super) fn image_name(pid: u32) -> Option<String> {
+        use windows_sys::Win32::System::Threading::{
+            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        };
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
+        // outlives the call, which writes back how many it used.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+
+    /// `pid`'s priority class, if it can be read (tests).
+    #[cfg(test)]
+    pub(super) fn priority_class(pid: u32) -> Option<u32> {
+        use windows_sys::Win32::System::Threading::GetPriorityClass;
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        // SAFETY: the handle is open; zero is the failure case.
+        let class = unsafe { GetPriorityClass(process.0) };
+        (class != 0).then_some(class)
+    }
+
     pub(super) fn take_ctrl_c() -> io::Result<()> {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
         // SAFETY: a null handler registers nothing; FALSE only clears this
@@ -654,21 +719,64 @@ mod windows_tests {
         assert_ne!(code, Some(0), "a 1 GiB allocation passed a 512 MiB limit");
     }
 
+    /// `cmd` waits for a line on stdin before it starts its `ping`, so the
+    /// `ping` is started after the limit is set, whatever the host's load;
+    /// it lives until the test ends the job, and the test finds it in the
+    /// job and reads its priority. The test used to leave all of it to a
+    /// PowerShell script that checked a 2 s `ping` 300 ms after starting it,
+    /// and a loaded host broke that: the limit puts the script itself at
+    /// below-normal priority, so it was starved for minutes behind the
+    /// host's normal-priority work (past `CHILD_DEADLINE`, or past the
+    /// `ping`'s life), and it could start the `ping` before the test had put
+    /// it in the job. `cmd` needs next to no CPU to start the `ping`, and
+    /// nothing below normal priority is waited on to finish.
     #[test]
     fn below_normal_priority_reaches_a_process_started_later() {
-        let mut child = powershell(
-            "$c = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','3','127.0.0.1'; \
-             Start-Sleep -Milliseconds 300; \
-             if ((Get-Process -Id $c.Id).PriorityClass -eq 'BelowNormal') { exit 0 } else { exit 9 }",
-        )
-        .spawn()
-        .expect("spawn");
-        let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        use std::io::Write;
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p go= & ping -n 600 127.0.0.1 >NUL"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(TREE_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn");
+        let leader = child.id();
+        let tree = ProcessTree::adopt(leader).expect("adopt");
         tree.limit(JobLimits {
             below_normal_priority: true,
             ..JobLimits::default()
         })
         .expect("limit");
-        assert_eq!(wait_within(&mut child, CHILD_DEADLINE), Some(0));
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "go").expect("tell cmd to start the ping");
+        drop(stdin);
+
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        let ping = loop {
+            let ping = windows::job_pids(&tree.job).into_iter().find(|&pid| {
+                pid != leader
+                    && windows::image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"))
+            });
+            if let Some(pid) = ping {
+                break pid;
+            }
+            if Instant::now() > deadline {
+                tree.kill();
+                panic!("no ping started in the job within {CHILD_DEADLINE:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // Set when the process is created in the job: nothing to wait for.
+        let class = windows::priority_class(ping);
+        tree.kill();
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+        assert_eq!(
+            class,
+            Some(BELOW_NORMAL_PRIORITY_CLASS),
+            "the later process's priority class"
+        );
     }
 }
