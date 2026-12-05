@@ -280,13 +280,22 @@ fn install_lock_error(root: &Path, kind: AgentKind, error: std::io::Error) -> Bo
 
 // --- DELETE /api/v1/agents/{id}/install --------------------------------------
 
-/// Remove an agent's whole tree, treating "already gone" as success.
-/// `Ok(false)`: something still runs from it (Windows can tell, and refuses
-/// to remove a running program), and nothing was touched.
-fn remove_agent_tree(path: &Path) -> anyhow::Result<bool> {
-    match activation::remove_unused_tree(path) {
-        Ok(removed) => Ok(removed),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+/// An agent's whole tree, on its way out of one root.
+enum AgentTree {
+    /// Unused, and taken out of use (`activation::take_unused_tree`).
+    Taken(activation::Taken),
+    /// Already gone: only the pointer is left to remove.
+    Gone,
+    /// Something still runs from it (Windows can tell, and refuses to remove
+    /// a running program); nothing was touched.
+    InUse,
+}
+
+fn take_agent_tree(path: &Path) -> anyhow::Result<AgentTree> {
+    match activation::take_unused_tree(path) {
+        Ok(Some(taken)) => Ok(AgentTree::Taken(taken)),
+        Ok(None) => Ok(AgentTree::InUse),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentTree::Gone),
         Err(e) => Err(e).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
@@ -334,23 +343,51 @@ pub(crate) async fn uninstall_agent(
             };
             _usage.extend(leases);
         }
-        let mut removed = false;
-        for root in roots {
-            let bin = managed_bin_dir(&root);
+        // Every root's tree is taken out of use before any is removed:
+        // where a running program stops one (Windows), the ones already
+        // taken go back, so a refusal leaves every pointer naming a whole
+        // installation, in the shared root and the legacy one alike.
+        let mut taken = Vec::new();
+        let mut refusal = None;
+        for root in &roots {
+            let bin = managed_bin_dir(root);
             if managed_fallback(kind.as_str(), &bin).is_none() {
                 continue;
             }
-            // The tree first: where a running program stops it (Windows),
-            // the pointer still names a whole installation.
-            if !remove_agent_tree(&root.join(kind.as_str()))? {
-                return Ok(None);
+            match take_agent_tree(&root.join(kind.as_str())) {
+                Ok(AgentTree::InUse) => refusal = Some(Ok(None)),
+                Ok(tree) => taken.push((root, bin, tree)),
+                Err(e) => refusal = Some(Err(e)),
+            }
+            if refusal.is_some() {
+                break;
+            }
+        }
+        if let Some(refusal) = refusal {
+            for (_, _, tree) in taken {
+                if let AgentTree::Taken(tree) = tree {
+                    if let Err(e) = tree.put_back() {
+                        tracing::warn!(
+                            agent = kind.as_str(),
+                            "an agent's folder could not be put back: {e}"
+                        );
+                    }
+                }
+            }
+            return refusal;
+        }
+        let removed = !taken.is_empty();
+        for (root, bin, tree) in taken {
+            // The tree first, then what points at it.
+            if let AgentTree::Taken(tree) = tree {
+                tree.remove()
+                    .with_context(|| format!("failed to remove {}", kind.as_str()))?;
             }
             remove_if_exists(&bin.join(kind.as_str()))?;
             if kind == AgentKind::Antigravity {
                 remove_if_exists(&bin.join("agy-acp"))?;
             }
-            activation::sweep_gone(&root);
-            removed = true;
+            activation::sweep_gone(root);
         }
         Ok(Some(removed))
     })

@@ -16,25 +16,35 @@
 //!   outside `[0-9.A-Za-z-]` is refused before it is used or shown.
 //! - **Bounds**: a download stops past [`ARTIFACT_MAX`] (text past
 //!   [`TEXT_MAX`]) and after [`DOWNLOAD_TIMEOUT_S`]; archives go through the
-//!   plugin tools' unpacker (`plugins::toolchain`: entries created beneath
-//!   the target folder only, no `..`, no absolute path, no hard link, a link
-//!   only when it stays inside, 4 GiB and 200,000 entries at most). Downloads
-//!   stream to disk; nothing of an artifact is held in memory.
-//! - **Stopping**: every wait and every loop watches [`Ctx::stop`], and the
+//!   plugin tools' unpacker by its rules for an agent's package
+//!   (`plugins::toolchain::unpack_package`: entries created beneath the
+//!   target folder only, no `..`, no absolute path, a link only when it
+//!   stays inside, a hard link only to a file the same archive unpacked,
+//!   4 GiB and 200,000 entries at most). Downloads stream to disk through a
+//!   few 256 KiB slices; a writer on the blocking pool hashes and writes
+//!   them, so neither runs on the reactor.
+//! - **Stopping**: [`Ctx::stop`] ends a download (curl is killed), an
+//!   unpack (between entries), a gunzip, a cross-filesystem copy (between
+//!   1 MiB slices), the `chmod` pass and a `--version` run, and the
 //!   install then ends by itself, removing what it staged. It is never
 //!   dropped mid-way, so a retry never meets a half-written staging folder
-//!   that something is still writing.
+//!   that something is still writing. What does not watch it is short or
+//!   must finish: `ldd` (5 s at most), one rename, and removing the
+//!   staging and scratch folders, which is the stop's own cleanup (a tree
+//!   of at most 200,000 entries; slow on a network home).
 //! - **Activation** is `activation::point`, last, after everything is on
 //!   disk. Windows differences (the pointer file, a folder per install) are
 //!   that module's.
 //!
 //! What differs from the scripts on Unix, on purpose: an archive's files
 //! land 0755 or 0644 (the unpacker's rule) with the time of the install,
-//! where `tar` kept the archive's own modes and times; an archive holding a
-//! hard link or a link that leaves its folder is refused, where `tar` made
-//! it; the Antigravity chat runtime is unpacked here, so the host no longer
-//! needs `unzip`; a download that crosses filesystems is copied beside its
-//! destination and renamed, where `mv` wrote it in place.
+//! where `tar` kept the archive's own modes and times; a hard link to a
+//! file of the same archive lands as a copy of it, and a hard link to
+//! anything else, a link that leaves the folder, a device, a FIFO or a
+//! sparse file refuses the archive, where `tar` made them; the Antigravity
+//! chat runtime is unpacked here, so the host no longer needs `unzip`; a
+//! download that crosses filesystems is copied beside its destination and
+//! renamed, where `mv` wrote it in place.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::activation;
@@ -310,6 +320,11 @@ impl Ctx {
     }
 }
 
+/// Said by an install whose vendor publishes nothing to check the download
+/// against (Cursor, Grok): the progress must not read as if it was checked.
+const NO_CHECKSUM: &str =
+    "no checksum is published for this download; it is trusted as the vendor's own installer trusts it (HTTPS from the vendor's host)";
+
 /// The error of an install that was told to stop; whoever stopped it knows
 /// why and says so.
 pub(crate) const STOPPED: &str = "the installation was stopped";
@@ -425,9 +440,10 @@ async fn codex(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     // One install per agent (the install lock), so the fixed staging names
     // are unshared: reclaim whatever a killed run stranded.
     scratch.remove_extra().await;
-    unpack(ctx, &archive, "tar.gz", &stage).await?;
+    unpack(ctx, &archive, "tar.gz", &stage, None).await?;
     let bin = stage.join("bin");
-    blocking(move || add_exec_tree(&bin)).await?;
+    let stop = ctx.stop.clone();
+    blocking(move || add_exec_tree(&bin, &stop)).await?;
     let staged = stage.join("bin").join(activation::exe_name("codex"));
     let ran = run_program(ctx, &staged, &["--version"], &[]).await?;
     let version = ran
@@ -506,7 +522,9 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     // manifest can also name the bare binary (Windows' does).
     let file = if url.contains(".tar.gz") {
         let unpacked = scratch.dir.join("agy");
-        unpack(ctx, &pkg, "tar.gz", &unpacked).await?;
+        // Only that member, as the script's `tar -x … antigravity` took:
+        // whatever else the tarball holds is neither made nor judged.
+        unpack(ctx, &pkg, "tar.gz", &unpacked, Some("antigravity")).await?;
         let member = unpacked.join("antigravity");
         if !is_file(&member).await {
             return Err("the Antigravity package has no antigravity binary".into());
@@ -582,7 +600,7 @@ async fn agy_chat(ctx: &Ctx, scratch: &Scratch, package: &str) -> Result<(), Str
         remove_tree(&clear)
     })
     .await?;
-    unpack(ctx, &zip, "zip", &stage).await?;
+    unpack(ctx, &zip, "zip", &stage, None).await?;
     let parts = ["agy_acp_server.par", "localharness_external"];
     let release = stamped(acp_version);
     let (from, to) = (stage.clone(), chat.join(&release));
@@ -632,6 +650,7 @@ async fn cursor(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         ctx.platform.os_name(),
         ctx.platform.x64_name()
     ));
+    ctx.say(NO_CHECKSUM);
     let windows = ctx.platform.os == Os::Windows;
     let (archive, format) = if windows {
         (scratch.dir.join("cursor.zip"), "zip")
@@ -640,7 +659,7 @@ async fn cursor(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     };
     fetch_file(ctx, &url, &archive, Hash::None).await?;
     scratch.remove_extra().await;
-    unpack(ctx, &archive, format, &raw).await?;
+    unpack(ctx, &archive, format, &raw, None).await?;
     let (from, to, release) = (raw.clone(), stage.clone(), version.to_string());
     blocking(move || cursor_layout(&from, &to, &release)).await?;
     // A same-version repair gets its own tree: a running session keeps
@@ -743,6 +762,7 @@ async fn grok(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         return Err("Grok requires glibc on Linux".into());
     }
     ctx.say(format!("installing Grok Build {version} from {base}"));
+    ctx.say(NO_CHECKSUM);
     let artifact = ctx.platform.grok(version);
     let url = format!("{base}/{artifact}");
     let file = scratch.dir.join(activation::exe_name("grok"));
@@ -859,11 +879,11 @@ async fn place_binary(
     ctx.stopped()?;
     let dest = ctx.agent_dir(kind).join(package).join("bin");
     let to = dest.join(activation::exe_name(kind.as_str()));
-    let placed = to.clone();
+    let (placed, stop) = (to.clone(), ctx.stop.clone());
     blocking(move || {
         add_exec(&file)?;
         std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        move_file(&file, &to)
+        move_file(&file, &to, &stop)
     })
     .await?;
     Ok(placed)
@@ -956,11 +976,15 @@ fn add_exec(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `chmod -R +x` (blocking). A missing folder is the caller's next error.
-fn add_exec_tree(dir: &Path) -> Result<(), String> {
+/// `chmod -R +x` (blocking; a stop ends it between folders). A missing
+/// folder is the caller's next error.
+fn add_exec_tree(dir: &Path, stop: &CancellationToken) -> Result<(), String> {
     let mut pending = vec![dir.to_path_buf()];
     let mut seen = 0usize;
     while let Some(dir) = pending.pop() {
+        if stop.is_cancelled() {
+            return Err(STOPPED.into());
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -980,8 +1004,10 @@ fn add_exec_tree(dir: &Path) -> Result<(), String> {
 }
 
 /// `mv -f`: a rename; across filesystems, a copy beside the destination and
-/// a rename, so the destination is never half-written (blocking).
-fn move_file(from: &Path, to: &Path) -> Result<(), String> {
+/// a rename, so the destination is never half-written (blocking). The copy
+/// is the one slow part (a 380 MiB program from a node-local temp folder to
+/// a network home), so a stop ends it and removes what it wrote.
+fn move_file(from: &Path, to: &Path, stop: &CancellationToken) -> Result<(), String> {
     let io = |path: &Path, e: io::Error| format!("{}: {e}", path.display());
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
@@ -990,7 +1016,17 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
             name.push(to.file_name().unwrap_or_default());
             name.push(".new");
             let beside = to.with_file_name(name);
-            std::fs::copy(from, &beside).map_err(|e| io(&beside, e))?;
+            match copy_file(from, &beside, stop) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = std::fs::remove_file(&beside);
+                    return Err(STOPPED.into());
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&beside);
+                    return Err(io(&beside, e));
+                }
+            }
             std::fs::rename(&beside, to).map_err(|e| {
                 let _ = std::fs::remove_file(&beside);
                 io(to, e)
@@ -1002,13 +1038,36 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
+/// `cp -p`'s bytes and mode, in 1 MiB slices with a look at `stop` between
+/// them (blocking). `Ok(false)`: stopped, `to` is partial and the caller's
+/// to remove.
+pub(super) fn copy_file(from: &Path, to: &Path, stop: &CancellationToken) -> io::Result<bool> {
+    let mut source = std::fs::File::open(from)?;
+    let mut copy = std::fs::File::create(to)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if stop.is_cancelled() {
+            return Ok(false);
+        }
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copy.write_all(&buf[..n])?;
+    }
+    copy.set_permissions(source.metadata()?.permissions())?;
+    Ok(true)
+}
+
 /// Unpack `archive` into `dest` (which must not exist) with the plugin
-/// tools' unpacker.
+/// tools' unpacker, by its rules for an agent's package
+/// (`toolchain::unpack_package`); `only` takes that one member.
 async fn unpack(
     ctx: &Ctx,
     archive: &Path,
     format: &'static str,
     dest: &Path,
+    only: Option<&'static str>,
 ) -> Result<(), String> {
     ctx.stopped()?;
     let (archive, dest, stop) = (archive.to_path_buf(), dest.to_path_buf(), ctx.stop.clone());
@@ -1016,12 +1075,13 @@ async fn unpack(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        toolchain::unpack_until(
+        toolchain::unpack_package(
             &archive,
             format,
             &dest,
             toolchain::UNPACKED_MAX,
             toolchain::ENTRIES_MAX,
+            only.map(Path::new),
             Arc::new(move || stop.is_cancelled()),
         )
         .map(|_| ())
@@ -1040,6 +1100,63 @@ fn stop_error(message: &str) -> bool {
     message == toolchain::UNPACK_STOPPED
 }
 
+/// How old a scratch folder under the temp folder is before a later install
+/// of the same agent removes it. An install ends within the operation's 15
+/// minutes and removes its own, so one this old is what a killed daemon left
+/// (up to a whole download).
+const STALE_SCRATCH: Duration = Duration::from_secs(3600);
+/// The most names one sweep reads in the temp folder.
+const SCRATCH_LOOK_MAX: usize = 20_000;
+
+/// Remove the scratch folders killed installs of `kind` left beside
+/// `fresh`, this install's own (blocking, best effort): the same name
+/// pattern, a real folder, this user's (as `fresh` is), last changed
+/// [`STALE_SCRATCH`] ago or longer. Another daemon's running install is
+/// younger than that.
+pub(super) fn sweep_scratch(fresh: &Path, kind: AgentKind, now: std::time::SystemTime) {
+    let Some(parent) = fresh.parent() else {
+        return;
+    };
+    #[cfg(unix)]
+    let Ok(owner) =
+        std::fs::symlink_metadata(fresh).map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+    else {
+        return;
+    };
+    let prefix = format!("chimaera-{}.", kind.as_str());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten().take(SCRATCH_LOOK_MAX) {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .is_some_and(|token| {
+                token.len() == 6 && token.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        if !ours || entry.path() == fresh {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow a link.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::uid(&meta) != owner {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|changed| now.duration_since(changed).ok())
+            .is_some_and(|age| age >= STALE_SCRATCH);
+        if meta.is_dir() && stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Where one install keeps its downloads, and what else it staged.
 struct Scratch {
     dir: PathBuf,
@@ -1048,10 +1165,12 @@ struct Scratch {
 
 impl Scratch {
     /// A fresh private folder. Unix: under the temp folder (often node-local,
-    /// and outside a home quota), as `mktemp -d` made it. Windows: under the
-    /// managed root, `.downloads\<agent>`: nothing scrubs `%TEMP%` there, and
-    /// under the install lock a leftover from a killed run is this agent's
-    /// own to remove.
+    /// and outside a home quota), as `mktemp -d` made it; a killed daemon's
+    /// install leaves its own there, which the next install of that agent
+    /// sweeps ([`sweep_scratch`]). Windows: under the managed root,
+    /// `.downloads\<agent>`: nothing scrubs `%TEMP%` there, and under the
+    /// install lock a leftover from a killed run is this agent's own to
+    /// remove.
     async fn make(ctx: &Ctx, kind: AgentKind) -> Result<Scratch, String> {
         let fresh = format!(
             "chimaera-{}.{}",
@@ -1078,7 +1197,11 @@ impl Scratch {
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder
                 .create(&make)
-                .map_err(|e| format!("{}: {e}", make.display()))
+                .map_err(|e| format!("{}: {e}", make.display()))?;
+            if !clear {
+                sweep_scratch(&make, kind, std::time::SystemTime::now());
+            }
+            Ok(())
         })
         .await?;
         Ok(Scratch {
@@ -1159,41 +1282,40 @@ fn checked_url<'a>(ctx: &Ctx, url: &'a str) -> Result<&'a str, String> {
     Ok(url)
 }
 
-/// The one `curl` every install fetch uses (the daemon's HTTPS transport
-/// everywhere; Windows 10 and later ship `curl.exe`): fail on an HTTP error,
-/// follow redirects but never off https, a wall clock and a size cap.
+/// The `curl` of every install fetch: the daemon's one command line
+/// (`agent_updates::curl_command`; Windows 10 and later ship `curl.exe`),
+/// held to https for the address and its redirects unless a fixture server
+/// is the source, with this module's wall clock and the caller's size cap.
 fn curl(ctx: &Ctx, url: &str, cap: u64) -> Result<tokio::process::Command, String> {
+    use crate::agent_updates::Schemes;
     let url = checked_url(ctx, url)?;
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-fsSL", "-S", "-m", &DOWNLOAD_TIMEOUT_S.to_string()])
-        .args(["--max-filesize", &cap.to_string()]);
-    if !ctx.sources.insecure {
-        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
-    }
-    cmd.args([
-        "-H",
-        concat!("User-Agent: chimaera/", env!("CARGO_PKG_VERSION")),
+    let schemes = if ctx.sources.insecure {
+        Schemes::Any
+    } else {
+        Schemes::HttpsOnly
+    };
+    Ok(crate::agent_updates::curl_command(
         url,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    Ok(cmd)
+        &[],
+        cap,
+        DOWNLOAD_TIMEOUT_S,
+        schemes,
+    ))
 }
+
+/// How many slices of a download wait for the writer at most (each up to
+/// the read buffer's 256 KiB): what a slow disk lets pile up in memory.
+const WRITER_QUEUE: usize = 4;
 
 /// Where a download's bytes go. An enum, not an async closure: a closure
 /// taking `&[u8]` makes every future above it one rustc cannot show is
 /// `Send`, and the install runs on the daemon's shared workers.
 enum Sink<'a> {
+    /// A small text answer, into memory.
     Text(&'a mut Vec<u8>),
-    File {
-        file: &'a mut tokio::fs::File,
-        hasher: &'a mut Hasher,
-        dest: &'a Path,
-    },
+    /// An artifact: to the blocking writer that hashes and writes it
+    /// ([`fetch_file`]), so neither happens on the reactor.
+    File(&'a tokio::sync::mpsc::Sender<Vec<u8>>),
 }
 
 impl Sink<'_> {
@@ -1203,12 +1325,12 @@ impl Sink<'_> {
                 body.extend_from_slice(chunk);
                 Ok(())
             }
-            Sink::File { file, hasher, dest } => {
-                hasher.update(chunk);
-                file.write_all(chunk)
-                    .await
-                    .map_err(|e| format!("{}: {e}", dest.display()))
-            }
+            // The writer only goes away early over an error of its own,
+            // which `fetch_file` reports in place of this one.
+            Sink::File(writer) => writer
+                .send(chunk.to_vec())
+                .await
+                .map_err(|_| "the download could not be written".to_string()),
         }
     }
 }
@@ -1268,17 +1390,32 @@ async fn fetch_file(ctx: &Ctx, url: &str, dest: &Path, hash: Hash) -> Result<Str
         Hash::Sha256 => Hasher::Sha256(Sha256::new()),
         Hash::Sha512 => Hasher::Sha512(Sha512::new()),
     };
-    let io = |e: io::Error| format!("{}: {e}", dest.display());
-    let mut file = tokio::fs::File::create(dest).await.map_err(io)?;
-    let sink = Sink::File {
-        file: &mut file,
-        hasher: &mut hasher,
-        dest,
-    };
-    fetch(ctx, url, ctx.artifact_max, sink).await?;
-    file.flush().await.map_err(io)?;
-    drop(file);
-    Ok(hasher.hex())
+    let (slices, mut waiting) = tokio::sync::mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+    let path = dest.to_path_buf();
+    // Hashing 256 KiB is about a millisecond and a write can stall on a
+    // network home: both belong on the blocking pool, as one task for the
+    // whole file rather than a hop per slice.
+    let writer = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let io = |e: io::Error| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::create(&path).map_err(io)?;
+        while let Some(slice) = waiting.blocking_recv() {
+            hasher.update(&slice);
+            file.write_all(&slice).map_err(io)?;
+        }
+        Ok(hasher.hex())
+    });
+    let fetched = fetch(ctx, url, ctx.artifact_max, Sink::File(&slices)).await;
+    // Closing the queue ends the writer; waiting for it means nothing is
+    // still writing `dest` when this returns, stopped or not.
+    drop(slices);
+    let written = writer
+        .await
+        .map_err(|e| format!("an install step did not finish: {e}"))?;
+    match (fetched, written) {
+        (_, Err(disk)) => Err(disk),
+        (Err(download), _) => Err(download),
+        (Ok(()), Ok(digest)) => Ok(digest),
+    }
 }
 
 // --- running the installed program ------------------------------------------------

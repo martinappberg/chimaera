@@ -190,10 +190,61 @@ fn beneath_root(managed_bin: &Path, target: &Path) -> Option<PathBuf> {
 /// nothing new can start from it), look again for one that started in
 /// between and put the folder back if there is one, and only then remove.
 pub(crate) fn remove_unused_tree(path: &Path) -> io::Result<bool> {
+    match take_unused_tree(path)? {
+        Some(taken) => taken.remove().map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// A folder [`take_unused_tree`] found unused and took out of use, not yet
+/// removed: [`Taken::remove`] finishes, [`Taken::put_back`] undoes it. For
+/// a caller that must know several folders are free before removing any.
+pub(crate) struct Taken {
+    path: PathBuf,
+    #[cfg(windows)]
+    aside: PathBuf,
+}
+
+impl Taken {
+    pub(crate) fn remove(self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&self.path)
+        }
+        #[cfg(windows)]
+        {
+            // Out of every reader's way already; what can't be removed now
+            // (an indexer or a scanner holding a file) goes with `sweep_gone`.
+            let _ = std::fs::remove_dir_all(&self.aside);
+            Ok(())
+        }
+    }
+
+    /// As it was before it was taken. Unix took nothing.
+    pub(crate) fn put_back(self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _ = self.path;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            rename_settled(&self.aside, &self.path)
+        }
+    }
+}
+
+/// The first half of [`remove_unused_tree`] (blocking): `Ok(None)` leaves
+/// `path` exactly as it was because something is still using it. Unix only
+/// looks that it is there; Windows renames it aside, so nothing new starts
+/// from it while the caller decides.
+pub(crate) fn take_unused_tree(path: &Path) -> io::Result<Option<Taken>> {
     #[cfg(unix)]
     {
-        std::fs::remove_dir_all(path)?;
-        Ok(true)
+        std::fs::symlink_metadata(path)?;
+        Ok(Some(Taken {
+            path: path.to_path_buf(),
+        }))
     }
     #[cfg(windows)]
     {
@@ -202,7 +253,7 @@ pub(crate) fn remove_unused_tree(path: &Path) -> io::Result<bool> {
         };
         std::fs::symlink_metadata(path)?;
         if has_running_image(path) {
-            return Ok(false);
+            return Ok(None);
         }
         let aside = parent.join(format!(
             "{GONE_PREFIX}{}",
@@ -212,17 +263,17 @@ pub(crate) fn remove_unused_tree(path: &Path) -> io::Result<bool> {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
             // Access denied or a sharing violation: a file in it is open.
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         }
         if has_running_image(&aside) {
             // Started between the look and the rename: it finds its
             // companions by its own path, so the folder goes back.
-            return std::fs::rename(&aside, path).map(|()| false);
+            return std::fs::rename(&aside, path).map(|()| None);
         }
-        // Out of every reader's way already; what can't be removed now
-        // (an indexer or a scanner holding a file) goes with `sweep_gone`.
-        let _ = std::fs::remove_dir_all(&aside);
-        Ok(true)
+        Ok(Some(Taken {
+            path: path.to_path_buf(),
+            aside,
+        }))
     }
 }
 

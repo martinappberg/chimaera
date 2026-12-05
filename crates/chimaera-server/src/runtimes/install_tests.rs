@@ -494,11 +494,17 @@ impl Bed {
 
     fn serve_agy(&self, version: &str, binary: &[u8], checksum: Option<&str>) {
         // Windows' manifest names the bare program; the others a tarball
-        // whose one member is `antigravity`.
+        // whose member `antigravity` is the only one an install takes,
+        // whatever else is in it.
         let (file, artifact) = if cfg!(windows) {
             ("agy.exe", binary.to_vec())
         } else {
-            ("agy.tar.gz", tar_gz(&[("antigravity", binary, 0o755)]))
+            let members: [(&str, &[u8], u32); 3] = [
+                ("./", b"", 0o755),
+                ("LICENSE", b"words", 0o644),
+                ("antigravity", binary, 0o755),
+            ];
+            ("agy.tar.gz", tar_gz(&members))
         };
         let checksum = checksum.map_or_else(|| sha512_hex(&artifact), str::to_string);
         let manifest = serde_json::json!({
@@ -1039,6 +1045,7 @@ async fn cursor_lands_as_its_own_installer_lays_it_out() {
         );
     }
     assert!(bed.said().contains(&format!("codex-cli {release}")));
+    assert!(bed.said().contains("no checksum is published"));
     bed.assert_nothing_staged(AgentKind::Cursor);
     prune_locked(&bed.root, AgentKind::Cursor).unwrap();
     assert_eq!(bed.packages(AgentKind::Cursor).len(), 1);
@@ -1067,6 +1074,7 @@ async fn grok_installs_the_named_release() {
     let installed = bed.root.join("grok/0.9.3/bin").join(exe("grok"));
     assert_eq!(std::fs::read(&installed).unwrap(), binary);
     assert!(bed.said().contains("codex-cli 0.9.3"));
+    assert!(bed.said().contains("no checksum is published"));
     bed.assert_nothing_staged(AgentKind::Grok);
 
     // A gzip stream that ends early is not a build.
@@ -1178,6 +1186,351 @@ async fn uninstall_leaves_a_running_build_whole_on_windows() {
     assert!(!bed.root.join("claude").exists());
     assert!(std::fs::symlink_metadata(bed.root.join("bin/claude")).is_err());
     assert_eq!(names_under(&bed.root.join("bin")), Vec::<String>::new());
+}
+
+/// With a legacy root beside the shared one, a refusal in either leaves
+/// both installations whole: every tree is taken out of use before any is
+/// removed, and the ones already taken go back.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_uninstall_one_root_refuses_removes_nothing_from_the_other() {
+    use axum::extract::Path as UrlPath;
+    use std::os::windows::fs::OpenOptionsExt;
+    let bed = Bed::new("uninstall-roots").await;
+    bed.serve_claude("1.0.0", &program("1.0.0"), None);
+    bed.install(AgentKind::Claude).await.unwrap();
+    let installed = bed.root.join("claude/1.0.0/bin/claude.exe");
+    let legacy = bed.dir.join("legacy").join("agents");
+    let old = legacy.join("claude/0.9.0/bin/claude.exe");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, program("0.9.0")).unwrap();
+    activation::point(&legacy, "claude", "../claude/0.9.0/bin/claude.exe").unwrap();
+    let mut state = crate::AppState::new(
+        "token".into(),
+        "test".into(),
+        1,
+        0,
+        bed.dir.join("data"),
+        bed.dir.join("config"),
+    );
+    assert_eq!(state.managed_root, bed.root);
+    state.legacy_managed_root = Some(legacy.clone());
+    let state = Arc::new(state);
+    let uninstall = || {
+        crate::runtimes::uninstall_agent(
+            axum::extract::State(state.clone()),
+            UrlPath("claude".to_string()),
+        )
+    };
+    let aside = |root: &Path| {
+        std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".gone-"))
+    };
+
+    // The shared root comes first and is free; the legacy one is in use.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&old)
+        .unwrap();
+    assert_eq!(uninstall().await.status(), StatusCode::CONFLICT);
+    assert!(installed.is_file() && old.is_file());
+    assert_eq!(bed.resolve("claude"), Some(installed.clone()));
+    assert_eq!(
+        activation::resolve(&legacy.join("bin"), "claude"),
+        Some(old.clone())
+    );
+    assert!(!aside(&bed.root) && !aside(&legacy));
+
+    drop(held);
+    assert_eq!(uninstall().await.status(), StatusCode::OK);
+    assert_eq!(bed.resolve("claude"), None);
+    assert_eq!(activation::resolve(&legacy.join("bin"), "claude"), None);
+    assert!(!bed.root.join("claude").exists() && !legacy.join("claude").exists());
+}
+
+/// The copy a download takes when its destination is on another filesystem
+/// keeps the bytes and the mode, and a stop ends it without finishing.
+#[test]
+fn a_copy_across_filesystems_can_be_stopped() {
+    let dir = chimaera_core::test_support::temp_path(format!(
+        "chimaera-install-copy-{}",
+        &chimaera_core::generate_token()[..8]
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let from = dir.join("from");
+    // More than one slice.
+    let bytes: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&from, &bytes).unwrap();
+    add_exec(&from).unwrap();
+    let stop = CancellationToken::new();
+    let to = dir.join("to");
+    assert!(copy_file(&from, &to, &stop).unwrap());
+    assert_eq!(std::fs::read(&to).unwrap(), bytes);
+    assert!(chimaera_core::paths::is_executable(&to) || cfg!(windows));
+
+    stop.cancel();
+    let partial = dir.join("partial");
+    assert!(!copy_file(&from, &partial, &stop).unwrap());
+    assert_eq!(std::fs::metadata(&partial).unwrap().len(), 0);
+}
+
+/// A daemon killed mid-install leaves its scratch folder under the temp
+/// folder; the next install of that agent removes it once it is old enough
+/// to be nobody's running install, and nothing else.
+#[test]
+fn an_old_scratch_folder_of_the_same_agent_is_swept() {
+    let parent = chimaera_core::test_support::temp_path(format!(
+        "chimaera-install-sweep-{}",
+        &chimaera_core::generate_token()[..8]
+    ));
+    let made = |name: &str| {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.download"), b"half").unwrap();
+        dir
+    };
+    let fresh = made("chimaera-claude.aaaaaa");
+    let left = made("chimaera-claude.bbbbbb");
+    let others = [
+        made("chimaera-codex.cccccc"),
+        made("chimaera-claude.dddddd-kept"),
+        made("chimaera-claude"),
+    ];
+    let file = parent.join("chimaera-claude.eeeeee");
+    std::fs::write(&file, b"not a folder").unwrap();
+
+    let now = std::time::SystemTime::now();
+    // Young: it may be another daemon's install, still running.
+    sweep_scratch(&fresh, AgentKind::Claude, now + STALE_SCRATCH / 2);
+    assert!(left.is_dir());
+    sweep_scratch(&fresh, AgentKind::Claude, now + STALE_SCRATCH * 2);
+    assert!(!left.exists());
+    assert!(fresh.is_dir() && file.is_file());
+    assert!(others.iter().all(|dir| dir.is_dir()));
+}
+
+// --- real vendor archives (by hand) -----------------------------------------------------
+
+/// What one real archive holds, as far as the unpacker's rules care.
+#[derive(Default, Debug)]
+struct Census {
+    entries: usize,
+    folders: usize,
+    files: usize,
+    links: usize,
+    links_leaving: usize,
+    hard_links: usize,
+    /// Hard links naming a regular file the archive listed before them: the
+    /// only ones a package may hold.
+    hard_links_to_own_files: usize,
+    repeated_files: usize,
+    root_entries: usize,
+    /// Any other kind (sparse, device, FIFO): the first few, by name.
+    other: Vec<String>,
+}
+
+fn tar_census(archive: &Path) -> Census {
+    let mut census = Census::default();
+    let file = std::fs::File::open(archive).unwrap();
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(io::BufReader::new(file)));
+    let mut files = std::collections::HashSet::new();
+    for entry in tar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.header().entry_type();
+        if matches!(
+            kind,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
+        census.entries += 1;
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let plain = name
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if plain.is_empty() || plain == "." {
+            census.root_entries += 1;
+            continue;
+        }
+        let target = entry
+            .link_name_bytes()
+            .map(|t| String::from_utf8_lossy(&t).into_owned())
+            .unwrap_or_default();
+        match kind {
+            tar::EntryType::Directory => census.folders += 1,
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                census.files += 1;
+                if !files.insert(plain) {
+                    census.repeated_files += 1;
+                }
+            }
+            tar::EntryType::Symlink => {
+                census.links += 1;
+                let depth = plain.split('/').count() as i64 - 1;
+                let mut at = depth;
+                let leaves = target.starts_with('/')
+                    || target.split('/').any(|part| {
+                        match part {
+                            ".." => at -= 1,
+                            "" | "." => {}
+                            _ => at += 1,
+                        }
+                        at < 0
+                    });
+                if leaves {
+                    census.links_leaving += 1;
+                }
+            }
+            tar::EntryType::Link => {
+                census.hard_links += 1;
+                let target = target.trim_start_matches("./").trim_end_matches('/');
+                if files.contains(target) {
+                    census.hard_links_to_own_files += 1;
+                }
+            }
+            other => {
+                if census.other.len() < 8 {
+                    census.other.push(format!("{plain} ({other:?})"));
+                }
+            }
+        }
+    }
+    census
+}
+
+fn zip_census(archive: &Path) -> Census {
+    let mut census = Census::default();
+    let file = std::fs::File::open(archive).unwrap();
+    let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).unwrap();
+    let mut files = std::collections::HashSet::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).unwrap();
+        census.entries += 1;
+        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        let plain = name
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        let mode = entry.unix_mode().unwrap_or(0o644);
+        if plain.is_empty() || plain == "." {
+            census.root_entries += 1;
+        } else if entry.is_dir() {
+            census.folders += 1;
+        } else if mode & 0o170000 == 0o120000 {
+            census.links += 1;
+        } else if mode & 0o170000 == 0o100000 || mode & 0o170000 == 0 {
+            census.files += 1;
+            if !files.insert(plain) {
+                census.repeated_files += 1;
+            }
+        } else if census.other.len() < 8 {
+            census.other.push(format!("{plain} (mode {mode:o})"));
+        }
+    }
+    census
+}
+
+/// Lists real vendor archives and feeds each through the installer's own
+/// unpacker. Never part of an automatic run, and it downloads nothing:
+/// someone who has agreed to the downloads puts the archives in a folder and
+/// runs
+/// `CHIMAERA_REAL_ARCHIVES=<folder> cargo test -p chimaera-server --lib -- --ignored --nocapture real_vendor_archives`.
+/// `*.tar.gz` and `*.zip` are unpacked with `toolchain::unpack_package` (a
+/// file whose name starts with `agy-cli` as the installer takes it: its
+/// `antigravity` member alone), any other `*.gz` through [`gunzip`].
+/// Nothing in an archive is run, and what is unpacked is removed again.
+///
+/// On Windows the unpacker checks a symbolic link and never makes it, so a
+/// pass here says the archive's names, kinds and hard links are ones the
+/// rules take; the census beside each result is what the Unix path meets.
+#[test]
+#[ignore = "by hand: needs CHIMAERA_REAL_ARCHIVES, a folder of vendor archives"]
+fn real_vendor_archives_go_through_the_unpacker() {
+    let folder = PathBuf::from(
+        std::env::var_os("CHIMAERA_REAL_ARCHIVES").expect("set CHIMAERA_REAL_ARCHIVES to a folder"),
+    );
+    let out = chimaera_core::test_support::temp_path(format!(
+        "chimaera-install-real-{}",
+        &chimaera_core::generate_token()[..8]
+    ));
+    std::fs::create_dir_all(&out).unwrap();
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    archives.sort();
+    let mut refused = Vec::new();
+    for archive in archives {
+        let name = archive.file_name().unwrap().to_string_lossy().into_owned();
+        let size = std::fs::metadata(&archive).unwrap().len();
+        let dest = out.join("unpacked");
+        let never: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+        let (census, result) = if name.ends_with(".tar.gz") || name.ends_with(".zip") {
+            let (kind, census) = if name.ends_with(".zip") {
+                ("zip", zip_census(&archive))
+            } else {
+                ("tar.gz", tar_census(&archive))
+            };
+            let only = name
+                .starts_with("agy-cli")
+                .then(|| Path::new("antigravity"));
+            let result = toolchain::unpack_package(
+                &archive,
+                kind,
+                &dest,
+                toolchain::UNPACKED_MAX,
+                toolchain::ENTRIES_MAX,
+                only,
+                never,
+            )
+            .map(|bytes| format!("unpacked, {bytes} bytes in {} files", files_under(&dest)));
+            (Some(census), result)
+        } else if name.ends_with(".gz") {
+            let to = out.join("gunzipped");
+            let result = gunzip(&archive, &to, &CancellationToken::new(), ARTIFACT_MAX).map(|()| {
+                let bytes = std::fs::metadata(&to).unwrap().len();
+                let _ = std::fs::remove_file(&to);
+                format!("gunzipped, one file of {bytes} bytes")
+            });
+            (None, result)
+        } else {
+            continue;
+        };
+        let _ = std::fs::remove_dir_all(&dest);
+        println!("ARCHIVE {name} ({size} bytes)");
+        if let Some(census) = census {
+            println!("  holds: {census:?}");
+        }
+        match result {
+            Ok(done) => println!("  result: {done}"),
+            Err(why) => {
+                println!("  result: REFUSED: {why}");
+                refused.push(name);
+            }
+        }
+    }
+    assert!(refused.is_empty(), "refused: {refused:?}");
+}
+
+fn files_under(dir: &Path) -> usize {
+    let mut pending = vec![dir.to_path_buf()];
+    let mut files = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => files += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    files
 }
 
 // --- pure parts -----------------------------------------------------------------------

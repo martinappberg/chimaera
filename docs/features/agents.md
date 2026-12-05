@@ -248,8 +248,10 @@ which the free plans still have. Once available, the host's account-specific cat
   disk under a size ceiling (2 GiB) and a 15-minute clock; Claude Code, Codex and Antigravity are
   checked against the vendor's published sha256/sha512 before anything is unpacked, and a wrong
   or missing checksum installs nothing. A version string is charset-checked before it names a
-  path. Archives are unpacked beneath their own folder only (a `..`, an absolute path, a hard
-  link or a link that leaves the folder refuses the archive). A package is put together in a
+  path. Archives are unpacked beneath their own folder only (a `..`, an absolute path, a link
+  that leaves the folder, a device or a hard link to anything but a file of the same archive
+  refuses the archive; a hard link to a file of the same archive lands as a copy of it, and of
+  Antigravity's tarball only the `antigravity` binary is taken). A package is put together in a
   staging folder, renamed into place whole, and made active last, so a failed, stopped or
   interrupted install leaves the previous one working and no half-written package. Layout
   `~/.chimaera/agents/<agent>/<package>/bin/`, made active through
@@ -289,7 +291,8 @@ which the free plans still have. Once available, the host's account-specific cat
   accept-edits modes, native question forms and mid-turn messages); otherwise the standalone
   server. Grok uses xAI’s standalone release. Cursor CLI installs the package the
   official installer names (see [Cursor CLI](#cursor-cli)). These two chat/runtime artifacts are
-  fetched over HTTPS from the vendor; they do not publish separate checksums at these endpoints.
+  fetched over HTTPS from the vendor; they do not publish separate checksums at these endpoints,
+  and the install's output says so.
   Gemini CLI is retained for reading existing records, with no new managed install. Shims are written **only**
   when chimaera owns the binary (never shadow your own install) and theme injection is skipped when
   your own config already sets a theme (fill the gap, never fight a choice). Typing
