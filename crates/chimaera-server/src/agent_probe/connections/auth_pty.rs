@@ -1,24 +1,45 @@
 //! Claude's callback prompt requires terminal input AND output. This transport
-//! has no session, grid or log; nonblocking I/O makes cancellation drop it without
-//! leaving a blocking-pool read behind.
-//!
-//! Windows has no pty a `tokio::process::Command` can be given as stdio (a
-//! ConPTY owns the child's creation), so the Claude sign-in there is not
-//! offered from this flow: [`AuthPty::prepare`] fails with [`AuthPty::UNAVAILABLE`]
-//! as its user-facing reason.
+//! has no session, grid or log, and owns the sign-in's process and its kill
+//! tree. Unix: a raw pty whose slave end is the child's stdio; nonblocking
+//! I/O makes cancellation drop it without leaving a blocking-pool read
+//! behind. Windows: a ConPTY owns the child's creation, so the child runs on
+//! one ([`crate::operation::console`]), its tree a kill-on-close Job Object.
 #[cfg(unix)]
 use std::{io, os::fd::OwnedFd, process::Stdio};
 #[cfg(unix)]
 use tokio::io::{unix::AsyncFd, Interest};
 
 #[cfg(unix)]
-pub(super) struct AuthPty(AsyncFd<OwnedFd>);
+pub(super) struct AuthPty {
+    fd: AsyncFd<OwnedFd>,
+    child: tokio::process::Child,
+    /// Dropped after the leader is reaped (`wait`), or with this on a cancel.
+    _group: super::GroupKill,
+}
 
 #[cfg(unix)]
 impl AuthPty {
-    pub(super) const UNAVAILABLE: &'static str = "Couldn't prepare the agent's sign-in terminal.";
+    /// Run `command` on a fresh pty, in its own process group. `Err` is the
+    /// user-facing reason.
+    pub(super) fn spawn(mut command: tokio::process::Command) -> Result<Self, &'static str> {
+        let fd = Self::prepare(&mut command)
+            .map_err(|_| "Couldn't prepare the agent's sign-in terminal.")?;
+        super::own_tree(&mut command);
+        let child = command
+            .spawn()
+            .map_err(|_| "Couldn't start the agent's sign-in flow.")?;
+        // The command holds the slave ends: the output ends only once the
+        // child alone has them.
+        drop(command);
+        let group = super::GroupKill::of(&child);
+        Ok(Self {
+            fd,
+            child,
+            _group: group,
+        })
+    }
 
-    pub(super) fn prepare(command: &mut tokio::process::Command) -> io::Result<Self> {
+    fn prepare(command: &mut tokio::process::Command) -> io::Result<AsyncFd<OwnedFd>> {
         use nix::{fcntl, sys::termios};
         let pty = nix::pty::openpty(None, None)?;
         for fd in [&pty.master, &pty.slave] {
@@ -38,11 +59,11 @@ impl AuthPty {
         command.stderr(Stdio::from(pty.slave));
         // SAFETY: OwnedFd keeps this nonblocking PTY descriptor valid and
         // unchanged until AsyncFd deregisters it before dropping the owner.
-        Ok(Self(unsafe { AsyncFd::register(pty.master) }?))
+        unsafe { AsyncFd::register(pty.master) }
     }
 
-    pub(super) async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0
+    pub(super) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.fd
             .async_io(Interest::READABLE, |fd| match nix::unistd::read(fd, buf) {
                 // Linux reports EIO after the last slave closes; macOS returns 0.
                 Err(nix::errno::Errno::EIO) => Ok(0),
@@ -51,13 +72,13 @@ impl AuthPty {
             .await
     }
 
-    pub(super) async fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+    pub(super) async fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             // macOS PTYs need not announce initial write readiness. Try the
             // nonblocking write first; wait only after actual backpressure.
-            let n = match nix::unistd::write(self.0.get_ref(), bytes) {
+            let n = match nix::unistd::write(self.fd.get_ref(), bytes) {
                 Err(nix::errno::Errno::EAGAIN) => {
-                    self.0
+                    self.fd
                         .async_io(Interest::WRITABLE, |fd| {
                             nix::unistd::write(fd, bytes).map_err(io::Error::from)
                         })
@@ -72,25 +93,97 @@ impl AuthPty {
         }
         Ok(())
     }
+
+    /// Whether the sign-in exited successfully.
+    pub(super) async fn wait(&mut self) -> io::Result<bool> {
+        Ok(self.child.wait().await?.success())
+    }
 }
 
-/// Never constructed: [`AuthPty::prepare`] always fails on Windows.
 #[cfg(windows)]
-pub(super) enum AuthPty {}
+pub(super) struct AuthPty {
+    process: chimaera_pty::PtyProcess,
+    output: chimaera_pty::PtyOutput,
+    input: chimaera_pty::PtyInput,
+}
 
 #[cfg(windows)]
 impl AuthPty {
-    pub(super) const UNAVAILABLE: &'static str = "Claude's connector sign-in isn't available here on Windows yet. Use /mcp in a Claude session to sign in.";
-
-    pub(super) fn prepare(_command: &mut tokio::process::Command) -> std::io::Result<Self> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    /// Run `command` (its program, arguments, directory and environment) on
+    /// a ConPTY. `Err` is the user-facing reason.
+    pub(super) fn spawn(command: tokio::process::Command) -> Result<Self, &'static str> {
+        let mut process = crate::operation::console(command.as_std())
+            .map_err(|_| "Couldn't start the agent's sign-in flow.")?;
+        let output = process
+            .take_output()
+            .ok_or("Couldn't prepare the agent's sign-in terminal.")?;
+        let input = process.input();
+        Ok(Self {
+            process,
+            output,
+            input,
+        })
     }
 
-    pub(super) async fn read(&self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        match *self {}
+    pub(super) async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        self.output.read(buf).await
     }
 
-    pub(super) async fn write_all(&self, _bytes: &[u8]) -> std::io::Result<()> {
-        match *self {}
+    pub(super) async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.input.write_all(bytes).await
+    }
+
+    /// Whether the sign-in exited successfully.
+    pub(super) async fn wait(&mut self) -> std::io::Result<bool> {
+        Ok(self.process.wait().await == Some(0))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Like `claude mcp login`: refuses unless stdin AND stdout are a
+    /// terminal, prints its page, takes the callback URL typed with CR.
+    #[tokio::test]
+    async fn a_callback_prompt_gets_a_terminal_on_both_ends_and_the_typed_url() {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { exit 9 }; \
+             [Console]::Out.WriteLine('Visit this URL to authorize: https://mcp.test/oauth '); \
+             $u = [Console]::In.ReadLine(); \
+             if ($u -eq 'http://localhost:1/cb?code=x') { exit 0 } else { exit 1 }",
+        ]);
+        let mut pty = AuthPty::spawn(command).unwrap_or_else(|e| panic!("{e}"));
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !String::from_utf8_lossy(&seen).contains("authorize") {
+                let n = pty.read(&mut buf).await.unwrap();
+                assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
+                seen.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("the page is printed");
+        pty.write_all(b"http://localhost:1/cb?code=x\r")
+            .await
+            .unwrap();
+        // auth.rs reads to the end before it waits.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while pty.read(&mut buf).await.unwrap() > 0 {}
+        })
+        .await
+        .expect("the output ends");
+        assert!(
+            pty.wait().await.unwrap(),
+            "{}",
+            String::from_utf8_lossy(&seen)
+        );
     }
 }
