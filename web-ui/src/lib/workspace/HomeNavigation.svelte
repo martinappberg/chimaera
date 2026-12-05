@@ -35,8 +35,10 @@
   .utilities { margin-top: auto; display: flex; flex-direction: column; gap: 4px; }
   @media (max-width: 700px) {
     .home-navigation { width: 100%; flex: none; display: grid; grid-template-columns: 1fr auto; gap: 14px 8px; padding: 14px 16px 10px; border-right: 0; border-bottom: 1px solid var(--edge); }
-    /* Only the macOS overlay titlebar needs clearance for its traffic lights. */
+    /* Clear the window's own controls: macOS's traffic lights, and the
+       Windows title row (the app-menu mark and the window buttons). */
     :global(.native-titlebar-overlay) .home-navigation { padding-top: 48px; }
+    :global(html.windows-title-bar) .home-navigation { padding-top: calc(var(--title-bar-height) + 10px); }
     .brand { padding: 0; }
     .home-link { grid-row: 2; width: fit-content; }
     .utilities { grid-row: 2; grid-column: 2; margin: 0; flex-direction: row; gap: 2px; }

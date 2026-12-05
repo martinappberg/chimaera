@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-title-bar-shown"
+description = "Enables the title_bar_shown command without any pre-configured scope."
+commands.allow = ["title_bar_shown"]
+
+[[permission]]
+identifier = "deny-title-bar-shown"
+description = "Denies the title_bar_shown command without any pre-configured scope."
+commands.deny = ["title_bar_shown"]
