@@ -14,6 +14,7 @@ import {
   unreadFor,
   waitingReportFor,
   wake,
+  wakeAskFor,
   wakeRequestFor,
 } from "./comms.svelte";
 import type { Session } from "./sessions";
@@ -42,6 +43,7 @@ describe("a thread's waiting report", () => {
     commsStore.wakeRequests = parseComms({ wake_requests: [{ ...REQ, reason: "report" }] }).wake_requests;
     const r = waitingReportFor("s-2");
     expect(r !== null && isReport(r)).toBe(true);
+    expect(wakeAskFor("s-2")).toBeNull();
     expect(glyphState(idle)).toBe("done");
     expect(glyphTitle(idle)).toBe("loader refactor finished — its report waits here");
   });
@@ -49,6 +51,7 @@ describe("a thread's waiting report", () => {
   it("is not what an ask is: that one turns the glyph to attention", () => {
     commsStore.wakeRequests = parseComms({ wake_requests: [REQ] }).wake_requests;
     expect(waitingReportFor("s-2")).toBeNull();
+    expect(wakeAskFor("s-2")?.id).toBe("w-1");
     expect(glyphState(idle)).toBe("attn");
     expect(glyphTitle(idle)).toBe("loader refactor sent a message — wake it?");
   });

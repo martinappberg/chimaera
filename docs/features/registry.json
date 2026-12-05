@@ -929,6 +929,7 @@
       "page": "docs/features/workbench.md",
       "paths": [
         "web-ui/src/lib/layout/**",
+        "web-ui/src/lib/workspace/stripChips.ts",
         "crates/chimaera-server/src/workspaces.rs",
         "crates/chimaera-server/src/view_state.rs",
         "crates/chimaera-server/src/quickopen.rs",
