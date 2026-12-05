@@ -60,7 +60,7 @@ gate.
 | `notify.rs` | The platform notifier: macOS `UNUserNotificationCenter` + click delegate + dock tile (needs a signed `.app` — unbundled dev builds degrade to none), `notify-rust` on Linux/Windows. Identifiers encode the click route. |
 | `windows.rs` | The per-window registry (round-trips window↔workspace). Repeated ids load once (the first record wins). |
 | `update.rs` | The auto-updater intent chain (consume-once, expiry) + the kept outcome of every signed-update check (`status`/`check`, behind `app_update_status`). |
-| `menu.rs` | The menu bar. Page-owned items reach the focused window as a `menu` event; Reload Window instead evaluates a fixed script (`RELOAD_WINDOW_JS`) that calls the page's reload hook, so a page that never booted (no listener) still reloads. Settings… is enabled for any focused daemon window, Home included (`shell::focused_daemon_open`); a login-node terminal window (no settings surface) disables it. |
+| `menu.rs` | The menu bar. On Windows WebView2 keeps keystrokes from the menu, so the page runs the page-owned chords itself (`menuChord` in web-ui `shared/keys.ts`), and New Window and Quit carry no accelerator there. Page-owned items reach the focused window as a `menu` event; Reload Window instead evaluates a fixed script (`RELOAD_WINDOW_JS`) that calls the page's reload hook, so a page that never booted (no listener) still reloads. Settings… is enabled for any focused daemon window, Home included (`shell::focused_daemon_open`); a login-node terminal window (no settings surface) disables it. |
 | `tray.rs` | The menu-bar / system-tray status item (`tray-icon` feature). |
 
 ## The command lockstep

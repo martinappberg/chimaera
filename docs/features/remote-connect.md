@@ -157,6 +157,11 @@ A login-node pool routes as before: a pinned node gets its own relay connection,
 reached through the alias rides the alias's connection. Design and reasons:
 [SSH relay](../design/ssh-relay-plan.md).
 
+**On Windows**, Chimaera keeps the built-in OpenSSH client off the two umac-128 MACs, which that client
+(OpenSSH_for_Windows 9.5p2) computes wrongly: against a server that picks one, the connection ended
+before sign-in with "Corrupted MAC on input". Every ssh and scp Chimaera starts there carries a `MACs`
+option: the host's own effective list (a `MACs` line in your ssh config included) without those two.
+
 **On Windows**, askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
 over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above). The
 "one ControlMaster per host" behavior below describes the ControlMaster transport.
