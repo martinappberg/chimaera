@@ -1,0 +1,90 @@
+//! `chimaera agent-hook` run as an agent runs it: the real binary, so the
+//! status line's detached post (a copy of this binary) is the real one,
+//! which the server crate's unit tests can't start.
+
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const EXE: &str = env!("CARGO_BIN_EXE_chimaera");
+
+/// A daemon that reads the post but never answers: the status line ends
+/// without waiting for it (and, on Unix, prints the user's own line), its
+/// output ends with it (the copy holds none of its pipes), and the post
+/// still arrives.
+#[test]
+fn the_status_line_never_waits_for_a_stalled_daemon() {
+    let dir = chimaera_core::test_support::temp_path("chimaera-hook-detached");
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = dir.join("s-int1-statusline.hdr");
+    std::fs::write(&header, "Authorization: Bearer STALLKEY\n").unwrap();
+    let input = br#"{"model":{"id":"opus"}}"#;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (posted, request) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = conn.read(&mut chunk) {
+            got.extend_from_slice(&chunk[..n]);
+            if n == 0 || got.ends_with(b"}}") {
+                break;
+            }
+        }
+        posted.send(String::from_utf8_lossy(&got).into_owned()).ok();
+        // Never answers; the copy gives up at its own budget.
+        std::thread::sleep(Duration::from_secs(5));
+    });
+
+    // A freshly linked binary's first start can take seconds (a virus
+    // scanner's first look on Windows): started once before the timed run.
+    let warm = Command::new(EXE)
+        .args(["agent-hook", "statusline"])
+        .output()
+        .unwrap();
+    assert_eq!(warm.status.code(), Some(2), "{warm:?}");
+
+    let mut command = Command::new(EXE);
+    command
+        .args(["agent-hook", "statusline", "--port", &port.to_string()])
+        .args(["--session", "s-int1", "--header"])
+        .arg(&header);
+    #[cfg(unix)]
+    command.args(["--passthrough", "printf 'line:'; cat"]);
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    // Reads stdout and stderr to their end, as an agent does.
+    let output = child.wait_with_output().unwrap();
+    let took = started.elapsed();
+
+    assert!(output.status.success(), "{output:?}");
+    // Waiting for the daemon would cost the post's whole 2 s budget.
+    assert!(took < Duration::from_millis(1900), "{took:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    if cfg!(unix) {
+        assert_eq!(stdout, "line:{\"model\":{\"id\":\"opus\"}}\n");
+    } else {
+        assert_eq!(stdout, "");
+    }
+
+    let request = request.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        request.starts_with("POST /api/v1/agent-events/s-int1?event=statusline HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.contains("\r\nAuthorization: Bearer STALLKEY\r\n"),
+        "{request}"
+    );
+    assert!(request.ends_with(std::str::from_utf8(input).unwrap()));
+}
