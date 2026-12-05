@@ -1124,10 +1124,11 @@ async fn fs_markdown_reports_frontmatter_alerts_ids_and_tasks() {
 #[tokio::test]
 async fn fs_xlsx_pages_sheets_of_a_workbook() {
     let state = test_state();
-    let fixture = format!(
+    // Encoded: a checkout path may hold spaces, which a request URI cannot.
+    let fixture = urlencode(&format!(
         "{}/src/tests/fixtures/sample.xlsx",
         env!("CARGO_MANIFEST_DIR")
-    );
+    ));
 
     // Default sheet (the first) carries the whole sheet list.
     let (status, json) = request(

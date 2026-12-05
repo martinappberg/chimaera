@@ -92,6 +92,11 @@ and cluster-only connections). Replacement resolution precedes any daemon stop.
   The CLI and the app change `hosts.json` under one lock (`hosts.json.lock`), each change
   re-read from disk first, so neither writes back a stale copy over the other's.
 
+**On Windows**, Chimaera keeps the built-in OpenSSH client off the two umac-128 MACs, which that client
+(OpenSSH_for_Windows 9.5p2) computes wrongly: against a server that picks one, the connection ended
+before sign-in with "Corrupted MAC on input". Every ssh and scp Chimaera starts there carries a `MACs`
+option: the host's own effective list (a `MACs` line in your ssh config included) without those two.
+
 **On Windows**, the built-in OpenSSH has no ControlMaster, so every ssh call is its own connection
 (`ControlMaster=no`, `ControlPath=none`): key auth works but is slower, and password/2FA hosts
 prompt once per ssh call. Askpass uses the app exe itself as `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`)
