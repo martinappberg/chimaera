@@ -1335,6 +1335,48 @@ pub(crate) async fn post_to_parent(
     if text.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "nothing to send");
     }
+    // The reply already waits for the parent as the thread's own report:
+    // the click hands that over, instead of saying the same thing twice.
+    if let Some(reader) = reader(&state, &parent.sid).filter(|r| r.chat && r.alive) {
+        let waits = unread_now(&state, &reader).await.iter().any(|e| {
+            e.note
+                .as_ref()
+                .is_some_and(|n| n.report && n.from_sid == id && reports_reply(&n.text, text))
+        });
+        if waits {
+            // Mid-turn it reads the report at its next step, as it would
+            // have read this.
+            if reader.busy {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            user_stepped_in(&state, &reader.sid);
+            let why = "[chimaera delivered this while you were idle: the user sent it to you]";
+            match deliver_all(
+                &state,
+                &reader,
+                Some(why),
+                chimaera_agent::model::ORIGIN_AGENT,
+            )
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    let ws = reader.ws.clone();
+                    {
+                        let mut st = crate::lock(&state.comms.inner);
+                        if let Some(list) = st.requests.get_mut(&ws) {
+                            list.retain(|r| r.to_sid != reader.sid);
+                        }
+                        bump(&mut st, &ws);
+                    }
+                    state.changes.notify_waiters();
+                    crate::history::act(&state, &ws, "you", "wake_agent", Some(&reader.sid), None);
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                // Read meanwhile, or not deliverable: send it as asked.
+                _ => {}
+            }
+        }
+    }
     let text = if text.len() > TO_PARENT_KEEP {
         let mut cut = TO_PARENT_KEEP;
         while !text.is_char_boundary(cut) {
@@ -1369,6 +1411,17 @@ const REPORT_ANSWER_MAX: usize = 1200;
 const REPORT_ASKED_MAX: usize = 200;
 /// What leads a report's answer; [`report_answer`] reads it back.
 const REPORT_ANSWER_LEAD: &str = "Answer: ";
+
+/// Whether the report `report` carries the reply `reply` (as the user hands
+/// one up with "Send to parent"): its answer, up to where a long one was
+/// cut, is how the reply begins. Whitespace is not compared.
+fn reports_reply(report: &str, reply: &str) -> bool {
+    let fold = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let answer = report_answer(report);
+    let answer = answer.split("…\n[cut here:").next().unwrap_or(answer);
+    let answer = fold(answer);
+    !answer.is_empty() && fold(reply).starts_with(&answer)
+}
 
 /// A report's answer alone, for the one line the parent's waiting bar shows.
 fn report_answer(text: &str) -> &str {

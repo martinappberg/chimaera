@@ -1043,6 +1043,48 @@ async fn a_waiting_report_is_read_on_wake_and_at_once_under_always() {
     assert_eq!(waiting[0]["reason"], "report");
     let wid = waiting[0]["id"].as_str().unwrap().to_string();
 
+    // "Send to parent" on the reply that already waits as a report hands
+    // the report over: the parent reads the answer once.
+    {
+        let (_, parent) = start_chat(&state, &ws, serde_json::json!({})).await;
+        let p3 = parent["id"].as_str().unwrap().to_string();
+        let t3 = start_proposed(&state, &ws, &p3, "Job 9").await;
+        let answer = "Job 9 hit the wall time.\n\nRaise it to 4 h.";
+        assert!(comms::send_turn_report(&state, &t3, None, answer, now).await);
+        let (status, out) = request(
+            &state,
+            Method::POST,
+            &format!("/api/v1/sessions/{t3}/to-parent"),
+            Some(serde_json::json!({"text": answer})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+        let got = journal_lines(&state, &p3, "Job 9 hit the wall time.", 1).await;
+        let line = got[0].to_string();
+        assert!(line.contains("the user sent it to you"), "{line}");
+        assert_eq!(
+            line.matches("Job 9 hit the wall time.").count(),
+            1,
+            "{line}"
+        );
+        assert!(wake_requests(&state, &ws)
+            .await
+            .iter()
+            .all(|r| r["to_sid"] != p3.as_str()));
+        let sent = state
+            .timeline
+            .in_memory(&ws)
+            .await
+            .iter()
+            .filter(|e| {
+                e.note
+                    .as_ref()
+                    .is_some_and(|n| n.to.as_deref() == Some(p3.as_str()))
+            })
+            .count();
+        assert_eq!(sent, 1, "no second message was posted");
+    }
+
     // Another agent's message asks about the same idle parent: the ask
     // takes the report's place, under the same id, and is announced.
     let out = tool(

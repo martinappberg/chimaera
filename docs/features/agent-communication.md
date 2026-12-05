@@ -121,6 +121,10 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
     with the reason that the user sent it: the click is the user's say-so. The bound Mastermind is not woken this way.
   - **Long replies are cut.** A reply longer than a message is cut, ending with
     "[cut here: read_agent ⟨thread id⟩ shows the whole reply]".
+  - **Not said twice.** When the reply already waits for the parent as the thread's own
+    report ([below](#a-proposed-threads-report)), the click hands that report over (an idle
+    parent starts and reads it; one mid-turn reads it at its next step) and posts no second
+    message (`reports_reply`).
   - **Refused (409)** while threads or agent communication are switched off, and when the parent
     is not running. Empty text is 400.
 
