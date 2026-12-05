@@ -295,7 +295,10 @@ app-build` (never the root `cargo`).
   checks the app's certificate/team, stapled ticket, Gatekeeper acceptance, and live plugin
   execution. It then separately notarizes and staples the DMG, verifies its signature,
   and requires Gatekeeper acceptance before publication. PR bundles keep their ad hoc signature. See
-  [signing setup](../agent-guides/releases.md#macos-signing-and-notarization).
+  [signing setup](../agent-guides/releases.md#macos-signing-and-notarization). A signed Windows
+  release Authenticode-signs the app, uninstaller and installer during `tauri build`, so the
+  updater signature covers the signed installer, and checks both before publishing
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)).
 - **Every check's outcome is kept** (`update::status`: this version, `checked_at`, `available`, the
   failure's `error`, `dev`): `app_update_status(refresh)` answers from it instantly, so a window opened
   after the 6-hourly `app-update` broadcast still learns of the update, and `refresh` is the explicit
@@ -390,7 +393,9 @@ app-build` (never the root `cargo`).
   prelude (preludes are PowerShell there, run once with their variables carried over:
   [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
   plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
-  engine there), and code signing. `connect` has no long-lived ssh
+  engine there), and code signing: it is wired through Azure Artifact Signing but off until its
+  repository variables are set, so releases install unsigned and SmartScreen warns until then
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `notify/toast_identity.rs` (the AppUserModelID),

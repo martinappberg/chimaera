@@ -227,6 +227,13 @@ staple the DMG and check its signature and Gatekeeper acceptance before the
 action can publish it. The DMG's notarization is separate from the app's.
 Credential setup:
 [releases.md](../../docs/agent-guides/releases.md#macos-signing-and-notarization).
+Windows Authenticode signing (Azure Artifact Signing) stays off until its
+repository variables are set. When on, the release injects
+`bundle.windows.signCommand` (`scripts/windows-release-signing.mjs`) through
+`--config`, never through `tauri.conf.json`. A gate then checks the signatures
+of the installer and the app it carries, and the updater `.sig` over the signed
+installer, before upload:
+[releases.md](../../docs/agent-guides/releases.md#windows-signing-azure-artifact-signing).
 Keep `Entitlements.plist` wired into the bundle:
 Wasmtime 49 uses mmap/mprotect, so `allow-jit` alone cannot authorize its code
 pages. Missing `allow-unsigned-executable-memory` kills the daemon with
