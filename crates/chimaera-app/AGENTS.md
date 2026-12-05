@@ -12,7 +12,9 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    twice on purpose. Never fold it into the root workspace; use `just app-dev` /
    `just app-check` / `just app-build` ([why](REFERENCE.md#its-own-standalone-cargo-workspace)).
 2. **One binary, three roles, selected by argv in `main.rs`:** the shell,
-   `--daemon`, and the lightweight `--askpass` relay ([detail](REFERENCE.md#one-binary-three-roles)).
+   `--daemon`, and the lightweight `--askpass` relay; before all three, `agent-hook …`, the
+   status line and SessionStart hook command the daemon writes into sessions' settings
+   ([detail](REFERENCE.md#one-binary-three-roles)).
 3. **Windows runs the same way:** `--daemon` is this exe there too, stopped
    in-band (`POST /api/v1/stop`); `app.yml`'s `windows` job is the compile gate
    ([detail](REFERENCE.md#windows-runs-the-same-way)).
@@ -24,7 +26,7 @@ One line each; the full ownership per file is in the
 
 | File | What it owns |
 |---|---|
-| `main.rs` | The 3-role argv dispatch (order is load-bearing). |
+| `main.rs` | The 3-role argv dispatch, after the `agent-hook` check (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
