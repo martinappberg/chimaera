@@ -84,6 +84,11 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   `keys.mastermind` is hidden while the Mastermind is off (`settings/gates.ts`). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
+- **Keyboard lists the app menu's own chords too.** Below the rebindable `keys.*` rows, the
+  native app's fixed menu chords (Close view, New agent, New window, Reload window, …) are
+  shown read-only from `APP_MENU` (`shared/keys.ts`), so the whole map lives in one place. An
+  item with no chord on this platform has no row: New Window has none on Windows, where Ctrl+Shift+N
+  is the page's New Empty Pane ([native-app.md](native-app.md)).
 
 ## Updates status
 

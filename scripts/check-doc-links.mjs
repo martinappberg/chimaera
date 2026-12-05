@@ -6,14 +6,15 @@
 //
 // Zero deps. Run: `node scripts/check-doc-links.mjs` (CI uses it).
 // Scope: tracked + untracked-not-ignored *.md (so it sees new docs before commit).
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
 
 const root = execSync('git rev-parse --show-toplevel').toString().trim();
 // Test fixtures are inputs to parsers (a mycelium `.living/` tree, sample
 // documents with deliberately broken links), not documentation: skipped.
-const files = execSync("git ls-files -co --exclude-standard '*.md'", { cwd: root })
+// No shell: cmd.exe would hand git the quotes, and the pattern would match nothing.
+const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '*.md'], { cwd: root })
   .toString().split('\n').filter(Boolean)
   // A tracked document may have been deleted or moved without staging yet.
   .filter((f) => existsSync(join(root, f)))

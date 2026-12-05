@@ -52,6 +52,10 @@ function global:prompt {
     $code = if ($ok) { 0 }
         elseif ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne $global:__chimaera_lec) { $global:LASTEXITCODE }
         else { 1 }
+    # A program stopped by Ctrl+C exits with STATUS_CONTROL_C_EXIT (0xC000013A).
+    # Report it as 130, the code POSIX shells give, so the daemon reads the
+    # user's own stop the same way on every platform.
+    if ($code -eq -1073741510) { $code = 130 }
     $marks = ''
     if ($global:__chimaera_in_command) {
         $marks += __chimaera_osc "133;D;$code"

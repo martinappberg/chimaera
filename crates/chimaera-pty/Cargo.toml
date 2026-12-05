@@ -17,6 +17,7 @@ portable-pty.workspace = true
 alacritty_terminal.workspace = true
 
 [dev-dependencies]
+chimaera-core = { workspace = true, features = ["test-support"] }
 chimaera-wire-fixtures.workspace = true
 serde_json.workspace = true
 
