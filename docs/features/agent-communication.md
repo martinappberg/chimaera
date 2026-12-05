@@ -140,13 +140,15 @@ on the per-session MCP endpoint ([linked-terminals.md](linked-terminals.md#the-m
   (`agents.threads.reportsWake`, default on) switches that off; then, and with the wake
   setting on **Never**, the report waits: the parent's rail row shows a small return mark and
   its chat a plain line above the composer (the thread's name, "finished", the answer on one
-  line, **Leave** · **Wake**). Wake reads everything waiting in one turn. With the wake setting
+  line, **Leave** · **Wake**). It asks nothing of the user, so it raises no attention mark and
+  no chip in the focus strip. Wake reads everything waiting in one turn. With the wake setting
   on **Always** the report starts the parent whatever the switch says.
 - **Where it lives.** `episodes.rs` (`record`: a chat turn that ended `finished`), `comms.rs`
   (`report_turn`, `send_turn_report`, `turn_is_final`, `turn_report`, `Sent::Report`,
   `Plan::Waiting`, `show_waiting`, `REASON_REPORT`), `agent_state.rs` (`Lineage.proposed`),
   `timeline.rs` (`Note.report`), `workspace/comms.svelte.ts` (`isReport`,
-  `waitingReportFor`), `chat/WakeRequestBar.svelte`, the rail row in `App.svelte`.
+  `waitingReportFor`; `wakeAskFor` is what the session mark and the focus strip read, and
+  it leaves a report out), `chat/WakeRequestBar.svelte`, the rail row in `App.svelte`.
 - **Key behaviors.**
   - **What is sent.** One message from the thread: that it is an automatic report and needs no
     reply, what the thread was asked (one line), and its answer, cut at about 1200 bytes with
