@@ -129,7 +129,10 @@
     flex-basis: 0;
     min-width: 0;
     min-height: 0;
+    /* clip, not hidden, for the reason on Pane's .pane: the exec ring reaches
+       1px past the pane, which is enough to make a hidden cell scrollable. */
     overflow: hidden;
+    overflow: clip;
   }
 
   /* The divider doubles as the visual gap between pane cards; a slim line

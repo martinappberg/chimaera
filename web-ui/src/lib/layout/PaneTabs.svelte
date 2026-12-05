@@ -42,7 +42,10 @@
   import FileIcon from "../shared/FileIcon.svelte";
   import FolderIcon from "../shared/FolderIcon.svelte";
   import { browserTitles, targetLabel } from "../browser/proxy";
-  import { agentBrowser, browserLinks } from "../browser/agentBrowserRuntime";
+  import { browserLinks } from "../browser/agentBrowserRuntime";
+  import LinkChips from "../workspace/LinkChips.svelte";
+  import ChangesChip from "../workspace/ChangesChip.svelte";
+  import type { LinkChip } from "../workspace/linkChips";
   import { paneViewsPossible } from "../shared/paneViewRoute";
   import ExtensionsGlyph from "../plugins/ExtensionsGlyph.svelte";
   import { workspacePlugins } from "../plugins/store";
@@ -59,6 +62,9 @@
     /** terminal session id -> agent session id (the linked-terminal edges). */
     links: Map<string, string>;
     linkCtrl: LinkCtrl;
+    /** The active session's links (`workspace/linkChips.ts`), drawn here
+     *  unless that session is a chat, which draws them in its own bar. */
+    linkChips?: LinkChip[];
     /** The window's workspace (a browser tab shares with its agents). */
     wsId?: string | null;
     dropSpot: DropSpot | null;
@@ -76,6 +82,7 @@
     fileNames,
     links,
     linkCtrl,
+    linkChips = [],
     wsId = null,
     dropSpot,
     ctrl,
@@ -90,16 +97,6 @@
       : null;
   });
 
-  /** Chips on an AGENT pane: the terminals this agent holds a leash to. */
-  const linkedTerminals = $derived.by(() => {
-    if (activeSession === null || activeSession.kind !== "agent") return [];
-    const out: string[] = [];
-    for (const [terminal, agent] of links) {
-      if (agent === activeSession.id) out.push(terminal);
-    }
-    return out;
-  });
-
   /** The pane's active tab, when it is a browser on a target. */
   const activeBrowser = $derived.by(() => {
     const t = node.tabs[node.active];
@@ -112,37 +109,6 @@
     activeBrowser !== null ? ($browserLinks.get(activeBrowser.id) ?? null) : null,
   );
 
-  /** Chips on an AGENT pane: the browser panes in this window shared with
-   *  it (one held elsewhere has nothing here to reveal). */
-  const linkedBrowsers = $derived.by(() => {
-    if (activeSession === null || activeSession.kind !== "agent") return [];
-    const out: { tab: string; label: string }[] = [];
-    for (const [tab, agent] of $browserLinks) {
-      if (agent !== activeSession.id) continue;
-      const fallback = linkCtrl.browserLabel(tab);
-      if (fallback === null) continue;
-      out.push({ tab, label: $browserTitles.get(tab) ?? fallback });
-    }
-    return out;
-  });
-
-  const browserDrive = agentBrowser.driveState;
-
-  /** Chip dot modifier for a shared browser pane: what is its agent doing? */
-  function browserChipState(tab: string): string {
-    const d = $browserDrive.get(tab);
-    if (d?.paused === true) return "queued";
-    if (d?.driving === true) return "exec";
-    return "ready";
-  }
-
-  function browserChipTitle(tab: string): string {
-    const d = $browserDrive.get(tab);
-    const doing =
-      d?.paused === true ? "paused, you took over" : d?.driving === true ? "the agent is driving it" : "shared";
-    return `browser pane · ${doing} — click to show`;
-  }
-
   /** Back-reference on a TERMINAL pane: the agent holding its leash. */
   const linkedAgentId = $derived(
     activeSession !== null && activeSession.kind === "shell"
@@ -154,30 +120,9 @@
     return labelSession(names, sessions, id);
   }
 
-  /** Chip dot modifier for a linked terminal: what is that shell doing? */
-  function chipState(id: string): string {
-    const s = sessions.get(id);
-    if (s === undefined || !s.alive) return "quiet";
-    if (s.exec_stage === "executing") return "exec";
-    if (s.exec_stage === "queued") return "queued";
-    if (s.phase === "running") return "busy";
-    return "ready";
-  }
-
-  function chipTitle(id: string): string {
-    const s = sessions.get(id);
-    const doing =
-      s === undefined || !s.alive
-        ? "exited"
-        : s.exec_stage === "executing"
-          ? "agent is running a command here"
-          : s.exec_stage === "queued"
-            ? "agent exec queued for the prompt"
-            : s.phase === "running"
-              ? "a command is running"
-              : "at the prompt";
-    return `linked terminal · ${doing} — click to focus`;
-  }
+  /** A chat draws its links and changed files in its own bar
+   *  (a terminal view has no second bar, so this one keeps them). */
+  const chatBar = $derived(activeSession !== null && activeSession.ui === "chat");
 
   /** The chat⇄terminal toggle target for the active agent session, when the
    *  agent supports the structured chat surface; null hides the control. */
@@ -510,9 +455,9 @@
 
   /** The chip opens this session's changes review (its touched files, on the
    *  git status/diff APIs) in a pane — Cmd/Ctrl forces a fresh split. */
-  function openChanges(e: MouseEvent): void {
+  function openChanges(newSplit: boolean): void {
     if (activeTerminal === null) return;
-    ctrl.openChangesFrom(node.id, activeTerminal.sessionId, e.metaKey || e.ctrlKey);
+    ctrl.openChangesFrom(node.id, activeTerminal.sessionId, newSplit);
   }
 
   function paneMenu(): ContextMenuEntry[] {
@@ -1012,50 +957,12 @@
     {/if}
   </div>
 
-  <!-- Linked-terminal chips: on an agent pane, the complete map of the
-       terminals it holds; on a linked terminal, the way back to its agent.
-       Always visible (the bond is state, not chrome), hue = the agent's. -->
-  {#if (linkedTerminals.length > 0 || linkedBrowsers.length > 0) && activeSession !== null}
-    {@const hue = agentHue(activeSession.id)}
-    <div class="links" role="group" aria-label="linked terminals and browser panes">
-      {#each linkedTerminals as tid (tid)}
-        <span class="chip" style:--hue={hue}>
-          <button class="chip-main" title={chipTitle(tid)} onclick={() => linkCtrl.reveal(tid, node.id)}>
-            <span class="chip-dot {chipState(tid)}"></span>
-            <span class="chip-name">{sessionLabel(tid)}</span>
-          </button>
-          <button class="chip-x" title="unlink" aria-label="unlink {sessionLabel(tid)}" onclick={() => linkCtrl.unlink(tid)}>&times;</button>
-        </span>
-      {/each}
-      {#each linkedBrowsers as b (b.tab)}
-        <span class="chip" style:--hue={hue}>
-          <button class="chip-main" title={browserChipTitle(b.tab)} onclick={() => linkCtrl.revealBrowser(b.tab)}>
-            <span class="chip-dot {browserChipState(b.tab)}"></span>
-            <svg class="chip-globe" viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3" />
-              <path d="M2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14M8 2C6.2 3.7 5.4 5.7 5.4 8s.8 4.3 2.6 6" fill="none" stroke="currentColor" stroke-width="1.1" />
-            </svg>
-            <span class="chip-name">{b.label}</span>
-          </button>
-          <button class="chip-x" title="stop sharing" aria-label="stop sharing {b.label}" onclick={() => linkCtrl.unlinkBrowser(b.tab)}>&times;</button>
-        </span>
-      {/each}
-    </div>
-  {:else if linkedAgentId !== null && activeSession !== null}
-    <div class="links" role="group" aria-label="linked agent">
-      <span class="chip" style:--hue={agentHue(linkedAgentId)}>
-        <button
-          class="chip-main"
-          title="linked to this agent — click to jump"
-          onclick={() => linkCtrl.reveal(linkedAgentId, node.id)}
-        >
-          <svg class="chip-spark" viewBox="0 0 16 16" width="9" height="9" aria-hidden="true">
-            <path d="M8 1.5v13M1.5 8h13M3.9 3.9l8.2 8.2M12.1 3.9l-8.2 8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-          </svg>
-          <span class="chip-name">{sessionLabel(linkedAgentId)}</span>
-        </button>
-        <button class="chip-x" title="unlink" aria-label="unlink from agent" onclick={() => linkCtrl.unlink(activeSession.id)}>&times;</button>
-      </span>
+  <!-- Link chips: on an agent's terminal view, the complete map of what it
+       holds; on a linked terminal, the way back to its agent. Always visible
+       (the bond is state, not chrome), hue = the agent's. -->
+  {#if !chatBar && linkChips.length > 0}
+    <div class="links-slot">
+      <LinkChips chips={linkChips} label={linkChips.some((c) => c.kind === "agent") ? "linked agent" : "linked terminals and browser panes"} variant="tab-bar" />
     </div>
   {/if}
 
@@ -1095,25 +1002,10 @@
         {/if}
       </button>
     {/if}
-    {#if touched !== null}
-      <!-- Hook-derived "files changed": a quiet chip that opens the session's
-           git-diff review in a pane. Not hover-gated — it is information. -->
-      <button
-        class="touched-chip"
-        title="review the {touched.length} file{touched.length === 1
-          ? ''
-          : 's'} this agent changed — opens a diff (⌘-click for a new split)"
-        onclick={(e) => {
-          e.stopPropagation();
-          openChanges(e);
-        }}
-      >
-        <svg class="touched-edit" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" />
-          <path d="M13.5 6.5l4 4" />
-        </svg>
-        {touched.length} file{touched.length === 1 ? "" : "s"} changed
-      </button>
+    {#if touched !== null && !chatBar}
+      <!-- Hook-derived "files changed": opens the session's git-diff review
+           in a pane. Not hover-gated — it is information. -->
+      <ChangesChip count={touched.length} variant="tab-bar" onOpen={openChanges} />
     {/if}
     {#if zoomed}
       <!-- Persistent while zoomed — the always-visible exit. Reads as an
@@ -1271,7 +1163,7 @@
         <div class="link-menu-title">link to agent</div>
         {#each agentChoices as a (a.id)}
           <button class="overlay-row link-menu-item" role="menuitem" onclick={() => chooseAgent(a.id)}>
-            <span class="chip-dot menu-dot" style:--hue={agentHue(a.id)}></span>
+            <span class="menu-dot" style:--hue={agentHue(a.id)}></span>
             <span class="link-menu-name">{sessionLabel(a.id)}</span>
             {#if menuLinkedId === a.id}
               <span class="link-menu-state">linked · click to unlink</span>
@@ -1291,7 +1183,10 @@
     display: flex;
     align-items: stretch;
     height: var(--pane-tab-height);
+    /* clip, not hidden: a hidden bar scrolls to a focused control past its
+       edge in a very narrow pane, taking the tabs out of sight. */
     overflow: hidden;
+    overflow: clip;
     border-bottom: 1px solid var(--edge);
     padding: 0 4px 0 0;
     user-select: none;
@@ -1662,152 +1557,15 @@
     background: var(--accent);
   }
 
-  /* --- linked-terminal chips ------------------------------------------- */
+  /* --- link chips (workspace/LinkChips.svelte) -------------------------- */
 
-  .links {
-    flex: none;
+  /* No min-width: 0: the chips' floors are this slot's minimum, and the
+     tab strip (which scrolls) gives way past them. */
+  .links-slot {
+    flex: 0 1 auto;
     display: flex;
     align-items: center;
-    gap: 4px;
     padding: 0 4px;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  /* One chip = the visible bond: agent hue, quiet until something happens. */
-  .chip {
-    display: flex;
-    align-items: center;
-    height: 18px;
-    border: 1px solid hsl(var(--hue) 45% 55% / 0.45);
-    border-radius: 9px;
-    background: hsl(var(--hue) 50% 55% / 0.08);
-    color: var(--fg);
-    font-family: var(--name-font);
-    font-size: var(--text-xs);
-    max-width: 150px;
-    min-width: 0;
-  }
-
-  .chip-main {
-    appearance: none;
-    border: none;
-    background: none;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    height: 100%;
-    padding: 0 2px 0 7px;
-    font: inherit;
-    color: inherit;
-    cursor: pointer;
-    min-width: 0;
-  }
-
-  .chip-name {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .chip-spark,
-  .chip-globe {
-    flex: none;
-    color: hsl(var(--hue) 55% 55%);
-  }
-
-  /* The globe sits close to its dot: one mark, two facts (state, kind). */
-  .chip-globe {
-    margin-left: -2px;
-  }
-
-  .chip-dot {
-    flex: none;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-  }
-
-  /* Chip dot states: what the linked shell is doing right now. */
-  .chip-dot.ready {
-    background: hsl(var(--hue) 40% 55% / 0.55);
-  }
-
-  .chip-dot.busy {
-    background: var(--accent);
-  }
-
-  .chip-dot.quiet {
-    background: none;
-    border: 1px solid var(--muted);
-    opacity: 0.6;
-  }
-
-  /* Agent exec queued: hollow agent-hue ring, waiting its turn. */
-  .chip-dot.queued {
-    background: none;
-    border: 1.5px solid hsl(var(--hue) 60% 55%);
-  }
-
-  /* Agent exec running: the leash is being pulled — a gentle hue pulse. The
-     halo is a STATIC disc on a pseudo-element breathed via transform/opacity
-     (composited) instead of box-shadow keyframes (a repaint per frame for
-     the whole agent turn). */
-  .chip-dot.exec {
-    position: relative;
-    background: hsl(var(--hue) 65% 55%);
-  }
-
-  .chip-dot.exec::after {
-    content: "";
-    position: absolute;
-    inset: -3.5px;
-    pointer-events: none;
-    border-radius: 50%;
-    background: hsl(var(--hue) 65% 55% / 0.35);
-    opacity: 0;
-    transform: scale(0.5);
-    animation: chip-pulse 1.4s ease-in-out infinite;
-  }
-
-  @keyframes chip-pulse {
-    50% {
-      opacity: 1;
-      transform: scale(1);
-    }
-  }
-
-  /* Hidden document: nobody sees the pulse — stop burning frames (the
-     html.app-hidden contract; see app.css). */
-  :global(html.app-hidden) .chip-dot.exec::after {
-    animation-play-state: paused;
-  }
-
-  .chip-x {
-    appearance: none;
-    border: none;
-    background: none;
-    padding: 0 6px 0 2px;
-    font: inherit;
-    font-size: var(--text-md);
-    line-height: 1;
-    color: var(--muted);
-    cursor: pointer;
-    opacity: 0;
-    flex: none;
-    transition:
-      opacity 0.12s ease,
-      color 0.12s ease;
-  }
-
-  .chip:hover .chip-x {
-    opacity: 0.7;
-  }
-
-  .chip-x:hover {
-    opacity: 1;
-    color: var(--fg);
   }
 
   /* --- link-to-agent menu ------------------------------------------------
@@ -1835,6 +1593,10 @@
   }
 
   .menu-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
     background: hsl(var(--hue) 55% 55%);
   }
 
@@ -1850,12 +1612,6 @@
     padding-left: 10px;
     font-size: var(--text-xs);
     color: var(--muted);
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .chip-dot.exec::after {
-      animation: none;
-    }
   }
 
   /* --- controls at the bar's right edge --- */
@@ -2022,39 +1778,6 @@
     color: var(--muted);
   }
 
-  /* --- "N files changed" chip: opens the session's diff review --- */
-
-  .touched-chip {
-    appearance: none;
-    border: none;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font: inherit;
-    font-size: var(--text-xs);
-    font-variant-numeric: tabular-nums;
-    color: var(--muted);
-    background: color-mix(in srgb, var(--fg) 7%, transparent);
-    padding: 0 7px;
-    height: 18px;
-    border-radius: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition:
-      background-color 0.12s ease,
-      color 0.12s ease;
-  }
-
-  .touched-edit {
-    flex: none;
-    opacity: 0.8;
-  }
-
-  .touched-chip:hover {
-    background: color-mix(in srgb, var(--fg) 12%, transparent);
-    color: var(--fg);
-  }
-
   /* Persistent while zoomed — the always-visible mouse exit from zoom.
      Collapse glyph + "restore" label: an action, not the "ZOOM" state. */
   .zoom-badge {
@@ -2085,8 +1808,6 @@
     outline-offset: -2px;
   }
   @container pane-chrome (max-width: 560px) {
-    .touched-chip { display: none; }
     .ref-target { display: none; }
-    .links { max-width: 72px; }
   }
 </style>
