@@ -32,7 +32,8 @@ One line each; the full ownership per file is in the
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |
 | `shell/commands.rs::open_external` | The ONLY route from a rendered link to the user's browser; **http/https only**. |
-| `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives. **Local windows only.** |
+| `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
+| `shell/webview_drop.rs` | Windows: the paths of the dropped `File`s a page posts through WebView2. |
 | `shell/connect.rs` | The coalesced, cancellable `connect` flight, the host-row wire, `with_hosts` (the app's one path to hosts.json). |
 | `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
@@ -40,12 +41,12 @@ One line each; the full ownership per file is in the
 | `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
-| `shell/native_view.rs` + `shell/native_view/mac.rs` | Pane views as shell-owned `WKWebView`s (macOS), and the agent browser's app engine (`native_view_drive`). |
+| `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
 | `shell/mission_control.rs` · `shell/print_frame.rs` | macOS: Mission Control detection; a frame's `window.print()`. |
 | `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
+| `notify.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays; Windows: the AppUserModelID toasts and the taskbar use. |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `menu.rs` · `tray.rs` | The menu bar (none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |

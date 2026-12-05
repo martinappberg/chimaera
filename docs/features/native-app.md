@@ -55,7 +55,7 @@ app-build` (never the root `cargo`).
   capability names its web view's label (`authorize_daemon_origin`; for every daemon window
   the two labels are the same). Tauri hands a window-scoped capability to every web view in
   that window, so this keeps any future Tauri web view in a window from inheriting the grants.
-  Defence in depth: pane views are plain WKWebViews with no IPC. A page in a view reaches the
+  Defence in depth: pane views are plain web views (`WKWebView`, WebView2) with no IPC. A page in a view reaches the
   workbench only through the pane bridge (selections, references, the page API's theme, size,
   hover and `send`/`draft` — the last only after the person's own press, never while an agent
   drives the view; [files & previews](files-and-previews.md#embed-cards)).
@@ -71,8 +71,8 @@ app-build` (never the root `cargo`).
   and a tick's hold calls are time-boxed to 6 s), so a plugin's write there waits or is refused
   ([plugins](plugins.md#changing-documents-api-05)); an older host answers 404 and is not asked
   again, and a failed call never stalls a save.
-- **Pane views** (macOS): an HTML preview or browser pane is a `WKWebView` the shell owns,
-  laid over the pane — its own web process, so a heavy page can't freeze the window
+- **Pane views** (macOS and Windows): an HTML preview or browser pane is a web view the shell
+  owns (a `WKWebView`; on Windows a WebView2 controller, below), laid over the pane — its own web process, so a heavy page can't freeze the window
   ([files and previews](files-and-previews.md#rendered-previews), [browser pane](browser-pane.md#the-pane-ui)).
   It is a plain subview, never a Tauri web view: it has no IPC, and Tauri's window lookups
   (`get_webview_window`, which `deliver_to` uses) keep finding the window — a Tauri child web
@@ -95,8 +95,31 @@ app-build` (never the root `cargo`).
   [agent browser](agent-browser.md)'s app engine drives these views through `native_view_drive`
   (real NSEvent input, evals, native screenshots, the console/network rings; the calling
   window's own views only), and `native_view_show` with `agent` shows an agent's own page just
-  past the window's right edge, where WebKit keeps it running at full speed. macOS only, like
-  pane views.
+  past the window's right edge, where WebKit keeps it running at full speed.
+- **Pane views on Windows** (`shell/native_view/win.rs`): the same commands and events over
+  WebView2. A view is a controller the shell makes from the window's own WebView2 environment
+  (one browser process and profile, a renderer of its own per view), inside a clip-box child
+  window laid over the pane; it follows the pane's rect at the window's scale and zoom, window
+  moves and DPI changes. WebView2 has no content worlds, so the pane bridge runs in a DevTools
+  isolated world (`Page.addScriptToEvaluateOnNewDocument` with a `worldName`) and posts through
+  a binding that exists only in that world (`Runtime.addBinding` with `executionContextName`):
+  the page's scripts can reach neither, so a page cannot forge a chord, a link click, a
+  selection or a page send. The view's own accelerators and zoom keys are off; chords the page
+  leaves alone come back through the bridge, including F5 and Alt chords, and the workbench
+  steps the page's zoom. A text field in the page keeps its editing chords (Ctrl+Shift+Arrow
+  selects a word there instead of moving pane focus). Chromium never hands a wheel from one window to another, so over a
+  passive embed card the bridge holds the wheel back and the shell plays it into the window's
+  page. A renderer that dies is reloaded at most twice a minute. The agent browser drives a
+  view through its DevTools protocol (`win/agent.rs`: input events the page sees as trusted,
+  with no real pointer or keyboard focus moved; screenshots; evals in a world of the agent's
+  own). Its refusals are the macOS ones with two differences: the clipboard chords it refuses
+  are Ctrl+C / Ctrl+X / Ctrl+V and Shift+Delete (on macOS ⌘C / ⌘X / ⌘V and ⌃V), and a
+  ctrl-click is sent as a plain modified click (on macOS it is the context-menu gesture and
+  refused). A view asks the machine for nothing: no download, permission prompt, sign-in or
+  certificate dialog, external protocol handler or print preview, in a user's pane as in an
+  agent's. Linux has no pane views
+  yet: `native_view_show` refuses there and the page keeps its iframe
+  ([crates/chimaera-app/REFERENCE.md](../../crates/chimaera-app/REFERENCE.md#pane-views-on-windows)).
 - **The askpass wiring stays the app's own.** The local daemon is spawned without the app's
   `SSH_ASKPASS*` / `CHIMAERA_ASKPASS_*` variables (and a daemon that inherited them from an older
   app strips them from its sessions), so a terminal's `ssh` prompts on its tty and no agent can
@@ -134,7 +157,8 @@ app-build` (never the root `cargo`).
   coordinate math in `shell/drag.rs` — logical space on macOS, physical elsewhere).
   Quit cancels in-flight connects and closes every tunnel at once within 5 s.
   An OS file drop is the page's to handle (`disable_drag_drop_handler`); on a local window the
-  page asks `dropped_paths` where the dropped files live and references them in place
+  page asks `dropped_paths` where the dropped files live (macOS: the drag pasteboard; Windows: the
+  dropped files posted to the shell through WebView2, `shell/webview_drop.rs`) and references them in place
   ([drag-drop-and-uploads.md](drag-drop-and-uploads.md#native-app-tauri)).
   Closing a window removes its record (macOS convention) **except during quit** (guarded by an
   `AtomicBool quitting` so teardown doesn't forget every window). Geometry is saved on a slow 2s tick
@@ -320,6 +344,15 @@ app-build` (never the root `cargo`).
   (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
   on the clipboard as `CF_HDROP`.
+- **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
+  installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
+  process takes it explicitly at launch, so its windows group with a pinned shortcut however
+  it was started, and its toasts carry it (named and drawn from the shortcut). Without the shortcut (`/NS`, deleted, never
+  installed) toasts keep Windows PowerShell's id. An unbundled dev build takes an id of its
+  own and keeps a per-user Start-menu shortcut carrying it (`chimaera-dev (<checkout>)`, in a
+  per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
+  switch with the installed app
+  ([notifications](notifications.md#native-notifications-the-app)).
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
   connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
   hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
@@ -341,7 +374,8 @@ app-build` (never the root `cargo`).
   it), so that session's row shows no usage.
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
-  untouched for 3 days. It runs before restore, so a restored session writes any it lacks.
+  untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
+  untouched for an hour. It runs before restore, so a restored session writes any it lacks.
 - **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
   sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
   where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
@@ -352,11 +386,14 @@ app-build` (never the root `cargo`).
   typed line out of the output it keeps; and since a console's output ends only once it closes, a
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
-  PowerShell command), agent-plugin installs from Extensions, environment preludes (POSIX
-  snippets), a per-file size limit for plugin jobs, the [agent browser](agent-browser.md) (its
-  tools refuse and say why), and code signing. `connect` has no long-lived ssh
+  PowerShell command), agent-plugin installs from Extensions, `module load` in an environment
+  prelude (preludes are PowerShell there, run once with their variables carried over:
+  [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
+  plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
+  engine there), and code signing. `connect` has no long-lived ssh
   connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
+  `notify/toast_identity.rs` (the AppUserModelID),
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job
   (clippy, tests, native daemon smoke).
 

@@ -1925,7 +1925,8 @@
     if (s === null) return;
     // Asked now, while the drag that just ended is still the system's last:
     // on this computer's own daemon the files are referenced where they are.
-    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths() : null);
+    const files = picked.flatMap(({ file }) => (file === null ? [] : [file]));
+    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths(files) : null);
   }
 
   /** Upload each dropped file INTO `dir` (a file-manager folder target), then

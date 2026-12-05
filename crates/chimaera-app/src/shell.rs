@@ -37,6 +37,8 @@ mod restore;
 mod surface_tests;
 pub(crate) mod title_bar;
 mod unsaved;
+#[cfg(windows)]
+mod webview_drop;
 
 pub use restore::open_ui_window;
 
@@ -1391,6 +1393,10 @@ pub fn run() {
                         commands::emit_drag_leave(window.app_handle(), &target);
                     }
                     lock(&shell.done_drags).remove(window.label());
+                    #[cfg(windows)]
+                    if let Some(stash) = window.try_state::<webview_drop::DropStash>() {
+                        stash.forget(window.label());
+                    }
                     lock(&shell.transfers)
                         .retain(|_, t| t.source != window.label() && t.target != window.label());
                     lock(&shell.focus_order).retain(|l| l != window.label());
@@ -1471,6 +1477,8 @@ pub fn run() {
             // Route ssh auth prompts (password / 2FA) to the UI. Managed
             // before the listener starts so an early prompt finds the state.
             app.manage(native_view::NativeViews::default());
+            #[cfg(windows)]
+            app.manage(webview_drop::DropStash::default());
             app.manage(crate::askpass::Askpass::default());
             if let Err(e) = crate::askpass::install(&handle) {
                 // Non-fatal: hosts with key/agent auth still connect; only

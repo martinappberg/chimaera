@@ -11,7 +11,7 @@
    * label is its accessible name). Everything around it stays core's.
    *
    * The page runs where agents' pages run: a native view of its own in the
-   * macOS app (`shared/paneView.ts`), else a sandboxed frame inside the
+   * macOS and Windows apps (`shared/paneView.ts`), else a sandboxed frame inside the
    * navigation guard (`shared/guardFrame.ts`). Its URL is a grant ticket
    * (`mintWebPage`), asked again while it is shown to keep it alive. The
    * page hears its node's `data` (on load, and again when it or `key`

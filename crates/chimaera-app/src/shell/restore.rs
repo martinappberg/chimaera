@@ -364,6 +364,9 @@ pub(super) fn open_shell_window(
     #[cfg(target_os = "macos")]
     super::print_frame::install(&window);
     super::title_bar::install(&window);
+    // Where a file dropped on the page lives (`dropped_paths`).
+    #[cfg(windows)]
+    super::webview_drop::install(&window);
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered
     // above has an authoritative scope before its first native command.

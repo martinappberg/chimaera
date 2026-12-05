@@ -595,7 +595,7 @@
         aria-label="select an area"
         aria-pressed={areaMode}
         title={!native
-          ? "selecting an area needs the macOS app"
+          ? "selecting an area needs the macOS or Windows app"
           : areaMode
             ? "drag a box on the page to reference it in an agent — click to stop (Esc)"
             : "select an area to reference in an agent"}
