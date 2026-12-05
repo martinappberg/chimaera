@@ -1015,25 +1015,6 @@
       },
     );
   });
-  // The folder picker is a modal opened on demand (a new workspace), so it
-  // loads with its first open instead of riding the always-loaded entry.
-  let FolderPickerView = $state<typeof FolderPicker | null>(null);
-  $effect(() => {
-    if (!pickerOpen || FolderPickerView !== null) return;
-    import("./lib/workspace/FolderPicker.svelte").then(
-      (m) => {
-        FolderPickerView = m.default;
-      },
-      (err: unknown) => {
-        // A chunk that can't load (stale assets after an update) must not
-        // leave the picker "open" with nothing on screen: close it, and say
-        // so, or the click would do nothing at all.
-        console.error("Folder picker failed to load", err);
-        closePicker();
-        showFlash("The folder picker couldn't open — reload the window and try again.");
-      },
-    );
-  });
   // Quick open is a chord away, never on screen at start: its code loads
   // once the window is idle (so the first chord finds it there), or with
   // that first chord if it comes sooner.
