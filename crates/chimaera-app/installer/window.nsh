@@ -271,7 +271,11 @@ Function ${UN}ChimaeraProgressShow
   GetDlgItem $1 $0 1006
   SendMessage $1 ${WM_SETFONT} $ChimaeraTextFont 1
   !insertmacro CHIMAERA_MUTED $1
-  ${CHIMAERA_PLACE} $1 101 74 290 20
+  ; Two lines that wrap at words, so a refusal's reason reads in full.
+  System::Call "user32::GetWindowLongW(p r1, i -16) i .r2"
+  IntOp $2 $2 & 0xFFFFFFE0 ; SS_LEFT
+  System::Call "user32::SetWindowLongW(p r1, i -16, i r2)"
+  ${CHIMAERA_PLACE} $1 101 74 283 40
   SendMessage $1 ${WM_SETTEXT} 0 "STR:$ChimaeraStatus"
 
   ; A flat bar in the brand's colours: unthemed, no edge, 4 px.
