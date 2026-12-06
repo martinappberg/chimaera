@@ -19,8 +19,9 @@ pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
     /// A program in the terminal in place of the shell (`argv` on the create
-    /// route): run as given, with no shell integration and no environment
-    /// prelude, so nothing sourced and no prelude's environment laid over it.
+    /// route): run as given, with no shell integration and nothing sourced
+    /// (on Windows the Environment prelude's variables are still laid over
+    /// it, as over every session there).
     Program(Vec<String>),
     /// An agent TUI. `resume` is a native conversation id; callers
     /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
@@ -91,10 +92,10 @@ pub(crate) async fn spawn_session(
     // The user's environment prelude (startup ⊕ host ⊕ workspace ⊕ launch),
     // written per session and sourced once by the shell rc / agent wrapper.
     // Runs per real spawn only — reconnects reattach to the live PTY. A
-    // program runs as given, with none: nothing on Unix would source it,
-    // and on Windows `overlay_prelude` would lay its captured environment
-    // over the program.
-    let prelude = if matches!(spec.kind, SpawnKind::Program(_)) {
+    // program on Unix gets none: no shell would source it. On Windows it
+    // does, deliberately: `overlay_prelude` lays the prelude's variables
+    // over every session there, the app's login-node `ssh` included.
+    let prelude = if cfg!(unix) && matches!(spec.kind, SpawnKind::Program(_)) {
         None
     } else {
         let startup = crate::environment::job_startup().await;

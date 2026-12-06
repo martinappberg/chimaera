@@ -309,17 +309,19 @@ async fn session_env_reaches_spawned_session() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
-/// A session given `argv` runs that program in its terminal, not a shell,
-/// and without the Environment prelude: none is written for it, and on
-/// Windows none of a prelude's variables reach it.
+/// A session given `argv` runs that program in its terminal, not a shell.
+/// On Windows the Environment prelude's variables reach it, as they reach
+/// every session there; on Unix nothing would source a prelude, so none is
+/// written for it.
 #[tokio::test]
 async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
     let state = test_state();
     let ws_id = make_workspace(&state, "argv-root").await;
     let prelude = if cfg!(windows) {
-        "$env:CHIMAERA_TEST_PRELUDE = 'set-by-' + 'prelude'"
+        // Not a CHIMAERA_ name: the overlay never takes those from a prelude.
+        "$env:ARGV_TEST_PRELUDE = 'set-by-' + 'prelude'"
     } else {
-        "export CHIMAERA_TEST_PRELUDE=set-by-prelude"
+        "export ARGV_TEST_PRELUDE=set-by-prelude"
     };
     let (status, _) = request(
         &state,
@@ -336,13 +338,13 @@ async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
             "cmd.exe",
             "/d",
             "/c",
-            "echo [%CHIMAERA_TEST_PRELUDE%] program-ran-here & ping -n 30 127.0.0.1 > NUL",
+            "echo [%ARGV_TEST_PRELUDE%] program-ran-here & ping -n 30 127.0.0.1 > NUL",
         ]
     } else {
         vec![
             "/bin/sh",
             "-c",
-            "echo [$CHIMAERA_TEST_PRELUDE] program-ran-here; sleep 30",
+            "echo [$ARGV_TEST_PRELUDE] program-ran-here; sleep 30",
         ]
     };
     let (status, session) = request(
@@ -365,7 +367,11 @@ async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
             .expect("attach the program's session");
         let text = String::from_utf8_lossy(&att.snapshot).into_owned();
         if text.contains("program-ran-here") {
-            assert!(!text.contains("set-by-prelude"), "{text:?}");
+            assert_eq!(
+                text.contains("[set-by-prelude] program-ran-here"),
+                cfg!(windows),
+                "{text:?}"
+            );
             break;
         }
         assert!(
@@ -374,11 +380,11 @@ async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+    #[cfg(unix)]
     assert!(!state
         .runtime_dir()
         .join("preludes")
-        .join(format!("{sid}.{ext}"))
+        .join(format!("{sid}.sh"))
         .exists());
     state.sessions.kill(&sid).ok();
 }
