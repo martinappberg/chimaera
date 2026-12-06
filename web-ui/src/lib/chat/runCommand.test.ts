@@ -1,11 +1,35 @@
 import { describe, expect, it } from "vitest";
 
-import { commandText, isShellFence, terminalInput } from "./runCommand";
+import { commandText, isShellFence, lineClear, runShellAt, terminalInput } from "./runCommand";
 
 describe("isShellFence", () => {
   it("takes the fences a shell reads, and nothing else", () => {
     for (const l of ["bash", "sh", "zsh", "console", "shell-session", "sbatch", "Shell"]) expect(isShellFence(l), l).toBe(true);
-    for (const l of ["", "python", "r", "text", "powershell", "json"]) expect(isShellFence(l), l).toBe(false);
+    for (const l of ["", "python", "r", "text", "powershell", "cmd", "json"]) expect(isShellFence(l), l).toBe(false);
+  });
+
+  it("takes PowerShell and cmd fences only where Run types into a Windows shell", () => {
+    for (const l of ["powershell", "PowerShell", "pwsh", "ps1", "ps", "cmd", "bat", "batch"]) {
+      expect(isShellFence(l, "windows"), l).toBe(true);
+      expect(isShellFence(l, "posix"), l).toBe(false);
+    }
+    for (const l of ["bash", "sh", "console"]) expect(isShellFence(l, "windows"), l).toBe(true);
+    for (const l of ["python", "json", ""]) expect(isShellFence(l, "windows"), l).toBe(false);
+  });
+});
+
+describe("runShellAt / lineClear", () => {
+  it("reads a drive or UNC root as a Windows host", () => {
+    expect(runShellAt("C:/Users/me/proj")).toBe("windows");
+    expect(runShellAt("//srv/share/proj")).toBe("windows");
+    expect(runShellAt("/home/me/proj")).toBe("posix");
+    expect(runShellAt("")).toBe("posix");
+  });
+
+  it("clears a POSIX line with Ctrl-U and a Windows one with End then Ctrl+Home", () => {
+    expect(lineClear("posix")).toBe("\u0015");
+    // PSReadLine's Windows mode binds no Ctrl-U: it would be typed in.
+    expect(lineClear("windows")).toBe("\u001b[F\u001b[1;5H");
   });
 });
 
