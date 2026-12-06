@@ -277,7 +277,7 @@ app-build` (never the root `cargo`).
 ## Notifications
 
 - Native OS notifications (agent finished / awaiting approval / error / an agent's own `notify`)
-  with Chimaera's own sounds (`bundle.resources` in `tauri.conf.json`), the Dock badge + bounce, and click-to-session routing live in the shell (`shell/notices.rs` over
+  with Chimaera's own sounds (`bundle.resources` in `tauri.conf.json`), the Dock badge + bounce (on Windows the taskbar overlay badge + flash, `notify/taskbar.rs`), and click-to-session routing live in the shell (`shell/notices.rs` over
   `notify.rs`) — see [notifications.md](notifications.md) for the whole feature. On Windows
   the app posts its own WinRT toasts (`notify/win.rs`): silent, with the app playing its
   sound beside them, and a click from the notification centre arriving through a COM toast
