@@ -38,8 +38,9 @@ same static binary is the daemon, the remote-connect client, and the operator's 
   pid is left running and the stale manifest is removed.
 - **Hidden `agent-hook`:** the command a session's settings name for the agent's status line and
   Claude's SessionStart hook (`chimaera agent-hook statusline|session-start --port N --session ID
-  --header FILE`, delegated to `chimaera_server::run_agent_hook`): stdin posted to the daemon with
-  the key from the session's header file, never argv. It runs before logging or the async runtime
+  --header FILE [--passthrough-file FILE]`, delegated to `chimaera_server::run_agent_hook`): stdin
+  posted to the daemon with the key from the session's header file, never argv; the user's own
+  status line, read from its file, runs after it in the agent's shell and prints as before. It runs before logging or the async runtime
   start, so a status line repaint costs one small process, and the status line never waits for the
   daemon: a detached copy of the binary (`agent-hook statusline-post`) makes its post. Like `serve`,
   its argument shapes are load-bearing: running agents keep the line an older daemon wrote.

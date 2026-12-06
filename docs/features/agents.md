@@ -528,7 +528,9 @@ which the free plans still have. Once available, the host's account-specific cat
   Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
   A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
   scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
-  `statusLine` is not passed through Chimaera's status line command (theirs stays in charge). Claude MCP
+  `statusLine` runs through Chimaera's status line command in the shell the agent ran that command
+  through (Git Bash or PowerShell for Claude Code), so it renders as before and the usage meter
+  still fills. Claude MCP
   connector sign-in runs on a ConPTY, as the sign-ins that need a terminal do.
 - **Key behaviors.** Detection runs the registered agents' login shells + version probes concurrently (serial would
   visibly stall the popover), with a 6s timeout and a 64 KiB output cap. A runnable
@@ -865,8 +867,10 @@ which the free plans still have. Once available, the host's account-specific cat
   `/resume` or `/new` inside the TUI. The user's own statusLine (`~/.gemini/antigravity-cli/settings.json`)
   still renders through that command with its other keys; with none, `stack_with_default` keeps
   agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
-  as it did. A statusLine the command cannot reproduce (not one single-line command) is left in
-  charge and the id stays unknown. agy's `transcript_path` there is one shared log, not a
+  as it did. Their command rides a 0600 file beside the session's settings (`--passthrough-file`),
+  so quotes, `$(…)`, backslashes and line breaks reach their shell as written; it runs through the
+  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 10 s.
+  Only a statusLine that isn't a command is left in charge, and the id then stays unknown. agy's `transcript_path` there is one shared log, not a
   per-conversation file, and is never recorded.
 
 ## Recents — resume ended conversations

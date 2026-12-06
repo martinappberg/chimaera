@@ -474,9 +474,11 @@ app-build` (never the root `cargo`).
   character follows (`my$(x)`, `a$ b`), two `%` in one folder name (`50%off%`, which `cmd.exe`
   would read as a variable), a backtick or a double quote, a device path (`\\.\…`), or a path
   that isn't valid Unicode. A `!` is safe unless `cmd.exe` delayed expansion is switched on in
-  the registry. When you have a `statusLine` of your own, Windows keeps it and Chimaera's is
-  left out (which shell the agent runs yours through can't be known, so Chimaera never re-runs
-  it), so that session's row shows no usage.
+  the registry. A `statusLine` of your own keeps rendering: Chimaera's command runs it after its
+  post, in the shell the agent ran Chimaera's command through (its parent: Git Bash when Claude
+  Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
+  command read from a file, so no quoting rule touches it. It is stopped, with its whole process
+  tree, after 10 s.
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
