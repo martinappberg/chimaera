@@ -16,6 +16,8 @@
   import { isMac } from "../shared/keys";
   import { focusOnMount } from "../shared/focusOnMount";
   import ContextMenuHost from "../shared/ContextMenuHost.svelte";
+  import type WindowTitleBar from "../layout/WindowTitleBar.svelte";
+  import { windowsShell } from "../layout/windowChrome";
 
   let { sessionId }: { sessionId: string } = $props();
 
@@ -26,7 +28,16 @@
   /** The macOS overlay titlebar needs its own drag lane beside the lights. */
   const overlayChrome = isNativeShell() && isMac;
 
+  /** The Windows title bar's controls: their own chunk, as in App. */
+  let TitleBarView = $state<typeof WindowTitleBar | null>(null);
+
   onMount(() => {
+    if (windowsShell) {
+      import("../layout/WindowTitleBar.svelte").then(
+        (m) => (TitleBarView = m.default),
+        (err: unknown) => console.error("title bar failed to load", err),
+      );
+    }
     pool.initPool({
       onTitle: () => {},
       onExited: (id) => {
@@ -67,8 +78,15 @@
   }
 </script>
 
-<div class="term-window" class:overlay-chrome={overlayChrome}>
-  {#if overlayChrome}
+<div class="term-window" class:overlay-chrome={overlayChrome} class:windows-chrome={windowsShell}>
+  {#if windowsShell}
+    <!-- Windows: the page's own title bar row (layout/windowChrome.ts),
+         with the session's name in its drag area; the controls follow it
+         (WebView2 orders drag regions by the document, see App). -->
+    <div class="lane" data-title-drag>
+      <span class="title">{name}</span>
+    </div>
+  {:else if overlayChrome}
     <div class="lane" data-tauri-drag-region>
       <span class="title" data-tauri-drag-region>{name}</span>
     </div>
@@ -76,6 +94,7 @@
   <div class="stage">
     <Terminal {sessionId} focused={!ended} />
   </div>
+  {#if TitleBarView !== null}<TitleBarView terminalFocused={() => true} />{/if}
   {#if ended}
     <div class="ended" role="status">
       <span class="copy">This session ended.</span>
@@ -122,6 +141,17 @@
   }
 
   .overlay-chrome .stage {
+    margin-top: 0;
+  }
+
+  /* Leaves the app-menu mark's and the window buttons' room. */
+  .windows-chrome .lane {
+    flex-basis: var(--title-bar-height);
+    justify-content: flex-start;
+    padding: 0 var(--title-controls-width) 0 calc(var(--title-menu-width) + 6px);
+  }
+
+  .windows-chrome .stage {
     margin-top: 0;
   }
 

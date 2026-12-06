@@ -9,7 +9,7 @@ it talks to is a separate, longer-lived process (see
 
 **Where it lives:** `crates/chimaera-app/src/` — its own **standalone cargo workspace** (Tauri is
 kept out of the daemon workspace so musl/HPC builds stay lean). `main.rs` (three-role argv
-dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved}.rs`, `daemon.rs`, `windows.rs`,
+dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved,title_bar}.rs`, `daemon.rs`, `windows.rs`,
 `update.rs`, `askpass.rs`, `appearance.rs`, `menu.rs`. UI bridge `web-ui/src/lib/net/native.ts`; toast
 `web-ui/src/lib/workspace/{UpdateToast.svelte,update.svelte.ts}`. Rules:
 [rules/native-app.md](../../.claude/rules/native-app.md); map:
@@ -100,7 +100,8 @@ app-build` (never the root `cargo`).
   WebView2. A view is a controller the shell makes from the window's own WebView2 environment
   (one browser process and profile, a renderer of its own per view), inside a clip-box child
   window laid over the pane; it follows the pane's rect at the window's scale and zoom, window
-  moves and DPI changes. WebView2 has no content worlds, so the pane bridge runs in a DevTools
+  moves and DPI changes. With the title bar it stays out of the 34 px row and under the caption
+  buttons' window (see "Windows title bar"). WebView2 has no content worlds, so the pane bridge runs in a DevTools
   isolated world (`Page.addScriptToEvaluateOnNewDocument` with a `worldName`) and posts through
   a binding that exists only in that world (`Runtime.addBinding` with `executionContextName`):
   the page's scripts can reach neither, so a page cannot forge a chord, a link click, a
@@ -469,7 +470,8 @@ app-build` (never the root `cargo`).
   Report an Issue… · Release Notes, opened in the default browser by `open`; +Check for Updates… and
   About on Windows/Linux; on macOS registered as the app's Help menu, so AppKit adds its search
   field). Report an Issue… opens the `bug_report.yml` issue form with only the app's version and the
-  OS name filled in (`menu.rs` `help_url`). Items the page
+  OS name filled in (`menu.rs` `help_url`). Windows has no native menu bar: the same menu, Help's
+  pages included, opens from the title bar's mark ([below](#windows-title-bar)). Items the page
   owns — `close-view`/`new-terminal`/`new-agent`/`settings` — are `emit_to`'d as a `menu` event to the
   focused window (`onMenu` in `App.svelte`, via `native.ts`); New Window is handled shell-side, and
   Reload Window evaluates a fixed script in the focused window instead (see below).
@@ -484,9 +486,10 @@ app-build` (never the root `cargo`).
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
   (Home's Settings page) and disabled for a login-node terminal window
-  (`shell::focused_daemon_open`). "Focused" is `shell::window_has_focus`: on Windows the foreground
+  (`shell::daemon_window_open`: the native menu asks it for the focused window, the Windows title
+  bar's menu for its own). "Focused" is `shell::window_has_focus`: on Windows the foreground
   window, because tauri's `is_focused` reads the top-level window's keyboard focus, which WebView2's
-  child window holds once the page loads (that kept Settings… greyed on Home).
+  child window holds once the page loads.
 - **System tray / menu-bar status item** (`tray.rs`, `tray-icon` feature): a persistent icon whose
   menu lists the **open workspace windows** (click one to raise it) — each with its count of agents
   awaiting approval ("crc_finish — 2 awaiting approval"; the tooltip totals them) — then New Window
@@ -496,6 +499,112 @@ app-build` (never the root `cargo`).
   The menu is rebuilt via `tray::rebuild` on the events that change it (a window opens/closes/renames,
   an approval count moves).
   Enabling the feature pulls **libayatana-appindicator** into the Linux bundle (a packaging dependency).
+
+## Windows title bar
+
+- **What & when.** On Windows every window (Home, a workspace, a detached pane, a cluster workspace,
+  a login-node terminal) draws one 34px title row of its own instead of the native caption and the
+  Win32 menu row, the way VS Code and Windows Terminal do: the chimaera mark (the app menu) at the
+  left, the window's own first row (the rail's workspace header and the top panes' tab strips, the
+  focus-mode strip, or Home's blank band) as the caption, and minimize, maximize/restore and close at
+  the right. macOS keeps its overlay traffic lights, Linux its native frame, and a browser tab is
+  unchanged.
+- **How it's used.** Drag any free part of the row to move the window; double-click it to maximize;
+  right-click it or press Alt+Space for the system menu; drag the edges to resize; Win+arrows, Win+Z
+  and dragging to a screen edge snap as anywhere else. Hover the maximize button for the snap-layouts
+  flyout. Click the mark, press **Alt** alone or **F10** for the app menu: File, Edit, View, Window
+  and Help as cascading sections with the native menu's items, labels, enabled states and shortcut
+  hints; arrows, Home/End, Enter/Space, Escape and first-letter type-ahead move through it. F10
+  and Alt alone stay with a focused terminal (htop, mc, a shell's Meta). Alt counts as alone only
+  when no other key goes down or up between its press and release and no modifier is held with
+  it, so Left Alt+Shift (the input-language switch), Alt+Tab and a click never open the menu.
+- **Where it lives.** `shell/title_bar.rs` (the undecorated, shadowed window and the caption-button
+  window; `show_about`, `edit_command`), `shell/restore.rs` (three calls into it per window:
+  the style, the caption window, each page load), `menu.rs` (`run`, `run_for_window`), the
+  `menu_state` / `menu_action` / `title_bar_shown` commands (`shell/commands.rs`; the first two
+  are an error off Windows, where the native menu bar runs these items); `web-ui/src/lib/layout/{windowChrome.ts,appMenu.ts,AppMenu.svelte,WindowTitleBar.svelte}`,
+  the row's rules in `App.svelte`, `layout/PaneTabs.svelte` (a top pane's bar becomes row-high)
+  and `app.css` (`html.windows-title-bar`, `[data-title-drag]`).
+- **Key behaviors.**
+  - *The frame.* The window is undecorated with a shadow (tao keeps the resize border and the
+    rounded corners and shadow through DWM; maximize fits the work area and leaves an auto-hidden
+    taskbar's edge free). The row's free space is a real caption: CSS `-webkit-app-region: drag`,
+    which WebView2 turns into `HTCAPTION`, so drag, snap, double-click and the system menu are the
+    OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`; the gaps between controls stay
+    caption. Every pane's tab bar in the row and the rail's header keep at least 40 px of caption
+    (`--title-drag-min`, a `.title-gap` after the tabs and before the sidebar toggle): the tab strip
+    scrolls and a long workspace name ellipsizes first. WebView2 takes each element's region from its
+    box unclipped by a scroller, and the property inherits, so a tab scrolled out of view, or the
+    strip's edge fade, once reached over a neighbouring pane or the rail's header; the tab scroller
+    is one `no-drag` box and nothing inside it names a region (`PaneTabs.svelte`). The taskbar keeps
+    the window's title and icon.
+  - *Snap layouts.* Windows shows the flyout only for a window answering `HTMAXBUTTON` from
+    `WM_NCHITTEST`, which a page can't. So the shell lays a transparent, layered child window over the
+    three buttons (as Windows Terminal does): it answers `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` (and
+    `HTTOP` along the top edge while restored), runs the click as `SC_MINIMIZE`/`SC_MAXIMIZE`/
+    `SC_RESTORE`/`SC_CLOSE`, and tells the page which button the pointer is over or holds
+    (`caption-buttons`) so the page draws the hover. A layered child window needs the app manifest's
+    Windows 8+ `supportedOS` (`windows-app-manifest.xml`). It is made on the event loop's thread
+    whichever thread opened the window (a subclass of the window keeps it in the corner through
+    every resize and maximize, and only works from the thread that owns the window); if it can't be
+    made, or the window can't be subclassed, the page's own buttons still work, without the flyout.
+    A press feels native: it holds the mouse capture, lets go while the pointer is off its button
+    and holds again when it comes back, and acts only on a release over it. A double-click on the
+    top edge maximizes vertically, as on a native frame.
+  - *Only over a title bar.* The caption window exists only while the page says its title bar is
+    showing (`title_bar_shown`): the bar says so when it mounts and takes it back on teardown and
+    while an HTML fullscreen element (a slide show) fills the web view, and every main-frame
+    navigation hides it until the new page says so again. So a WebView2 error page, a page that
+    failed to boot, or a slide show never has invisible buttons over its corner. A page that says
+    nothing about a title bar within 5 s of loading (the daemon or the tunnel is down) gets the
+    native frame back, so the window can still be moved and closed; the page's bar takes it away
+    again. A slide show that hid the bar has said so, and keeps its frameless window.
+  - *Overlays over the row.* Menus, popovers, dialogs, scrims and toasts are `no-drag` under
+    `html.windows-title-bar` (one rule in `app.css` on the shared overlay classes and roles), so
+    a context menu opened over the row's free space takes its clicks instead of dragging the window.
+  - *Pane views.* A pane view (an HTML preview, the browser pane) is a window of its own above the
+    page, so the page's drag regions and `no-drag` never apply to it. The shell keeps it out of
+    the row: its clip box starts under the 34 px row while the bar shows, whatever rect the page
+    sends (the page lays views out below its tab bars anyway), and it is inserted just below the
+    caption window, so even a view reaching the corner leaves the buttons their clicks. An open
+    app menu or context menu over a view hides the view under a still of its page, as any overlay
+    does (`shared/paneView.ts`: the menus are `role="menu"` and fixed). An HTML element going
+    fullscreen inside a view fills the view's own rect (nothing handles its
+    `ContainsFullScreenElementChanged`), so the row and its buttons stay; the window's own page
+    going fullscreen makes the window fullscreen and hides the bar, and the views are laid out
+    again without the row.
+  - *Close* is `WM_CLOSE` either way, so the unsaved-edits prompt guards it like Alt+F4.
+  - *Menu items* run where the native menu's would: the page's own (New Terminal, New Agent, Close
+    View, Settings…) through `runMenuAction`, the rest through `menu_action` into `menu::run`, the
+    handler a native click runs. What reaches beyond the calling window is a local page's only:
+    Quit and New Window are refused to another host's page (a native click was the person's own; a
+    remote page could otherwise quit the app or open windows at will), as menu Paste is. Check for
+    Updates, Reload Window and the window's own buttons work from any page. One About box at a time. `menu_state` gives the caller's own window state: Settings…
+    (`daemon_window_open`), whether menu Paste may act (local windows only: it types Ctrl+V into
+    the focused field, and a remote page must not read the local clipboard that way), and whether
+    the window is maximized. Undo, Redo, Cut, Copy, Paste and Select All type their key into the
+    window only while it is the foreground window. About shows the version and build. Toggle Full
+    Screen stays disabled, as the native item is on Windows; Minimize has no hint (Ctrl+M does
+    nothing on Windows).
+  - *Layout.* A top-row pane's card meets the window's top edge without a top border, its tab bar
+    is row-high, and the one in the top-right corner leaves the buttons' room (at the window's
+    minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
+    actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
+    tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
+    there. An open Mastermind panel holds the corner below the row instead. Focus mode and a
+    detached window promote the strip into the row, as on macOS.
+  - *The inactive look.* An unfocused window dims the glyphs and the mark, as Windows draws them.
+  - *Every window, however it opened.* The row is the page's and the frame is set in
+    `open_shell_window`, so Home at launch, a Home opened later (closing the last workspace),
+    every workspace, detached and cluster window, and the login-node terminal window get the same
+    bar and menu, whether a command, a reconnect or a notification click opened them on a worker
+    thread; there is no per-window native menu to install.
+  - *Colours.* The close button's red is `--title-close-hover` / `--title-close-press` (Windows 11
+    draws one red in light and dark); under `forced-colors: active` every button's hover and press
+    use the system's Highlight colours, a held one outlined.
+  - *First paint.* A new window's web view starts in its host's last theme background
+    (`appearance-bootstrap.json`, `AppearanceBootstrap::first_paint_rgb`), so it is never white for
+    the seconds before the page paints.
 
 ## Reload Window
 
@@ -616,3 +725,11 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from the #44 
   on the site as an explicitly-labeled beta — OS-detected primary button included — rather than
   withhold it. Honesty via labeling, not hiding; don't re-hide the Windows download thinking you're
   honoring the gate.)
+
+### Why the Windows app draws its own single-row title bar — _Intent pending_
+
+Shipped 2026-12-05 after the maintainer asked whether the File / Edit / View row could look more
+modern on Windows and said to build the single-row version. Their reasons, and what about it is
+deliberate (the menu behind the mark, Alt and F10 staying with a terminal, the native-frame
+fallback), have not been captured yet: run **capture-feature-intent** with them before treating
+any of it as settled.

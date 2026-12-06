@@ -295,8 +295,9 @@ pub(super) fn open_shell_window(
                 || daemon_navigation_allowed(&navigation_app, &navigation_label, url)
                 || app_navigation_allowed(&navigation_app, &navigation_label, url)
         })
-        .on_page_load(move |_window, payload| {
+        .on_page_load(move |window, payload| {
             super::native_view::owner_page_load(&page_load_app, &page_load_label, payload.event());
+            super::title_bar::page_load(&window, payload.event());
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
                 || !daemon_navigation_allowed(&page_load_app, &page_load_label, payload.url())
             {
@@ -330,6 +331,7 @@ pub(super) fn open_shell_window(
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
     }
+    builder = super::title_bar::style(app, builder, window_scope.appearance_alias());
     let inner_size = match (record.width, record.height) {
         (Some(w), Some(h)) => (w, h),
         _ => (1280.0, 840.0),
@@ -361,6 +363,7 @@ pub(super) fn open_shell_window(
     // The slides' and documents' print buttons call `print()` in a frame.
     #[cfg(target_os = "macos")]
     super::print_frame::install(&window);
+    super::title_bar::install(&window);
     // Where a file dropped on the page lives (`dropped_paths`).
     #[cfg(windows)]
     super::webview_drop::install(&window);

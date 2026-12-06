@@ -38,6 +38,7 @@ One line each; the full ownership per file is in the
 | `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
+| `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
 | `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
@@ -50,7 +51,7 @@ One line each; the full ownership per file is in the
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
-| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; on Windows the page runs its chords, since WebView2 keeps them from the menu); the tray status item. |
+| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
 | `tauri.windows.conf.json` · `installer-hooks.nsh` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` | Windows bundling: the NSIS installer's settings, its wording and header placement (MUI2 defines through Tauri's hooks include; no forked template), its bitmaps, and the tile-less Windows `icon.ico` (exe, taskbar, tray, shortcuts). `npm run icon:windows` regenerates all three (never hand-edit them); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
 
 ## Invariants / gotchas

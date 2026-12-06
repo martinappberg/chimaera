@@ -646,6 +646,11 @@
         "crates/chimaera-app/tauri.windows.conf.json",
         "crates/chimaera-app/installer-hooks.nsh",
         "crates/chimaera-app/icons/windows/**",
+        "crates/chimaera-app/windows-app-manifest.xml",
+        "web-ui/src/lib/layout/windowChrome.ts",
+        "web-ui/src/lib/layout/appMenu.ts",
+        "web-ui/src/lib/layout/AppMenu.svelte",
+        "web-ui/src/lib/layout/WindowTitleBar.svelte",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/HomeScreen.svelte",
@@ -659,6 +664,7 @@
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/layout/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],

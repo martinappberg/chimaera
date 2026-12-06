@@ -156,7 +156,10 @@ Daemon side: `crates/chimaera-server/src/{workspaces.rs,view_state.rs,quickopen.
   tabs are separated by a hairline and the
   active tab carries a thin accent underline; a tab drag hovering near either edge of an
   overflowed strip auto-scrolls it. The tab row is 28px high and starts flush with the
-  pane edge, with no reserved drag-handle gutter. Find and zoom stay directly
+  pane edge, with no reserved drag-handle gutter. In the Windows app a top-row pane's tab
+  row is the window's title row instead: 34px, its empty stretch drags the window, and the
+  rightmost pane leaves room for the window buttons
+  ([native app](native-app.md#windows-title-bar)). Find and zoom stay directly
   reachable, while split, text size/reset, **Move to New Window** (the active tab),
   and close-view actions share **Pane actions**. Window moves use the same unsaved-edit
   and chat-draft guards as the tab context menu, and are absent on empty panes.
