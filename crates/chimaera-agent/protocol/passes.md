@@ -2350,3 +2350,25 @@ A managed Antigravity install on Windows ended "Installed · Chat companion miss
 
 - Live, an isolated debug daemon with 16 busy loops on the 8 CPUs: Settings → Agents → Antigravity → Install succeeded; the install's `--version` (with `GOMAXPROCS=1`) printed `1.5.25`. The catalog's 2 s probe still gave no answer under that load, and the daemon logged the package-version fallback. The row read "Antigravity 1.5.25 · Installed · Supports chat and terminal · Managed by Chimaera · Up to date"; the catalog had `version: "1.5.25"`, `chat_capable: true`, `chat_setup_required: false`. "Open chat" spawned `agy.exe acp`, which answered `initialize` 25 s after the spawn, still under the load, and the chat reached "Antigravity is ready". Over 7 minutes of catalog refreshes the daemon logged each agent's resolution once.
 - `acp_live` `antigravity_stream_replay_and_resume` against agy 1.5.25: streaming, replay, same-id resume and model readback passed. Then the turn asked to write `allow.txt` completed without a `session/request_permission`, and the test failed at its approval step. That is the pinned 1.5.18 path drifting or this host's agy settings; it is not startup, which this pass does not touch. Left for the next agy pin bump.
+
+## Pass 74 — 2026-12-06: Cursor CLI on native Windows (cursor 2026.12.04-3564be9)
+
+The managed install on Windows had been written from the vendor's `install.ps1` alone (issue #477): whether the package ships `cursor-agent.exe` or only a `.cmd` was open, and that decides how every Cursor process starts.
+
+### Observed
+
+- The package (`downloads.cursor.com/lab/2026.12.04-3564be9/windows/x64/agent-cli-package.zip`, 80,530,993 bytes, 376 files, about 270 MB unpacked, one `dist-package/` folder) holds `cursor-agent.cmd`, `cursor-agent.ps1`, a bundled `node.exe` (Node 24), `index.js` and its chunks, `node_modules/`, `rg.exe`, `crepectl.exe`, `cursorsandbox.exe` and `cursor-askpass.cmd`. There is no `cursor-agent.exe`.
+- The `.cmd` runs `powershell.exe -NoProfile -ExecutionPolicy Bypass -File cursor-agent.ps1 %*`. The `.ps1` sets `CURSOR_INVOKED_AS` (the CLI reads it only to name itself `cursor-agent` rather than `agent`) and `NODE_COMPILE_CACHE`, then runs `node.exe index.js $args`: beside itself, else the newest `versions\<YYYY.MM.DD[-HH-MM-SS]-commit>`.
+- Through the `.cmd`, `--version` took 6.5 s against 4.2 s for `node.exe index.js --version`. ACP over pipes worked through the chain (UTF-8 intact: a method named `café/☃` came back unchanged), but every argument passed cmd.exe and then PowerShell 5.1's re-quoting.
+- `cursor-agent acp` does not exit when its stdin closes, whether started through the `.cmd` or directly; the daemon's process tree ends it.
+
+### Adopted
+
+- `chimaera_core::script_launcher::redirect`: a spawn of `cursor-agent.cmd` / `.ps1` runs the release's `node.exe index.js` with the `.ps1`'s environment. `proc::command` and the PTY session spawn apply it, so chat, the version check, sign-in, `status`, `mcp list` and the terminal view all start node directly. Live, each was the daemon's (or the ConPTY's) direct child, with no cmd.exe or powershell.exe.
+- `TESTED_CURSOR_VERSION` 2026.12.04-3564be9.
+
+### Gate
+
+- Live, isolated debug daemon: Settings → Agents → Cursor CLI → Install ended "Installed" in about 25 s (`versions\2026.12.04-3564be9\` with the launchers above it, pointer `../cursor/<package>/cursor-agent.cmd`, version read). Sign-in from the card (`NO_OPEN_BROWSER=1 cursor-agent login`, the owner finished it in a browser) turned `signed_in` true.
+- A chat read `notes.txt`, ran `node --version` after an Allow once, and edited `greet.py` to `"! 100% & done"`, byte-exact on disk. Extensions → Connections listed a workspace `.cursor/mcp.json` server as `needs_approval`. The terminal view showed Cursor's trust prompt and TUI and took typed input.
+- `acp_live` `cursor_stream_replay_and_resume` with `CHIMAERA_TEST_CURSOR` naming the managed `cursor-agent.cmd`: passed (31 s).

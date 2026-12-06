@@ -57,10 +57,21 @@ pub const DETACHED_CREATION_FLAGS: u32 =
 /// `creation_flags` call replaces these flags rather than adding to them, so
 /// flags set afterwards must carry `CREATE_NO_WINDOW` too, as
 /// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do.
+///
+/// A Cursor CLI launcher (`cursor-agent.cmd`) is started as the program it
+/// launches, its bundled `node.exe` with `index.js` first
+/// ([`crate::script_launcher`]): the caller's arguments follow, and
+/// `get_program` names that `node.exe`.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let program = program.as_ref();
+    let redirect = crate::script_launcher::redirect(program);
     #[allow(clippy::disallowed_methods, reason = "the sanctioned constructor")]
-    #[cfg_attr(not(windows), allow(unused_mut, reason = "flags are Windows-only"))]
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd =
+        std::process::Command::new(redirect.as_ref().map_or(program, |r| r.program.as_os_str()));
+    if let Some(redirect) = redirect {
+        cmd.args(redirect.args);
+        cmd.envs(redirect.env);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

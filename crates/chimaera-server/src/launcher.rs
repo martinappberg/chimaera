@@ -2031,7 +2031,9 @@ fn toml_basic_string(s: &str) -> String {
 /// (`%APPDATA%\npm\codex.cmd`) replaced by the program it starts
 /// ([`unwrap_npm_shim`]). A `.cmd` runs under `cmd.exe`, which re-parses
 /// every argument: std refuses one with a newline, and `"`, `%`, `&` in a
-/// `-c key="…"` override or a prompt don't survive its quoting.
+/// `-c key="…"` override or a prompt don't survive its quoting. Cursor's
+/// `cursor-agent.cmd` is no npm shim and stays in `argv[0]`: the spawn
+/// itself runs it as its bundled node (`chimaera_core::script_launcher`).
 #[cfg(windows)]
 pub(crate) fn wrap_login_shell(_shell: &str, argv: Vec<String>) -> Vec<String> {
     unwrap_npm_shim(argv)

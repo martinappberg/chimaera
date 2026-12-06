@@ -44,7 +44,9 @@ pub(crate) fn exe_name(name: &str) -> String {
 /// The entrypoint inside a package folder, relative to it: what the pointer
 /// names after `../<agent>/<package>/`. Unix packages all present
 /// `bin/<agent>` (Cursor's is a link to its `cursor-agent` script). Windows
-/// has no such link to make, so Cursor's launcher is named directly.
+/// has no such link to make, so Cursor's launcher is named directly: the
+/// `.cmd` its package ships (an `.exe` should a release bring one), which
+/// every spawn runs as the bundled node (`chimaera_core::script_launcher`).
 pub(crate) fn package_entry(kind: AgentKind, package: &Path) -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = if cfg!(windows) && kind == AgentKind::Cursor {
         vec!["cursor-agent.exe".into(), "cursor-agent.cmd".into()]

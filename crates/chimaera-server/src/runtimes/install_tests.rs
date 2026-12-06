@@ -45,7 +45,8 @@ fn main() {
                 .to_string()
         })
         .unwrap_or_default();
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    // Anywhere: a Cursor package's node is started with its index.js first.
+    if std::env::args().skip(1).any(|arg| arg == "--version") {
         if version == "broken" {
             eprintln!("cannot start");
             std::process::exit(3);
@@ -549,7 +550,9 @@ impl Bed {
             file("dist-package/node_modules/native.node", b"native", 0o644),
         ];
         if cfg!(windows) {
-            entries.push(("dist-package/cursor-agent.exe", build.as_slice(), 0o755));
+            // As 2026.12.04-3564be9 ships it: no cursor-agent.exe, a .cmd
+            // that starts the .ps1 that starts the bundled node.
+            entries.push(("dist-package/node.exe", build.as_slice(), 0o755));
             entries.push(file(
                 "dist-package/cursor-agent.cmd",
                 b"@echo off\r\n",
@@ -1020,17 +1023,24 @@ async fn cursor_lands_as_its_own_installer_lays_it_out() {
         // `versions\<release>\` with the launchers above it, as install.ps1
         // leaves `%LOCALAPPDATA%\cursor-agent`.
         let tree = dir.join("versions").join(release);
-        for part in ["cursor-agent.exe", "index.js", "node_modules/native.node"] {
+        for part in ["node.exe", "index.js", "node_modules/native.node"] {
             assert!(tree.join(part).is_file(), "{part}");
         }
-        for launcher in ["cursor-agent.exe", "cursor-agent.cmd", "cursor-agent.ps1"] {
+        for launcher in ["cursor-agent.cmd", "cursor-agent.ps1"] {
             assert!(dir.join(launcher).is_file(), "{launcher}");
         }
-        assert_eq!(bed.resolve("cursor"), Some(dir.join("cursor-agent.exe")));
+        assert_eq!(bed.resolve("cursor"), Some(dir.join("cursor-agent.cmd")));
         assert_eq!(
             bed.target("cursor"),
-            format!("../cursor/{package}/cursor-agent.exe")
+            format!("../cursor/{package}/cursor-agent.cmd")
         );
+        // What a spawn of that launcher runs: the release's own node, so
+        // the install's version check above went through no cmd.exe.
+        let launch =
+            chimaera_core::script_launcher::redirect(dir.join("cursor-agent.cmd").as_os_str())
+                .expect("the launcher runs its node");
+        assert_eq!(launch.program, tree.join("node.exe"));
+        assert_eq!(launch.args, [tree.join("index.js").into_os_string()]);
     } else {
         for part in ["cursor-agent", "index.js", "node_modules/native.node"] {
             assert!(dir.join(part).is_file(), "{part}");
