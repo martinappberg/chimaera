@@ -84,23 +84,37 @@ impl Sound {
 /// bundled file was "neither in the collections for system or iTunes
 /// tones", while the same file in `~/Library/Sounds` played). A copy that
 /// already holds the same bytes is left alone; one that differs (another
-/// version's sounds) is replaced atomically. Returns how many were written.
+/// version's sounds) is replaced atomically. Each file on its own: one that
+/// fails is logged and the others still go. Returns how many were written.
 #[cfg(any(target_os = "macos", test))]
-fn install_sounds(from: &std::path::Path, into: &std::path::Path) -> std::io::Result<usize> {
-    std::fs::create_dir_all(into)?;
+fn install_sounds(from: &std::path::Path, into: &std::path::Path) -> usize {
+    if let Err(err) = std::fs::create_dir_all(into) {
+        tracing::warn!(%err, into = %into.display(), "no Sounds folder for notification sounds");
+        return 0;
+    }
     let mut written = 0;
     for sound in Sound::ALL {
-        let bytes = std::fs::read(from.join(sound.file()))?;
         let target = into.join(sound.file());
-        if std::fs::read(&target).is_ok_and(|have| have == bytes) {
-            continue;
-        }
         let tmp = into.join(format!(".{}.tmp", sound.file()));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &target)?;
-        written += 1;
+        let result = std::fs::read(from.join(sound.file())).and_then(|bytes| {
+            if std::fs::read(&target).is_ok_and(|have| have == bytes) {
+                return Ok(false);
+            }
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &target)?;
+            Ok(true)
+        });
+        match result {
+            Ok(true) => written += 1,
+            Ok(false) => {}
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                // macOS plays its default sound for this one.
+                tracing::warn!(%err, sound = sound.file(), "notification sound not installed");
+            }
+        }
     }
-    Ok(written)
+    written
 }
 
 /// Field separator inside identifiers: ASCII unit separator, which no ssh
@@ -263,15 +277,15 @@ mod platform {
                 .map(|home| std::path::PathBuf::from(home).join("Library/Sounds"));
             std::thread::spawn(move || {
                 let (Some(from), Some(into)) = (from, into) else {
+                    // Notifications still post; macOS plays its default sound.
+                    tracing::warn!(
+                        "notification sounds not installed: no resource folder or no HOME"
+                    );
                     return;
                 };
-                match super::install_sounds(&from, &into) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::info!(n, into = %into.display(), "notification sounds installed")
-                    }
-                    // Notifications still post; macOS plays its default sound.
-                    Err(err) => tracing::warn!(%err, "notification sounds not installed"),
+                let n = super::install_sounds(&from, &into);
+                if n > 0 {
+                    tracing::info!(n, into = %into.display(), "notification sounds installed");
                 }
             });
         }
@@ -555,6 +569,7 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     /// The sounds land where Notification Center looks; an equal copy is
     /// left alone and a different one (another version's) replaced.
     #[test]
@@ -568,23 +583,28 @@ mod tests {
         for sound in super::Sound::ALL {
             std::fs::write(from.join(sound.file()), sound.file().as_bytes()).unwrap();
         }
-        assert_eq!(super::install_sounds(&from, &into).unwrap(), 3);
+        assert_eq!(install_sounds(&from, &into), 3);
         for sound in super::Sound::ALL {
             assert_eq!(
                 std::fs::read(into.join(sound.file())).unwrap(),
                 sound.file().as_bytes()
             );
         }
-        assert_eq!(
-            super::install_sounds(&from, &into).unwrap(),
-            0,
-            "already there"
-        );
+        assert_eq!(install_sounds(&from, &into), 0, "already there");
         std::fs::write(into.join("chimaera-message.wav"), b"an older sound").unwrap();
-        assert_eq!(super::install_sounds(&from, &into).unwrap(), 1);
+        assert_eq!(install_sounds(&from, &into), 1);
         assert_eq!(
             std::fs::read(into.join("chimaera-message.wav")).unwrap(),
             b"chimaera-message.wav"
+        );
+        // A missing source holds back only itself.
+        std::fs::remove_file(from.join("chimaera-finished.wav")).unwrap();
+        std::fs::remove_file(into.join("chimaera-finished.wav")).unwrap();
+        std::fs::write(into.join("chimaera-needs-you.wav"), b"an older sound").unwrap();
+        assert_eq!(install_sounds(&from, &into), 1);
+        assert_eq!(
+            std::fs::read(into.join("chimaera-needs-you.wav")).unwrap(),
+            b"chimaera-needs-you.wav"
         );
         assert!(std::fs::read_dir(&into).unwrap().all(|e| !e
             .unwrap()
@@ -592,8 +612,6 @@ mod tests {
             .to_string_lossy()
             .ends_with(".tmp")));
     }
-
-    use super::*;
 
     #[test]
     fn route_round_trips_through_the_identifier() {
