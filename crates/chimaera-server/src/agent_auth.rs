@@ -459,7 +459,8 @@ pub(crate) struct Progress {
     id: String,
     how: How,
     phase: Phase,
-    workspace_id: String,
+    /// The workspace it was asked from; null when asked with none open.
+    workspace_id: Option<String>,
     started_at: u64,
     /// The page to sign in on, once the CLI printed it.
     url: Option<String>,
@@ -608,7 +609,12 @@ type Operation = operation::Operation<Progress>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    workspace_id: String,
+    /// Absent or null: asked from Home with no workspace open. The login is
+    /// per host (the daemon serving this route); a workspace only lends its
+    /// folder and prelude, which then become the home folder and the host
+    /// prelude, as for a status probe. One that is named must still exist.
+    #[serde(default)]
+    workspace_id: Option<String>,
     request_id: String,
     /// The chat this sign-in was asked from (`/login`): relaunched in place
     /// when the login lands, like a chat that waited on it.
@@ -703,11 +709,23 @@ pub(crate) async fn start(
         }
         return no_store(Json(p).into_response());
     }
-    let Some(workspace) = lock(&state.workspaces).get(&body.workspace_id) else {
-        return operation::error(
-            StatusCode::NOT_FOUND,
-            "Open a workspace on this host first.",
-        );
+    let cwd = match &body.workspace_id {
+        Some(id) => match lock(&state.workspaces).get(id) {
+            Some(workspace) => workspace.root.clone(),
+            None => {
+                return operation::error(
+                    StatusCode::NOT_FOUND,
+                    "That workspace is no longer open on this host.",
+                )
+            }
+        },
+        None => match chimaera_core::paths::home_dir() {
+            Some(home) => home,
+            None => return operation::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Couldn't find your home folder on this host. Sign in from a workspace instead.",
+            ),
+        },
     };
     // Never beside an install or update of the same agent: the executable
     // may be swapped under the login.
@@ -742,7 +760,7 @@ pub(crate) async fn start(
                 .collect(),
             stdin: recipe.accepts_code,
             terminal: headless.terminal,
-            cwd: workspace.root.clone(),
+            cwd,
             no_browser: headless.no_browser,
         }
     };
@@ -907,9 +925,9 @@ async fn run_login(
     } = launch;
     // The way a chat runs the CLI: the user's login shell, the host and
     // workspace prelude, the session env — so the login writes to the store
-    // the chats read.
+    // the chats read. No workspace: the host prelude alone.
     let (id, workspace) = op.read(|p| (p.id.clone(), p.workspace_id.clone()));
-    let prelude = crate::agent_probe::ProbePrelude::write(state, Some(&workspace)).await;
+    let prelude = crate::agent_probe::ProbePrelude::write(state, workspace.as_deref()).await;
     let mut env = crate::api::session_env(state, &id, "dark", prelude.path());
     if no_browser {
         match no_browser_env(env, state.runtime_dir()).await {
@@ -1264,7 +1282,7 @@ mod tests {
             id: "p".into(),
             how: How::Browser,
             phase: Phase::Running,
-            workspace_id: "w".into(),
+            workspace_id: Some("w".into()),
             started_at: 0,
             url: None,
             code: None,
@@ -1596,7 +1614,7 @@ mod tests {
     }
     fn request(id: &str) -> Request {
         Request {
-            workspace_id: "test".into(),
+            workspace_id: Some("test".into()),
             request_id: id.into(),
             session_id: None,
             theme: None,
