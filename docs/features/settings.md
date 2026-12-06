@@ -95,6 +95,10 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   shown read-only from `APP_MENU` (`shared/keys.ts`), so the whole map lives in one place. An
   item with no chord on this platform has no row: New Window has none on Windows, where Ctrl+Shift+N
   is the page's New Empty Pane ([native-app.md](native-app.md)).
+- **Labels follow the platform.** Fixed ⌘-or-Ctrl gestures read ⌘ only on macOS (`PRIMARY`,
+  `PINNED` in `shared/keys.ts`): Quick Open's Ctrl+↵ split, Ctrl-click for a new split. On Windows
+  the Base Modifier (`keys.modifier`) offers no "⌘ / Meta": Meta is the Windows key there, whose
+  chords the OS keeps, so a stored `cmd` reads as Auto.
 
 ## Updates status
 

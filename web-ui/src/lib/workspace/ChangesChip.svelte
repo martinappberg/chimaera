@@ -1,11 +1,12 @@
 <script lang="ts">
   /**
    * How many files this agent has changed, as the way into their review: it
-   * opens the session's diff in a pane (⌘/Ctrl-click: in a new split). In a
+   * opens the session's diff in a pane (⌘-click on macOS, Ctrl-click elsewhere: in a new split). In a
    * chat's own bar it is a plain control; in a pane's tab bar (a
    * terminal view, which has no second bar) it keeps a faint fill so it does
    * not read as one more tab.
    */
+  import { PRIMARY } from "../shared/keys";
   import { changedFilesLabel } from "./linkChips";
 
   interface Props {
@@ -22,7 +23,7 @@
 <button
   class="changes"
   class:filled={variant === "tab-bar"}
-  title="review the {words} this agent changed — opens a diff (⌘-click for a new split)"
+  title="review the {words} this agent changed — opens a diff ({PRIMARY.click} for a new split)"
   aria-label="{words} changed: review"
   onclick={(e) => {
     e.stopPropagation();
