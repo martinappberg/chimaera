@@ -4837,6 +4837,8 @@ fn unique_dest(to: &Path) -> PathBuf {
 enum LinkError {
     /// The OS refused for lack of privilege: on Windows a symbolic link needs
     /// an administrator or Developer Mode. The copy carries on without it.
+    /// Unix never answers it outside the tests that simulate it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Refused,
     /// Any other failure, which fails the copy as every other entry would.
     Io(std::io::Error),
@@ -4851,27 +4853,28 @@ type MakeLink<'a> = &'a dyn Fn(&Path, &Path, bool) -> Result<(), LinkError>;
 /// a link there is copied as a link or the copy fails, as before.
 fn make_link(target: &Path, to: &Path, dir: bool) -> Result<(), LinkError> {
     #[cfg(unix)]
-    let made = {
+    {
         let _ = dir;
-        std::os::unix::fs::symlink(target, to)
-    };
+        std::os::unix::fs::symlink(target, to).map_err(LinkError::Io)
+    }
     // std asks for the unprivileged create Developer Mode allows; without it
     // or an administrator the answer is ERROR_PRIVILEGE_NOT_HELD.
     #[cfg(windows)]
-    let made = if dir {
-        std::os::windows::fs::symlink_dir(target, to)
-    } else {
-        std::os::windows::fs::symlink_file(target, to)
-    };
-    made.map_err(|err| {
-        #[cfg(windows)]
+    {
         const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-        #[cfg(windows)]
-        if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
-            return LinkError::Refused;
-        }
-        LinkError::Io(err)
-    })
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
+        made.map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+                LinkError::Refused
+            } else {
+                LinkError::Io(err)
+            }
+        })
+    }
 }
 
 /// How many paths of each kind a copy report names; the counts stay exact.
