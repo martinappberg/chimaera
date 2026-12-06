@@ -1,13 +1,8 @@
 //! Saved remote hosts: the ssh aliases this machine has connected to (or the
 //! user has added), stored as JSON at `~/.chimaera/hosts.json`. This is
-//! client-side state — aliases resolve through the ssh config of WHEREVER
-//! ssh runs, never through anything chimaera stores. On unix that is the
-//! user's `~/.ssh/config`; on Windows ssh runs INSIDE the WSL distro (the
-//! transport — Win32-OpenSSH has no ControlMaster), so aliases and keys
-//! resolve against the DISTRO's `~/.ssh`, not `C:\Users\...\.ssh`. A
-//! wizard-fresh distro has neither — user-facing copy must say which file
-//! counts, or every first Windows connect fails "could not resolve
-//! hostname" against a config that looks correct in their terminal.
+//! client-side state — aliases resolve through the user's ssh config
+//! (`~/.ssh/config`; `%USERPROFILE%\.ssh\config` on Windows), never through
+//! anything chimaera stores.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -45,13 +40,9 @@ pub fn normalize_alias(input: &str) -> anyhow::Result<String> {
 }
 
 /// Which ssh config file the user must edit — the one ssh actually reads.
-/// On Windows ssh runs inside the WSL distro, so pointing at
-/// `C:\Users\...\.ssh\config` (which their terminal uses) would send them
-/// to a file chimaera never consults.
 fn ssh_config_hint() -> &'static str {
     if cfg!(windows) {
-        "~/.ssh/config INSIDE your WSL distro (keys go there too — the \
-         Windows-side ~/.ssh is not used)"
+        "your .ssh\\config in your user profile"
     } else {
         "your ~/.ssh/config"
     }
@@ -87,6 +78,24 @@ pub struct HostEntry {
     /// behavior: every connect probes afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<chimaera_core::slurm::Scheduler>,
+    /// How chimaera's ssh traffic to this host is carried, when the user
+    /// chose (`relay`, `controlmaster`, `direct`); unset = the platform's
+    /// default. A value this build does not know reads as unset: one entry
+    /// written by a newer build must not make the whole list unreadable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_transport"
+    )]
+    pub transport: Option<crate::TransportKind>,
+}
+
+fn lenient_transport<'de, D>(deserializer: D) -> Result<Option<crate::TransportKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.as_deref().and_then(crate::TransportKind::parse))
 }
 
 /// In-memory host list backed by a JSON file (save-on-change).
@@ -217,6 +226,32 @@ impl HostsStore {
         })
     }
 
+    /// Choose how chimaera's ssh traffic to `alias` is carried (adding the
+    /// host if unknown); `None` goes back to the platform's default. Also
+    /// tells this process ([`crate::set_host_transport`]), so the next call
+    /// to the host uses it.
+    pub fn set_transport(
+        &mut self,
+        alias: &str,
+        transport: Option<crate::TransportKind>,
+    ) -> anyhow::Result<HostEntry> {
+        let alias = normalize_alias(alias)?;
+        let entry = self.mutate(|items| {
+            if !items.iter().any(|h| h.alias == alias) {
+                items.push(new_entry(&alias, None, None));
+            }
+            let entry = items
+                .iter_mut()
+                .find(|h| h.alias == alias)
+                .expect("just added");
+            let changed = entry.transport != transport;
+            entry.transport = transport;
+            Ok((entry.clone(), changed))
+        })?;
+        crate::set_host_transport(&alias, transport);
+        Ok(entry)
+    }
+
     /// Say `alias` is (`on`) or isn't a cluster after all (adding the host if
     /// unknown). Kept for older clients; maps to the direct-host choice.
     pub fn set_not_cluster(&mut self, alias: &str, on: bool) -> anyhow::Result<HostEntry> {
@@ -307,6 +342,7 @@ fn new_entry(alias: &str, binary: Option<PathBuf>, connected: Option<u64>) -> Ho
         cluster_setup_complete: false,
         not_cluster: false,
         scheduler: None,
+        transport: None,
     }
 }
 
@@ -661,7 +697,7 @@ mod tests {
             "-oProxyCommand=x",
         ] {
             let err = normalize_alias(bad).unwrap_err().to_string();
-            assert!(err.contains("~/.ssh/config"), "{bad:?}: {err}");
+            assert!(err.contains("config"), "{bad:?}: {err}");
         }
     }
 

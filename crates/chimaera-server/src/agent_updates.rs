@@ -218,20 +218,43 @@ fn agy_platform() -> &'static str {
     }
 }
 
-/// The one `curl` invocation every phone-home shares: fail on HTTP errors,
-/// follow redirects (release assets live behind one), a wall clock and a
-/// size cap, chimaera's User-Agent.
-fn curl_command(
+/// Which addresses one fetch may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Schemes {
+    /// https, for the address and for every redirect: what installs an agent
+    /// runtime or a plugin's tool.
+    HttpsOnly,
+    /// Whatever curl takes. The phone-homes here, whose addresses are the
+    /// daemon's own constants or come from an https API answer (the daemon's
+    /// update check also takes a dev override, which may be `file://`), and
+    /// an installer pointed at a local fixture server by a test or a debug
+    /// build.
+    Any,
+}
+
+/// The one `curl` command line the daemon builds, for every fetch it makes
+/// (the phone-homes here, `runtimes::install`, `plugins::toolchain`): fail
+/// on HTTP errors, follow redirects (release assets live behind one), a wall
+/// clock and a size cap, chimaera's User-Agent, the address taken literally
+/// (`--globoff`: no `[1-9]` or `{a,b}` in it becomes a list of
+/// addresses), nothing on stdin, both outputs piped, killed when dropped.
+/// The caller counts the bytes too: an old curl enforces `--max-filesize`
+/// only on an announced length.
+pub(crate) fn curl_command(
     url: &str,
     headers: &[&str],
     max_bytes: u64,
     timeout_secs: u64,
+    schemes: Schemes,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("curl");
     // -S keeps curl's own one-line diagnosis on stderr under -s: it is the
     // part of a failed check a user can act on ("Could not resolve host").
-    cmd.args(["-fsSL", "-S", "-m", &timeout_secs.to_string()]);
+    cmd.args(["-fsSL", "-S", "--globoff", "-m", &timeout_secs.to_string()]);
     cmd.args(["--max-filesize", &max_bytes.to_string()]);
+    if schemes == Schemes::HttpsOnly {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
     for header in headers {
         cmd.args(["-H", header]);
     }
@@ -240,7 +263,14 @@ fn curl_command(
         concat!("User-Agent: chimaera/", env!("CARGO_PKG_VERSION")),
         url,
     ]);
-    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Windows 10+ ships curl.exe; a console child of a windowless daemon
+    // would flash a console window.
+    #[cfg(windows)]
+    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     cmd
 }
 
@@ -250,10 +280,7 @@ fn curl_command(
 pub(crate) async fn curl(url: &str, headers: &[&str]) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const CAP: u64 = 1 << 20;
-    let mut child = curl_command(url, headers, CAP, 10)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    let mut child = curl_command(url, headers, CAP, 10, Schemes::Any)
         .spawn()
         .context("failed to run curl")?;
     // Older curl versions don't enforce max-filesize for chunked bodies.
@@ -294,11 +321,9 @@ pub(crate) async fn curl_file(
     timeout_secs: u64,
 ) -> anyhow::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut cmd = curl_command(url, headers, max_bytes, timeout_secs);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().context("failed to run curl")?;
+    let mut child = curl_command(url, headers, max_bytes, timeout_secs, Schemes::Any)
+        .spawn()
+        .context("failed to run curl")?;
     let mut out = child.stdout.take().context("curl has no stdout")?;
     let mut file = tokio::fs::File::create(dest)
         .await
@@ -455,6 +480,29 @@ mod tests {
         let unknown = checked_result(None, Err(anyhow::anyhow!("offline")), 40);
         assert!(unknown.version.is_empty());
         assert!(unknown.error.is_some());
+    }
+
+    /// Every fetch takes its address literally, and one that installs
+    /// something never leaves https, by a redirect either.
+    #[test]
+    fn the_curl_command_is_one_fence() {
+        let args = |schemes| {
+            curl_command("https://x/a[1-2]", &["Accept: text/plain"], 7, 3, schemes)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let strict = args(Schemes::HttpsOnly);
+        let any = args(Schemes::Any);
+        for line in [&strict, &any] {
+            assert!(line.starts_with("-fsSL -S --globoff -m 3 --max-filesize 7 "));
+            assert!(line.ends_with(" https://x/a[1-2]"), "{line}");
+            assert!(line.contains("-H Accept: text/plain -H User-Agent: chimaera/"));
+        }
+        assert!(strict.contains(" --proto =https --proto-redir =https "));
+        assert!(!any.contains("--proto"));
     }
 
     #[tokio::test]

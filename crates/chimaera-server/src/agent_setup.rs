@@ -1,14 +1,16 @@
 //! Noninteractive managed installs. One bounded result per built-in provider,
 //! shared host install locks, and no PTY/session/ledger entries. Account and
-//! chat readiness are deliberately not inferred from an installer exit code,
-//! and neither is the install: a clean exit is followed by a patient look for
+//! chat readiness are deliberately not inferred from an install that ended
+//! well, and neither is the install: it is followed by a patient look for
 //! the executable (`verified`), and only a found one is a success.
-//! The operation itself — join, cancel, output cap, the process loop — is
-//! `operation`'s; this module owns the install script, the words and the
-//! shared install lock.
+//! The operation record — join, cancel, output cap — is `operation`'s; the
+//! install is `runtimes::install`, the daemon's own code on every platform
+//! (no installer process, so `exit_status` is always null); this module owns
+//! the job around it, the words and the shared install lock.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
 use axum::{
     extract::{Path, State},
@@ -23,7 +25,8 @@ use crate::{
     agents::AgentKind,
     launcher::AgentDetection,
     lock,
-    operation::{self, CancelRefused, Exit, OutputEnd, Phase, Run, Stdin},
+    operation::{self, CancelRefused, Phase},
+    runtimes::install,
     AppState,
 };
 
@@ -46,6 +49,7 @@ pub(crate) struct Progress {
     phase: Phase,
     workspace_id: String,
     started_at: u64,
+    /// Always null: the install is not a process. Kept for the wire.
     exit_status: Option<i32>,
     message: String,
     output: String,
@@ -141,12 +145,12 @@ pub(crate) async fn start(
     if let Some(p) = state.agent_setup.joinable(kind, &body.request_id) {
         return Json(p).into_response();
     }
-    let Some(workspace) = lock(&state.workspaces).get(&body.workspace_id) else {
+    if lock(&state.workspaces).get(&body.workspace_id).is_none() {
         return operation::error(
             StatusCode::NOT_FOUND,
             "Open a workspace on this host first.",
         );
-    };
+    }
     if crate::agent_auth::running(&state, kind) {
         return operation::error(
             StatusCode::CONFLICT,
@@ -166,16 +170,45 @@ pub(crate) async fn start(
             return operation::error(StatusCode::BAD_REQUEST, "Chimaera only updates or reinstalls its own copy. Check the executable in Agents settings.");
         }
     }
-    let Some(script) = crate::runtimes::install_script(kind, &state.managed_root) else {
+    if !install::supported(kind) {
         return operation::error(
             StatusCode::BAD_REQUEST,
             "This agent has no managed installer.",
         );
-    };
-    start_script(state, kind, workspace.root, body, script, look_patiently).await
+    }
+    let root = state.managed_root.clone();
+    let job: Job = Box::new(move |out, stop| Box::pin(install_job(root, kind, out, stop)));
+    start_job(state, kind, body, job, look_patiently).await
 }
 
-/// How a clean exit is checked: `launcher::verify` here; tests pass a stand-in
+/// The real install: the pinned sources, this host's platform, the managed
+/// root.
+async fn install_job(
+    root: std::path::PathBuf,
+    kind: AgentKind,
+    out: install::Out,
+    stop: CancellationToken,
+) -> Result<(), String> {
+    let ctx = install::Ctx {
+        root,
+        sources: install::Sources::current().await?,
+        platform: install::Platform::detect().await?,
+        out,
+        stop,
+        scratch: None,
+        artifact_max: install::ARTIFACT_MAX,
+    };
+    install::install(kind, &ctx).await
+}
+
+/// The install itself: given where its lines go and the token that tells it
+/// to stop, it runs to its own end (`runtimes::install`). Tests pass a
+/// stand-in.
+type Job = Box<
+    dyn FnOnce(install::Out, CancellationToken) -> BoxFuture<'static, Result<(), String>> + Send,
+>;
+
+/// How an install that ended well is checked: `launcher::verify` here; tests pass a stand-in
 /// so a verdict never depends on what the test host has installed.
 type Look = fn(Arc<AppState>, AgentKind) -> BoxFuture<'static, AgentDetection>;
 
@@ -183,12 +216,11 @@ fn look_patiently(state: Arc<AppState>, kind: AgentKind) -> BoxFuture<'static, A
     Box::pin(async move { crate::launcher::verify(&state, kind).await })
 }
 
-async fn start_script(
+async fn start_job(
     state: Arc<AppState>,
     kind: AgentKind,
-    cwd: PathBuf,
     body: Request,
-    script: String,
+    job: Job,
     look: Look,
 ) -> Response {
     let install_lock = match crate::runtimes::lock_install(&state.managed_root, kind).await {
@@ -221,7 +253,7 @@ async fn start_script(
     };
     tokio::spawn(async move {
         crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
-        let (mut phase, code, mut message) = run(&state, &operation, cwd, script).await;
+        let (mut phase, code, mut message) = run(&operation, job).await;
         if phase == Phase::Succeeded {
             crate::runtimes::prune_install_versions(state.managed_root.clone(), kind).await;
         }
@@ -276,55 +308,71 @@ pub(crate) async fn cancel(
     }
 }
 
-async fn run(
-    state: &AppState,
-    op: &Arc<Operation>,
-    cwd: PathBuf,
-    script: String,
-) -> (Phase, Option<i32>, String) {
-    let env = crate::api::session_env(state, &op.snapshot().id, "dark", None);
-    let remove = crate::api::spawn_env_remove(&env);
-    let argv = vec!["/bin/bash".to_string(), "-c".to_string(), script];
-    let exit = op
-        .run(Run {
-            command: operation::command(&argv, &cwd, env, remove),
-            stdin: Stdin::Closed,
-            deadline: DEADLINE,
-            // The installer's output is the result: read it to the end.
-            output: OutputEnd::Drained,
-        })
-        .await;
-    match exit {
-        Exit::NotStarted => (
+/// Run the install as this operation. A cancel or the deadline tells it to
+/// stop and then waits for it: an install ends by itself, removing what it
+/// staged, so a retry never meets a staging folder still being written.
+async fn run(op: &Arc<Operation>, job: Job) -> (Phase, Option<i32>, String) {
+    let mut cancel = op.cancelled();
+    // A cancel that arrived before anything was started.
+    if *cancel.borrow() {
+        return (
             Phase::Cancelled,
             None,
             "Installation cancelled before it started.".into(),
-        ),
-        Exit::SpawnFailed(err) => (
-            Phase::Failed,
-            None,
-            format!("Could not start the installer: {err}"),
-        ),
+        );
+    }
+    let out: install::Out = {
+        let op = op.clone();
+        Arc::new(move |line: &str| {
+            op.update(|p| {
+                use operation::Progress as _;
+                p.on_output(operation::Stream::Stdout, line.as_bytes());
+                p.on_output(operation::Stream::Stdout, b"\n");
+            });
+        })
+    };
+    let stop = CancellationToken::new();
+    let mut work = job(out.clone(), stop.clone());
+    let deadline = tokio::time::sleep(DEADLINE);
+    tokio::pin!(deadline);
+    enum Stopped {
+        Cancel,
+        Deadline,
+    }
+    let mut stopped = None;
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = async { let _ = cancel.wait_for(|asked| *asked).await; }, if stopped.is_none() => {
+                stopped = Some(Stopped::Cancel);
+                stop.cancel();
+            }
+            _ = &mut deadline, if stopped.is_none() => {
+                stopped = Some(Stopped::Deadline);
+                stop.cancel();
+            }
+        }
+    };
+    match (stopped, result) {
         // Provisional: `verdict` decides once the executable is looked for.
-        Exit::Exited(Some(0)) => (Phase::Succeeded, Some(0), String::new()),
-        Exit::Exited(code) => (
-            Phase::Failed,
-            code,
-            failure_hint(&op.snapshot().output).into(),
-        ),
-        Exit::Cancelled(code) => (
+        (None, Ok(())) => (Phase::Succeeded, None, String::new()),
+        (None, Err(error)) => {
+            out(&format!("chimaera: {error}"));
+            (Phase::Failed, None, failure_hint(&op.snapshot().output).into())
+        }
+        (Some(Stopped::Cancel), _) => (
             Phase::Cancelled,
-            code,
+            None,
             "Installation cancelled. Files may already have changed; check the installed version before retrying.".into(),
         ),
-        Exit::TimedOut(code) => (
+        (Some(Stopped::Deadline), _) => (
             Phase::Failed,
-            code,
+            None,
             "The installer exceeded 15 minutes and was stopped. Check the output and connection, then retry.".into(),
         ),
     }
 }
-/// A clean installer exit is a success only once the executable is found.
+/// An install that ended well is a success only once the executable is found.
 /// A login shell that couldn't answer fails the operation — it needs
 /// attention — but with a retry of the check, not of the install.
 fn verdict(kind: AgentKind, found: AgentDetection) -> (Phase, String, Verified) {
@@ -386,14 +434,17 @@ pub(crate) fn settle(state: &AppState, kind: AgentKind, found: &AgentDetection) 
 
 fn failure_hint(output: &str) -> &'static str {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("no space left") || lower.contains("disk quota") {
+    if lower.contains("no space left")
+        || lower.contains("disk quota")
+        || lower.contains("not enough space on the disk")
+    {
         "Not enough storage on this host. Free space or check your quota, then retry. See output for the affected path."
     } else if lower.contains("glibc_")
         || lower.contains("glibcxx_")
         || lower.contains("requires glibc")
     {
         "This release needs system libraries this host does not provide. Reinstalling the same release will not fix it. Use a compatible host or runtime."
-    } else if lower.contains("permission denied") {
+    } else if lower.contains("permission denied") || lower.contains("access is denied") {
         "The installer could not access a file. Check the path and permissions in the output before retrying."
     } else {
         "Installation failed. Review the output below, resolve the reported problem, then retry."
@@ -436,6 +487,17 @@ mod tests {
             unchecked: unchecked.map(str::to_string),
         }
     }
+    /// An install that says `lines` and ends as `result`.
+    fn job(lines: &'static [&'static str], result: Result<(), &'static str>) -> Job {
+        Box::new(move |out, _stop| {
+            Box::pin(async move {
+                for line in lines {
+                    out(line);
+                }
+                result.map_err(str::to_string)
+            })
+        })
+    }
     fn found(_: Arc<AppState>, _: AgentKind) -> BoxFuture<'static, AgentDetection> {
         Box::pin(async { detection(Ok("/fixture/codex".into()), None) })
     }
@@ -465,32 +527,42 @@ mod tests {
     #[tokio::test]
     async fn output_and_failed_exit_survive_without_a_session() {
         let state = state();
-        let response = start_script(
+        let response = start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "echo 'No space left on device' >&2; exit 23".into(),
+            job(
+                &["No space left on device"],
+                Err("could not write the download"),
+            ),
             found,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let p = completed(&state).await;
         assert!(p.phase == Phase::Failed);
-        assert_eq!(p.exit_status, Some(23));
+        assert_eq!(p.exit_status, None);
         assert!(p.output.contains("No space left"));
+        assert!(p.output.contains("chimaera: could not write the download"));
         assert!(p.message.contains("storage"));
         assert!(state.sessions.list().is_empty());
     }
     #[tokio::test]
     async fn duplicate_requests_join_and_cancel_is_generation_scoped() {
         let state = state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "trap 'echo cleanup' EXIT; echo started; sleep 120".into(),
+            // Stops only when told to, and cleans up before it ends.
+            Box::new(|out, stop| {
+                Box::pin(async move {
+                    out("started");
+                    stop.cancelled().await;
+                    out("cleanup");
+                    Err("the installation was stopped".to_string())
+                })
+            }),
             found,
         )
         .await;
@@ -505,12 +577,11 @@ mod tests {
         })
         .await
         .unwrap();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("two"),
-            "echo WRONG".into(),
+            job(&["WRONG"], Ok(())),
             found,
         )
         .await;
@@ -526,12 +597,19 @@ mod tests {
     #[tokio::test]
     async fn large_output_is_bounded_and_success_never_claims_authentication() {
         let state = state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "head -c 100000 /dev/zero | tr '\\0' x; echo end".into(),
+            Box::new(|out, _stop| {
+                Box::pin(async move {
+                    for _ in 0..100 {
+                        out(&"x".repeat(1000));
+                    }
+                    out("end");
+                    Ok(())
+                })
+            }),
             found,
         )
         .await;
@@ -541,12 +619,11 @@ mod tests {
         assert!(p.output.ends_with("end\n"));
         assert!(p.truncated);
         assert!(p.message.contains("have not been checked"));
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "echo WRONG; exit 9".into(),
+            job(&["WRONG"], Err("wrong")),
             found,
         )
         .await;
@@ -555,12 +632,11 @@ mod tests {
     #[tokio::test]
     async fn a_clean_exit_succeeds_only_once_the_executable_is_found() {
         let state = state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "exit 0".into(),
+            job(&[], Ok(())),
             found,
         )
         .await;
@@ -575,29 +651,26 @@ mod tests {
         );
 
         let state = self::state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("two"),
-            "exit 0".into(),
+            job(&[], Ok(())),
             missing,
         )
         .await;
         let p = completed(&state).await;
         assert!(p.phase == Phase::Failed);
-        assert_eq!(p.exit_status, Some(0));
         assert_eq!(p.verified, Some(Verified::Missing));
         assert!(p.message.contains("still can't be found"));
 
         // A failed installer is never looked for: nothing is verified.
         let state = self::state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("three"),
-            "exit 3".into(),
+            job(&[], Err("failed")),
             found,
         )
         .await;
@@ -606,12 +679,11 @@ mod tests {
     #[tokio::test]
     async fn a_shell_that_cannot_answer_reads_as_unchecked_until_a_later_look_finds_it() {
         let state = state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("one"),
-            "exit 0".into(),
+            job(&[], Ok(())),
             unchecked,
         )
         .await;
@@ -642,16 +714,14 @@ mod tests {
         assert!(
             matches!(p.verified, Some(Verified::Found { ref path, .. }) if path == std::path::Path::new("/later/codex"))
         );
-        assert_eq!(p.exit_status, Some(0));
 
         // A missing result is a verdict, not a pending check.
         let state = self::state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("two"),
-            "exit 0".into(),
+            job(&[], Ok(())),
             missing,
         )
         .await;
@@ -669,12 +739,11 @@ mod tests {
         // A later look that completes and finds nothing settles it as
         // missing: the way on is another install, not another check.
         let state = self::state();
-        start_script(
+        start_job(
             state.clone(),
             AgentKind::Codex,
-            "/tmp".into(),
             request("three"),
-            "exit 0".into(),
+            job(&[], Ok(())),
             unchecked,
         )
         .await;
@@ -688,6 +757,41 @@ mod tests {
         assert!(p.phase == Phase::Failed);
         assert_eq!(p.verified, Some(Verified::Missing));
         assert!(p.message.contains("still can't be found"));
+    }
+    #[tokio::test]
+    async fn a_cancel_before_the_start_runs_nothing() {
+        let state = state();
+        let progress = Progress {
+            id: "one".into(),
+            action: Action::Install,
+            phase: Phase::Running,
+            workspace_id: "test".into(),
+            started_at: 0,
+            exit_status: None,
+            message: String::new(),
+            output: String::new(),
+            truncated: false,
+            verified: None,
+        };
+        let Ok(op) = state.agent_setup.start(AgentKind::Codex, progress) else {
+            panic!("nothing else is running for this agent");
+        };
+        assert!(state
+            .agent_setup
+            .cancel(AgentKind::Codex, "one", "Stopping the installer…")
+            .is_ok());
+        let (phase, _, message) = run(&op, job(&["RAN"], Ok(()))).await;
+        assert!(phase == Phase::Cancelled);
+        assert!(message.contains("before it started"));
+        assert!(!op.snapshot().output.contains("RAN"));
+    }
+    #[test]
+    fn a_windows_failure_gets_the_same_hints() {
+        assert!(
+            failure_hint("There is not enough space on the disk. (os error 112)")
+                .contains("Not enough storage")
+        );
+        assert!(failure_hint("Access is denied. (os error 5)").contains("could not access a file"));
     }
     #[test]
     fn incompatible_libraries_do_not_offer_an_unhelpful_retry() {

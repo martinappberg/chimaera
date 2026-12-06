@@ -172,10 +172,11 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   panes ping health every 60s (doubles as the proxy keep-alive); navigation inside the
   app is tracked and persisted onto the tab so reloads land where you were; `openBrowser` dedupes on target so clicking Jupyter's URL twice focuses the
   pane you already have (Cmd/Ctrl+click opens a fresh browser tab beside).
-- **Zoom like a browser.** In the macOS app, ⌘+/⌘−/⌘0 zoom the focused browser pane's page
-  (WebKit page zoom, from the pane or from inside the page) and a trackpad pinch magnifies
-  it; each pane keeps its own zoom while its view lives, a move included.
-- **In the macOS app the page is a web view of its own** (`shared/paneView.ts` over
+- **Zoom like a browser.** In the macOS and Windows apps, ⌘+/⌘−/⌘0 (Ctrl there) zoom the
+  focused browser pane's page (the web view's page zoom, from the pane or from inside the
+  page) and a trackpad pinch magnifies it; each pane keeps its own zoom while its view lives,
+  a move included.
+- **In the macOS and Windows apps the page is a web view of its own** (`shared/paneView.ts` over
   `chimaera-app` `shell/native_view.rs`), laid over the pane: its own web process, so a heavy
   app or dev server can only slow itself down, never the workbench (an iframe shares the
   window's process and main thread — a 40 MB HTML report froze a whole window that way,
@@ -402,7 +403,7 @@ _Captured 2026-11-05 (the maintainer, issue #273)._
 
 - **Superseded:** agents now check pages with the agent browser's `browser_*` tools ([agent browser](agent-browser.md)). `open_browser` stays the "show the user" call: it reports nothing back, and its texts point agents at the `browser_*` tools for checking. The 2026-10-04 "never a way to validate" and "one direction" points are replaced by this; "silent, by decision" still holds.
 
-### In a web view of its own (the macOS app)
+### In a web view of its own (the macOS and Windows apps)
 _Captured 2026-11-04 (the maintainer)._ The why and its grade live with the HTML preview's entry in
 [files and previews](files-and-previews.md#html-in-a-web-view-of-its-own-and-marking-html--why-it-exists):
 all HTML and web apps run this way in the app, including web-dev pages; the implementation is

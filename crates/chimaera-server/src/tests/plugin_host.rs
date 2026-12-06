@@ -23,6 +23,7 @@ async fn fixture_workspace(label: &str, key: &str) -> (Arc<AppState>, String, St
     (state, ws, sid)
 }
 
+#[cfg(unix)]
 fn root_of(state: &Arc<AppState>, ws: &str) -> PathBuf {
     lock(&state.workspaces).get(ws).unwrap().root
 }
@@ -170,8 +171,11 @@ async fn a_busy_guest_leaves_the_callers_thread_free() {
     let ((is_err, text), (ticks, worst)) = tokio::join!(looping, pacing);
     assert!(is_err && text.contains("budget"), "{text}");
     // Sharing the thread, the timer would wake once a tick: about 6 times.
+    // Windows' timer runs at about 15.6 ms, so a 5 ms sleep takes that long
+    // and 600 ms holds at most ~38 ticks there; 15 still tells the two apart.
+    let floor = if cfg!(windows) { 15 } else { 30 };
     assert!(
-        ticks >= 30,
+        ticks >= floor,
         "{ticks} ticks in 600 ms, the worst gap {worst:?}"
     );
     state.sessions.kill(&sid).ok();
@@ -216,6 +220,7 @@ async fn a_panicking_plugin_is_an_error_and_the_next_call_works() {
     state.sessions.kill(&sid).ok();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reads_stay_in_the_workspace_refuse_symlinks_and_stop_at_the_cap() {
     let (state, ws, sid) = fixture_workspace("host-read", "k5").await;
@@ -547,11 +552,17 @@ async fn a_build_the_host_cannot_run_is_its_fault_until_the_user_retries() {
     // Not the catalog's fault: the agent-plugin install route still acts.
     assert_eq!(faulted["fault_kind"], "runtime", "{faulted}");
 
-    // The retry forgets it: no fault until the build is tried again.
+    // The retry forgets it: no fault until the build is tried again. Read
+    // while switched off: switching on warms the plugin at once, and that
+    // warm-up compiles the build again (a loaded runner saw its fault
+    // before the card was read).
     switch(false).await;
-    switch(true).await;
     let retried = card().await;
-    assert!(retried.get("fault").is_none() && retried.get("fault_kind").is_none());
+    assert!(
+        retried.get("fault").is_none() && retried.get("fault_kind").is_none(),
+        "{retried}"
+    );
+    switch(true).await;
     mcp_tool_call(&state, &sid, "k11", "broken_tool", serde_json::json!({})).await;
     assert!(
         card().await["fault"].is_string(),

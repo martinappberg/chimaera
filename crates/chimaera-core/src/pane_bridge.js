@@ -5,10 +5,13 @@
 //
 // Two transports, one script:
 // - Native pane view (the app): injected by `chimaera-app`'s
-//   `shell/native_view.rs` into a WebKit content world of its own, so the
-//   page's scripts can't see these listeners, this object, or the
-//   `chimaeraPaneView` message handler. The shell calls `region`/`chip`
-//   through `callAsyncJavaScript` in that world.
+//   `shell/native_view.rs` into a world of its own, so the page's scripts
+//   can't see these listeners, this object, or the `chimaeraPaneView`
+//   message handler. On macOS that is a WebKit content world, and the shell
+//   calls `region`/`chip` through `callAsyncJavaScript` in it. On Windows
+//   it is a DevTools isolated world: the shell defines the same handler
+//   there over a binding only that world has, and calls in with
+//   `Runtime.evaluate`.
 // - Framed (a browser tab, or an app build without pane views): the daemon
 //   appends it to a previewed HTML page; messages go to the parent window,
 //   which accepts them only from that frame and only while the user is in
@@ -67,6 +70,35 @@
     addEventListener("keydown", reportInput, true);
     addEventListener("wheel", reportInput, { capture: true, passive: true });
   }
+
+  // A passive view (an embed card nobody has clicked into): the wheel over
+  // it belongs to the document around it. WebKit hands that wheel on by
+  // itself; Chromium never chains a wheel out of one window into another,
+  // so on Windows the shell asks (`api.passive`) and the bridge holds each
+  // trusted wheel back from the page and reports it, for the shell to play
+  // into the owner's page at the same point. The listener is added at the
+  // first ask: a non-passive wheel listener costs every scroll a round trip
+  // to the page, which a view that is never passive should not pay.
+  let passive = false;
+  let passiveWired = false;
+  const relayWheel = (e) => {
+    if (!passive || !e.isTrusted) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    // A pinch (ctrl + wheel) is nobody's here: the card is not zoomed, and
+    // the owner must not take it for a scroll.
+    if (e.ctrlKey) return;
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? innerHeight : 1;
+    post({ kind: "wheel", dx: e.deltaX * unit, dy: e.deltaY * unit, x: e.clientX, y: e.clientY });
+  };
+  const setPassive = (on) => {
+    passive = on === true;
+    if (passive && !passiveWired) {
+      passiveWired = true;
+      addEventListener("wheel", relayWheel, { capture: true, passive: false });
+    }
+    return null;
+  };
 
   // The rings: what the page-world recorder (`pane_agent.js`, present only
   // in a view an agent drives) noted, kept here where the page can't reach
@@ -344,16 +376,146 @@
   };
   addEventListener("click", noteLink, true);
   addEventListener("auxclick", noteLink, true);
-  // Edit chords stay with the page; another ⌘/Ctrl chord reaches the
-  // workbench (close tab, split, palette…) only if the page didn't handle
-  // it itself — checked after the event has gone through the page.
-  const EDIT_KEYS = new Set(["a", "c", "v", "x", "z"]);
+  // A ⌘/Ctrl chord reaches the workbench (close tab, split, palette…) only
+  // if the page didn't handle it itself — checked after the event has gone
+  // through the page — and only if it isn't the page's own to begin with:
+  // `chordRule` decides that. Off macOS a function key goes too (Reload
+  // Window is F5 there), and an Alt chord (the workbench's defaults there,
+  // Alt+Shift+A). On macOS Option types characters, so an Option chord
+  // stays with the page.
+  //
+  // The block between the two marks stands alone (no name from outside it):
+  // web-ui's `paneBridgeChord.test.ts` runs it as it is.
+  // <chord-rule>
+  const chordRule = (() => {
+    const EDIT_KEYS = new Set(["a", "c", "v", "x", "z"]);
+    const FUNCTION_KEY = /^F([1-9]|1[0-2])$/;
+    const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "AltGraph", "Shift"]);
+    // With ⌘/Ctrl held these move the caret, extend the selection or delete
+    // text in a text field (a word, a line, to the document's end).
+    const CARET_KEYS = new Set([
+      "ArrowLeft",
+      "ArrowRight",
+      "ArrowUp",
+      "ArrowDown",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+      "Backspace",
+      "Delete",
+    ]);
+    // Inputs that hold no text: their chords are nobody's editing.
+    const TEXTLESS = new Set([
+      "button",
+      "submit",
+      "reset",
+      "checkbox",
+      "radio",
+      "file",
+      "image",
+      "color",
+      "range",
+      "hidden",
+    ]);
+    const editableNode = (node) => {
+      if (node === null || node === undefined || node.nodeType !== 1) return false;
+      if (node.localName === "textarea") return true;
+      if (node.localName === "input") return !TEXTLESS.has(String(node.type).toLowerCase());
+      return node.isContentEditable === true;
+    };
+    // What a page can attach a shadow root to, custom elements aside.
+    const SHADOW_HOSTS = new Set([
+      "article",
+      "aside",
+      "blockquote",
+      "div",
+      "footer",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "header",
+      "main",
+      "nav",
+      "p",
+      "section",
+      "span",
+    ]);
+    // Whether the key goes to a text field: the event's innermost target,
+    // or the focused element through open shadow roots. A closed root hides
+    // both, and the focus reads as its host. For a focused element that
+    // could be such a host the document is asked whether its selection is
+    // in editable text: a field's caret is, behind any root. A press on a
+    // button leaves the caret where it was, so the answer can be a stale
+    // yes; the chord then stays with the page, the safe side. Without that
+    // answer a custom element counts as a field.
+    const editable = (e, doc) => {
+      if (doc.designMode === "on") return true;
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      const target = path.length > 0 ? path[0] : e.target;
+      if (editableNode(target)) return true;
+      let active = doc.activeElement;
+      while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+        active = active.shadowRoot.activeElement;
+      }
+      if (editableNode(active)) return true;
+      if (!active || typeof active.localName !== "string" || active.shadowRoot !== null) return false;
+      const custom = active.localName.includes("-");
+      if (!custom && !SHADOW_HOSTS.has(active.localName)) return false;
+      try {
+        if (typeof doc.queryCommandEnabled === "function") {
+          return doc.queryCommandEnabled("insertText") === true;
+        }
+      } catch (_) {
+        // No answer: as below.
+      }
+      return custom;
+    };
+    // `e`: key, metaKey, ctrlKey, altKey, shiftKey, altGraph.
+    const relays = (e, inText, mac) => {
+      if (MODIFIER_KEYS.has(e.key)) return false;
+      const command = e.metaKey || e.ctrlKey;
+      const alt = e.altKey && !mac;
+      if (!(command || alt || (!mac && FUNCTION_KEY.test(e.key)))) return false;
+      // AltGr is Ctrl+Alt to Windows: the character it types (@, {, €) is
+      // the page's, not a chord.
+      if (!mac && e.altGraph) return false;
+      const key = e.key.toLowerCase();
+      // Select all, copy, paste, cut, undo: the page's, wherever the focus.
+      if (command && !e.shiftKey && !e.altKey && EDIT_KEYS.has(key)) return false;
+      if (command && inText) {
+        // The browser's own text editing never marks the event handled, so
+        // these would act twice: on the text and on the workbench (whose
+        // pane-focus chord is ⌘+Arrow, Ctrl+Shift+Arrow off macOS).
+        if (CARET_KEYS.has(e.key)) return false;
+        // Redo, and paste as plain text.
+        if (e.shiftKey && !e.altKey && (key === "z" || key === "v")) return false;
+        if (!mac && !e.shiftKey && !e.altKey && key === "y") return false;
+      }
+      return true;
+    };
+    return { relays, editable };
+  })();
+  // </chord-rule>
+  const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
   addEventListener(
     "keydown",
     (e) => {
-      if (!e.isTrusted || !(e.metaKey || e.ctrlKey)) return;
-      if (!e.shiftKey && !e.altKey && EDIT_KEYS.has(e.key.toLowerCase())) return;
-      if (e.key === "Meta" || e.key === "Control") return;
+      if (!e.isTrusted) return;
+      const chord = {
+        key: e.key,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        altGraph: e.getModifierState("AltGraph"),
+      };
+      if (!chordRule.relays(chord, false, MAC)) return;
+      // The text-field test only where it changes the answer.
+      if (!chordRule.relays(chord, true, MAC) && chordRule.editable(e, document)) return;
       setTimeout(() => {
         if (e.defaultPrevented) return;
         post({
@@ -602,10 +764,12 @@
       return region(r);
     },
   };
-  // What the shell asks a view an agent drives (never the framed copy).
+  // What the shell asks a view an agent drives, and a passive one (never
+  // the framed copy).
   if (native !== null) {
     api.rings = readRings;
     api.cursor = drawCursor;
+    api.passive = setPassive;
   }
   Object.defineProperty(globalThis, "__chimaeraPaneView", { value: Object.freeze(api) });
 

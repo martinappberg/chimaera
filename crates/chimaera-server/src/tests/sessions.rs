@@ -194,9 +194,12 @@ async fn session_kind_defaults_to_shell_and_round_trips() {
 /// Every chimaera session carries CHIMAERA_SESSION / CHIMAERA_THEME /
 /// CHIMAERA_SHIMS and the shim-dir PATH prefix — asserted through a
 /// real daemon-spawned session's own environment (`/usr/bin/env` in the
-/// PTY; the install spawn path shares `session_env` with POST
-/// /sessions, and a user shell's rc can stall for a minute on this
-/// machine, so the deterministic command is the honest probe).
+/// PTY; a command session shares `session_env` with POST /sessions, and
+/// a user shell's rc can stall for a minute on this machine, so the
+/// deterministic command is the honest probe).
+// Unix-only: it checks the `:` PATH form and runs `/usr/bin/env`;
+// `windows_spawn_path_lists_with_semicolons` covers the Windows PATH form.
+#[cfg(unix)]
 #[tokio::test]
 async fn session_env_reaches_spawned_session() {
     let state = test_state();
@@ -242,20 +245,32 @@ async fn session_env_reaches_spawned_session() {
     );
     assert_eq!(api::spawn_path("/s", "/usr/bin:/bin"), "/s:/usr/bin:/bin");
 
-    // Through a real spawn: a stub install session dumps its env into
+    // Through a real spawn: a command session dumps its env into
     // the pane (kept alive so the snapshot — scrollback included — is
     // stable). Grid rows wrap at the pane width, so matching happens on
     // the de-wrapped text.
     let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
-    let sid = runtimes::start_install(
-        &state,
-        agents::AgentKind::Claude,
-        &workspace,
-        "install",
-        "/usr/bin/env; sleep 30".to_string(),
-    )
-    .await
-    .expect("stub env session spawned");
+    let sid = agents::fresh_session_id();
+    let env = api::session_env(&state, &sid, "dark", None);
+    let env_remove = api::spawn_env_remove(&env);
+    state
+        .sessions
+        .spawn(chimaera_pty::SpawnOpts {
+            cwd: workspace.root.clone(),
+            name: Some("env".to_string()),
+            cols: 80,
+            rows: 24,
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "/usr/bin/env; sleep 30".to_string(),
+            ]),
+            id: Some(sid.clone()),
+            env,
+            env_remove,
+            scrollback: lock(&state.settings).scrollback_lines(),
+        })
+        .expect("env session spawned");
     let needles = [
         format!("CHIMAERA_SESSION={sid}"),
         "CHIMAERA_THEME=dark".to_string(),
@@ -292,6 +307,76 @@ async fn session_env_reaches_spawned_session() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// A session given `argv` runs that program in its terminal, not a shell.
+#[tokio::test]
+async fn a_session_given_argv_runs_that_program_in_place_of_the_shell() {
+    let state = test_state();
+    let ws_id = make_workspace(&state, "argv-root").await;
+    // Nothing types this line, so the words can only be the program's own
+    // output. It then waits, keeping the snapshot stable.
+    let argv: Vec<&str> = if cfg!(windows) {
+        vec![
+            "cmd.exe",
+            "/d",
+            "/c",
+            "echo program-ran-here & ping -n 30 127.0.0.1 > NUL",
+        ]
+    } else {
+        vec!["/bin/sh", "-c", "echo program-ran-here; sleep 30"]
+    };
+    let (status, session) = request(
+        &state,
+        Method::POST,
+        "/api/v1/sessions",
+        Some(serde_json::json!({
+            "workspace_id": ws_id, "kind": "shell", "name": "a program", "argv": argv,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["kind"], "shell");
+    let sid = session["id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let att = state
+            .sessions
+            .attach(&sid)
+            .expect("attach the program's session");
+        let text = String::from_utf8_lossy(&att.snapshot).into_owned();
+        if text.contains("program-ran-here") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the program never wrote to its terminal: {text:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    state.sessions.kill(&sid).ok();
+}
+
+/// `argv` is refused when it names nothing, for anything but a shell
+/// session, and together with a prelude nothing would source.
+#[tokio::test]
+async fn a_session_argv_that_cannot_be_run_is_refused() {
+    let state = test_state();
+    let ws_id = make_workspace(&state, "argv-refused").await;
+    for body in [
+        serde_json::json!({"workspace_id": ws_id, "argv": []}),
+        serde_json::json!({"workspace_id": ws_id, "argv": [" ", "x"]}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh", "a\0b"]}),
+        serde_json::json!({"workspace_id": ws_id, "kind": "agent", "argv": ["ssh"]}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh"], "prelude": "export A=1"}),
+        serde_json::json!({"workspace_id": ws_id, "argv": ["ssh", "x".repeat(40 * 1024)]}),
+    ] {
+        let (status, answer) =
+            request(&state, Method::POST, "/api/v1/sessions", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {answer}");
+    }
+    let (_, sessions) = request(&state, Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(sessions.as_array().map(Vec::len), Some(0), "{sessions}");
 }
 
 #[tokio::test]
@@ -351,4 +436,20 @@ async fn session_spawn_size_is_honored_and_clamped() {
     assert_eq!(session["cols"], 80);
     assert_eq!(session["rows"], 24);
     state.sessions.kill(session["id"].as_str().unwrap()).ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_spawn_path_lists_with_semicolons() {
+    assert_eq!(
+        api::spawn_path(r"C:\s", r"C:\Windows\System32;C:\bin"),
+        r"C:\s;C:\Windows\System32;C:\bin"
+    );
+    let fallback = api::spawn_path(r"C:\s", "");
+    assert!(fallback.starts_with(r"C:\s;"), "{fallback}");
+    assert!(
+        fallback.to_ascii_lowercase().contains(r"\system32"),
+        "{fallback}"
+    );
+    assert!(!fallback.ends_with(';'), "{fallback}");
 }

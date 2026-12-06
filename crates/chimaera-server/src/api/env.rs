@@ -22,7 +22,10 @@ pub(crate) fn session_env(
         ("CHIMAERA_THEME".to_string(), theme.to_string()),
         ("CHIMAERA_SHIMS".to_string(), shims),
     ];
-    if let Some(path) = prelude {
+    // Windows has no shell that would source it: the spawn lays the
+    // prelude's captured environment over this instead
+    // (`environment::overlay_prelude`), and the variable is scrubbed.
+    if let Some(path) = prelude.filter(|_| cfg!(unix)) {
         env.push(("CHIMAERA_PRELUDE".to_string(), path.display().to_string()));
     }
     env
@@ -115,11 +118,24 @@ fn app_askpass_env(vars: &[(String, String)], app_shim: &std::path::Path) -> Vec
 /// PATH — or the fixed system default when that is empty. A bare
 /// "{shims}:" tail is an empty final PATH member, which sh searches as
 /// the cwd (measured: a repo-local ./curl ran inside an install session).
+#[cfg(unix)]
 pub(crate) fn spawn_path(shims: &str, inherited: &str) -> String {
     if inherited.is_empty() {
         format!("{shims}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     } else {
         format!("{shims}:{inherited}")
+    }
+}
+
+/// Windows lists PATH with `;`, and its fixed default is the system
+/// directories under `%SystemRoot%`.
+#[cfg(windows)]
+pub(crate) fn spawn_path(shims: &str, inherited: &str) -> String {
+    if inherited.is_empty() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!(r"{shims};{root}\System32;{root};{root}\System32\WindowsPowerShell\v1.0")
+    } else {
+        format!("{shims};{inherited}")
     }
 }
 

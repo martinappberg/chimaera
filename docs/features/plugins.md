@@ -58,7 +58,9 @@ line in its place until then (the client's `partial=true` chain, `plugins/probeF
 each section carries `seq`, `pending` or `refreshing`). The refresh icon asks every agent
 again and keeps the old lists on screen meanwhile; an install or hook trust drops the old
 answers instead. Each agent's commands run in one captured copy of the login shell and the
-Environment prelude rather than a login shell per command, and on a host that isn't a cluster
+Environment prelude rather than a login shell per command (on Windows: the daemon's own
+environment with what the PowerShell prelude set,
+[environment](environment.md#windows-powershell-preludes)), and on a host that isn't a cluster
 login node up to three agents are asked side by side
 ([reference](../../crates/chimaera-server/REFERENCE.md#agent_probers)).
 
@@ -103,8 +105,9 @@ login node up to three agents are asked side by side
   answering says so, and its answer shows on the next check. Endpoints, environment values,
   credentials, and raw CLI errors never enter the report. Sign-in revalidates the selected
   server and passes names as literal arguments. Its child process is cancelled on close,
-  timeout or daemon shutdown. Claude's terminal requirements use an internal PTY without
-  a terminal pane or saved output; Codex accepts piped input.
+  timeout or daemon shutdown. Claude's terminal requirements use an internal PTY (a ConPTY on
+  Windows, `chimaera_pty::PtyProcess`) without a terminal pane or saved output; Codex accepts
+  piped input.
   Auth URLs exist only in memory during a bounded job; callback
   input is never persisted or echoed in status. A fresh agent report must confirm completion before
   the dialog says Connected. Existing sessions may need reconnection or reopening.
@@ -322,7 +325,11 @@ login node up to three agents are asked side by side
     it everywhere. The daemon (`plugins/agent_install.rs`) runs `plugins/install-agent.sh` with
     the same arguments, login shell and Environment as the terminal path, as a bounded job per
     agent: no terminal, its own process group, output capped and stripped of terminal
-    controls, stopped after 5 minutes. A second click for the same install joins it; another
+    controls, stopped after 5 minutes. On Windows, which has no POSIX shell for that script, the
+    job runs the same commands itself, one after another (`<agent> plugin marketplace add` or
+    `update`, then `plugin install` or `update`), each started directly with its arguments
+    inside the job's Job Object, with the same output cap, deadline and cancel; an install
+    there is always this background job, never a terminal. A second click for the same install joins it; another
     install for that agent while one runs is refused (409); different agents run at once. The
     jobs ride the agent-plugins report (`installs`), so a reload or another window mid-install
     shows the row busy; a start, a finish and an acknowledgement advance the `agent_plugins`
@@ -703,7 +710,7 @@ login node up to three agents are asked side by side
     <plugin.toml>` prints a manifest's tier, digest and Can list with no daemon.
   - **Settings → Extensions → Unverified Plugins** (`plugins.allowUnverified`, on by default):
     off, only verified plugins install and run on this host. An admin's
-    `/etc/chimaera/policy.json` (`{"plugins": {"allowUnverified", "allowPrivileged": "all" |
+    `/etc/chimaera/policy.json` (`%ProgramData%\chimaera\policy.json` on Windows) (`{"plugins": {"allowUnverified", "allowPrivileged": "all" |
     "verified" | "none", "blocked": [ids]}}`) can only tighten it; a file that doesn't parse
     fails closed (no unverified and no program-running plugin) and the install form says so.
     The daemon looks at the file every minute, whatever `update.autoCheck` says, and a change
@@ -1065,6 +1072,13 @@ A 0.3 plugin may ship its own HTML/JS page for a drawing area (a `web` node), an
   - **What the host guarantees.** No programs, artifacts, setup steps or `bin` on a data tool (refused at parse); at most 16 packs a plugin, 512 MiB an archive; unpacked at most 512 MiB, 65,536 entries, 16 MiB a file and 32 names a path, every link and anything but plain files and folders refused, execute bits stripped, nothing left behind on a refusal (`toolchain::unpack_data`). The plugin reaches a pack only through `tool-read(cx, tool, pack, path, offset, cap)` (`plugins/packs.rs`): at most 8 MiB a call, 600 a minute per plugin and workspace, two readers at a time daemon-wide (taken before the shared file-work permits, so pack reads cannot crowd them), plain relative paths with no `..`, no absolute path and no dot-name, the version folder opened by descriptor from the slot's `current` name with no link followed at any component (`download::open_beneath`), regular files with one link only, and only while the installed record carries the sha256 this release names (a stale copy is refused until installed again; the record ties a read to the copy the host installed, it is not a signature, so the tools folder must be writable only by the person). No job gets a pack on its PATH (the job resolver finds tools by their programs, and a data tool has none), and no route or ticket serves a pack's folder.
   - **One version on disk.** A pack's slot keeps the version its `current` link names and no other (a program tool keeps two; a pack is up to 512 MiB and nothing reads the old copy). An update unpacks and checks the new version, writes its record, and then, holding the pack to itself, renames it to a folder name nothing has, moves `current` to it in one step and sets every other version aside under a leftover's name (the folder is named for the version, or `<version>+<nonce>` when a copy of that version is there already, a reinstall; the record says the version), so `current` names a whole version at every instant, whoever looks and whenever the daemon stops; the old folders are removed after that, off the reactor. A failed download, a wrong sha256 or a refused archive leaves the old version installed and current. **Remove**, holding the pack to itself, renames the whole slot to `.gone-<nonce>` in the plugin's tools folder, so the pack is not installed from that instant, and removes that folder after with nothing held; a stop or a failure while it does leaves a name the next daemon start and the plugin's next pack install take. Reads and changes meet at one gate per pack (`packs.rs`): a read takes it last, with its reader's turn and file-work permit in hand, and holds it from before it looks at `current` until its bytes are read; a change holds it alone and only renames while it does; so a read in flight finishes whole from the version it started in and no read sees a folder half removed; a read that waits more than 5 s for a change fails with "is being updated or removed; try again shortly", and an install or Remove that cannot have the pack to itself within 30 s fails: the installed version is unchanged (an install has by then swept leftovers and unpacked beside it, which it removes). A pack's row and `tool-state` need no gate for that reason: they see the old version or the new one, never neither. What an update before this rule left, or a daemon stopped between "made current" and "old removed", is swept at the next install of that pack (before room is measured, so a small quota gets the space back first) and at daemon start: only a folder (never a link) in a `<tool>+<pack>` slot, with a version's name and a pack's own record, other than the current one; anything else in the slot is left alone, nothing is swept from a slot with no current version, and a pass looks at no more than 4,096 entries of a slot (a slot the host made holds a handful; past that it says so in the log). Removal is by descriptor beneath the slot or, for a removed pack, beneath the plugin's tools folder: a link is unlinked and never followed, a mount is refused, and it goes at most 64 folders deep, twice what the unpacker lets a pack be (32 names a path). While an update waits for reads its row's stage is `replacing`; while a removal waits, `removing`.
   - **Wiring.** Routes `POST /plugins/{pid}/tools/{tool}/packs/{pack}/install` and `DELETE /plugins/{pid}/tools/{tool}/packs/{pack}` (the tool routes answer 400 on a data tool); `GET /plugins/{pid}/tools` lists one row per pack (`kind: "data"`, `pack`, `tool_name`). On disk a pack is the slot `<tools>/<plugin>/<tool>+<pack>/<version>` behind `current`, like a tool's but with one version kept. The plugin-lock workflow fetches each pack once (`platform: "any"`) and requires its sha256 and exact size (`.github/scripts/plugin-lock.mjs`). Tests: `tests/plugin_packs.rs` (every refusal), `tests/plugin_jobs.rs` (the fixture component reads its pack only once installed), `plugins/packs.rs` (a link planted at every component; placing, sweeping and removing a version, and what is never removed).
+- **On Windows**, plugin jobs run in a Job Object with per-process memory, CPU-time and below-normal
+  priority limits (no per-file size limit), and the `current` activation pointer is a small pointer
+  file instead of a symlink. A tool's program is named without an extension in the manifest and
+  found in the tool's folder as `jq.exe` (or another `PATHEXT` extension;
+  `toolchain::tool_program`), for jobs, setup steps and the agent browser's Chromium alike.
+  Agent-plugin installs run as the same background job, with the agent's `plugin` commands
+  started directly instead of through the install script.
 - **Where it's wired.**
   - **Daemon** (`crates/chimaera-server/src/plugins/`): `jobs.rs` (the queue, the limits, the
     POSIX `sh` preamble that sets them, the captured login environment, process-group kills,

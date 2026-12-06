@@ -9,11 +9,90 @@ axis* — deep design in the
 [architecture guide](../agent-guides/architecture.md#environment-prelude--compute-node-sessions).
 
 **Where it lives (shared):** daemon `crates/chimaera-server/src/environment.rs` (store +
-route + per-session materialization) and `crates/chimaera-core/src/shellint.rs`
+route + per-session materialization), `crates/chimaera-server/src/environment/powershell.rs`
+(Windows) and `crates/chimaera-core/src/shellint.rs`
 (`PRELUDE_SNIPPET_POSIX` + the rc/fish hooks). UI
 `web-ui/src/lib/settings/EnvironmentSettings.svelte` + `environment.ts`. Wire:
 `GET/PUT/PATCH /api/v1/environment` (bearer-authed) and the optional `prelude` field on
 `POST /api/v1/sessions`.
+
+**On Windows**, the text is PowerShell, and it is run once rather than sourced per session
+([below](#windows-powershell-preludes)): a Windows session has no login shell to source it in.
+
+## Windows: PowerShell preludes
+
+- **What & when.** The same scopes and the same editor; the text is PowerShell
+  (`$env:FOO = "bar"`, `$env:Path = "C:\tools;" + $env:Path`, `conda activate env`). Before
+  a new terminal, agent (TUI or chat), extension action, sign-in, agent probe or plugin job
+  starts, the daemon runs the composed prelude in one PowerShell and lays the **environment
+  variables** it leaves over that spawn. (Agent-plugin installs are not available on Windows
+  yet, [native app](native-app.md); their script runs `/bin/bash`.) Functions, aliases and the prompt
+  stay in that PowerShell. `module load` is Linux/HPC only; Settings → Environment says so on
+  Windows (`GET /api/v1/environment` answers `"shell": "powershell"` there, `"posix"`
+  elsewhere) and shows PowerShell examples.
+- **Where it lives.** `crates/chimaera-server/src/environment/powershell.rs`: the capture, its
+  cache, and the overlay. `environment::overlay_prelude` is the one call every spawn site makes
+  after `api::session_env` (a no-op on Unix, where `CHIMAERA_PRELUDE` carries the file; on
+  Windows that variable is never set and is scrubbed). Probes and plugin jobs go through
+  `agent_probe::ProbePrelude::write`, which runs the prelude from the home folder and keeps what
+  it set for `agent_probe::base_command`, `probe_env` and `plugins::jobs` while the probe lives.
+- **Which PowerShell.** The one a terminal starts (`chimaera_core::login_shell`): `pwsh.exe` on
+  PATH, else Windows PowerShell 5.1, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`
+  (process scope only; a policy pinned by Group Policy still wins and the prelude then fails).
+  The prelude file is written with a UTF-8 byte-order mark, which Windows PowerShell needs to
+  read non-ASCII text.
+- **What carries over.** The difference the prelude made: the shell dumps its environment right
+  before and right after dot-sourcing it, so `PSModulePath`, `PSExecutionPolicyPreference` and
+  anything else PowerShell sets for itself never reach a session. Names compare
+  case-insensitively (`Path` is `PATH`). What a spawn sets itself (`CHIMAERA_*`, the managed-agent
+  variables) wins over the prelude. PATH: the shim dir first, then any directory the spawn
+  added, then the prelude's PATH, which keeps what it prepended. A variable the prelude removes
+  is not carried.
+- **Conda.** No `conda init` needed: when conda is installed (`CONDA_EXE`, `conda` on PATH, or
+  `miniconda3`/`anaconda3`/`miniforge3`/`mambaforge` under the home, local app data or
+  ProgramData folders), a `conda` function stands ready that, on first call, evaluates
+  `conda shell.powershell hook` and passes its arguments on. Nothing runs unless the prelude calls
+  `conda`; the text is still never parsed. Unit-tested against a fake conda; not yet exercised
+  against a real conda install.
+- **Bounds and failure.** 30 seconds (Windows PowerShell alone took 9 seconds to start on a loaded
+  host) and 512 KB of output per run; past either the process tree is ended
+  (`chimaera_core::proc::ProcessTree`, a Job Object). The prelude's own output is discarded (the
+  dump is base64 between nonce lines). An ordinary error (a missing command, a failed cmdlet)
+  prints to a stderr nobody reads and the next line runs, though a mistyped command costs Windows
+  PowerShell a module search of several seconds; a `throw` never reaches the second dump, so the
+  prelude applies nothing; `exit` leaves only the dot-sourced prelude, so what ran before it
+  applies. A failed prelude is logged with its reason and exit code only, never its output, and
+  the spawn starts without it; spawns go on without it for a minute after a quick failure, five
+  minutes after a hang (which costs its 30 seconds each try). A plugin job whose prelude failed
+  does not start, as on Unix when the login shell fails. A capture is reused for 30 minutes
+  while the PowerShell, the folder and the text stand; an edit is another text, and Extensions'
+  re-check runs it afresh (plugin jobs' cached environment included). Captured values are
+  secrets: kept in memory, never logged. If the shell cannot be put in a Job Object with
+  kill-on-close the prelude is not run at all (nothing could end what it starts).
+- **What a prelude starts ends with the capture.** A prelude is for setting variables: any
+  process it starts is ended when the capture ends, success or not, since it would belong to no
+  session and nothing would stop it. (On Unix a process an rc or prelude starts outlives the
+  shell; Windows does not carry that over.) A daemon killed mid-capture takes the capture with
+  it (the Job Object's kill-on-close); a graceful stop ends every running capture at once rather
+  than wait out its budget, and a spawn waiting on one goes on without the prelude.
+- **One run per prelude, shared.** Each prelude and folder has at most one run under way, on a
+  task of its own: every spawn asking meanwhile waits on that one PowerShell, a spawn that is
+  abandoned (a client gone) leaves it to finish and be kept, and preludes for other folders or
+  texts run beside it (up to four PowerShells at once). A hung prelude in one workspace never
+  holds up another's terminals. A re-check that lands while a run is under way ends that run's
+  claim: it answers the spawns already waiting on it, is not kept, and a spawn after the
+  re-check starts a new run instead of joining it. Past sixteen runs under way a spawn starts
+  without its prelude, reported like a failed prelude (in the daemon log; on Windows neither has
+  an in-app notice yet).
+- **Working directory.** A session's prelude runs from its workspace's own root, for every view
+  of it (terminal or chat) and whether it runs in a worktree checkout or not
+  (`environment::prelude_folder`): one workspace is one capture, a relative `. .\env.ps1`
+  resolves there in every view, and restoring several terminals of a workspace after a restart
+  costs one run. (On Unix the prelude is sourced by each session's own shell, in that session's
+  starting folder.) A probe's runs from the home folder; a sign-in reuses its probe's result, a
+  failed one included, so a hung prelude costs a sign-in one budget, not two. Paths reach the
+  capturing shell in its environment, never spliced into its script, so a folder named
+  `O’Brien` needs no quoting.
 
 ## The prelude model
 
@@ -60,7 +139,9 @@ route + per-session materialization) and `crates/chimaera-core/src/shellint.rs`
   - **Respawns re-materialize.** View-switch/rewind respawns re-run the current config (the
     `ChatRecipe` carries `workspace_id` + the launch text); daemon-restart resurrection
     re-runs the durable scopes only (launch text is not in the ledger — deliberate).
-  - **Wire.** `GET` answers the whole map `{"host"?: {"text"}, "workspaces"?: {"<id>": {"text"}}}`.
+  - **Wire.** `GET` answers the whole map `{"host"?: {"text"}, "workspaces"?: {"<id>": {"text"}}}`
+    plus `"shell"` (`"posix"`, or `"powershell"` on Windows), which a `PUT` sending it back has
+    ignored.
     `PUT` replaces the whole map (kept for older clients). `PATCH` takes the same shape with
     per-scope semantics: a scope present replaces it, `null` deletes it, absent leaves it
     alone (`{"host": null, "workspaces": {"w-1": {"text": "ml git"}, "w-2": null}}`);
@@ -124,3 +205,12 @@ _Captured 2026-07-15 (from the maintainer; drafted from his design-session words
 - **Do not change:** never parse or interpret prelude text — tool-agnosticism is the
   product decision. The host ⊕ workspace ⊕ launch concatenation model and everything else
   are deliberate-today additions, open to improvement.
+
+### Windows PowerShell preludes (capture mode, the `conda` function) — _Intent pending_
+_Shipped with #472. The maintainer's why has not been captured yet — run
+**capture-feature-intent** for this entry._ Derived note, not intent: on Windows this feature
+does what the entry above calls deferred or out of scope. It runs in capture mode (the prelude
+runs once and only its environment variables reach sessions), and it carries one tool-specific
+piece: the lazy `conda` function behind `conda shell.powershell hook`. The prelude text is
+still never parsed. Whether those departures are settled, and why, is the maintainer's call
+and is still to be captured.

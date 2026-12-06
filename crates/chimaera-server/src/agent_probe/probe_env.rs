@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::Digest;
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 
 use super::ProbePrelude;
@@ -42,8 +43,10 @@ const FAILED_RETRY: Duration = Duration::from_secs(5 * 60);
 /// Captures kept (one per workspace root and prelude in use).
 const ENVS_MAX: usize = 16;
 /// The capturing shell's budget: the profile and the prelude.
+#[cfg(unix)]
 const CAPTURE_BUDGET: Duration = Duration::from_secs(20);
 /// Startup chatter plus the environment.
+#[cfg(unix)]
 const DUMP_CAP: usize = 512 * 1024;
 
 type Env = Arc<Vec<(String, String)>>;
@@ -134,6 +137,7 @@ fn spawn_owned(name: &str) -> bool {
 /// prelude, `cwd`) and read the environment it would have handed the CLI.
 /// The markers decide success. A shell out of time is hung up on, never
 /// killed first (`launcher::end_shell_group`).
+#[cfg(unix)]
 async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env> {
     let nonce = chimaera_core::generate_token();
     let start = format!("chimaera-probe-env-{nonce}-start");
@@ -194,6 +198,26 @@ async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env>
     // An environment with no PATH would leave every CLI unfindable.
     env.iter()
         .any(|(name, value)| name == "PATH" && !value.is_empty())
+        .then(|| Arc::new(env))
+}
+
+/// Windows has no login shell to read: a variable the user sets lives in
+/// the registry, which the daemon's own environment already carries. So a
+/// probe's CLIs get that environment, with what the PowerShell prelude set
+/// laid over it (run when `prelude` was written, `ProbePrelude::write`), and
+/// run directly. A prelude that did not apply is a failed capture.
+#[cfg(windows)]
+async fn capture(_shell: &str, prelude: Option<&Path>, _cwd: &Path) -> Option<Env> {
+    let mut env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(name, _)| !spawn_owned(name))
+        .collect();
+    if let Some(prelude) = prelude {
+        crate::environment::applied_prelude(prelude)?.apply_to(&mut env);
+    }
+    // Windows spells it `Path`.
+    env.iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("PATH") && !value.is_empty())
         .then(|| Arc::new(env))
 }
 
@@ -263,6 +287,7 @@ impl Launch {
 
     /// Its commands run under the login shell (no environment could be
     /// captured): a batch that runs out of time is hung up on, not killed.
+    #[cfg(unix)]
     pub(crate) fn via_login_shell(&self) -> bool {
         self.env.is_none()
     }
@@ -307,6 +332,7 @@ impl Launch {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "chimaera-probe-env-{tag}-{}-{}",
@@ -343,6 +369,8 @@ mod tests {
     /// The capture is the prelude's environment, and the command built from
     /// it hands that to the CLI with no shell in between; a new prelude is
     /// read again, a failure is remembered as a failure.
+    // A POSIX prelude read through `/bin/sh`: the login-shell capture, Unix-only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_cli_sees_the_preludes_environment() {
         let dir = temp_dir("capture");
@@ -407,6 +435,7 @@ mod tests {
 
     /// A shell that never prints the end marker is no capture, within the
     /// budget's bound — never a hang.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_shell_that_never_answers_is_no_capture() {
         let dir = temp_dir("silent");

@@ -1024,6 +1024,9 @@ async fn switch_to_pty(
         crate::runtimes::owns_binary(state, &recipe.bin),
     ));
     crate::shell_env::overlay(&mut env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let opts = chimaera_pty::SpawnOpts {
         cwd: recipe.workspace_root,
@@ -1115,7 +1118,7 @@ pub(crate) fn chat_session_json(
     let mut row = json!({
         "id": info.id,
         "name": info.agent,
-        "cwd": info.cwd,
+        "cwd": chimaera_core::paths::wire_path(&info.cwd),
         "cols": 0,
         "rows": 0,
         "created_at": info.created_at_ms / 1000,
@@ -1127,7 +1130,7 @@ pub(crate) fn chat_session_json(
         // the pin and stops deriving a name over it).
         "renamed": agent.is_some_and(|a| a.custom_title.is_some()),
         "phase": "unknown",
-        "cwd_current": info.cwd,
+        "cwd_current": chimaera_core::paths::wire_path(&info.cwd),
         "exec_stage": null,
         "workspace_id": workspace_id,
         "kind": "agent",
@@ -1335,17 +1338,12 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
-        // The reused settings name the SessionStart hook script and its
-        // header file: written again, since a scrub may have taken them
+        // The reused settings' status line and SessionStart hook read the
+        // key's header file: written again, since a scrub may have taken it
         // alone (the hook would fail at every start and compaction).
-        let hook = crate::lock(&state.agents).get(id).map(|record| {
-            (
-                state.runtime_dir(),
-                id.to_string(),
-                record.key.clone(),
-                state.port,
-            )
-        });
+        let hook = crate::lock(&state.agents)
+            .get(id)
+            .map(|record| (state.runtime_dir(), id.to_string(), record.key.clone()));
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1355,8 +1353,8 @@ async fn resolve_respawn_inputs(
             }
             let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
                 .and_then(|()| match &hook {
-                    Some((runtime, id, key, port)) => {
-                        crate::agents::write_hook_script(runtime, id, key, *port).map(|_| ())
+                    Some((runtime, id, key)) => {
+                        crate::agents::write_header_file(runtime, id, key).map(|_| ())
                     }
                     None => Ok(()),
                 });
@@ -4053,6 +4051,9 @@ pub(crate) async fn spawn_chat_session(
     // Last, so everything set above wins: what the user's rc files export
     // (the login wrap reads the profile only).
     crate::shell_env::overlay(&mut spec.env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut spec.env).await;
     // Strip the daemon's own launcher context (same set the PTY path removes)
     // so a chimaera launched from inside an agent can't leak that context into
     // the chat agent it spawns. Built once every add is in: the two must stay

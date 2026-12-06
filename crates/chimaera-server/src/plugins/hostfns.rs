@@ -320,7 +320,7 @@ fn shown(rel: &Path) -> String {
     if rel.as_os_str().is_empty() {
         ".".to_string()
     } else {
-        rel.display().to_string()
+        chimaera_core::paths::wire_path(rel)
     }
 }
 
@@ -340,7 +340,7 @@ pub(super) fn refused(root: &Path, rel: &Path, err: std::io::Error) -> String {
                 return format!(
                     "{}: {} is a symlink — refused (no component of a path may be one)",
                     shown(rel),
-                    walked.display()
+                    chimaera_core::paths::wire_path(&walked)
                 );
             }
             Ok(_) => {}
@@ -350,35 +350,35 @@ pub(super) fn refused(root: &Path, rel: &Path, err: std::io::Error) -> String {
     format!("{}: {err}", shown(rel))
 }
 
-/// Open `rel` beneath `root` with every component `O_NOFOLLOW`.
+/// Open `rel` beneath `root` with every component no-follow (a symlink, or
+/// on Windows a junction, anywhere in the path is refused).
 fn open_under(root: &Path, rel: &Path, dir: bool) -> Result<std::fs::File, String> {
-    use rustix::fs::OFlags;
-    let root_dir = std::fs::File::open(root).map_err(|e| format!("the workspace root: {e}"))?;
-    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    if dir {
-        flags |= OFlags::DIRECTORY;
-    }
-    crate::download::open_beneath(&root_dir, rel, flags).map_err(|e| refused(root, rel, e))
+    use crate::download::Beneath;
+    let root_dir =
+        crate::download::open_dir_path(root).map_err(|e| format!("the workspace root: {e}"))?;
+    let kind = if dir { Beneath::Dir } else { Beneath::Any };
+    crate::download::open_beneath(&root_dir, rel, kind).map_err(|e| refused(root, rel, e))
 }
 
 /// A hold is asked of the path as written: no component may be a symlink,
 /// refused in the words every other plugin path gets. A path whose folder
 /// is missing passes (nothing there is held). Blocking.
 fn hold_path_plain(root: &Path, rel: &Path) -> Result<(), String> {
-    use rustix::fs::{AtFlags, FileType, OFlags};
+    use super::holds::at;
     let Some(name) = rel.file_name() else {
         return Err("a hold is asked of a file".into());
     };
     let parent = rel.parent().unwrap_or(Path::new(""));
-    let root_dir = std::fs::File::open(root).map_err(|e| format!("the workspace root: {e}"))?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = match crate::download::open_beneath(&root_dir, parent, flags) {
+    let root_dir =
+        crate::download::open_dir_path(root).map_err(|e| format!("the workspace root: {e}"))?;
+    let dir = match crate::download::open_beneath(&root_dir, parent, crate::download::Beneath::Dir)
+    {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(refused(root, rel, e)),
     };
-    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(format!(
+    match at::kind(&dir, name) {
+        Some(at::Kind::Link) => Err(format!(
             "{}: {} is a symlink — refused (no component of a path may be one)",
             shown(rel),
             shown(rel)
@@ -426,6 +426,7 @@ fn stat_under(root: &Path, rel: &Path) -> Result<wit::Stat, String> {
     })
 }
 
+#[cfg(unix)]
 fn list_under(root: &Path, rel: &Path, cap: usize) -> Result<Vec<wit::Entry>, String> {
     use rustix::fs::{AtFlags, FileType};
     let dir = open_under(root, rel, true)?;
@@ -452,6 +453,31 @@ fn list_under(root: &Path, rel: &Path, cap: usize) -> Result<Vec<wit::Entry>, St
             name: name.to_string_lossy().into_owned(),
             is_dir: kind == FileType::Directory,
             is_symlink: kind == FileType::Symlink,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn list_under(root: &Path, rel: &Path, cap: usize) -> Result<Vec<wit::Entry>, String> {
+    let dir = open_under(root, rel, true)?;
+    let entries = crate::download::cap_dir(&dir)
+        .and_then(|d| d.entries())
+        .map_err(|e| format!("{}: {e}", shown(rel)))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if out.len() >= cap {
+            break;
+        }
+        let entry = entry.map_err(|e| format!("{}: {e}", shown(rel)))?;
+        // From the listing itself: a junction reads as a link, never as the
+        // folder it points at.
+        let kind = entry.file_type().ok();
+        out.push(wit::Entry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: kind.is_some_and(|t| t.is_dir()),
+            is_symlink: kind.is_some_and(|t| t.is_symlink()),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1852,7 +1878,11 @@ impl platform::Host for HostState {
             &self.plugin,
             &self.workspace,
         );
-        json!({"workspace": root, "output": output}).to_string()
+        json!({
+            "workspace": root.as_deref().map(chimaera_core::paths::wire_path),
+            "output": chimaera_core::paths::wire_path(&output),
+        })
+        .to_string()
     }
 
     async fn job_start(&mut self, _cx: wit::Context, spec: String) -> Result<String, String> {
@@ -2088,9 +2118,10 @@ impl platform::Host for HostState {
             );
         }
         self.current(&app, true)?;
+        // As the plugin names it: `/`-separated on every platform.
         let written = rel
             .to_str()
-            .map(str::to_string)
+            .map(|_| chimaera_core::paths::wire_path(&rel))
             .ok_or_else(|| format!("{}: not UTF-8", rel.display()))?;
         let held = {
             let (app, root, rel) = (app.clone(), root.clone(), rel.clone());
@@ -2145,6 +2176,8 @@ mod tests {
 
     /// `held` / `watch-hold` refuse a symlinked component in words, as a
     /// read does; a missing folder is simply not held.
+    // Symlinks need privileges on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_hold_is_asked_of_the_path_as_written() {
         use std::os::unix::fs::symlink;

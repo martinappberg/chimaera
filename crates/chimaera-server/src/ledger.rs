@@ -262,6 +262,7 @@ impl LedgerStore {
     }
 
     /// Run `hook` after each boot entry's restore outcome.
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[cfg(test)]
     pub(crate) fn set_restore_step_for_tests(&mut self, hook: crate::persist::Hook) {
         self.restore_step = Some(hook);
@@ -572,10 +573,6 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
     // The theme map has no other reaper: prune it to live sessions here.
     crate::lock(&state.session_themes).retain(|id, _| live_ids.contains(id));
 
-    let install_ids: std::collections::HashSet<String> = crate::lock(&state.installs)
-        .values()
-        .map(|(id, _)| id.clone())
-        .collect();
     // A hidden workspace's sessions (the app's login-node terminal) live only
     // as long as their window: a restart must not bring one back as a plain
     // local shell. Read before — never nested in — the locks below.
@@ -587,7 +584,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
 
     let mut entries: Vec<LedgerEntry> = infos
         .iter()
-        .filter(|info| info.alive && !install_ids.contains(&info.id))
+        .filter(|info| info.alive)
         .filter_map(|info| {
             let workspace_id = workspaces.get(&info.id)?.clone();
             if hidden.contains(&workspace_id) {
@@ -631,7 +628,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
     let pty_ids: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let chat_entries: Vec<LedgerEntry> = chats
         .iter()
-        .filter(|c| c.alive && !install_ids.contains(&c.id) && !pty_ids.contains(c.id.as_str()))
+        .filter(|c| c.alive && !pty_ids.contains(c.id.as_str()))
         .filter_map(|c| {
             let workspace_id = workspaces.get(&c.id)?.clone();
             if hidden.contains(&workspace_id) {
@@ -690,8 +687,9 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
 /// `snapshot`, plus the boot entries restore has not settled. Pending is
 /// read first: an entry is live before it settles, so it can be in both
 /// (deduped by id) but never in neither.
-/// What the next ledger write would hold (tests).
-#[cfg(test)]
+/// What the next ledger write would hold (the Unix-only Mastermind boot
+/// tests).
+#[cfg(all(test, unix))]
 pub(crate) fn snapshot_for_tests(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, String>) {
     snapshot_with_pending(state)
 }

@@ -15,7 +15,7 @@ same static binary is the daemon, the remote-connect client, and the operator's 
 | `serve` | `chimaera serve [--port N] [--daemonize] [--bind-routable]` | Run the daemon in the foreground by default; `--daemonize` detaches it. It binds loopback unless `--bind-routable` is explicit (used by cluster job hosts). **Load-bearing string** — `chimaera-remote` runs `…/chimaera serve` over ssh, so don't rename it. |
 | `status` | `chimaera status [host]` | Local: read the `Manifest`. Remote: go through `chimaera-remote`. A dev build reports the isolated dev daemon (`~/.chimaera-dev`) on both ends — dev-ness is the build's property, not a flag. Prints running / stale / not-running. |
 | `kill` | `chimaera kill` | Stop a running local daemon. |
-| `connect` | `chimaera connect <host> [--local-port N] [--binary PATH] [--no-open] [--update-daemon] [--login-node]` | Stand up + tunnel to a remote daemon — see [remote-connect.md](remote-connect.md). A dev build always targets the isolated `~/.chimaera-dev` daemon (deploying your `just dist` build, never a release download). On a cluster (a host whose login shell reaches a batch scheduler) it starts nothing and explains `chimaera compute` instead, unless `--login-node` (the warned per-host override, remembered in `hosts.json`). A saved direct-host choice connects like any remote while preserving detected scheduler facts. Legacy `not_cluster` choices migrate to this mode. |
+| `connect` | `chimaera connect <host> [--local-port N] [--binary PATH] [--no-open] [--update-daemon] [--login-node] [--transport relay|controlmaster|direct|default]` | Stand up + tunnel to a remote daemon — see [remote-connect.md](remote-connect.md). `--transport` chooses how the host's ssh traffic is carried and saves the choice on the host (`default` forgets it; [the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); the relay's far end is the hidden `chimaera relay`, which `connect` and the app run over ssh and nobody runs by hand. A dev build always targets the isolated `~/.chimaera-dev` daemon (deploying your `just dist` build, never a release download). On a cluster (a host whose login shell reaches a batch scheduler) it starts nothing and explains `chimaera compute` instead, unless `--login-node` (the warned per-host override, remembered in `hosts.json`). A saved direct-host choice connects like any remote while preserving detected scheduler facts. Legacy `not_cluster` choices migrate to this mode. |
 | `compute` | `chimaera compute jobs <host>` · `add <host> <path> [--name N]` · `start <host> --time T [--open ws,… --name N --partition --account --qos --constraint --cpus --mem --gpus --startup --attached --save-as]` · `open <host> <workspace> [--job J] [--no-open]` · `close <host> <workspace>` · `move <host> <workspace> --to J` · `continue <host> <job> [--time T]` · `stop <host> <job>` | Slurm jobs on a cluster, with workspaces open inside them — short ssh commands, nothing on the login node. `open` holds the `ssh -L` forward until Ctrl-C; `--attached` holds an interactive-only partition's job in this terminal. See [compute.md](compute.md). Hidden: `job-host --job-dir D` (a job's main process, on its compute node) and `browse --state\|--dir P [--cluster-dir C]` (read-only JSON for the app, exits at once). |
 | `doctor` | `chimaera doctor` | Probe write access to the data/runtime dirs and whether `ssh` / `claude` are on PATH. |
 | `shell-integration` | `chimaera shell-integration` | Print the shell-integration snippet (for a remote host's rc file). |
@@ -31,6 +31,16 @@ same static binary is the daemon, the remote-connect client, and the operator's 
 - **`kill` never SIGKILLs and never removes a live daemon's manifest.** It SIGTERMs the manifest pid,
   polls `is_alive()` ~5s, and removes the manifest **only** once the daemon is confirmed dead — so a
   daemon that survives (it still holds its port) never leaves clients reading "not running".
+- **On Windows**, `kill` has no SIGTERM: it calls `POST /api/v1/stop` (the graceful path SIGTERM takes
+  on Unix, with a restart handoff), then falls back to `TerminateProcess` if the daemon doesn't exit
+  (sessions are then lost).
+- **Hidden `agent-hook`:** the command a session's settings name for the agent's status line and
+  Claude's SessionStart hook (`chimaera agent-hook statusline|session-start --port N --session ID
+  --header FILE`, delegated to `chimaera_server::run_agent_hook`): stdin posted to the daemon with
+  the key from the session's header file, never argv. It runs before logging or the async runtime
+  start, so a status line repaint costs one small process, and the status line never waits for the
+  daemon: a detached copy of the binary (`agent-hook statusline-post`) makes its post. Like `serve`,
+  its argument shapes are load-bearing: running agents keep the line an older daemon wrote.
 - **Layering is strictly one-way:** the binary → server / remote → core. The binary crate is
   delegation-only.
 

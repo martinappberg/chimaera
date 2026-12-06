@@ -122,6 +122,7 @@ async fn workspace_entry(state: &Arc<AppState>, ws: &str) -> serde_json::Value {
 }
 
 /// Poll GET /sessions until `id` disappears (chat teardown reaps async).
+#[cfg(unix)]
 async fn wait_session_gone(state: &Arc<AppState>, id: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -235,6 +236,7 @@ async fn put_mastermind_validates_and_rolls_back() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
 /// The full lifecycle against a scripted claude: PUT creates-and-binds (ask
 /// settings, wire flag), re-PUT retires the old session (no Recents leak)
 /// and rebinds with auto settings, DELETE unbinds and kills.
@@ -500,6 +502,7 @@ async fn mcp_tier_gates_on_the_binding() {
     state.sessions.kill(&worker).ok();
 }
 
+#[cfg(unix)]
 /// read_agent: every agent reads another AGENT in its workspace; a shell's
 /// screen stays behind the leash for workers (read_terminal, linked only)
 /// and open to the Mastermind; other workspaces are walled off.
@@ -578,6 +581,7 @@ async fn read_agent_scopes_to_the_workspace_and_the_leash() {
     }
 }
 
+#[cfg(unix)]
 /// The Mastermind's message_agent carries direction: to a chat worker it is
 /// an ordinary send, tagged `origin: "mastermind"` under the Mastermind
 /// header; a terminal agent gets it on its next hook, never typed in; and
@@ -691,6 +695,7 @@ async fn mastermind_messages_carry_direction_and_never_type_into_tuis() {
     state.sessions.kill(&tui).ok();
 }
 
+#[cfg(unix)]
 /// spawn_terminal opens a real shell in the workspace; spawn_agent refuses
 /// junk and spawns a scripted worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -781,6 +786,7 @@ async fn spawn_tools_create_workspace_sessions() {
     state.sessions.kill(&mastermind).ok();
 }
 
+#[cfg(unix)]
 /// One Mastermind change per workspace at a time: the routes are multi-step
 /// (retire → bind → spawn, with rollback), so a second caller mid-flight gets
 /// a 409 instead of racing — and the guard releases on every exit path.
@@ -1097,6 +1103,8 @@ async fn by_default_a_bound_mastermind_is_retired_for_agents() {
 /// off: its ledger entry and binding wait (other chats come back as
 /// usual). Switching the setting on respawns it from that entry; switching
 /// it off again stops it, keeping the binding and the entry.
+// These boot a Mastermind on `write_fake_claude`, an sh stand-in: Unix-only.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
     let data = test_dir("mm-dormant");
@@ -1212,6 +1220,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
 
 /// A daemon over a fresh data dir whose workspace binds `sid` as its
 /// Mastermind, and that Mastermind's ledger entry (a chat).
+#[cfg(unix)]
 async fn bound_mastermind_boot(
     label: &str,
     sid: &str,
@@ -1262,6 +1271,7 @@ async fn bound_mastermind_boot(
     (state, ws, boot)
 }
 
+#[cfg(unix)]
 async fn set_mastermind_enabled(state: &Arc<AppState>, on: bool) {
     let (status, body) = request(
         state,
@@ -1273,6 +1283,7 @@ async fn set_mastermind_enabled(state: &Arc<AppState>, on: bool) {
     assert!(status.is_success(), "{status} {body}");
 }
 
+#[cfg(unix)]
 async fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !done() {
@@ -1282,6 +1293,7 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
 }
 
 /// Settled live: the session runs, is no longer dormant, keeps its identity.
+#[cfg(unix)]
 fn settled_live(state: &AppState, sid: &str) -> bool {
     state.chat.get(sid).is_some_and(|c| c.alive)
         && ledger::dormant_ids(state).is_empty()
@@ -1289,6 +1301,7 @@ fn settled_live(state: &AppState, sid: &str) -> bool {
 }
 
 /// Settled parked: the session is gone from the live maps and dormant.
+#[cfg(unix)]
 fn settled_parked(state: &AppState, sid: &str) -> bool {
     !state.chat.contains(sid)
         && !lock(&state.agents).contains_key(sid)
@@ -1298,6 +1311,7 @@ fn settled_parked(state: &AppState, sid: &str) -> bool {
 /// Quick switches converge on the setting as it ends up, and never lose
 /// the Mastermind's entry: off then on before the parked exit is handled
 /// brings it back; on then off while it is still spawning parks it.
+#[cfg(unix)]
 #[tokio::test]
 async fn quick_mastermind_switches_converge_and_keep_the_entry() {
     let sid = "s-mm-quick";
@@ -1339,6 +1353,7 @@ async fn quick_mastermind_switches_converge_and_keep_the_entry() {
 
 /// A switch while the boot restore is respawning a bound Mastermind ends
 /// with the session parked, whichever side wins the race.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_switch_during_restore_parks_the_mastermind() {
     let sid = "s-mm-restore";
@@ -1356,6 +1371,7 @@ async fn a_switch_during_restore_parks_the_mastermind() {
 
 /// A dormant entry ends with its binding: unbinding (DELETE) or re-binding
 /// drops it, so the next boot never respawns it as an ordinary chat.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_dormant_mastermind_goes_with_its_binding() {
     let sid = "s-mm-unbound";
@@ -1396,6 +1412,7 @@ async fn a_dormant_mastermind_goes_with_its_binding() {
 /// With the Mastermind off, appointing one is refused before anything is
 /// touched (it would run hidden with nothing to park it); unbinding stays
 /// open.
+#[cfg(unix)]
 #[tokio::test]
 async fn appointing_a_mastermind_is_refused_while_it_is_off() {
     let sid = "s-mm-refused";
@@ -1437,6 +1454,7 @@ async fn appointing_a_mastermind_is_refused_while_it_is_off() {
 /// may still fail), ledger writes keep the previous binding's dormant
 /// record, so the rollback finds it; only the route that completes the
 /// change drops it.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_rebind_in_flight_keeps_the_old_dormant_record() {
     let sid = "s-mm-inflight";

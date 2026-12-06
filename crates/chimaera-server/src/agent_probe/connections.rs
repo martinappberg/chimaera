@@ -303,9 +303,9 @@ pub(super) async fn run_cli(
 ) -> Result<String, ()> {
     let started = Instant::now();
     let mut cmd = launch.cli(bin, args, Some(root));
-    cmd.stderr(Stdio::null()).process_group(0);
+    own_tree(cmd.stderr(Stdio::null()));
     let mut child = cmd.spawn().map_err(|_| ())?;
-    let group = GroupKill(child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32)));
+    let group = GroupKill::of(&child);
     let stdout = child.stdout.take().ok_or(())?;
     let work = async {
         let mut out = Vec::new();

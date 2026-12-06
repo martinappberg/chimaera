@@ -781,6 +781,7 @@ async fn landed_on_cluster(
         cluster_setup_complete: false,
         not_cluster: false,
         scheduler: Some(found.scheduler),
+        transport: None,
     });
     lock(&state.host_entries).insert(alias.to_string(), entry.clone());
     // Saved windows onto this host's old login-node daemon can't come back.
@@ -838,6 +839,7 @@ async fn host_entry(alias: &str) -> HostEntry {
             cluster_setup_complete: false,
             not_cluster: false,
             scheduler: None,
+            transport: None,
         })
 }
 

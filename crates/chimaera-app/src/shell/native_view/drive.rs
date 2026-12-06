@@ -1,10 +1,11 @@
 //! `native_view_drive`'s pure half: the actions an agent sends a pane view
-//! (parsed and bounded here, before anything touches WebKit), the US key
+//! (parsed and bounded here, before anything touches a web view), the US key
 //! map behind `key`/`text`, the injected-input ledger that tells the agent's
 //! input from the user's (take-over), and the eval wrapper that turns a
 //! page's throw into a message (`callAsyncJavaScript` reports only "A
-//! JavaScript exception occurred"). `mac.rs` does the native half.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+//! JavaScript exception occurred"). `mac/agent.rs` and `win/agent.rs` do
+//! the native half.
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -171,9 +172,11 @@ impl ShotFormat {
     }
 }
 
-/// A ctrl-click is the context-menu gesture.
+/// A ctrl-click is the context-menu gesture on macOS. Elsewhere it is a
+/// plain modified click (multi-select, a link in a new tab), so it is sent.
 pub(super) const CONTEXT_MENU: &str =
     "ctrl-click opens a native context menu, which would block the app";
+const CTRL_CLICK_IS_MENU: bool = cfg!(target_os = "macos");
 /// What a click or key on a native popup `<select>` would open.
 pub(super) const NATIVE_MENU: &str =
     "that opens a native menu, which would block the app; use browser_select";
@@ -345,7 +348,7 @@ pub(super) fn parse(value: serde_json::Value) -> Result<DriveAction, String> {
             if !(1..=3).contains(clicks) {
                 return Err(bad("clicks must be 1, 2 or 3"));
             }
-            if modifiers.contains(&Modifier::Ctrl) {
+            if CTRL_CLICK_IS_MENU && modifiers.contains(&Modifier::Ctrl) {
                 return Err(CONTEXT_MENU.into());
             }
         }
@@ -431,6 +434,8 @@ pub(super) fn parse(value: serde_json::Value) -> Result<DriveAction, String> {
 
 /// One key press as AppKit would make it: the virtual key code, the
 /// characters, the characters with only Shift applied, and the modifiers.
+/// The Windows half reads the same stroke: a named key by its code
+/// (`named_key`), a character key by `ignoring`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KeyStroke {
     pub(super) code: u16,
@@ -463,6 +468,15 @@ const NAMED: &[(&str, u16, &str)] = &[
     ("ArrowDown", 125, "\u{f701}"),
     ("ArrowUp", 126, "\u{f700}"),
 ];
+
+/// The DOM name of the named key with virtual key code `code`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn named_key(code: u16) -> Option<&'static str> {
+    NAMED
+        .iter()
+        .find(|(_, c, _)| *c == code)
+        .map(|(name, _, _)| *name)
+}
 
 /// The US ANSI layout's unshifted characters → virtual key code.
 fn us_code(c: char) -> Option<u16> {
@@ -631,10 +645,18 @@ pub(super) fn strokes(text: &str) -> Vec<Stroke> {
 }
 
 /// ⌘C/⌘X/⌘V (with any other modifier) and ⌃V: the clipboard. ⌘A, ⌘Z and
-/// ⌘⇧Z stay.
+/// ⌘⇧Z stay. On Windows Ctrl is the command key, so Ctrl+C and Ctrl+X are
+/// the clipboard too, and Shift+Delete cuts.
 pub(super) fn touches_pasteboard(key: &str, mods: Mods) -> bool {
+    pasteboard_chord(key, mods, cfg!(windows))
+}
+
+fn pasteboard_chord(key: &str, mods: Mods, ctrl_commands: bool) -> bool {
     let k = key.to_ascii_lowercase();
-    (mods.meta && matches!(k.as_str(), "c" | "x" | "v")) || (mods.ctrl && k == "v")
+    (mods.meta && matches!(k.as_str(), "c" | "x" | "v"))
+        || (mods.ctrl && k == "v")
+        || (ctrl_commands
+            && ((mods.ctrl && matches!(k.as_str(), "c" | "x")) || (mods.shift && k == "delete")))
 }
 
 /// A press that opens a focused popup `<select>`'s native menu.
@@ -879,6 +901,8 @@ pub(super) fn eval_source(body: &str, params: &[String]) -> String {
 /// Asked only after WebKit's opaque failure: compiles `__chimaeraBody` with
 /// `__chimaeraParams` to name the syntax error. A page whose CSP forbids
 /// `eval` answers with that refusal instead, which is still a message.
+/// Windows never asks: the DevTools protocol names a syntax error itself.
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) const SYNTAX_CHECK_SOURCE: &str = "try {\n\
        const AsyncFunction = (async function () {}).constructor;\n\
        new AsyncFunction(__chimaeraParams, __chimaeraBody);\n\
@@ -1040,11 +1064,13 @@ mod tests {
         }
         // Gestures that open a native menu or touch the clipboard are
         // refused with text for the agent, not a parse error.
+        let ctrl_click = parse(json!({"type": "click", "x": 1, "y": 1, "modifiers": ["ctrl"]}));
+        if CTRL_CLICK_IS_MENU {
+            assert_eq!(ctrl_click.unwrap_err(), CONTEXT_MENU);
+        } else {
+            assert!(ctrl_click.is_ok());
+        }
         for (refused, why) in [
-            (
-                json!({"type": "click", "x": 1, "y": 1, "modifiers": ["ctrl"]}),
-                CONTEXT_MENU,
-            ),
             (
                 json!({"type": "key", "key": "v", "modifiers": ["meta"]}),
                 PASTEBOARD,
@@ -1067,7 +1093,7 @@ mod tests {
         for ok in [
             json!({"type": "key", "key": "a", "modifiers": ["meta"]}),
             json!({"type": "key", "key": "z", "modifiers": ["meta", "shift"]}),
-            json!({"type": "key", "key": "c", "modifiers": ["ctrl"]}),
+            json!({"type": "key", "key": "a", "modifiers": ["ctrl"]}),
             json!({"type": "click", "x": 1, "y": 1, "modifiers": ["meta", "shift", "alt"]}),
             json!({"type": "uninstrument"}),
         ] {
@@ -1096,6 +1122,41 @@ mod tests {
         );
         // A non-US character types fine on its own.
         assert!(parse(json!({"type": "key", "key": "é"})).is_ok());
+    }
+
+    #[test]
+    fn ctrl_is_the_clipboard_key_only_where_it_commands() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        // macOS: ⌃C is a key like any other (a terminal's interrupt).
+        assert!(!pasteboard_chord("c", ctrl, false));
+        assert!(!pasteboard_chord("x", ctrl, false));
+        assert!(!pasteboard_chord("Delete", shift, false));
+        assert!(pasteboard_chord("v", ctrl, false));
+        // Windows: Ctrl+C / Ctrl+X copy and cut, Shift+Delete cuts.
+        assert!(pasteboard_chord("c", ctrl, true));
+        assert!(pasteboard_chord("X", ctrl, true));
+        assert!(pasteboard_chord("Delete", shift, true));
+        assert!(!pasteboard_chord("a", ctrl, true));
+        assert!(!pasteboard_chord("Delete", Mods::default(), true));
+        assert_eq!(
+            touches_pasteboard("c", ctrl),
+            cfg!(windows),
+            "this build's rule"
+        );
+    }
+
+    #[test]
+    fn named_keys_are_found_by_code() {
+        assert_eq!(named_key(36), Some("Enter"));
+        assert_eq!(named_key(126), Some("ArrowUp"));
+        assert_eq!(named_key(0), None);
     }
 
     #[test]

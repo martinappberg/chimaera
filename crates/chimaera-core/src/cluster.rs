@@ -425,14 +425,10 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Opt
     serde_json::from_slice(&bytes).ok()
 }
 
-/// `chimaera browse --state`: read the cluster folder — never write, create
-/// or lock anything in it.
-pub fn browse_state(cluster_dir: &std::path::Path) -> BrowseState {
-    let config: ClusterConfig =
-        read_json_file(&cluster_dir.join("cluster.json")).unwrap_or_default();
-    let mut jobs: Vec<(std::time::SystemTime, JobFiles)> = Vec::new();
-    // One stat per folder first, then the JSON of only the newest: every
-    // overview runs this on a network filesystem.
+/// Every job folder with when it last changed. One stat per folder and no
+/// file read: every overview runs this on a network filesystem, and reads the
+/// JSON of only the newest.
+fn job_folders(cluster_dir: &std::path::Path) -> Vec<(String, std::time::SystemTime)> {
     let mut folders = Vec::new();
     if let Ok(entries) = std::fs::read_dir(cluster_dir.join("j")) {
         for e in entries.flatten().take(BROWSE_SCAN_JOBS) {
@@ -447,7 +443,31 @@ pub fn browse_state(cluster_dir: &std::path::Path) -> BrowseState {
             folders.push((name, modified));
         }
     }
-    for (name, modified) in newest_job_dirs(folders, BROWSE_MAX_JOBS) {
+    folders
+}
+
+/// The nodes the newest jobs' job-hosts say they run on (`j/<jid>/host.json`),
+/// lower-cased: where this account's jobs listen. Read-only, like
+/// [`browse_state`]; `chimaera relay` connects to no other machine's ports
+/// but these (and any machine's sshd).
+pub fn job_host_nodes(cluster_dir: &std::path::Path) -> Vec<String> {
+    newest_job_dirs(job_folders(cluster_dir), BROWSE_MAX_JOBS)
+        .into_iter()
+        .filter_map(|(name, _)| {
+            read_json_file::<HostRecord>(&cluster_dir.join("j").join(name).join("host.json"))
+        })
+        .map(|host| host.node.to_ascii_lowercase())
+        .filter(|node| !node.is_empty())
+        .collect()
+}
+
+/// `chimaera browse --state`: read the cluster folder — never write, create
+/// or lock anything in it.
+pub fn browse_state(cluster_dir: &std::path::Path) -> BrowseState {
+    let config: ClusterConfig =
+        read_json_file(&cluster_dir.join("cluster.json")).unwrap_or_default();
+    let mut jobs: Vec<(std::time::SystemTime, JobFiles)> = Vec::new();
+    for (name, modified) in newest_job_dirs(job_folders(cluster_dir), BROWSE_MAX_JOBS) {
         let dir = cluster_dir.join("j").join(&name);
         let Some(record) = read_json_file::<JobRecord>(&dir.join("job.json")) else {
             continue;
@@ -821,6 +841,9 @@ mod tests {
         assert!(!dev.contains("AGENT_RULES_SOURCE"));
     }
 
+    // The job script runs on a cluster's Linux nodes; a Windows `bash` (Git
+    // Bash) reads paths and line endings its own way.
+    #[cfg(unix)]
     #[test]
     fn job_script_is_valid_bash() {
         let s = job_script(&JobScript {
@@ -851,6 +874,8 @@ mod tests {
         std::fs::canonicalize(&d).unwrap()
     }
 
+    // Cluster folders are remote POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn browse_dir_lists_folders_marking_git_and_workspaces() {
         let root = scratch("dir");
@@ -964,12 +989,27 @@ mod tests {
             serde_json::to_string(&m).unwrap(),
         )
         .unwrap();
+        // Only a job whose job-host wrote where it listens has a node.
+        assert!(job_host_nodes(&c).is_empty());
+        let host = HostRecord {
+            job: "j-0000bbbb".into(),
+            node: "Node7.Example".into(),
+            port: 4100,
+            ..Default::default()
+        };
+        std::fs::write(
+            c.join("j/j-0000bbbb/host.json"),
+            serde_json::to_string(&host).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job_host_nodes(&c), vec!["node7.example".to_string()]);
         let s = browse_state(&c);
         let ids: Vec<&str> = s.jobs.iter().map(|j| j.record.id.as_str()).collect();
         assert_eq!(ids, vec!["j-0000bbbb", "j-0000aaaa"]);
         assert_eq!(s.jobs[0].egress, Some(true));
         assert_eq!(s.manifests["w-0000abcd"].slurm_job_id.as_deref(), Some("7"));
         assert_eq!(browse_state(&c.join("missing")), BrowseState::default());
+        assert!(job_host_nodes(&c.join("missing")).is_empty());
         let _ = std::fs::remove_dir_all(&c);
     }
 

@@ -18,6 +18,9 @@ use crate::AppState;
 pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
+    /// A program in the terminal in place of the shell (`argv` on the create
+    /// route): run as given, with no shell integration and nothing sourced.
+    Program(Vec<String>),
     /// An agent TUI. `resume` is a native conversation id; callers
     /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
     Agent {
@@ -95,7 +98,12 @@ pub(crate) async fn spawn_session(
         spec.prelude.as_deref(),
         startup.as_deref(),
     );
-    let env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    // Windows runs the prelude from the workspace's own root, not this
+    // session's `cwd` (a restored terminal's last folder, a worktree
+    // checkout): one capture serves every session and view of the
+    // workspace, the rule chats follow too (`environment::prelude_folder`).
+    crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let mut opts = chimaera_pty::SpawnOpts {
         cwd,
@@ -140,6 +148,13 @@ pub(crate) async fn spawn_session(
                     tracing::warn!(%err, "shell integration unavailable; spawning plain shell");
                 }
             }
+        }
+        SpawnKind::Program(argv) => {
+            usage = crate::runtime_retention::acquire(state, None, vec![])
+                .await
+                .map_err(SpawnFailure::Internal)?
+                .0;
+            opts.command = Some(argv.clone());
         }
         // Agent sessions: resolve the agent binary (cached, via the login
         // shell; user install first, managed fallback), and — for claude —

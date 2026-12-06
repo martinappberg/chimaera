@@ -221,9 +221,11 @@
         "crates/chimaera-server/src/launcher.rs",
         "crates/chimaera-server/src/shell_env.rs",
         "crates/chimaera-server/src/runtimes.rs",
+        "crates/chimaera-server/src/runtimes/**",
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",
+        "crates/chimaera-server/src/agent_hook.rs",
         "crates/chimaera-server/src/agent_setup.rs",
         "crates/chimaera-server/src/recents.rs",
         "web-ui/src/lib/workspace/Launcher.svelte",
@@ -235,6 +237,7 @@
         "web-ui/src/lib/chat/NewThreadPopover.svelte",
         "web-ui/src/lib/chat/ThreadOptions.svelte",
         "web-ui/src/lib/chat/threadOptions.ts",
+        "web-ui/src/lib/workspace/catalogFocus.ts",
         "web-ui/src/lib/shared/SessionGlyph.svelte"
       ],
       "maps": [
@@ -262,6 +265,7 @@
         "crates/chimaera-server/src/tests/agent_browser.rs",
         "crates/chimaera-app/src/shell/native_view/drive.rs",
         "crates/chimaera-app/src/shell/native_view/mac/agent.rs",
+        "crates/chimaera-app/src/shell/native_view/win/agent.rs",
         "crates/chimaera-core/src/pane_agent.js",
         "web-ui/src/lib/browser/agentBrowser.ts",
         "web-ui/src/lib/browser/agentBrowserRuntime.ts",
@@ -448,6 +452,7 @@
         "web-ui/src/lib/net/uploads.ts",
         "web-ui/src/lib/net/chunkedUpload.ts",
         "web-ui/src/lib/net/localDrop.ts",
+        "crates/chimaera-app/src/shell/webview_drop.rs",
         "web-ui/src/lib/chat/images.ts",
         "web-ui/src/lib/shared/reference.ts",
         "web-ui/src/lib/shared/fileHandle.ts",
@@ -457,16 +462,19 @@
         "crates/chimaera-server/AGENTS.md",
         "web-ui/src/lib/chat/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
-        "web-ui/src/lib/shared/AGENTS.md"
+        "web-ui/src/lib/shared/AGENTS.md",
+        "crates/chimaera-app/AGENTS.md"
       ],
       "rules": [
         ".claude/rules/daemon.md",
-        ".claude/rules/web-ui.md"
+        ".claude/rules/web-ui.md",
+        ".claude/rules/native-app.md"
       ],
       "checks": [
         "cargo test -p chimaera-server",
         "npm --prefix web-ui run check",
-        "npm --prefix web-ui run test"
+        "npm --prefix web-ui run test",
+        "just app-check"
       ]
     },
     {
@@ -475,6 +483,7 @@
       "page": "docs/features/environment.md",
       "paths": [
         "crates/chimaera-server/src/environment.rs",
+        "crates/chimaera-server/src/environment/powershell.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
@@ -633,6 +642,11 @@
         "scripts/build-macos-release.test.mjs",
         "scripts/notarize-macos-dmg.sh",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-app/windows-app-manifest.xml",
+        "web-ui/src/lib/layout/windowChrome.ts",
+        "web-ui/src/lib/layout/appMenu.ts",
+        "web-ui/src/lib/layout/AppMenu.svelte",
+        "web-ui/src/lib/layout/WindowTitleBar.svelte",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/HomeScreen.svelte",
@@ -641,10 +655,12 @@
         "web-ui/src/lib/shared/project.ts",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/layout/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],
@@ -668,6 +684,7 @@
         "crates/chimaera-server/src/notices.rs",
         "crates/chimaera-app/src/shell/notices.rs",
         "crates/chimaera-app/src/notify.rs",
+        "crates/chimaera-app/src/notify/**",
         "web-ui/src/lib/workspace/notices.ts",
         "web-ui/src/lib/settings/NotificationStatus.svelte",
         "web-ui/public/sounds/*.wav",

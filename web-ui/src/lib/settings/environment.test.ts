@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const api = vi.hoisted(() => vi.fn());
 vi.mock("../net/api", () => ({ api, ApiError: class extends Error {} }));
 
-import { baselinesAfterSave, patchEnvironment, planEnvironmentSave } from "./environment";
+import { baselinesAfterSave, getEnvironment, patchEnvironment, planEnvironmentSave } from "./environment";
 
 const saved = { host: "ml bcftools", workspace: "micromamba activate env" };
 
@@ -53,5 +53,24 @@ describe("patchEnvironment", () => {
       "/environment",
       expect.objectContaining({ method: "PATCH", body: '{"workspaces":{"ws1":null}}' }),
     );
+  });
+});
+
+describe("getEnvironment", () => {
+  it("reads the map and the shell the daemon runs it as", async () => {
+    api.mockResolvedValue(
+      Response.json({ host: { text: "$env:A = 1" }, workspaces: { w: { text: "conda activate x" } }, shell: "powershell" }),
+    );
+    expect(await getEnvironment()).toEqual({
+      map: { host: { text: "$env:A = 1" }, workspaces: { w: { text: "conda activate x" } } },
+      shell: "powershell",
+    });
+  });
+
+  it("takes a daemon that names no shell for POSIX", async () => {
+    api.mockResolvedValue(Response.json({ host: { text: "ml git" } }));
+    expect(await getEnvironment()).toEqual({ map: { host: { text: "ml git" } }, shell: "posix" });
+    api.mockResolvedValue(Response.json({ shell: "fish" }));
+    expect((await getEnvironment()).shell).toBe("posix");
   });
 });

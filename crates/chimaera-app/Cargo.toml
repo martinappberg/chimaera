@@ -58,14 +58,13 @@ urlencoding = "2"
 
 chimaera-core = { path = "../chimaera-core" }
 chimaera-remote = { path = "../chimaera-remote" }
+# `--daemon` embeds the server: the app is self-contained on every platform.
+chimaera-server = { path = "../chimaera-server" }
 
-# Unix-only: `--daemon` embeds the server (the .app is self-contained), and
-# nix delivers the graceful SIGTERM in stop_local. On Windows neither exists —
-# the daemon is the Linux musl binary inside WSL2, so the whole server stack
-# (and its PTY/unix surface) must stay out of that build.
+# nix delivers the graceful SIGTERM in stop_local (Windows asks the daemon to
+# stop over its API instead).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["signal"] }
-chimaera-server = { path = "../chimaera-server" }
 
 # macOS notifications: UNUserNotificationCenter (the modern API — click
 # responses, foreground presentation, per-workspace grouping, removal of
@@ -95,11 +94,33 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = "4.18"
 
-# Windows-only: registry-first WSL detection (never poke wsl.exe blind — the
-# 24H2 stub can block 60s interactively when WSL is absent).
+# Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
+# askpass helper's parent lookup (ToolHelp snapshot), window state the shell
+# reads itself (maximized/minimized, the foreground window, the drawn frame;
+# shell.rs and shell/restore.rs), the title bar's caption-button window,
+# About box and Edit keys (shell/title_bar.rs), and the WSL2 beta's distro in
+# the registry (wsl_beta.rs: read, never wsl.exe, at launch).
 [target.'cfg(windows)'.dependencies]
-winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
+# owns, made from the window's own environment, its events and its DevTools
+# protocol. And the paths of the files a page posts to the shell at a drop
+# (`shell/webview_drop.rs`): WebView2's web-message event and its
+# `ICoreWebView2File`. Must stay the webview2-com (and the `windows` and
+# windows-core it is built on) that tauri and wry link: the controller and
+# environment cross between them, and nothing new enters the build.
+webview2-com = "0.39"
+windows-core = "0.62"
+# The clip-box child window a pane view sits in, the window subclass that
+# follows moves and DPI changes, and the types webview2-com's API takes.
+# The toast identity (notify/toast_identity.rs): a dev build's Start-menu
+# shortcut carrying its AppUserModelID (IShellLinkW + IPropertyStore, COM
+# interfaces windows-sys has no bindings for) and the process's explicit id.
+# The same windows release tao/wry/WebView2 already link: features only, no
+# new crate in the build.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# Agent screenshots: the size is read from the encoded image's header.
+base64 = "0.22"
 
 # Tests' temp paths that remove themselves (`chimaera_core::test_support`).
 [dev-dependencies]

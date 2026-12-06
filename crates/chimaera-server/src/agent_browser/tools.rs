@@ -1577,8 +1577,8 @@ async fn new_page(
         "A Chimaera app window is connected, but none shows this session's workspace, so the \
          app engine can't host your page: ask the user to open the workspace in the app."
     } else {
-        "No Chimaera desktop app window is connected (the app engine needs the macOS app open \
-         on this workspace)."
+        "No Chimaera desktop app window is connected (the app engine needs the macOS or Windows \
+         app open on this workspace)."
     };
     if want != Some(EngineKind::Chromium) {
         if let Some(socket) = state.browsers.channel.choose(workspace.as_deref()) {
@@ -2518,7 +2518,7 @@ async fn show(state: &Arc<AppState>, ctx: &mut Ctx) -> ToolResult {
         .as_ref()
         .map(|f| f.url.clone())
         .unwrap_or_default();
-    if let Some(local) = crate::embed::strip_file_scheme(&url) {
+    if let Some(local) = crate::embed::file_url_local(&url) {
         let local = local.split(['?', '#']).next().unwrap_or(local);
         return Err(bad(format!(
             "Your page is a file, which opens for the user as a preview, not a browser pane: \

@@ -903,6 +903,7 @@ async fn submit_job(
         StartOutcome::Attached { job, job_name } => {
             let child =
                 cluster::spawn_attached(alias, home(), &job, &spec, &job_name, facts.gpu_flag)
+                    .await
                     .map_err(err)?;
             hold_attached(app, alias, &job, child);
             json!({ "kind": "attached", "job": job })
@@ -950,13 +951,15 @@ fn settle_unclear_start(
 /// until the user stops it). Dropping the child — app quit included — ends
 /// the job.
 /// An attached job's hold: its ssh (`srun` in the foreground on the login
-/// node). `stop` ends it from a running app; at quit, its pid does.
+/// node). `stop` ends it from a running app; at quit, its pid does. Over the
+/// relay transport the job is a stream on the host's one connection and has
+/// no pid of its own: at quit that connection is closed instead.
 pub(crate) struct Attached {
     stop: tokio::sync::oneshot::Sender<()>,
     pid: Option<u32>,
 }
 
-fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: tokio::process::Child) {
+fn hold_attached(app: &AppHandle, alias: &str, jid: &str, mut child: chimaera_remote::RemoteChild) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let shell = app.state::<Shell>();
     let key = (alias.to_string(), jid.to_string());
@@ -1959,7 +1962,7 @@ fn terminals_workspace(port: u16, token: &str) -> Result<String, String> {
         token,
         "POST",
         "/api/v1/workspaces",
-        json!({ "root": dir.to_string_lossy(), "hidden": true }),
+        json!({ "root": chimaera_core::paths::wire_path(&dir), "hidden": true }),
     )?;
     v.get("id")
         .and_then(|i| i.as_str())
@@ -1987,17 +1990,10 @@ pub(super) async fn cluster_open_terminal(
         let local = lock(&state.local);
         (local.port, local.token.clone())
     };
-    let argv = chimaera_remote::interactive_ssh_argv(&alias);
-    let prelude = format!(
-        "exec {}",
-        argv.iter()
-            .map(|a| chimaera_core::slurm::sh_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
     let name = format!("{alias} · login node");
+    let session = terminal_session(&chimaera_remote::interactive_ssh_argv(&alias), &name);
     let (ws, session) = {
-        let (token, name) = (token.clone(), name.clone());
+        let token = token.clone();
         tokio::task::spawn_blocking(move || {
             let ws = terminals_workspace(port, &token)?;
             let v = local_api(
@@ -2005,7 +2001,7 @@ pub(super) async fn cluster_open_terminal(
                 &token,
                 "POST",
                 "/api/v1/sessions",
-                json!({ "workspace_id": ws, "kind": "shell", "name": name, "prelude": prelude }),
+                with_workspace(session, &ws),
             )?;
             let session = v
                 .get("id")
@@ -2082,14 +2078,25 @@ pub(crate) fn terminal_window_closed(app: &AppHandle, stable_id: &str, quitting:
 /// the job with it.
 pub(crate) fn end_attached_jobs(app: &AppHandle) {
     let shell = app.state::<Shell>();
-    let held: Vec<Attached> = lock(&shell.attached_jobs).drain().map(|(_, a)| a).collect();
-    for a in held {
+    let held: Vec<((String, String), Attached)> = lock(&shell.attached_jobs).drain().collect();
+    for ((alias, _), a) in held {
+        // A job held over the relay: closing the host's connection makes
+        // the relay hang the job up, as ending its ssh does below.
+        if a.pid.is_none() {
+            chimaera_remote::transport::disconnect(&alias);
+        }
         #[cfg(unix)]
         if let Some(pid) = a.pid.and_then(|p| i32::try_from(p).ok()) {
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGTERM,
             );
+        }
+        // No signal reaches a console-less child on Windows; ending ssh
+        // still hangs up the remote session.
+        #[cfg(windows)]
+        if let Some(pid) = a.pid {
+            chimaera_core::proc::kill_pid(pid);
         }
         let _ = a.stop.send(());
     }
@@ -2112,6 +2119,30 @@ pub(crate) fn end_all_terminals(app: &AppHandle) {
     for session in sessions {
         end_terminal_session(port, token.clone(), session);
     }
+}
+
+/// The session a login-node terminal asks the local daemon for: `ssh` (as
+/// `argv`) in a terminal, named `name`. On Unix the user's shell starts
+/// first and its last startup line replaces it with the ssh, so the ssh has
+/// what their profile sets (an agent's socket, a PATH). Windows sessions
+/// source no startup text, so there the ssh is the session's own program.
+fn terminal_session(argv: &[String], name: &str) -> serde_json::Value {
+    if cfg!(windows) {
+        return json!({ "kind": "shell", "name": name, "argv": argv });
+    }
+    let prelude = format!(
+        "exec {}",
+        argv.iter()
+            .map(|a| chimaera_core::slurm::sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    json!({ "kind": "shell", "name": name, "prelude": prelude })
+}
+
+fn with_workspace(mut session: serde_json::Value, ws: &str) -> serde_json::Value {
+    session["workspace_id"] = json!(ws);
+    session
 }
 
 /// At launch, end login-node terminal sessions a crash or force quit left
@@ -2151,6 +2182,30 @@ pub(crate) fn sweep_terminals(port: u16, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows sessions source no startup text, so a terminal's ssh must be
+    /// the session's program there; elsewhere the user's shell becomes it.
+    #[test]
+    fn a_login_node_terminal_runs_ssh_on_every_platform() {
+        let argv = vec!["ssh".to_string(), "-t".to_string(), "it's".to_string()];
+        let session = with_workspace(terminal_session(&argv, "a · login node"), "w-1");
+        assert_eq!(session["workspace_id"], "w-1");
+        assert_eq!(session["kind"], "shell");
+        assert_eq!(session["name"], "a · login node");
+        if cfg!(windows) {
+            assert_eq!(session["argv"], json!(["ssh", "-t", "it's"]));
+            assert!(session.get("prelude").is_none());
+        } else {
+            let prelude = session["prelude"].as_str().unwrap();
+            assert!(prelude.starts_with("exec "), "{prelude}");
+            assert!(prelude.contains("-t"), "{prelude}");
+            assert!(
+                !prelude.contains(" it's"),
+                "the words are quoted: {prelude}"
+            );
+            assert!(session.get("argv").is_none());
+        }
+    }
 
     #[test]
     fn an_unclear_start_never_reads_as_a_failure_to_retry_blindly() {

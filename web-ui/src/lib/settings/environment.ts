@@ -42,13 +42,31 @@ function parseEntry(raw: unknown): EnvironmentEntry | null {
   return typeof text === "string" ? { text } : null;
 }
 
+/**
+ * What the daemon runs prelude text as: POSIX shell sourced in the session's
+ * login shell, or PowerShell on a Windows host, run once with the variables
+ * it sets carried over.
+ */
+export type PreludeShell = "posix" | "powershell";
+
+/** GET's answer: the map, and what this daemon runs it as. */
+export interface EnvironmentSnapshot {
+  map: EnvironmentMap;
+  shell: PreludeShell;
+}
+
+/** The `shell` GET names; a daemon from before Windows preludes is POSIX. */
+export function preludeShell(raw: unknown): PreludeShell {
+  return raw === "powershell" ? "powershell" : "posix";
+}
+
 /** GET /api/v1/environment — the current prelude map. */
-export async function getEnvironment(): Promise<EnvironmentMap> {
+export async function getEnvironment(): Promise<EnvironmentSnapshot> {
   const res = await api("/environment");
   if (!res.ok) throw await errorFrom(res);
   const body = (await res.json()) as unknown;
   const out: EnvironmentMap = {};
-  if (typeof body !== "object" || body === null) return out;
+  if (typeof body !== "object" || body === null) return { map: out, shell: "posix" };
   const b = body as Record<string, unknown>;
   const host = parseEntry(b.host);
   if (host !== null) out.host = host;
@@ -60,7 +78,7 @@ export async function getEnvironment(): Promise<EnvironmentMap> {
     }
     if (Object.keys(ws).length > 0) out.workspaces = ws;
   }
-  return out;
+  return { map: out, shell: preludeShell(b.shell) };
 }
 
 /**

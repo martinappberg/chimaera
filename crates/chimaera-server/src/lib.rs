@@ -1,6 +1,7 @@
 mod agent_auth;
 mod agent_browser;
 mod agent_docs;
+mod agent_hook;
 mod agent_probe;
 mod agent_setup;
 mod agent_state;
@@ -73,6 +74,9 @@ pub struct ServerConfig {
     pub routable_bind: bool,
 }
 
+/// `chimaera agent-hook …` (and the app's executable run the same way): the
+/// status line and SessionStart hook command a session's settings name.
+pub use agent_hook::{run as run_agent_hook, SUBCOMMAND as AGENT_HOOK_SUBCOMMAND};
 pub use job_host::run as run_job_host;
 pub use lifecycle::run;
 /// `chimaera plugin caps <release.toml> --against <pinned.toml>`: everything

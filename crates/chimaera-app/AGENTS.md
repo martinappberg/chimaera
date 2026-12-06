@@ -1,7 +1,6 @@
 # chimaera-app — the Tauri 2 native shell
 
-Orientation for coding agents. A native wrapper (macOS + Linux; Windows via the
-WSL2 engine) around the *same* daemon + web UI the browser loads: it opens real
+Orientation for coding agents. A native wrapper (macOS, Linux, Windows) around the *same* daemon + web UI the browser loads: it opens real
 OS windows pointed at `http://127.0.0.1:{port}/#…` (a local daemon, or an
 ssh-tunnelled remote one) and adds native affordances (remote-host management,
 in-app SSH askpass, a signed auto-updater). Parent map: repo-root
@@ -13,10 +12,12 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    twice on purpose. Never fold it into the root workspace; use `just app-dev` /
    `just app-check` / `just app-build` ([why](REFERENCE.md#its-own-standalone-cargo-workspace)).
 2. **One binary, three roles, selected by argv in `main.rs`:** the shell,
-   `--daemon`, and the lightweight `--askpass` relay ([detail](REFERENCE.md#one-binary-three-roles)).
-3. **On Windows the daemon is NEVER this exe:** it is the Linux musl binary in
-   WSL2 (`wsl.rs`); `app.yml`'s `windows` job is the compile gate
-   ([detail](REFERENCE.md#windows-the-daemon-is-never-this-exe)).
+   `--daemon`, and the lightweight `--askpass` relay; before all three, `agent-hook …`, the
+   status line and SessionStart hook command the daemon writes into sessions' settings
+   ([detail](REFERENCE.md#one-binary-three-roles)).
+3. **Windows runs the same way:** `--daemon` is this exe there too, stopped
+   in-band (`POST /api/v1/stop`); `app.yml`'s `windows` job is the compile gate
+   ([detail](REFERENCE.md#windows-runs-the-same-way)).
 
 ## File map
 
@@ -25,35 +26,38 @@ One line each; the full ownership per file is in the
 
 | File | What it owns |
 |---|---|
-| `main.rs` | The 3-role argv dispatch (order is load-bearing). |
+| `main.rs` | The 3-role argv dispatch, after the `agent-hook` check (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
-| `command_manifest.rs` | The daemon/wizard command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
+| `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |
 | `shell/commands.rs::open_external` | The ONLY route from a rendered link to the user's browser; **http/https only**. |
-| `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives. **Local windows only.** |
+| `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
+| `shell/webview_drop.rs` | Windows: the paths of the dropped `File`s a page posts through WebView2. |
 | `shell/connect.rs` | The coalesced, cancellable `connect` flight, the host-row wire, `with_hosts` (the app's one path to hosts.json). |
-| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. |
+| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
+| `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
-| `shell/native_view.rs` + `shell/native_view/mac.rs` | Pane views as shell-owned `WKWebView`s (macOS), and the agent browser's app engine (`native_view_drive`). |
+| `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
 | `shell/mission_control.rs` · `shell/print_frame.rs` | macOS: Mission Control detection; a frame's `window.print()`. |
-| `daemon.rs` · `wsl.rs` · `assets/setup.html` | Launch/adopt the local daemon (version parity, update recovery); the WSL2 engine and its first-run wizard. |
+| `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
-| `windows.rs` | The per-window registry. |
+| `notify.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays; Windows: the AppUserModelID toasts and the taskbar use. |
+| `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
+| `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
-| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform); the tray status item. |
+| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
 
 ## Invariants / gotchas
 
 - **The command list is a lockstep** (`generate_handler!` ↔ `command_manifest.rs`
   ↔ `permissions/autogenerated/*.toml` ↔ `native.ts`), classed in
-  `COMMAND_AUTHORITY`; `wsl_*` commands are wizard-only
+  `COMMAND_AUTHORITY`; no grant is static
   ([detail](REFERENCE.md#the-command-lockstep)).
 - **The single-instance plugin must stay first** in `shell.rs`'s builder
   ([why](REFERENCE.md#the-single-instance-plugin-stays-first)).

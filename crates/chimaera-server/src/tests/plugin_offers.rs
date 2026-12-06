@@ -503,6 +503,13 @@ async fn a_build_whose_trust_goes_during_its_compile_never_runs() {
     set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
     // The install warms it: the offer is asked behind the delayed compile.
     let m = install_as(&state, "test-fixture", id, "Offers withdrawn").await;
+    // The warm-up checks trust before it compiles: withdrawn only once the
+    // compile is under way, or a slow host never starts it.
+    let started = Instant::now();
+    while !crate::plugins::runtime::compile_begun_for_tests(&m) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never began");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (status, body) = request(
         &state,
         Method::DELETE,
