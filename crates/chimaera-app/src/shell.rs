@@ -1624,6 +1624,7 @@ pub(crate) fn quit_teardown(app: &AppHandle) {
     if state.torn_down.swap(true, Ordering::SeqCst) {
         return;
     }
+    tracing::info!("quit: ending this process's jobs, terminals, tunnels and relays");
     // Normally already set by ExitRequested; the update's exit has none, and
     // the window and tunnel events this teardown causes must read it.
     state.quitting.store(true, Ordering::Relaxed);
