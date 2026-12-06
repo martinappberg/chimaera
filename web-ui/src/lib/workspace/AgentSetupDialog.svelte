@@ -32,6 +32,18 @@
   let checkAgain = false;
   const agent = $derived($agentCatalog.find(a => a.id === request.agent.id) ?? request.agent);
   const verb = $derived(({ install: "Install", update: "Update", reinstall: "Reinstall" })[request.action]);
+  /** What the button will do, before it runs. Only an existing copy has an
+   *  account and conversations to keep. */
+  const intro = $derived(({
+    install: agent.installed && agent.chatSetupRequired
+      ? "Install the latest version with its chat companion. Your account and conversations are kept."
+      : "Install the latest official release.",
+    update: "Update to the latest version. Your account and conversations are kept.",
+    reinstall: "Replace Chimaera's copy with a fresh install of the latest version. Your account and conversations are kept.",
+  })[request.action]);
+  /** Opened from Settings over Home: there is no workspace to start a chat
+   *  or terminal in, so the result offers none. */
+  const canLaunch = $derived(request.workspaceId !== null);
   const title = $derived(operation?.phase === "succeeded" ? `${agent.name} ${operation.action === "update" ? "updated" : operation.action === "reinstall" ? "reinstalled" : "installed"}` : unchecked ? `Couldn't check ${agent.name}` : operation?.phase === "failed" ? `Couldn't install ${agent.name}` : operation?.phase === "cancelled" ? "Installation cancelled" : operation?.phase === "cancelling" ? "Stopping installation…" : running ? `${operation?.action === "update" ? "Updating" : operation?.action === "reinstall" ? "Reinstalling" : "Installing"} ${agent.name}…` : `${verb} ${agent.name}`);
 
   async function check(): Promise<void> {
@@ -140,7 +152,7 @@
           <p class="found">{#if verified.version}<span class="version" title={verified.version}>{versionNumber(verified.version)}</span>{/if}<code>{verified.path}</code></p>
         {/if}
         {#if agent.installed && agent.signedIn === true}
-          <p class="intro">Signed in. Open chat when you're ready.</p>
+          <p class="intro">{canLaunch ? "Signed in. Open chat when you're ready." : "Signed in. Open a workspace to start a chat."}</p>
         {:else if agent.installed}
           <!-- The same sign-in every surface uses; the terminal is never the way in. -->
           <div class="signin"><AgentSignInCard {agent} workspaceId={request.workspaceId} onSignedIn={() => { void pollAgents(AbortSignal.timeout(15_000)).catch(() => {}); }} /></div>
@@ -150,7 +162,7 @@
       {:else if operation}
         <p class="intro" class:error={operation.phase === "failed" && !unchecked} role="status">{operation.message}</p>
       {:else}
-        <p class="intro">Install the latest version. Your account and conversations are kept.</p>
+        <p class="intro">{intro}</p>
       {/if}
       <details class="details">
         <summary>Details</summary>
@@ -175,8 +187,8 @@
         {#if running}
           <button class="opt" disabled={busy || operation?.phase === "cancelling" || !connected} onclick={() => void cancel()}>{operation?.phase === "cancelling" ? "Stopping…" : "Cancel installation"}</button>
         {:else if operation?.phase === "succeeded"}
-          {#if agent.installed && !agent.chatCapable}<button class="opt" onclick={() => launch("term")}>Open terminal</button>{/if}
-          {#if agent.installed && agent.chatCapable}<button class="opt primary" onclick={() => launch("chat")}>Open chat</button>{/if}
+          {#if canLaunch && agent.installed && !agent.chatCapable}<button class="opt" onclick={() => launch("term")}>Open terminal</button>{/if}
+          {#if canLaunch && agent.installed && agent.chatCapable}<button class="opt primary" onclick={() => launch("chat")}>Open chat</button>{/if}
         {:else if unchecked}
           <button class="opt primary" disabled={rechecking || !connected} onclick={() => void recheck()}>{rechecking ? "Checking…" : "Check again"}</button>
         {:else}

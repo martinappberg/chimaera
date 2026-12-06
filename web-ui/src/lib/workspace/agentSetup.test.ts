@@ -63,6 +63,16 @@ describe("setup recovery without a catalog refresh", () => {
     expect(pendingSetupId("codex")).toBe(operation.id);
   });
 
+  it("names the workspace when there is one and leaves it out over Home", async () => {
+    const api = vi.spyOn(net, "api").mockImplementation(async () => Response.json({ ...operation, phase: "running" }));
+    await startAgentSetup(request({}), "with-workspace");
+    await startAgentSetup({ ...request({}), workspaceId: null }, "from-home");
+    const bodies = api.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies[0]).toEqual({ workspace_id: "workspace", action: "install", request_id: "with-workspace" });
+    // Absent, not null: the daemon then installs on its own host.
+    expect(bodies[1]).toEqual({ action: "install", request_id: "from-home" });
+  });
+
   it("does not retain a request the daemon explicitly rejected", async () => {
     vi.spyOn(net, "api").mockResolvedValue(Response.json({ error: "Another workspace is installing" }, { status: 409 }));
     await expect(startAgentSetup(request({}), operation.id)).rejects.toBeInstanceOf(net.ApiError);
