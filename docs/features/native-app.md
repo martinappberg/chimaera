@@ -382,9 +382,10 @@ app-build` (never the root `cargo`).
   next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
   (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
-  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take only this machine's
-  drive paths: a UNC or device path is refused before any lookup, since looking one up connects to
-  that server and offers it the user's credentials.
+  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
+  network-share paths (`//server/share/…`, a workspace on a share); a device or verbatim path
+  (`\\.\…`, `\\?\…`) is refused before any lookup. The lookup runs off the async runtime, since a
+  share or a dead mapped drive can take the SMB timeout to answer.
 - **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
   installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
   process takes it explicitly at launch, so its windows group with a pinned shortcut however

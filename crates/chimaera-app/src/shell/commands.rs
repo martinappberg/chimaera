@@ -1421,27 +1421,26 @@ pub(super) fn write_clipboard(app: AppHandle, text: String) -> Result<(), String
 /// sit at that path here). Windows pages name paths in wire form
 /// (`C:/x/y`); the shell hands the OS its native backslash form.
 ///
-/// Touches the filesystem (a dead mapped drive can block for the SMB
-/// timeout), so call it from a blocking thread. A UNC or device path
-/// (`\\server\share`, `//server/share`, `\\?\…`) is refused before any
-/// lookup: these commands are for this machine's files, and merely looking a
-/// UNC path up connects to that server and offers it the user's NTLM
-/// credentials.
+/// Touches the filesystem (a UNC share or a dead mapped drive can block for
+/// the SMB timeout), so call it from a blocking thread. A share path
+/// (`\\server\share\…`, `//server/share/…`) is allowed: workspaces on network
+/// shares are common, and Explorer opens the same path on a click. Device
+/// and verbatim paths (`\\.\…`, `\\?\…`) are refused before any lookup: no
+/// page names one, and they reach devices and pipes.
 pub(super) fn local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     let path = &path.replace('/', "\\");
     #[cfg(windows)]
-    if is_unc_or_device(path) {
-        return Err("not a path on this machine".to_string());
+    if is_device_or_verbatim(path) {
+        return Err("not a file path".to_string());
     }
     existing_absolute_path(path)
 }
 
-/// A native-form path that names a network share or a device namespace
-/// rather than a local drive.
+/// A native-form path in the `\\.\` device or `\\?\` verbatim namespace.
 #[cfg(any(windows, test))]
-fn is_unc_or_device(native: &str) -> bool {
-    native.starts_with("\\\\")
+fn is_device_or_verbatim(native: &str) -> bool {
+    native.starts_with(r"\\.\") || native.starts_with(r"\\?\")
 }
 
 /// `path` as an absolute path to something that exists (a dangling symlink
@@ -1970,26 +1969,42 @@ mod tests {
         );
     }
 
+    /// A share path (a workspace on a network share) goes on to the lookup in
+    /// either slash form; only the device and verbatim namespaces stop.
     #[test]
-    fn network_and_device_paths_are_not_this_machines_files() {
-        assert!(super::is_unc_or_device(r"\\server\share\deck.pptx"));
-        assert!(super::is_unc_or_device(r"\\?\UNC\server\share"));
-        assert!(super::is_unc_or_device(r"\\.\pipe\x"));
-        assert!(!super::is_unc_or_device(r"C:\Users\me\deck.pptx"));
-        assert!(!super::is_unc_or_device(r"\Users\me"));
+    fn share_paths_pass_and_device_and_verbatim_paths_do_not() {
+        let native = |p: &str| p.replace('/', "\\");
+        for share in [
+            r"\\server\share\deck.pptx",
+            "//server/share/deck.pptx",
+            r"C:\Users\me\deck.pptx",
+        ] {
+            assert!(!super::is_device_or_verbatim(&native(share)), "{share}");
+        }
+        for device in [
+            r"\\?\UNC\server\share",
+            r"\\?\C:\x",
+            "//?/C:/x",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+        ] {
+            assert!(super::is_device_or_verbatim(&native(device)), "{device}");
+        }
     }
 
-    /// Refused before any lookup: a lookup alone would dial the server.
+    /// Refused before any lookup, in either slash form.
     #[cfg(windows)]
     #[test]
-    fn a_unc_path_is_refused_in_either_slash_form() {
+    fn a_device_or_verbatim_path_is_refused_in_either_slash_form() {
         for path in [
-            r"\\chimaera-test.invalid\share\a.txt",
-            "//chimaera-test.invalid/share/a.txt",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            r"\\?\C:\Windows",
+            "//?/C:/Windows",
         ] {
             assert_eq!(
                 super::local_file_path(path),
-                Err("not a path on this machine".to_string())
+                Err("not a file path".to_string())
             );
         }
     }
