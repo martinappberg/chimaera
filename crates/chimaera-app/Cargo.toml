@@ -88,10 +88,12 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 base64 = "0.22"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationSettings", "UNNotificationTrigger"] }
 
-# Linux/Windows notifications (freedesktop D-Bus / WinRT toasts). macOS goes
-# through UserNotifications above instead: this crate's macOS backend is the
-# deprecated NSUserNotification API with no click routing.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Linux notifications (freedesktop D-Bus). macOS goes through
+# UserNotifications above instead: this crate's macOS backend is the
+# deprecated NSUserNotification API with no click routing. Windows posts its
+# WinRT toasts itself (`notify/win.rs`): notify-rust can neither tag a toast
+# (to take it back) nor post one silent beside a sound the app plays.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 notify-rust = "4.18"
 
 # Windows-only: the atomic replace in appearance.rs (MoveFileExW), the
@@ -99,9 +101,11 @@ notify-rust = "4.18"
 # reads itself (maximized/minimized, the foreground window, the drawn frame;
 # shell.rs and shell/restore.rs), the title bar's caption-button window,
 # About box and Edit keys (shell/title_bar.rs), and the WSL2 beta's distro in
-# the registry (wsl_beta.rs: read, never wsl.exe, at launch).
+# the registry (wsl_beta.rs: read, never wsl.exe, at launch), and a
+# notification's own sound (notify/win.rs: PlaySoundW, the user's
+# notification state and sound switch).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Pane views (`shell/native_view/win.rs`): a WebView2 controller the shell
 # owns, made from the window's own environment, its events and its DevTools
 # protocol. And the paths of the files a page posts to the shell at a drop
@@ -117,8 +121,10 @@ windows-core = "0.62"
 # shortcut carrying its AppUserModelID (IShellLinkW + IPropertyStore, COM
 # interfaces windows-sys has no bindings for) and the process's explicit id.
 # The same windows release tao/wry/WebView2 already link: features only, no
-# new crate in the build.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# new crate in the build. And the toasts themselves (notify/win.rs):
+# ToastNotificationManager and its XML (the features tauri-winrt-notification
+# already compiled for notify-rust), and the toast activator COM interface.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # Agent screenshots: the size is read from the encoded image's header.
 base64 = "0.22"
 

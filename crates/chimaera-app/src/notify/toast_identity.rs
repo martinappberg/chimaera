@@ -18,7 +18,8 @@
 //! - **Installed build** (the NSIS bundle): Tauri's installer writes
 //!   `$SMPROGRAMS\<productName>.lnk` stamped with the bundle identifier
 //!   (`$SMPROGRAMS` is the user's Programs folder for a per-user install, the
-//!   all-users one for a per-machine install), so nothing is written; the
+//!   all-users one for a per-machine install), so only the toast activator's
+//!   CLSID is added to it, when it can be written ([`activator_clsid`]); the
 //!   uninstaller deletes it. A bundled exe without that shortcut (one never
 //!   installed, an install with `/NS`, a shortcut the user deleted) keeps
 //!   PowerShell's id rather than add a Start-menu entry nobody asked for.
@@ -135,32 +136,56 @@ fn path_key(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
 }
 
+/// The COM class Windows activates for a click on one of this app's toasts
+/// (`System.AppUserModel.ToastActivatorCLSID` on its shortcut): one per
+/// AppUserModelID, derived from it, so every dev build has its own and a
+/// build never answers another's clicks. Version 4 / RFC 4122 bits set.
+pub(super) fn activator_clsid(app_id: &str) -> u128 {
+    let fnv = |seed: u64| {
+        let mut hash = seed;
+        for byte in app_id.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    };
+    let raw =
+        (u128::from(fnv(0xcbf2_9ce4_8422_2325)) << 64) | u128::from(fnv(0x6c62_272e_07bb_0142));
+    (raw & !(0xf000u128 << 64) & !(0xc000u128 << 48)) | (0x4000u128 << 64) | (0x8000u128 << 48)
+}
+
+/// What [`apply`] found: the id toasts go out under, and whether its
+/// shortcut names the toast activator (a click in the notification centre
+/// then reaches the app while it runs).
+pub(super) struct Applied {
+    pub(super) app_id: String,
+    pub(super) activator: bool,
+}
+
 /// Make `identity` known to Windows and take it as the process's id. Called
-/// once at launch, before the first window or toast. Returns the id toasts
-/// may use: `None` when no shortcut is known to carry it.
-pub(super) fn apply(identity: &Identity) -> Option<String> {
+/// once at launch, before the first window or toast. `None` when no
+/// shortcut is known to carry the id: toasts then keep PowerShell's.
+pub(super) fn apply(identity: &Identity) -> Option<Applied> {
     let app_id = identity.app_id.clone();
     let shortcut = identity.shortcut.clone();
+    let clsid = activator_clsid(&app_id);
     // COM on a thread of its own: the main thread's apartment belongs to
     // tao/WebView2. Joined, so the shortcut exists before any toast.
     let found = std::thread::spawn(move || match shortcut {
-        Shortcut::Installer { link } => sys::installer_shortcut(&app_id, &link).map(|found| {
-            if found {
-                Ok(false)
-            } else {
-                Err(anyhow::anyhow!(
-                    "no {link}.lnk in Start-menu Programs carries the id"
-                ))
-            }
-        })?,
-        Shortcut::Own { folder, name } => sys::ensure_shortcut(&app_id, &folder, &name),
+        Shortcut::Installer { link } => sys::installer_shortcut(&app_id, clsid, &link)?
+            .map(|activator| (false, activator))
+            .ok_or_else(|| anyhow::anyhow!("no {link}.lnk in Start-menu Programs carries the id")),
+        Shortcut::Own { folder, name } => {
+            sys::ensure_shortcut(&app_id, clsid, &folder, &name).map(|wrote| (wrote, true))
+        }
     })
     .join();
-    match found {
-        Ok(Ok(wrote)) => {
+    let activator = match found {
+        Ok(Ok((wrote, activator))) => {
             if wrote {
                 tracing::info!(app_id = %identity.app_id, "wrote the dev build's Start-menu shortcut");
             }
+            activator
         }
         Ok(Err(e)) => {
             tracing::warn!(
@@ -173,7 +198,7 @@ pub(super) fn apply(identity: &Identity) -> Option<String> {
             tracing::warn!("notifications show as Windows PowerShell: the shortcut check panicked");
             return None;
         }
-    }
+    };
     match sys::set_process_id(&identity.app_id) {
         Ok(()) => tracing::info!(
             app_id = %identity.app_id,
@@ -185,18 +210,25 @@ pub(super) fn apply(identity: &Identity) -> Option<String> {
             tracing::warn!(app_id = %identity.app_id, "could not set the process AppUserModelID: {e}")
         }
     }
-    Some(identity.app_id.clone())
+    Some(Applied {
+        app_id: identity.app_id.clone(),
+        activator,
+    })
 }
 
 mod sys {
     use std::path::{Path, PathBuf};
 
     use windows::core::{Interface, BSTR, GUID, HSTRING, PWSTR};
-    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        InitPropVariantFromCLSID, PropVariantToGUID, PROPVARIANT,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ, STGM_READWRITE,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{
@@ -238,8 +270,15 @@ mod sys {
         take(unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?).map(PathBuf::from)
     }
 
-    /// What a shortcut file points at and the id it carries.
-    fn read_link(path: &Path) -> windows::core::Result<(PathBuf, Option<String>)> {
+    /// What a shortcut file points at, the id it carries and its toast
+    /// activator.
+    struct Link {
+        target: PathBuf,
+        id: Option<String>,
+        clsid: Option<u128>,
+    }
+
+    fn read_link(path: &Path) -> windows::core::Result<Link> {
         // SAFETY: COM calls on an initialized apartment with valid arguments.
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -249,18 +288,47 @@ mod sys {
             link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-            let id = link
-                .cast::<IPropertyStore>()?
+            let store = link.cast::<IPropertyStore>()?;
+            let id = store
                 .GetValue(&PKEY_AppUserModel_ID)
                 .ok()
                 .and_then(|v| BSTR::try_from(&v).ok())
                 .map(|b| b.to_string())
                 .filter(|s| !s.is_empty());
-            Ok((target, id))
+            let clsid = store
+                .GetValue(&PKEY_AppUserModel_ToastActivatorCLSID)
+                .ok()
+                .and_then(|v| PropVariantToGUID(&v).ok())
+                .map(|g| g.to_u128());
+            Ok(Link { target, id, clsid })
         }
     }
 
-    fn write_link(path: &Path, target: &Path, app_id: &str) -> windows::core::Result<()> {
+    /// Name `clsid` as the toast activator of the shortcut at `path`,
+    /// leaving everything else in it as it was.
+    fn stamp_activator(path: &Path, clsid: u128) -> windows::core::Result<()> {
+        // SAFETY: COM calls on an initialized apartment with valid arguments.
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let file = link.cast::<IPersistFile>()?;
+            file.Load(&HSTRING::from(path), STGM_READWRITE)?;
+            let store: IPropertyStore = link.cast()?;
+            store.SetValue(
+                &PKEY_AppUserModel_ToastActivatorCLSID,
+                &InitPropVariantFromCLSID(&GUID::from_u128(clsid))?,
+            )?;
+            store.Commit()?;
+            file.Save(None, true)?;
+        }
+        Ok(())
+    }
+
+    fn write_link(
+        path: &Path,
+        target: &Path,
+        app_id: &str,
+        clsid: u128,
+    ) -> windows::core::Result<()> {
         // SAFETY: COM calls on an initialized apartment with valid arguments.
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -270,6 +338,10 @@ mod sys {
             }
             let store: IPropertyStore = link.cast()?;
             store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(app_id))?;
+            store.SetValue(
+                &PKEY_AppUserModel_ToastActivatorCLSID,
+                &InitPropVariantFromCLSID(&GUID::from_u128(clsid))?,
+            )?;
             store.Commit()?;
             link.cast::<IPersistFile>()?
                 .Save(&HSTRING::from(path), true)?;
@@ -292,17 +364,44 @@ mod sys {
         }
     }
 
-    /// Whether the installer's shortcut carrying `app_id` is in the user's
+    /// Find the installer's shortcut carrying `app_id` in the user's
     /// (per-user install) or all users' (per-machine install) Programs.
-    pub(super) fn installer_shortcut(app_id: &str, link: &str) -> anyhow::Result<bool> {
+    /// `None` when there is none; otherwise whether it names the toast
+    /// activator. Tauri's installer can't stamp one, so the app adds it to a
+    /// shortcut it can write (a per-user install's); an all-users shortcut
+    /// needs elevation and stays as it is.
+    pub(super) fn installer_shortcut(
+        app_id: &str,
+        clsid: u128,
+        link: &str,
+    ) -> anyhow::Result<Option<bool>> {
         let _com = Com::init()?;
-        Ok([&FOLDERID_Programs, &FOLDERID_CommonPrograms]
+        for programs in [&FOLDERID_Programs, &FOLDERID_CommonPrograms]
             .into_iter()
             .filter_map(known_folder)
-            .any(|programs| {
-                read_link(&programs.join(format!("{link}.lnk")))
-                    .is_ok_and(|(_, id)| id.as_deref() == Some(app_id))
-            }))
+        {
+            let path = programs.join(format!("{link}.lnk"));
+            let Ok(found) = read_link(&path) else {
+                continue;
+            };
+            if found.id.as_deref() != Some(app_id) {
+                continue;
+            }
+            if found.clsid == Some(clsid) {
+                return Ok(Some(true));
+            }
+            return Ok(Some(match stamp_activator(&path, clsid) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "named the toast activator on the installer's shortcut");
+                    true
+                }
+                Err(e) => {
+                    tracing::info!(path = %path.display(), "toast clicks in the notification centre go nowhere: {e}");
+                    false
+                }
+            }));
+        }
+        Ok(None)
     }
 
     /// The exe path a shortcut should name: canonical, without `\\?\`.
@@ -318,7 +417,12 @@ mod sys {
     /// Keep `<Start menu>\Programs\chimaera-dev\<folder>\<name>.lnk` pointing
     /// at this exe with `app_id`, and sweep the rest of `chimaera-dev`.
     /// Returns whether the shortcut was written.
-    pub(super) fn ensure_shortcut(app_id: &str, folder: &str, name: &str) -> anyhow::Result<bool> {
+    pub(super) fn ensure_shortcut(
+        app_id: &str,
+        clsid: u128,
+        folder: &str,
+        name: &str,
+    ) -> anyhow::Result<bool> {
         // A debug build can be told to fail here, to see the fallback live.
         #[cfg(debug_assertions)]
         if std::env::var_os("CHIMAERA_DEBUG_TOAST_SHORTCUT_FAIL").is_some() {
@@ -333,13 +437,16 @@ mod sys {
         let exe = exe_path()?;
         sweep(&root, &own, &path, app_id);
 
-        if let Ok((target, id)) = read_link(&path) {
-            if id.as_deref() == Some(app_id) && same_file(&target, &exe) {
+        if let Ok(link) = read_link(&path) {
+            if link.id.as_deref() == Some(app_id)
+                && link.clsid == Some(clsid)
+                && same_file(&link.target, &exe)
+            {
                 return Ok(false);
             }
         }
         std::fs::create_dir_all(&own)?;
-        write_link(&path, &exe, app_id)?;
+        write_link(&path, &exe, app_id, clsid)?;
         Ok(true)
     }
 
@@ -363,7 +470,7 @@ mod sys {
                             let _ = std::fs::remove_file(&link);
                         }
                     } else if read_link(&link)
-                        .is_ok_and(|(target, _)| !target.as_os_str().is_empty() && !target.exists())
+                        .is_ok_and(|l| !l.target.as_os_str().is_empty() && !l.target.exists())
                     {
                         let _ = std::fs::remove_file(&link);
                     }
@@ -373,9 +480,9 @@ mod sys {
                     let _ = std::fs::remove_dir(&item);
                 }
             } else if is_link(&item)
-                && read_link(&item).is_ok_and(|(target, id)| {
-                    id.as_deref() == Some(app_id)
-                        || (!target.as_os_str().is_empty() && !target.exists())
+                && read_link(&item).is_ok_and(|l| {
+                    l.id.as_deref() == Some(app_id)
+                        || (!l.target.as_os_str().is_empty() && !l.target.exists())
                 })
             {
                 let _ = std::fs::remove_file(&item);
@@ -476,6 +583,20 @@ mod tests {
         // as a dev build, not as the installed app.
         let id = decide("dev.chimaera.app.other", Some("chimaera"), false, None);
         assert!(matches!(id.shortcut, Shortcut::Own { name, .. } if name == DEV_NAME));
+    }
+
+    #[test]
+    fn each_app_id_has_its_own_stable_activator_clsid() {
+        let release = activator_clsid(RELEASE_ID);
+        assert_eq!(release, activator_clsid(RELEASE_ID));
+        assert_ne!(release, activator_clsid("dev.chimaera.app.dev"));
+        assert_ne!(
+            activator_clsid("dev.chimaera.app.dev.w1"),
+            activator_clsid("dev.chimaera.app.dev.w2")
+        );
+        // A version 4, RFC 4122 GUID: xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx.
+        assert_eq!((release >> 76) & 0xf, 4);
+        assert_eq!((release >> 62) & 0x3, 0b10);
     }
 
     #[test]
