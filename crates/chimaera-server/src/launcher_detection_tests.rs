@@ -506,6 +506,50 @@ async fn daemon_retries_failed_discovery_and_never_caches_an_alternative_from_it
     assert_eq!(recovered.path.unwrap(), brew);
 }
 
+/// A refresh that resolves the same unchanged executable keeps the version
+/// it read instead of starting the agent again; a changed one is asked.
+#[tokio::test]
+async fn a_refresh_of_an_unchanged_executable_keeps_its_version() {
+    let f = Fixture::new();
+    let state = f.state();
+    let kind = AgentKind::Codex;
+    let runs = f.0.join("runs");
+    let script = |version: &str| format!("echo run >> '{}'\necho {version}", runs.display());
+    let bin = f.executable("bin/codex", &script("codex-cli 0.162.1"));
+    let detect = |bin: PathBuf| {
+        detect_with_resolver(&state, kind, true, true, |_, _| async move { Ok(bin) })
+    };
+    let first = detect(bin.clone()).await;
+    let again = detect(bin.clone()).await;
+    let count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    // A loaded host can run the fixture past the probe's 2 s budget; a
+    // version it never read is asked again.
+    if first.version.is_some() {
+        assert_eq!(again.version, first.version);
+        assert_eq!(count(), 1, "the unchanged executable was run again");
+    }
+    // An update in place is a new mtime: asked again.
+    std::fs::write(
+        &bin,
+        format!("#!/bin/sh\n{}\n", script("codex-cli 0.163.0")),
+    )
+    .unwrap();
+    let stamp = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(&bin)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let before = count();
+    let updated = detect(bin.clone()).await;
+    assert_eq!(updated.mtime, Some(stamp));
+    assert!(
+        count() > before,
+        "an updated executable is asked its version"
+    );
+}
+
 #[test]
 fn a_catalog_refresh_is_due_once_per_window() {
     let now = Instant::now();

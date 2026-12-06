@@ -193,6 +193,7 @@ impl JsonlChild {
             sink: JsonlSink { stdin },
             stream: JsonlStream {
                 lines: CappedLines::new(stdout, MAX_STDOUT_LINE_BYTES),
+                frames: 0,
             },
             guard: ChildGuard {
                 child,
@@ -261,9 +262,16 @@ impl JsonlSink {
 /// [`ChildGuard`] half, so the split read loop carries only stdout framing.
 pub struct JsonlStream {
     lines: CappedLines<ChildStdout>,
+    frames: u64,
 }
 
 impl JsonlStream {
+    /// How many JSON frames the agent has written so far: whether a startup
+    /// that ran out of time had heard from the agent at all.
+    pub fn frames_read(&self) -> u64 {
+        self.frames
+    }
+
     /// Next JSON frame, no deadline — an idle agent is silent for as long as
     /// the user thinks. `Ok(None)` = EOF.
     pub async fn next(&mut self) -> Result<Option<Value>> {
@@ -276,7 +284,10 @@ impl JsonlStream {
                 continue;
             }
             match serde_json::from_str::<Value>(&line) {
-                Ok(value) => return Ok(Some(value)),
+                Ok(value) => {
+                    self.frames += 1;
+                    return Ok(Some(value));
+                }
                 Err(err) => {
                     tracing::warn!(%err, line = %truncate(&line, 200), "skipping non-JSON agent output line");
                 }
