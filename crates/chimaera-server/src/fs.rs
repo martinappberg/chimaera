@@ -4314,14 +4314,18 @@ fn resolve_direct(
     bases: &[PathBuf],
     strict: bool,
 ) -> Option<(PathBuf, &'static str)> {
+    let touch = |path: &Path| {
+        if ladder_may_touch(path, bases) {
+            resolve_entry(path)
+        } else {
+            None
+        }
+    };
     let expanded = expand_tilde(candidate).ok()?;
     if expanded.is_absolute() {
-        return resolve_entry(&expanded);
+        return touch(&expanded);
     }
-    if let Some(hit) = bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(&expanded)))
-    {
+    if let Some(hit) = bases.iter().find_map(|base| touch(&base.join(&expanded))) {
         return Some(hit);
     }
     if strict {
@@ -4331,9 +4335,74 @@ fn resolve_direct(
         .strip_prefix("a/")
         .or_else(|| candidate.strip_prefix("b/"))
         .filter(|rest| !rest.is_empty())?;
-    bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(rest)))
+    bases.iter().find_map(|base| touch(&base.join(rest)))
+}
+
+/// UNC servers a link may name without the request standing on them: this
+/// machine (loopback SMB) and WSL's file server (not SMB at all).
+#[cfg(windows)]
+const LOCAL_UNC_SERVERS: [&str; 4] = ["localhost", "127.0.0.1", "wsl$", "wsl.localhost"];
+
+/// A Windows path's root, as far as [`ladder_may_touch`] cares.
+#[cfg(windows)]
+#[derive(PartialEq)]
+enum WindowsRoot {
+    /// A drive (`C:\`, `\\?\C:\`), or no prefix at all (relative, `\x`).
+    Local,
+    /// A UNC share's server, lower-cased (`\\srv\share`, `\\?\UNC\srv\share`).
+    Unc(String),
+    /// A device namespace (`\\.\pipe\x`) or another verbatim path
+    /// (`\\?\GLOBALROOT\…`, `\\?\Volume{…}\`).
+    Device,
+}
+
+#[cfg(windows)]
+fn windows_root(path: &Path) -> WindowsRoot {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => WindowsRoot::Local,
+            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+                let server = server.to_string_lossy().to_ascii_lowercase();
+                // `//./x` and `//?/x` written with forward slashes parse as
+                // UNC, yet Windows reads them as device paths.
+                if server == "." || server == "?" {
+                    WindowsRoot::Device
+                } else {
+                    WindowsRoot::Unc(server)
+                }
+            }
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => WindowsRoot::Device,
+        },
+        _ => WindowsRoot::Local,
+    }
+}
+
+/// Whether the link ladder may stat `path`. Its candidates come from text a
+/// terminal or an agent printed, and on Windows a stat is not always a local
+/// look: a UNC path makes Windows connect and sign in (SMB, NTLM) to the
+/// server the text names, and a device path opens a pipe or a device. So
+/// only a drive path, or a UNC path on this machine, WSL, or a server one of
+/// the request's bases stands on (the folders the session and workspace are
+/// in). Everything elsewhere.
+#[cfg(windows)]
+fn ladder_may_touch(path: &Path, bases: &[PathBuf]) -> bool {
+    match windows_root(path) {
+        WindowsRoot::Local => true,
+        WindowsRoot::Device => false,
+        WindowsRoot::Unc(server) => {
+            LOCAL_UNC_SERVERS.contains(&server.as_str())
+                || std::env::var("COMPUTERNAME").is_ok_and(|me| me.eq_ignore_ascii_case(&server))
+                || bases
+                    .iter()
+                    .any(|base| windows_root(base) == WindowsRoot::Unc(server.clone()))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ladder_may_touch(_path: &Path, _bases: &[PathBuf]) -> bool {
+    true
 }
 
 /// What the workspace index says about one candidate.
@@ -5145,6 +5214,52 @@ impl TicketStore {
         if let Some(t) = self.tickets.get_mut(ticket) {
             t.expires = Instant::now() - Duration::from_secs(1);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ladder_touch_tests {
+    use super::*;
+
+    fn may(path: &str, bases: &[&str]) -> bool {
+        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
+        ladder_may_touch(Path::new(path), &bases)
+    }
+
+    #[test]
+    fn drives_and_relative_paths_are_local() {
+        assert!(may("C:/Users/me/x.rs", &[]));
+        assert!(may(r"C:\Users\me\x.rs", &[]));
+        assert!(may(r"\\?\C:\Users\me\x.rs", &[]));
+        assert!(may("src/x.rs", &[]));
+    }
+
+    #[test]
+    fn device_paths_are_never_touched() {
+        for path in [
+            r"\\.\pipe\chimaera",
+            "//./pipe/chimaera",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\x",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\x",
+            "//?/C:/x",
+        ] {
+            assert!(!may(path, &["C:/w"]), "{path}");
+        }
+        // Not even when a base is one.
+        assert!(!may(r"\\.\pipe\x\y", &[r"\\.\pipe\x"]));
+    }
+
+    #[test]
+    fn a_share_is_touched_only_on_a_server_the_request_stands_on() {
+        assert!(!may("//evil.example/share/x.txt", &["C:/w"]));
+        assert!(!may(r"\\?\UNC\evil.example\share\x.txt", &["C:/w"]));
+        assert!(may("//FS/proj/x.txt", &["C:/w", "//fs/share/w"]));
+        assert!(may(r"\\fs\other\x.txt", &["//fs/share/w"]));
+        assert!(!may("//fs2/share/x.txt", &["//fs/share/w"]));
+        assert!(may("//localhost/C$/x.txt", &[]));
+        assert!(may(r"\\wsl.localhost\Ubuntu\home\me", &[]));
+        assert!(may(r"\\wsl$\Ubuntu\home\me", &[]));
     }
 }
 
