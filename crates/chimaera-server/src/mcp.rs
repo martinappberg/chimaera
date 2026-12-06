@@ -903,8 +903,9 @@ fn base_tool_defs() -> Vec<Value> {
         json!({
             "name": "list_terminals",
             "description": "List the terminal sessions linked to this agent: name, id, \
-                            working directory, shell state (ready/running), and the most \
-                            recent command. Linked terminals are the only ones reachable.",
+                            shell state (ready/running), the program in front (its shell, \
+                            or ssh), working directory, and the most recent command. \
+                            Linked terminals are the only ones reachable.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         }),
         json!({
@@ -917,7 +918,8 @@ fn base_tool_defs() -> Vec<Value> {
                             shell and shares it with you: read it first when you haven't \
                             yet (read_terminal), run one thing at a time, keep commands \
                             short-running, and start long jobs with the shell's own \
-                            facilities (sbatch, nohup ... &) or a larger timeout_ms.",
+                            facilities (sbatch, nohup ... &, Start-Process) or a larger \
+                            timeout_ms.",
             "inputSchema": {
                 "type": "object",
                 "required": ["terminal", "command"],
@@ -928,7 +930,9 @@ fn base_tool_defs() -> Vec<Value> {
                     },
                     "command": {
                         "type": "string",
-                        "description": "Single-line shell command (join steps with ';' or '&&')",
+                        "description": "Single-line command in the terminal's own shell, \
+                                        as list_terminals names it (join steps with ';', \
+                                        or '&' in cmd; Windows PowerShell 5 has no '&&')",
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -3535,9 +3539,20 @@ fn list_terminals_blocking(state: &AppState, scope: &[String]) -> String {
             .get(id)
             .map(|s| format!(" · agent exec {}", json!(s).as_str().unwrap_or("?")))
             .unwrap_or_default();
+        // The program in front tells the agent which syntax its command
+        // needs: the shell itself while idle (powershell, cmd, zsh), or what
+        // forwards the keystrokes (ssh).
+        let program = crate::naming::foreground_pid(state, id)
+            .and_then(crate::naming::comm_name)
+            .map(|comm| format!(" · in {comm}"))
+            .unwrap_or_default();
+        let cwd = crate::lock(&state.current_cwds)
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| info.cwd.clone());
         out.push_str(&format!(
-            "'{name}' [{id}] — {phase}{stage} · cwd {}\n",
-            chimaera_core::paths::wire_path(&info.cwd)
+            "'{name}' [{id}] — {phase}{stage}{program} · cwd {}\n",
+            chimaera_core::paths::wire_path(&cwd)
         ));
         if let Some(last) = marks.and_then(|m| m.journal(1).pop()) {
             let cmd = last.command.as_deref().unwrap_or("(unknown command)");
