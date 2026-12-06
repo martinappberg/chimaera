@@ -118,7 +118,8 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
 - **Symlinks.** A symlinked file/dir renders with an italic name and a small alias-arrow badge,
   its `→ target` on hover; navigation still resolves the target (a symlinked dir opens it). A
   **broken (dangling) symlink** is now visible — err-tinted, refuses to open — so it can be
-  renamed or deleted (both act on the link itself, never its target).
+  renamed or deleted (both act on the link itself, never its target; on Windows a junction or
+  directory symlink is removed as the empty directory it is to Windows, `fs.rs` `is_directory_link`).
 - **Where it lives.** UI: `shared/contextMenu.svelte.ts` + `ContextMenuHost.svelte` (the one
   right-click menu), `shared/ConfirmDialog.svelte`, `shared/fsNames.ts` (name validation +
   stem preselect), `workspace/fsEvents.ts` (the mutation bus), `workspace/fileClipboard.svelte.ts`
