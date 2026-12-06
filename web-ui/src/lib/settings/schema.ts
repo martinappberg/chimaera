@@ -460,10 +460,13 @@ const DEFS = {
     scope: "daemon",
   },
   "notifications.dockBadge": {
-    title: "Dock Badge",
+    // Windows has a taskbar, not a Dock: the badge is the taskbar button's
+    // overlay icon there, and the bounce a flash.
+    title: isWindows ? "Taskbar Badge" : "Dock Badge",
     category: "Notifications",
-    description:
-      "Show how many agents are waiting on you on the app icon, and bounce it once when one gets blocked while Chimaera is in the background (native app).",
+    description: isWindows
+      ? "Show how many agents are waiting on you on Chimaera's taskbar buttons, and flash the taskbar once when one gets blocked while Chimaera is in the background (native app)."
+      : "Show how many agents are waiting on you on the app icon, and bounce it once when one gets blocked while Chimaera is in the background (native app).",
     type: "boolean",
     default: true,
     scope: "daemon",

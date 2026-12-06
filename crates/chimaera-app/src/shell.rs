@@ -866,6 +866,14 @@ fn most_recent_window<'a>(
         .max_by(|a, b| a.label().cmp(b.label()))
 }
 
+/// The window to flash for attention (Windows' taskbar, where macOS bounces
+/// its Dock icon): the most recently focused one that has a taskbar button.
+#[cfg(windows)]
+pub(crate) fn attention_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let windows: Vec<_> = app.webview_windows().into_values().collect();
+    most_recent_window(app, &windows, |w| w.is_visible().unwrap_or(false)).cloned()
+}
+
 /// Re-home the singleton navigation window onto the local daemon or one live
 /// remote tunnel, optionally scoped to a workspace. Launcher/detail navigation
 /// keeps the local Home record; entering a workspace promotes and persists the
