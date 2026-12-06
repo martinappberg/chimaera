@@ -369,12 +369,13 @@ fn spawn_detached() -> anyhow::Result<()> {
 }
 
 /// The daemon's command line and environment. The app exports its askpass
-/// wiring for its OWN ssh children; the daemon (and every terminal and agent
+/// wiring for its OWN ssh children (unix; on Windows only those children get
+/// it, and this strips one inherited from an older app); the daemon (and every terminal and agent
 /// it starts) must not inherit it, or their ssh would prompt through the
 /// app's modal and any agent could raise a native prompt for a real host.
 /// The user's own askpass settings from before the app's (`user`) go back.
 fn daemon_command(exe: &std::path::Path, user: &[(String, String)]) -> std::process::Command {
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = chimaera_core::proc::command(exe);
     cmd.arg("--daemon").stdin(std::process::Stdio::null());
     #[cfg(unix)]
     cmd.process_group(0);

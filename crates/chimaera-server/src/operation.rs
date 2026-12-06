@@ -119,6 +119,11 @@ impl<P: Progress> Operation<P> {
     pub(crate) fn set_message(&self, message: &str) {
         self.update(|p| p.set_message(message));
     }
+    /// The cancel flag, for work that is not a process (`agent_setup` runs
+    /// an install in the daemon): `true` once a cancel has been asked for.
+    pub(crate) fn cancelled(&self) -> watch::Receiver<bool> {
+        self.cancel.subscribe()
+    }
     /// A line for the process's stdin. `Err` while the previous one is still
     /// being written.
     pub(crate) fn send_line(&self, line: String) -> Result<(), ()> {
@@ -668,6 +673,8 @@ pub(crate) enum OutputEnd {
     /// Once the pipes close: the output IS the result (an installer script),
     /// and the leader stays unreaped while descendants hold them, so a
     /// cancel cannot signal a recycled group id.
+    // Unused since managed installs moved into the daemon (`runtimes::install`).
+    #[allow(dead_code)]
     Drained,
     /// As soon as the leader exits, the pipes given this long to land what
     /// they still hold: the verdict comes from elsewhere (a status command),
@@ -696,7 +703,7 @@ pub(crate) fn command(
     env: Vec<(String, String)>,
     remove: Vec<String>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..]).current_dir(cwd).envs(env);
     for name in remove {
         cmd.env_remove(name);

@@ -9,7 +9,7 @@ it talks to is a separate, longer-lived process (see
 
 **Where it lives:** `crates/chimaera-app/src/` — its own **standalone cargo workspace** (Tauri is
 kept out of the daemon workspace so musl/HPC builds stay lean). `main.rs` (three-role argv
-dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved}.rs`, `daemon.rs`, `windows.rs`,
+dispatch), `shell.rs` + `shell/{commands,connect,restore,unsaved,title_bar}.rs`, `daemon.rs`, `windows.rs`,
 `update.rs`, `askpass.rs`, `appearance.rs`, `menu.rs`. UI bridge `web-ui/src/lib/net/native.ts`; toast
 `web-ui/src/lib/workspace/{UpdateToast.svelte,update.svelte.ts}`. Rules:
 [rules/native-app.md](../../.claude/rules/native-app.md); map:
@@ -100,7 +100,8 @@ app-build` (never the root `cargo`).
   WebView2. A view is a controller the shell makes from the window's own WebView2 environment
   (one browser process and profile, a renderer of its own per view), inside a clip-box child
   window laid over the pane; it follows the pane's rect at the window's scale and zoom, window
-  moves and DPI changes. WebView2 has no content worlds, so the pane bridge runs in a DevTools
+  moves and DPI changes. With the title bar it stays out of the 34 px row and under the caption
+  buttons' window (see "Windows title bar"). WebView2 has no content worlds, so the pane bridge runs in a DevTools
   isolated world (`Page.addScriptToEvaluateOnNewDocument` with a `worldName`) and posts through
   a binding that exists only in that world (`Runtime.addBinding` with `executionContextName`):
   the page's scripts can reach neither, so a page cannot forge a chord, a link click, a
@@ -285,7 +286,9 @@ app-build` (never the root `cargo`).
   then — in the new process's startup — replace the local daemon. On macOS/Linux the daemon
   binary *is* the app binary, so it must go second. Windows is the same, with one extra step: a
   running exe can't be overwritten, so the app stops the daemon in-band (`POST /api/v1/stop`)
-  before installing, then restarts it.
+  before installing, then restarts it. The Windows updater exits the process right after starting
+  the installer, past the app's normal exit, so its pre-exit hook runs the quit teardown
+  (`shell::quit_teardown`: attached jobs, tunnels, relay connections, the window set), as a quit does.
 - **Where it lives.** `update.rs` (`begin_update`/`consume_intent`/`spawn_update_watch`, `check`/`status`,
   `CHECK_INTERVAL 6h`, `INTENT_MAX_AGE 10m`), `commands.rs` (`check_app_update`, `app_update_status`),
   `daemon.rs::update_local_daemon`, `menu.rs` ("Check for Updates…").
@@ -303,7 +306,12 @@ app-build` (never the root `cargo`).
   checks the app's certificate/team, stapled ticket, Gatekeeper acceptance, and live plugin
   execution. It then separately notarizes and staples the DMG, verifies its signature,
   and requires Gatekeeper acceptance before publication. PR bundles keep their ad hoc signature. See
-  [signing setup](../agent-guides/releases.md#macos-signing-and-notarization).
+  [signing setup](../agent-guides/releases.md#macos-signing-and-notarization). A signed Windows
+  release Authenticode-signs the app, uninstaller and installer during `tauri build`, so the
+  updater signature covers the signed installer, and checks both before publishing. Only the
+  `app-windows` release job, bound to the `windows-signing` GitHub environment, can mint the OIDC
+  token Azure accepts
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)).
 - **Every check's outcome is kept** (`update::status`: this version, `checked_at`, `available`, the
   failure's `error`, `dev`): `app_update_status(refresh)` answers from it instantly, so a window opened
   after the 6-hourly `app-update` broadcast still learns of the update, and `refresh` is the explicit
@@ -346,12 +354,40 @@ app-build` (never the root `cargo`).
   so sessions outlive the window. The WSL2 engine (`wsl.rs`, the setup wizard, the `wsl_*` commands,
   `WslTransport`, the `wsl-smoke` workflow) is deleted; the July design record
   [windows-wsl-plan.md](../design/windows-wsl-plan.md) is superseded (issue #282).
+- **Updating from the WSL2 beta** (`wsl_beta.rs`, `workspace/WslBetaNotice.svelte`). The beta
+  (v0.80.1 and earlier) shares the bundle id and updater key, so its users land on the native
+  build through the in-app updater. The beta's daemon, its state (`~/.chimaera`) and its agents'
+  sign-ins live inside the distro, out of the native daemon's reach. What the beta left on the
+  Windows side is `wsl.json` in the data dir (`%USERPROFILE%\.chimaera`: the distro and the
+  pinned user); the app reads it and `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`
+  (is that distro still registered?) once per launch, without ever starting `wsl.exe`. While
+  that record exists and the notice wasn't dismissed, local Home shows "Chimaera now runs
+  natively on Windows": WSL is no longer needed; the WSL version's workspaces, chat history and
+  agent sign-ins stayed in the distro and aren't carried over; agents run from their Windows
+  installs (a link to Settings → Agents, where each one is installed and signed in); folders
+  open again with Open folder (`/mnt/c/…` is `C:\…`); with saved remote machines, that they are still listed (the hosts list was always Windows-side) but that SSH
+  now reads the Windows `.ssh` folder, so keys and config kept only in WSL need copying; and,
+  when the distro is still registered, **Stop it** for the old daemon and how to remove the
+  distro yourself (`wsl --unregister <distro>`, which deletes everything in it; Chimaera never
+  unregisters or deletes it). **Stop it** asks first (danger confirm; the chats and terminals
+  still running in the WSL version end), then runs the WSL package's own `wsl.exe` (its
+  `InstallLocation` under `HKLM\…\Lxss\Msi`, never the System32 launcher): `--list --running`,
+  which boots nothing, and only if the distro runs, a script in it that sends TERM to the pid
+  in its manifest (only while that pid is a `chimaera`) and waits up to 15 s, never KILL. Each
+  call has a hard deadline (10 s, 25 s); without WSL, or with the distro gone, it says so at once.
+  **Got it** writes `wsl-beta.json` beside the record (the record itself is left as is), and
+  the notice never shows again. Nothing is copied out of the distro: reading it needs the VM
+  running, its workspace records mostly name Linux paths, and its agent sessions can't be
+  resumed by a Windows agent.
 - **Stop.** There is no SIGTERM. `POST /api/v1/stop` (bearer-authed) is the graceful path that
   SIGTERM takes on Unix: ledger final flush plus a restart `Handoff`, so sessions come back on the
   next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
   (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
-  on the clipboard as `CF_HDROP`.
+  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
+  network-share paths (`//server/share/…`, a workspace on a share); a device or verbatim path
+  (`\\.\…`, `\\?\…`) is refused before any lookup. The lookup runs off the async runtime, since a
+  share or a dead mapped drive can take the SMB timeout to answer.
 - **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
   installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
   process takes it explicitly at launch, so its windows group with a pinned shortcut however
@@ -361,12 +397,68 @@ app-build` (never the root `cargo`).
   per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
   switch with the installed app
   ([notifications](notifications.md#native-notifications-the-app)).
+- **Installer and icon.** The Windows build is a one-click NSIS installer
+  (`tauri.windows.conf.json`): a double-click shows one small window (the mark, "chimaera", a
+  status line and a thin progress bar), installs per user (no admin prompt), opens the app and
+  closes once the app's window is up. There are no pages and no Next or Finish. The window follows
+  the Windows app theme (light or dark) and scales with the display. Over an existing install it
+  installs in place, whatever the version (no "Already installed" page); the desktop shortcut is
+  made on a first install only, so a deleted one stays deleted. If chimaera is running, it asks
+  before closing it and its daemon (which runs from the same exe), and if the install stops, the
+  status line says why and the title bar's close box works again. `/D=<dir>` still picks the
+  folder and `/NS` skips shortcuts.
+  - **How.** `crates/chimaera-app/installer/installer.nsi` forks Tauri's template
+    (`bundle.windows.nsis.template`; tauri-bundler 2.10.3 from `@tauri-apps/cli` 2.12.3), with
+    every change marked `chimaera:`. A run with neither `/P` nor `/S` sets Tauri's own
+    `$PassiveMode`, the path the updater already takes, so the pages skip themselves and the
+    install, update-in-place and shortcut logic stay upstream's. On top, it remembers the run was a
+    double-click, asks before closing a running app, and opens the app at the end, waiting (at
+    most 10 s) for a visible `Tauri Window` owned by the installed exe.
+    `installer/window.nsh` (wired in as the hooks include) restyles MUI2's window at run time: it
+    hides the wizard frame, shrinks the client and lays out each page in DPI-scaled pixels, with
+    Segoe UI Variable where Windows has it. `installer/English.nsh` (`customLanguageFiles`)
+    holds every string, Tauri's included (UTF-8 with no BOM of its own: the bundler adds one).
+  - **Updates** run the same installer with `/P /UPDATE /R` (passive) or `/S`
+    (`tauri-plugin-updater`): the same compact window says "Updating…" and `/R` relaunches the
+    app; under `/S` nothing shows. A run the updater starts closes a running app without asking,
+    as upstream.
+  - **Uninstall** (Apps & features) asks one question in the same window, "Remove chimaera from
+    this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
+    WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
+    "Removing…", says it is done, and closes. `/P` skips the question.
+  - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
+    uninstall touches the folder, the installer finds chimaera running from it: any process Restart
+    Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
+    `~/.chimaera-dev/data/manifest.json`, `$CHIMAERA_HOME/data/manifest.json`) whose process image
+    is in the install folder. That second check catches a daemon whose exe file was replaced under
+    it, which Restart Manager misses. A double-click or an interactive uninstall asks first. Then
+    the daemon gets the stop the app's updater sends (`POST /api/v1/stop`, so its sessions carry
+    over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
+    is never on a command line or in output. A daemon still alive 10 s later is terminated, and
+    upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts.
+  - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
+    `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
+    updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
+    built into the installed CLI; diff it against the fork's base,
+    Tauri's own template (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi in tag `tauri-bundler-v2.10.3` of
+    `tauri-apps/tauri`), carry the changes over, then bump the versions in the fork's header.
+    `bundle.copyright` fills the exe's copyright field.
+  - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, and the
+    installer's and uninstaller's window) is not the macOS tile, which read as a small grey glyph in
+    a white box there: the mark fills the frame, its hexagon filled in charcoal under the
+    dark-theme silver ramp, so it holds on a light and a dark taskbar. 16 to 32 px are solved so
+    the strokes land on whole pixels, with a smaller "C" and, below 32, flat silver.
+    `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
+    regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
+    writes PNGs for review.
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so each host gets one ssh
   connection running `chimaera relay` instead
   ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)): commands,
   copies, tunnels and the cluster page's login-node terminal ride it, and a password/2FA host
   asks once per app run. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
-  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell. Host
+  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
+  variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC").
@@ -386,6 +478,13 @@ app-build` (never the root `cargo`).
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,
   untouched for an hour. It runs before restore, so a restored session writes any it lacks.
+- **Agent installs.** Chimaera installs and updates its own copy of each agent as on macOS and
+  Linux (Settings → Agents, or the launcher): the vendor's Windows build, checksum-verified where
+  the vendor publishes one, under `%USERPROFILE%\.chimaera\agents`. The active package is named by
+  a small pointer file (`agents\bin\<agent>`) instead of a symlink; an update lands in a new
+  folder and never replaces a running session's files, and the old folder goes once no program runs from it
+  and nothing has a file in it open. Agent-plugin installs from Extensions run in the background with the agent's own commands.
+  Details: [agents](agents.md#managed-runtimes--install--update--theming-shims).
 - **Sign-ins that need a terminal.** Antigravity's pasted-code sign-in and Claude's MCP connector
   sign-in run their CLI on a ConPTY (`chimaera_pty::PtyProcess`, through `operation::console`)
   where Unix hands it a pty: the same bounded job, input relay and capped output, a kill-on-close
@@ -395,13 +494,17 @@ app-build` (never the root `cargo`).
   closes. A console echoes a typed code (Unix turns echo off), so the operation takes the exact
   typed line out of the output it keeps; and since a console's output ends only once it closes, a
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
-- **Not on Windows yet.** Chimaera-managed agent runtime installs (the action shows the vendor's
-  PowerShell command), agent-plugin installs from Extensions, `module load` in an environment
+- **Not on Windows yet.** `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:
   [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
   plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
-  engine there), and code signing. The site's Windows download stays labeled beta until a real-hardware pass.
+  engine there), and code signing: it is wired through Azure Artifact Signing, and its repository
+  variables and the `windows-signing` environment are set, but no signed release has shipped yet, so
+  installs are unsigned and SmartScreen warns until one does
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The site's
+  Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
+  `wsl_beta.rs` (the WSL2 beta landing),
   `notify/toast_identity.rs` (the AppUserModelID),
   `chimaera_core::proc` and `paths`, `chimaera_remote` (ssh options), CI `windows` job
   (clippy, tests, native daemon smoke).
@@ -417,7 +520,8 @@ app-build` (never the root `cargo`).
   Report an Issue… · Release Notes, opened in the default browser by `open`; +Check for Updates… and
   About on Windows/Linux; on macOS registered as the app's Help menu, so AppKit adds its search
   field). Report an Issue… opens the `bug_report.yml` issue form with only the app's version and the
-  OS name filled in (`menu.rs` `help_url`). Items the page
+  OS name filled in (`menu.rs` `help_url`). Windows has no native menu bar: the same menu, Help's
+  pages included, opens from the title bar's mark ([below](#windows-title-bar)). Items the page
   owns — `close-view`/`new-terminal`/`new-agent`/`settings` — are `emit_to`'d as a `menu` event to the
   focused window (`onMenu` in `App.svelte`, via `native.ts`); New Window is handled shell-side, and
   Reload Window evaluates a fixed script in the focused window instead (see below).
@@ -432,9 +536,10 @@ app-build` (never the root `cargo`).
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
   (Home's Settings page) and disabled for a login-node terminal window
-  (`shell::focused_daemon_open`). "Focused" is `shell::window_has_focus`: on Windows the foreground
+  (`shell::daemon_window_open`: the native menu asks it for the focused window, the Windows title
+  bar's menu for its own). "Focused" is `shell::window_has_focus`: on Windows the foreground
   window, because tauri's `is_focused` reads the top-level window's keyboard focus, which WebView2's
-  child window holds once the page loads (that kept Settings… greyed on Home).
+  child window holds once the page loads.
 - **System tray / menu-bar status item** (`tray.rs`, `tray-icon` feature): a persistent icon whose
   menu lists the **open workspace windows** (click one to raise it) — each with its count of agents
   awaiting approval ("crc_finish — 2 awaiting approval"; the tooltip totals them) — then New Window
@@ -444,6 +549,112 @@ app-build` (never the root `cargo`).
   The menu is rebuilt via `tray::rebuild` on the events that change it (a window opens/closes/renames,
   an approval count moves).
   Enabling the feature pulls **libayatana-appindicator** into the Linux bundle (a packaging dependency).
+
+## Windows title bar
+
+- **What & when.** On Windows every window (Home, a workspace, a detached pane, a cluster workspace,
+  a login-node terminal) draws one 34px title row of its own instead of the native caption and the
+  Win32 menu row, the way VS Code and Windows Terminal do: the chimaera mark (the app menu) at the
+  left, the window's own first row (the rail's workspace header and the top panes' tab strips, the
+  focus-mode strip, or Home's blank band) as the caption, and minimize, maximize/restore and close at
+  the right. macOS keeps its overlay traffic lights, Linux its native frame, and a browser tab is
+  unchanged.
+- **How it's used.** Drag any free part of the row to move the window; double-click it to maximize;
+  right-click it or press Alt+Space for the system menu; drag the edges to resize; Win+arrows, Win+Z
+  and dragging to a screen edge snap as anywhere else. Hover the maximize button for the snap-layouts
+  flyout. Click the mark, press **Alt** alone or **F10** for the app menu: File, Edit, View, Window
+  and Help as cascading sections with the native menu's items, labels, enabled states and shortcut
+  hints; arrows, Home/End, Enter/Space, Escape and first-letter type-ahead move through it. F10
+  and Alt alone stay with a focused terminal (htop, mc, a shell's Meta). Alt counts as alone only
+  when no other key goes down or up between its press and release and no modifier is held with
+  it, so Left Alt+Shift (the input-language switch), Alt+Tab and a click never open the menu.
+- **Where it lives.** `shell/title_bar.rs` (the undecorated, shadowed window and the caption-button
+  window; `show_about`, `edit_command`), `shell/restore.rs` (three calls into it per window:
+  the style, the caption window, each page load), `menu.rs` (`run`, `run_for_window`), the
+  `menu_state` / `menu_action` / `title_bar_shown` commands (`shell/commands.rs`; the first two
+  are an error off Windows, where the native menu bar runs these items); `web-ui/src/lib/layout/{windowChrome.ts,appMenu.ts,AppMenu.svelte,WindowTitleBar.svelte}`,
+  the row's rules in `App.svelte`, `layout/PaneTabs.svelte` (a top pane's bar becomes row-high)
+  and `app.css` (`html.windows-title-bar`, `[data-title-drag]`).
+- **Key behaviors.**
+  - *The frame.* The window is undecorated with a shadow (tao keeps the resize border and the
+    rounded corners and shadow through DWM; maximize fits the work area and leaves an auto-hidden
+    taskbar's edge free). The row's free space is a real caption: CSS `-webkit-app-region: drag`,
+    which WebView2 turns into `HTCAPTION`, so drag, snap, double-click and the system menu are the
+    OS's own. Anything that acts (tabs, buttons, fields) is `no-drag`; the gaps between controls stay
+    caption. Every pane's tab bar in the row and the rail's header keep at least 40 px of caption
+    (`--title-drag-min`, a `.title-gap` after the tabs and before the sidebar toggle): the tab strip
+    scrolls and a long workspace name ellipsizes first. WebView2 takes each element's region from its
+    box unclipped by a scroller, and the property inherits, so a tab scrolled out of view, or the
+    strip's edge fade, once reached over a neighbouring pane or the rail's header; the tab scroller
+    is one `no-drag` box and nothing inside it names a region (`PaneTabs.svelte`). The taskbar keeps
+    the window's title and icon.
+  - *Snap layouts.* Windows shows the flyout only for a window answering `HTMAXBUTTON` from
+    `WM_NCHITTEST`, which a page can't. So the shell lays a transparent, layered child window over the
+    three buttons (as Windows Terminal does): it answers `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` (and
+    `HTTOP` along the top edge while restored), runs the click as `SC_MINIMIZE`/`SC_MAXIMIZE`/
+    `SC_RESTORE`/`SC_CLOSE`, and tells the page which button the pointer is over or holds
+    (`caption-buttons`) so the page draws the hover. A layered child window needs the app manifest's
+    Windows 8+ `supportedOS` (`windows-app-manifest.xml`). It is made on the event loop's thread
+    whichever thread opened the window (a subclass of the window keeps it in the corner through
+    every resize and maximize, and only works from the thread that owns the window); if it can't be
+    made, or the window can't be subclassed, the page's own buttons still work, without the flyout.
+    A press feels native: it holds the mouse capture, lets go while the pointer is off its button
+    and holds again when it comes back, and acts only on a release over it. A double-click on the
+    top edge maximizes vertically, as on a native frame.
+  - *Only over a title bar.* The caption window exists only while the page says its title bar is
+    showing (`title_bar_shown`): the bar says so when it mounts and takes it back on teardown and
+    while an HTML fullscreen element (a slide show) fills the web view, and every main-frame
+    navigation hides it until the new page says so again. So a WebView2 error page, a page that
+    failed to boot, or a slide show never has invisible buttons over its corner. A page that says
+    nothing about a title bar within 5 s of loading (the daemon or the tunnel is down) gets the
+    native frame back, so the window can still be moved and closed; the page's bar takes it away
+    again. A slide show that hid the bar has said so, and keeps its frameless window.
+  - *Overlays over the row.* Menus, popovers, dialogs, scrims and toasts are `no-drag` under
+    `html.windows-title-bar` (one rule in `app.css` on the shared overlay classes and roles), so
+    a context menu opened over the row's free space takes its clicks instead of dragging the window.
+  - *Pane views.* A pane view (an HTML preview, the browser pane) is a window of its own above the
+    page, so the page's drag regions and `no-drag` never apply to it. The shell keeps it out of
+    the row: its clip box starts under the 34 px row while the bar shows, whatever rect the page
+    sends (the page lays views out below its tab bars anyway), and it is inserted just below the
+    caption window, so even a view reaching the corner leaves the buttons their clicks. An open
+    app menu or context menu over a view hides the view under a still of its page, as any overlay
+    does (`shared/paneView.ts`: the menus are `role="menu"` and fixed). An HTML element going
+    fullscreen inside a view fills the view's own rect (nothing handles its
+    `ContainsFullScreenElementChanged`), so the row and its buttons stay; the window's own page
+    going fullscreen makes the window fullscreen and hides the bar, and the views are laid out
+    again without the row.
+  - *Close* is `WM_CLOSE` either way, so the unsaved-edits prompt guards it like Alt+F4.
+  - *Menu items* run where the native menu's would: the page's own (New Terminal, New Agent, Close
+    View, Settings…) through `runMenuAction`, the rest through `menu_action` into `menu::run`, the
+    handler a native click runs. What reaches beyond the calling window is a local page's only:
+    Quit and New Window are refused to another host's page (a native click was the person's own; a
+    remote page could otherwise quit the app or open windows at will), as menu Paste is. Check for
+    Updates, Reload Window and the window's own buttons work from any page. One About box at a time. `menu_state` gives the caller's own window state: Settings…
+    (`daemon_window_open`), whether menu Paste may act (local windows only: it types Ctrl+V into
+    the focused field, and a remote page must not read the local clipboard that way), and whether
+    the window is maximized. Undo, Redo, Cut, Copy, Paste and Select All type their key into the
+    window only while it is the foreground window. About shows the version and build. Toggle Full
+    Screen stays disabled, as the native item is on Windows; Minimize has no hint (Ctrl+M does
+    nothing on Windows).
+  - *Layout.* A top-row pane's card meets the window's top edge without a top border, its tab bar
+    is row-high, and the one in the top-right corner leaves the buttons' room (at the window's
+    minimum width a narrow corner pane's right-hand controls give way from the start, keeping its
+    actions menu, rather than slide under the buttons; Home's narrow layout starts below the row); a tab drag starts on a
+    tab, not the bar's free space (that is the caption now), and the pane menu is on Pane actions
+    there. An open Mastermind panel holds the corner below the row instead. Focus mode and a
+    detached window promote the strip into the row, as on macOS.
+  - *The inactive look.* An unfocused window dims the glyphs and the mark, as Windows draws them.
+  - *Every window, however it opened.* The row is the page's and the frame is set in
+    `open_shell_window`, so Home at launch, a Home opened later (closing the last workspace),
+    every workspace, detached and cluster window, and the login-node terminal window get the same
+    bar and menu, whether a command, a reconnect or a notification click opened them on a worker
+    thread; there is no per-window native menu to install.
+  - *Colours.* The close button's red is `--title-close-hover` / `--title-close-press` (Windows 11
+    draws one red in light and dark); under `forced-colors: active` every button's hover and press
+    use the system's Highlight colours, a held one outlined.
+  - *First paint.* A new window's web view starts in its host's last theme background
+    (`appearance-bootstrap.json`, `AppearanceBootstrap::first_paint_rgb`), so it is never white for
+    the seconds before the page paints.
 
 ## Reload Window
 
@@ -564,3 +775,11 @@ _Captured 2026-07-11 (from the maintainer, confirming a draft read from the #44 
   on the site as an explicitly-labeled beta — OS-detected primary button included — rather than
   withhold it. Honesty via labeling, not hiding; don't re-hide the Windows download thinking you're
   honoring the gate.)
+
+### Why the Windows app draws its own single-row title bar — _Intent pending_
+
+Shipped 2026-12-05 after the maintainer asked whether the File / Edit / View row could look more
+modern on Windows and said to build the single-row version. Their reasons, and what about it is
+deliberate (the menu behind the mark, Alt and F10 staying with a terminal, the native-frame
+fallback), have not been captured yet: run **capture-feature-intent** with them before treating
+any of it as settled.

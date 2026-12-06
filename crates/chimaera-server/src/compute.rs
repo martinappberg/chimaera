@@ -1072,7 +1072,7 @@ pub(crate) async fn run_capped(bin: &str, args: &[String]) -> Option<String> {
 /// would otherwise hold it until the deadline) and is reported unsuccessful,
 /// so memory is bounded by the cap, not by what the tool prints in 5 s.
 pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -3820,6 +3820,18 @@ fn conversation_auto_compact(state: &AppState, native: &str) -> Option<bool> {
     state.chat.index().settings(native).auto_compact
 }
 
+/// An Antigravity chat's startup deadline, in place of the drivers' 60 s.
+/// agy (a 280 MB Go program) starts slowly while the computer's CPUs are
+/// saturated: on Windows its `initialize` answered after 29 s and 46 s and
+/// `session/new` after 46 s and past 75 s under parallel builds, against 2 s
+/// idle (PROTOCOL.md, ACP › Runtimes). Three minutes covers those with room
+/// and still ends a hung agent. A start slower than that (none answered
+/// within 300 s with twice as many busy threads as CPUs) fails with a reason
+/// that says the agent was still starting. agy reads `GOMAXPROCS`, and one
+/// thread starts it in 20 s even then, but an agent's tools would inherit
+/// the variable, so a chat never sets it.
+const AGY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 pub(crate) async fn spawn_chat_session(
     state: &Arc<AppState>,
     id: String,
@@ -3984,6 +3996,9 @@ pub(crate) async fn spawn_chat_session(
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
     let mut spec =
         chimaera_agent::driver::SpawnSpec::new(id.clone(), argv, recipe.workspace_root.clone());
+    if recipe.kind == AgentKind::Antigravity {
+        spec.handshake_timeout = AGY_HANDSHAKE_TIMEOUT;
+    }
     // A chat whose worktree is still being checked out starts its driver
     // now and its process once the folder exists.
     spec.start_gate = crate::lock(&state.worktree_setups)

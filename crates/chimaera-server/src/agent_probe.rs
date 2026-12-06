@@ -408,7 +408,7 @@ pub(crate) fn base_command(
     cwd: Option<&Path>,
     prelude: Option<&Path>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

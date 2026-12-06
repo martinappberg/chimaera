@@ -235,7 +235,8 @@ fn shell_word(s: &str) -> Option<String> {
 /// - `%` is literal to bash and PowerShell; `cmd.exe` is judged on the whole
 ///   line ([`cmd_would_expand`]).
 /// - A backtick (PowerShell's escape, even inside double quotes), a double
-///   quote and control characters can't be written.
+///   quote (`"`, or U+201C–U+201E, which PowerShell reads as one) and
+///   control characters can't be written.
 ///
 /// What can't be written is `None`: the caller leaves that settings entry
 /// out, logged.
@@ -247,7 +248,11 @@ fn shell_word(s: &str) -> Option<String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_word(s: &str) -> Option<String> {
     let s = plain_windows_path(s)?;
-    if s.is_empty() || s.chars().any(|c| matches!(c, '"' | '`') || c.is_control()) {
+    if s.is_empty()
+        || s.chars().any(|c| {
+            matches!(c, '"' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}') || c.is_control()
+        })
+    {
         return None;
     }
     let chars: Vec<char> = s.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
@@ -545,7 +550,7 @@ fn post_detached(call: &Call, body: &[u8]) {
     let Ok(exe) = std::env::current_exe().map(live_exe_path) else {
         return;
     };
-    let mut command = std::process::Command::new(exe);
+    let mut command = chimaera_core::proc::command(exe);
     command
         .arg(SUBCOMMAND)
         .arg(Mode::StatusLinePost.arg())
@@ -559,14 +564,7 @@ fn post_detached(call: &Call, body: &[u8]) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        keep_std_handles_from_children();
-        // A console of its own that never shows: the agent may run the
-        // status line with no console at all (a GUI-subsystem app, a hidden
-        // window), and a console child would then open a visible one.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
+    keep_std_handles_from_children();
     let Ok(mut child) = command.spawn() else {
         return;
     };
@@ -820,7 +818,7 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 /// never run through a guessed shell.
 fn user_line(cmd: &str, input: &Input, rest: &mut (impl Read + Send), out: &mut impl Write) -> i32 {
     #[cfg(unix)]
-    let spawned = std::process::Command::new("sh")
+    let spawned = chimaera_core::proc::command("sh")
         .arg("-c")
         .arg(cmd)
         .stdin(std::process::Stdio::piped())
@@ -1160,6 +1158,9 @@ mod tests {
             r"C:\a$ b\c.exe",
             r"C:\a`b\c.exe",
             r#"C:\a"b\c.exe"#,
+            "C:\\a\u{201C}b\\c.exe",
+            "C:\\a\u{201D}b\\c.exe",
+            "C:\\a\u{201E}b\\c.exe",
             "C:\\a\nb",
             r"\\.\pipe\chimaera",
             r"\\?\Volume{0b1c}\c.exe",

@@ -27,14 +27,24 @@
 //! dot-sourced script leaves that script only, so it ends the prelude there
 //! and what ran before it applies.
 //!
-//! `conda activate` works without `conda init`: when a conda is installed, a
-//! `conda` function stands ready that, on first use, evaluates `conda
-//! shell.powershell hook` (what `conda init` puts in a profile) and hands
-//! its arguments to the real command. Nothing runs unless the prelude calls
-//! `conda`; the prelude text itself is never read.
+//! **The user's profile runs first**, as a Unix prelude runs after the rc
+//! files: the PowerShell profiles a terminal of this shell loads
+//! (`$PROFILE`'s four, all users then current user), dot-sourced in that
+//! order before the prelude, so a `conda init` block, an `fnm env` line or a
+//! PATH tweak there is in place for the prelude and reaches every session —
+//! with no code for any one tool. The first dump is taken before the
+//! profiles, so what they set carries over like what the prelude sets. A
+//! profile's output is discarded with the prelude's; the shell is
+//! non-interactive with no stdin, so a prompt in a profile fails rather than
+//! waits. A profile that throws stops there (what it set so far stays, as in
+//! a terminal, where PowerShell prints the error and goes on), its path is
+//! logged without the error's text, and the prelude still runs. While the
+//! profiles run, `CHIMAERA_PROFILE_CAPTURE` is set, so a profile can skip
+//! what makes no sense outside a terminal.
 //!
 //! A capture is reused while its inputs stand (the shell, the folder, the
-//! prelude's text), up to [`KEEP`]; a failed one for [`FAILED_RETRY`], one
+//! prelude's text, the profiles' size and modification time, the daemon's
+//! own environment), up to [`KEEP`]; a failed one for [`FAILED_RETRY`], one
 //! that ran out of time for [`TIMEOUT_RETRY`], so a hung prelude costs its
 //! budget once, not per spawn. Each key has at most one run under way, on a
 //! task of its own that every spawn asking meanwhile shares; runs for other
@@ -48,7 +58,7 @@
 //! failure names a reason and an exit code, never output.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -57,7 +67,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use sha2::Digest;
 
-/// The whole run: PowerShell's startup, the prelude, the dump. Windows
+/// The whole run: PowerShell's startup, the profiles, the prelude, the dump. Windows
 /// PowerShell alone took 9 s to start on a loaded 8-core host (measured), and
 /// a mistyped command costs a module search on top; the login-shell capture
 /// gets the same (`shell_env`).
@@ -196,7 +206,7 @@ impl PreludeEnv {
 /// The PowerShell a prelude runs in: the one a terminal starts (`pwsh.exe`
 /// on PATH, else Windows PowerShell), never cmd.exe, which can't run it.
 /// Blocking: it stats PATH.
-fn powershell() -> Option<String> {
+pub(crate) fn powershell() -> Option<String> {
     let shell = chimaera_core::login_shell();
     let name = Path::new(&shell)
         .file_stem()
@@ -212,54 +222,117 @@ fn powershell() -> Option<String> {
         .then(|| inbox.to_string_lossy().into_owned())
 }
 
-/// Where conda's installers put it when it is not on PATH (the default for
-/// Anaconda and Miniconda on Windows): under the home folder, the per-user
-/// app data folder, or ProgramData.
-fn conda_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = chimaera_core::paths::home_dir().into_iter().collect();
-    for var in ["LOCALAPPDATA", "ProgramData"] {
-        if let Some(dir) = std::env::var_os(var).filter(|d| !d.is_empty()) {
-            roots.push(PathBuf::from(dir));
+/// Which profiles a capture dot-sources before the prelude.
+#[derive(Clone, Copy)]
+enum Profiles<'a> {
+    /// The ones a terminal of this shell loads: `$PROFILE`'s four, read by
+    /// the shell itself so they are the very files a terminal runs.
+    User,
+    /// These files, in order (tests: never the developer's own profile).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Files(&'a [PathBuf]),
+    /// None at all.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Skip,
+}
+
+/// The profile files a terminal of `shell` loads, in the order it loads
+/// them: all users then the current user, all hosts then this host
+/// (`$PROFILE.AllUsersAllHosts` … `CurrentUserCurrentHost`). Only for the
+/// capture's key and to tell whether there is a profile at all: the capture
+/// asks the shell for `$PROFILE` itself. `$PSHOME` is the shell's own
+/// folder; the current user's are under Documents, in `PowerShell` for
+/// pwsh and `WindowsPowerShell` for Windows PowerShell 5.1.
+fn profile_files(shell: &str) -> Vec<PathBuf> {
+    let exe = Path::new(shell);
+    let pwsh = exe
+        .file_stem()
+        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("pwsh"));
+    let mut files = Vec::new();
+    for dir in [
+        exe.parent().map(Path::to_path_buf),
+        documents_dir().map(|d| {
+            d.join(if pwsh {
+                "PowerShell"
+            } else {
+                "WindowsPowerShell"
+            })
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        files.push(dir.join("profile.ps1"));
+        files.push(dir.join("Microsoft.PowerShell_profile.ps1"));
+    }
+    files
+}
+
+#[cfg(windows)]
+fn documents_dir() -> Option<PathBuf> {
+    dirs::document_dir()
+}
+
+#[cfg(not(windows))]
+fn documents_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Whether the user has a PowerShell profile a capture would run: then a
+/// session gets a capture even with no prelude text, as on Unix every agent
+/// gets what the rc files set. Tests never read the developer's own profile.
+/// Blocking: it stats PATH and the profile files.
+pub(crate) fn profile_present() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    powershell().is_some_and(|shell| profile_files(&shell).iter().any(|f| f.is_file()))
+}
+
+/// What a capture depends on beyond its shell, folder and text, as bytes for
+/// [`key`]: each profile file's size and modification time (an edit is
+/// another capture) and the daemon's own environment, which the profiles and
+/// the prelude start from and which follows the registry while the daemon
+/// runs (`environment::registry`). Blocking: it stats the profiles.
+pub(crate) fn capture_inputs(shell: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut push = |part: &[u8]| {
+        out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        out.extend_from_slice(part);
+    };
+    if !cfg!(test) {
+        for file in profile_files(shell) {
+            push(file.as_os_str().as_encoded_bytes());
+            match std::fs::metadata(&file) {
+                Ok(meta) if meta.is_file() => {
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    push(&modified.to_le_bytes());
+                    push(&meta.len().to_le_bytes());
+                }
+                _ => push(b"-"),
+            }
         }
     }
-    roots
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    vars.sort();
+    let mut env = sha2::Sha256::new();
+    for (name, value) in vars {
+        for part in [name, value] {
+            let bytes = part.as_encoded_bytes();
+            env.update((bytes.len() as u64).to_le_bytes());
+            env.update(bytes);
+        }
+    }
+    push(&env.finalize());
+    out
 }
 
-/// The conda executable, if one is installed: `CONDA_EXE` (set in a shell
-/// conda already activated), else `conda` on `path_var` (`Scripts\conda.exe`,
-/// or `condabin\conda.bat`, whose install's `Scripts\conda.exe` is taken when
-/// present), else the usual install folders under `roots`. Blocking: stats.
-fn find_conda(
-    conda_exe: Option<OsString>,
-    path_var: Option<&OsStr>,
-    roots: &[PathBuf],
-) -> Option<PathBuf> {
-    if let Some(exe) = conda_exe
-        .filter(|e| !e.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-    {
-        return Some(exe);
-    }
-    if let Some(found) = path_var.and_then(|p| chimaera_core::paths::find_on_path("conda", Some(p)))
-    {
-        let beside = found
-            .parent()
-            .and_then(Path::parent)
-            .map(|install| install.join("Scripts").join("conda.exe"))
-            .filter(|exe| exe.is_file());
-        return Some(beside.unwrap_or(found));
-    }
-    roots.iter().find_map(|root| {
-        ["miniconda3", "anaconda3", "miniforge3", "mambaforge"]
-            .iter()
-            .map(|name| root.join(name).join("Scripts").join("conda.exe"))
-            .find(|exe| exe.is_file())
-    })
-}
-
-fn markers(nonce: &str) -> [String; 3] {
-    ["start", "mid", "end"].map(|m| format!("chimaera-prelude-{nonce}-{m}"))
+fn markers(nonce: &str) -> [String; 4] {
+    ["start", "mid", "profiles", "end"].map(|m| format!("chimaera-prelude-{nonce}-{m}"))
 }
 
 /// The prelude file the capturing shell dot-sources, handed over in its
@@ -267,47 +340,55 @@ fn markers(nonce: &str) -> [String; 3] {
 /// PowerShell quoting, whose single quote has five spellings (`'` and
 /// U+2018–U+201B), and a name like `O’Brien` can't end a literal early.
 const RUN_VAR: &str = "CHIMAERA_PRELUDE_RUN";
-/// The conda executable the lazy `conda` function calls, handed over the
-/// same way.
-const CONDA_VAR: &str = "CHIMAERA_PRELUDE_CONDA";
+/// Which profiles to run, handed over the same way: `*` for `$PROFILE`'s
+/// four, else the files one per line; absent for none.
+const PROFILES_VAR: &str = "CHIMAERA_PRELUDE_PROFILES";
+/// Set while the profiles run, so a profile can tell a capture from a
+/// terminal. `CHIMAERA_` like every name a capture never carries over.
+pub(crate) const PROFILE_CAPTURE_VAR: &str = "CHIMAERA_PROFILE_CAPTURE";
 
-/// The script the capturing PowerShell runs: dump, prelude (dot-sourced, its
-/// output discarded), dump. `conda`: offer the lazy `conda` function. The
-/// two hand-over variables leave the environment before the first dump.
-fn script(conda: bool, nonce: &str) -> String {
-    let [start, mid, end] = markers(nonce);
-    let mut s = format!(
+/// The script the capturing PowerShell runs: dump, the profiles and the
+/// prelude (dot-sourced, their output discarded), dump, then the profiles
+/// that threw (base64, one path per line). The hand-over variables leave
+/// the environment before the first dump.
+fn script(nonce: &str) -> String {
+    let [start, mid, profiles, end] = markers(nonce);
+    format!(
         "$ErrorActionPreference = 'Continue'\n\
          $ProgressPreference = 'SilentlyContinue'\n\
          $__chimaera_file = $env:{RUN_VAR}\n\
-         $global:__chimaera_conda = $env:{CONDA_VAR}\n\
-         Remove-Item -Path Env:{RUN_VAR}, Env:{CONDA_VAR} -ErrorAction SilentlyContinue\n\
+         $__chimaera_which = $env:{PROFILES_VAR}\n\
+         Remove-Item -Path Env:{RUN_VAR}, Env:{PROFILES_VAR} -ErrorAction SilentlyContinue\n\
+         function __chimaera_b64([string]$text) {{\n\
+         \x20 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text))\n\
+         }}\n\
          function __chimaera_env {{\n\
          \x20 $b = New-Object System.Text.StringBuilder\n\
          \x20 foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) {{\n\
          \x20   [void]$b.Append($e.Key).Append('=').Append($e.Value).Append([char]0)\n\
          \x20 }}\n\
-         \x20 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($b.ToString()))\n\
-         }}\n",
-    );
-    if conda {
-        s.push_str(
-            "function global:conda {\n\
-             \x20 Remove-Item -Path Function:\\conda -ErrorAction SilentlyContinue\n\
-             \x20 $__chimaera_hook = & $global:__chimaera_conda shell.powershell hook | Out-String\n\
-             \x20 if ($__chimaera_hook) { Invoke-Expression $__chimaera_hook }\n\
-             \x20 conda @args\n\
-             }\n",
-        );
-    }
-    s.push_str(&format!(
-        "$__chimaera_before = __chimaera_env\n\
+         \x20 __chimaera_b64 $b.ToString()\n\
+         }}\n\
+         $__chimaera_profiles = @(\n\
+         \x20 if ($__chimaera_which -eq '*') {{\n\
+         \x20   $PROFILE.AllUsersAllHosts; $PROFILE.AllUsersCurrentHost\n\
+         \x20   $PROFILE.CurrentUserAllHosts; $PROFILE.CurrentUserCurrentHost\n\
+         \x20 }} elseif ($__chimaera_which) {{ $__chimaera_which -split \"`n\" }}\n\
+         )\n\
+         $__chimaera_threw = New-Object System.Collections.Generic.List[string]\n\
+         $__chimaera_before = __chimaera_env\n\
+         $env:{PROFILE_CAPTURE_VAR} = '1'\n\
+         foreach ($__chimaera_profile in $__chimaera_profiles) {{\n\
+         \x20 if ($__chimaera_profile -and (Test-Path -LiteralPath $__chimaera_profile -PathType Leaf)) {{\n\
+         \x20   try {{ $null = . $__chimaera_profile }} catch {{ $__chimaera_threw.Add($__chimaera_profile) }}\n\
+         \x20 }}\n\
+         }}\n\
+         Remove-Item -Path Env:{PROFILE_CAPTURE_VAR} -ErrorAction SilentlyContinue\n\
          $null = . $__chimaera_file\n\
-         [Console]::Out.Write(\"`n{start}`n\" + $__chimaera_before + \"`n{mid}`n\" + (__chimaera_env) + \"`n{end}`n\")\n\
+         [Console]::Out.Write(\"`n{start}`n\" + $__chimaera_before + \"`n{mid}`n\" + (__chimaera_env) + \"`n{profiles}`n\" + (__chimaera_b64 ($__chimaera_threw -join \"`n\")) + \"`n{end}`n\")\n\
          [Console]::Out.Flush()\n\
          exit 0\n",
-    ));
-    s
+    )
 }
 
 /// `-EncodedCommand`'s argument: base64 of the UTF-16LE script. A plain
@@ -337,19 +418,42 @@ fn decode_block(block: &[u8]) -> Option<Vec<(String, String)>> {
     )
 }
 
-/// The two dumps between the markers. Everything before the start line is
-/// the prelude's chatter and ignored.
-fn parse(bytes: &[u8], nonce: &str) -> Option<PreludeEnv> {
-    let [start, mid, end] = markers(nonce).map(|m| format!("\n{m}\n"));
+/// What a capture found: the environment, and the profiles that threw.
+/// `Debug` like [`PreludeEnv`]'s: counts, no values.
+#[derive(Debug)]
+struct Found {
+    env: PreludeEnv,
+    threw: Vec<String>,
+}
+
+/// The two dumps and the list of profiles that threw, between the markers.
+/// Everything before the start line is the profiles' and the prelude's
+/// chatter and ignored.
+fn parse(bytes: &[u8], nonce: &str) -> Option<Found> {
+    let [start, mid, profiles, end] = markers(nonce).map(|m| format!("\n{m}\n"));
     let from = find(bytes, start.as_bytes())? + start.len();
     let rest = &bytes[from..];
     let mid_at = find(rest, mid.as_bytes())?;
     let after = &rest[mid_at + mid.len()..];
-    let end_at = find(after, end.as_bytes())?;
+    let profiles_at = find(after, profiles.as_bytes())?;
+    let threw = &after[profiles_at + profiles.len()..];
+    let end_at = find(threw, end.as_bytes())?;
     let before = decode_block(&rest[..mid_at])?;
-    let after = decode_block(&after[..end_at])?;
+    let after = decode_block(&after[..profiles_at])?;
+    let threw = base64::engine::general_purpose::STANDARD
+        .decode(threw[..end_at].trim_ascii())
+        .ok()?;
+    let threw = String::from_utf8(threw)
+        .ok()?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
     // An empty dump is a shell that could not read its environment.
-    (!before.is_empty() && !after.is_empty()).then(|| PreludeEnv::diff(before, after))
+    (!before.is_empty() && !after.is_empty()).then(|| Found {
+        env: PreludeEnv::diff(before, after),
+        threw,
+    })
 }
 
 /// Why a capture produced nothing. Carries no output: the shell's words may
@@ -408,19 +512,20 @@ fn read_dump(mut stdout: impl std::io::Read, end_line: &[u8]) -> Result<Vec<u8>,
     }
 }
 
-/// Run `prelude` in `shell` from `cwd` and read what it changed. Blocking,
-/// up to [`BUDGET`] (plus a short grace for the shell to exit).
+/// Run `profiles`, then `prelude`, in `shell` from `cwd` and read what they
+/// changed. Blocking, up to `budget` (plus a short grace for the shell to
+/// exit).
 #[cfg(windows)]
 fn capture_blocking(
     shell: &str,
     prelude: &Path,
     cwd: &Path,
-    conda: Option<&Path>,
+    profiles: Profiles<'_>,
     budget: Duration,
-) -> Result<PreludeEnv, Failure> {
+) -> Result<Found, Failure> {
     use std::os::windows::process::CommandExt;
     let nonce = chimaera_core::generate_token();
-    let mut cmd = std::process::Command::new(shell);
+    let mut cmd = chimaera_core::proc::command(shell);
     cmd.args([
         "-NoLogo",
         "-NoProfile",
@@ -431,21 +536,28 @@ fn capture_blocking(
         "Bypass",
         "-EncodedCommand",
     ])
-    .arg(encoded(&script(conda.is_some(), &nonce)))
+    .arg(encoded(&script(&nonce)))
     .current_dir(cwd)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null())
-    .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    // Suspended until it is in its job (`win_start`), so nothing the
+    // prelude starts runs outside it.
+    .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS | crate::win_start::CREATE_SUSPENDED);
     // The daemon's launcher markers and any prelude pair it inherited are
     // no more the prelude's than a session's (`api::spawn_env_remove`).
     for name in crate::api::spawn_env_remove(&[]) {
         cmd.env_remove(name);
     }
     cmd.env(RUN_VAR, prelude);
-    match conda {
-        Some(conda) => cmd.env(CONDA_VAR, conda),
-        None => cmd.env_remove(CONDA_VAR),
+    cmd.env_remove(PROFILE_CAPTURE_VAR);
+    match profiles {
+        Profiles::User => cmd.env(PROFILES_VAR, "*"),
+        Profiles::Files(files) => {
+            let lines: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+            cmd.env(PROFILES_VAR, lines.join("\n"))
+        }
+        Profiles::Skip => cmd.env_remove(PROFILES_VAR),
     };
     if STOPPING.load(Ordering::Acquire) {
         return Err(Failure::DaemonStopping);
@@ -458,6 +570,7 @@ fn capture_blocking(
     // the prelude is not run at all.
     let tree = match chimaera_core::proc::ProcessTree::adopt(child.id())
         .and_then(|tree| tree.end_with_owner().map(|()| tree))
+        .and_then(|tree| crate::win_start::resume(child.id()).map(|()| tree))
     {
         Ok(tree) => Arc::new(tree),
         Err(err) => {
@@ -473,7 +586,7 @@ fn capture_blocking(
         let _ = child.wait();
         return Err(Failure::Stopped(None));
     };
-    let end_line = format!("\n{}\n", markers(&nonce)[2]).into_bytes();
+    let end_line = format!("\n{}\n", markers(&nonce)[3]).into_bytes();
     let (tx, rx) = std::sync::mpsc::channel();
     // Its own thread, so the budget bounds a prelude that never prints; it
     // ends when the pipe closes, which ending the tree makes sure of.
@@ -577,13 +690,15 @@ fn read_capped(path: &Path) -> Option<String> {
 
 type Key = [u8; 32];
 
-/// What a capture depends on, as a digest (the text may carry secrets).
-fn key(shell: &str, cwd: &Path, text: &str) -> Key {
+/// What a capture depends on, as a digest (the text may carry secrets):
+/// `inputs` is [`capture_inputs`].
+fn key(shell: &str, cwd: &Path, text: &str, inputs: &[u8]) -> Key {
     let mut hash = sha2::Sha256::new();
     for part in [
         shell.as_bytes(),
         cwd.as_os_str().as_encoded_bytes(),
         text.as_bytes(),
+        inputs,
     ] {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
@@ -857,12 +972,16 @@ static CAPTURES: LazyLock<Arc<Captures>> = LazyLock::new(Arc::default);
 #[cfg(windows)]
 pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEnv>> {
     let path = prelude.to_path_buf();
-    let (shell, text) =
-        tokio::task::spawn_blocking(move || Some((powershell()?, read_capped(&path)?)))
-            .await
-            .ok()
-            .flatten()?;
-    let key = key(&shell, cwd, &text);
+    let (shell, text, inputs) = tokio::task::spawn_blocking(move || {
+        let shell = powershell()?;
+        let text = read_capped(&path)?;
+        let inputs = capture_inputs(&shell);
+        Some((shell, text, inputs))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let key = key(&shell, cwd, &text, &inputs);
     let dir = prelude.parent()?.to_path_buf();
     let cwd = cwd.to_path_buf();
     CAPTURES
@@ -872,14 +991,23 @@ pub(crate) async fn captured(prelude: &Path, cwd: &Path) -> Option<Arc<PreludeEn
             // went away, or one that joined another caller's run).
             let copy = dir.join(format!("capture-{}.ps1", chimaera_core::generate_token()));
             std::fs::write(&copy, &text).map_err(|e| Failure::Write(e.kind()))?;
-            let conda = find_conda(
-                std::env::var_os("CONDA_EXE"),
-                std::env::var_os("PATH").as_deref(),
-                &conda_roots(),
-            );
-            let found = capture_blocking(&shell, &copy, &cwd, conda.as_deref(), BUDGET);
+            // Tests never run the developer's own profile.
+            let profiles = if cfg!(test) {
+                Profiles::Skip
+            } else {
+                Profiles::User
+            };
+            let found = capture_blocking(&shell, &copy, &cwd, profiles, BUDGET);
             super::remove_prelude_path(&copy);
-            found
+            let found = found?;
+            for profile in &found.threw {
+                // Its path only: the error's words may quote a value.
+                tracing::warn!(
+                    %profile,
+                    "a PowerShell profile stopped with an error; what it set before that, and the prelude, still apply"
+                );
+            }
+            Ok(found.env)
         })
         .await
 }
@@ -961,22 +1089,34 @@ mod tests {
     #[test]
     fn the_dump_is_read_between_the_markers_only() {
         let nonce = "n1";
-        let [start, mid, end] = markers(nonce);
+        let [start, mid, profiles, end] = markers(nonce);
+        let threw = base64::engine::general_purpose::STANDARD.encode("C:\\p\\a.ps1\nC:\\p\\b.ps1");
         let out = format!(
-            "chatter {end}\nWrite-Host noise\n\n{start}\n{}\n{mid}\n{}\n{end}\n",
+            "chatter {end}\nWrite-Host noise\n\n{start}\n{}\n{mid}\n{}\n{profiles}\n{threw}\n{end}\n",
             dump(&[("A", "1"), ("Path", r"C:\w"), ("=C:", r"C:\x")]),
             dump(&[("A", "2"), ("Path", r"C:\p;C:\w"), ("V", "x=y\nz")]),
         );
-        let env = parse(out.as_bytes(), nonce).expect("parsed");
-        assert_eq!(env.vars, pairs(&[("A", "2"), ("V", "x=y\nz")]));
-        assert_eq!(env.path.as_deref(), Some(r"C:\p;C:\w"));
+        let found = parse(out.as_bytes(), nonce).expect("parsed");
+        assert_eq!(found.env.vars, pairs(&[("A", "2"), ("V", "x=y\nz")]));
+        assert_eq!(found.env.path.as_deref(), Some(r"C:\p;C:\w"));
+        assert_eq!(found.threw, [r"C:\p\a.ps1", r"C:\p\b.ps1"]);
+        // None threw: an empty list.
+        let calm = format!(
+            "\n{start}\n{}\n{mid}\n{}\n{profiles}\n\n{end}\n",
+            dump(&[("A", "1")]),
+            dump(&[("A", "1")]),
+        );
+        assert!(parse(calm.as_bytes(), nonce)
+            .expect("parsed")
+            .threw
+            .is_empty());
         // No end marker: a prelude that threw.
         let cut = format!("\n{start}\n{}\n{mid}\n", dump(&[("A", "1")]));
         assert!(parse(cut.as_bytes(), nonce).is_none());
         // Another run's markers are not this one's.
         assert!(parse(out.as_bytes(), "n2").is_none());
         // Not base64: a shell that printed something else between them.
-        let junk = format!("\n{start}\nnot base64!\n{mid}\nx\n{end}\n");
+        let junk = format!("\n{start}\nnot base64!\n{mid}\nx\n{profiles}\n\n{end}\n");
         assert!(parse(junk.as_bytes(), nonce).is_none());
     }
 
@@ -1020,20 +1160,20 @@ mod tests {
     }
 
     #[test]
-    fn the_script_carries_no_path_and_offers_conda_only_when_found() {
-        let without = script(false, "n");
+    fn the_script_carries_no_path_and_runs_the_profiles_first() {
+        let s = script("n");
         // Paths arrive in the environment, so none needs quoting.
-        assert!(without.contains(&format!("$__chimaera_file = $env:{RUN_VAR}")));
-        assert!(without.contains("$null = . $__chimaera_file"));
-        assert!(!without.contains("function global:conda"));
-        let with = script(true, "n");
-        assert!(with.contains("& $global:__chimaera_conda shell.powershell hook"));
-        // The hand-over variables leave before the first dump, and the
-        // function stands ready before it, so neither is mistaken for
-        // something the prelude set.
-        let before = with.find("$__chimaera_before = ").unwrap();
-        assert!(with.find("Remove-Item -Path Env:").unwrap() < before);
-        assert!(with.find("function global:conda").unwrap() < before);
+        assert!(s.contains(&format!("$__chimaera_file = $env:{RUN_VAR}")));
+        assert!(s.contains(&format!("$__chimaera_which = $env:{PROFILES_VAR}")));
+        assert!(s.contains("$PROFILE.CurrentUserCurrentHost"));
+        // The hand-over variables leave before the first dump; the profiles
+        // run after it (what they set carries over) and before the prelude.
+        let before = s.find("$__chimaera_before = ").unwrap();
+        let profiles = s.find("$null = . $__chimaera_profile").unwrap();
+        let prelude = s.find("$null = . $__chimaera_file").unwrap();
+        assert!(s.find("Remove-Item -Path Env:").unwrap() < before);
+        assert!(before < profiles && profiles < prelude);
+        assert!(!s.contains("conda"), "no tool has code of its own");
         // UTF-16LE, as -EncodedCommand reads it.
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded("é"))
@@ -1325,50 +1465,47 @@ mod tests {
     #[test]
     fn a_capture_key_is_every_input() {
         let cwd = Path::new(r"C:\w");
-        let base = key("pwsh.exe", cwd, "$env:A = 1");
-        assert_eq!(base, key("pwsh.exe", cwd, "$env:A = 1"));
-        assert_ne!(base, key("powershell.exe", cwd, "$env:A = 1"));
-        assert_ne!(base, key("pwsh.exe", Path::new(r"C:\v"), "$env:A = 1"));
-        assert_ne!(base, key("pwsh.exe", cwd, "$env:A = 2"));
+        let base = key("pwsh.exe", cwd, "$env:A = 1", b"p1");
+        assert_eq!(base, key("pwsh.exe", cwd, "$env:A = 1", b"p1"));
+        assert_ne!(base, key("powershell.exe", cwd, "$env:A = 1", b"p1"));
+        assert_ne!(
+            base,
+            key("pwsh.exe", Path::new(r"C:\v"), "$env:A = 1", b"p1")
+        );
+        assert_ne!(base, key("pwsh.exe", cwd, "$env:A = 2", b"p1"));
+        assert_ne!(base, key("pwsh.exe", cwd, "$env:A = 1", b"p2"));
+        // The daemon's environment is an input: a variable that changes
+        // (the registry followed while it runs) is another capture.
+        let inputs = capture_inputs("pwsh.exe");
+        assert_eq!(inputs, capture_inputs("pwsh.exe"));
+        std::env::set_var("CHIMAERA_TEST_CAPTURE_INPUT", "1");
+        let changed = capture_inputs("pwsh.exe");
+        std::env::remove_var("CHIMAERA_TEST_CAPTURE_INPUT");
+        assert_ne!(inputs, changed);
     }
 
-    /// The conda a prelude's `conda activate` reaches: `CONDA_EXE`, then
-    /// PATH (a `condabin` launcher hands over to its install's `conda.exe`),
-    /// then the install folders.
+    /// The profile files a terminal loads, in its order, for both shells.
     #[cfg(windows)]
     #[test]
-    fn conda_is_found_where_installers_put_it() {
-        let dir = chimaera_core::test_support::temp_path(format!(
-            "chimaera-find-conda-{}",
-            std::process::id()
-        ));
-        let install = dir.join("miniconda3");
-        std::fs::create_dir_all(install.join("Scripts")).unwrap();
-        std::fs::create_dir_all(install.join("condabin")).unwrap();
-        std::fs::create_dir_all(dir.join("bare")).unwrap();
-        let exe = install.join("Scripts").join("conda.exe");
-        std::fs::write(&exe, b"").unwrap();
-        std::fs::write(install.join("condabin").join("conda.bat"), b"").unwrap();
-        let bare = dir.join("bare").join("conda.bat");
-        std::fs::write(&bare, b"").unwrap();
-        let none = OsString::from(dir.join("empty"));
-
+    fn profile_files_follow_each_shell() {
+        let pwsh = profile_files(r"C:\Program Files\PowerShell\7\pwsh.exe");
         assert_eq!(
-            find_conda(Some(exe.clone().into()), None, &[]),
-            Some(exe.clone())
-        );
-        let condabin = OsString::from(install.join("condabin"));
-        assert_eq!(find_conda(None, Some(&condabin), &[]), Some(exe.clone()));
-        let only_bat = OsString::from(dir.join("bare"));
-        assert_eq!(find_conda(None, Some(&only_bat), &[]), Some(bare));
-        assert_eq!(
-            find_conda(None, Some(&none), std::slice::from_ref(&dir)),
-            Some(exe)
+            pwsh[0],
+            Path::new(r"C:\Program Files\PowerShell\7\profile.ps1")
         );
         assert_eq!(
-            find_conda(Some("C:/missing/conda.exe".into()), Some(&none), &[]),
-            None
+            pwsh[1],
+            Path::new(r"C:\Program Files\PowerShell\7\Microsoft.PowerShell_profile.ps1")
         );
+        let docs = dirs::document_dir().expect("a Documents folder");
+        assert_eq!(
+            pwsh[3],
+            docs.join("PowerShell")
+                .join("Microsoft.PowerShell_profile.ps1")
+        );
+        let inbox = profile_files(&inbox_powershell());
+        assert_eq!(inbox[2], docs.join("WindowsPowerShell").join("profile.ps1"));
+        assert_eq!(inbox.len(), 4);
     }
 
     #[cfg(windows)]
@@ -1407,8 +1544,9 @@ mod tests {
              Get-Item 'C:\\chimaera-no-such-item'\n\
              $env:PRELUDE_TEST = 'grüß'\n$env:Path = 'C:\\prelude-bin;' + $env:Path\n",
         );
-        let env =
-            capture_blocking(&inbox_powershell(), &prelude, &dir, None, BUDGET).expect("captured");
+        let env = capture_blocking(&inbox_powershell(), &prelude, &dir, Profiles::Skip, BUDGET)
+            .expect("captured")
+            .env;
         assert_eq!(env.vars, pairs(&[("PRELUDE_TEST", "grüß")]));
         assert!(env
             .path
@@ -1427,55 +1565,144 @@ mod tests {
         ));
         let shell = inbox_powershell();
         let prelude = prelude_file(&dir, "$env:A = 1\nthrow 'boom'\n");
-        let failed = capture_blocking(&shell, &prelude, &dir, None, BUDGET);
+        let failed = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET);
         assert!(matches!(failed, Err(Failure::Stopped(_))), "{failed:?}");
         let prelude = prelude_file(&dir, "$env:A = 1\nexit 3\n$env:B = 2\n");
-        let ended = capture_blocking(&shell, &prelude, &dir, None, BUDGET).expect("captured");
+        let ended = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET)
+            .expect("captured")
+            .env;
         assert_eq!(ended.vars, pairs(&[("A", "1")]));
         let prelude = prelude_file(&dir, "while ($true) { Start-Sleep -Milliseconds 100 }\n");
         let started = Instant::now();
-        let hung = capture_blocking(&shell, &prelude, &dir, None, Duration::from_secs(3));
+        let hung = capture_blocking(
+            &shell,
+            &prelude,
+            &dir,
+            Profiles::Skip,
+            Duration::from_secs(3),
+        );
         assert!(matches!(hung, Err(Failure::Timeout)), "{hung:?}");
         assert!(started.elapsed() < Duration::from_secs(8));
         let prelude = prelude_file(
             &dir,
             "while ($true) { [Console]::Out.Write('x' * 65536) }\n",
         );
-        let loud = capture_blocking(&shell, &prelude, &dir, None, BUDGET);
+        let loud = capture_blocking(&shell, &prelude, &dir, Profiles::Skip, BUDGET);
         assert!(matches!(loud, Err(Failure::TooLarge)), "{loud:?}");
     }
 
-    /// `conda activate` through the hook a fake conda prints: the activation
-    /// is the prelude's, so its variables and PATH come back.
+    /// The user's profiles run before the prelude, in order: what they set
+    /// (a variable, a PATH entry, a function the prelude calls, as a `conda
+    /// init` block defines `conda`) is in place for the prelude and carries
+    /// over; their output is discarded; one that throws stops there, is
+    /// reported, and neither the next profile nor the prelude is lost; a
+    /// prompt fails rather than waits; `exit` leaves only that profile.
     #[cfg(windows)]
     #[test]
-    fn conda_activate_goes_through_the_powershell_hook() {
+    fn the_profiles_run_before_the_prelude() {
         let dir = chimaera_core::test_support::temp_path(format!(
-            "chimaera-prelude-conda-{QUOTES}-{}",
+            "chimaera-prelude-profile-{QUOTES}-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // What `conda shell.powershell hook` prints, in miniature: a
-        // function behind the `conda` alias that activates by setting the
-        // environment. Anything else asked of it is an error.
-        let fake = dir.join("conda.bat");
-        std::fs::write(
-            &fake,
-            "@echo off\r\n\
-             if not \"%1 %2\"==\"shell.powershell hook\" exit /b 9\r\n\
-             echo function global:Invoke-FakeConda { if ($args[0] -eq 'activate') { $env:CONDA_DEFAULT_ENV = $args[1]; $env:Path = 'C:\\fake-conda\\envs\\' + $args[1] + ';' + $env:Path } }\r\n\
-             echo Set-Alias -Name conda -Value Invoke-FakeConda -Scope Global\r\n",
-        )
-        .unwrap();
-        let conda = find_conda(None, Some(dir.as_os_str()), &[]).expect("the fake conda");
-        let prelude = prelude_file(&dir, "conda activate demo\nconda activate demo2\n");
-        let env = capture_blocking(&inbox_powershell(), &prelude, &dir, Some(&conda), BUDGET)
-            .expect("captured");
-        assert_eq!(env.vars, pairs(&[("CONDA_DEFAULT_ENV", "demo2")]));
-        let path = env.path.expect("conda's PATH");
-        assert!(
-            path.starts_with(r"C:\fake-conda\envs\demo2;C:\fake-conda\envs\demo;"),
-            "{path}"
+        let profile = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("\u{FEFF}{text}")).unwrap();
+            path
+        };
+        let first = profile(
+            "all-hosts.ps1",
+            "Write-Output 'profile says hi'\nWrite-Host 'to the host'\n\
+             $env:FROM_PROFILE = 'set'\n$env:Path = 'C:\\profile-bin;' + $env:Path\n\
+             function global:Use-Tool([string]$name) { $env:TOOL_ENV = $name; $env:Path = 'C:\\tool\\' + $name + ';' + $env:Path }\n\
+             if ($env:CHIMAERA_PROFILE_CAPTURE) { $env:SAW_CAPTURE = 'yes' }\n",
         );
+        let throws = profile(
+            "throws.ps1",
+            "$env:BEFORE_THROW = 'kept'\nthrow 'profile boom'\n$env:AFTER_THROW = 'never'\n",
+        );
+        // A prompt in a non-interactive shell is an error, never a wait.
+        let prompts = profile(
+            "prompts.ps1",
+            "$env:BEFORE_PROMPT = 'kept'\n$answer = Read-Host 'name?'\n$env:AFTER_PROMPT = 'never'\n",
+        );
+        let exits = profile(
+            "exits.ps1",
+            "$env:BEFORE_EXIT = 'kept'\nexit 4\n$env:AFTER_EXIT = 'never'\n",
+        );
+        let missing = dir.join("missing.ps1");
+        let files = [first, throws.clone(), prompts.clone(), exits, missing];
+        let prelude = prelude_file(
+            &dir,
+            "Use-Tool demo\n$env:FROM_PRELUDE = $env:FROM_PROFILE + '-then-prelude'\n",
+        );
+        let started = Instant::now();
+        let found = capture_blocking(
+            &inbox_powershell(),
+            &prelude,
+            &dir,
+            Profiles::Files(&files),
+            BUDGET,
+        )
+        .expect("captured");
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "nothing waited"
+        );
+        let mut vars = found.env.vars.clone();
+        vars.sort();
+        assert_eq!(
+            vars,
+            pairs(&[
+                ("BEFORE_EXIT", "kept"),
+                ("BEFORE_PROMPT", "kept"),
+                ("BEFORE_THROW", "kept"),
+                ("FROM_PRELUDE", "set-then-prelude"),
+                ("FROM_PROFILE", "set"),
+                ("SAW_CAPTURE", "yes"),
+                ("TOOL_ENV", "demo"),
+            ])
+        );
+        let path = found.env.path.expect("PATH");
+        assert!(path.starts_with(r"C:\tool\demo;C:\profile-bin;"), "{path}");
+        assert_eq!(
+            found.threw,
+            vec![throws.display().to_string(), prompts.display().to_string()]
+        );
+
+        // Without profiles nothing of them runs, and the prelude's call to
+        // what a profile would have defined is an ordinary error.
+        let bare = capture_blocking(&inbox_powershell(), &prelude, &dir, Profiles::Skip, BUDGET)
+            .expect("captured");
+        assert_eq!(bare.env.vars, pairs(&[("FROM_PRELUDE", "-then-prelude")]));
+        assert!(bare.threw.is_empty());
+    }
+
+    /// `$PROFILE` as the shell itself reports it is what the key stamps.
+    #[cfg(windows)]
+    #[test]
+    fn profile_files_match_what_the_shell_loads() {
+        let shell = inbox_powershell();
+        let out = std::process::Command::new(&shell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(
+                "$PROFILE.AllUsersAllHosts; $PROFILE.AllUsersCurrentHost; \
+                 $PROFILE.CurrentUserAllHosts; $PROFILE.CurrentUserCurrentHost",
+            )
+            .output()
+            .expect("run powershell");
+        let reported: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| PathBuf::from(l.trim()))
+            .collect();
+        let ours: Vec<String> = profile_files(&shell)
+            .iter()
+            .map(|p| p.display().to_string().to_ascii_lowercase())
+            .collect();
+        let theirs: Vec<String> = reported
+            .iter()
+            .map(|p| p.display().to_string().to_ascii_lowercase())
+            .collect();
+        assert_eq!(ours, theirs);
     }
 }

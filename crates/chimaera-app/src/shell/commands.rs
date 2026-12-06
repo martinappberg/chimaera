@@ -954,6 +954,43 @@ pub(super) async fn app_update_status(
     })
 }
 
+/// What Home tells someone who updated from the WSL2 beta, or None
+/// (`wsl_beta.rs`). File and registry reads only; never wsl.exe.
+#[tauri::command]
+pub(super) async fn wsl_beta_status(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<crate::wsl_beta::WslBetaStatus>, String> {
+    super::require_local(&app, window.label())?;
+    tokio::task::spawn_blocking(crate::wsl_beta::status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The WSL2 beta notice was read: never show it again.
+#[tauri::command]
+pub(super) async fn wsl_beta_dismiss(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!("ipc: wsl_beta_dismiss");
+    tokio::task::spawn_blocking(crate::wsl_beta::dismiss)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Stop the WSL2 beta's daemon in its distro, on the user's click only.
+#[tauri::command]
+pub(super) async fn wsl_beta_stop(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::wsl_beta::StopOutcome, String> {
+    super::require_local(&app, window.label())?;
+    tracing::info!("ipc: wsl_beta_stop");
+    crate::wsl_beta::stop_old_daemon().await
+}
+
 /// Answer an in-flight SSH auth prompt (see `askpass`): `secret` None means
 /// the user cancelled, which ends the waiting ssh (it would only ask again)
 /// and with it the connect, with no further prompts. The done
@@ -1246,6 +1283,73 @@ pub(super) fn reply_unsaved(webview: tauri::WebviewWindow, id: u64, reply: super
     super::unsaved::reply(webview.app_handle(), webview.label(), id, reply);
 }
 
+/// What the Windows title bar draws for the calling window: its menu's
+/// per-window enabled states and the maximize button's glyph.
+#[derive(Serialize)]
+pub(super) struct MenuStateWire {
+    /// Settings… is enabled (`daemon_window_open`: not a login-node terminal).
+    settings: bool,
+    /// Edit › Paste is enabled: a local window only (`title_bar::edit_command`).
+    paste: bool,
+    maximized: bool,
+}
+
+/// The calling window's menu state, read when its title bar menu opens and
+/// when the window resizes.
+#[tauri::command]
+pub(super) fn menu_state(webview: tauri::WebviewWindow) -> Result<MenuStateWire, String> {
+    // Elsewhere the native menu bar is the app menu.
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
+    let app = webview.app_handle();
+    let scope = app
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .ok_or_else(|| "this window is not registered".to_string())?;
+    Ok(MenuStateWire {
+        settings: super::daemon_window_open(app, webview.label()),
+        paste: super::caller_is_local(&scope),
+        maximized: webview.is_maximized().unwrap_or(false),
+    })
+}
+
+/// Run a shell-owned item of the Windows title bar's menu, or one of its
+/// window buttons, for the calling window (`menu::run_for_window`, which
+/// keeps what reaches beyond that window to local pages). Windows only:
+/// elsewhere the native menu bar runs these items.
+///
+/// Async on purpose: a synchronous command runs inside WebView2's message
+/// callback on the event loop's thread, and New Window builds a web view
+/// there, which deadlocks WebView2 (the window never finishes creating and
+/// the app stops responding).
+#[tauri::command]
+pub(super) async fn menu_action(
+    webview: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("the app menu is the native menu here".to_string());
+    }
+    if webview
+        .app_handle()
+        .state::<Shell>()
+        .window_scope(webview.label())
+        .is_none()
+    {
+        return Err("this window is not registered".to_string());
+    }
+    crate::menu::run_for_window(&webview, &action)
+}
+
+/// The calling window's page shows its title bar, or hides it (an HTML
+/// fullscreen element, or the bar going away): the caption buttons' window
+/// follows, so it never lies over content (`title_bar::set_bar_shown`).
+#[tauri::command]
+pub(super) fn title_bar_shown(webview: tauri::WebviewWindow, shown: bool) {
+    super::title_bar::set_bar_shown(&webview, shown);
+}
+
 /// The session a notification click opened this window for (see
 /// `notices::take_pending_focus`); `None` once taken or when nothing is owed.
 #[tauri::command]
@@ -1316,10 +1420,27 @@ pub(super) fn write_clipboard(app: AppHandle, text: String) -> Result<(), String
 /// paths are this machine's; a remote page's would name whatever happens to
 /// sit at that path here). Windows pages name paths in wire form
 /// (`C:/x/y`); the shell hands the OS its native backslash form.
+///
+/// Touches the filesystem (a UNC share or a dead mapped drive can block for
+/// the SMB timeout), so call it from a blocking thread. A share path
+/// (`\\server\share\…`, `//server/share/…`) is allowed: workspaces on network
+/// shares are common, and Explorer opens the same path on a click. Device
+/// and verbatim paths (`\\.\…`, `\\?\…`) are refused before any lookup: no
+/// page names one, and they reach devices and pipes.
 pub(super) fn local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     let path = &path.replace('/', "\\");
+    #[cfg(windows)]
+    if is_device_or_verbatim(path) {
+        return Err("not a file path".to_string());
+    }
     existing_absolute_path(path)
+}
+
+/// A native-form path in the `\\.\` device or `\\?\` verbatim namespace.
+#[cfg(any(windows, test))]
+fn is_device_or_verbatim(native: &str) -> bool {
+    native.starts_with(r"\\.\") || native.starts_with(r"\\?\")
 }
 
 /// `path` as an absolute path to something that exists (a dangling symlink
@@ -1345,11 +1466,11 @@ pub(super) async fn copy_file_to_clipboard(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
     // X11 and Wayland serve a selection from the process that owns it, so the
     // clipboard that set it must outlive this call.
     static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
     tauri::async_runtime::spawn_blocking(move || {
+        let path = local_file_path(&path)?;
         let mut slot = lock(&CLIPBOARD);
         if slot.is_none() {
             *slot = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
@@ -1541,15 +1662,14 @@ pub(super) async fn reveal_in_file_manager(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || reveal(&path))
+    tauri::async_runtime::spawn_blocking(move || reveal(&local_file_path(&path)?))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "macos")]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
+    let status = chimaera_core::proc::command("/usr/bin/open")
         .arg("-R")
         .arg("--")
         .arg(path)
@@ -1569,7 +1689,7 @@ fn reveal(path: &std::path::Path) -> Result<(), String> {
 #[cfg(windows)]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer.exe")
+    chimaera_core::proc::command("explorer.exe")
         .raw_arg(explorer_select_arg(path))
         .spawn()
         .map(drop)
@@ -1587,7 +1707,7 @@ fn explorer_select_arg(path: &std::path::Path) -> String {
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     let shown = tauri::Url::from_file_path(path).is_ok_and(|url| {
-        std::process::Command::new("dbus-send")
+        chimaera_core::proc::command("dbus-send")
             .args([
                 "--session",
                 "--print-reply",
@@ -1674,7 +1794,22 @@ pub(super) async fn begin_update(
     {
         return Err(refusal);
     }
+    #[cfg(not(windows))]
     let updater = app.updater().map_err(|e| e.to_string())?;
+    // Windows' install exits the process right after starting the installer,
+    // past `RunEvent::Exit`: its hook is the only place the quit teardown can
+    // run. It replaces the plugin's default hook, so it calls that too.
+    #[cfg(windows)]
+    let updater = {
+        let hook_app = app.clone();
+        app.updater_builder()
+            .on_before_exit(move || {
+                super::quit_teardown(&hook_app);
+                hook_app.cleanup_before_exit();
+            })
+            .build()
+            .map_err(|e| e.to_string())?
+    };
     let update = updater
         .check()
         .await
@@ -1764,6 +1899,10 @@ pub(super) async fn telemetry_answer_notice(
 /// installer starts. The updater then exits this process and the installer
 /// relaunches the app, whose startup brings up the new daemon. An install
 /// that fails to start brings the old daemon back.
+///
+/// The install runs on a blocking-pool thread: its `on_before_exit` hook
+/// (set in `begin_update`) runs `quit_teardown` there, which blocks on the
+/// tunnel closes and so must not run on an async worker.
 #[cfg(windows)]
 async fn install_from_stopped_daemon(
     app: &AppHandle,
@@ -1774,11 +1913,27 @@ async fn install_from_stopped_daemon(
         .await
         .map_err(|e| format!("the update needs the local daemon stopped: {e:#}"))?;
     tracing::info!("installing app update {}", update.version);
-    let failed = match update.install(bytes) {
-        Ok(()) => app.restart(),
-        Err(e) => e.to_string(),
+    let installing = update.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || installing.install(bytes))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let failed = match installed {
+        // tauri-plugin-updater 2.x never returns `Ok` on Windows: after
+        // starting the installer it calls `std::process::exit(0)`, having run
+        // only the `on_before_exit` hook. Should a later version return, the
+        // installer is running and relaunches the app itself, so just exit
+        // (the teardown already ran, so Exit's is a no-op).
+        Ok(()) => {
+            app.exit(0);
+            return Ok(());
+        }
+        Err(e) => e,
     };
     tracing::error!("app update did not install: {failed}");
+    // The installer may have failed to start after the hook tore down this
+    // process's tunnels and jobs; the app carries on from here.
+    super::quit_teardown_abandoned(app);
     crate::update::clear_intent();
     let back = crate::daemon::ensure_local_daemon()
         .await
@@ -1812,6 +1967,46 @@ mod tests {
         assert!(
             existing_absolute_path(dir.join("chimaera-no-such-file").to_str().unwrap()).is_err()
         );
+    }
+
+    /// A share path (a workspace on a network share) goes on to the lookup in
+    /// either slash form; only the device and verbatim namespaces stop.
+    #[test]
+    fn share_paths_pass_and_device_and_verbatim_paths_do_not() {
+        let native = |p: &str| p.replace('/', "\\");
+        for share in [
+            r"\\server\share\deck.pptx",
+            "//server/share/deck.pptx",
+            r"C:\Users\me\deck.pptx",
+        ] {
+            assert!(!super::is_device_or_verbatim(&native(share)), "{share}");
+        }
+        for device in [
+            r"\\?\UNC\server\share",
+            r"\\?\C:\x",
+            "//?/C:/x",
+            r"\\.\pipe\x",
+            "//./pipe/x",
+        ] {
+            assert!(super::is_device_or_verbatim(&native(device)), "{device}");
+        }
+    }
+
+    /// Refused before any lookup, in either slash form.
+    #[cfg(windows)]
+    #[test]
+    fn a_device_or_verbatim_path_is_refused_in_either_slash_form() {
+        for path in [
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            r"\\?\C:\Windows",
+            "//?/C:/Windows",
+        ] {
+            assert_eq!(
+                super::local_file_path(path),
+                Err("not a file path".to_string())
+            );
+        }
     }
 
     #[test]

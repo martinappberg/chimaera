@@ -165,7 +165,7 @@ pub fn detach() -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn detach() -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
 
@@ -192,7 +192,7 @@ pub fn detach() -> anyhow::Result<()> {
         // handle) leaves nothing to inherit.
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
-    let mut cmd = Command::new(exe);
+    let mut cmd = chimaera_core::proc::command(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(stdout)

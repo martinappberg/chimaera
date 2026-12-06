@@ -12,7 +12,7 @@ ended conversations.
 sessions.ts}` + the rail/split-button in `web-ui/src/App.svelte`. Daemon:
 `crates/chimaera-server/src/{api/sessions.rs,launcher.rs,agents.rs,runtimes.rs,agent_setup.rs,operation.rs,agent_state.rs,
 spawn.rs,recents.rs}`. Wire: `POST/GET/DELETE/PATCH /api/v1/sessions*`, `GET /api/v1/agents`,
-`POST/DELETE /api/v1/agents/{id}/install`, `POST /api/v1/agents/{id}/detect`,
+`GET/POST /api/v1/agents/{id}/setup`, `DELETE /api/v1/agents/{id}/install`, `POST /api/v1/agents/{id}/detect`,
 `GET /api/v1/agents/claude/sessions`,
 `GET /api/v1/recents`, `POST /agent-events/{id}?key=`, and `/ws/events` for the roster.
 
@@ -67,7 +67,7 @@ which the free plans still have. Once available, the host's account-specific cat
   restart the daemon looks for the agents it is about to bring back once, with a 75 s budget,
   so a shell that is slow just then does not retire the chats (one it still cannot ask retires
   them as before, without a further shell per chat). The shell is started with the signals that
-  end it at their defaults, because a detached daemon (a remote host, WSL) ignores the hang-up
+  end it at their defaults, because a detached daemon (on a remote host, say) ignores the hang-up
   and its children would inherit that.
   One login shell answers for every agent at once, and detections running together share it
   (`launcher::ShellProbes`), so a catalog read starts one shell rather than one per agent.
@@ -205,19 +205,18 @@ which the free plans still have. Once available, the host's account-specific cat
 
 - **What & when.** Chimaera installs and updates its own agent copies from official sources,
   with checksums when published and no sudo. Launcher and Settings → Agents open the same setup
-  dialog with a short progress or result message. Host, paths, exit code, and installer output
-  are available under Details. Installers
-  run without a terminal or a session tab; opening or closing the dialog never starts an agent.
+  dialog with a short progress or result message. Host, paths and the installer's output
+  are available under Details. Installs
+  run inside the daemon, without a terminal or a session tab; opening or closing the dialog never starts an agent.
 - **How it's used.** Choose Install, Update, or Advanced → Reinstall, then start the operation
   in the dialog. Keep working closes the dialog; View progress/result in Agents settings returns
   to it. Reopening from a stale launcher refreshes the catalog and recovers a completed background
   result rather than starting another install. The window remembers a pending operation across
   reloads until its result is shown, even if the catalog refresh was lost. Cancel stops only that
-  installer. Failure and cancellation keep the last 64 KiB of output
-  and the exit code when available; Retry is explicit. Storage/quota, permission, and incompatible
+  install. Failure and cancellation keep the last 64 KiB of output; Retry is explicit. Storage/quota, permission, and incompatible
   system-library failures explain what to fix. Results last until the daemon restarts; a lost
   connection is unknown status, never success.
-- **An install is checked, not assumed.** A zero installer exit code is followed by a look for the
+- **An install is checked, not assumed.** An install that ends without an error is followed by a look for the
   executable with the 30 s shell budget (`launcher::verify`); only a found one is a success, and the
   result (`verified` on the operation) shows the version and the path new sessions will run —
   which can be your own copy, by the usual resolution order. A completed look that finds nothing
@@ -237,20 +236,48 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Where it lives.** `agent_setup.rs` (on `operation.rs`, the bounded-operation engine it shares
   with the sign-in), `workspace/agentSetup.ts` (on `workspace/operations.ts`, the shared client
   half: phases, `operationRunning`, the request helper), and `workspace/AgentSetupDialog.svelte`: authenticated `GET/POST /api/v1/agents/{id}/setup` and
-  `DELETE /api/v1/agents/{id}/setup/{operation}`. POST carries `workspace_id`, an
+  `DELETE /api/v1/agents/{id}/setup/{operation}`. POST carries an optional `workspace_id`, an
   `install|update|reinstall` action, and an idempotency `request_id`; same-daemon duplicate clicks
-  join active work. The catalog's additive `setup` summary lets Settings rediscover it. One result
-  per provider, bounded memory, a 15-minute deadline, and process-group cancellation keep work
-  bounded. Polling pauses with a hidden document. Legacy `/install` and `/update` PTY endpoints
-  remain compatible. Curated scripts/shims live in `runtimes.rs`; update discovery in
+  join active work. Agents are installed per host and the host is the daemon serving the page (a
+  remote host's Home is served by that host's daemon), so Settings → Agents over Home, with no
+  workspace open, sends none and installs, updates, reinstalls and uninstalls on that host; a
+  `workspace_id` that is sent must name an open workspace (404 otherwise), and the operation
+  records it (`null` when none). The dialog's opening line follows the action: a fresh install
+  promises nothing about an account, an update or reinstall says the account and conversations
+  are kept. Over Home its result offers no Open chat (there is no workspace to open it in). The catalog's additive `setup` summary lets Settings rediscover it. One result
+  per provider, bounded memory, a 15-minute deadline, and a cancel that stops the download or
+  unpack in flight keep work bounded. Polling pauses with a hidden document. The older
+  `POST /install` and `/update` endpoints, which typed a script into a terminal, are gone: setup
+  is the only way to install. The installer is `runtimes/install.rs`, activation
+  `runtimes/activation.rs`, the shims `runtimes.rs`; update discovery in
   `agent_updates.rs`. `DELETE /api/v1/agents/{id}/install` still removes only the managed copy,
   after Settings' confirmation, leaving account data and other installations alone. Removal refuses
   while any workspace holds a package or terminal lease, or an older daemon may still use it.
   Shared and legacy roots are checked together before any files are removed.
-- **Key behaviors.** Scripts are composed by the daemon (never the client), `set -euo pipefail`,
-  HTTPS-only, no sudo, version charset-whitelisted, downloads in a `mktemp` dir. Layout
-  `~/.chimaera/agents/<agent>/<package>/bin/` with an atomic per-agent symlink swap (running
-  sessions keep their existing package). Cluster workspace
+- **Key behaviors.** The installer is part of the daemon, written in Rust, and the same on
+  macOS, Linux and Windows: no shell script, no sudo, nothing a client sends reaches a URL.
+  Sources are pinned per agent and HTTPS-only, redirects included. Each download is streamed to
+  disk under a size ceiling (2 GiB) and a 15-minute clock; Claude Code, Codex and Antigravity are
+  checked against the vendor's published sha256/sha512 before anything is unpacked, and a wrong
+  or missing checksum installs nothing. A version string is charset-checked before it names a
+  path. Archives are unpacked beneath their own folder only (a `..`, an absolute path, a link
+  that leaves the folder, a device or a hard link to anything but a file of the same archive
+  refuses the archive; a hard link to a file of the same archive lands as a copy of it, and of
+  Antigravity's tarball only the `antigravity` binary is taken). A package is put together in a
+  staging folder, renamed into place whole, and made active last, so a failed, stopped or
+  interrupted install leaves the previous one working and no half-written package. Layout
+  `~/.chimaera/agents/<agent>/<package>/bin/`, made active through
+  `~/.chimaera/agents/bin/<agent>`: a relative symlink swapped atomically on macOS and Linux, and
+  on Windows (where a symlink needs a privilege) a small pointer file holding the same relative
+  target, which the daemon resolves to the package's own `.exe` before it starts anything.
+  Running sessions keep their existing package on every platform; Windows cannot replace a
+  running program's file, so an install there never writes into an existing package folder (a
+  reinstall of the same version gets a folder of its own) and an old package is removed only once
+  no program runs from it and nothing has a file in it open. Each vendor's Windows build is the one its own installer fetches (Claude
+  Code `win32-x64` / `win32-arm64`, Codex `*-pc-windows-msvc`, Antigravity `windows_amd64` /
+  `windows_arm64`, the Cursor CLI's Windows package laid out as its installer leaves it, Grok
+  Build's Windows executable); Antigravity's separate chat runtime is installed on macOS and
+  Linux only. Cluster workspace
   daemons share this directory instead of installing into each workspace's `data/agents`;
   `CHIMAERA_HOME` still isolates development installs. Existing workspace-local copies are
   read fallbacks; updates install into the shared directory. A shared per-agent file lock
@@ -268,15 +295,22 @@ which the free plans still have. Once available, the host's account-specific cat
   whole release package into a fresh directory even for a same-version repair, so it never
   replaces companions a running session still needs. It installs the package rather than just the entrypoint — it spawns companions
   (`codex-code-mode-host`, bundled rg/zsh) from beside its own executable, and an entrypoint-only
-  install shipped a codex whose code mode failed closed. One install/update per agent across both setup APIs (409 when another workspace holds the shared lock). Antigravity installs its complete Google chat package alongside the
+  install shipped a codex whose code mode failed closed. One install/update per agent (409 when another workspace holds the shared lock). Antigravity installs its complete Google chat package alongside the
   terminal executable. Which server a chat uses is decided at launch (`launcher.rs`
   `chat_executable`): an explicit `agents.agy.chatPath` wins (the standalone `agy_acp_server.par`
   or an `agy` CLI — told apart by file name, so a wrapper must keep the name); otherwise the
   CLI's own `agy acp` once the installed agy reports 1.5.15 or newer (verified on 1.5.18; it brings plan, auto and
   accept-edits modes, native question forms and mid-turn messages); otherwise the standalone
-  server. Grok uses xAI’s standalone release. Cursor CLI installs the package the
+  server. Windows has no standalone server (Google publishes it for macOS and Linux only), so the
+  Windows install skips it and a Windows chat runs `agy acp` also when agy's version is unknown.
+  A version is read with `--version` (run with `GOMAXPROCS=1`: agy is a Go program whose start
+  took minutes with the default on a busy machine, PROTOCOL.md Pass 73); a managed agent whose
+  `--version` gives no answer in time reports the version its package was installed as, and an
+  install whose final `--version` check runs out of time still succeeds, since the package is in
+  place by then. Grok uses xAI’s standalone release. Cursor CLI installs the package the
   official installer names (see [Cursor CLI](#cursor-cli)). These two chat/runtime artifacts are
-  fetched over HTTPS from the vendor; they do not publish separate checksums at these endpoints.
+  fetched over HTTPS from the vendor; they do not publish separate checksums at these endpoints,
+  and the install's output says so.
   Gemini CLI is retained for reading existing records, with no new managed install. Shims are written **only**
   when chimaera owns the binary (never shadow your own install) and theme injection is skipped when
   your own config already sets a theme (fill the gap, never fight a choice). Typing
@@ -355,8 +389,10 @@ which the free plans still have. Once available, the host's account-specific cat
   additive: `GET /api/v1/agents` rows carry `signed_in: true|false|null` and
   `sign_in: {how: browser, command, accepts_code, operation}`;
   `GET /api/v1/agents/{id}/sign-in[?check=true]` (the status, re-asked with `check`),
-  `POST /api/v1/agents/{id}/sign-in {workspace_id, request_id, theme?}` (start or join — a
-  repeated click, a second window — the one operation per agent),
+  `POST /api/v1/agents/{id}/sign-in {workspace_id?, request_id, theme?}` (start or join — a
+  repeated click, a second window — the one operation per agent; the workspace lends the login
+  its folder and prelude, and without one, from Settings over Home, the login runs from the
+  host's home folder with the host prelude, like a status probe),
   `DELETE …/sign-in/{operation}` (cancel, generation-scoped), `POST …/sign-in/{operation}/code
   {code}` (the pasted code, for a login that reads one). A relaunch after a failed startup is
   `POST /sessions/{id}/view {ui: "chat"}` on the dead chat, for every agent (a surface switch
@@ -476,8 +512,9 @@ which the free plans still have. Once available, the host's account-specific cat
   install folders (Claude Code `%USERPROFILE%\.local\bin\claude.exe` and npm shims, Codex npm
   `codex.cmd` launched as node + script, Cursor CLI `%LOCALAPPDATA%\cursor-agent`, Grok Build
   `%USERPROFILE%\.grok\bin\grok.exe`, Antigravity `%LOCALAPPDATA%\agy\bin\agy.exe`, unverified).
-  Chimaera-managed runtime installs are not offered; the install action shows the vendor's
-  PowerShell command. Agent-plugin installs from Extensions are unavailable; a user's own
+  Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
+  A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
+  scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
   `statusLine` is not passed through Chimaera's status line command (theirs stays in charge); Claude MCP
   connector sign-in through a PTY is unsupported (use `/mcp` in a Claude session).
 - **Key behaviors.** Detection runs the registered agents' login shells + version probes concurrently (serial would
@@ -502,7 +539,7 @@ which the free plans still have. Once available, the host's account-specific cat
   npm-era codex (0.1.x). The Antigravity IDE's `agy` symlink (which just opens the GUI) is detected
   and refused. Resumables are scanned off the reactor, exclude transcripts already open in a live
   session, and are titled by the same custom > ai > first-prompt chain as live naming. Latest
-  releases are probed from the same official endpoints the install scripts trust (bounded curl,
+  releases are probed from the same official endpoints the installer trusts (bounded curl,
   10s/1MB) by a slow checker (every 6h, gated by `update.autoCheck` like the daemon's own release
   check); rows carry `latest_version`/`update_available` (never guessed — unparseable versions stay
   false), and `GET /api/v1/agents?check=true` (Settings' re-check) probes inline. The launcher

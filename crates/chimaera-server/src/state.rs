@@ -224,14 +224,6 @@ pub(crate) struct AppState {
     /// away instead of on its next poll. Bounded; a lagging receiver just
     /// falls back to that poll. See `fs_watch::TOUCHED_CAPACITY`.
     pub(crate) fs_touched: tokio::sync::broadcast::Sender<crate::fs_watch::Touched>,
-    /// Live install sessions, one per agent (POST /agents/{id}/install
-    /// answers 409 while one runs): session id + reservation time. The id
-    /// registers in `SessionManager` only after spawn, so a reservation
-    /// younger than `runtimes::INSTALL_RESERVATION_GRACE` is busy even with
-    /// no visible session. Cleaned up by the install watcher.
-    pub(crate) installs: Mutex<HashMap<agents::AgentKind, (String, Instant)>>,
-    /// Latest installer result per built-in agent; bounded by the catalog.
-    pub(crate) install_results: Mutex<HashMap<agents::AgentKind, crate::runtimes::InstallResult>>,
     /// Each agent's managed install or update in progress, and its last
     /// result (`agent_setup`, on `operation`).
     pub(crate) agent_setup: crate::agent_setup::Operations,
@@ -401,8 +393,6 @@ impl AppState {
             chunked_uploads: Default::default(),
             drafts_root: data_dir.join("drafts"),
             fs_touched: tokio::sync::broadcast::channel(crate::fs_watch::TOUCHED_CAPACITY).0,
-            installs: Mutex::new(HashMap::new()),
-            install_results: Mutex::new(HashMap::new()),
             agent_setup: Default::default(),
             agent_plugin_installs: Default::default(),
             agent_auth: crate::agent_auth::AuthState::default(),

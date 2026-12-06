@@ -33,7 +33,9 @@ same static binary is the daemon, the remote-connect client, and the operator's 
   daemon that survives (it still holds its port) never leaves clients reading "not running".
 - **On Windows**, `kill` has no SIGTERM: it calls `POST /api/v1/stop` (the graceful path SIGTERM takes
   on Unix, with a restart handoff), then falls back to `TerminateProcess` if the daemon doesn't exit
-  (sessions are then lost).
+  (sessions are then lost). Windows recycles pids fast, so the pid counts as the daemon only while
+  its process was created when the manifest says the daemon started; any other process under that
+  pid is left running and the stale manifest is removed.
 - **Hidden `agent-hook`:** the command a session's settings name for the agent's status line and
   Claude's SessionStart hook (`chimaera agent-hook statusline|session-start --port N --session ID
   --header FILE`, delegated to `chimaera_server::run_agent_hook`): stdin posted to the daemon with

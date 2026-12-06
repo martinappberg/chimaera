@@ -45,6 +45,30 @@ pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 pub const DETACHED_CREATION_FLAGS: u32 =
     DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | crate::CREATE_NO_WINDOW;
 
+/// A [`std::process::Command`] for `program` that opens no console window on
+/// Windows: the daemon (and the app) have no console, so a console-subsystem
+/// child started without `CREATE_NO_WINDOW` gets a window of its own on the
+/// user's desktop. Unix: a plain `Command::new`.
+///
+/// Every production spawn starts here: `clippy.toml` disallows both
+/// `std::process::Command::new` and `tokio::process::Command::new`. An async
+/// spawn is `tokio::process::Command::from(proc::command(program))`, which
+/// keeps the flags and keeps tokio out of this crate. A later
+/// `creation_flags` call replaces these flags rather than adding to them, so
+/// flags set afterwards must carry `CREATE_NO_WINDOW` too, as
+/// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(clippy::disallowed_methods, reason = "the sanctioned constructor")]
+    #[cfg_attr(not(windows), allow(unused_mut, reason = "flags are Windows-only"))]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Spawn `cmd` detached ([`DETACHED_CREATION_FLAGS`]), outside its parent's
 /// job when that is allowed: a terminal, IDE or ssh session that runs its
 /// children in a kill-on-close job would otherwise take the daemon down
@@ -228,6 +252,29 @@ impl ProcessTree {
             windows::kill_on_close(&self.job)
         }
     }
+
+    /// Let a process in the tree leave it when it asks to at spawn
+    /// (`CREATE_BREAKAWAY_FROM_JOB`, which [`spawn_detached`] passes), so
+    /// `chimaera serve --daemonize` typed into a terminal starts a daemon
+    /// that outlives the tab and the daemon that owns the terminal, as the
+    /// new session it makes on Unix does. Without it the job refuses the
+    /// flag, the spawn falls back inside the job, and the daemon dies with
+    /// the tree.
+    ///
+    /// The trade-off: any program in the tree can escape it the same way,
+    /// on purpose. Ordinary descendants (no flag) stay in and still end with
+    /// the tree; only an explicit breakaway leaves, which is no more than a
+    /// Unix program gets from `setsid`. Windows only; a no-op on Unix.
+    pub fn allow_breakaway(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            windows::breakaway_ok(&self.job)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -298,6 +345,25 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
+/// Windows: when `pid`'s process was created, in whole seconds since the Unix
+/// epoch; `None` if it can't be opened or asked. Windows recycles pids
+/// quickly, so a recorded pid names the process it was recorded for only
+/// while this still matches the time recorded with it.
+#[cfg(windows)]
+pub fn pid_started_at(pid: u32) -> Option<u64> {
+    windows::pid_started_at(pid)
+}
+
+/// Windows: [`kill_pid`], but only while the process was created within
+/// `started` (seconds since the Unix epoch). The check and the
+/// `TerminateProcess` go through one handle, which pins the process object,
+/// so a pid recycled in between can't be the one ended. Returns whether the
+/// request was delivered.
+#[cfg(windows)]
+pub fn kill_pid_started_within(pid: u32, started: std::ops::RangeInclusive<u64>) -> bool {
+    windows::kill_pid_started_within(pid, started)
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io;
@@ -307,9 +373,9 @@ mod windows {
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_TIME,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS,
@@ -419,10 +485,20 @@ mod windows {
     }
 
     pub(super) fn kill_on_close(job: &OwnedHandle) -> io::Result<()> {
+        add_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    pub(super) fn breakaway_ok(job: &OwnedHandle) -> io::Result<()> {
+        // Never JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: that would let every
+        // descendant out, and the tree would no longer end with its owner.
+        add_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    fn add_limit_flags(job: &OwnedHandle, flags: u32) -> io::Result<()> {
         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-        // Read first so limits set earlier (`limit_job`) survive the write.
+        // Read first so limits set earlier survive the write.
         let mut info = query_limits(job)?;
-        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags |= flags;
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
@@ -479,6 +555,110 @@ mod windows {
         unsafe { TerminateProcess(process.0, 1) != 0 }
     }
 
+    /// Seconds between 1601-01-01 (the `FILETIME` epoch) and 1970-01-01.
+    const FILETIME_UNIX_OFFSET_SECS: u64 = 11_644_473_600;
+
+    /// The creation time of the process behind `process`, in Unix seconds.
+    fn created_at(process: &OwnedHandle) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is open with query rights; the four FILETIMEs
+        // outlive the call, which fills them.
+        let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) };
+        if ok == 0 {
+            return None;
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (ticks / 10_000_000).checked_sub(FILETIME_UNIX_OFFSET_SECS)
+    }
+
+    pub(super) fn pid_started_at(pid: u32) -> Option<u64> {
+        created_at(&open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)
+    }
+
+    pub(super) fn kill_pid_started_within(
+        pid: u32,
+        started: std::ops::RangeInclusive<u64>,
+    ) -> bool {
+        let Some(process) =
+            open_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
+            return false;
+        };
+        if !created_at(&process).is_some_and(|secs| started.contains(&secs)) {
+            return false;
+        }
+        // SAFETY: the handle is open with terminate rights.
+        unsafe { TerminateProcess(process.0, 1) != 0 }
+    }
+
+    /// The pids of the processes running in `job`, at most 64 (tests).
+    #[cfg(test)]
+    pub(super) fn job_pids(job: &OwnedHandle) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        // The struct's two counts, then the pid array it declares as `[usize; 1]`.
+        const MAX: usize = 64;
+        let mut buf = [0usize; 2 + MAX];
+        // SAFETY: the job handle is open; `buf` is usize-aligned, outlives
+        // the call, and its size is what is passed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        // SAFETY: the call filled the header of the struct at the buffer's start.
+        let list = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let n = (list.NumberOfProcessIdsInList as usize).min(MAX);
+        let ids = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+            / std::mem::size_of::<usize>();
+        buf[ids..ids + n]
+            .iter()
+            .filter_map(|&pid| u32::try_from(pid).ok())
+            .collect()
+    }
+
+    /// The file name of `pid`'s executable (tests).
+    #[cfg(test)]
+    pub(super) fn image_name(pid: u32) -> Option<String> {
+        use windows_sys::Win32::System::Threading::{
+            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        };
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
+        // outlives the call, which writes back how many it used.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+
+    /// `pid`'s priority class, if it can be read (tests).
+    #[cfg(test)]
+    pub(super) fn priority_class(pid: u32) -> Option<u32> {
+        use windows_sys::Win32::System::Threading::GetPriorityClass;
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        // SAFETY: the handle is open; zero is the failure case.
+        let class = unsafe { GetPriorityClass(process.0) };
+        (class != 0).then_some(class)
+    }
+
     pub(super) fn take_ctrl_c() -> io::Result<()> {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
         // SAFETY: a null handler registers nothing; FALSE only clears this
@@ -512,6 +692,54 @@ mod tests {
         let pid = child.id();
         child.wait().expect("wait");
         assert!(!pid_alive(pid));
+    }
+
+    /// A process's creation time reads as "just now" in Unix seconds, and a
+    /// guarded kill ends it only when that time is inside the range given.
+    #[cfg(windows)]
+    #[test]
+    fn a_guarded_kill_needs_the_recorded_start_time() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        // Ends the child if an assertion fails first.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let before = now();
+        let mut child = Reap(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn ping"),
+        );
+        let after = now();
+        let pid = child.0.id();
+        let started = pid_started_at(pid).expect("a live child's start time");
+        assert!(
+            (before.saturating_sub(1)..=after + 1).contains(&started),
+            "{before} <= {started} <= {after}"
+        );
+
+        // A record whose time is not this process's: nothing is ended.
+        assert!(!kill_pid_started_within(pid, 0..=started - 10));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "ended on a stale time"
+        );
+
+        assert!(kill_pid_started_within(pid, started..=started));
+        let ended = std::time::Instant::now();
+        child.0.wait().expect("wait");
+        assert!(ended.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[cfg(windows)]
@@ -625,6 +853,128 @@ mod windows_tests {
         }
     }
 
+    /// Set on the copy of this test binary that
+    /// [`detached_from_a_terminal_job`] starts as its helper.
+    const DETACH_HELPER_ENV: &str = "CHIMAERA_TEST_SPAWN_DETACHED_HELPER";
+
+    /// Not a test of its own: a no-op unless [`DETACH_HELPER_ENV`] is set,
+    /// when it is the process inside the job. It waits for a line on stdin
+    /// (by then the parent has put it in the job), starts a `ping` through
+    /// [`spawn_detached`] and prints its pid.
+    #[test]
+    fn spawn_detached_helper() {
+        if std::env::var_os(DETACH_HELPER_ENV).is_none() {
+            return;
+        }
+        let mut go = String::new();
+        std::io::stdin().read_line(&mut go).expect("go");
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "120", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Left running on purpose (no wait): the parent test watches it
+        // outlive, or die with, the job and ends it.
+        #[allow(clippy::zombie_processes)]
+        let child = spawn_detached(&mut cmd).expect("spawn detached");
+        // libtest may already have written `test … ... ` on this line.
+        println!("\nDETACHED_PID={}", child.id());
+    }
+
+    /// Whether this test process may break away from the job it runs in (if
+    /// any): a harness that runs tests in a job forbidding it leaves nothing
+    /// to observe.
+    fn breakaway_allowed_here() -> bool {
+        let spawned = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let _ = child.wait();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Run [`spawn_detached_helper`] in a kill-on-close job, the way a
+    /// terminal's shell runs (`chimaera-pty`), close the job once the helper
+    /// has exited, and return the pid of the process it detached.
+    fn detached_from_a_terminal_job(allow_breakaway: bool) -> u32 {
+        use std::io::{BufRead, BufReader, Write};
+        let exe = std::env::current_exe().expect("test binary");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "proc::windows_tests::spawn_detached_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(DETACH_HELPER_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(TREE_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn the helper");
+        let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        tree.end_with_owner().expect("kill on close");
+        if allow_breakaway {
+            tree.allow_breakaway().expect("breakaway ok");
+        }
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "go").expect("tell the helper to spawn");
+        drop(stdin);
+        // Read up to the pid, never to the end: the detached process holds
+        // a copy of the helper's inheritable stdout and would keep it open.
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let pid = stdout
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|l| {
+                let digits = l.split("DETACHED_PID=").nth(1)?;
+                let end = digits
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(digits.len());
+                digits[..end].parse::<u32>().ok()
+            })
+            .expect("the helper's detached pid");
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+        drop(tree);
+        pid
+    }
+
+    #[test]
+    fn a_breakaway_spawn_outlives_a_terminal_job_that_allows_it() {
+        if !breakaway_allowed_here() {
+            eprintln!("skipped: this test process may not break away from its own job");
+            return;
+        }
+        let pid = detached_from_a_terminal_job(true);
+        // Let a kill-on-close that did reach it land first.
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = pid_alive(pid);
+        kill_pid(pid);
+        assert!(survived, "the detached process died with the job");
+    }
+
+    #[test]
+    fn without_breakaway_the_detached_spawn_dies_with_the_job() {
+        let pid = detached_from_a_terminal_job(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pid_alive(pid) {
+            if Instant::now() > deadline {
+                kill_pid(pid);
+                panic!("a spawn inside a job that refused breakaway outlived the job");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn a_cpu_limit_ends_a_busy_tree() {
         // The 2 s budget covers powershell's own startup as well.
@@ -654,21 +1004,64 @@ mod windows_tests {
         assert_ne!(code, Some(0), "a 1 GiB allocation passed a 512 MiB limit");
     }
 
+    /// `cmd` waits for a line on stdin before it starts its `ping`, so the
+    /// `ping` is started after the limit is set, whatever the host's load;
+    /// it lives until the test ends the job, and the test finds it in the
+    /// job and reads its priority. The test used to leave all of it to a
+    /// PowerShell script that checked a 2 s `ping` 300 ms after starting it,
+    /// and a loaded host broke that: the limit puts the script itself at
+    /// below-normal priority, so it was starved for minutes behind the
+    /// host's normal-priority work (past `CHILD_DEADLINE`, or past the
+    /// `ping`'s life), and it could start the `ping` before the test had put
+    /// it in the job. `cmd` needs next to no CPU to start the `ping`, and
+    /// nothing below normal priority is waited on to finish.
     #[test]
     fn below_normal_priority_reaches_a_process_started_later() {
-        let mut child = powershell(
-            "$c = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','3','127.0.0.1'; \
-             Start-Sleep -Milliseconds 300; \
-             if ((Get-Process -Id $c.Id).PriorityClass -eq 'BelowNormal') { exit 0 } else { exit 9 }",
-        )
-        .spawn()
-        .expect("spawn");
-        let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        use std::io::Write;
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p go= & ping -n 600 127.0.0.1 >NUL"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(TREE_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn");
+        let leader = child.id();
+        let tree = ProcessTree::adopt(leader).expect("adopt");
         tree.limit(JobLimits {
             below_normal_priority: true,
             ..JobLimits::default()
         })
         .expect("limit");
-        assert_eq!(wait_within(&mut child, CHILD_DEADLINE), Some(0));
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "go").expect("tell cmd to start the ping");
+        drop(stdin);
+
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        let ping = loop {
+            let ping = windows::job_pids(&tree.job).into_iter().find(|&pid| {
+                pid != leader
+                    && windows::image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"))
+            });
+            if let Some(pid) = ping {
+                break pid;
+            }
+            if Instant::now() > deadline {
+                tree.kill();
+                panic!("no ping started in the job within {CHILD_DEADLINE:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // Set when the process is created in the job: nothing to wait for.
+        let class = windows::priority_class(ping);
+        tree.kill();
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+        assert_eq!(
+            class,
+            Some(BELOW_NORMAL_PRIORITY_CLASS),
+            "the later process's priority class"
+        );
     }
 }

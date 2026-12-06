@@ -51,6 +51,9 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "request_notification_permission",
     "open_notification_settings",
     "test_notification",
+    "menu_state",
+    "menu_action",
+    "title_bar_shown",
     "check_app_update",
     "app_update_status",
     "begin_update",
@@ -78,6 +81,9 @@ pub const DAEMON_UI_COMMANDS: &[&str] = &[
     "answer_askpass",
     "list_askpass",
     "cache_appearance",
+    "wsl_beta_status",
+    "wsl_beta_dismiss",
+    "wsl_beta_stop",
 ];
 
 /// Who may invoke a daemon-window command. Every daemon page holds the same
@@ -151,6 +157,15 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     ("request_notification_permission", Authority::AnyWindow),
     ("open_notification_settings", Authority::AnyWindow),
     ("test_notification", Authority::AnyWindow),
+    // The Windows title bar (an error elsewhere): the caller's own window
+    // (its buttons, its menu's state, its caption window). What reaches
+    // beyond it is checked per item as local-only: Quit and New Window in
+    // `menu::run_for_window`, Paste (this machine's clipboard) in
+    // `title_bar::edit_command`. Help's pages open fixed project URLs in the
+    // browser from any window, as `open_external` opens any http(s) link.
+    ("menu_state", Authority::AnyWindow),
+    ("menu_action", Authority::AnyWindow),
+    ("title_bar_shown", Authority::AnyWindow),
     ("check_app_update", Authority::AnyWindow),
     ("app_update_status", Authority::AnyWindow),
     ("begin_update", Authority::LocalOnly),
@@ -184,4 +199,8 @@ pub const COMMAND_AUTHORITY: &[(&str, Authority)] = &[
     ("answer_askpass", Authority::AnyWindow),
     ("list_askpass", Authority::AnyWindow),
     ("cache_appearance", Authority::AnyWindow),
+    // Names a distro on this machine and runs wsl.exe here.
+    ("wsl_beta_status", Authority::LocalOnly),
+    ("wsl_beta_dismiss", Authority::LocalOnly),
+    ("wsl_beta_stop", Authority::LocalOnly),
 ];

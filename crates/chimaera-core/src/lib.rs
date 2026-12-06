@@ -1,4 +1,11 @@
 //! Shared types and helpers for the chimaera daemon and CLI.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod cluster;
 pub mod paths;
@@ -346,7 +353,7 @@ fn resolve_login_shell(
 /// CREATE_NO_WINDOW for child-process spawns: a windowless GUI parent
 /// otherwise flashes a console per spawned console-subsystem child (wsl.exe,
 /// ssh.exe, curl.exe). One shared constant so the spawn-flag discipline
-/// can't drift between crates.
+/// can't drift between crates; `proc::command` sets it on every spawn.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

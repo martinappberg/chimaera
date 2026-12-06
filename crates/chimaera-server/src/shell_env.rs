@@ -296,7 +296,7 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
     let nonce = chimaera_core::generate_token();
     let start = format!("chimaera-env-{nonce}-start");
     let end = format!("chimaera-env-{nonce}-end");
-    let mut command = tokio::process::Command::new(&source.shell);
+    let mut command = tokio::process::Command::from(chimaera_core::proc::command(&source.shell));
     command
         .arg("-ilc")
         .arg(capture_script(&source.shell, &start, &end))
@@ -570,8 +570,10 @@ static CACHE: LazyLock<Arc<ShellEnvCache>> = LazyLock::new(Default::default);
 pub(crate) async fn ready() {
     // Tests never read the developer's own rc files: it would make their
     // spawns depend on the machine, and cost a login shell per test binary.
-    // Windows has no rc files to read: a variable the user sets lives in the
-    // registry, which the daemon's own environment already carries.
+    // Windows has no login shell: the user's PowerShell profile runs in the
+    // prelude capture, before the prelude (`environment::powershell`), and
+    // the daemon's own environment follows the registry
+    // (`environment::registry`).
     if cfg!(test) || cfg!(windows) {
         return;
     }

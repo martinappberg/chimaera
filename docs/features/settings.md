@@ -127,8 +127,14 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   CLI reports no login reads "Installed · Not signed in" with a **Sign in** that opens the sign-in
   card under the row (the same card a chat shows; [agents.md › Sign in](agents.md#sign-in)) — the
   card follows the login and the row refreshes when the CLI confirms it. Antigravity's chat setup
-  installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
-  Installation progress follows a retained daemon result from the terminal's actual exit status, with bounded polling only while
+  installs Google's companion on macOS and Linux, for an agy older than `agy acp`; Windows has no
+  companion, so its row never offers it (an agy too old to chat reads "Needs an update" instead).
+  Advanced holds custom executable paths, Reinstall and Uninstall.
+  None of these needs an open workspace: agents are installed and signed in per host, and Settings
+  over Home acts on the host whose daemon serves the window (this machine for local Home, the
+  remote host for its own Home).
+  Installation progress follows the daemon's retained setup result (the install runs inside the
+  daemon, never in a terminal), with bounded polling only while
   Settings is visible. Re-checking and saving another row preserve unfinished path edits. The
   panel reads the catalog when it shows and again whenever the window regains focus while it is
   shown, so an agent installed in another terminal appears without Check for updates

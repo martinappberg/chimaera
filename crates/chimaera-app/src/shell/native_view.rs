@@ -633,6 +633,15 @@ fn close_view(app: &AppHandle, label: &str) {
     native::close(app, label.to_string());
 }
 
+/// The page's title bar in top-level window `window` came or went (Windows,
+/// on the main thread): its views keep out of the title row only while the
+/// bar shows, and a placement the page sent around the change was laid out
+/// for the other state.
+#[cfg(windows)]
+pub(super) fn title_bar_changed(window: isize) {
+    win::relayout(window);
+}
+
 /// Close every view `owner` holds: its page navigated or reloaded (the new
 /// page knows nothing of them), or its window is going.
 pub(super) fn close_owned(app: &AppHandle, owner: &str) {

@@ -39,6 +39,7 @@ One line each; the full ownership per file is in the
 | `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal (`ssh -t`, or over the relay the `--relay-terminal` bridge), the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
+| `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |
 | `shell/notices.rs` | Notices → OS notifications, suppression, click routing, badges ([feature](../../docs/features/notifications.md)). |
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
 | `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
@@ -49,8 +50,10 @@ One line each; the full ownership per file is in the
 | `notify.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays; Windows: the AppUserModelID toasts and the taskbar use. |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
+| `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
-| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; on Windows the page runs its chords, since WebView2 keeps them from the menu); the tray status item. |
+| `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
+| `tauri.windows.conf.json` · `installer/` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` · `crates/chimaera-app/scripts/nsis-upstream.mjs` | Windows bundling, a one-click installer: `installer/installer.nsi` forks Tauri's NSIS template (every change marked `chimaera:`; a double-click takes Tauri's passive path, then opens the app), `installer/window.nsh` (the hooks include) restyles MUI2's window into one compact view, `installer/English.nsh` holds every string (UTF-8 with no BOM: the bundler adds one). `nsis-upstream.mjs` prints the installed CLI's template for re-merging. `icons/windows/icon.ico` is the tile-less Windows icon (exe, taskbar, tray, shortcuts, the installer's window); `npm run icon:windows` regenerates it (never hand-edit it); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
 
 ## Invariants / gotchas
 
@@ -65,6 +68,13 @@ One line each; the full ownership per file is in the
 - **The active-install ping never grows silently:** a new `Payload` field means the
   key-set test, the Worker in `infra/active-ping/`, TELEMETRY.md and a release note
   change together ([feature](../../docs/features/telemetry.md)).
+- **The Windows installer is a fork of the pinned Tauri CLI's template;** bumping
+  `@tauri-apps/cli` means merging its new template into `installer/installer.nsi`
+  first (`update.rs`'s tests fail until the fork's header names the new version), and
+  the fork must keep reading the updater's `/P` `/S` `/UPDATE` `/R` `/ARGS`, and must keep
+  stopping a running daemon from its folder in-band (`POST /api/v1/stop`) before Restart
+  Manager's hard close
+  ([feature](../../docs/features/native-app.md#windows-the-native-daemon-beta)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
   ([detail](REFERENCE.md#signing-notarization-and-the-plugin-smoke)).

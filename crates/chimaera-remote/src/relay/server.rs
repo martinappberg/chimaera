@@ -326,7 +326,7 @@ fn shell(command: &str) -> Command {
         let shell = std::env::var_os("SHELL")
             .filter(|s| std::path::Path::new(s).is_absolute())
             .unwrap_or_else(|| "/bin/sh".into());
-        let mut cmd = Command::new(shell);
+        let mut cmd = Command::from(chimaera_core::proc::command(shell));
         cmd.arg("-c").arg(command);
         // Its own process group: the handle a hangup needs.
         cmd.process_group(0);
@@ -337,7 +337,7 @@ fn shell(command: &str) -> Command {
         // Not a supported remote (the connect scripts are POSIX sh), but the
         // relay still runs commands faithfully where it is started: through
         // cmd.exe, in a job that ends with the stream.
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = Command::from(chimaera_core::proc::command("cmd.exe"));
         cmd.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
         cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
         cmd
@@ -541,9 +541,10 @@ fn staged_by(name: &str) -> Option<(&str, &str, u32)> {
 ///
 /// `of` keeps it to one target's files. Without it, every target's are
 /// looked at, and so is what the bootstrap script stages a build in
-/// (`<target>.new.<its shell's pid>`, see [`super::bootstrap`]), which the
-/// script removes itself unless a signal ends it mid-copy; that name carries
-/// no node, so only its age counts. `own` says this process's own count as
+/// (`<target>.new.<node>.<its shell's pid>`, or `<target>.new.<pid>` from an
+/// older script, see [`super::bootstrap`]), which the script removes itself
+/// unless a signal ends it mid-copy; its node is spelled unlike
+/// [`staged_node`]'s (and an older one has none), so only its age counts. `own` says this process's own count as
 /// dead too: true only before it has staged anything (its pid was a dead
 /// relay's once). Reads a directory on a network filesystem: off the
 /// reactor.
@@ -587,10 +588,21 @@ pub(crate) fn sweep_staged(dir: &Path, of: Option<&str>, own: bool) -> usize {
     removed
 }
 
-/// Whether `name` is a file the bootstrap script stages a build in.
+/// Whether `name` is a file the bootstrap script stages a build in:
+/// `<target>.new.<node>.<pid>`, or `<target>.new.<pid>` from a script that
+/// predates the node in the name.
 fn bootstrap_staged(name: &str) -> bool {
+    let pid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let node = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
     name.rsplit_once(".new.")
-        .is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|(_, by)| match by.rsplit_once('.') {
+            Some((by_node, by_pid)) => node(by_node) && pid(by_pid),
+            None => pid(by),
+        })
 }
 
 /// [`sweep_staged`] over the folder this relay is installed in, where the

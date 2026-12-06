@@ -91,6 +91,9 @@
     onFind,
   }: Props = $props();
 
+  /** This bar's part in the Windows title bar row (windowChrome.ts). */
+  const titleRole = $derived(ctrl.titleBarRole(node.id));
+
   const activeSession = $derived.by(() => {
     const tab = node.tabs[node.active];
     return tab !== undefined && tab.surface === "terminal"
@@ -493,6 +496,9 @@
   function onBarPointerDown(e: PointerEvent): void {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest("[data-tab-index], button, .pane-grip") !== null) return;
+    // In the Windows title bar row the free space is the window's caption:
+    // the OS drags the window from it, so the page must not start a tab drag.
+    if (titleRole !== null) return;
     const active = node.tabs[node.active];
     if (active !== undefined) ctrl.dragTab(e, node.id, node.active, active);
   }
@@ -674,7 +680,8 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="bar" bind:this={el} onpointerdowncapture={onBarPointerDown} oncontextmenu={(e) => contextMenu.openAt(e, paneMenu())}>
+<div class="bar" class:title-bar={titleRole !== null} class:corner={titleRole === "corner"} data-title-drag={titleRole !== null ? "" : undefined}
+  bind:this={el} onpointerdowncapture={onBarPointerDown} oncontextmenu={(e) => contextMenu.openAt(e, paneMenu())}>
   <!-- .strip owns the edge fades + the "more" control; .tabs is the
        scroller (hidden scrollbar, wheel → sideways). -->
   <div class="strip" class:clip-left={clip.left} class:clip-right={clip.right} class:over={clip.over}
@@ -955,6 +962,11 @@
       </button>
     {/if}
   </div>
+  {#if titleRole !== null}
+    <!-- The title row's free space after the tabs: the window's caption, kept
+         out of the tab scroller (see .title-gap) and never squeezed away. -->
+    <div class="title-gap" aria-hidden="true"></div>
+  {/if}
 
   <!-- Link chips: on an agent's terminal view, the complete map of what it
        holds; on a linked terminal, the way back to its agent. Always visible
@@ -1189,6 +1201,66 @@
     border-bottom: 1px solid var(--edge);
     padding: 0 4px 0 0;
     user-select: none;
+  }
+
+  /* In the Windows title bar row (windowChrome.ts) the bar is the row's
+     height, its free space is the window's caption, and the corner pane's
+     bar leaves the window buttons' room. Only what acts takes the clicks
+     back: tabs, buttons, the grip; the gaps between them stay caption. */
+  .bar.title-bar {
+    height: var(--title-bar-height);
+  }
+  .bar.title-bar.corner {
+    padding-right: calc(var(--title-controls-width) - 4px);
+  }
+  .bar.title-bar .pane-grip {
+    -webkit-app-region: no-drag;
+  }
+  /* WebView2 builds the window's drag and no-drag regions from each
+     element's box, unclipped by its scroller: a tab scrolled out of view
+     still punched a no-drag hole where it would be, over a neighbouring
+     pane's free space or the rail's header. So the scroller is one no-drag
+     box (its visible rect) and nothing inside it names a region of its own
+     (the property inherits, hence `initial`); the free space moves out of
+     it, into .title-gap. */
+  .bar.title-bar .tabs {
+    -webkit-app-region: no-drag;
+  }
+  .bar.title-bar .tabs :global(*) {
+    -webkit-app-region: initial;
+  }
+  /* The region is inherited, so the edge fades (absolutely placed, and past
+     the strip's own box when it is squeezed narrow) carried the bar's drag
+     onto the next pane's buttons. They name none. */
+  .bar.title-bar .strip::before,
+  .bar.title-bar .strip::after {
+    -webkit-app-region: initial;
+  }
+  /* The strip takes the free space first, up to its tabs' own width, and
+     never any of the controls' (a zero basis); the gap gets the rest. */
+  .bar.title-bar .strip {
+    flex: 1000 1 0;
+    max-width: max-content;
+  }
+  /* At least a grab's width of caption in every pane, however many tabs:
+     the strip gives way first (it scrolls). */
+  .title-gap {
+    flex: 1 0 var(--title-drag-min);
+  }
+  /* A narrow corner pane (three panes in a row at the window's minimum
+     width): its right-hand controls give way from the start, keeping the
+     actions menu, rather than slide under the window buttons. */
+  @container pane-chrome (max-width: 160px) {
+    .bar.title-bar.corner .bar-right {
+      flex-shrink: 1;
+      min-width: 0;
+      justify-content: flex-end;
+      overflow-x: clip;
+    }
+    /* So do the strip and the caption gap, ahead of the controls. */
+    .bar.title-bar.corner .title-gap {
+      flex: 1 1 0;
+    }
   }
 
   /* --- the tab strip ------------------------------------------------------

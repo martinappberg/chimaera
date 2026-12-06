@@ -35,6 +35,7 @@ mod print_frame;
 mod restore;
 #[cfg(test)]
 mod surface_tests;
+pub(crate) mod title_bar;
 mod unsaved;
 #[cfg(windows)]
 mod webview_drop;
@@ -164,6 +165,9 @@ pub struct Shell {
     /// through): window teardown during quit must NOT remove records from the
     /// registry, or quitting would forget every window.
     quitting: AtomicBool,
+    /// Set by the first [`quit_teardown`]: the Windows update's exit runs it
+    /// from the updater's hook, and nothing may run it twice.
+    torn_down: AtomicBool,
     /// The last destroyed workbench needs a local Home before automatic exit.
     /// Consumed only by the runtime's last-window exit, never explicit Quit.
     last_close_needs_home: AtomicBool,
@@ -1068,20 +1072,24 @@ pub(crate) fn show_local_home(
 /// `open_ui_window` and `report_window_scope`); false before startup, and for
 /// a login-node terminal window (`cluster_open_terminal`): daemon-served, but a
 /// bare terminal page with no settings surface and no `menu` listener.
+#[cfg(not(windows))]
 pub(crate) fn focused_daemon_open(app: &AppHandle) -> bool {
-    let Some(focused) = app
-        .webview_windows()
+    app.webview_windows()
         .into_values()
         .find(crate::shell::window_has_focus)
-    else {
-        return false;
-    };
+        .is_some_and(|focused| daemon_window_open(app, focused.label()))
+}
+
+/// Whether the window `label` is a managed daemon window with a settings
+/// surface (Home or a workspace): `focused_daemon_open` for the focused
+/// window, and the Windows title bar's menu for its own.
+pub(crate) fn daemon_window_open(app: &AppHandle, label: &str) -> bool {
     let Some(shell) = app.try_state::<Shell>() else {
         return false;
     };
     // Two short locks, never held together.
     let stable_id = lock(&shell.windows)
-        .get(focused.label())
+        .get(label)
         .map(|scope| scope.stable_id.clone());
     match stable_id {
         Some(id) => !lock(&shell.terminal_windows).contains_key(&id),
@@ -1118,6 +1126,7 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
             registry: Mutex::new(WindowRegistry::load_default()),
             appearance: Mutex::new(crate::appearance::AppearanceCache::load_default()),
             quitting: AtomicBool::new(false),
+            torn_down: AtomicBool::new(false),
             last_close_needs_home: AtomicBool::new(false),
             unsaved: Mutex::new(unsaved::Guard::default()),
             drags: Mutex::new(HashMap::new()),
@@ -1342,6 +1351,9 @@ pub fn run() {
             commands::answer_askpass,
             commands::list_askpass,
             commands::cache_appearance,
+            commands::wsl_beta_status,
+            commands::wsl_beta_dismiss,
+            commands::wsl_beta_stop,
             commands::report_window_scope,
             commands::report_window_view,
             commands::report_unsaved,
@@ -1351,6 +1363,9 @@ pub fn run() {
             commands::request_notification_permission,
             commands::open_notification_settings,
             commands::test_notification,
+            commands::menu_state,
+            commands::menu_action,
+            commands::title_bar_shown,
         ])
         .on_window_event(|window, event| {
             let Some(shell) = window.try_state::<Shell>() else {
@@ -1580,51 +1595,98 @@ pub fn run() {
                     lock(&state.registry).save_if_dirty();
                 }
             }
-            tauri::RunEvent::Exit => {
-                // Kill tunnel children so forwarded ports don't leak past
-                // the app (the daemons keep running by design).
-                if let Some(state) = app.try_state::<Shell>() {
-                    lock(&state.registry).save_if_dirty();
-                    // Login-node terminals end with the app: a quit does not
-                    // reliably deliver each window's Destroyed first.
-                    cluster::end_all_terminals(app);
-                    cluster::end_attached_jobs(app);
-                    // An in-flight connect would otherwise finish after the
-                    // drain below and leave its tunnel's ssh behind.
-                    let in_flight: Vec<String> = lock(&state.connecting).keys().cloned().collect();
-                    for alias in in_flight {
-                        connect::cancel_connect(app, &alias);
-                    }
-                    tauri::async_runtime::block_on(async {
-                        let tunnels: Vec<_> =
-                            state.tunnels.lock().await.drain().map(|(_, t)| t).collect();
-                        // Compute-node tunnels too: closing a job's window
-                        // does not tear its forward down (a reconnect to the
-                        // same job reuses it), so quit is their cleanup.
-                        let compute: Vec<_> = state
-                            .compute_tunnels
-                            .lock()
-                            .await
-                            .drain()
-                            .map(|(_, t)| t)
-                            .collect();
-                        let mut closes: Vec<TunnelClose> = Vec::new();
-                        for tunnel in tunnels {
-                            closes.push(Box::pin(tunnel.close()));
-                        }
-                        for tunnel in compute {
-                            closes.push(Box::pin(tunnel.close()));
-                        }
-                        close_all_within(closes, QUIT_TUNNEL_DEADLINE).await;
-                    });
-                    // The relay connections last: the closes above may ride
-                    // them. Each is one ssh of ours and, on the host, one
-                    // `chimaera relay` that must not outlive this app.
-                    chimaera_remote::transport::disconnect_all();
-                }
-            }
+            tauri::RunEvent::Exit => quit_teardown(app),
             _ => {}
         });
+}
+
+/// How long quit waits for the tunnel maps' locks before closing whatever it
+/// got: a task holding one across a stuck await must not hold the exit.
+const QUIT_TUNNEL_LOCK_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Everything this process owns that must not outlive it: login-node
+/// terminals, attached jobs (their `srun` would otherwise hold the allocation
+/// to its time limit), in-flight connects, tunnels and compute tunnels (their
+/// ssh children), the relay connections (each a `chimaera relay` on its
+/// host), and a last save of the window set. The daemons keep running by
+/// design.
+///
+/// Runs once, from `RunEvent::Exit` and, on Windows, from the updater's
+/// `on_before_exit` hook: the update's install launches the installer and
+/// then calls `std::process::exit`, which never reaches `RunEvent::Exit`.
+/// Blocking (it drives the tunnel closes to completion with `block_on`), so
+/// call it from the main thread or a blocking-pool thread, never from inside
+/// an async task.
+pub(crate) fn quit_teardown(app: &AppHandle) {
+    let Some(state) = app.try_state::<Shell>() else {
+        return;
+    };
+    if state.torn_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!("quit: ending this process's jobs, terminals, tunnels and relays");
+    // Normally already set by ExitRequested; the update's exit has none, and
+    // the window and tunnel events this teardown causes must read it.
+    state.quitting.store(true, Ordering::Relaxed);
+    lock(&state.registry).save_if_dirty();
+    // Login-node terminals end with the app: a quit does not reliably deliver
+    // each window's Destroyed first.
+    cluster::end_all_terminals(app);
+    cluster::end_attached_jobs(app);
+    // An in-flight connect would otherwise finish after the drain below and
+    // leave its tunnel's ssh behind.
+    let in_flight: Vec<String> = lock(&state.connecting).keys().cloned().collect();
+    for alias in in_flight {
+        connect::cancel_connect(app, &alias);
+    }
+    tauri::async_runtime::block_on(async {
+        let taken = tokio::time::timeout(QUIT_TUNNEL_LOCK_DEADLINE, async {
+            let tunnels: Vec<_> = state.tunnels.lock().await.drain().map(|(_, t)| t).collect();
+            // Compute-node tunnels too: closing a job's window does not tear
+            // its forward down (a reconnect to the same job reuses it), so
+            // quit is their cleanup.
+            let compute: Vec<_> = state
+                .compute_tunnels
+                .lock()
+                .await
+                .drain()
+                .map(|(_, t)| t)
+                .collect();
+            (tunnels, compute)
+        })
+        .await;
+        let Ok((tunnels, compute)) = taken else {
+            // Any tunnels already drained were dropped with the future, and
+            // dropping one kills its ssh child.
+            tracing::warn!("a tunnel map stayed locked at quit; its tunnels were not closed");
+            return;
+        };
+        let mut closes: Vec<TunnelClose> = Vec::new();
+        for tunnel in tunnels {
+            closes.push(Box::pin(tunnel.close()));
+        }
+        for tunnel in compute {
+            closes.push(Box::pin(tunnel.close()));
+        }
+        close_all_within(closes, QUIT_TUNNEL_DEADLINE).await;
+    });
+    // The relay connections last: the closes above may ride them. Each is one
+    // ssh of ours and, on the host, one `chimaera relay` that must not outlive
+    // this app.
+    chimaera_remote::transport::disconnect_all();
+}
+
+/// The exit [`quit_teardown`] ran for did not happen (Windows: the installer
+/// failed to start after the updater's hook). The app carries on, so a later
+/// quit must tear down what it opens from here, and window closes must edit
+/// the registry again.
+#[cfg(windows)]
+pub(crate) fn quit_teardown_abandoned(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Shell>() {
+        if state.torn_down.swap(false, Ordering::SeqCst) {
+            state.quitting.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@
 *.jpeg binary
 *.gif binary
 *.ico binary
+*.bmp binary
 *.icns binary
 *.webp binary
 *.woff binary

@@ -424,7 +424,7 @@ fn open_failure(e: &std::io::Error, pack: &str) -> String {
 
 /// The version a slot's `current` link names, if it is a name an install
 /// writes: one plain component in a version's characters.
-fn version_name(target: &[u8]) -> Option<&str> {
+pub(super) fn version_name(target: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(target).ok()?;
     let ok = !name.is_empty()
         && name.len() <= 64

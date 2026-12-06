@@ -257,4 +257,27 @@ describe("composeShellPathReference", () => {
     expect(powershellEscapePath("C:/x/$env.txt")).toBe("'C:\\x\\$env.txt'");
     expect(powershellEscapePath("")).toBe("''");
   });
+
+  it("doubles PowerShell's typographic single quotes too", () => {
+    expect(powershellEscapePath("C:/Users/me/Martin\u2019s notes.md")).toBe(
+      "'C:\\Users\\me\\Martin\u2019\u2019s notes.md'",
+    );
+    for (const q of ["\u2018", "\u2019", "\u201A", "\u201B"]) {
+      expect(powershellEscapePath(`C:/a${q}b`)).toBe(`'C:\\a${q}${q}b'`);
+    }
+    // A name that would close the string and run a command stays one literal.
+    expect(powershellEscapePath("C:/x\u2019; calc; \u2018.txt")).toBe(
+      "'C:\\x\u2019\u2019; calc; \u2018\u2018.txt'",
+    );
+    // Double quotes are literal inside a verbatim string; left alone.
+    expect(powershellEscapePath("C:/a \u201Cb\u201D.txt")).toBe("'C:\\a \u201Cb\u201D.txt'");
+  });
+
+  it("relates a Windows path to a cwd typed in another case", () => {
+    expect(composeShellPathReference("C:/Users/me/proj/src/x.ts", "C:/users/me/proj")).toBe(
+      "src\\x.ts ",
+    );
+    expect(workspaceRelative("//SRV/Share/w/A.txt", "//srv/share/W")).toBe("A.txt");
+    expect(workspaceRelative("/W/a", "/w")).toBe("/W/a");
+  });
 });

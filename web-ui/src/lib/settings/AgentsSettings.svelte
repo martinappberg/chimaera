@@ -26,6 +26,9 @@
     agy: "agents.agy.path", grok: "agents.grok.path", cursor: "agents.cursor.path",
   };
   const pathKey = (id: string): AgentPathKey | undefined => pathKeys[id];
+  /** Null over Home. Agents are per host and the host is the daemon serving
+   *  this page, so install and sign-in work without a workspace; one that is
+   *  open still lends a sign-in its folder and prelude. */
   const wsId = getActiveWorkspaceId();
   let loading = $state(true);
   let loadError = $state<string | null>(null);
@@ -84,7 +87,7 @@
       // A fast installer can finish during the initial executable probes.
       // Reconcile once after that result so a reload cannot retain stale
       // “needs setup” rows after successful installation.
-      if (list.some(a => (a.installation && !a.installation.running) || (a.setup && !a.setup.running))) list = await pollAgents();
+      if (list.some(a => a.setup && !a.setup.running)) list = await pollAgents();
       syncInputs(list);
     }
     catch (e) { loadError = e instanceof Error ? e.message : "Couldn't load agents"; }
@@ -132,11 +135,11 @@
   }
 
   function install(a: AgentInfo, action: SetupAction = "install", showResult = false): void {
-    if (wsId !== null) openAgentSetup(a, wsId, action, showResult);
+    openAgentSetup(a, wsId, action, showResult);
   }
 
   $effect(() => {
-    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.installation?.running || a.signIn?.operation?.running)) return;
+    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.signIn?.operation?.running)) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
@@ -171,7 +174,7 @@
   <div class="cards">
     {#each $agentCatalog as a (a.id)}
       {@const status = agentUpdateStatus(a)}
-      {@const busy = a.setup?.running || a.installation?.running}
+      {@const busy = a.setup?.running}
       {@const key = pathKey(a.id)}
       <article>
         <div class="main">
@@ -185,21 +188,20 @@
           </div>
           <div class="actions">
             {#if a.setup?.running}<button class="btn" onclick={() => install(a, "install", true)}>View progress</button>
-            {:else if a.installation?.running}<span class="detail" role="status">Installing in a terminal…</span>
             {:else if !a.installed && a.unchecked !== null}
               <!-- It may well be installed: look again, never install over it. -->
               <button class="btn primary" disabled={$agentRechecks.has(a.id)} onclick={() => void recheck(a)}>{$agentRechecks.has(a.id) ? "Checking…" : "Retry"}</button>
             {:else if (!a.installed || a.chatSetupRequired) && a.managedInstall}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
+              <button class="btn primary" onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
             {:else if a.managed && (a.updateAvailable || a.outdated)}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a, "update")}>Update</button>
+              <button class="btn primary" onclick={() => void install(a, "update")}>Update</button>
             {:else if (!a.installed || a.updateAvailable || a.outdated) && a.installUrl}
               <button class="link" onclick={() => openInSystemBrowser(a.installUrl!)}>{a.installed ? "Update instructions ↗" : "Install instructions ↗"}</button>
             {/if}
             <!-- Sign-in is its own need, beside an update or a missing chat
                  companion rather than behind them. -->
             {#if a.installed && needsSignIn(a) && !busy && !signingIn[a.id] && !a.signIn?.operation?.running}
-              <button class="btn primary" disabled={wsId === null} onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
+              <button class="btn primary" onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
             {/if}
           </div>
         </div>
@@ -209,7 +211,6 @@
             <AgentSignInCard agent={a} workspaceId={wsId} autostart={signingIn[a.id] === true && !a.signIn?.operation?.running} onSignedIn={() => { signingIn[a.id] = false; void load(); }} onDismiss={() => { signingIn[a.id] = false; }} />
           </div>
         {/if}
-        {#if a.installation?.running && !a.setup?.running}<p class="notice">Follow this installation in its terminal in the sidebar.</p>{/if}
         {#if a.setup && !busy}<button class="link setup-result" onclick={() => install(a, "install", true)}>{a.setup.phase === "failed" ? "Setup needs attention — view result" : a.setup.phase === "cancelled" ? "Installation cancelled — view result" : "View installation result"}</button>{/if}
         {#if messages[a.id]}<p class="notice" role="status">{messages[a.id]}</p>{/if}
         {#if rowError[a.id]}<p class="err" role="alert">{rowError[a.id]}</p>{/if}
@@ -252,12 +253,12 @@
               <label>Custom chat executable
                 <input bind:value={inputs["agents.agy.chatPath"]} placeholder="Automatic" spellcheck="false" disabled={saving[a.id]} />
               </label>
-              <p class="detail">Chat uses Google's separate companion. Set up chat installs it alongside Antigravity.</p>
+              <p class="detail">Chat runs through agy itself (<code>agy acp</code>, agy 1.5.15 and newer). Set this only to chat through another agy or Google's separate chat server.</p>
             {/if}
             <div class="advanced-actions">
               {#if key !== undefined}<button class="btn" disabled={saving[a.id] || ((inputs[key] ?? "") === getSetting(key) && (a.id !== "agy" || (inputs["agents.agy.chatPath"] ?? "") === getSetting("agents.agy.chatPath")))} onclick={() => void save(a)}>{saving[a.id] ? "Saving…" : "Save"}</button>{/if}
               {#if a.managed}
-                <button class="link" disabled={busy || wsId === null} onclick={() => void install(a, "reinstall")}>Reinstall</button>
+                <button class="link" disabled={busy} onclick={() => void install(a, "reinstall")}>Reinstall</button>
                 <button class="link danger" disabled={busy || removing} onclick={() => { uninstallError = null; uninstallAsk = a; }}>Uninstall</button>
               {/if}
             </div>

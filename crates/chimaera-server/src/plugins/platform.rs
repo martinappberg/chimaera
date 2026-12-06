@@ -246,9 +246,7 @@ pub(crate) struct ProgramDecl {
 /// None when there is no home to expand.
 pub(crate) fn also_dir(dir: &str) -> Option<std::path::PathBuf> {
     match dir.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join(rest)),
+        Some(rest) => chimaera_core::paths::home_dir().map(|h| h.join(rest)),
         None => Some(std::path::PathBuf::from(dir)),
     }
 }

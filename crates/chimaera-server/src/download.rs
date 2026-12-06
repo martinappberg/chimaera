@@ -616,7 +616,7 @@ fn zip_entry_name(root_name: &str, relative: &std::path::Path, directory: bool) 
 /// to UTC (0) if `date` misbehaves.
 #[cfg(unix)]
 async fn local_utc_offset() -> i64 {
-    match tokio::process::Command::new("date")
+    match tokio::process::Command::from(chimaera_core::proc::command("date"))
         .arg("+%z")
         .output()
         .await
@@ -946,7 +946,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!(
+        let base = chimaera_core::test_support::temp_path(format!(
             "chimaera-zip-junction-{}-{nonce}",
             std::process::id()
         ));

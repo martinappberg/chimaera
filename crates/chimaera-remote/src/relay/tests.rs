@@ -596,20 +596,25 @@ fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
         file(&format!("other.part-{here}-{me}-9"), true);
         file("chimaera.part-another-node-77-0", false);
         file("chimaera.new.4242", false);
+        file("chimaera.new.login-2.4244", false);
         file("notes.part-two", true);
         file("chimaera.part-", true);
         file("chimaera.new.old", true);
+        file("chimaera.new.a.b.12", true);
         // What goes: a dead relay's copy on this node, another node's that
         // nothing has written to for hours, and the bootstrap's when it is
-        // that old.
+        // that old (named by an older script, or with its node).
         file(&format!("chimaera.part-{here}-{dead}-3"), false);
         file("chimaera.part-another-node-77-1", true);
         file("chimaera-relay.new.4243", true);
+        file("chimaera-relay.new.login-1.4245", true);
     };
     let kept = |extra: &[&str]| {
         let mut kept = vec![
             "chimaera".to_string(),
             "chimaera.new.4242".to_string(),
+            "chimaera.new.a.b.12".to_string(),
+            "chimaera.new.login-2.4244".to_string(),
             "chimaera.new.old".to_string(),
             "chimaera.part-".to_string(),
             "chimaera.part-another-node-77-0".to_string(),
@@ -624,19 +629,22 @@ fn staged_files_nothing_is_writing_are_swept_and_the_rest_are_left() {
 
     // Every target, as a relay sweeps where it is installed when it starts.
     fill();
-    assert_eq!(sweep_staged(&dir, None, false), 3);
+    assert_eq!(sweep_staged(&dir, None, false), 4);
     assert_eq!(names(), kept(&[]));
 
     // One target's only, as a copy sweeps before it stages its own: other
     // targets' files and the bootstrap's are not its to judge.
     fill();
     assert_eq!(sweep_staged(&dir, Some("chimaera"), false), 2);
-    assert_eq!(names(), kept(&["chimaera-relay.new.4243"]));
+    assert_eq!(
+        names(),
+        kept(&["chimaera-relay.new.4243", "chimaera-relay.new.login-1.4245"])
+    );
 
     // A relay that has staged nothing yet: a file under its own pid is a
     // dead relay's, whose pid it was.
     fill();
-    assert_eq!(sweep_staged(&dir, None, true), 5);
+    assert_eq!(sweep_staged(&dir, None, true), 6);
     assert!(!names().iter().any(|name| name.contains(&format!("-{me}-"))));
 
     // A folder that is not there is nothing to sweep.

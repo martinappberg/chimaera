@@ -155,6 +155,212 @@ References: [Apple Developer ID](https://developer.apple.com/help/account/certif
 [Apple distribution packaging](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution),
 [Tauri macOS signing](https://v2.tauri.app/distribute/sign/macos/).
 
+## Windows signing (Azure Artifact Signing)
+
+The Windows installer, the app inside it, and its uninstaller are Authenticode-signed
+through [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
+(formerly Trusted Signing). **It is off until configured.** With the
+`AZURE_SIGNING_ACCOUNT` repository variable unset, every signing step in
+`release.yml`'s `app-windows` job is skipped and the windows leg builds and publishes
+exactly as before: unsigned, so SmartScreen warns about an unknown publisher.
+
+The Linux and Windows bundles are two jobs, `app-linux` then `app-windows`
+(`needs` keeps them one after the other, since concurrent tauri-action runs race
+on `latest.json`; a failed Linux bundle does not stop the Windows one). Only
+`app-windows` is granted `id-token: write`, and it runs in the `windows-signing`
+GitHub environment, so the OIDC token it can mint carries the subject
+`repo:martinappberg/chimaera:environment:windows-signing`. That is the one subject
+Azure trusts: no other job, branch or pull request of the repository can sign.
+Setting the variables below switches signing on for the next release, with no code
+change. Deleting `AZURE_SIGNING_ACCOUNT` switches it off again.
+
+### How the signed leg builds
+
+Tauri's own `bundle.windows.signCommand` does the signing, injected only on the
+signed leg; `tauri.conf.json` has none, so PR builds and the unsigned path never
+see it. tauri-bundler 2.10 (in tauri-cli 2.12) calls the command at the points
+signing has to happen ([bundle.rs](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.3/crates/tauri-bundler/src/bundle.rs),
+[nsis/mod.rs](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.3/crates/tauri-bundler/src/bundle/windows/nsis/mod.rs),
+[the CLI's bundle.rs](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.3/crates/tauri-cli/src/bundle.rs)):
+
+1. it writes the bundle-type marker into `chimaera.exe`, then signs the exe;
+2. it signs NSIS's plugin DLLs, then makensis packs the signed exe and signs the
+   uninstaller through `!uninstfinalize`;
+3. it signs the finished installer;
+4. after bundling returns, tauri-cli writes the updater `.sig` over that signed
+   installer.
+
+A signature made before the marker patch would break, and a `.sig` made before
+the installer's signature would fail every installed app's update check. The
+bundler then restores `target/release/chimaera.exe` unsigned, so check the app as
+the installer carries it, not that file.
+
+`scripts/windows-release-signing.mjs` drives the signed leg:
+
+- **`compile`** runs `tauri build --no-bundle` before the job logs in to Azure, so
+  the dependencies compile, and their build scripts run, without Azure
+  credentials. The build step then recompiles only the app crate. Cargo
+  rebuilds that crate on every `tauri build` anyway: tauri-build watches a
+  `capabilities` directory this app does not have (`cargo build -v` reports
+  ``the file `capabilities` is missing``). That second fat-LTO link is why the
+  signed leg's timeout is 90 minutes rather than 60. Its `--config` must match
+  the build's: the CLI hands the merged config to cargo, and a difference
+  invalidates more.
+- **`build`** is tauri-action's `tauriScript` on that leg. It runs `tauri build`
+  with the signCommand, then gates publication. The installer and the extracted
+  `chimaera.exe` must have **Valid**, timestamped signatures
+  (`Get-AuthenticodeSignature`, 7-Zip). The log of signed files must name the app,
+  the uninstaller, and the installer. The `.sig` must verify against the app's
+  updater key over the final installer bytes. tauri-action uploads only after all
+  of these pass.
+- **`sign <file>`** is the signCommand. It runs SignTool with Microsoft's Artifact
+  Signing dlib (`/fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256`),
+  retrying twice. Artifact Signing certificates are valid for three days, so the
+  timestamp keeps a signature valid after that.
+
+The workflow pins the dlib package (`Microsoft.ArtifactSigning.Client`) by version
+and by the SHA-512 nuget.org records, and checks the DLL is Microsoft-signed. It
+also checks for the .NET 10 runtime the dlib needs and the Windows SDK's SignTool
+(at least 10.0.22621.755); the `windows-latest` image ships both. Its
+`metadata.json` uses the package's "Azure CLI only" `ExcludeCredentials` list.
+The dlib therefore signs as the session `azure/login` opened with GitHub's OIDC
+token (the environment credential it keeps finds no variables), and no secret is
+stored anywhere.
+
+That OIDC assertion lives only minutes, and the Azure CLI cannot renew it
+([Azure/login#372](https://github.com/Azure/login/issues/372)). So the job logs in
+after compiling and fetches the signing token at once (`az account get-access-token
+--resource https://codesigning.azure.net`). Entra access tokens last 60 to 90
+minutes, and after login only the app crate's rebuild and bundling remain. The dlib's Azure CLI credential
+should then be served from the CLI's cache. A release must still confirm this;
+if it is not, signing fails with `AADSTS700024` and nothing is published.
+
+Why not the alternatives: [`azure/artifact-signing-action`](https://github.com/azure/artifact-signing-action)
+signs files after the build, too late for the exe inside the installer and the
+updater `.sig`. Tauri's guide suggests
+[`artifact-signing-cli`](https://v2.tauri.app/distribute/sign/windows/), but that
+requires a client secret, logs in again for every file, and fetches the dlib
+unpinned.
+
+### One-time setup in Azure
+
+The Artifact Signing account, its identity validation, and a **Public Trust**
+certificate profile already exist. Then:
+
+1. **App registration.** In Microsoft Entra ID, register an application (for
+   example `chimaera-release-signing`). Record its **Application (client) ID** and
+   the **Directory (tenant) ID**. It needs no client secret or certificate.
+2. **Federated credential.** In that app's *Certificates & secrets → Federated
+   credentials*, add a credential for *GitHub Actions deploying Azure resources*:
+   organization `martinappberg`, repository `chimaera`, entity type
+   **Environment**, environment `windows-signing`. That yields issuer
+   `https://token.actions.githubusercontent.com`, audience
+   `api://AzureADTokenExchange`, and subject
+   `repo:martinappberg/chimaera:environment:windows-signing`. A job bound to an
+   environment gets the environment form of the subject, never the branch form
+   (`repo:…:ref:refs/heads/main`), so a branch credential would reject every
+   login. With the CLI:
+
+   ```sh
+   az ad app federated-credential create --id <application (client) id> --parameters '{
+     "name": "chimaera-release-windows-signing",
+     "issuer": "https://token.actions.githubusercontent.com",
+     "subject": "repo:martinappberg/chimaera:environment:windows-signing",
+     "audiences": ["api://AzureADTokenExchange"]
+   }'
+   ```
+
+3. **Role.** Assign the app's service principal **Artifact Signing Certificate
+   Profile Signer** on the certificate profile (or the whole account). It allows
+   signing with the profile and viewing signing history, and nothing else:
+
+   ```sh
+   az role assignment create --assignee <application (client) id> \
+     --role "Artifact Signing Certificate Profile Signer" \
+     --scope "/subscriptions/<subscription id>/resourceGroups/<resource group>/providers/Microsoft.CodeSigning/codeSigningAccounts/<account>/certificateProfiles/<profile>"
+   ```
+
+   `azure/login` selects the subscription after logging in, so the principal must
+   see it. A role assignment inside the subscription normally makes it visible;
+   if the login step reports the subscription is not found, assign the role at
+   the account scope.
+
+### One-time setup in GitHub
+
+Create the **`windows-signing`** environment (*Settings → Environments → New
+environment*). GitHub would create it, bare, the first time `app-windows` runs, so
+the unsigned path needs nothing; create it yourself to restrict it. Under
+*Deployment branches and tags*, choose **Selected branches and tags** and add
+`main`: release runs come only from `main` (the schedule runs on the default
+branch, and `version` skips a dispatch from another ref), and the rule makes
+GitHub refuse the environment, and so the signing token, to any other ref. Add no
+required reviewers unless every release should wait for an approval, and no
+environment secrets: signing needs none. With the CLI:
+
+```sh
+gh api -X PUT repos/martinappberg/chimaera/environments/windows-signing \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/martinappberg/chimaera/environments/windows-signing/deployment-branch-policies \
+  -f name=main -f type=branch
+```
+
+### Repository variables
+
+All six are **repository** variables, set on the repository rather than on the
+`windows-signing` environment; none is a secret or a credential.
+
+| Variable | Value |
+|---|---|
+| `AZURE_CLIENT_ID` | The app registration's Application (client) ID |
+| `AZURE_TENANT_ID` | The Directory (tenant) ID |
+| `AZURE_SUBSCRIPTION_ID` | The subscription holding the Artifact Signing account |
+| `AZURE_SIGNING_ENDPOINT` | The account's regional endpoint, e.g. `https://weu.codesigning.azure.net` (it must match the account's region, or signing fails with 403) |
+| `AZURE_SIGNING_PROFILE` | The certificate profile name |
+| `AZURE_SIGNING_ACCOUNT` | The Artifact Signing account name. **Setting it switches signing on**, so set it last. |
+
+```sh
+gh variable set AZURE_CLIENT_ID --body "<client id>"
+gh variable set AZURE_TENANT_ID --body "<tenant id>"
+gh variable set AZURE_SUBSCRIPTION_ID --body "<subscription id>"
+gh variable set AZURE_SIGNING_ENDPOINT --body "https://weu.codesigning.azure.net"
+gh variable set AZURE_SIGNING_PROFILE --body "<profile>"
+gh variable set AZURE_SIGNING_ACCOUNT --body "<account>"
+```
+
+With `AZURE_SIGNING_ACCOUNT` set and any other variable missing, or the endpoint
+malformed, the windows leg fails at its first signing step instead of shipping
+unsigned. A failed windows leg publishes nothing for Windows. Windows users stay
+on the previous version until "Re-run failed jobs" rebuilds the leg. The
+existing `TAURI_SIGNING_PRIVATE_KEY*` secrets stay as they are.
+
+### Verify a signed release
+
+- The windows leg's tauri-action log lists every file the signCommand signed. It
+  then shows the `Get-AuthenticodeSignature` signer and timestamp authority for
+  the installer and its `chimaera.exe`, then the updater signature's trusted
+  comment.
+- In PowerShell, `Get-AuthenticodeSignature .\chimaera_<version>_x64-setup.exe`
+  reports `Valid`, with the account's validated organization as signer.
+  `signtool verify /pa /v` (Windows SDK) agrees and shows the timestamp.
+- After installing, the same holds for `chimaera.exe` and `uninstall.exe` in the
+  install folder. Explorer's Properties for any of the three show a **Digital
+  Signatures** tab.
+- Download the installer with a browser and open it. SmartScreen names the
+  publisher instead of "Unknown publisher". A new certificate can still warn
+  until it has built reputation.
+- An installed earlier version updates in place through Check for Updates. This
+  proves the updater signature covers the signed installer.
+
+`node --test scripts/windows-release-signing.test.mjs` pins the signCommand, the
+SignTool invocation, and the gate's judgments. Only a real release proves the
+Azure round trip.
+
+References: [SignTool integration](https://learn.microsoft.com/azure/artifact-signing/how-to-signing-integrations),
+[roles](https://learn.microsoft.com/azure/artifact-signing/tutorial-assign-roles),
+[Azure login with OIDC](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect),
+[Tauri Windows signing](https://v2.tauri.app/distribute/sign/windows/).
+
 ## Linux runner migration
 
 `ci.yml` and the four release jobs formerly using `ubuntu-latest` are temporarily

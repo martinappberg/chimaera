@@ -16,8 +16,9 @@
 
   interface Props {
     agent: AgentInfo;
-    /** A sign-in runs in a workspace (the CLI's cwd); without one the card
-     *  only reports. */
+    /** The workspace the login runs in (the CLI's cwd and prelude). Null
+     *  (Settings over Home): the daemon serving this page signs in on its
+     *  own host, from the home folder. */
     workspaceId: string | null;
     /** The chat this card sits in: the daemon relaunches it in place once
      *  the login lands. */
@@ -96,7 +97,7 @@
   });
 
   async function start(join = false): Promise<void> {
-    if (disposed || busy || (running && !join) || workspaceId === null) return;
+    if (disposed || busy || (running && !join)) return;
     busy = true; error = null; code = "";
     requestId ??= crypto.randomUUID();
     try {
@@ -203,7 +204,7 @@
     </p>
     <div class="actions">
       {#if !noSecondSignIn}
-        <button class="opt primary" disabled={busy || workspaceId === null || !status} onclick={() => void start()}>
+        <button class="opt primary" disabled={busy || !status} onclick={() => void start()}>
           {busy ? "Starting…" : operation ? "Try again" : agent.signedIn === true ? "Sign in again" : "Sign in"}
         </button>
       {/if}

@@ -710,16 +710,12 @@ pub(crate) async fn clock(at: SystemTime) -> String {
 }
 
 async fn local_offset() -> Option<i64> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("date")
-            .arg("+%z")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut date = tokio::process::Command::from(chimaera_core::proc::command("date"));
+    date.arg("+%z").kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(2), date.output())
+        .await
+        .ok()?
+        .ok()?;
     parse_offset(String::from_utf8_lossy(&out.stdout).trim())
 }
 

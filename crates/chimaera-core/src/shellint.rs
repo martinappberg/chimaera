@@ -120,6 +120,12 @@ unset __chimaera_profile __chimaera_rc
 pub struct ShellLaunch {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// The launch itself dot-sources the session's prelude file
+    /// (`CHIMAERA_PRELUDE`) after the user's startup files: bash, zsh, fish
+    /// (through its bash capture) and, on Windows, PowerShell after its
+    /// profiles. A spawn that gets a launch without it (cmd.exe, an unknown
+    /// shell) gets the prelude some other way or not at all.
+    pub sources_prelude: bool,
 }
 
 /// The self-contained bash+zsh snippet for remote hosts.
@@ -259,6 +265,7 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
     let mut launch = ShellLaunch {
         argv: vec![shell.to_string()],
         env: Vec::new(),
+        sources_prelude: false,
     };
     if cfg!(windows) {
         let name = name.to_ascii_lowercase();
@@ -267,6 +274,7 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
             "powershell" | "pwsh"
         ) {
             launch.argv = powershell_argv(shell, &dir.join("integration.ps1"));
+            launch.sources_prelude = true;
         }
         return Ok(launch);
     }
@@ -307,6 +315,7 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
         }
         _ => {}
     }
+    launch.sources_prelude = matches!(name.as_str(), "bash" | "zsh" | "fish");
     Ok(launch)
 }
 
@@ -390,6 +399,7 @@ mod tests {
         let base = test_base("winlaunch");
         let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
         let launch = shell_launch_for(ps, &base).unwrap();
+        assert!(launch.sources_prelude);
         assert_eq!(launch.argv[0], ps);
         assert_eq!(launch.argv[5], "-Command");
         assert!(launch.argv[6].ends_with("integration.ps1'"));
@@ -399,6 +409,7 @@ mod tests {
         let cmd = shell_launch_for(r"C:\Windows\system32\cmd.exe", &base).unwrap();
         assert_eq!(cmd.argv, vec![r"C:\Windows\system32\cmd.exe"]);
         assert!(cmd.env.is_empty());
+        assert!(!cmd.sources_prelude, "cmd.exe gets the captured prelude");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -437,6 +448,61 @@ mod tests {
             !stdout.contains("133;A"),
             "no PSReadLine, no prompt marks: {stdout:?}"
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A PowerShell terminal: after the profile (here dot-sourced first, as
+    /// the shell loads it before `-Command`), the integration script puts
+    /// the shim dir back in front of PATH and dot-sources the prelude once,
+    /// so it overrides what the profile set and its functions stay; a
+    /// prelude that throws is reported and the shell goes on.
+    #[test]
+    #[cfg(windows)]
+    fn powershell_sources_the_prelude_after_the_profile() {
+        let base = test_base("psprelude");
+        let dir = materialize_in(&base).unwrap();
+        let script = dir.join("integration.ps1");
+        let profile = base.join("profile.ps1");
+        std::fs::write(
+            &profile,
+            "$env:JAVA_HOME = 'from-profile'\n$env:Path = 'C:\\profile-first;' + $env:Path\n",
+        )
+        .unwrap();
+        let prelude = base.join("prelude.ps1");
+        std::fs::write(
+            &prelude,
+            "\u{FEFF}$env:JAVA_HOME = 'from-prelude'\nfunction global:Get-FromPrelude { 'hello' }\n$env:RUNS = [string]([int]$env:RUNS + 1)\nthrow 'late'\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!(
+                ". '{}'; . '{}'; $global:__chimaera_integration = $null; . '{}'; \
+                 [Console]::Out.Write($env:JAVA_HOME + '|' + (Get-FromPrelude) + '|' + $env:RUNS + '|' + ($env:Path -split ';')[0])",
+                profile.display(),
+                script.display(),
+                script.display()
+            ))
+            .env("CHIMAERA_PRELUDE", &prelude)
+            .env_remove("CHIMAERA_PRELUDE_DONE")
+            .env("CHIMAERA_SHIMS", r"C:\chimaera-shims")
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stdout.lines().last().unwrap_or_default(),
+            r"from-prelude|hello|1|C:\chimaera-shims",
+            "stderr: {stderr}"
+        );
+        assert!(stderr.contains("late"), "the throw is reported: {stderr}");
         std::fs::remove_dir_all(&base).ok();
     }
 

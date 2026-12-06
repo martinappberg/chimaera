@@ -15,7 +15,7 @@
  */
 
 import { writable } from "svelte/store";
-import { isRoot, relativeTo, rootOf, trimSlash } from "./paths";
+import { relativeTo, rootOf, trimSlash } from "./paths";
 
 // --- selection + target coordination -----------------------------------------
 
@@ -199,11 +199,10 @@ export function truncateSelection(text: string, max = SELECTION_MAX): string {
 export function workspaceRelative(path: string, root: string): string {
   const r = trimSlash(root);
   if (r === "/") return path.startsWith("/") ? path.slice(1) : path;
-  if (isRoot(r)) {
-    const rr = rootOf(r);
-    if (path === r) return ".";
-    return path.startsWith(rr) ? path.slice(rr.length) || "." : path;
-  }
+  // A drive or UNC root (Windows): `relativeTo` matches names regardless of
+  // case, as the host does.
+  const rr = rootOf(r);
+  if (rr !== "" && rr !== "/") return relativeTo(path, r) ?? path;
   if (path === r) return ".";
   return path.startsWith(`${r}/`) ? path.slice(r.length + 1) : path;
 }
@@ -236,11 +235,15 @@ const POWERSHELL_SAFE = /^[A-Za-z0-9_.\\:-]+$/;
  * A wire path (`C:/a b/x.txt`) as PowerShell takes it: native backslashes,
  * bare when safe, else single-quoted with an embedded `'` doubled
  * (`'C:\a b\it''s.txt'`) — PowerShell's verbatim string, nothing expands.
+ * PowerShell also reads the typographic quotes U+2018–U+201B (`’` in
+ * `Martin’s notes.md`) as single quotes, so each is doubled too: left alone
+ * one would end the string, and a crafted file name could run its own
+ * commands on Enter.
  */
 export function powershellEscapePath(path: string): string {
   const native = path.replace(/\//g, "\\");
   if (native.length > 0 && POWERSHELL_SAFE.test(native)) return native;
-  return `'${native.replace(/'/g, "''")}'`;
+  return `'${native.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 }
 
 /**

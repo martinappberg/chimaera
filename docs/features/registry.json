@@ -221,6 +221,7 @@
         "crates/chimaera-server/src/launcher.rs",
         "crates/chimaera-server/src/shell_env.rs",
         "crates/chimaera-server/src/runtimes.rs",
+        "crates/chimaera-server/src/runtimes/**",
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",
@@ -483,6 +484,7 @@
       "paths": [
         "crates/chimaera-server/src/environment.rs",
         "crates/chimaera-server/src/environment/powershell.rs",
+        "crates/chimaera-server/src/environment/registry.rs",
         "web-ui/src/lib/settings/EnvironmentSettings.svelte",
         "web-ui/src/lib/settings/environment.ts"
       ],
@@ -640,7 +642,19 @@
         "scripts/build-macos-release.sh",
         "scripts/build-macos-release.test.mjs",
         "scripts/notarize-macos-dmg.sh",
+        "scripts/windows-release-signing.mjs",
+        "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-app/scripts/gen-windows-assets.mjs",
+        "crates/chimaera-app/tauri.windows.conf.json",
+        "crates/chimaera-app/installer/**",
+        "crates/chimaera-app/scripts/nsis-upstream.mjs",
+        "crates/chimaera-app/icons/windows/**",
+        "crates/chimaera-app/windows-app-manifest.xml",
+        "web-ui/src/lib/layout/windowChrome.ts",
+        "web-ui/src/lib/layout/appMenu.ts",
+        "web-ui/src/lib/layout/AppMenu.svelte",
+        "web-ui/src/lib/layout/WindowTitleBar.svelte",
         "web-ui/src/lib/net/native.ts",
         "web-ui/src/lib/workspace/UpdateToast.svelte",
         "web-ui/src/lib/workspace/HomeScreen.svelte",
@@ -649,10 +663,12 @@
         "web-ui/src/lib/shared/project.ts",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         "web-ui/src/lib/workspace/WindowNameCard.svelte",
+        "web-ui/src/lib/workspace/WslBetaNotice.svelte",
         "web-ui/src/lib/workspace/update.svelte.ts"
       ],
       "maps": [
         "crates/chimaera-app/AGENTS.md",
+        "web-ui/src/lib/layout/AGENTS.md",
         "web-ui/src/lib/net/AGENTS.md",
         "web-ui/src/lib/workspace/AGENTS.md"
       ],
@@ -664,6 +680,7 @@
         "just app-check",
         "just app-build-signed",
         "node --test scripts/build-macos-release.test.mjs",
+        "node --test scripts/windows-release-signing.test.mjs",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

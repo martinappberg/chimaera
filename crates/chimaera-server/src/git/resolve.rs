@@ -130,7 +130,7 @@ async fn login_shell_git() -> Option<PathBuf> {
 #[cfg(not(windows))]
 async fn login_shell_git() -> Option<PathBuf> {
     let shell = chimaera_core::login_shell();
-    let output = tokio::process::Command::new(&shell)
+    let output = tokio::process::Command::from(chimaera_core::proc::command(&shell))
         .arg("-ilc")
         .arg("command -v git")
         .stdin(Stdio::null())
@@ -155,10 +155,8 @@ async fn login_shell_git() -> Option<PathBuf> {
 
 /// First non-empty line of `<bin> --version`, or `None` if it cannot run.
 async fn probe_git_version(bin: &Path) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
     cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     let output = cmd.output();
     let out = tokio::time::timeout(Duration::from_secs(2), output)
         .await

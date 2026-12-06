@@ -36,9 +36,20 @@ pub(crate) async fn run_exec(
     timeout_ms: Option<u64>,
     queue_timeout_ms: Option<u64>,
 ) -> Result<chimaera_pty::ExecOutcome, chimaera_pty::ExecError> {
-    let allow_sentinel_over_running = crate::naming::foreground_pid(state, id)
-        .and_then(crate::naming::comm_name)
-        .is_some_and(|comm| SENTINEL_FOREGROUNDS.contains(&comm.as_str()));
+    // Off the reactor: on Windows the foreground is a process snapshot and
+    // an open per descendant, under a lock the name watcher's blocking
+    // tasks share; on Unix the name is a /proc read.
+    let allow_sentinel_over_running = {
+        let state = state.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::naming::foreground_pid(&state, &id)
+                .and_then(crate::naming::comm_name)
+                .is_some_and(|comm| SENTINEL_FOREGROUNDS.contains(&comm.as_str()))
+        })
+        .await
+        .unwrap_or(false)
+    };
 
     let (stage_tx, mut stage_rx) = tokio::sync::watch::channel(chimaera_pty::ExecStage::Queued);
     let mirror = {

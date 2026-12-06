@@ -15,6 +15,13 @@
 //! options also set a trust-on-first-use host-key policy, so a freshly
 //! installed app can connect to a host it has never seen without a tty to
 //! confirm the key.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod cluster;
 pub mod hosts;
@@ -50,6 +57,20 @@ pub const ASKPASS_ALIAS_ENV: &str = "CHIMAERA_ASKPASS_ALIAS";
 /// flow (and the user, as the failure text) instead of reading as an
 /// unreachable host.
 pub const ASKPASS_CANCELLED: &str = "authentication cancelled";
+
+/// Environment every ssh/scp this process spawns gets on top of its own
+/// (`transport_command`), set once at startup. The native app on Windows
+/// puts its askpass relay here rather than in its own environment, which
+/// every program it starts (a browser, Explorer, the update's installer and
+/// the app that relaunches) would otherwise inherit.
+static SSH_CHILD_ENV: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
+    std::sync::OnceLock::new();
+
+/// Set the environment every ssh/scp child gets (`SSH_CHILD_ENV`). Only the
+/// first call takes effect; a later one returns `false`.
+pub fn set_ssh_child_env(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> bool {
+    SSH_CHILD_ENV.set(vars).is_ok()
+}
 
 /// The ssh ControlMaster socket path pattern for chimaera connections. `%C`
 /// is ssh's own hash of (localhost, remotehost, port, user): unique per
@@ -151,19 +172,23 @@ fn multiplexing(host: &str) -> bool {
 }
 
 /// The ssh/scp process builder. Windows children get no console window (the
-/// app is a GUI process).
+/// app is a GUI process); every child gets `SSH_CHILD_ENV`.
 fn transport_command(program: &str) -> Command {
+    let mut c = transport_program(program);
+    if let Some(vars) = SSH_CHILD_ENV.get() {
+        c.envs(vars.iter().map(|(key, value)| (key, value)));
+    }
+    c
+}
+
+fn transport_program(program: &str) -> Command {
     #[cfg(test)]
     if let Some(fake) = FAKE_TRANSPORT.with(|f| f.borrow().clone()) {
         let mut c = Command::new(fake);
         c.arg(program);
         return c;
     }
-    #[allow(unused_mut)]
-    let mut c = Command::new(program);
-    #[cfg(windows)]
-    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    c
+    Command::from(chimaera_core::proc::command(program))
 }
 
 #[cfg(test)]
@@ -178,11 +203,7 @@ thread_local! {
 /// A `curl` invocation with the same no-console discipline as every other
 /// child this GUI-adjacent crate spawns on Windows.
 fn curl_command() -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new("curl");
-    #[cfg(windows)]
-    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    c
+    Command::from(chimaera_core::proc::command("curl"))
 }
 
 /// Per-child output ceilings. Every caller expects small control-plane JSON,
@@ -3753,6 +3774,24 @@ async fn tunnel_proven(
 mod tests {
     use super::*;
 
+    /// The only test that sets the process-wide value: a name nothing else
+    /// reads, so the other tests' children are unaffected.
+    #[test]
+    fn every_ssh_and_scp_child_gets_the_child_env() {
+        let key = std::ffi::OsString::from("CHIMAERA_TEST_SSH_CHILD_ENV");
+        assert!(set_ssh_child_env(vec![(key.clone(), "on".into())]));
+        assert!(!set_ssh_child_env(Vec::new()), "set once");
+        for program in ["ssh", "scp"] {
+            let cmd = transport_command(program);
+            let got = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key.as_os_str())
+                .and_then(|(_, v)| v);
+            assert_eq!(got, Some(std::ffi::OsStr::new("on")), "{program}");
+        }
+    }
+
     #[test]
     fn a_tunnel_port_is_never_one_held_on_ipv6_loopback() {
         // Something holds a port on [::1] only (where browsers look first for
@@ -4568,6 +4607,17 @@ mod tests {
         assert!(follows_o(&interactive_ssh_argv(host), removed));
         assert!(follows_o(
             &args(&node_ssh_base(host, &Route::Alias)),
+            removed
+        ));
+        // The relay rung's node ssh builds its own argv.
+        assert!(follows_o(
+            &args(&transport::relay_node_ssh(
+                host,
+                40000,
+                "node1",
+                "40001:127.0.0.1:40002",
+                "user@node1"
+            )),
             removed
         ));
         // The inner ssh of a ProxyCommand is one more client.

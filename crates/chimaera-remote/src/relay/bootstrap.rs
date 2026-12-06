@@ -55,6 +55,11 @@ pub fn probe_line() -> String {
 /// when another build is there, because replacing the daemon's binary is the
 /// connect flow's decision, not the relay's. The `need` line says which, so
 /// the connect knows whether its binary is in place.
+///
+/// The copy arrives in `<target>.new.<node>.<pid>`: login nodes share a home,
+/// and a pid alone can repeat across them. The node is `uname -n` with every
+/// character but `[A-Za-z0-9_-]` made `_` (no dots, so the name splits at its
+/// last one), at most 64 bytes.
 pub fn script(bin: &str) -> String {
     script_for(bin, PROTOCOL_MIN, PROTOCOL_MAX)
 }
@@ -68,7 +73,9 @@ fn script_for(bin: &str, min: u16, max: u16) -> String {
          one() {{ printf %s \"$1\" | tr '\\n' ' ' | head -c 200; }}; \
          if ok \"$b\"; then rm -f \"$s\"; say ready; exec \"$b\" relay; fi; \
          if ok \"$s\"; then say ready; exec \"$s\" relay; fi; \
-         t=$b; w={AT_BIN}; if [ -e \"$b\" ]; then t=$s; w={AT_SIDE}; fi; n=$t.new.$$; \
+         t=$b; w={AT_BIN}; if [ -e \"$b\" ]; then t=$s; w={AT_SIDE}; fi; \
+         h=$(printf %s \"$(uname -n 2>/dev/null)\" | tr -c 'A-Za-z0-9_-' _ | head -c 64); \
+         n=$t.new.${{h:-node}}.$$; \
          say \"need $(uname -sm) $w\"; \
          IFS= read -r z || exit 1; \
          case \"$z\" in ''|*[!0-9]*) say 'fail no chimaera was sent'; exit 1;; esac; \

@@ -125,6 +125,18 @@ fn env_key(shell: &str, cwd: &Path, prelude: &str, overlay: &[(String, String)])
     hash.finalize().into()
 }
 
+/// `key` with what else the environment depends on folded in; `key` itself
+/// when there is nothing (Unix).
+fn with_inputs(key: Key, inputs: &[u8]) -> Key {
+    if inputs.is_empty() {
+        return key;
+    }
+    let mut hash = sha2::Sha256::new();
+    hash.update(key);
+    hash.update(inputs);
+    hash.finalize().into()
+}
+
 /// Never carried from the capture into a CLI: the capturing shell's own
 /// process state and the prelude's markers (its file is gone by then).
 fn spawn_owned(name: &str) -> bool {
@@ -201,11 +213,14 @@ async fn capture(shell: &str, prelude: Option<&Path>, cwd: &Path) -> Option<Env>
         .then(|| Arc::new(env))
 }
 
-/// Windows has no login shell to read: a variable the user sets lives in
-/// the registry, which the daemon's own environment already carries. So a
-/// probe's CLIs get that environment, with what the PowerShell prelude set
-/// laid over it (run when `prelude` was written, `ProbePrelude::write`), and
-/// run directly. A prelude that did not apply is a failed capture.
+/// Windows has no login shell to read: the daemon's own environment follows
+/// the registry (`environment::registry`), and the user's PowerShell profile
+/// runs in the prelude capture, before the prelude (`environment::powershell`;
+/// a prelude file is written for a user with a profile even when the text is
+/// empty). So a probe's CLIs get the daemon's environment with what the
+/// profile and prelude set laid over it (run when `prelude` was written,
+/// `ProbePrelude::write`), and run directly. A prelude that did not apply is
+/// a failed capture.
 #[cfg(windows)]
 async fn capture(_shell: &str, prelude: Option<&Path>, _cwd: &Path) -> Option<Env> {
     let mut env: Vec<(String, String)> = std::env::vars_os()
@@ -240,11 +255,14 @@ impl Launch {
     ) -> Self {
         let started = Instant::now();
         crate::shell_env::ready().await;
-        let text = {
+        let (text, inputs) = {
             let state = Arc::clone(state);
             let workspace = workspace.map(str::to_string);
             tokio::task::spawn_blocking(move || {
-                crate::environment::probe_prelude_text(&state, workspace.as_deref())
+                (
+                    crate::environment::probe_prelude_text(&state, workspace.as_deref()),
+                    crate::environment::capture_inputs(),
+                )
             })
             .await
             .unwrap_or_default()
@@ -252,7 +270,9 @@ impl Launch {
         let shell = crate::launcher::login_shell();
         let mut overlay = Vec::new();
         crate::shell_env::overlay_current(&mut overlay);
-        let key = env_key(&shell, cwd, &text, &overlay);
+        // Windows: a profile edit or a registry change is another
+        // environment too (`environment::capture_inputs`).
+        let key = with_inputs(env_key(&shell, cwd, &text, &overlay), &inputs);
         let mut how = "reused";
         let envs = &state.probes.envs;
         let env = match envs.lookup(&key) {
@@ -299,7 +319,7 @@ impl Launch {
             let wrapped = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
             return super::base_command(&wrapped, cwd, self.prelude.path());
         };
-        let mut cmd = tokio::process::Command::new(&argv[0]);
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
         cmd.args(&argv[1..])
             .env_clear()
             .envs(env.iter().cloned())

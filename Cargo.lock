@@ -606,6 +606,7 @@ dependencies = [
  "chimaera-wire-fixtures",
  "comrak",
  "csv",
+ "dirs",
  "ed25519-dalek",
  "flate2",
  "futures",
