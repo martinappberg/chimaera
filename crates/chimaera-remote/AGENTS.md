@@ -41,7 +41,7 @@ proxy's compute-node hop lives in the server's `proxy.rs`.
 
 | Section | Main items |
 |---|---|
-| ssh processes | `ASKPASS_ALIAS_ENV`, `ASKPASS_CANCELLED`, `multiplexing`, `transport_command` (+ the test-only `FAKE_TRANSPORT`), bounded child output (`CHILD_STDOUT_MAX_BYTES`, `output_bounded`), `control_path`/`control_dir`/`prepare_control_dir`, `ssh_opts`, `mac_opts`/`mac_option` (Windows: no umac-128 MAC), `learn_ssh_config`, `ssh_base`/`scp_cmd`, `interactive_ssh_argv`. What `transport.rs` builds an ssh from. |
+| ssh processes | `ASKPASS_ALIAS_ENV`, `ASKPASS_CANCELLED`, `set_ssh_child_env` (the environment every ssh/scp child gets on top of the process's own: the Windows app's askpass relay, kept out of its own environment), `multiplexing`, `transport_command` (+ the test-only `FAKE_TRANSPORT`), bounded child output (`CHILD_STDOUT_MAX_BYTES`, `output_bounded`), `control_path`/`control_dir`/`prepare_control_dir`, `ssh_opts`, `mac_opts`/`mac_option` (Windows: no umac-128 MAC), `learn_ssh_config`, `ssh_base`/`scp_cmd`, `interactive_ssh_argv`. What `transport.rs` builds an ssh from. |
 | `// --- Round-robin login nodes` | `Route` (`Alias`/`Node`/`NodeViaAlias`), the `ROUTES` map, `route_of`. |
 | Connect types | `Phase`, `ConnectOpts`, `ClusterHost`, `LoginDaemon`, `RemoteHome`, `Decision` + `update_decision`, `TunnelPhaseError`, `Tunnel`. |
 | Master health | `cancel_master_forward`, `clear_wedged_master`, `bounded_mux_ssh`, `http_alive`, `http_alive_authed`. |

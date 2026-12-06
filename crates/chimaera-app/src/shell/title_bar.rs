@@ -264,6 +264,14 @@ mod caption {
     /// The parent subclass that keeps the sink in the top-right corner.
     const SUBCLASS_ID: usize = 0x6368_6d63;
 
+    thread_local! {
+        /// Whether the `CreateWindowExW` in flight on this thread reached
+        /// `WM_NCCREATE`, which hands the boxed [`Sink`] to the window: from
+        /// then on only its `WM_NCDESTROY` frees it, even when the creation
+        /// fails after that (Windows still sends `WM_NCDESTROY` then).
+        static SINK_ADOPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// How long after a page finishes loading it may take to show its title
     /// bar before the window gets the native frame (the page loads its title
     /// bar as a chunk of its own, over a tunnel too).
@@ -408,6 +416,7 @@ mod caption {
             held: None,
             tracking: false,
         }));
+        SINK_ADOPTED.with(|adopted| adopted.set(false));
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP,
@@ -426,8 +435,11 @@ mod caption {
         };
         if hwnd.is_null() {
             // The page's own buttons still work by click; only the snap
-            // layouts flyout is lost.
-            drop(unsafe { Box::from_raw(sink) });
+            // layouts flyout is lost. A creation that failed after
+            // WM_NCCREATE already freed the sink in WM_NCDESTROY.
+            if !SINK_ADOPTED.with(|adopted| adopted.get()) {
+                drop(unsafe { Box::from_raw(sink) });
+            }
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "caption buttons: no input window"
@@ -625,6 +637,7 @@ mod caption {
         if msg == WM_NCCREATE {
             let create = &*(lparam as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SINK_ADOPTED.with(|adopted| adopted.set(true));
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let Some(sink) = sink_of(hwnd) else {
