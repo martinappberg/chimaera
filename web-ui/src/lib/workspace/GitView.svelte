@@ -330,13 +330,15 @@
         {#if install.command}
           <p class="gitenv-where"><span class="mono cmd">{install.command}</span></p>
         {/if}
-        <p class="gitenv-hint">
-          {#if install.url}
-            {@const url = install.url}
+        {#if install.url}
+          {@const url = install.url}
+          <p class="gitenv-hint">
             <button class="gitenv-link" onclick={() => openInSystemBrowser(url)}>Other ways to get git ↗</button>
-          {/if}
+          </p>
+        {/if}
+        <p class="gitenv-hint">
           Then press <b>use this git</b> with the box blank to {blankResolves}. A git somewhere
-          else: paste its path{#if install.host === "windows"} (its <span class="mono">git.exe</span>){/if}.
+          else: paste its path{#if install.host === "windows"}{" "}(its <span class="mono">git.exe</span>){/if}.
         </p>
         <div class="gitenv-form">
           <input
