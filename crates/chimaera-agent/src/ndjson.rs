@@ -156,7 +156,18 @@ impl JsonlChild {
         let tree = child
             .id()
             .and_then(|pid| match chimaera_core::proc::ProcessTree::adopt(pid) {
-                Ok(tree) => Some(tree),
+                Ok(tree) => {
+                    // Kill-on-close, so a daemon killed outright takes the
+                    // agent and its children with it: a restarted daemon
+                    // resumes the conversation with a fresh agent and must
+                    // not find the old one still working on it. A planned
+                    // restart ends every agent before it exits anyway
+                    // (`stop_all_for_exit`); nothing here outlives one.
+                    if let Err(err) = tree.end_with_owner() {
+                        tracing::warn!(%err, bin, "the agent may outlive a crashed daemon");
+                    }
+                    Some(tree)
+                }
                 Err(err) => {
                     tracing::warn!(%err, bin, "agent process tree not adopted");
                     None

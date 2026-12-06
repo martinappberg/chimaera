@@ -228,6 +228,29 @@ impl ProcessTree {
             windows::kill_on_close(&self.job)
         }
     }
+
+    /// Let a process in the tree leave it when it asks to at spawn
+    /// (`CREATE_BREAKAWAY_FROM_JOB`, which [`spawn_detached`] passes), so
+    /// `chimaera serve --daemonize` typed into a terminal starts a daemon
+    /// that outlives the tab and the daemon that owns the terminal, as the
+    /// new session it makes on Unix does. Without it the job refuses the
+    /// flag, the spawn falls back inside the job, and the daemon dies with
+    /// the tree.
+    ///
+    /// The trade-off: any program in the tree can escape it the same way,
+    /// on purpose. Ordinary descendants (no flag) stay in and still end with
+    /// the tree; only an explicit breakaway leaves, which is no more than a
+    /// Unix program gets from `setsid`. Windows only; a no-op on Unix.
+    pub fn allow_breakaway(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            windows::breakaway_ok(&self.job)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -326,9 +349,9 @@ mod windows {
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_TIME,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS,
@@ -438,10 +461,20 @@ mod windows {
     }
 
     pub(super) fn kill_on_close(job: &OwnedHandle) -> io::Result<()> {
+        add_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    pub(super) fn breakaway_ok(job: &OwnedHandle) -> io::Result<()> {
+        // Never JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: that would let every
+        // descendant out, and the tree would no longer end with its owner.
+        add_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    fn add_limit_flags(job: &OwnedHandle, flags: u32) -> io::Result<()> {
         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-        // Read first so limits set earlier (`limit_job`) survive the write.
+        // Read first so limits set earlier survive the write.
         let mut info = query_limits(job)?;
-        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags |= flags;
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
@@ -791,6 +824,128 @@ mod windows_tests {
             if Instant::now() > deadline {
                 let _ = child.kill();
                 panic!("the limited process outlived {limit:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Set on the copy of this test binary that
+    /// [`detached_from_a_terminal_job`] starts as its helper.
+    const DETACH_HELPER_ENV: &str = "CHIMAERA_TEST_SPAWN_DETACHED_HELPER";
+
+    /// Not a test of its own: a no-op unless [`DETACH_HELPER_ENV`] is set,
+    /// when it is the process inside the job. It waits for a line on stdin
+    /// (by then the parent has put it in the job), starts a `ping` through
+    /// [`spawn_detached`] and prints its pid.
+    #[test]
+    fn spawn_detached_helper() {
+        if std::env::var_os(DETACH_HELPER_ENV).is_none() {
+            return;
+        }
+        let mut go = String::new();
+        std::io::stdin().read_line(&mut go).expect("go");
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "120", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Left running on purpose (no wait): the parent test watches it
+        // outlive, or die with, the job and ends it.
+        #[allow(clippy::zombie_processes)]
+        let child = spawn_detached(&mut cmd).expect("spawn detached");
+        // libtest may already have written `test … ... ` on this line.
+        println!("\nDETACHED_PID={}", child.id());
+    }
+
+    /// Whether this test process may break away from the job it runs in (if
+    /// any): a harness that runs tests in a job forbidding it leaves nothing
+    /// to observe.
+    fn breakaway_allowed_here() -> bool {
+        let spawned = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let _ = child.wait();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Run [`spawn_detached_helper`] in a kill-on-close job, the way a
+    /// terminal's shell runs (`chimaera-pty`), close the job once the helper
+    /// has exited, and return the pid of the process it detached.
+    fn detached_from_a_terminal_job(allow_breakaway: bool) -> u32 {
+        use std::io::{BufRead, BufReader, Write};
+        let exe = std::env::current_exe().expect("test binary");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "proc::windows_tests::spawn_detached_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(DETACH_HELPER_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(TREE_CREATION_FLAGS)
+            .spawn()
+            .expect("spawn the helper");
+        let tree = ProcessTree::adopt(child.id()).expect("adopt");
+        tree.end_with_owner().expect("kill on close");
+        if allow_breakaway {
+            tree.allow_breakaway().expect("breakaway ok");
+        }
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "go").expect("tell the helper to spawn");
+        drop(stdin);
+        // Read up to the pid, never to the end: the detached process holds
+        // a copy of the helper's inheritable stdout and would keep it open.
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let pid = stdout
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|l| {
+                let digits = l.split("DETACHED_PID=").nth(1)?;
+                let end = digits
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(digits.len());
+                digits[..end].parse::<u32>().ok()
+            })
+            .expect("the helper's detached pid");
+        let _ = wait_within(&mut child, CHILD_DEADLINE);
+        drop(tree);
+        pid
+    }
+
+    #[test]
+    fn a_breakaway_spawn_outlives_a_terminal_job_that_allows_it() {
+        if !breakaway_allowed_here() {
+            eprintln!("skipped: this test process may not break away from its own job");
+            return;
+        }
+        let pid = detached_from_a_terminal_job(true);
+        // Let a kill-on-close that did reach it land first.
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = pid_alive(pid);
+        kill_pid(pid);
+        assert!(survived, "the detached process died with the job");
+    }
+
+    #[test]
+    fn without_breakaway_the_detached_spawn_dies_with_the_job() {
+        let pid = detached_from_a_terminal_job(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pid_alive(pid) {
+            if Instant::now() > deadline {
+                kill_pid(pid);
+                panic!("a spawn inside a job that refused breakaway outlived the job");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
