@@ -101,8 +101,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # app on `<label>.localhost`, which ATS blocks over http without it.
   ATS_XML="$(plutil -extract NSAppTransportSecurity xml1 -o - "$ROOT/crates/chimaera-app/Info.plist")"
   plutil -insert NSAppTransportSecurity -xml "$ATS_XML" "$DEV_PLIST"
-  # The notification sounds (tauri.conf.json `bundle.resources`): macOS looks
-  # a notification's named sound up in Contents/Resources.
+  # The notification sounds (tauri.conf.json `bundle.resources`): the source
+  # `notify::install_sounds` copies into ~/Library/Sounds at launch, where
+  # macOS looks a notification's named sound up. Named after their bytes, so
+  # the dev and released apps share a copy when the sounds match and keep
+  # their own when a branch regenerates them.
   mkdir -p "$DEV_APP/Contents/Resources"
   cp "$ROOT"/web-ui/public/sounds/chimaera-*.wav "$DEV_APP/Contents/Resources/"
   # Seal the wrapper as a real (ad-hoc) bundle signature. The linker's own

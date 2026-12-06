@@ -19,10 +19,13 @@
 //!
 //! The local state is the date of the last successful ping plus the switch
 //! and whether the one-time notice was answered (`telemetry.json` in the
-//! data dir, rewritten atomically like `windows.json`). Nothing is sent
-//! until the notice on the local Home screen is answered, never from a dev
-//! build, never when `DO_NOT_TRACK` or `CHIMAERA_TELEMETRY` opts out, and
-//! never by a daemon on any host (this module lives in the app crate only).
+//! data dir, rewritten atomically like `windows.json`). The count is opt-out
+//! (the maintainer's call, 2026-12-05: "I think it should be opt out only"):
+//! a release build sends from its first launch, and the notice on the local
+//! Home screen says so and offers Turn off; it does not hold the ping back.
+//! Nothing is sent from a dev build, when `DO_NOT_TRACK` or
+//! `CHIMAERA_TELEMETRY` opts out, or with the switch off, and never by a
+//! daemon on any host (this module lives in the app crate only).
 //! `CHIMAERA_TELEMETRY_DEBUG=1` prints the exact body to stderr instead of
 //! sending it, in dev builds too.
 //!
@@ -210,7 +213,6 @@ fn debug_flag(value: Option<&str>) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs<'a> {
     pub dev_build: bool,
-    pub notice_answered: bool,
     pub enabled: bool,
     pub dnt: Option<&'a str>,
     pub switch: Option<&'a str>,
@@ -232,7 +234,6 @@ pub enum Decision {
 pub enum Reason {
     EnvOptOut(&'static str),
     DevBuild,
-    NoticePending,
     Off,
     AlreadyToday,
 }
@@ -252,9 +253,6 @@ pub fn decide(i: Inputs<'_>) -> Decision {
     if i.dev_build && !debug {
         return Decision::Skip(Reason::DevBuild);
     }
-    if !i.notice_answered {
-        return Decision::Skip(Reason::NoticePending);
-    }
     if !i.enabled {
         return Decision::Skip(Reason::Off);
     }
@@ -273,12 +271,11 @@ pub fn decide(i: Inputs<'_>) -> Decision {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    /// The Settings switch. On by default; nothing is sent before the notice
-    /// is answered either way.
+    /// The Settings switch. On by default: the count is opt-out.
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// The one-time Home notice was answered (OK or Turn off), or the switch
-    /// was set in Settings — either is an informed choice.
+    /// was set in Settings: the notice is not shown again. It gates nothing.
     #[serde(default)]
     pub notice_answered: bool,
     /// UTC date (`YYYY-MM-DD`) of the last successful ping.
@@ -437,7 +434,6 @@ fn current(version: &str, today: Day) -> (Decision, Payload, bool) {
         let last = state.last_ping_day();
         let decision = decide(Inputs {
             dev_build: chimaera_core::is_dev_build(),
-            notice_answered: state.notice_answered,
             enabled: state.enabled,
             dnt: dnt.as_deref(),
             switch: switch.as_deref(),
@@ -541,7 +537,6 @@ mod tests {
     fn inputs() -> Inputs<'static> {
         Inputs {
             dev_build: false,
-            notice_answered: true,
             enabled: true,
             dnt: None,
             switch: None,
@@ -659,13 +654,6 @@ mod tests {
             ),
             (
                 Inputs {
-                    notice_answered: false,
-                    ..inputs()
-                },
-                Decision::Skip(Reason::NoticePending),
-            ),
-            (
-                Inputs {
                     enabled: false,
                     ..inputs()
                 },
@@ -777,14 +765,6 @@ mod tests {
             (
                 Inputs {
                     debug: Some("1"),
-                    notice_answered: false,
-                    ..inputs()
-                },
-                Decision::Skip(Reason::NoticePending),
-            ),
-            (
-                Inputs {
-                    debug: Some("1"),
                     enabled: false,
                     ..inputs()
                 },
@@ -825,6 +805,28 @@ mod tests {
             }) == Decision::Skip(Reason::DevBuild);
             assert_eq!(skipped, choice_locked(true, debug), "{debug:?}");
         }
+    }
+
+    /// Opt-out: an install with no `telemetry.json` yet (and so no answer
+    /// to the Home notice) sends on its first attempt, read through the same
+    /// state the real attempt reads.
+    #[test]
+    fn a_fresh_install_sends_without_an_answer() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-telemetry-fresh-{}",
+            std::process::id()
+        ));
+        let fresh = State::load(&dir.join("telemetry.json"));
+        assert!(!fresh.notice_answered);
+        let today = day("2026-12-07");
+        assert_eq!(
+            decide(Inputs {
+                enabled: fresh.enabled,
+                sent_today: fresh.last_ping_day() == Some(today),
+                ..inputs()
+            }),
+            Decision::Send
+        );
     }
 
     #[test]
