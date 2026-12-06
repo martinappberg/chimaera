@@ -43,7 +43,7 @@ One line each; the full ownership per file is in the
 | `daemon.rs` · `wsl.rs` · `assets/setup.html` | Launch/adopt the local daemon (version parity, update recovery); the WSL2 engine and its first-run wizard. |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. |
+| `notify.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. On macOS the sounds are copied into `~/Library/Sounds` at launch (`install_sounds`): Notification Center never looks in the bundle. |
 | `windows.rs` | The per-window registry. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate (opt-out: on from the first launch; the Home notice gates nothing) and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
