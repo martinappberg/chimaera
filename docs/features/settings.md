@@ -98,7 +98,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Labels follow the platform.** Fixed ⌘-or-Ctrl gestures read ⌘ only on macOS (`PRIMARY`,
   `PINNED` in `shared/keys.ts`): Quick Open's Ctrl+↵ split, Ctrl-click for a new split. On Windows
   the Base Modifier (`keys.modifier`) offers no "⌘ / Meta": Meta is the Windows key there, whose
-  chords the OS keeps, so a stored `cmd` reads as Auto.
+  chords the OS keeps, so a stored `cmd` reads as Auto. `notifications.dockBadge` is titled
+  "Taskbar Badge" on Windows, where it is the taskbar button's overlay badge and flash
+  ([notifications.md](notifications.md)), and "Dock Badge" elsewhere.
 
 ## Updates status
 
