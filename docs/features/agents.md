@@ -236,9 +236,15 @@ which the free plans still have. Once available, the host's account-specific cat
 - **Where it lives.** `agent_setup.rs` (on `operation.rs`, the bounded-operation engine it shares
   with the sign-in), `workspace/agentSetup.ts` (on `workspace/operations.ts`, the shared client
   half: phases, `operationRunning`, the request helper), and `workspace/AgentSetupDialog.svelte`: authenticated `GET/POST /api/v1/agents/{id}/setup` and
-  `DELETE /api/v1/agents/{id}/setup/{operation}`. POST carries `workspace_id`, an
+  `DELETE /api/v1/agents/{id}/setup/{operation}`. POST carries an optional `workspace_id`, an
   `install|update|reinstall` action, and an idempotency `request_id`; same-daemon duplicate clicks
-  join active work. The catalog's additive `setup` summary lets Settings rediscover it. One result
+  join active work. Agents are installed per host and the host is the daemon serving the page (a
+  remote host's Home is served by that host's daemon), so Settings → Agents over Home, with no
+  workspace open, sends none and installs, updates, reinstalls and uninstalls on that host; a
+  `workspace_id` that is sent must name an open workspace (404 otherwise), and the operation
+  records it (`null` when none). The dialog's opening line follows the action: a fresh install
+  promises nothing about an account, an update or reinstall says the account and conversations
+  are kept. Over Home its result offers no Open chat (there is no workspace to open it in). The catalog's additive `setup` summary lets Settings rediscover it. One result
   per provider, bounded memory, a 15-minute deadline, and a cancel that stops the download or
   unpack in flight keep work bounded. Polling pauses with a hidden document. The older
   `POST /install` and `/update` endpoints, which typed a script into a terminal, are gone: setup
@@ -377,8 +383,10 @@ which the free plans still have. Once available, the host's account-specific cat
   additive: `GET /api/v1/agents` rows carry `signed_in: true|false|null` and
   `sign_in: {how: browser, command, accepts_code, operation}`;
   `GET /api/v1/agents/{id}/sign-in[?check=true]` (the status, re-asked with `check`),
-  `POST /api/v1/agents/{id}/sign-in {workspace_id, request_id, theme?}` (start or join — a
-  repeated click, a second window — the one operation per agent),
+  `POST /api/v1/agents/{id}/sign-in {workspace_id?, request_id, theme?}` (start or join — a
+  repeated click, a second window — the one operation per agent; the workspace lends the login
+  its folder and prelude, and without one, from Settings over Home, the login runs from the
+  host's home folder with the host prelude, like a status probe),
   `DELETE …/sign-in/{operation}` (cancel, generation-scoped), `POST …/sign-in/{operation}/code
   {code}` (the pasted code, for a login that reads one). A relaunch after a failed startup is
   `POST /sessions/{id}/view {ui: "chat"}` on the dead chat, for every agent (a surface switch
