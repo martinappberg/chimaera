@@ -870,8 +870,8 @@ pub(super) async fn run_git_within(
         .acquire()
         .await
         .expect("git semaphore is never closed");
-    let mut child = Command::new(git)
-        .current_dir(dir)
+    let mut cmd = Command::new(git);
+    cmd.current_dir(dir)
         .args(args)
         // Belt-and-suspenders with `--no-optional-locks`, and never block on a
         // credential/terminal prompt — this is a headless read. The rest of the
@@ -882,14 +882,17 @@ pub(super) async fn run_git_within(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to spawn git at {} (is it installed?): {e}",
-                git.display()
-            )
-        })?;
+        .kill_on_drop(true);
+    // The daemon has no console: without this every git read (the repo
+    // watcher polls) opens a console window on the user's desktop.
+    #[cfg(windows)]
+    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to spawn git at {} (is it installed?): {e}",
+            git.display()
+        )
+    })?;
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");

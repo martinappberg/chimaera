@@ -329,6 +329,9 @@ impl Launch {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // No console window per probe (`base_command`).
+        #[cfg(windows)]
+        cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
