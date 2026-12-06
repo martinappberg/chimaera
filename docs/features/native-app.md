@@ -419,6 +419,17 @@ app-build` (never the root `cargo`).
     this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
     WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
     "Removing…", says it is done, and closes. `/P` skips the question.
+  - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
+    uninstall touches the folder, the installer finds chimaera running from it: any process Restart
+    Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
+    `~/.chimaera-dev/data/manifest.json`, `$CHIMAERA_HOME/data/manifest.json`) whose process image
+    is in the install folder. That second check catches a daemon whose exe file was replaced under
+    it, which Restart Manager misses. A double-click or an interactive uninstall asks first. Then
+    the daemon gets the stop the app's updater sends (`POST /api/v1/stop`, so its sessions carry
+    over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
+    is never on a command line or in output. A daemon still alive 10 s later is terminated, and
+    upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts.
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template

@@ -93,6 +93,8 @@ Var WixMode
 Var OldMainBinaryName
 ; chimaera: 1 for a run with neither /P nor /S (a double-click); see .onInit.
 Var OneClick
+Var ChimaeraPassive
+Var ChimaeraDaemon
 ; chimaera: 1 when chimaera was already installed (a reinstall or an upgrade).
 Var Reinstall
 
@@ -506,6 +508,153 @@ Function ChimaeraAppWindowShown
   Push $5
 FunctionEnd
 
+; chimaera: the daemon is this same exe (chimaera.exe --daemon). Before
+; Restart Manager's hard close, it is asked to stop the way the app's updater
+; asks (daemon.rs: POST /api/v1/stop with its manifest's token, so its
+; sessions are handed off to the next start), and terminated after 10 s only
+; if it is still alive. A daemon counts only when its process runs from this
+; install's folder: dev daemons from checkouts share ~\.chimaera-dev and are
+; never touched. Finding one is native (the manifest's pid, the process's
+; image path), so a run with no daemon starts no PowerShell; the stop is a
+; hidden PowerShell that reads the manifest itself, so the token is never on a
+; command line or in any output.
+!macro CHIMAERA_DAEMON_FUNCTIONS UN
+Function ${UN}ChimaeraDaemonScript
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\chimaera-daemon.ps1" w
+  FileWrite $0 `$$ErrorActionPreference = 'SilentlyContinue'$\r$\n`
+  FileWrite $0 `$$dir = $$args[0] + '\'$\r$\n`
+  FileWrite $0 `$$files = @("$$env:USERPROFILE\.chimaera\manifest.json", "$$env:USERPROFILE\.chimaera-dev\data\manifest.json")$\r$\n`
+  FileWrite $0 `if ($$env:CHIMAERA_HOME) { $$files += "$$env:CHIMAERA_HOME\data\manifest.json" }$\r$\n`
+  FileWrite $0 `foreach ($$f in $$files) {$\r$\n`
+  FileWrite $0 `  $$m = Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json$\r$\n`
+  FileWrite $0 `  if (-not $$m) { continue }$\r$\n`
+  FileWrite $0 `  $$p = Get-Process -Id $$m.pid$\r$\n`
+  FileWrite $0 `  if (-not $$p.Path -or -not $$p.Path.StartsWith($$dir, 'OrdinalIgnoreCase')) { continue }$\r$\n`
+  FileWrite $0 `  try { Invoke-WebRequest -UseBasicParsing -Method Post -TimeoutSec 5 -Headers @{ Authorization = 'Bearer ' + $$m.token } -Uri ('http://127.0.0.1:' + $$m.port + '/api/v1/stop') | Out-Null } catch {}$\r$\n`
+  FileWrite $0 `  if (-not $$p.WaitForExit(10000)) { Stop-Process -Id $$p.Id -Force; [void]$$p.WaitForExit(5000) }$\r$\n`
+  FileWrite $0 `}$\r$\n`
+  FileClose $0
+FunctionEnd
+
+; Sets $ChimaeraDaemon to 1 when the manifest at the path on the stack names a
+; live process whose image is in this install's folder (the exe, or the exe
+; renamed under it). Manifests are pretty JSON, one field per line:
+; `"pid": 1234,`.
+Function ${UN}ChimaeraManifestHere
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrLen $5 "$INSTDIR\"
+  ClearErrors
+  FileOpen $1 $0 r
+  ${IfNot} ${Errors}
+    ${Do}
+      ClearErrors
+      FileRead $1 $2
+      ${If} ${Errors}
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $3 0
+      ${Do}
+        StrCpy $4 $2 6 $3
+        ${If} $4 == '"pid":'
+        ${OrIf} $4 == ""
+          ${ExitDo}
+        ${EndIf}
+        IntOp $3 $3 + 1
+      ${Loop}
+      ${If} $4 == '"pid":'
+        IntOp $3 $3 + 6
+        StrCpy $2 $2 "" $3
+        ${Do}
+          StrCpy $4 $2 1
+          ${If} $4 != " "
+            ${ExitDo}
+          ${EndIf}
+          StrCpy $2 $2 "" 1
+        ${Loop}
+        IntOp $3 $2 + 0
+        ${If} $3 > 0
+          ; PROCESS_QUERY_LIMITED_INFORMATION
+          System::Call "kernel32::OpenProcess(i 0x1000, i 0, i r3) p .r4"
+          ${If} $4 <> 0
+            System::Call "kernel32::QueryFullProcessImageNameW(p r4, i 0, w .r2, *i ${NSIS_MAX_STRLEN})"
+            System::Call "kernel32::CloseHandle(p r4)"
+            StrCpy $2 $2 $5
+            ${IfThen} $2 == "$INSTDIR\" ${|} StrCpy $ChimaeraDaemon 1 ${|}
+          ${EndIf}
+        ${EndIf}
+        ${ExitDo}
+      ${EndIf}
+    ${Loop}
+    FileClose $1
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; The native PowerShell: this installer is a 32-bit process, and a 32-bit
+; PowerShell cannot read a 64-bit process's path.
+Function ${UN}ChimaeraDaemonRun
+  Push $0
+  Push $1
+  StrCpy $1 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+  nsExec::Exec '"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\chimaera-daemon.ps1" "$INSTDIR"'
+  Pop $0
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Pushes 1 when chimaera runs from $INSTDIR: any process Restart Manager sees
+; using the exe (a window, the daemon), or a daemon a manifest names (which
+; Restart Manager misses when the exe file was replaced under it).
+Function ${UN}ChimaeraRunning
+  StrCpy $R4 0
+  StrCpy $ChimaeraDaemon 0
+  !insertmacro RestartManager_StartSession $R0
+  ${If} $R0 != ""
+    !insertmacro RestartManager_RegisterFile $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $0 = 0
+      System::Call 'RSTRTMGR::RmGetList(p R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      ${IfThen} $0 = ${ERROR_MORE_DATA} ${|} StrCpy $R4 1 ${|}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $R0
+  ${EndIf}
+  Push "$PROFILE\.chimaera\manifest.json"
+  Call ${UN}ChimaeraManifestHere
+  Push "$PROFILE\.chimaera-dev\data\manifest.json"
+  Call ${UN}ChimaeraManifestHere
+  ReadEnvStr $0 CHIMAERA_HOME
+  ${If} $0 != ""
+    Push "$0\data\manifest.json"
+    Call ${UN}ChimaeraManifestHere
+  ${EndIf}
+  ${IfThen} $ChimaeraDaemon = 1 ${|} StrCpy $R4 1 ${|}
+  Push $R4
+FunctionEnd
+
+; Asks a daemon ChimaeraRunning found to stop; no PowerShell when there is none.
+Function ${UN}ChimaeraStopDaemon
+  ${If} $ChimaeraDaemon = 1
+    Call ${UN}ChimaeraDaemonScript
+    Call ${UN}ChimaeraDaemonRun
+  ${EndIf}
+FunctionEnd
+!macroend
+!insertmacro CHIMAERA_DAEMON_FUNCTIONS ""
+!insertmacro CHIMAERA_DAEMON_FUNCTIONS "un."
+
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
 ; chimaera: one compact question with the app-data choice and Uninstall /
@@ -729,14 +878,23 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  ; chimaera: a double-click asks before it closes a running chimaera (and its
-  ; daemon, which runs from the same exe); /P and /S runs, the updater's among
-  ; them, close it without asking, as upstream. A refusal's reason goes to the
-  ; status line.
+  ; chimaera: a double-click asks before it closes a running chimaera (a
+  ; window, or the daemon); /P and /S runs, the updater's among them, close it
+  ; without asking, as upstream. The daemon is asked to stop first, then
+  ; upstream's check closes what is left without asking again. A refusal's
+  ; reason goes to the status line.
   SetDetailsPrint textonly
-  ${IfThen} $OneClick = 1 ${|} StrCpy $PassiveMode 0 ${|}
+  Call ChimaeraRunning
+  Pop $R4
+  ${If} $R4 = 1
+    ${If} $OneClick = 1
+      MessageBox MB_OKCANCEL "$(appRunningOkKill)" IDOK chimaera_close_app
+      Abort "$(appRunning)"
+      chimaera_close_app:
+    ${EndIf}
+    Call ChimaeraStopDaemon
+  ${EndIf}
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-  ${IfThen} $OneClick = 1 ${|} StrCpy $PassiveMode 1 ${|}
   SetDetailsPrint none
 
   ; Copy main executable
@@ -898,7 +1056,23 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
+  ; chimaera: as in Section Install: ask (unless /P or /S), stop the daemon
+  ; gracefully, then upstream's check closes what is left without asking.
+  Call un.ChimaeraRunning
+  Pop $R4
+  ${If} $R4 = 1
+    ${IfNot} ${Silent}
+    ${AndIf} $PassiveMode <> 1
+      MessageBox MB_OKCANCEL "$(chimaeraUninstallRunning)" IDOK chimaera_un_close_app
+      Abort "$(chimaeraUninstallStopped)"
+      chimaera_un_close_app:
+    ${EndIf}
+    Call un.ChimaeraStopDaemon
+  ${EndIf}
+  StrCpy $ChimaeraPassive $PassiveMode
+  StrCpy $PassiveMode 1
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  StrCpy $PassiveMode $ChimaeraPassive
   SetDetailsPrint none ; chimaera
 
   ; Delete the app directory and its content from disk

@@ -256,6 +256,20 @@ mod tests {
         assert!(INSTALLER.contains("${Silent}"), "nor /S");
     }
 
+    /// Install and uninstall stop a running daemon the way `daemon.rs`
+    /// does before a hard close: the in-band stop, with the token read from
+    /// the manifest inside the script, never passed on a command line.
+    #[test]
+    fn the_installer_fork_stops_the_daemon_in_band() {
+        assert!(INSTALLER.contains("/api/v1/stop"));
+        assert!(INSTALLER.contains("$$m.token"));
+        let run = INSTALLER
+            .lines()
+            .find(|l| l.contains("nsExec::Exec") && l.contains("chimaera-daemon.ps1"))
+            .expect("the stop script's run");
+        assert!(!run.to_lowercase().contains("token"), "{run}");
+    }
+
     #[test]
     fn one_install_at_a_time_and_a_finished_one_frees_the_claim() {
         let first = claim_install().expect("nothing in flight");

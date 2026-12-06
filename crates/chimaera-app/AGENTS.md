@@ -70,7 +70,9 @@ One line each; the full ownership per file is in the
 - **The Windows installer is a fork of the pinned Tauri CLI's template;** bumping
   `@tauri-apps/cli` means merging its new template into `installer/installer.nsi`
   first (`update.rs`'s tests fail until the fork's header names the new version), and
-  the fork must keep reading the updater's `/P` `/S` `/UPDATE` `/R` `/ARGS`
+  the fork must keep reading the updater's `/P` `/S` `/UPDATE` `/R` `/ARGS`, and must keep
+  stopping a running daemon from its folder in-band (`POST /api/v1/stop`) before Restart
+  Manager's hard close
   ([feature](../../docs/features/native-app.md#windows-the-native-daemon-beta)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
