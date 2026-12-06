@@ -1245,14 +1245,19 @@ fn unpack_tar_xz_streamed(
     root: &File,
     budget: &mut Budget,
 ) -> Option<Result<(), String>> {
-    let mut child = std::process::Command::new("xz")
-        .args(["-dc", "--"])
+    let mut cmd = std::process::Command::new("xz");
+    cmd.args(["-dc", "--"])
         .arg(archive)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    // The daemon has no console: no window for an xz found on PATH.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        chimaera_core::CREATE_NO_WINDOW,
+    );
+    let mut child = cmd.spawn().ok()?;
     let mut out = BufReader::new(child.stdout.take()?);
     let result = unpack_tar(&mut out, root, budget).and_then(|()| {
         let tail = std::io::copy(&mut (&mut out).take(XZ_TAIL_MAX + 1), &mut std::io::sink())

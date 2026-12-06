@@ -1079,6 +1079,9 @@ pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult>
         .stderr(Stdio::piped())
         // Timeout drops the future, dropping the child; this reaps it.
         .kill_on_drop(true);
+    // The daemon has no console: no window per command.
+    #[cfg(windows)]
+    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().ok()?;
     let (mut stdout, mut stderr) = (child.stdout.take()?, child.stderr.take()?);
     let run = async move {

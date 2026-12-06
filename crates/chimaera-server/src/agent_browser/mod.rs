@@ -710,16 +710,15 @@ pub(crate) async fn clock(at: SystemTime) -> String {
 }
 
 async fn local_offset() -> Option<i64> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("date")
-            .arg("+%z")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut date = tokio::process::Command::new("date");
+    date.arg("+%z").kill_on_drop(true);
+    // The daemon has no console: no window for a `date` found on PATH.
+    #[cfg(windows)]
+    date.creation_flags(chimaera_core::CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(2), date.output())
+        .await
+        .ok()?
+        .ok()?;
     parse_offset(String::from_utf8_lossy(&out.stdout).trim())
 }
 
