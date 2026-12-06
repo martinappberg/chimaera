@@ -64,6 +64,53 @@ pub(super) fn sanitize_name(raw: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Why this host's filesystem can't hold `name` as a folder entry under the
+/// name the user gave it, or `None`. Only Windows adds rules: a `:` names an
+/// alternate data stream (the bytes would land out of sight, or `C:x` would
+/// leave the folder), and a device name or a trailing dot or space is created
+/// literally through a canonical `\\?\` path, where Explorer can no longer
+/// open or delete it. Landing-pad names need no check: `mention_safe_name`
+/// already drops the characters.
+pub(super) fn folder_name_error(name: &str) -> Option<String> {
+    if cfg!(windows) {
+        windows_name_error(name)
+    } else {
+        None
+    }
+}
+
+/// Windows' naming rules for one entry, as `shared/fsNames.ts` writes them
+/// for the create and rename inputs. Device names are reserved with any
+/// extension (`nul.txt` is NUL), the superscript-digit ports included.
+pub(super) fn windows_name_error(name: &str) -> Option<String> {
+    if name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Some(format!(
+            "{name}: a file name on Windows cannot contain \\ : * ? \" < > |"
+        ));
+    }
+    if name.ends_with(['.', ' ']) {
+        return Some(format!(
+            "{name}: a file name on Windows cannot end with a dot or space"
+        ));
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    device.then(|| format!("{name}: “{stem}” is a reserved name on Windows"))
+}
+
 /// Whether `c` ends or splits an `@mention` of a landed path on the way to
 /// the agent. Whitespace ends claude's bare `@path`, a codex prose path and
 /// the UI's token (JS `\s` also counts U+FEFF, which Rust's does not); claude
@@ -372,8 +419,12 @@ pub(super) async fn resolve_upload_dir(raw: &str) -> Result<PathBuf, Response> {
     let refuse = |message: String| {
         (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
     };
-    let dir = tokio::fs::canonicalize(raw)
+    // Not `tokio::fs::canonicalize`: on Windows that answers a `\\?\` path,
+    // under which a name Windows reserves is created literally.
+    let path = PathBuf::from(raw);
+    let dir = tokio::task::spawn_blocking(move || chimaera_core::paths::canonicalize(&path))
         .await
+        .map_err(|err| refuse(format!("{raw}: {err}")))?
         .map_err(|err| refuse(format!("{raw}: {err}")))?;
     match tokio::fs::metadata(&dir).await {
         Ok(meta) if meta.is_dir() => Ok(dir),
@@ -461,6 +512,9 @@ pub(crate) async fn upload_to_dir(
         )
             .into_response();
     };
+    if let Some(why) = folder_name_error(&name) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response();
+    }
     // Refused before a byte is read: a file past the cap otherwise crosses the
     // whole link first, and the answer can be lost to the reset that follows.
     if declared_length(&headers).is_some_and(|len| len > MAX_DIR_UPLOAD_BYTES) {

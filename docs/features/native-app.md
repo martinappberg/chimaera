@@ -278,7 +278,10 @@ app-build` (never the root `cargo`).
 
 - Native OS notifications (agent finished / awaiting approval / error / an agent's own `notify`)
   with Chimaera's own sounds (`bundle.resources` in `tauri.conf.json`), the Dock badge + bounce, and click-to-session routing live in the shell (`shell/notices.rs` over
-  `notify.rs`) — see [notifications.md](notifications.md) for the whole feature.
+  `notify.rs`) — see [notifications.md](notifications.md) for the whole feature. On Windows
+  the app posts its own WinRT toasts (`notify/win.rs`): silent, with the app playing its
+  sound beside them, and a click from the notification centre arriving through a COM toast
+  activator the app registers while it runs.
 
 ## Signed self-update (app + daemon)
 
@@ -531,7 +534,9 @@ app-build` (never the root `cargo`).
   page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
   Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
   Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
-  item (Alt+F4 closes a window, as in VS Code). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
+  item (Alt+F4 closes a window, as in VS Code). F11 toggles full screen (`isFullScreenKey`), as View's Toggle Full Screen does:
+  muda has no native item for it on Windows, so the shell's `menu_action` sets it (`menu.rs`
+  `run_for_window`). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
   from a terminal there. The Windows path is unit-tested and compile-checked only so far.
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
@@ -683,7 +688,10 @@ app-build` (never the root `cargo`).
   script calls the hook when it exists; a page with no interface mounted (a failed load, a UI
   build half-written) reloads plainly, and a rendered interface without the hook (an older daemon's
   UI) is left alone because it may hold edits it cannot report. On Windows the page also claims F5 itself, because WebView2's own browser accelerator
-  keys (on in wry) would otherwise reload ungated.
+  keys (on in wry) would otherwise reload ungated. Every app window also turns those keys off
+  (`restore.rs` `browser_keys_to_page`, as pane views already did): Ctrl+R, Ctrl+Shift+R, Shift+F5
+  and Ctrl+F5 reloaded past the gate, Ctrl+P opened WebView2's print preview of the workbench, and
+  Alt+Left/Right navigated the window. WebView2's DevTools keys (F12, Ctrl+Shift+I) go with them.
 
 ## Status: partial
 
@@ -694,7 +702,8 @@ app-build` (never the root `cargo`).
   the page's dialog controller) and CI's bundle builds, but has not yet been hand-driven in the
   app; the macOS `applicationShouldTerminate:` hook (Dock › Quit, logout) is compile-checked only.
 - **Reload Window** was hand-driven on macOS (⌘R, the held and cancelled notice, a page that never
-  booted); its F5 path on Linux (GTK accelerator) and Windows (WebView2) is compile-checked only.
+  booted), and on Windows (F5 through the gate; Ctrl+R, Ctrl+Shift+R, Shift+F5, Ctrl+F5, Ctrl+P and
+  Alt+Left do nothing); its F5 path on Linux (GTK accelerator) is compile-checked only.
 
 ---
 

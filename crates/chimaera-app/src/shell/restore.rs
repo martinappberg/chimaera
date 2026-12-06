@@ -121,6 +121,37 @@ struct TunnelEndpoint {
 /// SPA keys its daemon-side view state on it, so reopening this record IS
 /// reopening this window — and its geometry (when present: a restore)
 /// replaces the default placement.
+/// WebView2 runs its browser keys before the page sees them (wry leaves them
+/// on, and tauri has no switch): Ctrl+R, Ctrl+Shift+R, Shift+F5 and Ctrl+F5
+/// reloaded the window past the workbench's unsaved-work gate, Ctrl+P opened
+/// a print preview of the workbench, Alt+Left/Right navigated it. Off, they
+/// reach the page as keys, which the workbench handles or ignores (it claims
+/// F5 and Ctrl+F itself), as pane views already do (`native_view/win.rs`).
+/// WebView2's own DevTools keys go with them.
+#[cfg(windows)]
+fn browser_keys_to_page(window: &tauri::WebviewWindow) {
+    let result = window.with_webview(|webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        use windows_core::Interface;
+        // SAFETY: COM calls on the web view's own thread (`with_webview`
+        // runs this on the main thread), on interfaces it just handed out.
+        let set = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| core.Settings())
+                .and_then(|settings| settings.cast::<ICoreWebView2Settings3>())
+                .and_then(|settings| settings.SetAreBrowserAcceleratorKeysEnabled(false))
+        };
+        if let Err(error) = set {
+            tracing::warn!(%error, "WebView2's browser keys stay on in this window");
+        }
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "WebView2's browser keys stay on: no web view");
+    }
+}
+
 pub fn open_ui_window(
     app: &AppHandle,
     port: u16,
@@ -367,6 +398,8 @@ pub(super) fn open_shell_window(
     // Where a file dropped on the page lives (`dropped_paths`).
     #[cfg(windows)]
     super::webview_drop::install(&window);
+    #[cfg(windows)]
+    browser_keys_to_page(&window);
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered
     // above has an authoritative scope before its first native command.

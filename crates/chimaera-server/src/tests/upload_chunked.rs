@@ -662,3 +662,16 @@ async fn the_next_daemon_removes_what_an_interrupted_upload_left() {
         "the temp file went, the user's file stayed"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_upload_refuses_a_name_windows_cannot_hold() {
+    let state = test_state();
+    let dest = test_dir("chunked-windows-names");
+    for name in ["a:b.txt", "nul.txt", "x."] {
+        let (status, body) = begin(&state, json!({"dir": dest, "name": name, "size": 2})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+    }
+    assert_eq!(state.chunked_uploads.open_count(), 0);
+    assert!(names(&dest).is_empty());
+}

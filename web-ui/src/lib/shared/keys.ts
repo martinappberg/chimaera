@@ -513,6 +513,16 @@ export const PINNED = {
 } as const;
 
 /**
+ * Labels for the fixed gestures that take the primary modifier (code that
+ * checks `metaKey || ctrlKey`): ⌘ on macOS, Ctrl elsewhere. Never "⌘" off
+ * macOS: on Windows that key is the Windows key, which the OS keeps.
+ */
+export const PRIMARY = {
+  enter: isMac ? "⌘↵" : "Ctrl+↵",
+  click: isMac ? "⌘-click" : "Ctrl-click",
+} as const;
+
+/**
  * The native app's menu-bar accelerators (⌘ on macOS, Ctrl elsewhere — fixed by
  * the menu bar, independent of the base-modifier setting). These fire only
  * inside the chimaera app, because a browser reserves ⌘W/⌘T/⌘N for itself; the
@@ -532,11 +542,19 @@ export const APP_MENU = {
   // F5 off macOS: Ctrl+R is the shell's reverse history search (the terminal
   // owns bare Ctrl), and Ctrl+Shift+R is the pinned reference chord there.
   reloadWindow: isMac ? "⌘R" : "F5",
+  // Windows only: the page's menu shows it (macOS and Linux draw the native
+  // item with its own chord).
+  fullScreen: "F11",
 } as const;
 
 /** Bare F5 off macOS: Reload Window's menu chord there (APP_MENU). */
 export function isReloadWindowKey(e: KeyboardEvent): boolean {
   return !isMac && e.key === "F5" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+
+/** Bare F11 in the Windows app: Toggle Full Screen (APP_MENU). */
+export function isFullScreenKey(e: KeyboardEvent): boolean {
+  return isWindows && e.key === "F11" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 }
 
 export type MenuChord = "close-view" | "new-terminal" | "new-agent" | "settings";

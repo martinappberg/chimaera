@@ -2,7 +2,7 @@
   import { customModelSelection, modelChoice } from "./modelPicker";
   import { agentProductName } from "../shared/agentNames";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
-  import { runCommandKey, type RunCommand } from "./runCommand";
+  import { runCommandKey, runShellAt, type RunTarget } from "./runCommand";
   import {
     closeThreadSuggestion,
     displayName,
@@ -236,7 +236,10 @@
   // Every Markdown in this transcript reads it; set once, at init, and
   // forwarding through `onRunCommand` keeps it current with the prop.
   if (untrack(() => onRunCommand) !== undefined) {
-    setContext<RunCommand>(runCommandKey, (command) => onRunCommand?.(command));
+    setContext<RunTarget>(runCommandKey, {
+      run: (command) => onRunCommand?.(command),
+      shell: () => runShellAt(session.cwd),
+    });
   }
 
   // The component is keyed on session id by its parent: one instance per

@@ -10,9 +10,11 @@
 //!   degrades to no notifications instead of crashing (see [`available`]).
 //!   The Dock badge/bounce go straight to `NSApp`'s dock tile rather than
 //!   through a window, so they don't depend on which windows exist.
-//! - **Linux / Windows** — `notify-rust` (freedesktop D-Bus / WinRT toasts);
-//!   a bounded number of shown notifications wait for their click. Windows
-//!   toasts go out under the app's own AppUserModelID ([`toast_identity`]).
+//! - **Linux** — `notify-rust` (freedesktop D-Bus); a bounded number of
+//!   shown notifications wait for their click.
+//! - **Windows** — WinRT toasts posted directly (`notify/win.rs`), under the
+//!   app's own AppUserModelID ([`toast_identity`]), silent, with Chimaera's
+//!   own sound played beside them.
 //!
 //! A notification's identifier carries its route (host, workspace, session),
 //! so a click on an alert posted by an earlier run of the app still lands.
@@ -21,6 +23,10 @@ use tauri::AppHandle;
 
 #[cfg(windows)]
 mod toast_identity;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+use win as platform;
 
 /// Where a notification's click should take the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +65,6 @@ pub(crate) enum Sound {
 }
 
 impl Sound {
-    /// Windows toasts play only system sounds (`platform::windows_sound`).
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn file(self) -> &'static str {
         match self {
             Sound::Finished => "chimaera-finished.wav",
@@ -118,8 +122,8 @@ pub(crate) fn parse_route(id: &str) -> Option<Route> {
 /// What the OS currently allows, for the settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-// WinRT toasts report no permission state: Windows only ever says Granted.
-#[cfg_attr(windows, allow(dead_code))]
+// Windows never asks (NotDetermined); Linux only ever says Granted.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum Permission {
     Granted,
     Denied,
@@ -404,7 +408,7 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
@@ -420,52 +424,20 @@ mod platform {
     /// click route rather than growing threads without bound.
     static WAITING: AtomicUsize = AtomicUsize::new(0);
     const MAX_WAITING: usize = 8;
-    /// The AppUserModelID toasts are posted under. Without one notify-rust
-    /// posts as Windows PowerShell (`appname` means nothing on Windows).
-    #[cfg(windows)]
-    static APP_ID: OnceLock<String> = OnceLock::new();
 
     pub(crate) fn init(app: &AppHandle) {
         let _ = APP.set(app.clone());
-        #[cfg(windows)]
-        {
-            use tauri::utils::{config::BundleType, platform::bundle_type};
-            let config = app.config();
-            let installed = matches!(bundle_type(), Some(BundleType::Nsis | BundleType::Msi));
-            let identity = super::toast_identity::decide(
-                &config.identifier,
-                config.product_name.as_deref(),
-                installed,
-                super::toast_identity::checkout().as_deref(),
-            );
-            // Left unset when no shortcut carries the id: Windows would drop
-            // every toast, where PowerShell's id at least shows them.
-            if let Some(app_id) = super::toast_identity::apply(&identity) {
-                let _ = APP_ID.set(app_id);
-            }
-        }
     }
 
     /// The bundled sound file's absolute path, if this install has it.
-    #[cfg(all(unix, not(target_os = "macos")))]
     fn sound_path(sound: super::Sound) -> Option<String> {
         let path = APP.get()?.path().resource_dir().ok()?.join(sound.file());
         path.is_file().then(|| path.to_string_lossy().into_owned())
     }
 
-    /// The system toast sound standing in for `sound` on Windows.
-    #[cfg(windows)]
-    fn windows_sound(sound: super::Sound) -> &'static str {
-        match sound {
-            super::Sound::Finished => "Default",
-            super::Sound::NeedsYou => "Reminder",
-            super::Sound::Message => "IM",
-        }
-    }
-
     pub(crate) fn post(toast: Toast) {
         std::thread::spawn(move || {
-            // No subtitle line on these platforms: it leads the body.
+            // No subtitle line here: it leads the body.
             let body = match (toast.subtitle.is_empty(), toast.body.is_empty()) {
                 (false, false) => format!("{}\n{}", toast.subtitle, toast.body),
                 (false, true) => toast.subtitle.clone(),
@@ -473,30 +445,15 @@ mod platform {
             };
             let mut n = notify_rust::Notification::new();
             n.appname("Chimaera").summary(&toast.title).body(&body);
-            // Windows: a toast from an unpackaged app plays only the
-            // system's sounds, never a file, so each kind takes its own
-            // system sound and still sounds apart. No sound name is a silent
-            // toast (`<audio silent="true"/>`).
-            #[cfg(windows)]
-            if let Some(sound) = toast.sound {
-                n.sound_name(windows_sound(sound));
-            }
-            #[cfg(windows)]
-            if let Some(app_id) = APP_ID.get() {
-                n.app_id(app_id);
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                n.action("default", "Open");
-                match toast.sound.and_then(sound_path) {
-                    Some(path) => {
-                        n.hint(notify_rust::Hint::SoundFile(path));
-                    }
-                    // No bundled file (a bare `cargo run`): the server's own.
-                    None if toast.sound.is_some() => {}
-                    None => {
-                        n.hint(notify_rust::Hint::SuppressSound(true));
-                    }
+            n.action("default", "Open");
+            match toast.sound.and_then(sound_path) {
+                Some(path) => {
+                    n.hint(notify_rust::Hint::SoundFile(path));
+                }
+                // No bundled file (a bare `cargo run`): the server's own.
+                None if toast.sound.is_some() => {}
+                None => {
+                    n.hint(notify_rust::Hint::SuppressSound(true));
                 }
             }
             let handle = match n.show() {
@@ -516,23 +473,11 @@ mod platform {
                     super::clicked(app, &id);
                 }
             };
-            #[cfg(all(unix, not(target_os = "macos")))]
             handle.wait_for_action(|action| {
                 if action != "__closed" {
                     click();
                 }
             });
-            // A click on a toast's body (it has no buttons) is
-            // `NotificationResponse::Default`, which notify-rust's Windows
-            // `wait_for_action` reports as "__closed".
-            #[cfg(windows)]
-            {
-                let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-                    if !matches!(response, notify_rust::NotificationResponse::Closed(_)) {
-                        click();
-                    }
-                });
-            }
             WAITING.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -550,8 +495,7 @@ mod platform {
 
     pub(crate) fn open_settings() {}
 
-    /// The launcher badge (Unity launcher API on Linux, the taskbar overlay
-    /// on Windows) hangs off a window; with none open there is nothing to
+    /// The launcher badge (the Unity launcher API) hangs off a window; with none open there is nothing to
     /// badge — and closing the last Home window exits the app here anyway.
     pub(crate) fn set_badge(app: &AppHandle, count: usize) {
         let count = (count > 0).then_some(count as i64);

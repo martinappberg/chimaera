@@ -231,6 +231,53 @@ async fn fs_delete_removes_files_dirs_symlinks_and_refuses_home() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Windows unlinks a directory junction or directory symlink only as a
+/// directory: the delete used `remove_file` and answered "Access is denied".
+/// The link goes; its target and the target's files stay.
+#[cfg(windows)]
+#[tokio::test]
+async fn fs_delete_removes_a_directory_link_and_keeps_its_target() {
+    let state = test_state();
+    let root = test_dir("fs-delete-dir-links");
+    let del = |path: &std::path::Path| {
+        let body = serde_json::json!({ "path": path.to_string_lossy() });
+        let state = state.clone();
+        async move { request(&state, Method::POST, "/api/v1/fs/delete", Some(body)).await }
+    };
+    let target = root.join("real dir");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), "k").unwrap();
+
+    let junction = root.join("junction");
+    junction::create(&target, &junction).unwrap();
+    let (status, json) = del(&junction).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{json}");
+    assert!(std::fs::symlink_metadata(&junction).is_err());
+    assert!(target.join("keep.txt").is_file());
+
+    // A dangling junction (its target gone) deletes the same way.
+    let gone = root.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let dangling = root.join("dangling");
+    junction::create(&gone, &dangling).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let (status, json) = del(&dangling).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{json}");
+    assert!(std::fs::symlink_metadata(&dangling).is_err());
+
+    // A directory symlink, where this account may make one (an administrator
+    // or Developer Mode).
+    let link = root.join("dir symlink");
+    if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+        let (status, json) = del(&link).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{json}");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.join("keep.txt").is_file());
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn fs_copy_files_dirs_symlinks_unique_and_guards() {

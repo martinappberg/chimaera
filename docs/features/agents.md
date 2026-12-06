@@ -479,7 +479,7 @@ which the free plans still have. Once available, the host's account-specific cat
   `cursor-agent`), `launcher.rs` (detection, `build_acp_chat_command` → `cursor-agent acp`),
   `chat.rs` (ACP spawn, `NO_OPEN_BROWSER=1`), `runtimes.rs` (managed install, `cursor-agent`
   shim), `agent_updates.rs` (release from the official installer),
-  `chimaera_agent::acp::CURSOR` (pinned to `TESTED_CURSOR_VERSION` 2026.10.22-27dcf5f).
+  `chimaera_agent::acp::CURSOR` (pinned to `TESTED_CURSOR_VERSION` 2026.12.04-3564be9).
 - **Key behaviors.** Detection searches the PATH for `cursor-agent`, never `cursor` — that name
   is the Cursor editor's app launcher — and the shim is named `cursor-agent` for the same
   reason. Chat is the shared ACP adapter: approvals, cancel, queued sends, resume through
@@ -493,12 +493,24 @@ which the free plans still have. Once available, the host's account-specific cat
   `~/.chimaera/agents/cursor/<package>/` with `bin/cursor` linking its entrypoint, and never
   writes `~/.local/bin`. Releases are dated builds (`2026.10.14-941492e`): updates order by
   date, and two builds of one date are never claimed newer.
+- **On Windows.** The package is `windows/<x64|arm64>/agent-cli-package.zip` (~80 MB, ~270 MB
+  unpacked) and ships no `.exe`: `cursor-agent.cmd` starts `powershell.exe -File
+  cursor-agent.ps1`, which starts the bundled `node.exe index.js`. The managed install lays it
+  out as the official installer does (`versions\<release>\` with the launchers copied above
+  it; the pointer names `cursor-agent.cmd`). Every spawn of that launcher — chat, the version
+  check, sign-in, `status`, `mcp list`, the terminal view — runs the release's `node.exe
+  index.js` directly, as the `.ps1` would (`chimaera_core::script_launcher`, applied in
+  `proc::command` and the PTY spawn), with the `.ps1`'s `CURSOR_INVOKED_AS` and
+  `NODE_COMPILE_CACHE`. So no argument passes cmd.exe or PowerShell 5.1 quoting, a start is
+  about 2 s faster, and Ctrl+C reaches no batch file. A user's own install under
+  `%LOCALAPPDATA%\cursor-agent` is run the same way (its newest `versions\` release; a staged
+  `.new` update is promoted only by the user's own next `cursor-agent` run).
 - **Extensions.** Cursor is a core agent of Extensions → Connections (`cursor-agent mcp list`,
   with **Sign in in a terminal** for a server that needs a login) and of the Plugins group (a
   notice: its CLI lists no plugins or skills) — [plugins.md](plugins.md#antigravity-grok-build-and-cursor-cli).
-- **Status.** Terminal use and detection/installation are verified; chat turns await a
-  signed-in run of `CHIMAERA_TEST_CURSOR=… just chat-smoke-acp` (PROTOCOL.md, "Cursor CLI over
-  ACP").
+- **Status.** Terminal use, detection, installation, sign-in and chat turns are verified:
+  `just chat-smoke-acp` passed on 2026.10.22 (Pass 59) and, on native Windows against the
+  managed `cursor-agent.cmd`, on 2026.12.04 (Pass 74, with a live install, sign-in and chat).
 
 ## Agent detection & catalog
 
@@ -510,7 +522,8 @@ which the free plans still have. Once available, the host's account-specific cat
   Routes `GET /api/v1/agents`, `GET /api/v1/agents/claude/sessions`.
 - **On Windows** there is no login shell: agents are found through PATH + PATHEXT and the vendors'
   install folders (Claude Code `%USERPROFILE%\.local\bin\claude.exe` and npm shims, Codex npm
-  `codex.cmd` launched as node + script, Cursor CLI `%LOCALAPPDATA%\cursor-agent`, Grok Build
+  `codex.cmd` launched as node + script, Cursor CLI `%LOCALAPPDATA%\cursor-agent` (its
+  `cursor-agent.cmd` run as the package's own `node.exe index.js`, see [Cursor CLI](#cursor-cli)), Grok Build
   `%USERPROFILE%\.grok\bin\grok.exe`, Antigravity `%LOCALAPPDATA%\agy\bin\agy.exe`, unverified).
   Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
   A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
@@ -995,8 +1008,6 @@ which the free plans still have. Once available, the host's account-specific cat
 
 ## Status: partial
 
-- Cursor CLI chat is implemented from the signed-out handshake and Cursor's ACP docs; its turn
-  wire awaits a signed-in `just chat-smoke-acp` run.
 - Antigravity, Grok Build and Cursor CLI share ACP chat; their same-session terminal/chat switch and native
   rewind are not offered. Managed installs include their official native runtimes. Google's
   chat package is pinned independently of `agy`; Linux chat needs glibc. Third-party harness

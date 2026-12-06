@@ -16,7 +16,7 @@
     testNotification,
     type NativeNotificationPermission,
   } from "../net/native";
-  import { isMac } from "../shared/keys";
+  import { isMac, isWindows } from "../shared/keys";
   import {
     browserPermission,
     requestBrowserPermission,
@@ -78,7 +78,21 @@
     return () => window.removeEventListener("focus", onFocus);
   });
 
-  const where = native ? (isMac ? "macOS" : "your desktop") : "this browser";
+  const where = native
+    ? isMac
+      ? "macOS"
+      : isWindows
+        ? "Windows"
+        : "your desktop"
+    : "this browser";
+  // Where the OS keeps Chimaera's notification switch, for the native app.
+  const osSettings = isMac
+    ? "System Settings"
+    : isWindows
+      ? "Settings → System → Notifications"
+      : "your desktop's settings";
+  // The OS settings page the shell can open (macOS and Windows).
+  const canOpenSettings = native && (isMac || isWindows);
 </script>
 
 <div class="status" class:warn={status === "denied"} data-state={status}>
@@ -91,7 +105,7 @@
       <span class="sub">
         {#if native}
           They cover every workspace, including ones with no window open. Style and grouping
-          live in {isMac ? "System Settings" : "your desktop's settings"}.
+          live in {osSettings}.
         {:else}
           Shown while a Chimaera tab is open. The native app also notifies while it's in the
           background.
@@ -110,7 +124,9 @@
         {native
           ? isMac
             ? "Turn on “Allow notifications” for Chimaera in System Settings → Notifications."
-            : "Allow them for Chimaera in your desktop's notification settings."
+            : isWindows
+              ? "Turn on notifications, and Chimaera's own switch, in Settings → System → Notifications."
+              : "Allow them for Chimaera in your desktop's notification settings."
           : "Allow notifications for this site in the browser's site settings, then reload."}
       </span>
     {:else}
@@ -127,9 +143,9 @@
       <button class="btn primary" disabled={busy} onclick={() => void allow()}>
         Allow notifications
       </button>
-    {:else if status === "denied" && native && isMac}
+    {:else if status === "denied" && canOpenSettings}
       <button class="btn" onclick={() => void openNotificationSettings()}>
-        Open System Settings
+        {isMac ? "Open System Settings" : "Open Settings"}
       </button>
     {/if}
     {#if status === "granted" || (native && status === "ask")}

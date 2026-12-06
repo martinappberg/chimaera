@@ -4750,6 +4750,12 @@ pub(crate) async fn delete(
         if meta.is_dir() {
             std::fs::remove_dir_all(&target)
                 .with_context(|| format!("{}: failed to delete directory", target.display()))?;
+        } else if is_directory_link(&meta) {
+            // Windows refuses to unlink a directory junction or directory
+            // symlink as a file ("Access is denied"); it removes one as an
+            // empty directory, the link alone, its target untouched.
+            std::fs::remove_dir(&target)
+                .with_context(|| format!("{}: failed to delete", target.display()))?;
         } else {
             // Regular files AND symlinks (remove_file unlinks the link itself).
             std::fs::remove_file(&target)
@@ -4758,6 +4764,22 @@ pub(crate) async fn delete(
         Ok(MutateOutcome::Done(serde_json::Value::Null))
     };
     run_mutation(&state, work, &[&raw]).await
+}
+
+/// Whether a `symlink_metadata` names a link Windows made as a directory: a
+/// junction or a directory symlink, dangling or not. Unix links are files to
+/// `unlink`, so this is never true there.
+fn is_directory_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        meta.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// Hard ceiling on entries a single copy/move walk may touch — the same

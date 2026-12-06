@@ -261,7 +261,11 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   (per repository), `git.ts` (`gitEnv`); every `/git/status` response carries the git diagnostic +
   `repo_error`.
 - **Key behaviors.** Git is resolved via the login shell and **gated at ≥ 2.15** (`MIN_GIT`);
-  too-old/missing git offers a `git.path` setting input naming how the path was resolved. A "dubious
+  too-old/missing git offers a `git.path` setting input naming how the path was resolved. On a
+  Windows daemon (the diagnostic's `windows`) git is found on the daemon's PATH, then in Git for
+  Windows' install folder (`install-folder`), and the advice is to install Git for Windows, not
+  `module load git`. A git that can't drive the service is looked for again after 30 s
+  (`MISSING_GIT_RETRY`), so one installed while the daemon runs is found without a restart. A "dubious
   ownership" error extracts the path and prints the exact `git config --global --add safe.directory
   <path>` remedy. Every git invocation is bounded (a hard timeout that **kills** the child, output/entry
   caps, a 4-process permit, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`). Status publishing bumps a
