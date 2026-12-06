@@ -21,7 +21,19 @@
  * `src\main.rs:2:5` — so the scan reads that host's text with every `\` as
  * `/` (index for index, so the underline still lands on the printed text) and
  * candidates reach the daemon in its wire form. A Unix host's text is scanned
- * as printed: there a backslash is an escape, never a separator.
+ * as printed: there a backslash is an escape, never a separator. On such a
+ * host three more shapes link:
+ *   - a UNC path, `\\srv\share\x.txt` (`//srv/share/x.txt` on the wire). The
+ *     daemon stats one only on a server the session's own folders stand on,
+ *     this machine or WSL (`fs.rs` `ladder_may_touch`): a stat of any other
+ *     share would sign in to the server the text names. A device path
+ *     (`\\.\pipe\x`, `\\?\…`) never is a candidate.
+ *   - a drive or UNC path with spaces where the line delimits it: the whole
+ *     line (`where.exe`, `Resolve-Path`), a quoted one (`'C:\Program
+ *     Files\x'` in an error), PowerShell's `Directory: …` header
+ *     (`spacedPaths`).
+ *   - an entry of PowerShell's `Get-ChildItem` table: the Name column,
+ *     joined onto the `Directory:` header above it (`powershellEntry`).
  */
 
 import type { ILink, ILinkProvider, Terminal } from "@xterm/xterm";
@@ -36,7 +48,7 @@ import {
   type LinkContext,
 } from "../shared/fileRef";
 import type { PathKind } from "../shared/openPath";
-import { isAbsolute, rootOf } from "../shared/paths";
+import { isAbsolute, joinPath, rootOf } from "../shared/paths";
 import { workspaceRelative } from "../shared/reference";
 import type { Reveal } from "../shared/reveal";
 
@@ -95,13 +107,124 @@ export function nativeToWire(text: string): string {
  * reads native Windows paths (see the module header).
  */
 export function extractCandidates(text: string, bare = false, windows = false): Candidate[] {
-  return extractFileRefs(windows ? nativeToWire(text) : text, { bare, native: false }).map((f) => ({
+  return extractFileRefs(windows ? nativeToWire(text) : text, { bare, native: false, unc: windows }).map(
+    (f) => ({
+      raw: f.ref.path,
+      start: f.start,
+      length: f.end - f.start,
+      line: f.ref.line ?? null,
+      ref: f.ref,
+    }),
+  );
+}
+
+/** A drive or UNC root in wire form. */
+const WIN_ROOT_RE = /^(?:[A-Z]:\/|\/\/[^/\s]+\/[^/\s])/;
+/** PowerShell's listing header; under a UNC folder Windows PowerShell names
+ *  the provider first (`Microsoft.PowerShell.Core\FileSystem::\\srv\share`). */
+const PS_DIRECTORY_RE = /^(\s*Directory:\s+)((?:[\w.]+\/FileSystem::)?)(\S(?:.*\S)?)\s*$/;
+/** A quoted stretch of text (PowerShell quotes the path in its errors). */
+const QUOTED_RE = /(['"])([^'"]+)\1/g;
+
+/** `body`, at `start` in a Windows host's wire-form line, as a candidate when
+ *  it is one whole drive or UNC path: spaces included. */
+function delimitedPath(body: string, start: number): Candidate | null {
+  if (!WIN_ROOT_RE.test(body)) return null;
+  const f = findFileRef(body, { delimited: true, native: false, unc: true });
+  if (f === null) return null;
+  return {
     raw: f.ref.path,
-    start: f.start,
+    start: start + f.start,
     length: f.end - f.start,
     line: f.ref.line ?? null,
     ref: f.ref,
-  }));
+  };
+}
+
+/**
+ * Drive and UNC paths with spaces where a Windows shell's line delimits
+ * them (`text` in wire form, `nativeToWire`): PowerShell's `Directory: …`
+ * header, a quoted path, or a line that is one path and nothing else
+ * (`where.exe`, `Resolve-Path`). Anywhere else a space ends a path, as on
+ * every host: `C:\Program Files\x` in prose is two words.
+ */
+export function spacedPaths(text: string): Candidate[] {
+  const dir = PS_DIRECTORY_RE.exec(text);
+  if (dir !== null) {
+    const c = delimitedPath(dir[3], dir[1].length + dir[2].length);
+    return c !== null ? [c] : [];
+  }
+  const out: Candidate[] = [];
+  for (const m of text.matchAll(QUOTED_RE)) {
+    if (!/\s/.test(m[2])) continue; // the token pass has it
+    const c = delimitedPath(m[2], m.index + 1);
+    if (c !== null) out.push(c);
+  }
+  if (out.length > 0) return out;
+  const lead = text.length - text.trimStart().length;
+  const whole = text.trim();
+  if (/\s/.test(whole)) {
+    const c = delimitedPath(whole, lead);
+    // A path with a line suffix and then a message (`C:\a b\x.rs:3: error`)
+    // is not the whole line: leave it.
+    if (c !== null && c.line === null && c.length === whole.length) out.push(c);
+  }
+  return out;
+}
+
+/** A `Get-ChildItem` entry's Mode column: `d-----`, `-a---`, `la---`. */
+const PS_MODE_RE = /^\s*[-darhsl]{5,6}\s/;
+/** The dashes under the table's headings. */
+const PS_RULE_RE = /^\s*-{4}(?:\s+-+)+\s*$/;
+const PS_HEADINGS_RE = /^\s*Mode\s.*\bName\s*$/;
+/** Most rows above an entry the table's headings are looked for. */
+const PS_LISTING_MAX_ROWS = 400;
+
+/**
+ * The entry of a PowerShell `Get-ChildItem` table on `text` (a Windows host's
+ * line, wire form), resolved against the table's `Directory:` header:
+ *
+ *       Directory: C:\Users\me
+ *
+ *   Mode                 LastWriteTime         Length Name
+ *   ----                 -------------         ------ ----
+ *   d----            12/6/2026  9:12 AM                proj
+ *   -a---            12/6/2026  9:12 AM           1234 my notes.txt
+ *
+ * The Name column starts where the last run of the dashes does; its text to
+ * the end of the line is the name (spaces included; a link's ` -> target`
+ * left off). `above(k)` is the line k rows up, in wire form, or null past the
+ * top. Null when `text` is not such an entry.
+ */
+export function powershellEntry(
+  text: string,
+  above: (k: number) => string | null,
+): { path: string; start: number; length: number } | null {
+  if (!PS_MODE_RE.test(text)) return null;
+  let k = 1;
+  let row = above(k);
+  while (row !== null && PS_MODE_RE.test(row) && k < PS_LISTING_MAX_ROWS) row = above(++k);
+  if (row === null || !PS_RULE_RE.test(row)) return null;
+  const nameCol = row.trimEnd().search(/-+$/);
+  if (!PS_HEADINGS_RE.test(above(k + 1) ?? "")) return null;
+  // The header sits one blank line above the headings (two in Windows
+  // PowerShell).
+  let dir: RegExpExecArray | null = null;
+  for (let j = k + 2; j <= k + 4 && dir === null; j++) {
+    const line = above(j);
+    if (line === null) break;
+    dir = PS_DIRECTORY_RE.exec(line);
+    if (dir === null && line.trim() !== "") break;
+  }
+  if (dir === null) return null;
+  if (nameCol <= 0 || nameCol >= text.length || /\S/.test(text[nameCol - 1])) return null;
+  let name = text.slice(nameCol).trimEnd();
+  const arrow = name.indexOf(" -> ");
+  if (arrow >= 0) name = name.slice(0, arrow);
+  const start = nameCol + (name.length - name.trimStart().length);
+  name = name.trim();
+  if (name === "" || name.includes("/")) return null;
+  return { path: joinPath(dir[3], name), start, length: name.length };
 }
 
 /** The permissions column that opens every `ls -l` entry line. */
@@ -203,11 +326,12 @@ export interface WrappedRef {
   last: { row: number; index: number };
 }
 
-/** Parse `wrappedTokens` into references that genuinely cross a row break. */
-export function wrappedRefs(rows: string[]): WrappedRef[] {
+/** Parse `wrappedTokens` into references that genuinely cross a row break.
+ *  `windows`: the rows are a Windows host's, in wire form (UNC paths count). */
+export function wrappedRefs(rows: string[], windows = false): WrappedRef[] {
   const out: WrappedRef[] = [];
   for (const w of wrappedTokens(rows)) {
-    const f = findFileRef(w.text, { native: false });
+    const f = findFileRef(w.text, { native: false, unc: windows });
     if (f === null) continue;
     // Map joined-string offsets back onto the pieces.
     const locate = (k: number): { row: number; index: number } | null => {
@@ -251,8 +375,9 @@ const inflight = new Map<string, Promise<void>>();
 function cacheKey(bases: string[], ws: string | null, candidate: string): string {
   // Absolute and ~ candidates resolve the same under any base or workspace.
   // Relative verdicts key on the workspace too: the daemon's index
-  // fallbacks make the answer depend on it, not just on the bases.
-  const abs = isAbsolute(candidate) || candidate.startsWith("~");
+  // fallbacks make the answer depend on it, not just on the bases. A UNC
+  // verdict depends on the bases (the servers the daemon may touch).
+  const abs = (isAbsolute(candidate) && !candidate.startsWith("//")) || candidate.startsWith("~");
   return abs ? `\u0000${candidate}` : `${bases.join("\u0001")}\u0000${ws ?? ""}\u0000${candidate}`;
 }
 
@@ -444,22 +569,46 @@ class PathLinkProvider implements ILinkProvider {
     const scan = windows ? nativeToWire(text) : text;
     // Hover path: one line group at a time, so bare directory names are worth
     // resolving here (the prefetch below never does this over whole screens).
-    const candidates = extractCandidates(scan, true);
-    const strict = new Set(extractCandidates(scan).map((c) => c.start));
+    const candidates = extractCandidates(scan, true, windows);
+    const strict = new Set(extractCandidates(scan, false, windows).map((c) => c.start));
+    // A Windows shell's spaced paths and `Get-ChildItem` entries: whole
+    // names, which win over the words inside them.
+    const whole = windows ? spacedPaths(scan) : [];
+    const entry = windows ? powershellEntry(scan, (k) => this.rowAbove(grp.start, k)) : null;
+    if (entry !== null) {
+      whole.push({ raw: entry.path, start: entry.start, length: entry.length, line: null, ref: { path: entry.path } });
+    }
     // Paths a TUI hard-wrapped across this row and its neighbours.
     const { groups, self } = neighbourGroups(this.term, grp);
-    const joined = wrappedRefs(groups.map((x) => (windows ? nativeToWire(x.g.text) : x.g.text))).filter(
-      (w) => w.first.row <= self && w.last.row >= self,
-    );
-    if (candidates.length === 0 && joined.length === 0) {
+    const joined = wrappedRefs(
+      groups.map((x) => (windows ? nativeToWire(x.g.text) : x.g.text)),
+      windows,
+    ).filter((w) => w.first.row <= self && w.last.row >= self);
+    if (candidates.length === 0 && joined.length === 0 && whole.length === 0) {
       callback(undefined);
       return;
     }
-    const raws = [...candidates.map((c) => c.raw), ...joined.map((w) => w.ref.path)];
+    const raws = [...candidates.map((c) => c.raw), ...joined.map((w) => w.ref.path), ...whole.map((c) => c.raw)];
     void validateAll(raws, ctx).then(() => {
       const links: ILink[] = [];
       // A re-joined path wins over the fragments of it on this row.
       const claimed: [number, number][] = [];
+      for (const c of whole) {
+        const endIdx = c.start + c.length - 1;
+        if (endIdx >= grp.g.cellOf.length) continue;
+        const v = lookup(c.raw, ctx);
+        if (v === null) continue;
+        links.push(
+          this.link(
+            text.slice(c.start, c.start + c.length),
+            { start: cellAt(grp.g, c.start), end: cellAt(grp.g, endIdx) },
+            v,
+            c.ref,
+            ctx,
+          ),
+        );
+        claimed.push([c.start, endIdx + 1]);
+      }
       for (const w of joined) {
         const v = lookup(w.ref.path, ctx);
         if (v === null) continue;
@@ -500,6 +649,13 @@ class PathLinkProvider implements ILinkProvider {
       }
       callback(links.length > 0 ? links : undefined);
     });
+  }
+
+  /** The buffer row `k` rows above `row` (0-based), in wire form; null past
+   *  the top. A Windows host's rows only (`powershellEntry`). */
+  private rowAbove(row: number, k: number): string | null {
+    const line = this.term.buffer.active.getLine(row - k);
+    return line === undefined ? null : nativeToWire(line.translateToString(true));
   }
 
   private link(
@@ -563,9 +719,13 @@ export function registerPathLinks(term: Terminal, sessionId: string, host: LinkH
       row = g.end + 1;
     }
     const ctx = host.context(sessionId);
-    const texts = windowsHost(ctx) ? groups.map((g) => nativeToWire(g.g.text)) : groups.map((g) => g.g.text);
-    const raws = texts.flatMap((t) => extractCandidates(t).map((c) => c.raw));
-    for (const w of wrappedRefs(texts)) raws.push(w.ref.path);
+    const windows = windowsHost(ctx);
+    const texts = windows ? groups.map((g) => nativeToWire(g.g.text)) : groups.map((g) => g.g.text);
+    const raws = texts.flatMap((t) => extractCandidates(t, false, windows).map((c) => c.raw));
+    // Spaced Windows paths are absolute: cheap to check ahead. Listing
+    // entries wait for a hover, like bare names.
+    if (windows) for (const t of texts) for (const c of spacedPaths(t)) raws.push(c.raw);
+    for (const w of wrappedRefs(texts, windows)) raws.push(w.ref.path);
     if (raws.length > 0) void validateAll(raws, ctx);
   };
   const schedule = () => {

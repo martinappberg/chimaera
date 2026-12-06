@@ -71,6 +71,12 @@ export interface FileRefOptions {
    *  (`nativeWindowsPath`). On unless false: the terminal turns it off, as it
    *  knows its host and converts a Windows shell's text itself. */
   native?: boolean;
+  /** Admit a UNC path in wire form (`//server/share/x.rs`). Off unless true:
+   *  only a Windows host's terminal turns it on, where a shell prints
+   *  `\\server\share\…`; elsewhere `//` opens a comment or a
+   *  protocol-relative URL. The daemon still decides which servers it may
+   *  touch (`fs.rs` `ladder_may_touch`). */
+  unc?: boolean;
 }
 
 /** The daemon's per-candidate ceiling, in UTF-8 bytes. */
@@ -101,6 +107,11 @@ const NAME_EXT_RE = /^(.+)\.([\p{L}][\p{L}\p{N}_]{0,15})$/u;
 const FORBIDDEN_RE = /[\u0000-\u001f\u007f\\*?"<>|`{}$]/;
 /** A drive-rooted path's prefix (`C:/`): its colon is not a line suffix. */
 const DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
+
+/** `//server/share`: a UNC root in wire form. The server starts with a
+ *  letter or digit, so a device namespace (`//./pipe`, `//?/C:`) never
+ *  qualifies; a trailing `$` is part of a name (`//wsl$/…`, `//srv/C$`). */
+const UNC_ROOT_RE = /^\/\/([\p{L}\p{N}][\p{L}\p{N}._-]*\$?)\/([^/]+?\$?)(?=\/|$)/u;
 
 /** Where the colons that may carry a line suffix begin: past a drive. */
 function colonFrom(path: string): number {
@@ -217,11 +228,20 @@ function count(s: string, ch: string): number {
 }
 
 /** Whether a clean path is worth asking the daemon about. */
-function qualifies(path: string, bare: boolean): boolean {
+function qualifies(path: string, bare: boolean, unc = false): boolean {
   if (path.length === 0 || utf8Bytes(path) > FILE_REF_MAX_BYTES) return false;
   if (!/[\p{L}\p{N}]/u.test(path)) return false;
+  if (path.startsWith("//")) {
+    const root = unc ? UNC_ROOT_RE.exec(path) : null;
+    if (root === null) return false;
+    // The `$` closing a server or share name is part of it, not a shell
+    // variable; the rest of the path obeys the usual rules.
+    const rest = path.slice(root[0].length);
+    const names = `${root[1].replace(/\$$/, "")}/${root[2].replace(/\$$/, "")}`;
+    return !FORBIDDEN_RE.test(names + rest) && !(names + rest).includes(":");
+  }
   if (FORBIDDEN_RE.test(path) || path.includes(":", colonFrom(path))) return false;
-  if (path.startsWith("-") || path.startsWith("//")) return false;
+  if (path.startsWith("-")) return false;
   if (path.includes("/")) {
     // Dates and fractions (2024/01/02, 1/2) are not paths.
     return !path.split("/").every((seg) => seg === "" || /^\d+$/.test(seg));
@@ -401,7 +421,7 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
     const words = path.split(/\s+/);
     if (words.some((w) => w.length > 1 && w.startsWith("-")) || COMMANDS.has(words[0])) return null;
   }
-  if (!qualifies(path, bare)) return null;
+  if (!qualifies(path, bare, opts.unc === true)) return null;
   ref.path = path;
   if (anchor !== null && lines === null && ref.line === undefined) {
     const at = parseLocator(anchor, path);
@@ -586,7 +606,10 @@ function quotedRef(body: string, bare: boolean): FileRef | null {
  * mention is one reference or none: its words are pieces of one path, never
  * candidates of their own.
  */
-export function extractFileRefs(text: string, opts: Pick<FileRefOptions, "bare" | "native"> = {}): FoundRef[] {
+export function extractFileRefs(
+  text: string,
+  opts: Pick<FileRefOptions, "bare" | "native" | "unc"> = {},
+): FoundRef[] {
   const out: FoundRef[] = [];
   const bare = opts.bare === true;
   let from = 0;
@@ -602,7 +625,12 @@ export function extractFileRefs(text: string, opts: Pick<FileRefOptions, "bare" 
 
 /** The whitespace-token pass over `text` (a stretch of a longer string that
  *  starts at `offset`), pushed onto `out` with offsets into that string. */
-function tokenRefs(text: string, offset: number, opts: Pick<FileRefOptions, "bare" | "native">, out: FoundRef[]): void {
+function tokenRefs(
+  text: string,
+  offset: number,
+  opts: Pick<FileRefOptions, "bare" | "native" | "unc">,
+  out: FoundRef[],
+): void {
   const re = new RegExp(TOKEN_RE.source, TOKEN_RE.flags);
   for (let m = re.exec(text); m !== null; m = re.exec(text)) {
     let token = m[0];
@@ -613,7 +641,7 @@ function tokenRefs(text: string, offset: number, opts: Pick<FileRefOptions, "bar
       token += rest;
       re.lastIndex += rest.length;
     }
-    const found = findFileRef(token, { bare: opts.bare, native: opts.native });
+    const found = findFileRef(token, { bare: opts.bare, native: opts.native, unc: opts.unc });
     if (found === null) continue;
     const start = m.index + found.start;
     const end = m.index + found.end;
@@ -659,6 +687,15 @@ export interface LinkContext {
  * root. Empty when nothing is known.
  */
 export function resolveBases(ctx: LinkContext, path: string): string[] {
+  if (path.startsWith("//")) {
+    // A UNC path: the daemon stats one only on a server these directories
+    // stand on (or this machine), so the whole ladder rides along.
+    const out: string[] = [];
+    for (const b of [ctx.cwd, ctx.spawnCwd, ctx.root]) {
+      if (b != null && isAbsolute(b) && !out.includes(b)) out.push(b);
+    }
+    return out.length > 0 ? out : ["/"];
+  }
   if (isAbsolute(path) || path.startsWith("~")) {
     const any = ctx.cwd ?? ctx.spawnCwd ?? ctx.root ?? "/";
     return [any];
