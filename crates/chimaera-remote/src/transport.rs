@@ -38,11 +38,11 @@ use crate::relay::client::{Client, ExecChild, StreamError};
 use crate::relay::frame::Close;
 use crate::ssh_stdin::SshStdin;
 use crate::{
-    collect_child_bounded, ephemeral_port, fatal_ssh_failure, host_key_opts, mux_prologue,
-    node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward, ssh_base_via,
-    ssh_opts, transport_command, Forward, Phase, RemoteHome, Route, StderrTail, TunnelPhaseError,
-    ASKPASS_ALIAS_ENV, ASKPASS_CANCELLED, CHILD_STDERR_MAX_BYTES, CHILD_STDOUT_MAX_BYTES,
-    SSH_ONESHOT_SECS,
+    collect_child_bounded, ephemeral_port, fatal_ssh_failure, host_key_opts, mac_opts,
+    mux_prologue, node_ssh_base, output_bounded, route_of, scp_cmd, sh_wrap, spawn_forward,
+    ssh_base_via, ssh_opts, transport_command, Forward, Phase, RemoteHome, Route, StderrTail,
+    TunnelPhaseError, ASKPASS_ALIAS_ENV, ASKPASS_CANCELLED, CHILD_STDERR_MAX_BYTES,
+    CHILD_STDOUT_MAX_BYTES, SSH_ONESHOT_SECS,
 };
 
 /// How chimaera's ssh traffic to a host is carried.
@@ -830,6 +830,25 @@ pub(crate) async fn node_forward(
     let hop_port = ephemeral_port()?;
     let hop = RelayForward::hop(conn, hop_port, node.to_string(), 22)
         .map_err(|e| TunnelPhaseError(format!("could not open the hop to {node}: {e}")))?;
+    let cmd = relay_node_ssh(host, hop_port, node, &spec, node_target);
+    let mut forward = spawn_forward(cmd, "node ssh tunnel")?;
+    if let ForwardChild::Ssh { _hop, .. } = &mut forward.child {
+        *_hop = Some(hop);
+    }
+    Ok(forward)
+}
+
+/// The relay rung's node ssh: `-L spec` to `node_target`, its first leg the
+/// hop listener on `hop_port`. It skips `ssh_opts` (no ControlMaster on this
+/// leg), so it carries what `node_ssh_base` does by hand: the host-key policy
+/// and, on Windows, the MAC option.
+pub(crate) fn relay_node_ssh(
+    host: &str,
+    hop_port: u16,
+    node: &str,
+    spec: &str,
+    node_target: &str,
+) -> tokio::process::Command {
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host);
     // As the ControlMaster rung: its own connection, and it fails rather
@@ -837,6 +856,7 @@ pub(crate) async fn node_forward(
     cmd.args(["-o", "ControlPath=none", "-o", "BatchMode=yes"]);
     cmd.args(hop_opts(hop_port, node));
     cmd.args(host_key_opts(host));
+    cmd.args(mac_opts(host));
     cmd.args([
         "-o",
         "ConnectTimeout=15",
@@ -851,11 +871,7 @@ pub(crate) async fn node_forward(
     ])
     .arg(spec)
     .arg(node_target);
-    let mut forward = spawn_forward(cmd, "node ssh tunnel")?;
-    if let ForwardChild::Ssh { _hop, .. } = &mut forward.child {
-        *_hop = Some(hop);
-    }
-    Ok(forward)
+    cmd
 }
 
 // --- Relay connections ------------------------------------------------------------
