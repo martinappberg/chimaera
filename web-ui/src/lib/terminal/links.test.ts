@@ -263,6 +263,26 @@ describe("PowerShell Get-ChildItem tables", () => {
     expect(entry(8)).toEqual({ path: "//fs/share/team/report 2026.xlsx", start: nameCol, length: 16 });
   });
 
+  it("follows a header PowerShell wrapped onto the next rows", () => {
+    const rows = (first: string, second: string) => [
+      `    Directory: ${first}`,
+      `    ${second}`,
+      "",
+      "",
+      "Mode          LastWriteTime Length Name",
+      "----          ------------- ------ ----",
+      "d-----  12/6/2026   9:25 PM        My Folder",
+    ];
+    const entry = (r: string[], cols: number) =>
+      powershellEntry(nativeToWire(r[6]), (k) => (6 - k >= 0 ? nativeToWire(r[6 - k]) : null), cols);
+    // Wrapped at a space: the first row stops short of the window's edge.
+    const atSpace = rows("C:\\Users\\me\\Chimaera", "project\\linktest");
+    expect(entry(atSpace, 60)?.path).toBe("C:/Users/me/Chimaera project/linktest/My Folder");
+    // Cut inside a name: the first row fills the window.
+    const inName = rows("C:\\Users\\me\\Chim", "aera\\linktest");
+    expect(entry(inName, inName[0].length)?.path).toBe("C:/Users/me/Chimaera/linktest/My Folder");
+  });
+
   it("finds the nearest header in a recursive listing", () => {
     const rows = [
       "    Directory: C:\\w",

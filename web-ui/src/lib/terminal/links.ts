@@ -179,6 +179,8 @@ const PS_RULE_RE = /^\s*-{4}(?:\s+-+)+\s*$/;
 const PS_HEADINGS_RE = /^\s*Mode\s.*\bName\s*$/;
 /** Most rows above an entry the table's headings are looked for. */
 const PS_LISTING_MAX_ROWS = 400;
+/** Most rows a wrapped `Directory:` header is followed across. */
+const PS_HEADER_MAX_ROWS = 8;
 
 /**
  * The entry of a PowerShell `Get-ChildItem` table on `text` (a Windows host's
@@ -195,10 +197,15 @@ const PS_LISTING_MAX_ROWS = 400;
  * the end of the line is the name (spaces included; a link's ` -> target`
  * left off). `above(k)` is the line k rows up, in wire form, or null past the
  * top. Null when `text` is not such an entry.
+ *
+ * PowerShell hard-wraps a header longer than the window onto the rows below
+ * it. A wrap at a space leaves a row shorter than `cols`, so the pieces
+ * join with a space; a row filled to `cols` was cut inside a name.
  */
 export function powershellEntry(
   text: string,
   above: (k: number) => string | null,
+  cols = Number.POSITIVE_INFINITY,
 ): { path: string; start: number; length: number } | null {
   if (!PS_MODE_RE.test(text)) return null;
   let k = 1;
@@ -208,15 +215,25 @@ export function powershellEntry(
   const nameCol = row.trimEnd().search(/-+$/);
   if (!PS_HEADINGS_RE.test(above(k + 1) ?? "")) return null;
   // The header sits one blank line above the headings (two in Windows
-  // PowerShell).
+  // PowerShell), its wrapped rows (if any) between.
+  let j = k + 2;
+  while (j <= k + 4 && above(j)?.trim() === "") j++;
+  if (j === k + 2) return null;
+  const wrapped: string[] = [];
   let dir: RegExpExecArray | null = null;
-  for (let j = k + 2; j <= k + 4 && dir === null; j++) {
-    const line = above(j);
-    if (line === null) break;
+  for (; dir === null && wrapped.length <= PS_HEADER_MAX_ROWS; j++) {
+    const line = above(j)?.trimEnd();
+    if (line === undefined || line === "") return null;
     dir = PS_DIRECTORY_RE.exec(line);
-    if (dir === null && line.trim() !== "") break;
+    if (dir === null) wrapped.unshift(line);
   }
   if (dir === null) return null;
+  let folder = dir[3];
+  let full = dir[0].length >= cols;
+  for (const row of wrapped) {
+    folder += (full ? "" : " ") + row.trimStart();
+    full = row.length >= cols;
+  }
   if (nameCol <= 0 || nameCol >= text.length || /\S/.test(text[nameCol - 1])) return null;
   let name = text.slice(nameCol).trimEnd();
   const arrow = name.indexOf(" -> ");
@@ -224,7 +241,7 @@ export function powershellEntry(
   const start = nameCol + (name.length - name.trimStart().length);
   name = name.trim();
   if (name === "" || name.includes("/")) return null;
-  return { path: joinPath(dir[3], name), start, length: name.length };
+  return { path: joinPath(folder, name), start, length: name.length };
 }
 
 /** The permissions column that opens every `ls -l` entry line. */
@@ -574,7 +591,7 @@ class PathLinkProvider implements ILinkProvider {
     // A Windows shell's spaced paths and `Get-ChildItem` entries: whole
     // names, which win over the words inside them.
     const whole = windows ? spacedPaths(scan) : [];
-    const entry = windows ? powershellEntry(scan, (k) => this.rowAbove(grp.start, k)) : null;
+    const entry = windows ? powershellEntry(scan, (k) => this.rowAbove(grp.start, k), this.term.cols) : null;
     if (entry !== null) {
       whole.push({ raw: entry.path, start: entry.start, length: entry.length, line: null, ref: { path: entry.path } });
     }
