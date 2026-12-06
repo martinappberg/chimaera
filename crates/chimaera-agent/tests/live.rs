@@ -2283,10 +2283,21 @@ async fn codex_collab_subagent_can_outlive_parent_turn() {
     let dir = tmpdir();
     let mut chat = CodexChat::spawn("codex", dir.path()).expect("spawn codex");
     chat.initialize(HANDSHAKE).await.expect("initialize");
-    let thread_id = chat
-        .thread_start(dir.path(), HANDSHAKE)
+    // No approval round-trips: this loop answers no server requests, and on
+    // Windows the default policy asks before the child's `sleep` (no sandbox
+    // to run an unclassified PowerShell command in; Pass 77).
+    let started = chat
+        .request_raw(
+            "thread/start",
+            json!({ "cwd": dir.path(), "approvalPolicy": "never", "sandbox": "danger-full-access" }),
+            HANDSHAKE,
+        )
         .await
         .expect("thread/start");
+    let thread_id = started["result"]["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
     chat.turn_start(
         &thread_id,
         "Spawn exactly ONE subagent. Its task is to run `sleep 12`, then reply \
