@@ -26,6 +26,9 @@
     agy: "agents.agy.path", grok: "agents.grok.path", cursor: "agents.cursor.path",
   };
   const pathKey = (id: string): AgentPathKey | undefined => pathKeys[id];
+  /** Null over Home. Agents are per host and the host is the daemon serving
+   *  this page, so install and sign-in work without a workspace; one that is
+   *  open still lends a sign-in its folder and prelude. */
   const wsId = getActiveWorkspaceId();
   let loading = $state(true);
   let loadError = $state<string | null>(null);
@@ -132,7 +135,7 @@
   }
 
   function install(a: AgentInfo, action: SetupAction = "install", showResult = false): void {
-    if (wsId !== null) openAgentSetup(a, wsId, action, showResult);
+    openAgentSetup(a, wsId, action, showResult);
   }
 
   $effect(() => {
@@ -189,16 +192,16 @@
               <!-- It may well be installed: look again, never install over it. -->
               <button class="btn primary" disabled={$agentRechecks.has(a.id)} onclick={() => void recheck(a)}>{$agentRechecks.has(a.id) ? "Checking…" : "Retry"}</button>
             {:else if (!a.installed || a.chatSetupRequired) && a.managedInstall}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
+              <button class="btn primary" onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
             {:else if a.managed && (a.updateAvailable || a.outdated)}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a, "update")}>Update</button>
+              <button class="btn primary" onclick={() => void install(a, "update")}>Update</button>
             {:else if (!a.installed || a.updateAvailable || a.outdated) && a.installUrl}
               <button class="link" onclick={() => openInSystemBrowser(a.installUrl!)}>{a.installed ? "Update instructions ↗" : "Install instructions ↗"}</button>
             {/if}
             <!-- Sign-in is its own need, beside an update or a missing chat
                  companion rather than behind them. -->
             {#if a.installed && needsSignIn(a) && !busy && !signingIn[a.id] && !a.signIn?.operation?.running}
-              <button class="btn primary" disabled={wsId === null} onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
+              <button class="btn primary" onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
             {/if}
           </div>
         </div>
@@ -255,7 +258,7 @@
             <div class="advanced-actions">
               {#if key !== undefined}<button class="btn" disabled={saving[a.id] || ((inputs[key] ?? "") === getSetting(key) && (a.id !== "agy" || (inputs["agents.agy.chatPath"] ?? "") === getSetting("agents.agy.chatPath")))} onclick={() => void save(a)}>{saving[a.id] ? "Saving…" : "Save"}</button>{/if}
               {#if a.managed}
-                <button class="link" disabled={busy || wsId === null} onclick={() => void install(a, "reinstall")}>Reinstall</button>
+                <button class="link" disabled={busy} onclick={() => void install(a, "reinstall")}>Reinstall</button>
                 <button class="link danger" disabled={busy || removing} onclick={() => { uninstallError = null; uninstallAsk = a; }}>Uninstall</button>
               {/if}
             </div>

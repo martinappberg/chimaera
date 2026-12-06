@@ -56,6 +56,25 @@ describe("daemon wire paths", () => {
     expect(relativeTo("/etc/x", "/")).toBe("etc/x");
   });
 
+  it("matches Windows paths regardless of case, keeping the child's case", () => {
+    expect(isUnder("C:/Users/me/proj/a.rs", "C:/users/me/proj")).toBe(true);
+    expect(isUnder("C:/users/me/proj", "C:/Users/Me/Proj/")).toBe(true);
+    expect(isUnder("C:/Users/me/projx", "C:/users/me/proj")).toBe(false);
+    expect(relativeTo("C:/Users/Me/Proj/Src/A.rs", "C:/users/me/proj")).toBe("Src/A.rs");
+    expect(relativeTo("C:/USERS", "C:/users")).toBe(".");
+    expect(isUnder("//SRV/Share/d/f", "//srv/share/D")).toBe(true);
+    expect(relativeTo("//srv/share/D/F.txt", "//SRV/SHARE/d")).toBe("F.txt");
+    // A character whose upper case is longer keeps the slice aligned.
+    expect(relativeTo("C:/Straße/X.txt", "C:/straße")).toBe("X.txt");
+    expect(isUnder("C:/x/a", "D:/x")).toBe(false);
+  });
+
+  it("keeps POSIX paths case-sensitive", () => {
+    expect(isUnder("/Users/me/a", "/users/me")).toBe(false);
+    expect(relativeTo("/W/a", "/w")).toBeNull();
+    expect(relativeTo("/w/A", "/w")).toBe("A");
+  });
+
   it("lists breadcrumbs from the root", () => {
     expect(ancestors("C:/Users/me")).toEqual(["C:/", "C:/Users", "C:/Users/me"]);
     expect(ancestors("/a/b")).toEqual(["/", "/a", "/a/b"]);

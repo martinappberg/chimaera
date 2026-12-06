@@ -57,6 +57,9 @@ use crate::AppState;
 // Windows runs it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod powershell;
+/// The daemon's own environment follows the registry while it runs.
+#[cfg(windows)]
+pub(crate) mod registry;
 
 /// Per-scope text cap: generous for "commands you'd type into a fresh
 /// terminal", tiny next to the daemon's budgets. Also the cap on the
@@ -559,6 +562,25 @@ pub(crate) fn forget_captures() {
     powershell::forget();
 }
 
+/// Whether a session gets a prelude capture with no prelude text: Windows,
+/// when the user has a PowerShell profile. Blocking (stats).
+fn profile_present() -> bool {
+    cfg!(windows) && powershell::profile_present()
+}
+
+/// What a probe's reused environment depends on beyond its prelude text:
+/// on Windows the PowerShell profiles and the daemon's own environment
+/// (`powershell::capture_inputs`); nothing on Unix, whose probe shell reads
+/// the rc files itself. Blocking (stats).
+pub(crate) fn capture_inputs() -> Vec<u8> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    powershell::powershell()
+        .map(|shell| powershell::capture_inputs(&shell))
+        .unwrap_or_default()
+}
+
 /// The shell prelude text is written for, as the Environment page names it.
 pub(crate) const PRELUDE_SHELL: &str = if cfg!(windows) { "powershell" } else { "posix" };
 
@@ -573,7 +595,11 @@ pub(crate) fn probe_prelude_text(state: &AppState, workspace_id: Option<&str>) -
 }
 
 fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf> {
-    if text.is_empty() {
+    // Windows: a user's PowerShell profile reaches sessions through the
+    // capture that runs it before the prelude (`powershell`), as on Unix
+    // every agent gets what the rc files set, so an empty prelude is still
+    // written when there is a profile to run.
+    if text.is_empty() && !profile_present() {
         return None;
     }
     let dir = runtime.join("preludes");
