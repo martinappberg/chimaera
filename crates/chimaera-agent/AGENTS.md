@@ -49,7 +49,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 |---|---|
 | `lib.rs` | `ChatManager`: the session registry, the pump (`absorb`), `spawn`/`attach`/`command`/`kill`/`remove`, the retained-Send budget, `annotate`, the folded `ChatInfo` and `Carryover`, `main_wait()`. |
 | `driver.rs` | The `AgentAdapter`/`Mapper` traits, `SpawnSpec`, `StartGate`, `DriverExit`, and the `run_driver` harness (version drift, startup failure, `tick`/`drain_pending`). |
-| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
+| `model.rs` | The normalized `AgentEvent`/`AgentCommand` types, `wire_paths` (every path an event carries in wire form `C:/x` on Windows: the live pump, seeded journals, imported and subagent transcripts), command-ingress validation, `Usage`, the delta `Coalescer`, every size cap, and `plan_reanchor_note` (the plan a compacted agent is handed back). Some events are journal-only, appended by the daemon and emitted by no driver (`OpenItems`, `ThreadSuggestion`: [cross-agent.md](protocol/cross-agent.md#thread-suggestions)). |
 | `native_ui.rs` | Claude Mod controls: a transient, bounded lane per window that never takes a journal seq ([Mods feature](../../docs/features/claude-mods.md)). |
 | `autonomy.rs` · `cron.rs` | Claude's loops, wakeups, jobs and goals (pure trackers the driver journals); a DST-safe 5-field local-time cron (the system time zone on Windows). |
 | `claude.rs` | The Claude Code driver: `stream-json` + `control_response`. Pinned to `TESTED_CLAUDE_VERSION`. |
@@ -59,7 +59,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |
 | `journal.rs` | Append-only JSONL + replay ring + native-id index + `AgentPrefsStore` + `reopened()` + dir pruning. The gap-replay crown jewel. |
 | `transcript.rs` · `subagent.rs` | Bounded offline import of Claude's native transcripts (off the reactor); one subagent's conversation (`DriverQuery`, never journaled). |
-| `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is close stdin, the grace, then end the tree). |
+| `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is close stdin, the grace, then end the tree; the job is kill-on-close, so a daemon killed outright takes its agents with it and a restart's resume never finds the old agent still running). |
 | `bin/fake-claude.rs` | The scripted fake claude for hermetic and live-UI tests. |
 | `bin/fake-login.rs` | A stand-in for agent CLIs' sign-in surfaces (Claude `auth`/`mcp`, agy's print-mode login and `models`) whose logins refuse a non-terminal stdin, for live checks of the daemon's sign-ins (an agent's custom executable). |
 | `tests/` | `wire_contract.rs` (golden shapes + the `chat-events.json` fixture), `manager.rs` (hermetic), `live.rs` / `acp_live.rs` (`just chat-smoke` / `just chat-smoke-acp`, billed). |
