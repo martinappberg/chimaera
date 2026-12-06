@@ -642,7 +642,13 @@
         "scripts/build-macos-release.sh",
         "scripts/build-macos-release.test.mjs",
         "scripts/notarize-macos-dmg.sh",
+        "scripts/windows-release-signing.mjs",
+        "scripts/windows-release-signing.test.mjs",
         "crates/chimaera-app/src/**",
+        "crates/chimaera-app/scripts/gen-windows-assets.mjs",
+        "crates/chimaera-app/tauri.windows.conf.json",
+        "crates/chimaera-app/installer-hooks.nsh",
+        "crates/chimaera-app/icons/windows/**",
         "crates/chimaera-app/windows-app-manifest.xml",
         "web-ui/src/lib/layout/windowChrome.ts",
         "web-ui/src/lib/layout/appMenu.ts",
@@ -673,6 +679,7 @@
         "just app-check",
         "just app-build-signed",
         "node --test scripts/build-macos-release.test.mjs",
+        "node --test scripts/windows-release-signing.test.mjs",
         "npm --prefix web-ui run check",
         "npm --prefix web-ui run test"
       ]

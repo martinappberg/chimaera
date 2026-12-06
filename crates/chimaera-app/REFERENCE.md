@@ -210,7 +210,11 @@ path) remains the full check. Daemon-served pages include REMOTE hosts' UIs,
 so no grant is static: each daemon window receives a capability for its exact
 volatile label + current loopback port; the navigation guard advances with
 reconnects so stale granted ports cannot
-be revisited after reuse.
+be revisited after reuse. For the same reason there is no `capabilities/`
+folder: `build.rs` hands tauri-build its glob explicitly, because the default
+watches that folder unconditionally and cargo treats a missing watched path as
+changed, which recompiled the crate on every build. It watches the folder only
+if one exists.
 
 ## The single-instance plugin stays first
 
@@ -238,6 +242,13 @@ staple the DMG and check its signature and Gatekeeper acceptance before the
 action can publish it. The DMG's notarization is separate from the app's.
 Credential setup:
 [releases.md](../../docs/agent-guides/releases.md#macos-signing-and-notarization).
+Windows Authenticode signing (Azure Artifact Signing) stays off until its
+repository variables are set. When on, the release injects
+`bundle.windows.signCommand` (`scripts/windows-release-signing.mjs`) through
+`--config`, never through `tauri.conf.json`. A gate then checks the signatures
+of the installer and the app it carries, and the updater `.sig` over the signed
+installer, before upload:
+[releases.md](../../docs/agent-guides/releases.md#windows-signing-azure-artifact-signing).
 Keep `Entitlements.plist` wired into the bundle:
 Wasmtime 49 uses mmap/mprotect, so `allow-jit` alone cannot authorize its code
 pages. Missing `allow-unsigned-executable-memory` kills the daemon with
