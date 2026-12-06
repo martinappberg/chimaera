@@ -477,6 +477,15 @@ app-build` (never the root `cargo`).
   the registry. When you have a `statusLine` of your own, Windows keeps it and Chimaera's is
   left out (which shell the agent runs yours through can't be known, so Chimaera never re-runs
   it), so that session's row shows no usage.
+- **Claude Code without Git for Windows.** Works: Claude Code uses PowerShell for its shell
+  tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
+  then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude
+  Code's once-a-session "a hook ran in PowerShell" warning only appears for a hook of yours, and
+  Settings → Agents says under Claude Code that commands run in PowerShell, with a link to Git
+  for Windows. Details: [agents](agents.md#agent-detection--catalog).
+- **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup that Chimaera does not
+  run yet, so a Codex chat's commands run unsandboxed, each one approved first (by Auto review's
+  reviewer, checked live). Details: [chat mode](chat-mode.md).
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,

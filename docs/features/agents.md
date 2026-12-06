@@ -531,6 +531,27 @@ which the free plans still have. Once available, the host's account-specific cat
   scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
   `statusLine` is not passed through Chimaera's status line command (theirs stays in charge). Claude MCP
   connector sign-in runs on a ConPTY, as the sign-ins that need a terminal do.
+- **Claude Code without Git for Windows.** Claude Code runs its shell tool, hooks and status line
+  through Git Bash when it finds one, and through PowerShell when it does not (2.1.337, checked
+  live with Git hidden: the session offers a `PowerShell` tool in place of `Bash`, and the turn
+  works). A fresh Windows PC has no Git, so that is the common first run, and it works. Two things
+  make it clear rather than surprising (`git_bash.rs`, which looks for Git Bash the way Claude
+  Code does: `CLAUDE_CODE_GIT_BASH_PATH`, from a settings file's `env` or the environment, then
+  `C:\Program Files\Git\bin\bash.exe` and its `(x86)` twin, then the `bin\bash.exe` two levels up
+  from the `git` on PATH):
+  - Claude Code warns in the session, once, when a hook or status line that names no `"shell"`
+    runs in PowerShell. Chimaera's own SessionStart command and status line read the same in
+    every shell, so with no Git Bash they carry `"shell": "powershell"`
+    (`runtimes::ClaudeGates::hook_shell` → `agents::write_settings`) and the warning is left for
+    hooks of the user's that really are written for bash. It reaches a chat as a notice.
+  - Settings → Agents shows, under Claude Code, that commands run in PowerShell and that hooks,
+    skills and scripts written for bash may fail, with a **Get Git for Windows** link
+    (`GET /api/v1/agents` row field `prerequisite: {text, url, label}`).
+
+  A Claude Code that finds neither Git Bash nor PowerShell stops with its own message naming Git
+  for Windows, PowerShell 7 and `CLAUDE_CODE_GIT_BASH_PATH` (Windows PowerShell ships with
+  Windows, so this needs a stripped system; not checked live); a chat that ends at start shows the
+  agent's own last output in its startup-failure banner.
 - **Key behaviors.** Detection runs the registered agents' login shells + version probes concurrently (serial would
   visibly stall the popover), with a 6s timeout and a 64 KiB output cap. A runnable
   `agents.<id>.path` wins, followed by the interactive login shell's choice. Only a completed
