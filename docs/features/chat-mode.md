@@ -1296,8 +1296,10 @@ unused week reads 0%); an
   agent that waited on it (`chat::relaunch_after_sign_in` → `{ui:"chat", relaunch:true}`, resuming
   the native conversation once it had a prompt) — [agents.md › Sign in](agents.md#sign-in). A fatal startup error renders once: the banner, no
   twin transcript line and no trailing "agent exited".
-- **Startup watchdog** (`driver.rs`, `chat.rs`): all providers have 60 seconds for login-shell
-  setup, workspace startup hooks, MCP discovery and protocol initialization. Once initialized,
+- **Startup watchdog** (`driver.rs`, `chat.rs`): providers have 60 seconds (Antigravity 180:
+  agy 1.5.25 stalls for minutes when the host's CPUs are saturated, PROTOCOL Pass 73) for login-shell
+  setup, workspace startup hooks, MCP discovery and protocol initialization; a timeout says whether
+  the agent had answered at all or was still opening the conversation. Once initialized,
   leaving a chat idle does not expire it. Failed launches stay visible with their diagnostic and
   recovery recipe, even before the first prompt. Missing Linux library versions get a plain-language
   explanation alongside expandable startup details; reinstalling the same incompatible package

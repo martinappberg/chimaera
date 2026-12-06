@@ -301,7 +301,13 @@ which the free plans still have. Once available, the host's account-specific cat
   or an `agy` CLI — told apart by file name, so a wrapper must keep the name); otherwise the
   CLI's own `agy acp` once the installed agy reports 1.5.15 or newer (verified on 1.5.18; it brings plan, auto and
   accept-edits modes, native question forms and mid-turn messages); otherwise the standalone
-  server. Grok uses xAI’s standalone release. Cursor CLI installs the package the
+  server. Windows has no standalone server (Google publishes it for macOS and Linux only), so the
+  Windows install skips it and a Windows chat runs `agy acp` also when agy's version is unknown.
+  A version is read with `--version` (run with `GOMAXPROCS=1`: agy is a Go program whose start
+  took minutes with the default on a busy machine, PROTOCOL.md Pass 73); a managed agent whose
+  `--version` gives no answer in time reports the version its package was installed as, and an
+  install whose final `--version` check runs out of time still succeeds, since the package is in
+  place by then. Grok uses xAI’s standalone release. Cursor CLI installs the package the
   official installer names (see [Cursor CLI](#cursor-cli)). These two chat/runtime artifacts are
   fetched over HTTPS from the vendor; they do not publish separate checksums at these endpoints,
   and the install's output says so.

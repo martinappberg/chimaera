@@ -2319,3 +2319,34 @@ The Claude tests of `tests/live.rs` against the real, signed-in Claude Code 2.1.
 
 - Live, claude 2.1.337, each test alone: `driver_stop_ends_claudes_detached_background_work` twice ("LIVE background stop: ran as [bash.exe(15348) under claude.exe, bash.exe(15172) under bash.exe, conhost.exe(688) under bash.exe, sleep.exe(16192) under bash.exe (msys)]; survived []"; the first run's walk had not yet followed the MSYS parent and missed `sleep.exe`), `claude_background_tasks_frees_a_parent_waiting_on_a_subagent` ("backgrounded=true async=true read_first=true agent=completed parent_hook=true"), `claude_send_now_spares_background_agents` (`send_now: "stopped"`, agent_ended=false, read=true), and the three handshake tests: all passed. Eight billed runs.
 - Hermetic: `cargo test -p chimaera-agent`, fmt and clippy clean.
+
+## Pass 73 — 2026-12-06: agy's start on a busy Windows machine (agy 1.5.25)
+
+A managed Antigravity install on Windows ended "Installed · Chat companion missing", "Version unknown", and its "Set up chat" reinstalled agy and failed again: the install's `agy --version` check did not finish within 60 s, the catalog's 2 s version probe timed out too, and with no version chat fell back to the standalone server, which Windows never has. Measured on Windows Server 2025, 8 CPUs, against the installed agy 1.5.25 (281 MB, Go, signed by Google), with Node `child_process` harnesses, PowerShell `Process` counters and agy's own `~/.gemini/antigravity-cli/log`.
+
+### Observed
+
+- **Idle**, `agy --version` takes 0.4–0.5 s (0.3–0.5 s of CPU, about 100 MB touched in 15,000–27,000 page faults); `agy acp` answers `initialize` in about 2 s, and agy's log shows `session/new` booting its backend ("initialized server successfully in 1.2s").
+- **With other sessions' parallel cargo builds running** (CPU at 100%, Defender scanning their output): `--version` took 1–104 s in plain spawns, 50 s and 59 s in sampled runs, 4 min 35 s from Git Bash and once 350 s. In a 50 s run agy had used 0.9 s of CPU; after its first 7 s it read nothing and faulted no more pages, its threads listed `Ready` (runnable, unscheduled). `agy acp` reached its own `main` about 46 s after the spawn, answered `initialize` at once, and had not answered `session/new` 30 s later; the user's earlier probe saw `initialize` at 29 s and `session/new` at 46 s; agy's log once showed its backend boot taking 15.4 s.
+- **With 16 busy loops on the 8 CPUs** (a stand-in for a build), alternating runs: `--version` passed 60 s in four of five default runs (the fifth, as the loops ended, 24.6 s) against 2.6–9.1 s (median 7.4 s) with `GOMAXPROCS=1`. `agy acp` with the default answered nothing in 300 s; with `GOMAXPROCS=1` it answered `initialize` at 14.5 s and `session/new` at 20.6 s.
+- agy honours `GOMAXPROCS`: its log said "Setting GOMAXPROCS to 1" for that run, where it otherwise sets 4 for its server.
+- Not the daemon's spawn: a plain Node spawn (no Job Object, normal priority) and Git Bash reproduced every delay. The install's check already set `AGY_CLI_DISABLE_AUTO_UPDATE`; with or without it `--version` took the same, and agy held no TCP connection three minutes into a 4.5-minute run. No below-normal priority applies to these spawns (only plugin jobs use it).
+- On this box a `RealTime`-priority process and Defender (`MsMpEng`) also took CPU; the slowdown followed the load, not one run.
+
+### Adopted
+
+- `launcher::VERSION_PROBE_ENV` (`GOMAXPROCS=1`) on every `--version`: the catalog's probe and the managed install's check (`install::run_program_bounded`). Never on an agent session: its tools (a `go test` the agent runs) would inherit it.
+- A managed install's check that times out no longer fails the install: the package is on disk, checked and activated by then; the log says the version did not answer in time and which version is installed (`install::print_version`).
+- A managed agent whose `--version` gave no answer reports the version its package folder was installed as (`activation::package_version`, through `launcher::version_of`). A catalog refresh that finds the same unchanged executable keeps the version it read instead of running the agent again.
+- Windows: chat runs `agy acp` when the version is unknown (`launcher::agy_cli_serves_chat`), a known-old agy is `outdated`, and `chat_setup_required` is never set for Antigravity (`launcher::chat_setup_offered`): there is no companion to set up. macOS and Linux are unchanged.
+- An Antigravity chat's startup deadline is 180 s (`chat::AGY_HANDSHAKE_TIMEOUT`); every startup timeout now says whether the agent had answered at all (`driver::handshake_timeout_reason`, from `JsonlStream::frames_read`).
+
+### Not adopted (recorded for later)
+
+- `GOMAXPROCS` on an `agy acp` chat: it would start in seconds where it now cannot, but the agent's tools would inherit the variable. If agy ever scrubs it from its tools' environment, or takes a flag of its own, revisit.
+- The catalog probe's 2 s budget is unchanged; a user's own (unmanaged) agy whose probe times out has no version, which Windows now treats as able to chat.
+
+### Gate
+
+- Live, an isolated debug daemon with 16 busy loops on the 8 CPUs: Settings → Agents → Antigravity → Install succeeded; the install's `--version` (with `GOMAXPROCS=1`) printed `1.5.25`. The catalog's 2 s probe still gave no answer under that load, and the daemon logged the package-version fallback. The row read "Antigravity 1.5.25 · Installed · Supports chat and terminal · Managed by Chimaera · Up to date"; the catalog had `version: "1.5.25"`, `chat_capable: true`, `chat_setup_required: false`. "Open chat" spawned `agy.exe acp`, which answered `initialize` 25 s after the spawn, still under the load, and the chat reached "Antigravity is ready". Over 7 minutes of catalog refreshes the daemon logged each agent's resolution once.
+- `acp_live` `antigravity_stream_replay_and_resume` against agy 1.5.25: streaming, replay, same-id resume and model readback passed. Then the turn asked to write `allow.txt` completed without a `session/request_permission`, and the test failed at its approval step. That is the pinned 1.5.18 path drifting or this host's agy settings; it is not startup, which this pass does not touch. Left for the next agy pin bump.

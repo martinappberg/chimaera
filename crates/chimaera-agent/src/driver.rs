@@ -371,6 +371,23 @@ pub trait Driver: Send {
     ) -> impl Future<Output = std::result::Result<Handshake<Self::Mapper>, String>> + Send + 'a;
 }
 
+/// Why a startup ran out of time, in words that say how far it got: an agent
+/// that never wrote a line was still starting its own process (agy's first
+/// start was measured past a minute while the machine's CPUs were
+/// saturated), one that had answered was still opening the conversation.
+/// Starts with "no handshake within" (the daemon's tests match it).
+pub(crate) fn handshake_timeout_reason(within: Duration, frames: u64) -> String {
+    let progress = if frames == 0 {
+        "the agent had not answered yet, so it was still starting"
+    } else {
+        "the agent had answered but was still opening the conversation"
+    };
+    format!(
+        "no handshake within {within:?}: {progress}. A busy computer can slow an agent's \
+         start this much; retry the chat."
+    )
+}
+
 /// Phases are adapter-owned static labels, never raw hook output or paths.
 pub(crate) async fn startup_progress(events: &mpsc::Sender<AgentEvent>, detail: &'static str) {
     let _ = events
@@ -588,7 +605,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
             };
         }
         Err(_) => {
-            let reason = format!("no handshake within {:?}", spec.handshake_timeout);
+            let reason = handshake_timeout_reason(spec.handshake_timeout, stream.frames_read());
             let (status, tail) = guard.shutdown_with_stderr(Duration::ZERO).await;
             report_startup_failure(
                 &io,
@@ -799,7 +816,20 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
 
 #[cfg(test)]
 mod tests {
-    use super::version_matches_pin;
+    use super::{handshake_timeout_reason, version_matches_pin};
+    use std::time::Duration;
+
+    #[test]
+    fn a_startup_timeout_says_how_far_the_agent_got() {
+        let silent = handshake_timeout_reason(Duration::from_secs(180), 0);
+        assert!(silent.starts_with("no handshake within 180s: "), "{silent}");
+        assert!(silent.contains("still starting"), "{silent}");
+        let answered = handshake_timeout_reason(Duration::from_secs(60), 2);
+        assert!(
+            answered.contains("still opening the conversation"),
+            "{answered}"
+        );
+    }
 
     #[test]
     fn version_pin_matches_whole_tokens_only() {

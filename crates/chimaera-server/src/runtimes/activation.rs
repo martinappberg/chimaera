@@ -151,6 +151,49 @@ pub(crate) fn resolve(managed_bin: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// The version the package `<managed_bin>/<name>` points into was installed
+/// as, read from its folder name (blocking: one small read): `<version>`, or
+/// `<version>-<unix seconds>-<tag>` for a folder an install stamped
+/// (`install`'s `stamped`; the old scripts ended it with a process id). What
+/// a managed agent's row says when its own `--version` gave no answer: a
+/// 280 MB agy can take longer than the probe's budget to start on a busy
+/// machine. `None` when the pointer is not one (an agent's updater wrote
+/// over it) or the name is not a plain version.
+pub(crate) fn package_version(managed_bin: &Path, name: &str) -> Option<String> {
+    let target = read_target(&managed_bin.join(name)).ok()?;
+    let mut parts = target.components();
+    if parts.next() != Some(Component::ParentDir) {
+        return None;
+    }
+    let (Some(Component::Normal(_agent)), Some(Component::Normal(package))) =
+        (parts.next(), parts.next())
+    else {
+        return None;
+    };
+    version_of_package(package.to_str()?)
+}
+
+/// A package folder's name without an install's stamp, if what is left is a
+/// plain version (a digit first; digits, letters, dots and dashes).
+fn version_of_package(package: &str) -> Option<String> {
+    let stamp = || {
+        let (rest, tag) = package.rsplit_once('-')?;
+        let (version, secs) = rest.rsplit_once('-')?;
+        let stamped = secs.len() >= 9
+            && secs.bytes().all(|c| c.is_ascii_digit())
+            && !tag.is_empty()
+            && tag.bytes().all(|c| c.is_ascii_alphanumeric());
+        stamped.then_some(version)
+    };
+    let version = stamp().unwrap_or(package);
+    let plain = version.len() <= 96
+        && version.bytes().next().is_some_and(|c| c.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-');
+    plain.then(|| version.to_string())
+}
+
 /// `target` (as a pointer holds it) joined onto the managed bin folder and
 /// read lexically: `../<plain names>` only, so the answer is under the
 /// managed root whatever the file says.
@@ -450,6 +493,37 @@ mod tests {
         assert_eq!(resolve(&root.join("bin"), "claude"), None);
         std::fs::remove_dir_all(root.join("codex")).unwrap();
         assert_eq!(resolve(&root.join("bin"), "codex"), None);
+    }
+
+    #[test]
+    fn a_package_folder_names_the_version_it_installed() {
+        let root = dir("version").join("agents");
+        let entry = Path::new("bin").join(exe_name("agy"));
+        for (package, version) in [
+            ("1.5.25", "1.5.25"),
+            ("1.5.25-1796520167-152c4b", "1.5.25"),
+            // The old scripts' stamp ended with a process id.
+            ("1.2.14-1700000000-4242", "1.2.14"),
+            // Cursor's versions carry a dash and a commit of their own.
+            ("2026.10.22-27dcf5f", "2026.10.22-27dcf5f"),
+            ("2026.10.22-27dcf5f-1796520167-abc123", "2026.10.22-27dcf5f"),
+        ] {
+            program(&root.join("agy").join(package).join(&entry));
+            point(
+                &root,
+                "agy",
+                &target(AgentKind::Antigravity, package, &entry),
+            )
+            .unwrap();
+            assert_eq!(
+                package_version(&root.join("bin"), "agy").as_deref(),
+                Some(version),
+                "{package}"
+            );
+        }
+        assert_eq!(package_version(&root.join("bin"), "codex"), None);
+        assert_eq!(version_of_package("latest"), None);
+        assert_eq!(version_of_package("1.0 beta"), None);
     }
 
     #[test]

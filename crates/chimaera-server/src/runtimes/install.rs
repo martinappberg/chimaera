@@ -391,7 +391,7 @@ async fn claude(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         "installed claude -> {}",
         ctx.root.join("bin").join("claude").display()
     ));
-    print_version(ctx, kind).await
+    print_version(ctx, kind, version).await
 }
 
 /// `platforms.<platform>.checksum` of Claude's release manifest: 64 hex
@@ -470,7 +470,7 @@ async fn codex(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         "installed codex -> {}",
         ctx.root.join("bin").join("codex").display()
     ));
-    print_version(ctx, kind).await
+    print_version(ctx, kind, &version).await
 }
 
 /// The sha256 a `SHA256SUMS` file gives for exactly `name`.
@@ -568,7 +568,7 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         ctx.root.join("bin").join("agy").display()
     ));
     ctx.say("(the official installer would now run 'agy install' to edit your shell config; chimaera skips that on purpose)");
-    print_version(ctx, kind).await
+    print_version(ctx, kind, &version).await
 }
 
 /// The standalone chat server an agy older than `agy acp` needs.
@@ -673,7 +673,7 @@ async fn cursor(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
         ctx.root.join("bin").join("cursor").display()
     ));
     ctx.say("(the official installer would also link agent and cursor-agent into your home; chimaera skips that on purpose)");
-    print_version(ctx, kind).await
+    print_version(ctx, kind, version).await
 }
 
 /// The release the installer script downloads: what follows
@@ -777,7 +777,7 @@ async fn grok(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     let package = single_binary_package(ctx, kind, version).await?;
     place_binary(ctx, kind, &package, file).await?;
     activate(ctx, kind, &package).await?;
-    print_version(ctx, kind).await
+    print_version(ctx, kind, version).await
 }
 
 /// `gzip -dc`, bounded like a download (blocking).
@@ -912,7 +912,16 @@ async fn activate(ctx: &Ctx, kind: AgentKind, package: &str) -> Result<(), Strin
 
 /// The scripts' last line: the installed version, through the pointer. A
 /// build that cannot say its version fails the install, as `set -e` did.
-async fn print_version(ctx: &Ctx, kind: AgentKind) -> Result<(), String> {
+///
+/// One that has not said it within [`VERSION_TIMEOUT`] does not: by then
+/// the package is on disk, checked and activated, and the catalog reads the
+/// version from its folder when `--version` is slow
+/// (`activation::package_version`). On Windows a first start of agy (a
+/// 280 MB Go program) was measured at 50 s to almost 6 minutes while the
+/// machine's CPUs were saturated, against half a second idle; failing the
+/// install there left a working agy reported as broken, and its retry
+/// failed the same way.
+async fn print_version(ctx: &Ctx, kind: AgentKind, version: &str) -> Result<(), String> {
     let bin = ctx.root.join("bin");
     let name = kind.as_str();
     let exe = blocking(move || Ok(activation::resolve(&bin, name)))
@@ -920,7 +929,19 @@ async fn print_version(ctx: &Ctx, kind: AgentKind) -> Result<(), String> {
         .ok_or_else(|| format!("{} was installed but is not runnable", kind.product_name()))?;
     // A managed agy never updates itself (`AGY_NO_SELF_UPDATE`).
     let env: Vec<(String, String)> = super::managed_agent_env(kind, true).into_iter().collect();
-    let ran = run_program(ctx, &exe, &["--version"], &env).await?;
+    let ran = match run_program_bounded(ctx, &exe, &["--version"], &env).await? {
+        Ended::Ran(ran) => ran,
+        Ended::TimedOut => {
+            ctx.say(format!(
+                "`{} --version` did not answer within {} seconds; {} {version} is installed. \
+                 A first start can take this long while the computer is busy.",
+                kind.path_bin(),
+                VERSION_TIMEOUT.as_secs(),
+                kind.product_name(),
+            ));
+            return Ok(());
+        }
+    };
     ctx.show(&ran);
     if ran.success {
         Ok(())
@@ -1448,10 +1469,37 @@ async fn run_program(
     args: &[&str],
     env: &[(String, String)],
 ) -> Result<Ran, String> {
+    match run_program_bounded(ctx, program, args, env).await? {
+        Ended::Ran(ran) => Ok(ran),
+        Ended::TimedOut => Err(format!(
+            "{} did not finish within {} seconds",
+            program.display(),
+            VERSION_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// How a bounded program run ended, when it was not stopped.
+enum Ended {
+    Ran(Ran),
+    TimedOut,
+}
+
+/// [`run_program`], a timeout told apart from a failure. Every run is a
+/// `--version`, so each gets the version probe's one Go scheduler thread
+/// (`launcher::VERSION_PROBE_ENV`).
+async fn run_program_bounded(
+    ctx: &Ctx,
+    program: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> Result<Ended, String> {
     ctx.stopped()?;
     let shown = program.display().to_string();
     let mut cmd = tokio::process::Command::new(program);
+    let (go_name, go_value) = crate::launcher::VERSION_PROBE_ENV;
     cmd.args(args)
+        .env(go_name, go_value)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(&ctx.root)
         .stdin(std::process::Stdio::null())
@@ -1481,22 +1529,19 @@ async fn run_program(
     let Some((stdout, stderr, status)) = ended else {
         tree.kill();
         let _ = child.wait().await;
-        return Err(if ctx.stop.is_cancelled() {
-            STOPPED.into()
+        return if ctx.stop.is_cancelled() {
+            Err(STOPPED.into())
         } else {
-            format!(
-                "{shown} did not finish within {} seconds",
-                VERSION_TIMEOUT.as_secs()
-            )
-        });
+            Ok(Ended::TimedOut)
+        };
     };
     let status = status.map_err(|e| format!("{shown}: {e}"))?;
-    Ok(Ran {
+    Ok(Ended::Ran(Ran {
         success: status.success(),
         code: status.code(),
         stdout,
         stderr,
-    })
+    }))
 }
 
 /// A pipe's text, the first [`PROGRAM_OUTPUT_MAX`] bytes kept and the rest

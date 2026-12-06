@@ -253,7 +253,7 @@
               <label>Custom chat executable
                 <input bind:value={inputs["agents.agy.chatPath"]} placeholder="Automatic" spellcheck="false" disabled={saving[a.id]} />
               </label>
-              <p class="detail">Chat uses Google's separate companion. Set up chat installs it alongside Antigravity.</p>
+              <p class="detail">Chat runs through agy itself (<code>agy acp</code>, agy 1.5.15 and newer). Set this only to chat through another agy or Google's separate chat server.</p>
             {/if}
             <div class="advanced-actions">
               {#if key !== undefined}<button class="btn" disabled={saving[a.id] || ((inputs[key] ?? "") === getSetting(key) && (a.id !== "agy" || (inputs["agents.agy.chatPath"] ?? "") === getSetting("agents.agy.chatPath")))} onclick={() => void save(a)}>{saving[a.id] ? "Saving…" : "Save"}</button>{/if}
