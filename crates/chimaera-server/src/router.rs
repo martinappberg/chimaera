@@ -382,6 +382,7 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/settings",
             get(settings::get_settings).put(settings::put_settings),
         )
+        .route("/terminal/shells", get(crate::terminal_shell::shells))
         .route(
             "/environment",
             get(environment::get_environment)

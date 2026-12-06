@@ -3338,6 +3338,7 @@ async fn spawn_terminal(
         "mastermind act: spawn_terminal");
     let workspace_id = workspace.id.clone();
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: None,
         name,

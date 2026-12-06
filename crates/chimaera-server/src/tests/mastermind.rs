@@ -1135,6 +1135,7 @@ async fn a_retired_mastermind_waits_unspawned_and_follows_the_setting() {
         cols: 120,
         rows: 40,
         theme: "dark".to_string(),
+        shell: None,
         created_at: 0,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
@@ -1253,6 +1254,7 @@ async fn bound_mastermind_boot(
             cols: 120,
             rows: 40,
             theme: "dark".to_string(),
+            shell: None,
             created_at: 0,
             agent: Some(ledger::LedgerAgent {
                 kind: agents::AgentKind::Claude,

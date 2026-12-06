@@ -70,7 +70,7 @@ export interface SettingDef {
   note?: string;
   /** Control override: "theme-cards" renders enum options as mini theme
    *  previews (requires options with `swatch`). */
-  control?: "theme-cards";
+  control?: "theme-cards" | "terminal-shell";
 }
 
 /** `keys.<action>` ids, generated from the keys.ts registry. */
@@ -111,6 +111,7 @@ export type SettingsMap = {
   "chat.fontFamily": string;
   "chat.lineHeight": number;
   "chat.contentWidth": number;
+  "terminal.shell": string;
   "terminal.fontSize": number;
   "terminal.fontFamily": string;
   "terminal.lineHeight": number;
@@ -526,6 +527,18 @@ const DEFS = {
   },
 
   // --- Terminal --------------------------------------------------------------
+  "terminal.shell": {
+    title: "Shell",
+    category: "Terminal",
+    description:
+      "The shell new terminals start. Automatic is the login shell. The list shows the shells found on the host the workspace runs on.",
+    type: "string",
+    default: "",
+    placeholder: "automatic",
+    scope: "daemon",
+    note: "Applies to terminals opened from now on.",
+    control: "terminal-shell",
+  },
   "terminal.fontSize": {
     title: "Font Size",
     category: "Terminal",

@@ -285,6 +285,14 @@ impl SettingsStore {
         (!s.is_empty()).then(|| s.to_string())
     }
 
+    /// Daemon-consumed key: the shell a new plain terminal starts
+    /// (`terminal.shell`, a path or a name on PATH). `None` (unset or
+    /// blank) means Automatic, the login shell (`terminal_shell`).
+    pub(crate) fn terminal_shell(&self) -> Option<String> {
+        let s = self.map.get("terminal.shell")?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
     /// Daemon-consumed key: directory names quick-open skips while walking.
     /// None = the built-in default list.
     pub(crate) fn quickopen_ignore_dirs(&self) -> Option<Vec<String>> {

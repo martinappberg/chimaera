@@ -39,7 +39,7 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
 - **What & when.** A daemon restart ends its children — the ledger makes it survivable. A
   continuously-reconciled `sessions.json` records each session's *semantic* identity (workspace, cwd,
   agent kind, **surface** (term/chat), native conversation/thread id + transcript path, chat model,
-  pinned name, dims, theme, linked-terminal edges). On boot the daemon **resurrects**: shells respawn at
+  pinned name, dims, theme, a plain terminal's shell program, linked-terminal edges). On boot the daemon **resurrects**: shells respawn at
   their last cwd, claude TUI agents respawn with `--resume`, an Antigravity TUI whose conversation id
   its statusLine reported respawns with `agy --conversation <id>` (with none it retires to Recents; a
   Codex TUI always does, since it never confirms which thread it is on), **chat sessions respawn as chat** through
@@ -71,7 +71,7 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   back with the chat after a restart or a reopen, in the state it was left. Additive: an older
   ledger has none, and those sessions come back as rows of their own.
 - **Key behaviors.** The ledger stores **no argv** — resurrection rebuilds commands through the normal
-  spawn path so hook URLs / shims / themes match the *new* daemon. **Session ids are preserved**, so
+  spawn path so hook URLs / shims / themes match the *new* daemon. A plain terminal's `shell` (the program it ran, additive: an older ledger has none) is the one exception: it restarts the same shell while that program exists, else the [`terminal.shell`](terminals.md#choosing-the-shell) setting. **Session ids are preserved**, so
   persisted layout tabs and open windows rebind without id migration. Linked-terminal edges
   restore only when both endpoints appear in the restored PTY roster; chat-agent links currently
   need re-granting (see [linked-terminals.md](linked-terminals.md)). A

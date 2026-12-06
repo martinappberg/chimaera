@@ -197,6 +197,17 @@ pub(crate) fn shell_display_name(info: &chimaera_pty::SessionInfo, polled: Optio
 /// user part then holds a space. A false negative only costs a
 /// slightly-less-specific name for one poll cycle.
 fn is_shell_prompt_title(title: &str) -> bool {
+    // Git Bash's default prompt titles the window `$MSYSTEM:$PWD`
+    // ("UCRT64:/c/Users/me").
+    if let Some((prefix, path)) = title.split_once(':') {
+        let msystem = matches!(
+            prefix,
+            "MSYS" | "MINGW32" | "MINGW64" | "UCRT64" | "CLANG32" | "CLANG64" | "CLANGARM64"
+        );
+        if msystem && path.starts_with('/') {
+            return true;
+        }
+    }
     let Some((user, rest)) = title.split_once('@') else {
         return false;
     };
@@ -236,7 +247,7 @@ pub(crate) fn foreground_pid(state: &AppState, id: &str) -> Option<i32> {
     }
     #[cfg(windows)]
     {
-        let child = i32::try_from(state.sessions.get(id)?.pid?).ok()?;
+        let child = proc_info::shell_of(i32::try_from(state.sessions.get(id)?.pid?).ok()?);
         Some(proc_info::newest_descendant(child).unwrap_or(child))
     }
 }
@@ -250,6 +261,8 @@ fn resolve_shell_name(
     let child = i32::try_from(info.pid?).ok()?;
     #[cfg(not(windows))]
     let fg = state.sessions.foreground_pid(&info.id).unwrap_or(child);
+    #[cfg(windows)]
+    let child = proc_info::shell_of(child);
     #[cfg(windows)]
     let fg = proc_info::newest_descendant(child).unwrap_or(child);
 
@@ -332,6 +345,18 @@ pub(crate) fn default_shell_name() -> String {
         .file_stem()
         .and_then(|n| windows_program_name(&n.to_string_lossy()))
         .unwrap_or_else(|| "shell".to_string())
+}
+
+/// A chosen shell's name the way a terminal shows it (`terminal.shell`):
+/// the file name, and on Windows without `.exe`, in lower case.
+pub(crate) fn shell_name_of(program: &str) -> String {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = if cfg!(windows) {
+        windows_program_name(file)
+    } else {
+        (!file.is_empty()).then(|| file.to_string())
+    };
+    name.unwrap_or_else(|| "shell".to_string())
 }
 
 /// A Windows program's name the way a terminal shows it: the file name
@@ -588,6 +613,55 @@ mod proc_info {
         i32::try_from(ppid).ok()
     }
 
+    /// The shell of a terminal whose program is `root`: `root` itself, or,
+    /// when `root` is Git for Windows' `bin\bash.exe` launcher, the
+    /// `usr\bin\bash.exe` it started. The launcher only waits, so without
+    /// this an idle Git Bash would read as a terminal running "bash".
+    pub(super) fn shell_of(root: i32) -> i32 {
+        let Ok(pid) = u32::try_from(root) else {
+            return root;
+        };
+        let launcher = image_path(pid).is_some_and(|path| {
+            let path = path.to_ascii_lowercase();
+            path.ends_with(r"\bin\bash.exe") && !path.ends_with(r"\usr\bin\bash.exe")
+        });
+        if !launcher {
+            return root;
+        }
+        let Some(root_created) = created(pid) else {
+            return root;
+        };
+        snapshot()
+            .iter()
+            .filter(|e| e.ppid == pid && e.pid != pid && e.exe.eq_ignore_ascii_case("bash.exe"))
+            .filter_map(|e| Some((created(e.pid)?, e.pid)))
+            .filter(|(at, _)| *at >= root_created)
+            .min()
+            .and_then(|(_, child)| i32::try_from(child).ok())
+            .unwrap_or(root)
+    }
+
+    /// The full path of `pid`'s program, when it can be opened.
+    fn image_path(pid: u32) -> Option<String> {
+        use windows_sys::Win32::System::Threading::{
+            QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        };
+        // SAFETY: plain call; null is the failure case.
+        let process: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: the handle is open and `buf` is as long as `len` says.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        } != 0;
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(process) };
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
     /// The most recently started live descendant of `root`. Windows reuses
     /// pids and keeps a dead parent's pid in its children's entries, so a
     /// candidate must also have started after `root` did: an older process
@@ -681,9 +755,12 @@ mod tests {
             "mkjellbe@smsh11dsu-srcf-d15-37:~/pd_project/notes",
             "user@host: ~/dir",
             "me@laptop",
+            "UCRT64:/c/Users/me/project",
+            "MINGW64:/c/Users/me",
         ] {
             assert!(is_shell_prompt_title(t), "{t:?} should read as a prompt");
         }
+        assert!(!is_shell_prompt_title("UCRT64: build log"));
     }
 
     /// A Windows console's default title (its shell's name) never hides

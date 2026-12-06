@@ -58,6 +58,10 @@ pub(crate) struct SpawnSpec {
     /// resurrection passes None: a resurrected session re-runs the durable
     /// scopes only.
     pub(crate) prelude: Option<String>,
+    /// The program a plain terminal runs in place of `terminal.shell`:
+    /// resurrection passes the shell the dead session ran. One that no
+    /// longer exists falls back to the setting. Ignored for other kinds.
+    pub(crate) shell: Option<String>,
     pub(crate) kind: SpawnKind,
     /// Who started it, for an agent session's history record (shells keep
     /// none).
@@ -109,12 +113,11 @@ pub(crate) async fn spawn_session(
     };
     let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
     // A plain shell's launch, composed here because it decides how the
-    // prelude arrives.
-    let shell_launch = matches!(spec.kind, SpawnKind::Shell).then(|| {
-        chimaera_core::shellint::shell_launch_for(
-            &chimaera_core::login_shell(),
-            &state.runtime_dir(),
-        )
+    // prelude arrives: the user's `terminal.shell`, else the login shell.
+    let shell_program = matches!(spec.kind, SpawnKind::Shell)
+        .then(|| crate::terminal_shell::terminal_program(state, spec.shell.as_deref()));
+    let shell_launch = shell_program.as_ref().map(|(program, _)| {
+        chimaera_core::shellint::shell_launch_for(program, &state.runtime_dir())
     });
     let shell_sources_prelude = matches!(&shell_launch, Some(Ok(l)) if l.sources_prelude);
     if cfg!(windows) && shell_sources_prelude {
@@ -173,6 +176,11 @@ pub(crate) async fn spawn_session(
                 }
                 Some(Err(err)) => {
                     tracing::warn!(%err, "shell integration unavailable; spawning plain shell");
+                    // A chosen shell still starts, without integration;
+                    // the automatic one keeps the PTY's own login launch.
+                    if let Some((program, true)) = &shell_program {
+                        opts.command = Some(vec![program.clone()]);
+                    }
                 }
                 None => {}
             }
@@ -380,6 +388,9 @@ pub(crate) async fn spawn_session(
             // Remember the spawn theme: resurrection re-themes the session's
             // successor with it (there is no other durable record of it).
             crate::lock(&state.session_themes).insert(info.id.clone(), spec.theme.clone());
+            if let Some((program, _)) = &shell_program {
+                crate::lock(&state.session_shells).insert(info.id.clone(), program.clone());
+            }
             let mut polled = None;
             if spawned_agent.is_some() {
                 crate::agents::spawn_agent_watch(
@@ -390,7 +401,10 @@ pub(crate) async fn spawn_session(
             } else {
                 // Prime the display name (a fresh shell sits at the root, so
                 // it is the shell itself) and start the naming watcher.
-                let shell = crate::naming::default_shell_name();
+                let shell = match &shell_program {
+                    Some((program, true)) => crate::naming::shell_name_of(program),
+                    _ => crate::naming::default_shell_name(),
+                };
                 crate::lock(&state.display_names).insert(info.id.clone(), shell.clone());
                 polled = Some(shell);
                 crate::naming::spawn_shell_watch(state.clone(), info.id.clone());
