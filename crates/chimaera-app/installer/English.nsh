@@ -1,4 +1,4 @@
-﻿; chimaera's installer and uninstaller words (bundle > windows > nsis >
+; chimaera's installer and uninstaller words (bundle > windows > nsis >
 ; customLanguageFiles > English), in place of Tauri's English file.
 ;
 ; It carries every string Tauri's English.nsh defines (tauri-bundler 2.10.3),
@@ -6,8 +6,9 @@
 ; shows them, then chimaera's own. Strings only the skipped wizard pages show
 ; keep Tauri's words.
 ;
-; Saved with a UTF-8 BOM: without one, NSIS reads the file in the build
-; machine's ANSI code page and the typography below breaks.
+; UTF-8 without a BOM: the bundler copies this file next to installer.nsi and
+; puts a BOM in front itself, which is what lets NSIS read the typography below
+; (a BOM of our own would become a second one, and makensis rejects it).
 
 ; Tauri's (utils.nsh's running-app check shows these three).
 LangString appRunning ${LANG_ENGLISH} "Setup stopped: ${PRODUCTNAME} is still running. Run Setup again to close it and install."

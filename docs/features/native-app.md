@@ -410,7 +410,7 @@ app-build` (never the root `cargo`).
     `installer/window.nsh` (wired in as the hooks include) restyles MUI2's window at run time: it
     hides the wizard frame, shrinks the client and lays out each page in DPI-scaled pixels, with
     Segoe UI Variable where Windows has it. `installer/English.nsh` (`customLanguageFiles`)
-    holds every string, Tauri's included, and needs its UTF-8 BOM.
+    holds every string, Tauri's included (UTF-8 with no BOM of its own: the bundler adds one).
   - **Updates** run the same installer with `/P /UPDATE /R` (passive) or `/S`
     (`tauri-plugin-updater`): the same compact window says "Updating…" and `/R` relaunches the
     app; under `/S` nothing shows. A run the updater starts closes a running app without asking,

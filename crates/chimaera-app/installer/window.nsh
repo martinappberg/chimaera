@@ -16,8 +16,9 @@
 ; its close box, which NSIS enables again if an install fails (the status line
 ; then says why).
 ;
-; Keep it ASCII: without a BOM, NSIS reads this file in the build machine's ANSI
-; code page. Text with typography lives in English.nsh, which has a BOM.
+; Keep it ASCII: the bundler includes this file where it lies, without a BOM, so
+; NSIS reads it in the build machine's ANSI code page. Text with typography
+; lives in English.nsh, which the bundler copies and gives a BOM.
 
 ; Client size, in pixels at 96 DPI.
 !define CHIMAERA_W 420
