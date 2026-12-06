@@ -284,6 +284,22 @@ official `@xterm/addon-search`; shared routing is described in
   the bounded quickopen index: a unique basename (`FIGURE_PLAN.md` about `paper/FIGURE_PLAN.md`)
   or a unique path suffix (`figs/plot.png` about `results/figs/plot.png`), and several matches
   come back as the pick list — so links stay existence-verified. Chat links share the parser, the endpoint and the fallbacks.
+- **On a Windows host.** A shell's native paths link as their wire form (`C:\x\a.rs:12` →
+  `C:/x/a.rs`, `.\src\a.rs`, `src\a.rs`). Three more shapes link there, and only there:
+  - **UNC paths.** `\\server\share\x.txt` and WSL's `\\wsl.localhost\Ubuntu\…` link. A device path
+    (`\\.\pipe\x`, `\\?\…`) is never a candidate. The daemon checks a UNC path only on a server
+    the session's own folders (cwd, spawn folder, workspace root) stand on, on this machine or
+    on WSL (`fs.rs` `ladder_may_touch`). Checking a share on any other server would make Windows
+    sign in to whatever server the printed text names. So `\\fs\share\x` printed in a terminal
+    whose folders are all on `C:` stays plain text.
+  - **Paths with spaces, where the line marks where the path ends.** That is PowerShell's
+    `Directory: C:\Program Files\x` header, a quoted path (`'C:\Program Files\x'` in an error), or a
+    line that holds one path and nothing else (`where.exe`, `Resolve-Path`). Anywhere else a space
+    ends a path, as on every host.
+  - **`Get-ChildItem` / `ls` tables.** On hover, the Name column (spaces included, a link's
+    ` -> target` left off) is joined onto the nearest `Directory:` header above the table. This
+    works for PowerShell 7's and Windows PowerShell's layouts, and for the `…\FileSystem::\\srv\share`
+    header of a UNC folder.
 
 ## Clipboard, selection & copy provenance
 

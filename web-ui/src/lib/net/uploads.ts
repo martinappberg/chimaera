@@ -46,6 +46,9 @@ export interface UploadJob {
   progress: number | null;
   /** Present only while an operation can be cancelled safely. */
   cancel: (() => void) | null;
+  /** A notice about an operation that succeeded but not wholly: `error`
+   *  holds its text, which wraps instead of being cut off. */
+  notice?: boolean;
 }
 
 /** In-flight (and briefly, failed) uploads, for the status chrome. */
@@ -83,6 +86,23 @@ export function reportUploadError(message: string): void {
   setTimeout(() => {
     uploadJobs.update((jobs) => jobs.filter((j) => j.id !== id));
   }, ERROR_LINGER_MS);
+}
+
+/** How long a file operation's notice (a copy that left links out) stays. */
+const NOTICE_LINGER_MS = 12000;
+
+/** Say something about a file operation that succeeded but not wholly (a
+ *  copy that had to leave links out) in the same chrome, for longer than an
+ *  error so a list of names can be read. */
+export function reportFileNotice(message: string): void {
+  const id = ++jobSeq;
+  uploadJobs.update((jobs) => [
+    ...jobs,
+    { id, name: message, error: message, progress: null, cancel: null, notice: true },
+  ]);
+  setTimeout(() => {
+    uploadJobs.update((jobs) => jobs.filter((j) => j.id !== id));
+  }, NOTICE_LINGER_MS);
 }
 
 export interface UploadProgress {

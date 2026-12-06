@@ -80,7 +80,9 @@
 //!   `index.js` chunks and native modules) whose `cursor-agent` script finds
 //!   its siblings through `realpath "$0"`; the whole tree lands as the
 //!   version dir and `bin/cursor` links its entrypoint. The installer's
-//!   `~/.local/bin/{agent,cursor-agent}` links are deliberately not made.
+//!   `~/.local/bin/{agent,cursor-agent}` links are deliberately not made,
+//!   and Cursor's own updater is kept from making them
+//!   ([`CURSOR_NO_SELF_UPDATE`]).
 //! - gemini: no curated install — gemini-cli genuinely needs a node
 //!   runtime (DESIGN: phase 2), and the catalog retired it for Antigravity.
 //!
@@ -186,13 +188,63 @@ pub(crate) fn agy_no_self_update() -> (String, String) {
     (name.to_string(), value.to_string())
 }
 
+/// Cursor's updater never updates the copy it runs from: it installs the
+/// vendor's own layout (read from the 2026.12.04-3564be9 bundles for Windows,
+/// Linux and macOS, and run against a managed copy on Windows, 2026-12-06).
+/// On macOS and Linux that is `~/.local/share/cursor-agent/versions/<release>`,
+/// links `~/.local/bin/{agent,cursor-agent}` and a `~/.local/bin/cursor`
+/// script that hands on to the Cursor editor. On Windows it is
+/// `%LOCALAPPDATA%\cursor-agent` plus a user PATH entry, written even when
+/// nothing is newer. Detection ranks that second copy above the managed
+/// one, so after one update the agent silently stops being Chimaera's, and
+/// its pin no longer holds. The CLI reads its update check from this
+/// variable and refuses, before any network call or write, a URL whose
+/// host is not Cursor's, naming the host in its error ("…not
+/// chimaera-updates-this-cursor."). So a managed copy's `update` and its
+/// TUI's `/update` fail with that hint and change nothing; Chimaera's own
+/// Update replaces the package. [`CURSOR_NO_AUTO_UPDATE`] switches the
+/// TUI's background run off outright.
+pub(crate) const CURSOR_NO_SELF_UPDATE: (&str, &str) = (
+    "AGENT_CLI_UPDATE_CHECK_URL",
+    "https://chimaera-updates-this-cursor/",
+);
+
+/// The Cursor CLI's own (hidden) root option that skips the background work
+/// an interactive or print run starts 2 s in. That work is the update above
+/// ([`CURSOR_NO_SELF_UPDATE`]), and on macOS and Linux, ahead of it, the
+/// Grok Build host switch, which the update-check pin does not reach.
+/// Without it every terminal view of a managed Cursor on Windows wrote the
+/// user PATH entry, and on any platform would install the vendor's copy
+/// once a release is out.
+pub(crate) const CURSOR_NO_AUTO_UPDATE: &str = "--disable-auto-update";
+
 /// The environment a spawn needs because Chimaera manages the binary it
 /// runs. `managed` is detection's verdict (`AgentDetection::managed`), read
 /// on the activation path: a leased, canonicalized path may not start with
-/// a managed root that has a symlinked component. A user's own agy keeps
-/// its updater: that install is theirs.
+/// a managed root that has a symlinked component. A user's own agy or
+/// Cursor keeps its updater: that install is theirs.
 pub(crate) fn managed_agent_env(kind: AgentKind, managed: bool) -> Option<(String, String)> {
-    (kind == AgentKind::Antigravity && managed).then(agy_no_self_update)
+    if !managed {
+        return None;
+    }
+    match kind {
+        AgentKind::Antigravity => Some(agy_no_self_update()),
+        AgentKind::Cursor => {
+            let (name, value) = CURSOR_NO_SELF_UPDATE;
+            Some((name.to_string(), value.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The arguments a terminal view (the agent's own TUI) adds because
+/// Chimaera manages the binary it runs; `managed` as for
+/// [`managed_agent_env`]. Appended after the launcher's argv: Cursor's TUI
+/// takes no subcommand there, so a root option may come last.
+pub(crate) fn push_managed_tui_args(argv: &mut Vec<String>, kind: AgentKind, managed: bool) {
+    if managed && kind == AgentKind::Cursor {
+        argv.push(CURSOR_NO_AUTO_UPDATE.to_string());
+    }
 }
 
 // --- install sources, locks and cleanup ----------------------------------------
@@ -767,9 +819,10 @@ fi
         managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
     );
     // agy's own updater would overwrite the managed activation link with a
-    // regular file (`AGY_NO_SELF_UPDATE`); a user's own agy keeps it.
-    let fallback = if kind == AgentKind::Antigravity {
-        let (name, value) = AGY_NO_SELF_UPDATE;
+    // regular file (`AGY_NO_SELF_UPDATE`), Cursor's would install a second
+    // copy that outranks it (`CURSOR_NO_SELF_UPDATE`); a user's own keeps it.
+    let fallback = if let Some((name, value)) = managed_agent_env(kind, true) {
+        let value = sq(&value);
         format!(
             "{fallback}if [ \"$real\" = {managed} ]; then {name}={value}; export {name}; fi\n",
             managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
@@ -808,13 +861,46 @@ exec "$real" "$@"
         // settings.json theme is the user's own file). ANSI-16 UIs follow
         // the pane palette.
         // Cursor CLI 2026.10.14: no theme flag in `--help`.
-        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Grok | AgentKind::Cursor => {
+        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Grok => {
             "exec \"$real\" \"$@\"\n".to_string()
         }
+        // A managed Cursor's TUI would start its background update, and
+        // on macOS and Linux the Grok Build switch ahead of it, which the
+        // update-check pin does not reach (`CURSOR_NO_AUTO_UPDATE`). A root
+        // option, so it goes ahead of whatever subcommand was typed.
+        AgentKind::Cursor => format!(
+            "if [ \"$real\" = {managed} ]; then exec \"$real\" {flag} \"$@\"; fi\nexec \"$real\" \"$@\"\n",
+            managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
+            flag = CURSOR_NO_AUTO_UPDATE,
+        ),
     };
     match kind {
         AgentKind::Antigravity => format!("{resolve}{agy_guard}{fallback}{exec}"),
         _ => format!("{resolve}{fallback}{exec}"),
+    }
+}
+
+/// What a spawn of a managed agent adds, on every platform.
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    /// A managed Cursor's update is refused before it writes; its terminal
+    /// view skips the background update. A user's own Cursor keeps both.
+    #[test]
+    fn only_a_managed_cursor_spawn_turns_off_its_updater() {
+        let pin = Some((
+            CURSOR_NO_SELF_UPDATE.0.to_string(),
+            CURSOR_NO_SELF_UPDATE.1.to_string(),
+        ));
+        assert_eq!(managed_agent_env(AgentKind::Cursor, true), pin);
+        assert_eq!(managed_agent_env(AgentKind::Cursor, false), None);
+        let mut argv = vec!["cursor-agent".to_string()];
+        push_managed_tui_args(&mut argv, AgentKind::Cursor, false);
+        push_managed_tui_args(&mut argv, AgentKind::Antigravity, true);
+        assert_eq!(argv, ["cursor-agent"]);
+        push_managed_tui_args(&mut argv, AgentKind::Cursor, true);
+        assert_eq!(argv, ["cursor-agent", CURSOR_NO_AUTO_UPDATE]);
     }
 }
 
@@ -1000,6 +1086,14 @@ mod tests {
         assert!(!shim_dir.join("cursor").exists());
         let cursor = std::fs::read_to_string(shim_dir.join("cursor-agent")).unwrap();
         assert!(!cursor.contains("CHIMAERA_THEME"));
+        // A managed Cursor's updater is refused (`CURSOR_NO_SELF_UPDATE`).
+        assert!(cursor.contains(&format!(
+            "{}='{}'; export {}",
+            CURSOR_NO_SELF_UPDATE.0, CURSOR_NO_SELF_UPDATE.1, CURSOR_NO_SELF_UPDATE.0
+        )));
+        assert!(cursor.contains(&format!(
+            "exec \"$real\" {CURSOR_NO_AUTO_UPDATE} \"$@\"; fi"
+        )));
         // The IDE-launcher trap guard rides in the agy shim.
         assert!(agy.contains("Antigravity.app"));
 

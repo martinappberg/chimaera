@@ -223,4 +223,35 @@ describe("resolveBases", () => {
     expect(resolveBases(win, "x.rs")).toEqual(["C:/w/sub", "C:/w"]);
     expect(resolveBases({ cwd: null, root: "//srv/share/w", workspaceId: null }, "x.rs")).toEqual(["//srv/share/w"]);
   });
+
+  it("sends a UNC path with the whole ladder (the daemon trusts those servers)", () => {
+    const win = { cwd: "C:/w/sub", spawnCwd: "C:/w/sub", root: "//fs/share/w", workspaceId: "ws" };
+    expect(resolveBases(win, "//fs/share/w/x.rs")).toEqual(["C:/w/sub", "//fs/share/w"]);
+  });
+});
+
+describe("UNC paths", () => {
+  const unc = (s: string) => parseFileRef(s, { native: false, unc: true });
+
+  it("are candidates only when the caller asks", () => {
+    expect(parseFileRef("//srv/share/x.rs")).toBeNull();
+    expect(unc("//srv/share/x.rs")).toEqual({ path: "//srv/share/x.rs" });
+    expect(unc("//srv/share/src/x.rs:12")).toEqual({ path: "//srv/share/src/x.rs", line: 12 });
+    expect(unc("//srv/share")).toEqual({ path: "//srv/share" });
+  });
+
+  it("keep a share's or server's $ and refuse one anywhere else", () => {
+    expect(unc("//srv/C$/x.rs")?.path).toBe("//srv/C$/x.rs");
+    expect(unc("//wsl$/Ubuntu/home/me")?.path).toBe("//wsl$/Ubuntu/home/me");
+    expect(unc("//srv/share/$HOME/x.rs")).toBeNull();
+  });
+
+  it("never admit a device namespace or a comment", () => {
+    expect(unc("//./pipe/chimaera")).toBeNull();
+    expect(unc("//?/C:/x.rs")).toBeNull();
+    expect(unc("//?/UNC/srv/share")).toBeNull();
+    expect(unc("//comment")).toBeNull();
+    expect(unc("//")).toBeNull();
+    expect(unc("//srv/share:x/y")).toBeNull();
+  });
 });
