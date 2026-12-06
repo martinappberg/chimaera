@@ -16,47 +16,104 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
 `GET/PUT/PATCH /api/v1/environment` (bearer-authed) and the optional `prelude` field on
 `POST /api/v1/sessions`.
 
-**On Windows**, the text is PowerShell, and it is run once rather than sourced per session
-([below](#windows-powershell-preludes)): a Windows session has no login shell to source it in.
+**On Windows**, the text is PowerShell and runs after the user's PowerShell profile, as a Unix
+prelude runs after the rc files. A PowerShell terminal dot-sources it itself; everything else
+gets the environment of one captured run ([below](#windows-powershell-preludes)), since an agent
+has no shell to source it in.
 
 ## Windows: PowerShell preludes
 
 - **What & when.** The same scopes and the same editor; the text is PowerShell
-  (`$env:FOO = "bar"`, `$env:Path = "C:\tools;" + $env:Path`, `conda activate env`). Before
-  a new terminal, agent (TUI or chat), extension action, sign-in, agent probe or plugin job
-  starts, the daemon runs the composed prelude in one PowerShell and lays the **environment
-  variables** it leaves over that spawn. (Agent-plugin installs are not available on Windows
-  yet, [native app](native-app.md); their script runs `/bin/bash`.) Functions, aliases and the prompt
-  stay in that PowerShell. `module load` is Linux/HPC only; Settings → Environment says so on
-  Windows (`GET /api/v1/environment` answers `"shell": "powershell"` there, `"posix"`
-  elsewhere) and shows PowerShell examples.
+  (`$env:FOO = "bar"`, `$env:Path = "C:\tools;" + $env:Path`, `conda activate env`).
+  - **A PowerShell terminal** loads the user's profiles itself, then its integration script
+    (`shellint/integration.ps1`) puts the shim dir back in front of PATH and dot-sources the
+    prelude (`CHIMAERA_PRELUDE`, once per session behind `CHIMAERA_PRELUDE_DONE`): Unix's
+    order, with the prelude's functions and aliases kept, its output shown and a `throw`
+    reported in the terminal, which goes on. Nothing waits on a capture.
+  - **Everything else** (agents, TUI or chat; a `cmd.exe` terminal; a terminal that runs one
+    program; extension actions, sign-ins, agent probes, plugin jobs): before it starts, the
+    daemon runs the user's profiles and then the composed prelude in one PowerShell and lays
+    the **environment variables** they leave over that spawn. Functions, aliases and the
+    prompt stay in that PowerShell. (Agent-plugin installs are not available on Windows yet,
+    [native app](native-app.md); their script runs `/bin/bash`.)
+  - So a terminal and an agent of the same workspace start from the same order — daemon
+    environment, profiles, prelude — and end with the same variables, except what a profile
+    does differently when interactive.
+  - `module load` is Linux/HPC only; Settings → Environment says so on Windows
+    (`GET /api/v1/environment` answers `"shell": "powershell"` there, `"posix"` elsewhere) and
+    shows PowerShell examples.
 - **Where it lives.** `crates/chimaera-server/src/environment/powershell.rs`: the capture, its
-  cache, and the overlay. `environment::overlay_prelude` is the one call every spawn site makes
-  after `api::session_env` (a no-op on Unix, where `CHIMAERA_PRELUDE` carries the file; on
-  Windows that variable is never set and is scrubbed). Probes and plugin jobs go through
+  cache, and the overlay. `environment::overlay_prelude` is the call every spawn site makes
+  after `api::session_env` (a no-op on Unix, where `CHIMAERA_PRELUDE` carries the file); on
+  Windows only a terminal whose launch sources the prelude (`ShellLaunch::sources_prelude`,
+  `spawn.rs`) gets `CHIMAERA_PRELUDE` instead, and the variable is scrubbed from every other
+  spawn. Probes and plugin jobs go through
   `agent_probe::ProbePrelude::write`, which runs the prelude from the home folder and keeps what
   it set for `agent_probe::base_command`, `probe_env` and `plugins::jobs` while the probe lives.
+- **The user's profile.** The capture dot-sources the profiles a terminal of the same PowerShell
+  loads, in its order — `$PROFILE.AllUsersAllHosts`, `AllUsersCurrentHost`,
+  `CurrentUserAllHosts`, `CurrentUserCurrentHost` (pwsh's under `Documents\PowerShell`, Windows
+  PowerShell 5.1's under `Documents\WindowsPowerShell`, the all-users ones in `$PSHOME`) — before
+  the prelude. What they set (a `conda init` block's `conda`, an `fnm env` line, a PATH tweak)
+  is in place for the prelude and carries over like what the prelude sets; nothing in Chimaera
+  knows any one tool. With no prelude text, a user with a profile still gets a capture (an
+  empty prelude file is written, `environment::write_prelude`), as on Unix every agent gets
+  what the rc files set; with neither, nothing runs and spawns are byte-identical. The shell is
+  non-interactive with no stdin: a prompt (`Read-Host`) is an error, never a wait; a profile's
+  output is discarded with the prelude's. A profile that throws stops there — what it set
+  before stays, as in a terminal, where PowerShell prints the error and goes on — its path
+  (never the error's words) is logged as a warning, and the next profile and the prelude still
+  run. While the profiles run `CHIMAERA_PROFILE_CAPTURE=1` is set, so a profile can skip what
+  makes no sense outside a terminal (`if ($env:CHIMAERA_PROFILE_CAPTURE) { return }` at its
+  top skips it entirely). There is no setting to turn the profile off, as Unix has none for
+  the rc files; that variable is the way out. Unit-tested with fake profiles (a variable, a
+  PATH entry, a function the prelude calls, output, a throw, a prompt, `exit`), and checked
+  live on Windows PowerShell 5.1 with a real `$PROFILE` (2026-12-06): a terminal and a chat
+  agent got the same variables, the prelude called the profile's function and its value won
+  over the profile's, a profile alone still reached the agent, an edit was picked up by the
+  next spawn, and a profile that threw kept what it set before and was logged by path.
+- **Conda and other tools.** Nothing tool-specific: a user who ran `conda init powershell` has
+  `conda` from the profile, in terminals and in the capture. Without `conda init`, run it once,
+  or put the hook in the prelude itself:
+  `(& "$env:USERPROFILE\miniconda3\Scripts\conda.exe" shell.powershell hook) | Out-String | Invoke-Expression`
+  then `conda activate env`. (Until this change the daemon pre-defined a lazy `conda`
+  function for any conda it found; that special case is gone.)
+- **Variables set in Windows settings while the daemon runs.** A process gets its environment
+  once, from whoever started it (Explorer for the app's daemon), so a daemon running for days
+  missed a PATH entry or variable the user added in Settings, with `setx`, or by an installer.
+  The daemon now follows the registry (`environment/registry.rs`): a thread waits on change
+  notifications for `HKCU\Environment` and the machine's
+  `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, composes them as
+  Explorer does (the user's values win; PATH is the machine's then the user's, `REG_EXPAND_SZ`
+  expanded) and lays what changed **since the daemon started** over its own environment. A
+  value the daemon's launcher set its own way stays unless that same variable changes in the
+  registry; PATH entries added there join the end of the daemon's PATH, removed ones leave it,
+  and what the launcher put in front stays in front. Every spawn after it sees the change, and
+  so do the daemon's own PATH lookups (which PowerShell a terminal gets, where an agent is
+  installed). Values are never logged, only how many changed. Unit-tested (`merge`,
+  `compose`) and checked live (2026-12-06): a user variable and a user PATH entry set with
+  `[Environment]::SetEnvironmentVariable(…, 'User')` under a running daemon reached the next
+  terminal and agent within a second, and their removal did too.
 - **Which PowerShell.** The one a terminal starts (`chimaera_core::login_shell`): `pwsh.exe` on
   PATH, else Windows PowerShell 5.1, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`
-  (process scope only; a policy pinned by Group Policy still wins and the prelude then fails).
+  (process scope only, and it covers the profiles; a policy pinned by Group Policy still wins
+  and the prelude then fails). `-NoProfile` because the capture dot-sources the profiles
+  itself, each in its own `try`, its output discarded.
   The prelude file is written with a UTF-8 byte-order mark, which Windows PowerShell needs to
   read non-ASCII text.
-- **What carries over.** The difference the prelude made: the shell dumps its environment right
-  before and right after dot-sourcing it, so `PSModulePath`, `PSExecutionPolicyPreference` and
-  anything else PowerShell sets for itself never reach a session. Names compare
+- **What carries over.** The difference the profiles and the prelude made: the shell dumps its
+  environment right before the profiles and right after the prelude, so `PSModulePath`,
+  `PSExecutionPolicyPreference` and anything else PowerShell sets for itself never reach a
+  session. Names compare
   case-insensitively (`Path` is `PATH`). What a spawn sets itself (`CHIMAERA_*`, the managed-agent
   variables) wins over the prelude. PATH: the shim dir first, then any directory the spawn
   added, then the prelude's PATH, which keeps what it prepended. A variable the prelude removes
   is not carried.
-- **Conda.** No `conda init` needed: when conda is installed (`CONDA_EXE`, `conda` on PATH, or
-  `miniconda3`/`anaconda3`/`miniforge3`/`mambaforge` under the home, local app data or
-  ProgramData folders), a `conda` function stands ready that, on first call, evaluates
-  `conda shell.powershell hook` and passes its arguments on. Nothing runs unless the prelude calls
-  `conda`; the text is still never parsed. Unit-tested against a fake conda; not yet exercised
-  against a real conda install.
-- **Bounds and failure.** 30 seconds (Windows PowerShell alone took 9 seconds to start on a loaded
-  host) and 512 KB of output per run; past either the process tree is ended
-  (`chimaera_core::proc::ProcessTree`, a Job Object). The prelude's own output is discarded (the
+- **Bounds and failure.** 30 seconds for the whole run, profiles included (Windows PowerShell
+  alone took 9 seconds to start on a loaded host), and 512 KB of output per run; past either
+  the process tree is ended
+  (`chimaera_core::proc::ProcessTree`, a Job Object). The profiles' and the prelude's own output
+  is discarded (the
   dump is base64 between nonce lines). An ordinary error (a missing command, a failed cmdlet)
   prints to a stderr nobody reads and the next line runs, though a mistyped command costs Windows
   PowerShell a module search of several seconds; a `throw` never reaches the second dump, so the
@@ -65,7 +122,9 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
   the spawn starts without it; spawns go on without it for a minute after a quick failure, five
   minutes after a hang (which costs its 30 seconds each try). A plugin job whose prelude failed
   does not start, as on Unix when the login shell fails. A capture is reused for 30 minutes
-  while the PowerShell, the folder and the text stand; an edit is another text, and Extensions'
+  while the PowerShell, the folder, the text, each profile file's size and modification time
+  and the daemon's own environment stand (a profile edit or a registry change is another
+  capture; a file a profile dot-sources is not watched); an edit is another text, and Extensions'
   re-check runs it afresh (plugin jobs' cached environment included). Captured values are
   secrets: kept in memory, never logged. If the shell cannot be put in a Job Object with
   kill-on-close the prelude is not run at all (nothing could end what it starts).
@@ -79,17 +138,17 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
   task of its own: every spawn asking meanwhile waits on that one PowerShell, a spawn that is
   abandoned (a client gone) leaves it to finish and be kept, and preludes for other folders or
   texts run beside it (up to four PowerShells at once). A hung prelude in one workspace never
-  holds up another's terminals. A re-check that lands while a run is under way ends that run's
+  holds up another's agents. A re-check that lands while a run is under way ends that run's
   claim: it answers the spawns already waiting on it, is not kept, and a spawn after the
   re-check starts a new run instead of joining it. Past sixteen runs under way a spawn starts
   without its prelude, reported like a failed prelude (in the daemon log; on Windows neither has
   an in-app notice yet).
-- **Working directory.** A session's prelude runs from its workspace's own root, for every view
-  of it (terminal or chat) and whether it runs in a worktree checkout or not
-  (`environment::prelude_folder`): one workspace is one capture, a relative `. .\env.ps1`
-  resolves there in every view, and restoring several terminals of a workspace after a restart
-  costs one run. (On Unix the prelude is sourced by each session's own shell, in that session's
-  starting folder.) A probe's runs from the home folder; a sign-in reuses its probe's result, a
+- **Working directory.** A captured prelude runs from its workspace's own root, for every view
+  of a session and whether it runs in a worktree checkout or not
+  (`environment::prelude_folder`): one workspace is one capture, and restoring several agents of
+  a workspace after a restart costs one run. A PowerShell terminal sources it in its own
+  starting folder, as on Unix, so a relative `. .\env.ps1` resolves there, and each terminal
+  runs it (a restart's restored terminals each run it again). A probe's runs from the home folder; a sign-in reuses its probe's result, a
   failed one included, so a hung prelude costs a sign-in one budget, not two. Paths reach the
   capturing shell in its environment, never spliced into its script, so a folder named
   `O’Brien` needs no quoting.
@@ -162,7 +221,8 @@ route + per-session materialization), `crates/chimaera-server/src/environment/po
     to ignore; NUL bytes rejected (400). Empty
     text deletes the entry. Deleting a workspace prunes its entry (explicit delete only —
     no boot sweep, so a transiently unreadable `workspaces.json` can't wipe preludes).
-  - **Zero delta when unused:** no prelude → no env var, byte-identical spawns.
+  - **Zero delta when unused:** no prelude → no env var, byte-identical spawns (on Windows:
+    no prelude and no PowerShell profile).
   - **fish:** preludes are POSIX by contract. Fish terminals import the resulting *env*
     via a one-shot bash capture on first prompt (functions/aliases don't transfer); agent
     spawns under a fish login shell exec through a bash trampoline. Both run a **login**
@@ -206,11 +266,13 @@ _Captured 2026-07-15 (from the maintainer; drafted from his design-session words
   product decision. The host ⊕ workspace ⊕ launch concatenation model and everything else
   are deliberate-today additions, open to improvement.
 
-### Windows PowerShell preludes (capture mode, the `conda` function) — _Intent pending_
+### Windows PowerShell preludes (capture mode, after the user's profile) — _Intent pending_
 _Shipped with #472. The maintainer's why has not been captured yet — run
 **capture-feature-intent** for this entry._ Derived note, not intent: on Windows this feature
-does what the entry above calls deferred or out of scope. It runs in capture mode (the prelude
-runs once and only its environment variables reach sessions), and it carries one tool-specific
-piece: the lazy `conda` function behind `conda shell.powershell hook`. The prelude text is
-still never parsed. Whether those departures are settled, and why, is the maintainer's call
-and is still to be captured.
+runs agents and other non-terminal spawns in capture mode (the user's profile and the prelude
+run once and only their environment variables reach those sessions), which the entry above
+calls deferred. The one tool-specific piece it first shipped with, a lazy `conda` function, was
+removed after the maintainer's review of #472 ("this is not just conda specific... could be
+anything user wants on path"): the capture now runs the user's PowerShell profile before the
+prelude, the way Unix runs the rc files, and PowerShell terminals source the prelude
+themselves. Whether capture mode itself is settled, and why, is still to be captured.
