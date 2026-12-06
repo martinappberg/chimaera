@@ -306,7 +306,9 @@ app-build` (never the root `cargo`).
   and requires Gatekeeper acceptance before publication. PR bundles keep their ad hoc signature. See
   [signing setup](../agent-guides/releases.md#macos-signing-and-notarization). A signed Windows
   release Authenticode-signs the app, uninstaller and installer during `tauri build`, so the
-  updater signature covers the signed installer, and checks both before publishing
+  updater signature covers the signed installer, and checks both before publishing. Only the
+  `app-windows` release job, bound to the `windows-signing` GitHub environment, can mint the OIDC
+  token Azure accepts
   ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)).
 - **Every check's outcome is kept** (`update::status`: this version, `checked_at`, `available`, the
   failure's `error`, `dev`): `app_update_status(refresh)` answers from it instantly, so a window opened
