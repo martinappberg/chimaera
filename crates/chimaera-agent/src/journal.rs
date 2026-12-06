@@ -976,7 +976,8 @@ pub async fn append_marker(dir: &Path, session_id: &str, ev: AgentEvent) -> Resu
 /// same invariant the copy-seed path enforces. Oversized events are cut or
 /// replaced exactly as [`Journal::append`] does (a user message is cut to
 /// fit, anything else becomes an `Error` marker) so the ring and replay
-/// budgets downstream still hold.
+/// budgets downstream still hold. Paths are put in wire form
+/// ([`crate::model::wire_paths`]), as the live pump does.
 pub fn seed_journal(dir: &Path, session_id: &str, events: &[AgentEvent]) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!("{session_id}.jsonl"));
@@ -1007,11 +1008,10 @@ pub fn seed_journal(dir: &Path, session_id: &str, events: &[AgentEvent]) -> Resu
     let ts = now_ms();
     for (i, ev) in events.iter().enumerate() {
         let seq = i as u64 + 1;
-        let mut entry = SeqEvent {
-            seq,
-            ts,
-            ev: ev.clone(),
-        };
+        let mut ev = ev.clone();
+        // A seeded history replays beside live rows the pump normalized.
+        crate::model::wire_paths(&mut ev);
+        let mut entry = SeqEvent { seq, ts, ev };
         let mut line = serde_json::to_vec(&entry)?;
         if line.len() > MAX_ENTRY_BYTES {
             if let Some((_, shortened)) = shortened_user_message(&entry.ev, seq, ts) {
@@ -1584,6 +1584,27 @@ mod tests {
         let before = fs::read(dir.path().join("s-seed.jsonl")).unwrap();
         assert!(seed_journal(dir.path(), "s-seed", &seeded).is_err());
         assert_eq!(fs::read(dir.path().join("s-seed.jsonl")).unwrap(), before);
+    }
+
+    /// A seeded history (an imported transcript, a fork's copy) replays
+    /// beside rows the live pump normalized, so it is normalized the same way.
+    #[cfg(windows)]
+    #[test]
+    fn a_seeded_journal_carries_wire_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |location: &str| AgentEvent::ToolCall {
+            id: "t1".into(),
+            kind: crate::model::ToolKind::Edit,
+            title: "Edit".into(),
+            locations: vec![location.into()],
+            status: crate::model::ToolStatus::Completed,
+            cross_turn: false,
+            command: None,
+        };
+        seed_journal(dir.path(), "s-wire", &[call(r"C:\work\x.rs")]).unwrap();
+        let journal = Journal::open(dir.path(), "s-wire").unwrap();
+        let all = blocking_replay(&journal, 0);
+        assert_eq!(all[0].ev, call("C:/work/x.rs"));
     }
 
     #[test]

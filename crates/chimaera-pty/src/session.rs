@@ -325,6 +325,12 @@ impl Session {
             if let Err(e) = tree.end_with_owner() {
                 tracing::warn!(session = %id, error = %e, "the session's processes may outlive it");
             }
+            // An explicit breakaway (`chimaera serve --daemonize` typed
+            // here) may leave, as `setsid` would on Unix; everything else
+            // still ends with the session.
+            if let Err(e) = tree.allow_breakaway() {
+                tracing::warn!(session = %id, error = %e, "a daemon started in the session will die with it");
+            }
             Some(tree)
         });
 

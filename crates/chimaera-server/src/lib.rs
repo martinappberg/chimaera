@@ -58,6 +58,8 @@ mod update;
 mod upload;
 mod view_state;
 mod voice;
+#[cfg(windows)]
+mod win_start;
 mod workspaces;
 mod ws;
 

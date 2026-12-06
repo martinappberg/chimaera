@@ -214,8 +214,27 @@ pub(crate) fn docs_url(kind: AgentKind) -> &'static str {
 /// blind: the npm-era TypeScript codex (0.1.x) predates `codex login` and
 /// only knows `OPENAI_API_KEY` auth — found in the field when a spawn died
 /// in ~400ms with "Missing OpenAI API key" on a host with no key anywhere.
+/// On Windows also an agy known to predate `agy acp`: Windows has no
+/// standalone chat server to set up, so an update is what brings chat.
 pub(crate) fn is_outdated(kind: AgentKind, version: Option<&str>) -> bool {
-    kind == AgentKind::Codex && version.is_some_and(|v| v.starts_with("0.1."))
+    match kind {
+        AgentKind::Codex => version.is_some_and(|v| v.starts_with("0.1.")),
+        AgentKind::Antigravity => {
+            cfg!(windows) && version.is_some() && !agy_cli_serves_chat(version)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a catalog row offers to set chat up: chat needs something an
+/// install can add. Windows has nothing to add for Antigravity (no
+/// standalone server exists for it, and an old agy is [`is_outdated`]), so
+/// its row never offers a "set up chat" that would only reinstall agy.
+fn chat_setup_offered(kind: AgentKind, installed: bool, chat_ready: bool) -> bool {
+    kind.chat_capable()
+        && installed
+        && !chat_ready
+        && !(cfg!(windows) && kind == AgentKind::Antigravity)
 }
 
 /// One cached detection result: where the binary lives (or why it could not
@@ -446,7 +465,7 @@ where
                         // paid only on an actual mtime change.
                         let mut fresh = hit;
                         if let Ok(bin) = &fresh.path {
-                            fresh.version = probe_version(bin).await;
+                            fresh.version = version_of(state, kind, bin, fresh.managed).await;
                         }
                         fresh.mtime = Some(mtime);
                         crate::lock(&state.agent_bins).insert(kind, fresh.clone());
@@ -475,20 +494,30 @@ where
         Err(Unresolved { reason, unchecked }) => (Err(reason), unchecked),
     };
     crate::lock(&state.shell_probes.looked).insert(kind, Instant::now());
-    let version = match &path {
-        Ok(bin) => probe_version(bin).await,
-        Err(_) => None,
-    };
     let managed = path
         .as_ref()
         .is_ok_and(|p| crate::runtimes::owns_binary(state, p));
+    let mtime = path.as_ref().ok().and_then(|p| exec_mtime(p));
+    // A refresh that found the same unchanged executable keeps the version
+    // it already read: a catalog refresh comes every minute while the
+    // launcher or Settings shows, and each `--version` was a whole start of
+    // the agent (agy: 280 MB, seconds of CPU-starved start on a busy machine,
+    // and a timed-out probe turned a known version into "unknown").
+    let known = validating_hit
+        .as_ref()
+        .filter(|hit| hit.mtime.is_some() && hit.mtime == mtime && hit.path == path)
+        .and_then(|hit| hit.version.clone());
+    let version = match (&path, known) {
+        (Ok(_), Some(known)) => Some(known),
+        (Ok(bin), None) => version_of(state, kind, bin, managed).await,
+        (Err(_), _) => None,
+    };
     // The explicit path was set AND it's what resolved (resolve_bin returns it
     // verbatim only when runnable; a typo falls through to normal resolution).
     let used_explicit = explicit.as_deref().is_some_and(|e| {
         path.as_ref()
             .is_ok_and(|p| p.as_os_str() == std::ffi::OsStr::new(e))
     });
-    let mtime = path.as_ref().ok().and_then(|p| exec_mtime(p));
     let detection = AgentDetection {
         path,
         version,
@@ -512,7 +541,16 @@ where
             crate::lock(&state.agent_misses).remove(&kind);
         }
         Err(reason) => {
-            tracing::warn!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            // A refresh re-resolves every minute; an agent that is simply not
+            // installed would warn each time. Warn when the answer changes.
+            let repeated = crate::lock(&state.agent_misses)
+                .get(&kind)
+                .is_some_and(|(miss, _)| miss.reason == *reason);
+            if repeated {
+                tracing::debug!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            } else {
+                tracing::warn!(agent = kind.as_str(), %reason, "agent executable resolution failed");
+            }
             if let Some(mut hit) = validating_hit {
                 // The executable is still there: the probe, not the install,
                 // failed this time. An update replaced it in place, though,
@@ -522,7 +560,7 @@ where
                     let changed =
                         |now: &std::time::SystemTime| hit.mtime.is_some_and(|was| was != *now);
                     if let Some(now) = exec_mtime(bin).filter(changed) {
-                        hit.version = probe_version(bin).await;
+                        hit.version = version_of(state, kind, bin, hit.managed).await;
                         hit.mtime = Some(now);
                         crate::lock(&state.agent_bins).insert(kind, hit.clone());
                     }
@@ -1208,7 +1246,26 @@ async fn resolve_with_search(
 }
 
 fn resolved_binary(kind: AgentKind, source: &str, path: PathBuf) -> PathBuf {
-    tracing::info!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    // Logged at info when the answer changes: a catalog refresh resolves
+    // every agent again each minute while the launcher or Settings shows.
+    static LAST: std::sync::Mutex<Vec<(AgentKind, String, PathBuf)>> =
+        std::sync::Mutex::new(Vec::new());
+    let changed = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let same = last
+            .iter()
+            .any(|(k, s, p)| *k == kind && s == source && *p == path);
+        if !same {
+            last.retain(|(k, _, _)| *k != kind);
+            last.push((kind, source.to_string(), path.clone()));
+        }
+        !same
+    };
+    if changed {
+        tracing::info!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    } else {
+        tracing::debug!(agent = kind.as_str(), source, path = %path.display(), "resolved agent executable");
+    }
     path
 }
 
@@ -1261,10 +1318,59 @@ fn agy_is_ide_shim(path: &Path) -> bool {
 /// 2s is "no version" rather than a stalled launcher.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The version a detection records: `<bin> --version`, else, for a managed
+/// install, the version its package folder was installed as
+/// (`activation::package_version`). The probe is the truth when it answers;
+/// the folder is what the install's own manifest named, so a managed agent
+/// whose start outlasted the probe's budget is still "agy 1.5.25", not
+/// "Version unknown" (which also cost an Antigravity chat its `agy acp`).
+async fn version_of(
+    state: &AppState,
+    kind: AgentKind,
+    bin: &Path,
+    managed: bool,
+) -> Option<String> {
+    if let Some(version) = probe_version(bin).await {
+        return Some(version);
+    }
+    if !managed {
+        return None;
+    }
+    let managed_bin = crate::runtimes::managed_bin_for(state, kind.as_str());
+    let bin = bin.to_path_buf();
+    let fallback = tokio::task::spawn_blocking(move || {
+        // Only the package the pointer names now: a Windows hit can still be
+        // an older package's executable a session runs from.
+        let current = managed_fallback(kind.as_str(), &managed_bin).as_deref() == Some(&*bin);
+        current
+            .then(|| crate::runtimes::activation::package_version(&managed_bin, kind.as_str()))
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(version) = &fallback {
+        tracing::info!(agent = kind.as_str(), %version, "`--version` gave no answer; using the managed package's version");
+    }
+    fallback
+}
+
+/// The environment of every `--version` run (here and the managed install's
+/// check): one Go scheduler thread. Only a Go program reads it, and agy is
+/// one. A 280 MB agy with the default (one per CPU) took 4 s to past 60 s,
+/// once 350 s, for `--version` on an 8-CPU Windows machine whose CPUs were
+/// saturated, against 0.5–8 s with `GOMAXPROCS=1` run alternately beside it;
+/// idle, both take half a second. Its threads sat ready to run but
+/// unscheduled while it used under a second of CPU: a runtime with eight
+/// threads to bring together waits for the slowest one to be scheduled.
+/// Never set on an agent session, whose tools would inherit it.
+pub(crate) const VERSION_PROBE_ENV: (&str, &str) = ("GOMAXPROCS", "1");
+
 /// First non-empty line of `<bin> --version`, or `None` on any failure.
 pub(crate) async fn probe_version(bin: &Path) -> Option<String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("--version")
+        .env(VERSION_PROBE_ENV.0, VERSION_PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     // A console child of a windowless daemon would flash a console window.
@@ -1415,7 +1521,7 @@ pub(crate) async fn list_agents(
             row.insert("fork_capable".into(), json!(chat_ready));
             row.insert(
                 "chat_setup_required".into(),
-                json!(kind.chat_capable() && detection.path.is_ok() && !chat_ready),
+                json!(chat_setup_offered(kind, detection.path.is_ok(), chat_ready)),
             );
             // Antigravity's answer depends on which server chat runs; the
             // others' is the agent's own, chat set up or not.
@@ -2298,8 +2404,9 @@ fn first_prompt_text(value: &serde_json::Value) -> Option<String> {
 /// Antigravity: an explicit `agents.agy.chatPath` wins (a standalone `.par`
 /// or an agy CLI). Otherwise the terminal agy's own `agy acp` serves chat once
 /// its probed `version` (the cached detection, no new spawn) reaches
-/// `AGY_CLI_CHAT_MIN`; before that, `agy acp` ended a turn under a running
-/// subagent, so the standalone `agy-acp-server` the installer fetched does.
+/// `AGY_CLI_CHAT_MIN`, or on Windows is unknown ([`agy_cli_serves_chat`]);
+/// before that, `agy acp` ended a turn under a running subagent, so the
+/// standalone `agy-acp-server` the installer fetched does (macOS, Linux).
 pub(crate) async fn chat_executable(
     state: &AppState,
     kind: AgentKind,
@@ -2324,6 +2431,10 @@ pub(crate) async fn chat_executable(
         .filter(|p| is_executable(p))
     {
         return canonical(path).await;
+    }
+    if cfg!(windows) {
+        let (major, minor, patch) = chimaera_agent::acp::AGY_CLI_CHAT_MIN;
+        anyhow::bail!("Antigravity chat needs agy {major}.{minor}.{patch} or newer, which serves chat itself (`agy acp`). Update Antigravity in Settings → Agents.")
     }
     anyhow::bail!("Antigravity chat isn't set up yet. Choose ‘set up chat’ beside Antigravity in the new-agent menu.")
 }
@@ -2356,13 +2467,26 @@ async fn agy_chat_choice(
         );
         return Ok(Some(canonical(path).await?));
     }
-    if version.is_some_and(|v| {
-        chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
-    }) && is_executable(terminal)
-    {
+    if agy_cli_serves_chat(version) && is_executable(terminal) {
         return Ok(Some(canonical(terminal.to_path_buf()).await?));
     }
     Ok(None)
+}
+
+/// Whether the terminal agy runs chat itself (`agy acp`), judged from its
+/// `--version` line: from `AGY_CLI_CHAT_MIN`. On Windows also when the
+/// version is unknown (a probe that outlasted its budget): Google publishes
+/// the standalone server for macOS and Linux only, so Windows has no other
+/// chat to fall back to, and the managed install fetches the current
+/// release. An agy too old for `acp` then says so itself when the chat
+/// starts. A Windows agy known to be older is outdated ([`is_outdated`]).
+fn agy_cli_serves_chat(version: Option<&str>) -> bool {
+    match version {
+        Some(v) => {
+            chimaera_agent::acp::agy_version_at_least(v, chimaera_agent::acp::AGY_CLI_CHAT_MIN)
+        }
+        None => cfg!(windows),
+    }
 }
 
 /// Whether a chat of `kind` started now would share the terminal's
@@ -3702,5 +3826,71 @@ mod tests {
             "a\nb".into(),
         ];
         assert_eq!(wrap_login_shell("powershell.exe", argv.clone()), argv);
+    }
+
+    /// A managed agent whose `--version` gave no answer still says the
+    /// version it was installed as; one of the user's own says nothing.
+    #[tokio::test]
+    async fn a_managed_agent_without_a_version_answer_reports_its_package_version() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-package-version-{}",
+            &chimaera_core::generate_token()[..8]
+        ));
+        let mut state = AppState::new(
+            "test-token".into(),
+            "testhost".into(),
+            4242,
+            0,
+            dir.join("data"),
+            dir.join("config"),
+        );
+        state.managed_root = dir.join("agents");
+        state.legacy_managed_root = None;
+        let package = "1.5.25-1796520167-152c4b";
+        // A program whose `--version` fails, as one that ran out of time.
+        let (entry, body) = if cfg!(windows) {
+            ("bin/agy.cmd", "@exit /b 3\r\n")
+        } else {
+            ("bin/agy", "#!/bin/sh\nexit 3\n")
+        };
+        let exe = state.managed_root.join("agy").join(package).join(entry);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        crate::runtimes::activation::point(
+            &state.managed_root,
+            "agy",
+            &format!("../agy/{package}/{entry}"),
+        )
+        .unwrap();
+        let managed_bin = crate::runtimes::managed_bin_dir(&state.managed_root);
+        let bin = managed_fallback("agy", &managed_bin).expect("the pointer resolves");
+        let kind = AgentKind::Antigravity;
+        assert_eq!(
+            version_of(&state, kind, &bin, true).await.as_deref(),
+            Some("1.5.25")
+        );
+        assert_eq!(version_of(&state, kind, &bin, false).await, None);
+    }
+
+    #[test]
+    fn antigravity_chat_and_its_setup_follow_the_platform() {
+        let kind = AgentKind::Antigravity;
+        assert!(agy_cli_serves_chat(Some("1.5.25")));
+        assert!(!agy_cli_serves_chat(Some("1.5.12")));
+        // Unknown: Windows has no standalone server to fall back to.
+        assert_eq!(agy_cli_serves_chat(None), cfg!(windows));
+        // A known-old agy needs an update on Windows, a companion elsewhere.
+        assert_eq!(is_outdated(kind, Some("1.5.12")), cfg!(windows));
+        assert!(!is_outdated(kind, Some("1.5.25")));
+        assert!(!is_outdated(kind, None));
+        assert_eq!(chat_setup_offered(kind, true, false), !cfg!(windows));
+        assert!(!chat_setup_offered(kind, true, true));
+        assert!(!chat_setup_offered(kind, false, false));
+        assert!(!chat_setup_offered(AgentKind::Claude, true, true));
     }
 }

@@ -625,6 +625,14 @@ impl Chromium {
 /// running browser holds; returns how many went. A live Chrome or Edge on
 /// Windows keeps the profile's `lockfile` open without delete sharing, so a
 /// profile whose lockfile can't be removed is in use and stays whole.
+///
+/// The lockfile is the only liveness test, and a headless browser may not
+/// take one (nor every browser a plugin provides). What makes that safe is
+/// that the folder is the runtime dir of one state home, which one daemon
+/// runs from at a time: it is swept at that daemon's start, before its own
+/// browser exists, so no other live browser should be there. Two daemons on
+/// one state home (or one `CHIMAERA_RUNTIME_DIR`) would break that, and the
+/// second one's start could take the first one's profile out from under it.
 fn sweep_stale_profiles(root: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;

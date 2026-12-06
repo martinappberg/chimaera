@@ -156,7 +156,18 @@ impl JsonlChild {
         let tree = child
             .id()
             .and_then(|pid| match chimaera_core::proc::ProcessTree::adopt(pid) {
-                Ok(tree) => Some(tree),
+                Ok(tree) => {
+                    // Kill-on-close, so a daemon killed outright takes the
+                    // agent and its children with it: a restarted daemon
+                    // resumes the conversation with a fresh agent and must
+                    // not find the old one still working on it. A planned
+                    // restart ends every agent before it exits anyway
+                    // (`stop_all_for_exit`); nothing here outlives one.
+                    if let Err(err) = tree.end_with_owner() {
+                        tracing::warn!(%err, bin, "the agent may outlive a crashed daemon");
+                    }
+                    Some(tree)
+                }
                 Err(err) => {
                     tracing::warn!(%err, bin, "agent process tree not adopted");
                     None
@@ -193,6 +204,7 @@ impl JsonlChild {
             sink: JsonlSink { stdin },
             stream: JsonlStream {
                 lines: CappedLines::new(stdout, MAX_STDOUT_LINE_BYTES),
+                frames: 0,
             },
             guard: ChildGuard {
                 child,
@@ -261,9 +273,16 @@ impl JsonlSink {
 /// [`ChildGuard`] half, so the split read loop carries only stdout framing.
 pub struct JsonlStream {
     lines: CappedLines<ChildStdout>,
+    frames: u64,
 }
 
 impl JsonlStream {
+    /// How many JSON frames the agent has written so far: whether a startup
+    /// that ran out of time had heard from the agent at all.
+    pub fn frames_read(&self) -> u64 {
+        self.frames
+    }
+
     /// Next JSON frame, no deadline — an idle agent is silent for as long as
     /// the user thinks. `Ok(None)` = EOF.
     pub async fn next(&mut self) -> Result<Option<Value>> {
@@ -276,7 +295,10 @@ impl JsonlStream {
                 continue;
             }
             match serde_json::from_str::<Value>(&line) {
-                Ok(value) => return Ok(Some(value)),
+                Ok(value) => {
+                    self.frames += 1;
+                    return Ok(Some(value));
+                }
                 Err(err) => {
                     tracing::warn!(%err, line = %truncate(&line, 200), "skipping non-JSON agent output line");
                 }

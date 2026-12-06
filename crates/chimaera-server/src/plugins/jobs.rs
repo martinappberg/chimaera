@@ -1214,8 +1214,12 @@ async fn run_process(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // Suspended until it is in its job with the limits on, so nothing it
+    // starts runs outside them (`win_start`).
     #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    cmd.creation_flags(
+        chimaera_core::proc::TREE_CREATION_FLAGS | crate::win_start::CREATE_SUSPENDED,
+    );
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1242,17 +1246,23 @@ async fn run_process(
             .is_ok()
         });
         // A job the host can neither stop as a whole nor bound never runs.
-        if !limited {
+        let started = limited
+            && child
+                .id()
+                .is_some_and(|pid| crate::win_start::resume(pid).is_ok());
+        if !started {
             let _ = child.start_kill();
             let _ = child.wait().await;
+            let why = if limited {
+                "could not be started"
+            } else {
+                "could not be given its limits"
+            };
             return Outcome {
                 exit: None,
                 timed_out: false,
                 cancelled: false,
-                error: Some(format!(
-                    "{} could not be given its limits",
-                    launch.program.display()
-                )),
+                error: Some(format!("{} {why}", launch.program.display())),
             };
         }
     }
@@ -1711,7 +1721,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_cancelled_windows_job_ends_its_whole_tree() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-jobs-tree-{}-{}",
             std::process::id(),
             &chimaera_core::generate_token()[..8]
