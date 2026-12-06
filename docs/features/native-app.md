@@ -481,8 +481,9 @@ app-build` (never the root `cargo`).
   tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
   then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude
   Code's once-a-session "a hook ran in PowerShell" warning only appears for a hook of yours, and
-  Settings → Agents says under Claude Code that commands run in PowerShell, with a link to Git
-  for Windows. Details: [agents](agents.md#agent-detection--catalog).
+  Settings → Agents says under Claude Code that commands run in PowerShell, with
+  `winget install --id Git.Git -e` and a link to Git for Windows; the Git panel gives the same
+  advice when it finds no git ([git](git.md#git-binary--repo-remediation)). Details: [agents](agents.md#agent-detection--catalog).
 - **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup that Chimaera does not
   run yet, so a Codex chat's commands run unsandboxed, each one approved first (by Auto review's
   reviewer, checked live). Details: [chat mode](chat-mode.md).

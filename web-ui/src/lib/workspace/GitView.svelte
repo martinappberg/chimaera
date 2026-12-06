@@ -13,6 +13,7 @@
     aheadBehindWords,
     gitEnv,
     gitExpandedRepos,
+    gitInstallAdvice,
     gitFocus,
     gitRevealRepo,
     repoForPath,
@@ -33,6 +34,7 @@
   import Chevron from "../shared/Chevron.svelte";
   import GitRepoSection from "./GitRepoSection.svelte";
   import { basename, isUnder } from "../shared/paths";
+  import { openInSystemBrowser } from "../shared/urlOpen";
 
   interface Props {
     wsId: string | null;
@@ -93,8 +95,9 @@
   }
   /** What a blank path falls back to, on the daemon's host. */
   const blankResolves = $derived(
-    env?.windows ? "find git on PATH or in Git for Windows' install folder" : "resolve from your login shell",
+    env?.windows ? "find git on PATH or in Git for Windows' install folder" : "look for git in your login shell",
   );
+  const install = $derived(gitInstallAdvice(env));
 
   async function saveGitPath(): Promise<void> {
     if (savingGit) return;
@@ -302,15 +305,38 @@
           <span class="gitenv-src">({sourceLabel(env?.source)})</span>
         </p>
         <p class="gitenv-hint">
-          {#if env?.windows}
-            Install Git for Windows (<span class="mono">winget&nbsp;install&nbsp;Git.Git</span>, or
-            the installer from git-scm.com), then press <b>use this git</b> with the box blank.
-            A git somewhere else: paste the path to its <span class="mono">git.exe</span>.
+          {#if install.host === "windows"}
+            Install Git for Windows from a terminal:
+          {:else if install.host === "macos"}
+            {#if install.cltMissing}
+              This Mac's <span class="mono">/usr/bin/git</span> is only a stand-in until Apple's
+              Command Line Tools are installed.
+            {/if}
+            Install the Command Line Tools, which include git:
+          {:else if install.host === "linux"}
+            {#if install.modules}
+              On a cluster, load a newer git first — e.g. <span class="mono">module load git</span>
+              — and paste its path below (<span class="mono">command&nbsp;-v&nbsp;git</span> finds it).
+              On a machine of your own, install
+            {:else}
+              Install
+            {/if}
+            git with {install.command ? "your package manager:" : "your distribution's package manager."}
           {:else}
             On a cluster, load a newer git — e.g. <span class="mono">module load git</span> — then
             paste its path below (run <span class="mono">command&nbsp;-v&nbsp;git</span> to find it).
           {/if}
-          Leave blank to {blankResolves}.
+        </p>
+        {#if install.command}
+          <p class="gitenv-where"><span class="mono cmd">{install.command}</span></p>
+        {/if}
+        <p class="gitenv-hint">
+          {#if install.url}
+            {@const url = install.url}
+            <button class="gitenv-link" onclick={() => openInSystemBrowser(url)}>Other ways to get git ↗</button>
+          {/if}
+          Then press <b>use this git</b> with the box blank to {blankResolves}. A git somewhere
+          else: paste its path{#if install.host === "windows"} (its <span class="mono">git.exe</span>){/if}.
         </p>
         <div class="gitenv-form">
           <input
@@ -351,8 +377,10 @@
         {:else}
           <p class="gitenv-hint">
             Often a permissions or filesystem issue in the checkout. If a
-            different git would help ({#if env?.windows}e.g. a newer Git for Windows{:else}e.g. a
-            newer one via <span class="mono">module load git</span>{/if}), point chimaera at it —
+            different git would help ({#if install.host === "windows"}e.g. a newer Git for
+            Windows{:else if install.modules}e.g. a newer one via
+            <span class="mono">module load git</span>{:else}e.g. a newer one from your package
+            manager{/if}), point chimaera at it —
             leave blank to {blankResolves}.
           </p>
           <div class="gitenv-form">
@@ -636,6 +664,20 @@
     max-width: 100%;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+  .gitenv .mono.cmd {
+    user-select: all;
+  }
+  .gitenv-link {
+    border: 0;
+    padding: 0;
+    background: none;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .gitenv-link:hover {
+    text-decoration: underline;
   }
   .gitenv .mono.err {
     color: var(--warn);

@@ -183,7 +183,7 @@
             <div class="head"><h3>{a.name}</h3>{#if a.version}<span class="version" title={a.version}>{versionNumber(a.version)}</span>{/if}</div>
             <p class="state">{!a.installed ? (a.unchecked !== null ? "Couldn't check" : "Not installed") : a.outdated ? "Needs an update" : a.chatSetupRequired ? "Installed · Chat companion missing" : needsSignIn(a) ? "Installed · Not signed in" : a.chatCapable ? "Installed · Supports chat and terminal" : "Installed · Terminal only"}</p>
             {#if a.installed}<p class="detail" title={a.latestError ?? undefined}>{a.managed ? "Managed by Chimaera" : "Your installation"}{#if status.text} · {status.text}{/if}</p>
-            {#if a.prerequisite}{@const need = a.prerequisite}<p class="detail prerequisite">{need.text} <button class="link" onclick={() => openInSystemBrowser(need.url)}>{need.label} ↗</button></p>{/if}
+            {#if a.prerequisite}{@const need = a.prerequisite}<p class="detail prerequisite">{need.text}{#if need.command} Install it with <code class="cmd">{need.command}</code>, or{/if} <button class="link" onclick={() => openInSystemBrowser(need.url)}>{need.label} ↗</button></p>{/if}
             {:else if a.unchecked !== null}<p class="detail">{a.unchecked}</p>
               {#if stillUnchecked[a.id] && !$agentRechecks.has(a.id)}<p class="detail" role="status">Still couldn't check.</p>{/if}{/if}
           </div>
@@ -299,6 +299,7 @@
   .notice { margin-top:8px; }
   button { font:inherit; font-size:var(--text-xs); cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
+  .cmd { font-family:var(--mono); user-select:all; color:var(--fg); }
   .link { border:0; padding:3px 0; background:none; color:var(--accent); }
   .link:hover:not(:disabled) { text-decoration:underline; }
   .btn { border:1px solid var(--edge); border-radius:6px; padding:6px 12px; background:var(--term-bg); color:var(--fg); }

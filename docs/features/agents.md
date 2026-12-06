@@ -545,8 +545,9 @@ which the free plans still have. Once available, the host's account-specific cat
     (`runtimes::ClaudeGates::hook_shell` → `agents::write_settings`) and the warning is left for
     hooks of the user's that really are written for bash. It reaches a chat as a notice.
   - Settings → Agents shows, under Claude Code, that commands run in PowerShell and that hooks,
-    skills and scripts written for bash may fail, with a **Get Git for Windows** link
-    (`GET /api/v1/agents` row field `prerequisite: {text, url, label}`).
+    skills and scripts written for bash may fail, with the command to install it
+    (`winget install --id Git.Git -e`) and a **Get Git for Windows** link (`GET /api/v1/agents`
+    row field `prerequisite: {text, command, url, label}`; `command` is optional and only shown).
 
   A Claude Code that finds neither Git Bash nor PowerShell stops with its own message naming Git
   for Windows, PowerShell 7 and `CLAUDE_CODE_GIT_BASH_PATH` (Windows PowerShell ships with
