@@ -2372,3 +2372,27 @@ The managed install on Windows had been written from the vendor's `install.ps1` 
 - Live, isolated debug daemon: Settings → Agents → Cursor CLI → Install ended "Installed" in about 25 s (`versions\2026.12.04-3564be9\` with the launchers above it, pointer `../cursor/<package>/cursor-agent.cmd`, version read). Sign-in from the card (`NO_OPEN_BROWSER=1 cursor-agent login`, the owner finished it in a browser) turned `signed_in` true.
 - A chat read `notes.txt`, ran `node --version` after an Allow once, and edited `greet.py` to `"! 100% & done"`, byte-exact on disk. Extensions → Connections listed a workspace `.cursor/mcp.json` server as `needs_approval`. The terminal view showed Cursor's trust prompt and TUI and took typed input.
 - `acp_live` `cursor_stream_replay_and_resume` with `CHIMAERA_TEST_CURSOR` naming the managed `cursor-agent.cmd`: passed (31 s).
+
+## Pass 75 — 2026-12-06: Cursor's own updater against a managed copy (cursor 2026.12.04-3564be9)
+
+Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had never been checked against it (left open by Pass 74).
+
+### Observed
+
+- Read from the bundle (`src/commands/update.ts`, `update-core.ts`, `install-core-win32.ts`, `install-core-posix.ts`): every update installs into the vendor's own root, never the running copy. On Windows that root is `%LOCALAPPDATA%\cursor-agent\versions\<release>` with launchers copied up, and the update adds the root to `HKCU\Environment` `Path` through `reg.exe`. Elsewhere it is `~/.local/share/cursor-agent` plus `~/.local/bin/{agent,cursor-agent}`. The PATH step also runs when the check finds nothing newer.
+- Run against the managed copy (its `node.exe index.js update`, `LOCALAPPDATA` pointed at a scratch folder): "Already up to date", exit 0. The user `Path` gained `<scratch>\cursor-agent`, a folder that does not exist (restored by hand). In the package, only stale `versions\<release>\.running\<pid>` in-use markers were removed; no code file changed.
+- An interactive or print run starts that same update in the background 2 s in, unless the hidden root option `--disable-auto-update` is given. `acp` loads none of it. The box's user `Path` already ended in `%LOCALAPPDATA%\cursor-agent` with no such folder, consistent with Pass 74's terminal-view runs.
+- `AGENT_CLI_UPDATE_CHECK_URL` replaces the update-check URL and is refused, before any request, unless its host is `cursor.com` or `downloads.cursor.com`. With `https://chimaera-updates-this-cursor/`, `update` printed "Error: Update failed: Refusing the update check URL: its host has to be cursor.com or downloads.cursor.com, not chimaera-updates-this-cursor." and exited 1, and the user `Path` and the scratch root were unchanged.
+- An interactive `update` or `/update` first tries the Grok Build host switch when the account's gate is open (`updateMaySwitchToGrok`); the variable does not reach that step. Not exercised.
+
+### Adopted
+
+- `runtimes::CURSOR_NO_SELF_UPDATE` on every managed-Cursor spawn (`managed_agent_env`) and in the Unix shim's managed fallback.
+- `runtimes::CURSOR_NO_AUTO_UPDATE` (`--disable-auto-update`) on a managed Cursor's terminal view, both from a fresh terminal and from the chat→terminal switch.
+- A user's own Cursor keeps its updater.
+
+### Gate
+
+- Live, isolated debug daemon, managed Cursor 2026.12.04-3564be9, signed in. The `%LOCALAPPDATA%\cursor-agent` entry was taken out of the user `Path` for the run and restored afterwards. "Open Cursor CLI in the terminal" started `node.exe …\versions\2026.12.04-3564be9\index.js --disable-auto-update`. Its environment block (read from the process) held `AGENT_CLI_UPDATE_CHECK_URL=https://chimaera-updates-this-cursor/` and `CURSOR_INVOKED_AS=cursor-agent.cmd`. Past the MCP prompt the TUI ran a turn and stayed up over a minute. The user `Path` did not change, and `%LOCALAPPDATA%\cursor-agent` was never created.
+- The ACP chat process of the same daemon carries no such variable (it loads no update code).
+- Not run: `/update` inside the TUI, since this account's TUI shows the Grok Build tip and the switch it may start is not Chimaera's to try. The same refusal was shown by `update` on the CLI directly (Observed).

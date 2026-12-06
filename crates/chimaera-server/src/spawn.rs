@@ -321,6 +321,7 @@ pub(crate) async fn spawn_session(
                 argv.push("--mcp-config".to_string());
                 argv.push(mcp.to_string_lossy().into_owned());
             }
+            crate::runtimes::push_managed_tui_args(&mut argv, agent_kind, detection.managed);
             if agent_kind == AgentKind::Codex {
                 let at = crate::lock(&state.settings).auto_compact_at();
                 crate::launcher::push_codex_compact_at(&mut argv, at);

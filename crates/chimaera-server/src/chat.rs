@@ -1001,6 +1001,11 @@ async fn switch_to_pty(
         codex_theme,
         fork_context_file.as_deref(),
     );
+    crate::runtimes::push_managed_tui_args(
+        &mut argv,
+        recipe.kind,
+        crate::runtimes::owns_binary(state, &recipe.bin),
+    );
     if recipe.kind == AgentKind::Codex {
         let at = crate::lock(&state.settings).auto_compact_at();
         crate::launcher::push_codex_compact_at(&mut argv, at);

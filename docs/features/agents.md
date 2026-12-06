@@ -505,6 +505,22 @@ which the free plans still have. Once available, the host's account-specific cat
   about 2 s faster, and Ctrl+C reaches no batch file. A user's own install under
   `%LOCALAPPDATA%\cursor-agent` is run the same way (its newest `versions\` release; a staged
   `.new` update is promoted only by the user's own next `cursor-agent` run).
+- **Its own updater stays off for the managed copy.** Cursor's updater never updates the copy it
+  runs from. Instead it installs the vendor's layout (`%LOCALAPPDATA%\cursor-agent` plus a user
+  PATH entry on Windows; `~/.local/share/cursor-agent` and `~/.local/bin/{agent,cursor-agent}`
+  elsewhere). It adds that PATH entry even when nothing is newer. Detection ranks such a copy
+  above the managed one, so a single update would quietly hand the agent to an unpinned install.
+  So, for a managed Cursor only:
+  - its terminal view starts with Cursor's own `--disable-auto-update` (the TUI otherwise checks
+    2 s after every start);
+  - every spawn, and the Unix shim, sets `AGENT_CLI_UPDATE_CHECK_URL` to a non-Cursor host.
+    The CLI refuses that before any network call or write, so `cursor-agent update` and the TUI's
+    `/update` end with "…not chimaera-updates-this-cursor." and change nothing (the Unix shim
+    also refuses `cursor-agent update` outright).
+
+  Chimaera's own Update replaces the package (`runtimes::CURSOR_NO_SELF_UPDATE`). A user's own
+  install keeps its updater. Not covered: when Cursor's Grok Build switch is open to an account,
+  the TUI's `/update` offers that switch before its update check.
 - **Extensions.** Cursor is a core agent of Extensions → Connections (`cursor-agent mcp list`,
   with **Sign in in a terminal** for a server that needs a login) and of the Plugins group (a
   notice: its CLI lists no plugins or skills) — [plugins.md](plugins.md#antigravity-grok-build-and-cursor-cli).
