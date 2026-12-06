@@ -18,6 +18,15 @@ use super::parse::{
 };
 use super::resolve::{resolve_git_binary, GitBinary};
 
+/// How long a git that can't drive the service (missing, or older than
+/// `MIN_GIT`) is trusted before it is looked for again: long enough that the
+/// panel's status polls don't run a login shell each, short enough that Git for
+/// Windows installed while the daemon runs shows up on the next re-check.
+const MISSING_GIT_RETRY: Duration = Duration::from_secs(30);
+
+/// The cached resolution: the `git.path` it answered, the binary, and when.
+type ResolvedGit = (Option<String>, Arc<GitBinary>, Instant);
+
 /// Kill any git child that outlives this. A hung status on a wedged network
 /// filesystem must never pin a daemon task.
 const GIT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -90,8 +99,10 @@ pub(crate) struct GitService {
     /// The resolved git binary, cached keyed by the `git.path` setting so an
     /// edit re-resolves. Resolution runs a login shell (to pick up a
     /// module-loaded git in the user's dotfiles), so it must not happen per
-    /// invocation — every git call reads the cached path.
-    resolved_git: Mutex<Option<(Option<String>, Arc<GitBinary>)>>,
+    /// invocation — every git call reads the cached path. A git that can't
+    /// drive the service is looked for again after [`MISSING_GIT_RETRY`], so
+    /// one installed (or module-loaded) later is found without a restart.
+    resolved_git: Mutex<Option<ResolvedGit>>,
     /// Bounds concurrent `git` processes across the whole daemon.
     pub(super) procs: Arc<Semaphore>,
     /// Per-repository single-flight + short reuse for status runs, keyed by
@@ -315,18 +326,19 @@ impl GitService {
     /// Resolve the git binary to use, honoring an explicit `git.path` setting
     /// (`configured`) and otherwise the user's login-shell git, then the daemon
     /// PATH. Cached and keyed by `configured`, so changing the setting (or
-    /// clearing it) re-resolves on the next call and nothing else does.
+    /// clearing it) re-resolves on the next call; a git that can't drive the
+    /// service also re-resolves once it is [`MISSING_GIT_RETRY`] old.
     pub(super) async fn resolve_git(&self, configured: Option<String>) -> Arc<GitBinary> {
         {
             let cache = crate::lock(&self.resolved_git);
-            if let Some((key, bin)) = cache.as_ref() {
-                if *key == configured {
+            if let Some((key, bin, at)) = cache.as_ref() {
+                if *key == configured && (bin.adequate || at.elapsed() < MISSING_GIT_RETRY) {
                     return bin.clone();
                 }
             }
         }
         let bin = Arc::new(resolve_git_binary(configured.clone()).await);
-        *crate::lock(&self.resolved_git) = Some((configured, bin.clone()));
+        *crate::lock(&self.resolved_git) = Some((configured, bin.clone(), Instant::now()));
         bin
     }
 
