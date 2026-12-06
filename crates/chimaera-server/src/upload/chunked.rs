@@ -58,9 +58,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::{
-    dir_usage, human_bytes, mention_safe_name, publish_in_dir, publish_in_session,
-    resolve_upload_dir, sanitize_name, session_known, session_refusal, settle, too_large,
-    write_refusal, MAX_SESSION_UPLOAD_BYTES, MAX_SESSION_UPLOAD_FILES,
+    dir_usage, folder_name_error, human_bytes, mention_safe_name, publish_in_dir,
+    publish_in_session, resolve_upload_dir, sanitize_name, session_known, session_refusal, settle,
+    too_large, write_refusal, MAX_SESSION_UPLOAD_BYTES, MAX_SESSION_UPLOAD_FILES,
 };
 use crate::AppState;
 
@@ -313,6 +313,9 @@ async fn begin_upload(state: Arc<AppState>, req: Begin) -> Response {
             (Dest::Session(id), dir, mention_safe_name(&name))
         }
         (None, Some(raw)) => {
+            if let Some(why) = folder_name_error(&name) {
+                return refuse(StatusCode::BAD_REQUEST, why);
+            }
             if req.size > MAX_UPLOAD_BYTES {
                 return too_large(format!(
                     "{name} is {}; an upload can be at most {}",

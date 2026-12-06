@@ -254,7 +254,9 @@ selection references (see [terminals.md](terminals.md)).
   exhausted collision retries fail instead of falling back to a known name. Bearer-authed like every REST route; an unknown
   session id `404`s and never mints a directory. A drop caps at **8 files**; **folders** dropped
   from the OS are rejected with a toast (recursive upload is a follow-up). User-chosen Finder/tree
-  uploads are distinct: they land outside daemon-owned state, keep the user's name **verbatim**,
+  uploads are distinct: they land outside daemon-owned state, keep the user's name **verbatim**
+  (on a Windows host a name Windows can't hold is refused with the reason: `\ : * ? " < > |`, a
+  trailing dot or space, a device name like `aux.txt`; `upload::folder_name_error`),
   stay constant-memory and atomic, and accept up to **64 GB per file** (refused up front when the
   destination filesystem reports less free space than the file needs). Reading the dropped `Blob`
   piece by piece in the page is deliberately the common transport rather than `rsync`: it works
