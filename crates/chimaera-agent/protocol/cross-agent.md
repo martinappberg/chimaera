@@ -84,6 +84,7 @@ Recorded 2026-07-11 (Pass 11, claude 2.1.206 / codex 0.142.5; the `was_active` g
 ## Stop and teardown
 
 - The harness SIGTERMs the child before closing stdin on every stop chimaera initiates (`ChildGuard::terminate`: kill, dead receiver, protocol error), waits `KILL_GRACE` (3 s), then SIGKILLs. A child that closed its own output is left to exit with its own status. This covers closing a chat, view switches, rewinds and daemon exit (Pass 32).
+- Windows has no SIGTERM. Its stand-in is Ctrl+Break, sent into the agent's own hidden console, and only to an agent whose driver says it stops cleanly on one (`Driver::stops_on_ctrl_break`: Claude). Codex and the ACP agents exit on the stdin close in tens of milliseconds. After the grace, the Job Object ends whatever is left (Pass 77).
 - A graceful daemon stop runs that stop for every live chat driver (`chat::stop_all_for_exit`, after the ledger's final flush) instead of the runtime's drop-time SIGKILL (Pass 32).
 - Neither agent restarts its own background work on resume (Pass 32). See [Restart carryover](#restart-carryover).
 

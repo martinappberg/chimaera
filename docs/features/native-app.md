@@ -386,6 +386,21 @@ app-build` (never the root `cargo`).
   SIGTERM takes on Unix: ledger final flush plus a restart `Handoff`, so sessions come back on the
   next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
   (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
+- **Sign-out, restart, shutdown.** The daemon runs the same stop when the Windows session ends
+  (`chimaera-server` `session_end.rs`). It is detached and has no console, so a hidden top-level
+  window takes `WM_ENDSESSION`, starts the stop, and holds its answer until the ledger and handoff
+  are written (at most 20 s; Windows shows "Saving open chats and terminals" meanwhile). A daemon in
+  the foreground of a console takes the console's close, logoff and shutdown events the same way
+  (`chimaera_core::proc::on_console_end`), within the ~5 s Windows allows. The app's own window
+  gets `WM_ENDSESSION` through tao, which runs the normal quit teardown (`RunEvent::Exit`). The app's
+  daemon stops on its own window, so the next sign-in reopens the same chats. Checked by sending
+  the messages to a debug app and daemon, never by a real sign-out: the stop took 0.45–1 s with
+  Claude, Codex and agy chats open, and the restart restored all of them on the same port and
+  token, with Claude's restart pick-up message.
+  Elsewhere: a macOS logout reaches the app as `terminate:` (the unsaved-edits guard, then
+  `RunEvent::Exit`); on Linux it is SIGTERM, which the app (`quit_on_signal`, also on SIGHUP) turns
+  into the same quit and teardown instead of dying at once. Both send the daemon SIGTERM, its
+  graceful stop.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
   on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
   network-share paths (`//server/share/…`, a workspace on a share); a device or verbatim path

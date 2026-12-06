@@ -54,6 +54,8 @@ mod recents_archive;
 mod router;
 mod runtime_retention;
 mod runtimes;
+#[cfg(windows)]
+mod session_end;
 mod session_view;
 mod settings;
 mod shell_env;

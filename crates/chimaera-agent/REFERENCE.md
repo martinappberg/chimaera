@@ -156,6 +156,13 @@ Pass 32). What the process held is `Carryover`; the server snapshots it
 BEFORE the stop, because the teardown journals the bridge off and an empty
 background set.
 
+Windows has no SIGTERM. `terminate_pid` sends Ctrl+Break into the child's
+own hidden console instead, and `ChildGuard` sends it only when the driver's
+`stops_on_ctrl_break` says the agent handles it like SIGTERM (Claude). Codex
+dies on a break with `0xC000013A`, and it and the ACP agents already exit on
+the stdin close (PROTOCOL.md Pass 77). Without the break, Claude sat out the
+whole grace with a background shell running and was ended by the job.
+
 ### Remote Control is process-owned
 
 Remote Control is process-owned on both wires: claude's bridge dies with the

@@ -24,7 +24,7 @@ The shared rules are in [cross-agent.md](protocol/cross-agent.md). The live gate
 - The version comes from `--version`, not the wire; drift warns and never blocks ([version detection](protocol/cross-agent.md#version-detection)).
 - Every ask gets a definitive outcome, and teardown drains pending asks ([ask lifecycle](protocol/cross-agent.md#ask-lifecycle)).
 - A mid-turn message is read at the agent's next step; Stop never discards waiting messages; `dropped` means undeliverable ([delivery](protocol/cross-agent.md#user-message-delivery)).
-- Stop always recovers: an interrupt watchdog closes a wedged turn, and every stop SIGTERMs before it closes stdin ([watchdog](protocol/cross-agent.md#interrupt-watchdog), [teardown](protocol/cross-agent.md#stop-and-teardown)).
+- Stop always recovers: an interrupt watchdog closes a wedged turn, and every stop SIGTERMs (on Windows, Ctrl+Breaks a Claude driver) before it closes stdin ([watchdog](protocol/cross-agent.md#interrupt-watchdog), [teardown](protocol/cross-agent.md#stop-and-teardown)).
 
 ## Recording a new wire fact
 

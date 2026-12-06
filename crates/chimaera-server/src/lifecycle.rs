@@ -161,6 +161,10 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         state.legacy_managed_root = Some(std::mem::replace(&mut state.managed_root, managed_root));
     }
     let state = Arc::new(state);
+    // A sign-out, restart or shutdown runs the graceful stop below, and the
+    // session waits for it until this is dropped as `run` returns.
+    #[cfg(windows)]
+    let _session_end = crate::session_end::watch(&state);
 
     // Past the one-daemon refusal, no live daemon's sessions own the agents
     // runtime files; Windows clears the stale ones here, since its OS never
@@ -1130,11 +1134,34 @@ pub(crate) async fn stop(
     axum::Json(serde_json::json!({ "stopping": true })).into_response()
 }
 
+/// Whether this process's SIGHUP disposition is "ignore": inherited through
+/// `exec` from `--daemonize` or `nohup`. Asked by swapping in "ignore" and
+/// putting back whatever was there, so call it before this process installs
+/// a SIGHUP handler of its own (tokio's replaces the disposition).
+#[cfg(unix)]
+fn sighup_ignored() -> bool {
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+    let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+    // SAFETY: installs no Rust handler; the previous action is restored at
+    // once, unchanged, when it was not "ignore".
+    match unsafe { sigaction(Signal::SIGHUP, &ignore) } {
+        Ok(old) if matches!(old.handler(), SigHandler::SigIgn) => true,
+        Ok(old) => {
+            // SAFETY: as above; `old` is the action the kernel just returned.
+            let _ = unsafe { sigaction(Signal::SIGHUP, &old) };
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// How long `stop` lets its reply flush before the graceful drain begins.
 const STOP_REPLY_GRACE: Duration = Duration::from_millis(200);
 
-/// Resolve when SIGINT (ctrl-c) or SIGTERM is received, or when an in-band
-/// `POST /shutdown` or `POST /stop` signals `state.shutdown`.
+/// Resolve when SIGINT (ctrl-c), SIGTERM or (unless it was ignored at start)
+/// SIGHUP is received (Windows: the end of the session or of the daemon's
+/// console, through `session_end`), or when an in-band `POST /shutdown` or
+/// `POST /stop` signals `state.shutdown`.
 async fn shutdown_signal(state: Arc<AppState>) {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
@@ -1156,12 +1183,40 @@ async fn shutdown_signal(state: Arc<AppState>) {
         }
     };
 
+    // A `chimaera serve` in the foreground of a terminal gets SIGHUP when the
+    // terminal closes (or its ssh session drops), and so does a workspace
+    // daemon whose job-host's session hangs up: the same graceful stop as
+    // SIGTERM, instead of the default disposition ending the process with no
+    // ledger flush or handoff. A daemon that started with SIGHUP ignored
+    // (`--daemonize` ignores it before detaching, as `nohup` does) keeps
+    // ignoring it: sshd hangs up on a remote start the moment it returns.
+    #[cfg(unix)]
+    let hangup = async {
+        if sighup_ignored() {
+            std::future::pending::<()>().await;
+        }
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to install SIGHUP handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let hangup = std::future::pending::<()>();
+
+    // Windows: a console's close, a sign-out or a shutdown reach the daemon
+    // through `session_end`, which pulls `state.shutdown` like `POST /stop`.
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = hangup => {},
         _ = state.shutdown.notified() => {},
     }
     tracing::info!("shutdown signal received");

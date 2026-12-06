@@ -59,7 +59,7 @@ in the [reference](REFERENCE.md#file-map-in-full).
 | `capabilities.rs` | Normalized session controls + compatibility defaults for legacy journals. |
 | `journal.rs` | Append-only JSONL + replay ring + native-id index + `AgentPrefsStore` + `reopened()` + dir pruning. The gap-replay crown jewel. |
 | `transcript.rs` · `subagent.rs` | Bounded offline import of Claude's native transcripts (off the reactor); one subagent's conversation (`DriverQuery`, never journaled). |
-| `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is close stdin, the grace, then end the tree; the job is kill-on-close, so a daemon killed outright takes its agents with it and a restart's resume never finds the old agent still running). |
+| `ndjson.rs` | Capped line-JSON transport over child stdio; each child lives in a `chimaera_core::proc::ProcessTree` (a process group on Unix, a Job Object on Windows, where stop is Ctrl+Break into the agent's own console for a driver that asks (`Driver::stops_on_ctrl_break`: Claude), close stdin, the grace, then end the tree; the job is kill-on-close, so a daemon killed outright takes its agents with it and a restart's resume never finds the old agent still running). |
 | `bin/fake-claude.rs` | The scripted fake claude for hermetic and live-UI tests; `FAKE_ENV_DUMP=<file>` appends its argv and environment there, to check what a launch hands an agent; `FAKE_REPLY_TEXT=<markdown>` replaces its canned reply. |
 | `bin/fake-login.rs` | A stand-in for agent CLIs' sign-in surfaces (Claude `auth`/`mcp`, agy's print-mode login and `models`) whose logins refuse a non-terminal stdin, for live checks of the daemon's sign-ins (an agent's custom executable). |
 | `tests/` | `wire_contract.rs` (golden shapes + the `chat-events.json` fixture), `manager.rs` (hermetic), `live.rs` / `acp_live.rs` (`just chat-smoke` / `just chat-smoke-acp`, billed). |
@@ -96,7 +96,7 @@ Implement `AgentAdapter` over `ndjson.rs`, emit only `model.rs` events, pin
   messages `dropped`** ([detail](REFERENCE.md#background-work-dies-with-its-process)).
 - **Take a resumed claude session's id from `system/init`;** never pin
   `--session-id` with `--resume` ([detail](REFERENCE.md#a-resumed-claude-sessions-id)).
-- **Every stop SIGTERMs before closing stdin;** snapshot `Carryover` before the
+- **Every stop SIGTERMs (Windows: Ctrl+Breaks Claude) before closing stdin;** snapshot `Carryover` before the
   stop ([detail](REFERENCE.md#stopping-a-driver)).
 - **Remote Control is process-owned** on both wires ([detail](REFERENCE.md#remote-control-is-process-owned)).
 - **Portable branch context is spawn initialization, never a synthetic `Send`**

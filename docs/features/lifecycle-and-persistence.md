@@ -156,7 +156,9 @@ conversation. All five chat providers retain their native resume handle through 
   command that never ends), and the resumed agent would then start each one a second time. On
   SIGTERM claude stops them itself and exits in ~0.3 s (PROTOCOL.md Pass 32). The same SIGTERM-first
   stop now applies to every chat stop chimaera makes — closing a chat, a view switch, a rewind —
-  where a bare stdin close used to leave the shell running and wake a turn. This runs after the
+  where a bare stdin close used to leave the shell running and wake a turn. On Windows, Claude's
+  SIGTERM is a Ctrl+Break into its own hidden console; it exits 0 in 0.4–0.7 s with its background
+  shell gone (Pass 77). This runs after the
   ledger's final flush, and with
   `stopping` set: the ledger reconciler stops writing, and the chat exit path and the agent watcher
   retire nothing, so the deliberately ended chats stay in the ledger and never land in Recents.
@@ -169,12 +171,16 @@ conversation. All five chat providers retain their native resume handle through 
 
 - **What & when.** End every session (daemon stays up), or end everything and stop the daemon.
 - **How it's used.** `DELETE /api/v1/sessions` kills all sessions; `POST /api/v1/shutdown` kills all then
-  stops the daemon. SIGINT/SIGTERM does the same graceful stop.
+  stops the daemon. SIGINT/SIGTERM does the same graceful stop, and so does SIGHUP (a closed terminal
+  or dropped ssh session in front of a foreground `chimaera serve`), unless the daemon started with
+  SIGHUP ignored: `--daemonize` ignores it before detaching, because sshd hangs up on a remote start.
 - **On Windows**, where there is no SIGTERM, `POST /api/v1/stop` (bearer-authed) is the graceful
   path SIGTERM takes on Unix: ledger final flush plus the restart `Handoff`, so sessions come back on
   the next start. `chimaera kill` and the app's updater use it, falling back to `TerminateProcess`
   (sessions lost). `shutdown` is unchanged. Child process trees end via Job Objects
-  (`chimaera_core::proc::ProcessTree`) rather than process-group signals.
+  (`chimaera_core::proc::ProcessTree`) rather than process-group signals. A sign-out, restart or
+  shutdown runs the same graceful stop: `WM_ENDSESSION` to a hidden window the detached daemon owns,
+  or the console's close/logoff/shutdown event for a daemon in a console (`session_end.rs`).
 - **Where it lives.** `api/shutdown.rs` (`delete_all_sessions`, `shutdown`, `kill_all_chat`),
   `lifecycle.rs::shutdown_signal`.
 - **Key behaviors.** Both stop **chat drivers too** (`SessionManager::kill_all` only covers PTYs — chat
