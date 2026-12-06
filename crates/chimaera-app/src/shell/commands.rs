@@ -1420,10 +1420,28 @@ pub(super) fn write_clipboard(app: AppHandle, text: String) -> Result<(), String
 /// paths are this machine's; a remote page's would name whatever happens to
 /// sit at that path here). Windows pages name paths in wire form
 /// (`C:/x/y`); the shell hands the OS its native backslash form.
+///
+/// Touches the filesystem (a dead mapped drive can block for the SMB
+/// timeout), so call it from a blocking thread. A UNC or device path
+/// (`\\server\share`, `//server/share`, `\\?\…`) is refused before any
+/// lookup: these commands are for this machine's files, and merely looking a
+/// UNC path up connects to that server and offers it the user's NTLM
+/// credentials.
 pub(super) fn local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     let path = &path.replace('/', "\\");
+    #[cfg(windows)]
+    if is_unc_or_device(path) {
+        return Err("not a path on this machine".to_string());
+    }
     existing_absolute_path(path)
+}
+
+/// A native-form path that names a network share or a device namespace
+/// rather than a local drive.
+#[cfg(any(windows, test))]
+fn is_unc_or_device(native: &str) -> bool {
+    native.starts_with("\\\\")
 }
 
 /// `path` as an absolute path to something that exists (a dangling symlink
@@ -1449,11 +1467,11 @@ pub(super) async fn copy_file_to_clipboard(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
     // X11 and Wayland serve a selection from the process that owns it, so the
     // clipboard that set it must outlive this call.
     static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
     tauri::async_runtime::spawn_blocking(move || {
+        let path = local_file_path(&path)?;
         let mut slot = lock(&CLIPBOARD);
         if slot.is_none() {
             *slot = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
@@ -1645,8 +1663,7 @@ pub(super) async fn reveal_in_file_manager(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    let path = local_file_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || reveal(&path))
+    tauri::async_runtime::spawn_blocking(move || reveal(&local_file_path(&path)?))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1778,7 +1795,22 @@ pub(super) async fn begin_update(
     {
         return Err(refusal);
     }
+    #[cfg(not(windows))]
     let updater = app.updater().map_err(|e| e.to_string())?;
+    // Windows' install exits the process right after starting the installer,
+    // past `RunEvent::Exit`: its hook is the only place the quit teardown can
+    // run. It replaces the plugin's default hook, so it calls that too.
+    #[cfg(windows)]
+    let updater = {
+        let hook_app = app.clone();
+        app.updater_builder()
+            .on_before_exit(move || {
+                super::quit_teardown(&hook_app);
+                hook_app.cleanup_before_exit();
+            })
+            .build()
+            .map_err(|e| e.to_string())?
+    };
     let update = updater
         .check()
         .await
@@ -1868,6 +1900,10 @@ pub(super) async fn telemetry_answer_notice(
 /// installer starts. The updater then exits this process and the installer
 /// relaunches the app, whose startup brings up the new daemon. An install
 /// that fails to start brings the old daemon back.
+///
+/// The install runs on a blocking-pool thread: its `on_before_exit` hook
+/// (set in `begin_update`) runs `quit_teardown` there, which blocks on the
+/// tunnel closes and so must not run on an async worker.
 #[cfg(windows)]
 async fn install_from_stopped_daemon(
     app: &AppHandle,
@@ -1878,11 +1914,27 @@ async fn install_from_stopped_daemon(
         .await
         .map_err(|e| format!("the update needs the local daemon stopped: {e:#}"))?;
     tracing::info!("installing app update {}", update.version);
-    let failed = match update.install(bytes) {
-        Ok(()) => app.restart(),
-        Err(e) => e.to_string(),
+    let installing = update.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || installing.install(bytes))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let failed = match installed {
+        // tauri-plugin-updater 2.x never returns `Ok` on Windows: after
+        // starting the installer it calls `std::process::exit(0)`, having run
+        // only the `on_before_exit` hook. Should a later version return, the
+        // installer is running and relaunches the app itself, so just exit
+        // (the teardown already ran, so Exit's is a no-op).
+        Ok(()) => {
+            app.exit(0);
+            return Ok(());
+        }
+        Err(e) => e,
     };
     tracing::error!("app update did not install: {failed}");
+    // The installer may have failed to start after the hook tore down this
+    // process's tunnels and jobs; the app carries on from here.
+    super::quit_teardown_abandoned(app);
     crate::update::clear_intent();
     let back = crate::daemon::ensure_local_daemon()
         .await
@@ -1916,6 +1968,30 @@ mod tests {
         assert!(
             existing_absolute_path(dir.join("chimaera-no-such-file").to_str().unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn network_and_device_paths_are_not_this_machines_files() {
+        assert!(super::is_unc_or_device(r"\\server\share\deck.pptx"));
+        assert!(super::is_unc_or_device(r"\\?\UNC\server\share"));
+        assert!(super::is_unc_or_device(r"\\.\pipe\x"));
+        assert!(!super::is_unc_or_device(r"C:\Users\me\deck.pptx"));
+        assert!(!super::is_unc_or_device(r"\Users\me"));
+    }
+
+    /// Refused before any lookup: a lookup alone would dial the server.
+    #[cfg(windows)]
+    #[test]
+    fn a_unc_path_is_refused_in_either_slash_form() {
+        for path in [
+            r"\\chimaera-test.invalid\share\a.txt",
+            "//chimaera-test.invalid/share/a.txt",
+        ] {
+            assert_eq!(
+                super::local_file_path(path),
+                Err("not a path on this machine".to_string())
+            );
+        }
     }
 
     #[test]

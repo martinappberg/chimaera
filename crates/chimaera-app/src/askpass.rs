@@ -57,15 +57,18 @@ const SOCK_ENV: &str = "CHIMAERA_ASKPASS_SOCK";
 
 /// Env var carrying the loopback relay's `"<port> <token>"` to the helper
 /// (Windows). It also marks a single-argument run of this executable as the
-/// helper, so only ssh — which inherits it from the app — ever sees it.
+/// helper, so only ssh may see it: the app sets it on its ssh/scp children
+/// alone (`chimaera_remote::set_ssh_child_env`), never in its own
+/// environment, which every program it starts would inherit.
 #[cfg(windows)]
 const RELAY_ENV: &str = "CHIMAERA_ASKPASS_RELAY";
 
-/// Every variable `install` (or a connect, for the alias) puts in this
-/// process's environment for its OWN ssh children. The local daemon must not
-/// inherit them: its terminals and agents would then prompt through the app's
-/// modal (hanging with no Home open, and letting any agent raise a native
-/// prompt labelled with a real host) — see `daemon::spawn_detached`.
+/// Every variable `install` puts in this process's environment for its OWN
+/// ssh children (unix; on Windows they go on those children alone, and the
+/// list covers an environment inherited from an older app). The local daemon
+/// must not inherit them: its terminals and agents would then prompt through
+/// the app's modal (hanging with no Home open, and letting any agent raise a
+/// native prompt labelled with a real host) — see `daemon::spawn_detached`.
 #[cfg(unix)]
 pub(crate) const APP_ASKPASS_ENV: &[&str] = &[
     "SSH_ASKPASS",
@@ -148,9 +151,9 @@ fn cancelled() -> ! {
 
 /// Whether this process is the askpass helper: `--askpass` (the unix shim's
 /// form), or on Windows the relay variable plus exactly one argument — how
-/// ssh runs `SSH_ASKPASS` (`<program> <prompt>`). A relaunch of the app
-/// (`restart` after an update) inherits the variable but never passes a lone
-/// argument.
+/// ssh runs `SSH_ASKPASS` (`<program> <prompt>`). Only the app's ssh/scp
+/// children (and what they start) carry the variable: no program the app
+/// opens, and no relaunch of it, inherits it.
 pub fn is_helper_invocation() -> bool {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--askpass") {
@@ -565,8 +568,8 @@ fn split_prompt_request(input: String) -> (Option<String>, String) {
 /// `SSH_ASKPASS` (Win32-OpenSSH runs it with the prompt as its one argument).
 /// The token exists because loopback TCP lacks the unix socket's private-dir
 /// confidentiality: without it any local process could present a fake prompt
-/// and be handed a typed password. It reaches the helper through ssh's
-/// inherited environment, never argv.
+/// and be handed a typed password. It reaches the helper through the
+/// environment the app gives its ssh children, never argv.
 #[cfg(windows)]
 pub fn install(app: &AppHandle) -> Result<()> {
     let token = chimaera_core::generate_token();
@@ -579,11 +582,26 @@ pub fn install(app: &AppHandle) -> Result<()> {
     // The user's own askpass, if any, before ours replaces it: the daemon's
     // sessions get it back (`daemon::spawn_detached`).
     remember_user_askpass(&exe);
-    // REQUIRE=force: ssh would otherwise try the console first, and the app's
-    // ssh children have none.
-    std::env::set_var("SSH_ASKPASS", &exe);
-    std::env::set_var("SSH_ASKPASS_REQUIRE", "force");
-    std::env::set_var(RELAY_ENV, format!("{port} {token}"));
+    // An older app that relaunched this one after an update (its installer
+    // inherited that app's environment) may have left its relay here.
+    forget_inherited_relay(&exe);
+    // On the ssh/scp children only, never this process's environment: every
+    // program the app starts would inherit it, and a one-argument run of
+    // this exe with the relay variable set is the helper role. REQUIRE=force:
+    // ssh would otherwise try the console first, and the app's ssh children
+    // have none.
+    let relay = format!("{port} {token}");
+    let vars = [
+        ("SSH_ASKPASS", exe.as_os_str()),
+        ("SSH_ASKPASS_REQUIRE", "force".as_ref()),
+        (RELAY_ENV, relay.as_ref()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.to_os_string()))
+    .collect();
+    if !chimaera_remote::set_ssh_child_env(vars) {
+        anyhow::bail!("the askpass relay was already installed");
+    }
 
     let app = app.clone();
     // Same reactor rule as the unix listener: convert inside the runtime.
@@ -613,6 +631,19 @@ pub fn install(app: &AppHandle) -> Result<()> {
     });
     tracing::info!("askpass relay on 127.0.0.1:{port}");
     Ok(())
+}
+
+/// Drop the askpass settings an older app put in its own environment (before
+/// they moved to its ssh children) and so handed to the installer and to this
+/// relaunched app: its relay variable, and `SSH_ASKPASS` when it names this
+/// executable. A user's own `SSH_ASKPASS` stays.
+#[cfg(windows)]
+fn forget_inherited_relay(exe: &std::path::Path) {
+    std::env::remove_var(RELAY_ENV);
+    if std::env::var_os("SSH_ASKPASS").is_some_and(|v| std::path::Path::new(&v) == exe) {
+        std::env::remove_var("SSH_ASKPASS");
+        std::env::remove_var("SSH_ASKPASS_REQUIRE");
+    }
 }
 
 /// One relay request: first line is the auth token, the rest (to the

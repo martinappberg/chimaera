@@ -286,7 +286,9 @@ app-build` (never the root `cargo`).
   then — in the new process's startup — replace the local daemon. On macOS/Linux the daemon
   binary *is* the app binary, so it must go second. Windows is the same, with one extra step: a
   running exe can't be overwritten, so the app stops the daemon in-band (`POST /api/v1/stop`)
-  before installing, then restarts it.
+  before installing, then restarts it. The Windows updater exits the process right after starting
+  the installer, past the app's normal exit, so its pre-exit hook runs the quit teardown
+  (`shell::quit_teardown`: attached jobs, tunnels, relay connections, the window set), as a quit does.
 - **Where it lives.** `update.rs` (`begin_update`/`consume_intent`/`spawn_update_watch`, `check`/`status`,
   `CHECK_INTERVAL 6h`, `INTENT_MAX_AGE 10m`), `commands.rs` (`check_app_update`, `app_update_status`),
   `daemon.rs::update_local_daemon`, `menu.rs` ("Check for Updates…").
@@ -380,7 +382,9 @@ app-build` (never the root `cargo`).
   next start. `chimaera kill` and the app call `/stop` first and fall back to `TerminateProcess`
   (sessions are lost in that case). `POST /api/v1/shutdown` still ends every session first.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
-  on the clipboard as `CF_HDROP`.
+  on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take only this machine's
+  drive paths: a UNC or device path is refused before any lookup, since looking one up connects to
+  that server and offers it the user's credentials.
 - **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
   installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
   process takes it explicitly at launch, so its windows group with a pinned shortcut however
@@ -414,7 +418,8 @@ app-build` (never the root `cargo`).
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
   connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
   hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
-  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell. Host
+  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
+  variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
   `//server/share/`); the folder picker's root lists the drives ("This PC").
