@@ -118,7 +118,8 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
 - **Symlinks.** A symlinked file/dir renders with an italic name and a small alias-arrow badge,
   its `→ target` on hover; navigation still resolves the target (a symlinked dir opens it). A
   **broken (dangling) symlink** is now visible — err-tinted, refuses to open — so it can be
-  renamed or deleted (both act on the link itself, never its target).
+  renamed or deleted (both act on the link itself, never its target; on Windows a junction or
+  directory symlink is removed as the empty directory it is to Windows, `fs.rs` `is_directory_link`).
 - **Where it lives.** UI: `shared/contextMenu.svelte.ts` + `ContextMenuHost.svelte` (the one
   right-click menu), `shared/ConfirmDialog.svelte`, `shared/fsNames.ts` (name validation +
   stem preselect), `workspace/fsEvents.ts` (the mutation bus), `workspace/fileClipboard.svelte.ts`
@@ -1856,8 +1857,8 @@ _Captured 2026-11-04 (the maintainer, in the session that built it)._
 - **How settled it is:** "Can change" — the whole implementation is provisional (pane views,
   the bridge, the pill, the area tool, the wording). Only the why above is settled.
 - **Do not change (or: open to change):** nothing is frozen; the area is open to improvement.
-- **Left open:** native pane views on Linux/Windows (they keep the iframe for now), and the agent
-  browser's pane engine (#273) building on pane views.
+- **Left open:** native pane views on Linux (it keeps the iframe for now). The agent browser's
+  app engine (#273) builds on pane views in the macOS and Windows apps.
 
 ### Zooming an HTML page — why it exists
 _Intent pending — drafted from the maintainer's request, 2026-11-05; questionnaire not yet run._

@@ -110,9 +110,9 @@ export function appMenuSections(ctx: AppMenuContext): AppMenuSection[] {
       entries: [
         item("reload-window", "Reload Window", APP_MENU.reloadWindow),
         "separator",
-        // The native item is disabled on Windows too (muda has no full
-        // screen there).
-        item("fullscreen", "Toggle Full Screen", "", false, "Not available on Windows"),
+        // muda has no full screen on Windows: the shell toggles it
+        // (menu.rs `run_for_window`), and App runs F11.
+        item("fullscreen", "Toggle Full Screen", APP_MENU.fullScreen),
       ],
     },
     {

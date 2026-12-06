@@ -289,11 +289,14 @@ impl Cron {
 /// rules (`TZ`, else the system zone) — the rules the agent's process uses.
 #[cfg(unix)]
 pub fn local_tm(epoch_secs: i64) -> Option<LocalTm> {
+    // `time_t`, inferred from `localtime_r` rather than named: libc marks
+    // the alias deprecated on musl (it widened to 64 bits in musl 1.2), and
+    // the checked conversion is right at either width.
     #[allow(
         clippy::useless_conversion,
         reason = "time_t is 32-bit on some targets"
     )]
-    let time: nix::libc::time_t = epoch_secs.try_into().ok()?;
+    let time = epoch_secs.try_into().ok()?;
     let mut out = std::mem::MaybeUninit::<nix::libc::tm>::zeroed();
     // SAFETY: the reentrant form reads `time` and writes only into `out`;
     // it returns null when the year does not fit.

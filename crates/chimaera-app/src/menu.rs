@@ -306,6 +306,12 @@ pub(crate) fn run_for_window(window: &WebviewWindow, action: &str) -> Result<(),
                 window.maximize().map_err(|e| e.to_string())
             }
         }
+        // Windows' full screen (F11 and View's item): muda has no native item
+        // there, so the page's menu asks for it here.
+        "fullscreen" => {
+            let full = window.is_fullscreen().unwrap_or(false);
+            window.set_fullscreen(!full).map_err(|e| e.to_string())
+        }
         // One About box at a time (`show_about`).
         "about" => {
             crate::shell::title_bar::show_about(window);

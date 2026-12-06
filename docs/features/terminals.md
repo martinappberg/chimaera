@@ -21,7 +21,9 @@ PowerShell loads the user's profiles as usual, and the integration script then p
 back in front of PATH and dot-sources the [Environment](environment.md#windows-powershell-preludes)
 prelude, as a Unix terminal does after the rc files; a program stopped
 with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
-`cmd.exe` has none and uses the sentinel exec mode. The daemon answers ConPTY's startup cursor query
+`cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
+OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),
+so its folder follows `cd` like the other shells'. The daemon answers ConPTY's startup cursor query
 while no client is attached. A terminal is named after its program, in lower case without `.exe`
 ("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
 daemon (kill-on-close job), the analogue of the Unix PTY hangup; only a program started to break away
@@ -267,8 +269,10 @@ official `@xterm/addon-search`; shared routing is described in
   `ready`) and runs no agent command; never one running something or without the integration,
   whose program could read the text. Otherwise a new shell in the chat's live folder on the chat's
   host, opened beside the chat. A new shell gets the text once it reports its prompt, or after 15 s
-  when it has no shell integration; a reused one gets Ctrl-U first, so nothing half-typed on its
-  line runs glued to the command. One chat's runs go one after another, in click order.
+  when it has no shell integration; a reused one has its line cleared first, so nothing half-typed
+  on it runs glued to the command: Ctrl-U in a POSIX shell, End then Ctrl+Home on a Windows host
+  (PSReadLine's Windows edit mode binds no Ctrl-U and would type it in; cmd.exe reads Ctrl+Home the
+  same way; `runCommand.ts` `lineClear`). One chat's runs go one after another, in click order.
 - **Where it lives.** App's `runCommandFromPane` (the per-chat queue) / `runOnce` /
   `waitForPrompt`, through the pane controller's `runCommandFrom`; the text goes through
   `sendText`, else a one-shot `typeIntoDetachedSession`.

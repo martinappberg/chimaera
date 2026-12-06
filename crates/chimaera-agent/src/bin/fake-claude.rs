@@ -48,6 +48,8 @@
 //! so the result lands between the message's `queued` and `started`; every
 //! turn ends itself).
 //!
+//! `FAKE_REPLY_TEXT=<markdown>`: the canned turn says this instead of "hello".
+//!
 //! `FAKE_ENV_DUMP=<file>`: every start appends its arguments and its whole
 //! environment to that file, so a live check can see what an agent spawn
 //! was given (the environment prelude, the user's profile) without billing.
@@ -482,7 +484,14 @@ fn run_canned_turn() {
         "type": "stream_event",
         "event": { "type": "message_start", "message": { "id": "m1" } },
     }));
-    for delta in ["hel", "lo"] {
+    // `FAKE_REPLY_TEXT` replaces the canned "hello", so a live UI check can
+    // show any markdown (a fenced block to run, say) without billing.
+    let reply = std::env::var("FAKE_REPLY_TEXT").ok();
+    let deltas = match &reply {
+        Some(text) => vec![text.as_str()],
+        None => vec!["hel", "lo"],
+    };
+    for delta in deltas {
         emit(json!({
             "type": "stream_event",
             "event": { "type": "content_block_delta",
@@ -492,7 +501,7 @@ fn run_canned_turn() {
     emit(json!({
         "type": "assistant",
         "message": { "id": "m1", "content": [
-            { "type": "text", "text": "hello" },
+            { "type": "text", "text": reply.as_deref().unwrap_or("hello") },
             { "type": "tool_use", "id": "tu-1", "name": "Bash",
               "input": { "command": "touch probe" } },
         ]},

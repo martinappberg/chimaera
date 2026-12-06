@@ -119,7 +119,7 @@
 <script lang="ts">
   import { copyText } from "../shared/clipboard";
   import { copyLabel, copyPayload, decorateCopyTargets } from "../shared/copyDecor";
-  import { decorateRunTargets, isRunButton, runCommandKey, runPayload, type RunCommand } from "./runCommand";
+  import { decorateRunTargets, isRunButton, runCommandKey, runPayload, type RunTarget } from "./runCommand";
   import { markScrollRegions, watchWidth } from "../shared/scrollRegion";
   import { getSetting } from "../settings/store.svelte";
   import { advanceSegments, type SegmenterState } from "./streamSegments";
@@ -196,7 +196,7 @@
 
   /** A chat's "run this block in a terminal" (ChatView's context); absent
    *  everywhere else, so no other surface grows Run buttons. */
-  const runCommand = getContext<RunCommand | undefined>(runCommandKey);
+  const runCommand = getContext<RunTarget | undefined>(runCommandKey);
 
   /** Ids to chips (knowledge entries and any other reference source):
    *  only with a hover registry to hold them, on settled content. */
@@ -680,7 +680,7 @@
     const runBtn = target?.closest?.("button.md-run");
     if (runBtn instanceof HTMLElement && runCommand !== undefined && isRunButton(runBtn)) {
       const command = runPayload(runBtn);
-      if (command.length > 0) runCommand(command);
+      if (command.length > 0) runCommand.run(command);
       return;
     }
     const copyBtn = target?.closest?.("button.md-copy");
@@ -1287,7 +1287,7 @@
     lastSettledHtml = current;
     decorateCopyTargets(el);
     // Settled only: a block still streaming may be half a command.
-    if (runCommand !== undefined) decorateRunTargets(el);
+    if (runCommand !== undefined) decorateRunTargets(el, runCommand.shell());
     stampPaths(el);
     linkRefs(el);
     markTableRegions(el);

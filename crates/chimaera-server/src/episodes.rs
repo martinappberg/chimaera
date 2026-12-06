@@ -740,24 +740,96 @@ pub(crate) fn command_is_notable(meta: &chimaera_pty::CommandMeta) -> bool {
     }
 }
 
+/// Windows shells and launchers: interactive when started bare or with
+/// flags alone (`pwsh -NoLogo`), never with a command (`cmd /c build.bat`).
+const WINDOWS_SHELLS: [&str; 5] = ["pwsh", "powershell", "cmd", "wsl", "py"];
+/// The flags that hand a Windows shell a command to run.
+const WINDOWS_RUN_FLAGS: [&str; 9] = [
+    "-c",
+    "-command",
+    "-f",
+    "-file",
+    "-encodedcommand",
+    "/c",
+    "-e",
+    "--exec",
+    "--",
+];
+
+/// Flags of theirs that take a value and still start a session
+/// (`wsl -d Ubuntu --cd ~`, `pwsh -WorkingDirectory C:\repo`).
+const WINDOWS_VALUE_FLAGS: [&str; 7] = [
+    "-d",
+    "--distribution",
+    "--cd",
+    "-u",
+    "--user",
+    "-workingdirectory",
+    "-executionpolicy",
+];
+
 fn is_interactive(text: &str) -> bool {
-    let mut words = text
+    let text = text.trim_start();
+    // PowerShell's call operator: `& "C:\Program Files\x\python.exe"`.
+    let text = text.strip_prefix("& ").map_or(text, str::trim_start);
+    // A quoted program path keeps its spaces.
+    let (first, tail) = match text.strip_prefix(['"', '\'']) {
+        Some(quoted) => match quoted.find(['"', '\'']) {
+            Some(end) => (Some(&quoted[..end]), &quoted[end + 1..]),
+            None => (Some(quoted), ""),
+        },
+        None => (None, text),
+    };
+    let mut words = tail
         .split_whitespace()
         // Leading VAR=value assignments.
-        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
-    let Some(first) = words.next() else {
+        .skip_while(|w| first.is_none() && w.contains('=') && !w.starts_with('-'));
+    let Some(first) = first.or_else(|| words.next()) else {
         return true;
     };
-    let base = first.rsplit('/').next().unwrap_or(first);
     let rest: Vec<&str> = words.collect();
-    if INTERACTIVE.contains(&base) {
+    let (base, windows) = program_name(first);
+    let named = |list: &[&str]| {
+        list.iter()
+            .any(|p| *p == base || (windows && p.eq_ignore_ascii_case(base)))
+    };
+    if named(&INTERACTIVE) {
         return true;
     }
-    if REPLS.contains(&base) && rest.is_empty() {
+    if named(&REPLS) && rest.is_empty() {
+        return true;
+    }
+    if WINDOWS_SHELLS.iter().any(|p| p.eq_ignore_ascii_case(base)) {
+        let flag_in = |list: &[&str], w: &str| list.iter().any(|f| w.eq_ignore_ascii_case(f));
+        let mut words = rest.iter();
+        while let Some(w) = words.next() {
+            if !(w.starts_with('-') || w.starts_with('/')) || flag_in(&WINDOWS_RUN_FLAGS, w) {
+                return false;
+            }
+            if flag_in(&WINDOWS_VALUE_FLAGS, w) {
+                words.next();
+            }
+        }
         return true;
     }
     // An interactive allocation (`srun --pty bash`, `salloc`) is a session.
     base == "salloc" || (base == "srun" && rest.contains(&"--pty"))
+}
+
+/// A command word's program name: the last path segment (`/` or a Windows
+/// `\`) without a Windows executable extension, and whether it reads as a
+/// Windows name (a `\` path or an extension), which matches case-blind as
+/// Windows does (`Python.exe`); a POSIX name stays exact (`R` is not `r`).
+fn program_name(word: &str) -> (&str, bool) {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = [".exe", ".cmd", ".bat", ".com"].iter().find_map(|ext| {
+        let cut = base.len().checked_sub(ext.len())?;
+        (base.is_char_boundary(cut) && base[cut..].eq_ignore_ascii_case(ext)).then(|| &base[..cut])
+    });
+    match stem {
+        Some(stem) => (stem, true),
+        None => (base, word.contains('\\')),
+    }
 }
 
 /// `scheme://user:pass@host` → `scheme://user:•••@host`; a bare
@@ -2774,6 +2846,41 @@ mod tests {
         assert!(command_is_notable(&meta("python3 train.py", Some(0), 600)));
         assert!(!command_is_notable(&meta("srun --pty bash", Some(0), 3600)));
         assert!(!command_is_notable(&meta("FOO=1 htop", Some(0), 600)));
+    }
+
+    #[test]
+    fn windows_shells_and_repls_are_sessions_not_work() {
+        for cmd in [
+            "pwsh",
+            "powershell -NoLogo",
+            "cmd",
+            "CMD.EXE",
+            "wsl",
+            "wsl -d Ubuntu --cd ~",
+            "py",
+            "python.exe",
+            "Python.exe",
+            r"C:\Python312\python.exe",
+            r#"& "C:\Program Files\nodejs\node.exe""#,
+            r"C:\tools\vim.exe notes.md",
+            "ssh.exe cluster",
+        ] {
+            assert!(!command_is_notable(&meta(cmd, Some(0), 900)), "{cmd}");
+        }
+        for cmd in [
+            "cmd /c build.bat",
+            "pwsh -File build.ps1",
+            "powershell -Command Invoke-Build",
+            "wsl -e make",
+            "wsl make test",
+            "python.exe train.py",
+            r#"& "C:\Program Files\nodejs\node.exe" server.js"#,
+            "py -3 train.py",
+        ] {
+            assert!(command_is_notable(&meta(cmd, Some(0), 900)), "{cmd}");
+        }
+        // A POSIX name keeps its case: `r` is not R's REPL.
+        assert!(command_is_notable(&meta("r", Some(0), 900)));
     }
 
     #[test]

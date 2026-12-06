@@ -455,9 +455,11 @@ app-build` (never the root `cargo`).
     `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
     regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
     writes PNGs for review.
-- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
-  connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
-  hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
+- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so a host's default
+  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy
+  and tunnel, so a password/2FA host prompts once per connect
+  ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
+  ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
   with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
   variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
@@ -497,12 +499,11 @@ app-build` (never the root `cargo`).
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:
-  [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
-  plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
-  engine there), and code signing: it is wired through Azure Artifact Signing but off until its
-  repository variables are set, so releases install unsigned and SmartScreen warns until then
-  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). `connect` has no long-lived ssh
-  connection per host. The site's Windows download stays labeled beta until a real-hardware pass.
+  [Windows preludes](environment.md#windows-powershell-preludes)) and a per-file size limit for
+  plugin jobs. Releases are code-signed through Azure Artifact Signing, which its repository
+  variables switch on
+  ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The site's
+  Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
   `wsl_beta.rs` (the WSL2 beta landing),
   `notify/toast_identity.rs` (the AppUserModelID),
@@ -531,7 +532,9 @@ app-build` (never the root `cargo`).
   page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
   Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
   Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
-  item (Alt+F4 closes a window, as in VS Code). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
+  item (Alt+F4 closes a window, as in VS Code). F11 toggles full screen (`isFullScreenKey`), as View's Toggle Full Screen does:
+  muda has no native item for it on Windows, so the shell's `menu_action` sets it (`menu.rs`
+  `run_for_window`). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
   from a terminal there. The Windows path is unit-tested and compile-checked only so far.
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too
@@ -683,7 +686,10 @@ app-build` (never the root `cargo`).
   script calls the hook when it exists; a page with no interface mounted (a failed load, a UI
   build half-written) reloads plainly, and a rendered interface without the hook (an older daemon's
   UI) is left alone because it may hold edits it cannot report. On Windows the page also claims F5 itself, because WebView2's own browser accelerator
-  keys (on in wry) would otherwise reload ungated.
+  keys (on in wry) would otherwise reload ungated. Every app window also turns those keys off
+  (`restore.rs` `browser_keys_to_page`, as pane views already did): Ctrl+R, Ctrl+Shift+R, Shift+F5
+  and Ctrl+F5 reloaded past the gate, Ctrl+P opened WebView2's print preview of the workbench, and
+  Alt+Left/Right navigated the window. WebView2's DevTools keys (F12, Ctrl+Shift+I) go with them.
 
 ## Status: partial
 
@@ -694,7 +700,8 @@ app-build` (never the root `cargo`).
   the page's dialog controller) and CI's bundle builds, but has not yet been hand-driven in the
   app; the macOS `applicationShouldTerminate:` hook (Dock › Quit, logout) is compile-checked only.
 - **Reload Window** was hand-driven on macOS (⌘R, the held and cancelled notice, a page that never
-  booted); its F5 path on Linux (GTK accelerator) and Windows (WebView2) is compile-checked only.
+  booted), and on Windows (F5 through the gate; Ctrl+R, Ctrl+Shift+R, Shift+F5, Ctrl+F5, Ctrl+P and
+  Alt+Left do nothing); its F5 path on Linux (GTK accelerator) is compile-checked only.
 
 ---
 

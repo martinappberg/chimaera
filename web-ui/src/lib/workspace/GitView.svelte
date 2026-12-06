@@ -87,8 +87,14 @@
       ? "the path you set"
       : source === "login-shell"
         ? "your login shell"
-        : "the daemon's PATH";
+        : source === "install-folder"
+          ? "Git for Windows' install folder"
+          : "the daemon's PATH";
   }
+  /** What a blank path falls back to, on the daemon's host. */
+  const blankResolves = $derived(
+    env?.windows ? "find git on PATH or in Git for Windows' install folder" : "resolve from your login shell",
+  );
 
   async function saveGitPath(): Promise<void> {
     if (savingGit) return;
@@ -296,9 +302,15 @@
           <span class="gitenv-src">({sourceLabel(env?.source)})</span>
         </p>
         <p class="gitenv-hint">
-          On a cluster, load a newer git — e.g. <span class="mono">module load git</span> — then
-          paste its path below (run <span class="mono">command&nbsp;-v&nbsp;git</span> to find it).
-          Leave blank to resolve from your login shell.
+          {#if env?.windows}
+            Install Git for Windows (<span class="mono">winget&nbsp;install&nbsp;Git.Git</span>, or
+            the installer from git-scm.com), then press <b>use this git</b> with the box blank.
+            A git somewhere else: paste the path to its <span class="mono">git.exe</span>.
+          {:else}
+            On a cluster, load a newer git — e.g. <span class="mono">module load git</span> — then
+            paste its path below (run <span class="mono">command&nbsp;-v&nbsp;git</span> to find it).
+          {/if}
+          Leave blank to {blankResolves}.
         </p>
         <div class="gitenv-form">
           <input
@@ -339,9 +351,9 @@
         {:else}
           <p class="gitenv-hint">
             Often a permissions or filesystem issue in the checkout. If a
-            different git would help (e.g. a newer one via
-            <span class="mono">module load git</span>), point chimaera at it —
-            leave blank to resolve from your login shell.
+            different git would help ({#if env?.windows}e.g. a newer Git for Windows{:else}e.g. a
+            newer one via <span class="mono">module load git</span>{/if}), point chimaera at it —
+            leave blank to {blankResolves}.
           </p>
           <div class="gitenv-form">
             <input

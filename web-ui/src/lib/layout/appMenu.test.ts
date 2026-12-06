@@ -47,8 +47,9 @@ describe("appMenuSections", () => {
     expect(find("paste").hint).toBeUndefined();
   });
 
-  it("keeps full screen disabled, as the native item is on Windows", () => {
-    expect(find("fullscreen").enabled).toBe(false);
+  it("offers full screen with F11, which the shell toggles", () => {
+    expect(find("fullscreen").enabled).toBe(true);
+    expect(find("fullscreen").shortcut).toBe("F11");
   });
 
   it("shows the Windows chords for the shell's own items", () => {

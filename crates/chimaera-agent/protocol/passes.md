@@ -2373,7 +2373,50 @@ The managed install on Windows had been written from the vendor's `install.ps1` 
 - A chat read `notes.txt`, ran `node --version` after an Allow once, and edited `greet.py` to `"! 100% & done"`, byte-exact on disk. Extensions → Connections listed a workspace `.cursor/mcp.json` server as `needs_approval`. The terminal view showed Cursor's trust prompt and TUI and took typed input.
 - `acp_live` `cursor_stream_replay_and_resume` with `CHIMAERA_TEST_CURSOR` naming the managed `cursor-agent.cmd`: passed (31 s).
 
-## Pass 75 — 2026-12-06: Cursor's own updater against a managed copy (cursor 2026.12.04-3564be9)
+## Pass 75 — 2026-12-06: `agy acp` 1.5.25 on native Windows, and why it has no Auto mode there (agy 1.5.25)
+
+A user's Antigravity chat on this Windows box raised 15 permission requests, one per shell command and file write, each offering only `allow` / `deny`. The mode picker showed Default, Accept edits and Plan, while on their Mac agy opens in Auto. Pass 73's `acp_live` run on 1.5.25 had also failed at its approval step. Probed on Windows Server 2025 Datacenter (build 26100.7462) against the managed agy 1.5.25. The probes were Node harnesses over `agy acp` stdio, plus `agy --help`, `agy acp --help`, `agy changelog`, agy's log under `~/.gemini/antigravity-cli/log` and the binary's strings.
+
+### Observed
+
+**Modes and Auto**
+- `session/new` lists `default` / `accept-edits` / `plan`, in `modes.availableModes` and in the `mode` config option.
+- `session/set_mode {modeId: "auto"}` answers `-32602 "Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet"`.
+- agy's log at start: "Terminal sandbox unavailable: sandboxing on Windows requires Windows 11 24H2 or later with the August 2026 or later update: process security environments are not supported: The specified module could not be found."
+- agy's changelog:
+  - Auto first came to Linux and macOS, later "Windows 11 version 24H2 and later for personal Google Accounts";
+  - the default Agent Mode is Auto "wherever Auto mode is available and in Default elsewhere";
+  - `agy acp` offers `auto` "wherever the CLI itself offers Auto mode".
+- No Windows build difference and no Chimaera filter: the adapter takes agy's list as sent.
+
+**What asks** (fresh temporary workspaces, tiny billed turns)
+- `default`: 1 `session/request_permission`, for `echo probe-shell`. Writing a new `probe.txt` did not ask; that is why Pass 73's `allow.txt` step found no request.
+- `accept-edits`: the shell command asked; a new file and an edit of an existing `notes.txt` did not.
+- The ask in `accept-edits` carries `_meta.antigravity.autoReview {decision: "escalated", mode: "accept-edits", trigger: {type: "default_fallback"}}`, on the request params and on the row's `pending` `tool_call_update`. The unasked calls carried none.
+- `initialize` advertises `agentCapabilities._meta.antigravity.autoReview: true`. It also advertises `sessionCapabilities.fork` (new; ACP `session/fork`, not adopted).
+- Options are still `allow` (allow_once) / `deny` (reject_once) only.
+
+**`--dangerously-skip-permissions`**
+- On `agy acp` and the TUI, "Auto-approve all tool permission requests". agy's system command denylist still blocks, and plan approval still waits.
+- The session lists the same three modes and opens in `default`. The same command-and-write turn raised 0 requests against 1 without the flag.
+- Unknown mode ids (`always-proceed`, `turbo`, `bypassPermissions`, `dangerously-skip-permissions`, `yolo`) answer "Unknown mode: …".
+- agy's `toolPermission` setting (`always-proceed` "(turbo)", `request-review`, `strict`, `proceed-in-sandbox`) lives in the user's global agy settings, and `agy acp` takes no `--settings`; not probed.
+
+### Adopted
+
+- `TESTED_AGY_CLI_VERSION` = 1.5.25. No adapter change: the `autoReview` metadata is ignored, and the card is unchanged.
+- `acp_live`'s approval case (allow / deny / stop) asks `agy acp` for a shell command instead of a file write. The agent picks the command, since its shell may be Windows PowerShell, and the check reads a UTF-16 file as PowerShell 5.1's `>` writes it. The standalone server keeps the file-write prompt.
+- The facts are in [acp.md](acp.md#runtimes-and-launch) and acp.md's Permissions section; the chat-mode and agents feature pages say Auto follows the host.
+
+### Not adopted
+
+- A launch-gated no-prompt mode (agy's `--dangerously-skip-permissions`, a relaunch in place on `session/resume`): chat does not offer Claude's launch-gated Bypass permissions either. One decision for every agent: martinappberg/chimaera#527.
+
+### Gate
+
+- `CHIMAERA_TEST_AGY_ACP=<managed agy.exe 1.5.25> cargo test -p chimaera-agent --test acp_live antigravity -- --ignored --test-threads=1 --nocapture`, the Antigravity case of `just chat-smoke-acp`, passed in 124 s. It covers streaming, replay, same-id resume, model readback, the combined model id, the shell-output preamble, the question form, the steered turn and allow / deny / stop with queue cancellation. The Grok and Cursor cases were not run here; Cursor's ran in Pass 74.
+
+## Pass 76 — 2026-12-06: Cursor's own updater against a managed copy (cursor 2026.12.04-3564be9)
 
 Cursor's TUI advertises "Run `cursor-agent update`", and the managed install had never been checked against it (left open by Pass 74).
 

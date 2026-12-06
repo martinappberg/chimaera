@@ -417,3 +417,65 @@ fn an_abandoned_save_writes_nothing_more() {
     assert!(saved.is_empty());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
+
+#[test]
+fn windows_names_follow_the_create_inputs_rules() {
+    for ok in [
+        "notes.txt",
+        "my notes (1).txt",
+        ".gitignore",
+        "console.log",
+        "COM10",
+        "lpt",
+        "nul-ish.txt",
+    ] {
+        assert_eq!(upload::windows_name_error(ok), None, "{ok}");
+    }
+    for bad in [
+        "a:b.txt",
+        "C:x",
+        "what?.png",
+        "pipe|.txt",
+        "q\".txt",
+        "<a>.md",
+        "star*.rs",
+        "trail.",
+        "space ",
+        "aux",
+        "AUX.txt",
+        "nul.tar.gz",
+        "Con",
+        "com1.log",
+        "LPT9",
+        "com¹.txt",
+        "CONIN$",
+        "conout$.txt",
+    ] {
+        assert!(upload::windows_name_error(bad).is_some(), "{bad}");
+    }
+}
+
+/// A Mac or Linux client can drop a name Windows can't hold. Before the
+/// check, `a:b.txt` left an empty `.a` whose bytes sat in an alternate data
+/// stream, and `aux.txt` was created literally under a `\?\` path, where
+/// Explorer can neither open nor delete it.
+#[cfg(windows)]
+#[tokio::test]
+async fn folder_upload_refuses_names_windows_cannot_hold() {
+    let state = test_state();
+    let dir = test_dir("folder-upload-windows-names");
+    for name in ["a%3Ab.txt", "C%3Ax", "aux.txt", "trail."] {
+        let uri = format!(
+            "/api/v1/fs/upload?dir={}&name={name}",
+            dir.to_string_lossy()
+        );
+        let (status, body) = post_upload(&state, &uri, Body::from("hi")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("Windows"),
+            "{body}"
+        );
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}

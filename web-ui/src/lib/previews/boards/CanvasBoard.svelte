@@ -17,6 +17,7 @@
   import { isRoot, isUnder } from "../../shared/paths";
   import { openPath, pathPaneFrom } from "../../shared/openPath";
   import { activateUrl } from "../../shared/urlOpen";
+  import { PRIMARY } from "../../shared/keys";
   import { followDocHref, showLinkHint } from "../docLinks";
   import FileIcon from "../../shared/FileIcon.svelte";
   import {
@@ -270,7 +271,7 @@
         {@const hit = resolved[n.file]}
         {@const img = imageUrls[n.file]}
         {#if img !== undefined}
-          <button class="cv-image" onclick={(e) => openFile(n, e)} title="{n.file} — open (⌘-click: beside)">
+          <button class="cv-image" onclick={(e) => openFile(n, e)} title="{n.file} — open ({PRIMARY.click}: beside)">
             <img src={img} alt={fileName(n.file)} draggable="false" />
           </button>
         {:else}
@@ -279,7 +280,7 @@
             class:missing={hit === null}
             disabled={hit === null}
             onclick={(e) => openFile(n, e)}
-            title={hit === null ? `${n.file} — not found` : `${hit?.path ?? n.file} — open (⌘-click: beside)`}
+            title={hit === null ? `${n.file} — not found` : `${hit?.path ?? n.file} — open (${PRIMARY.click}: beside)`}
           >
             <span class="cv-row">
               <FileIcon path={n.file} size={16} />

@@ -99,7 +99,7 @@
     type LinkCtrl,
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
-  import { terminalInput } from "./lib/chat/runCommand";
+  import { lineClear, runShellAt, terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
@@ -323,6 +323,7 @@
     fontChord,
     isMac,
     isReloadWindowKey,
+    isFullScreenKey,
     matchChord,
     menuChord,
     REFERENCE_CHORD,
@@ -338,6 +339,7 @@
     closeThisWindow,
     droppedPaths,
     isNativeShell,
+    nativeMenuAction,
     onMissionControl,
     onFocusSession,
     referencesLocalDrops,
@@ -2762,10 +2764,9 @@
     // rc files never read it and it is not echoed twice; a shell without the
     // integration gets it after the wait, as typed-ahead input.
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
-    // A reused prompt may hold something half-typed: Ctrl-U clears the line
-    // first (bash, zsh and fish, emacs and vi insert modes alike), so the
-    // command never runs glued to it.
-    const text = reuse ? `\x15${input}` : input;
+    // A reused prompt may hold something half-typed: the line is cleared
+    // first (`lineClear`), so the command never runs glued to it.
+    const text = reuse ? `${lineClear(runShellAt(chat.cwd))}${input}` : input;
     // No pooled socket yet (the tab is still mounting): the one-shot socket
     // sends once the server is ready.
     if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
@@ -2949,6 +2950,14 @@
       e.preventDefault();
       e.stopPropagation();
       requestWindowReload();
+      return;
+    }
+    // Toggle Full Screen's F11 in the Windows app: the page has the menu
+    // there, so it runs the chord, modal or not, as the native menu would.
+    if (isNativeShell() && isFullScreenKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void nativeMenuAction("fullscreen");
       return;
     }
     // A shown modal owns the keyboard: workbench chords stand down behind it
