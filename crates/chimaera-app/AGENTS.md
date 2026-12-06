@@ -52,7 +52,7 @@ One line each; the full ownership per file is in the
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
 | `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
-| `tauri.windows.conf.json` · `installer-hooks.nsh` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` | Windows bundling: the NSIS installer's settings, its wording and header placement (MUI2 defines through Tauri's hooks include; no forked template), its bitmaps, and the tile-less Windows `icon.ico` (exe, taskbar, tray, shortcuts). `npm run icon:windows` regenerates all three (never hand-edit them); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
+| `tauri.windows.conf.json` · `installer/` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` · `crates/chimaera-app/scripts/nsis-upstream.mjs` | Windows bundling, a one-click installer: `installer/installer.nsi` forks Tauri's NSIS template (every change marked `chimaera:`; a double-click takes Tauri's passive path, then opens the app), `installer/window.nsh` (the hooks include) restyles MUI2's window into one compact view, `installer/English.nsh` holds every string (UTF-8 with no BOM: the bundler adds one). `nsis-upstream.mjs` prints the installed CLI's template for re-merging. `icons/windows/icon.ico` is the tile-less Windows icon (exe, taskbar, tray, shortcuts, the installer's window); `npm run icon:windows` regenerates it (never hand-edit it); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
 
 ## Invariants / gotchas
 
@@ -67,6 +67,13 @@ One line each; the full ownership per file is in the
 - **The active-install ping never grows silently:** a new `Payload` field means the
   key-set test, the Worker in `infra/active-ping/`, TELEMETRY.md and a release note
   change together ([feature](../../docs/features/telemetry.md)).
+- **The Windows installer is a fork of the pinned Tauri CLI's template;** bumping
+  `@tauri-apps/cli` means merging its new template into `installer/installer.nsi`
+  first (`update.rs`'s tests fail until the fork's header names the new version), and
+  the fork must keep reading the updater's `/P` `/S` `/UPDATE` `/R` `/ARGS`, and must keep
+  stopping a running daemon from its folder in-band (`POST /api/v1/stop`) before Restart
+  Manager's hard close
+  ([feature](../../docs/features/native-app.md#windows-the-native-daemon-beta)).
 - **Keep `Entitlements.plist` wired in;** updater signing is release-only, and
   only the signed-bundle plugin smoke catches a hardened-runtime kill
   ([detail](REFERENCE.md#signing-notarization-and-the-plugin-smoke)).

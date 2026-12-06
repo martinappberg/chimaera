@@ -397,27 +397,61 @@ app-build` (never the root `cargo`).
   per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
   switch with the installed app
   ([notifications](notifications.md#native-notifications-the-app)).
-- **Installer and icon.** The Windows build is an NSIS installer (`tauri.windows.conf.json`), a
-  per-user install as before (no admin prompt), English only with no language dialog. Tauri's
-  template is used as is (no forked `.nsi`); the branding is configuration:
-  - `icons/windows/`: the icon, a header bitmap (the mark and "chimaera" on white, MUI2's header
-    band) and a welcome/finish sidebar in the light rail palette (`#f3f3f5`, with an `#e3e3e7`
-    hairline where it meets the white page).
-  - `crates/chimaera-app/installer-hooks.nsh`, which Tauri includes ahead of its page macros: the welcome and
-    finish wording, "Open chimaera" for the launch checkbox, and the header bitmap at the
-    header's right end (on the left, MUI2's default, the wordmark ran into each page title). It
-    defines no install hook. `bundle.copyright` (Windows only) replaces NSIS's own "Nullsoft
-    Install System" line on the bottom divider and fills the exe's copyright field.
-  - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, installer and
-    uninstaller) is not the macOS tile, which read as a small grey glyph in a white box there:
-    the mark fills the frame, its hexagon filled in charcoal under the dark-theme silver ramp, so
-    it holds on a light and a dark taskbar. 16 to 32 px are solved so the strokes land on whole
-    pixels, with a smaller "C" and, below 32, flat silver.
-
-  `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
-  regenerates the three assets from the brand mark's geometry through headless Edge, so the
-  wordmark is set in the system UI font the app uses; `--preview <dir>` also writes PNGs for review.
-  The bitmaps are 1x: at a display scale above 100% MUI2 stretches them, slightly soft.
+- **Installer and icon.** The Windows build is a one-click NSIS installer
+  (`tauri.windows.conf.json`): a double-click shows one small window (the mark, "chimaera", a
+  status line and a thin progress bar), installs per user (no admin prompt), opens the app and
+  closes once the app's window is up. There are no pages and no Next or Finish. The window follows
+  the Windows app theme (light or dark) and scales with the display. Over an existing install it
+  installs in place, whatever the version (no "Already installed" page); the desktop shortcut is
+  made on a first install only, so a deleted one stays deleted. If chimaera is running, it asks
+  before closing it and its daemon (which runs from the same exe), and if the install stops, the
+  status line says why and the title bar's close box works again. `/D=<dir>` still picks the
+  folder and `/NS` skips shortcuts.
+  - **How.** `crates/chimaera-app/installer/installer.nsi` forks Tauri's template
+    (`bundle.windows.nsis.template`; tauri-bundler 2.10.3 from `@tauri-apps/cli` 2.12.3), with
+    every change marked `chimaera:`. A run with neither `/P` nor `/S` sets Tauri's own
+    `$PassiveMode`, the path the updater already takes, so the pages skip themselves and the
+    install, update-in-place and shortcut logic stay upstream's. On top, it remembers the run was a
+    double-click, asks before closing a running app, and opens the app at the end, waiting (at
+    most 10 s) for a visible `Tauri Window` owned by the installed exe.
+    `installer/window.nsh` (wired in as the hooks include) restyles MUI2's window at run time: it
+    hides the wizard frame, shrinks the client and lays out each page in DPI-scaled pixels, with
+    Segoe UI Variable where Windows has it. `installer/English.nsh` (`customLanguageFiles`)
+    holds every string, Tauri's included (UTF-8 with no BOM of its own: the bundler adds one).
+  - **Updates** run the same installer with `/P /UPDATE /R` (passive) or `/S`
+    (`tauri-plugin-updater`): the same compact window says "Updating…" and `/R` relaunches the
+    app; under `/S` nothing shows. A run the updater starts closes a running app without asking,
+    as upstream.
+  - **Uninstall** (Apps & features) asks one question in the same window, "Remove chimaera from
+    this PC?", with an "Also delete its web view data" box (`%LOCALAPPDATA%\dev.chimaera.app`, the
+    WebView2 profile; `~/.chimaera` always stays) and Uninstall / Cancel. It then shows
+    "Removing…", says it is done, and closes. `/P` skips the question.
+  - **A running daemon.** The daemon is the same `chimaera.exe` (`--daemon`), so before install or
+    uninstall touches the folder, the installer finds chimaera running from it: any process Restart
+    Manager sees using the exe, or a daemon its manifest names (`~/.chimaera/manifest.json`,
+    `~/.chimaera-dev/data/manifest.json`, `$CHIMAERA_HOME/data/manifest.json`) whose process image
+    is in the install folder. That second check catches a daemon whose exe file was replaced under
+    it, which Restart Manager misses. A double-click or an interactive uninstall asks first. Then
+    the daemon gets the stop the app's updater sends (`POST /api/v1/stop`, so its sessions carry
+    over to the next start), from a hidden PowerShell that reads the manifest itself, so the token
+    is never on a command line or in output. A daemon still alive 10 s later is terminated, and
+    upstream's Restart Manager close ends whatever is left (an app window). Daemons from other
+    folders, dev checkouts among them, are never touched. With nothing running, no PowerShell starts.
+  - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
+    `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
+    updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
+    built into the installed CLI; diff it against the fork's base,
+    Tauri's own template (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi in tag `tauri-bundler-v2.10.3` of
+    `tauri-apps/tauri`), carry the changes over, then bump the versions in the fork's header.
+    `bundle.copyright` fills the exe's copyright field.
+  - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, and the
+    installer's and uninstaller's window) is not the macOS tile, which read as a small grey glyph in
+    a white box there: the mark fills the frame, its hexagon filled in charcoal under the
+    dark-theme silver ramp, so it holds on a light and a dark taskbar. 16 to 32 px are solved so
+    the strokes land on whole pixels, with a smaller "C" and, below 32, flat silver.
+    `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
+    regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
+    writes PNGs for review.
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
   connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
   hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
