@@ -802,7 +802,17 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
 
+  ; chimaera: GetSize writes its "Size: Files:" line to the status line and
+  ; ends with SetDetailsPrint both; the window is held unpainted while it runs,
+  ; then gets its own status back.
+  LockWindow on
   ${GetSize} "$INSTDIR" "/M=uninstall.exe /S=0K /G=0" $0 $1 $2
+  SetDetailsPrint none
+  ${IfNot} ${Silent}
+    Push $ChimaeraStatus
+    Call ChimaeraSetStatus
+  ${EndIf}
+  LockWindow off
   IntOp $0 $0 + ${ESTIMATEDSIZE}
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "$0"
