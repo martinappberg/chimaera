@@ -146,7 +146,7 @@ mod unix {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "sh".to_string());
-        let mut cmd = Command::new(&shell);
+        let mut cmd = Command::from(chimaera_core::proc::command(&shell));
         // A leading dash is how sshd starts a login shell: it reads the
         // account's profile, as `ssh -t host` does.
         cmd.arg0(format!("-{name}"));
