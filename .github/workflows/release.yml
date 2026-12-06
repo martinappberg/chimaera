@@ -373,9 +373,8 @@ jobs:
       contents: write
       # azure/login's OIDC token, for the signed build only.
       id-token: write
-    # The signed build compiles the app crate twice: tauri-build watches a
-    # `capabilities` directory this app does not have, so cargo rebuilds the
-    # crate (and its LTO link) on every `tauri build`, after the compile step too.
+    # The signed build compiles before it logs in to Azure, then signs inside
+    # `tauri build`: give it more room than the unsigned path.
     timeout-minutes: ${{ vars.AZURE_SIGNING_ACCOUNT != '' && 90 || 60 }}
     env:
       SIGN_WINDOWS: ${{ vars.AZURE_SIGNING_ACCOUNT != '' }}
