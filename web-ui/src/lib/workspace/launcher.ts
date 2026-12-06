@@ -72,6 +72,8 @@ export interface AgentInfo {
 
 export interface AgentPrerequisite {
   text: string;
+  /** A command that fixes it, shown to copy (never run by the UI). */
+  command: string | null;
   url: string;
   label: string;
 }
@@ -301,6 +303,7 @@ function normalizePrerequisite(raw: unknown): AgentPrerequisite | null {
   if (typeof p.text !== "string" || !p.text || typeof p.url !== "string" || !p.url.startsWith("https://")) return null;
   return {
     text: p.text.slice(0, 512),
+    command: typeof p.command === "string" && p.command ? p.command.slice(0, 200) : null,
     url: p.url.slice(0, 512),
     label: typeof p.label === "string" && p.label ? p.label.slice(0, 64) : "Learn more",
   };

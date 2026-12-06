@@ -30,9 +30,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Where Git for Windows is downloaded; claude's own messages name it.
-pub(crate) const INSTALL_URL: &str = "https://git-scm.com/downloads/win";
-
 /// The variable claude reads for a Git Bash outside the default folders.
 const PATH_VAR: &str = "CLAUDE_CODE_GIT_BASH_PATH";
 
@@ -71,7 +68,8 @@ pub(crate) fn catalog_notice(settings: &[PathBuf]) -> Option<serde_json::Value> 
         serde_json::json!({
             "text": "Git for Windows isn't installed, so Claude Code runs commands in \
                      PowerShell. Hooks, skills and scripts written for bash may fail.",
-            "url": INSTALL_URL,
+            "command": crate::git::install::WINDOWS_COMMAND,
+            "url": crate::git::install::WINDOWS_URL,
             "label": "Get Git for Windows",
         })
     })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildIndex, repoForPath, type GitEntry, type GitRepo, type GitStatus } from "./git";
+import { buildIndex, gitInstallAdvice, repoForPath, type GitEntry, type GitEnv, type GitRepo, type GitStatus } from "./git";
 
 function entry(path: string): GitEntry {
   return {
@@ -48,5 +48,38 @@ describe("repoForPath", () => {
     expect(repoForPath(repos, "C:/w/subway/x.rs")?.path).toBe("C:/w");
     expect(repoForPath(repos, "D:/w/x.rs")).toBeNull();
     expect(repoForPath(repos, "C:/w")?.path).toBe("C:/w");
+  });
+});
+
+describe("gitInstallAdvice", () => {
+  const env = (extra: Partial<GitEnv>): GitEnv => ({
+    ok: false,
+    path: "git",
+    source: "path",
+    version: null,
+    raw: null,
+    min: "2.15",
+    ...extra,
+  });
+
+  it("follows the daemon's host", () => {
+    const mac = gitInstallAdvice(
+      env({ install: { host: "macos", command: "xcode-select --install", url: "https://git-scm.com/downloads/mac", clt_missing: true, modules: false } }),
+    );
+    expect(mac).toEqual({ host: "macos", command: "xcode-select --install", url: "https://git-scm.com/downloads/mac", cltMissing: true, modules: false });
+    const linux = gitInstallAdvice(env({ install: { host: "linux", command: null, url: "https://git-scm.com/downloads/linux", modules: true } }));
+    expect(linux.command).toBeNull();
+    expect(linux.modules).toBe(true);
+    expect(linux.cltMissing).toBe(false);
+  });
+
+  it("drops a link that isn't https", () => {
+    expect(gitInstallAdvice(env({ install: { host: "linux", url: "javascript:alert(1)" } })).url).toBeNull();
+  });
+
+  it("keeps an older daemon's advice", () => {
+    expect(gitInstallAdvice(env({ windows: true })).command).toBe("winget install --id Git.Git -e");
+    expect(gitInstallAdvice(env({ windows: false }))).toMatchObject({ host: "unknown", modules: true, command: null });
+    expect(gitInstallAdvice(null).host).toBe("unknown");
   });
 });

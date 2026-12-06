@@ -6662,7 +6662,7 @@
 {#if $uploadJobs.length > 0}
   <div class="upload-jobs" role="status" aria-live="polite">
     {#each $uploadJobs as job (job.id)}
-      <div class="upload-job" class:err={job.error !== null}>
+      <div class="upload-job" class:err={job.error !== null} class:notice={job.notice === true}>
         {#if job.error === null}
           {#if job.progress === null}
             <span class="upload-spinner" aria-hidden="true"></span>
@@ -9034,6 +9034,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* A copy that had to leave links out names them: let it wrap and read. */
+  .upload-job.notice {
+    border-radius: 10px;
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--edge));
+  }
+
+  .upload-job.notice .upload-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .upload-spinner {

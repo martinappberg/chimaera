@@ -4314,14 +4314,18 @@ fn resolve_direct(
     bases: &[PathBuf],
     strict: bool,
 ) -> Option<(PathBuf, &'static str)> {
+    let touch = |path: &Path| {
+        if ladder_may_touch(path, bases) {
+            resolve_entry(path)
+        } else {
+            None
+        }
+    };
     let expanded = expand_tilde(candidate).ok()?;
     if expanded.is_absolute() {
-        return resolve_entry(&expanded);
+        return touch(&expanded);
     }
-    if let Some(hit) = bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(&expanded)))
-    {
+    if let Some(hit) = bases.iter().find_map(|base| touch(&base.join(&expanded))) {
         return Some(hit);
     }
     if strict {
@@ -4331,9 +4335,74 @@ fn resolve_direct(
         .strip_prefix("a/")
         .or_else(|| candidate.strip_prefix("b/"))
         .filter(|rest| !rest.is_empty())?;
-    bases
-        .iter()
-        .find_map(|base| resolve_entry(&base.join(rest)))
+    bases.iter().find_map(|base| touch(&base.join(rest)))
+}
+
+/// UNC servers a link may name without the request standing on them: this
+/// machine (loopback SMB) and WSL's file server (not SMB at all).
+#[cfg(windows)]
+const LOCAL_UNC_SERVERS: [&str; 4] = ["localhost", "127.0.0.1", "wsl$", "wsl.localhost"];
+
+/// A Windows path's root, as far as [`ladder_may_touch`] cares.
+#[cfg(windows)]
+#[derive(PartialEq)]
+enum WindowsRoot {
+    /// A drive (`C:\`, `\\?\C:\`), or no prefix at all (relative, `\x`).
+    Local,
+    /// A UNC share's server, lower-cased (`\\srv\share`, `\\?\UNC\srv\share`).
+    Unc(String),
+    /// A device namespace (`\\.\pipe\x`) or another verbatim path
+    /// (`\\?\GLOBALROOT\…`, `\\?\Volume{…}\`).
+    Device,
+}
+
+#[cfg(windows)]
+fn windows_root(path: &Path) -> WindowsRoot {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => WindowsRoot::Local,
+            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+                let server = server.to_string_lossy().to_ascii_lowercase();
+                // `//./x` and `//?/x` written with forward slashes parse as
+                // UNC, yet Windows reads them as device paths.
+                if server == "." || server == "?" {
+                    WindowsRoot::Device
+                } else {
+                    WindowsRoot::Unc(server)
+                }
+            }
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => WindowsRoot::Device,
+        },
+        _ => WindowsRoot::Local,
+    }
+}
+
+/// Whether the link ladder may stat `path`. Its candidates come from text a
+/// terminal or an agent printed, and on Windows a stat is not always a local
+/// look: a UNC path makes Windows connect and sign in (SMB, NTLM) to the
+/// server the text names, and a device path opens a pipe or a device. So
+/// only a drive path, or a UNC path on this machine, WSL, or a server one of
+/// the request's bases stands on (the folders the session and workspace are
+/// in). Everything elsewhere.
+#[cfg(windows)]
+fn ladder_may_touch(path: &Path, bases: &[PathBuf]) -> bool {
+    match windows_root(path) {
+        WindowsRoot::Local => true,
+        WindowsRoot::Device => false,
+        WindowsRoot::Unc(server) => {
+            LOCAL_UNC_SERVERS.contains(&server.as_str())
+                || std::env::var("COMPUTERNAME").is_ok_and(|me| me.eq_ignore_ascii_case(&server))
+                || bases
+                    .iter()
+                    .any(|base| windows_root(base) == WindowsRoot::Unc(server.clone()))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ladder_may_touch(_path: &Path, _bases: &[PathBuf]) -> bool {
+    true
 }
 
 /// What the workspace index says about one candidate.
@@ -4832,11 +4901,125 @@ fn unique_dest(to: &Path) -> PathBuf {
     to.to_path_buf() // give up after 10k — the copy then fails loudly
 }
 
+/// Why a link could not be recreated as a link.
+#[derive(Debug)]
+enum LinkError {
+    /// The OS refused for lack of privilege: on Windows a symbolic link needs
+    /// an administrator or Developer Mode. The copy carries on without it.
+    /// Unix never answers it outside the tests that simulate it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Refused,
+    /// Any other failure, which fails the copy as every other entry would.
+    Io(std::io::Error),
+}
+
+/// Makes the link `to` pointing at `target` (the source link's own text,
+/// relative or absolute); `dir` says the source was a directory link, which
+/// Windows records as a different kind.
+type MakeLink<'a> = &'a dyn Fn(&Path, &Path, bool) -> Result<(), LinkError>;
+
+/// The OS's own link creation. Unix never answers [`LinkError::Refused`], so
+/// a link there is copied as a link or the copy fails, as before.
+fn make_link(target: &Path, to: &Path, dir: bool) -> Result<(), LinkError> {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, to).map_err(LinkError::Io)
+    }
+    // std asks for the unprivileged create Developer Mode allows; without it
+    // or an administrator the answer is ERROR_PRIVILEGE_NOT_HELD.
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
+        made.map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+                LinkError::Refused
+            } else {
+                LinkError::Io(err)
+            }
+        })
+    }
+}
+
+/// How many paths of each kind a copy report names; the counts stay exact.
+const COPY_REPORT_NAMES: usize = 20;
+
+/// Links a copy could not recreate as links (only when the OS refused to make
+/// one): those whose target's contents stand in their place, and those left
+/// out. Paths are relative to the copied item.
+#[derive(Debug, Default, Serialize)]
+struct LinkReport {
+    copied_targets: usize,
+    skipped: usize,
+    copied_target_paths: Vec<String>,
+    skipped_paths: Vec<String>,
+}
+
+impl LinkReport {
+    fn is_empty(&self) -> bool {
+        self.copied_targets == 0 && self.skipped == 0
+    }
+
+    fn note(&mut self, root: &Path, from: &Path, copied_target: bool) {
+        let rel = from.strip_prefix(root).unwrap_or(from);
+        let name = if rel.as_os_str().is_empty() {
+            from.file_name().map(Path::new).unwrap_or(from)
+        } else {
+            rel
+        };
+        let name = name.to_string_lossy().into_owned();
+        let (count, names) = if copied_target {
+            (&mut self.copied_targets, &mut self.copied_target_paths)
+        } else {
+            (&mut self.skipped, &mut self.skipped_paths)
+        };
+        *count += 1;
+        if names.len() < COPY_REPORT_NAMES {
+            names.push(name);
+        }
+    }
+
+    /// The copy/move response: the new path, and `links` only when a link
+    /// could not be recreated, so an ordinary copy answers as it always did.
+    fn response(&self, to: &Path) -> serde_json::Value {
+        let mut body = json!({ "path": wire_path(to) });
+        if !self.is_empty() {
+            body["links"] = json!(self);
+        }
+        body
+    }
+}
+
 /// Recursively copy `src` to `dst` (which must not yet exist). Symlinks are
 /// recreated as links, never followed (matching the download zip walk); files
 /// stream through `std::io::copy` (bounded internal buffer — never `read` the
 /// whole file into RAM); `entries` counts against [`MAX_COPY_ENTRIES`].
-fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result<()> {
+///
+/// Where the OS refuses to make a symbolic link (Windows without Developer
+/// Mode or an administrator), the link's target is copied in its place: a
+/// file always; a directory only when it lies inside the copied tree and does
+/// not hold the link (so the copy neither leaves the tree nor loops). Any
+/// other link is left out. Both are recorded in the returned report, so the
+/// caller can say so instead of answering a plain success.
+fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result<LinkReport> {
+    copy_recursive_with(src, dst, entries, &make_link)
+}
+
+fn copy_recursive_with(
+    src: &Path,
+    dst: &Path,
+    entries: &mut usize,
+    link: MakeLink<'_>,
+) -> anyhow::Result<LinkReport> {
+    let mut report = LinkReport::default();
+    // The tree a directory link's target must stay inside; resolved lazily,
+    // since only a refused link needs it.
+    let mut tree: Option<Option<PathBuf>> = None;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
         *entries += 1;
@@ -4845,23 +5028,57 @@ fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result
         }
         let meta = std::fs::symlink_metadata(&from)
             .with_context(|| format!("{}: cannot read", from.display()))?;
+        let mut descend = meta.is_dir();
         if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                let link = std::fs::read_link(&from)?;
-                std::os::unix::fs::symlink(&link, &to)
-                    .with_context(|| format!("{}: failed to recreate symlink", to.display()))?;
-            }
-            // A junction is recreated as one (no privileges needed); a
-            // symbolic link is left out, since making one needs Developer
-            // Mode or an administrator.
+            // A junction is recreated as one: no privilege needed.
             #[cfg(windows)]
             if junction::exists(&from).unwrap_or(false) {
                 let target = junction::get_target(&from)?;
                 junction::create(&target, &to)
                     .with_context(|| format!("{}: failed to recreate junction", to.display()))?;
+                continue;
             }
-        } else if meta.is_dir() {
+            let target = match std::fs::read_link(&from) {
+                Ok(target) => target,
+                // Another name-surrogate reparse point (a WSL link, say) that
+                // std can't read: say it was left out.
+                #[cfg(windows)]
+                Err(_) => {
+                    report.note(src, &from, false);
+                    continue;
+                }
+                #[cfg(not(windows))]
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("{}: cannot read link", from.display())));
+                }
+            };
+            match link(&target, &to, is_directory_link(&meta)) {
+                Ok(()) => continue,
+                Err(LinkError::Io(err)) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("{}: failed to recreate symlink", to.display())));
+                }
+                Err(LinkError::Refused) => {}
+            }
+            let tree = tree
+                .get_or_insert_with(|| chimaera_core::paths::canonicalize(src).ok())
+                .as_deref();
+            match std::fs::metadata(&from) {
+                Ok(resolved) if resolved.is_file() => {}
+                Ok(resolved) if resolved.is_dir() && dir_link_stays_inside(&from, tree) => {
+                    descend = true;
+                }
+                // Dangling, a directory outside the tree, or something that is
+                // neither file nor directory.
+                _ => {
+                    report.note(src, &from, false);
+                    continue;
+                }
+            }
+            report.note(src, &from, true);
+        }
+        if descend {
             std::fs::create_dir(&to)
                 .with_context(|| format!("{}: failed to create directory", to.display()))?;
             for entry in std::fs::read_dir(&from)
@@ -4879,7 +5096,24 @@ fn copy_recursive(src: &Path, dst: &Path, entries: &mut usize) -> anyhow::Result
                 .with_context(|| format!("{} → {}: copy failed", from.display(), to.display()))?;
         }
     }
-    Ok(())
+    Ok(report)
+}
+
+/// A directory link whose target may be copied in its place: the target lies
+/// inside `tree` (the canonical copied item), and the folder holding the link
+/// is not inside the target, which would copy the link again forever.
+fn dir_link_stays_inside(link: &Path, tree: Option<&Path>) -> bool {
+    let Some(tree) = tree else { return false };
+    let Ok(target) = chimaera_core::paths::canonicalize(link) else {
+        return false;
+    };
+    let Some(holder) = link
+        .parent()
+        .and_then(|p| chimaera_core::paths::canonicalize(p).ok())
+    else {
+        return false;
+    };
+    is_within(&target, tree) && !is_within(&holder, &target)
 }
 
 /// `child` is `ancestor` itself or lies beneath it (both already canonical) —
@@ -4934,14 +5168,223 @@ pub(crate) async fn copy(
             }
         }
         let mut entries = 0usize;
-        if let Err(err) = copy_recursive(&from, &to, &mut entries) {
-            // Leave no half-copy behind on failure.
-            let _ = std::fs::remove_dir_all(&to).or_else(|_| std::fs::remove_file(&to));
-            return Err(err);
-        }
-        Ok(MutateOutcome::Done(json!({ "path": wire_path(&to) })))
+        let report = match copy_recursive(&from, &to, &mut entries) {
+            Ok(report) => report,
+            Err(err) => {
+                // Leave no half-copy behind on failure.
+                remove_partial_copy(&to);
+                return Err(err);
+            }
+        };
+        Ok(MutateOutcome::Done(report.response(&to)))
     };
     run_mutation(&state, work, &[&raw_from, &raw_to]).await
+}
+
+/// Remove what a failed copy left at `to`, never following a link: Windows
+/// removes a directory link as a directory, Unix as a file.
+fn remove_partial_copy(to: &Path) {
+    let _ = std::fs::remove_dir_all(to)
+        .or_else(|_| std::fs::remove_dir(to))
+        .or_else(|_| std::fs::remove_file(to));
+}
+
+#[cfg(test)]
+mod copy_link_tests {
+    use super::*;
+
+    /// A link-maker that answers as Windows does without Developer Mode or an
+    /// administrator, on every platform.
+    fn refuse(_: &Path, _: &Path, _: bool) -> Result<(), LinkError> {
+        Err(LinkError::Refused)
+    }
+
+    /// Make the fixture link `at` → `target`; None where this process may not
+    /// make symbolic links (Windows without the privilege), so the test skips.
+    fn link(target: &str, at: &Path, dir: bool) -> Option<()> {
+        #[cfg(unix)]
+        let made = {
+            let _ = dir;
+            std::os::unix::fs::symlink(target, at)
+        };
+        #[cfg(windows)]
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, at)
+        } else {
+            std::os::windows::fs::symlink_file(target, at)
+        };
+        match made {
+            Ok(()) => Some(()),
+            #[cfg(windows)]
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                eprintln!("skipped: this process can't make symbolic links");
+                None
+            }
+            Err(err) => panic!("{}: {err}", at.display()),
+        }
+    }
+
+    /// `src/` holding a file, a folder, and links of every kind the fallback
+    /// tells apart: a file link, a directory link inside the tree, one
+    /// outside it, one that holds itself, and a dangling one.
+    fn fixture(label: &str) -> Option<(PathBuf, PathBuf)> {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-copy-links-{label}-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..6]
+        ));
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(src.join("file.txt"), "f").unwrap();
+        std::fs::write(src.join("sub").join("inner.txt"), "i").unwrap();
+        std::fs::write(root.join("outside").join("secret.txt"), "s").unwrap();
+        link("file.txt", &src.join("file_link"), false)?;
+        link("sub", &src.join("dir_in"), true)?;
+        link(
+            &format!("..{}outside", std::path::MAIN_SEPARATOR),
+            &src.join("dir_out"),
+            true,
+        )?;
+        link(".", &src.join("sub").join("loop"), true)?;
+        link("nope.txt", &src.join("dangling"), false)?;
+        Some((root, src))
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        for name in &mut names {
+            *name = name.replace('\\', "/");
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_refused_link_copies_its_target_inside_the_tree_and_reports_the_rest() {
+        let Some((root, src)) = fixture("refused") else {
+            return;
+        };
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src, &dst, &mut entries, &refuse).unwrap();
+
+        // A file link becomes the file; a directory link inside the tree
+        // becomes a real folder holding the target's contents.
+        let file_link = std::fs::symlink_metadata(dst.join("file_link")).unwrap();
+        assert!(file_link.is_file());
+        assert_eq!(std::fs::read_to_string(dst.join("file_link")).unwrap(), "f");
+        assert!(std::fs::symlink_metadata(dst.join("dir_in"))
+            .unwrap()
+            .is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("dir_in").join("inner.txt")).unwrap(),
+            "i"
+        );
+        // Outside the tree, holding itself, or dangling: left out, and said.
+        for gone in ["dir_out", "dangling", "sub/loop", "dir_in/loop"] {
+            assert!(
+                std::fs::symlink_metadata(dst.join(gone)).is_err(),
+                "{gone} should be left out"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub").join("inner.txt")).unwrap(),
+            "i"
+        );
+        assert_eq!(report.copied_targets, 2);
+        assert_eq!(
+            sorted(report.copied_target_paths.clone()),
+            ["dir_in", "file_link"]
+        );
+        assert_eq!(report.skipped, 4);
+        assert_eq!(
+            sorted(report.skipped_paths.clone()),
+            ["dangling", "dir_in/loop", "dir_out", "sub/loop"]
+        );
+
+        let body = report.response(&dst);
+        assert_eq!(body["links"]["skipped"], 4);
+        assert_eq!(body["path"], wire_path(&dst));
+    }
+
+    #[test]
+    fn a_copied_link_alone_becomes_its_target_when_refused() {
+        let Some((root, src)) = fixture("alone") else {
+            return;
+        };
+        let dst = root.join("dir_in copy");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src.join("dir_in"), &dst, &mut entries, &refuse).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("inner.txt")).unwrap(), "i");
+        assert_eq!(report.copied_target_paths, ["dir_in"]);
+        // Its self-holding link is still left out: no copy forever.
+        assert_eq!(sorted(report.skipped_paths), ["loop"]);
+    }
+
+    #[test]
+    fn links_the_os_makes_are_copied_as_links_with_nothing_to_report() {
+        let Some((root, src)) = fixture("allowed") else {
+            return;
+        };
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive(&src, &dst, &mut entries).unwrap();
+        assert!(report.is_empty());
+        for kept in ["file_link", "dir_in", "dir_out", "dangling", "sub/loop"] {
+            let meta = std::fs::symlink_metadata(dst.join(kept)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{kept} should stay a link");
+        }
+        assert_eq!(
+            std::fs::read_link(dst.join("file_link")).unwrap(),
+            Path::new("file.txt")
+        );
+        // No `links` on the wire for an ordinary copy.
+        assert!(report.response(&dst).get("links").is_none());
+    }
+
+    #[test]
+    fn any_other_link_failure_fails_the_copy() {
+        let Some((root, src)) = fixture("broken") else {
+            return;
+        };
+        let fail =
+            |_: &Path, _: &Path, _: bool| Err(LinkError::Io(std::io::Error::other("disk on fire")));
+        let mut entries = 0;
+        let err = copy_recursive_with(&src, &root.join("dst"), &mut entries, &fail).unwrap_err();
+        assert!(format!("{err:#}").contains("disk on fire"), "{err:#}");
+    }
+
+    #[test]
+    fn the_report_names_at_most_its_cap_but_counts_every_link() {
+        let mut report = LinkReport::default();
+        let root = Path::new("r");
+        for n in 0..COPY_REPORT_NAMES + 5 {
+            report.note(root, &root.join(format!("l{n}")), false);
+        }
+        assert_eq!(report.skipped, COPY_REPORT_NAMES + 5);
+        assert_eq!(report.skipped_paths.len(), COPY_REPORT_NAMES);
+    }
+
+    /// A junction needs no privilege, so it is recreated as one even where
+    /// symbolic links are refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_recreated_where_symlinks_are_refused() {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-copy-links-junction-{}-{}",
+            std::process::id(),
+            &chimaera_core::generate_token()[..6]
+        ));
+        let src = root.join("src");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        junction::create(root.join("target"), src.join("j")).unwrap();
+        let dst = root.join("dst");
+        let mut entries = 0;
+        let report = copy_recursive_with(&src, &dst, &mut entries, &refuse).unwrap();
+        assert!(report.is_empty());
+        assert!(junction::exists(dst.join("j")).unwrap());
+    }
 }
 
 #[derive(Deserialize)]
@@ -4991,20 +5434,36 @@ pub(crate) async fn move_(
                 )));
             }
         }
+        let mut report = LinkReport::default();
         match std::fs::rename(&from, &to) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Copy across the boundary, then unlink the source — but only
                 // once the copy has fully succeeded (never lose data on a
-                // partial copy).
+                // partial copy, nor a link the copy had to leave out).
                 let mut entries = 0usize;
-                if let Err(err) = copy_recursive(&from, &to, &mut entries) {
-                    let _ = std::fs::remove_dir_all(&to).or_else(|_| std::fs::remove_file(&to));
-                    return Err(err);
+                report = match copy_recursive(&from, &to, &mut entries) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        remove_partial_copy(&to);
+                        return Err(err);
+                    }
+                };
+                if report.skipped > 0 {
+                    remove_partial_copy(&to);
+                    anyhow::bail!(
+                        "nothing moved: {} link(s) can't be recreated on the other drive ({})",
+                        report.skipped,
+                        report.skipped_paths.join(", ")
+                    );
                 }
                 let src_meta = std::fs::symlink_metadata(&from)?;
                 if src_meta.is_dir() {
                     std::fs::remove_dir_all(&from).with_context(|| {
+                        format!("{}: copied but failed to remove", from.display())
+                    })?;
+                } else if is_directory_link(&src_meta) {
+                    std::fs::remove_dir(&from).with_context(|| {
                         format!("{}: copied but failed to remove", from.display())
                     })?;
                 } else {
@@ -5021,7 +5480,7 @@ pub(crate) async fn move_(
                 )));
             }
         }
-        Ok(MutateOutcome::Done(json!({ "path": wire_path(&to) })))
+        Ok(MutateOutcome::Done(report.response(&to)))
     };
     run_mutation(&state, work, &[&raw_from, &raw_to]).await
 }
@@ -5145,6 +5604,52 @@ impl TicketStore {
         if let Some(t) = self.tickets.get_mut(ticket) {
             t.expires = Instant::now() - Duration::from_secs(1);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ladder_touch_tests {
+    use super::*;
+
+    fn may(path: &str, bases: &[&str]) -> bool {
+        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
+        ladder_may_touch(Path::new(path), &bases)
+    }
+
+    #[test]
+    fn drives_and_relative_paths_are_local() {
+        assert!(may("C:/Users/me/x.rs", &[]));
+        assert!(may(r"C:\Users\me\x.rs", &[]));
+        assert!(may(r"\\?\C:\Users\me\x.rs", &[]));
+        assert!(may("src/x.rs", &[]));
+    }
+
+    #[test]
+    fn device_paths_are_never_touched() {
+        for path in [
+            r"\\.\pipe\chimaera",
+            "//./pipe/chimaera",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\x",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\x",
+            "//?/C:/x",
+        ] {
+            assert!(!may(path, &["C:/w"]), "{path}");
+        }
+        // Not even when a base is one.
+        assert!(!may(r"\\.\pipe\x\y", &[r"\\.\pipe\x"]));
+    }
+
+    #[test]
+    fn a_share_is_touched_only_on_a_server_the_request_stands_on() {
+        assert!(!may("//evil.example/share/x.txt", &["C:/w"]));
+        assert!(!may(r"\\?\UNC\evil.example\share\x.txt", &["C:/w"]));
+        assert!(may("//FS/proj/x.txt", &["C:/w", "//fs/share/w"]));
+        assert!(may(r"\\fs\other\x.txt", &["//fs/share/w"]));
+        assert!(!may("//fs2/share/x.txt", &["//fs/share/w"]));
+        assert!(may("//localhost/C$/x.txt", &[]));
+        assert!(may(r"\\wsl.localhost\Ubuntu\home\me", &[]));
+        assert!(may(r"\\wsl$\Ubuntu\home\me", &[]));
     }
 }
 

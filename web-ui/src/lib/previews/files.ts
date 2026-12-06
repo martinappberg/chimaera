@@ -767,40 +767,59 @@ export async function fsRename(from: string, to: string): Promise<string> {
 }
 
 /**
+ * Links a copy or move could not recreate as links (a Windows host refuses a
+ * symbolic link without Developer Mode or an administrator): those whose
+ * target's contents stand in their place, and those left out. Counts are
+ * exact; the path lists (relative to the copied item) stop at 20.
+ */
+export interface FsLinkReport {
+  copied_targets: number;
+  skipped: number;
+  copied_target_paths: string[];
+  skipped_paths: string[];
+}
+
+/** A copy's or move's answer: the canonical new path, and `links` only when
+ *  a link could not be recreated. */
+export interface FsTransferResult {
+  path: string;
+  links?: FsLinkReport;
+}
+
+/**
  * Copy a file/dir/symlink (POST /fs/copy). `to` is the full destination path.
  * `unique` picks a free "name copy" sibling instead of a 409 on collision.
- * Resolves to the canonical new path. Prefer fsCopyOp (workspace/fsEvents) so
- * open surfaces refresh.
+ * Resolves to the canonical new path, with what happened to links it could
+ * not recreate. Prefer fsCopyOp (workspace/fsEvents) so open surfaces refresh.
  */
 export async function fsCopy(
   from: string,
   to: string,
   onConflict: "fail" | "unique" = "fail",
-): Promise<string> {
-  const body = await json<{ path: string }>(
+): Promise<FsTransferResult> {
+  return json<FsTransferResult>(
     await api("/fs/copy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ from, to, on_conflict: onConflict }),
     }),
   );
-  return body.path;
 }
 
 /**
  * Move a file/dir/symlink (POST /fs/move). `to` is the full destination path;
- * an existing target is a 409. Resolves to the canonical new path. Prefer
+ * an existing target is a 409. Resolves to the canonical new path (and, for
+ * a move across drives, the links it had to copy as their targets). Prefer
  * fsMoveOp (workspace/fsEvents) so open surfaces refresh + tabs follow.
  */
-export async function fsMove(from: string, to: string): Promise<string> {
-  const body = await json<{ path: string }>(
+export async function fsMove(from: string, to: string): Promise<FsTransferResult> {
+  return json<FsTransferResult>(
     await api("/fs/move", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ from, to }),
     }),
   );
-  return body.path;
 }
 
 /**
