@@ -321,6 +321,25 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
+/// Windows: when `pid`'s process was created, in whole seconds since the Unix
+/// epoch; `None` if it can't be opened or asked. Windows recycles pids
+/// quickly, so a recorded pid names the process it was recorded for only
+/// while this still matches the time recorded with it.
+#[cfg(windows)]
+pub fn pid_started_at(pid: u32) -> Option<u64> {
+    windows::pid_started_at(pid)
+}
+
+/// Windows: [`kill_pid`], but only while the process was created within
+/// `started` (seconds since the Unix epoch). The check and the
+/// `TerminateProcess` go through one handle, which pins the process object,
+/// so a pid recycled in between can't be the one ended. Returns whether the
+/// request was delivered.
+#[cfg(windows)]
+pub fn kill_pid_started_within(pid: u32, started: std::ops::RangeInclusive<u64>) -> bool {
+    windows::kill_pid_started_within(pid, started)
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io;
@@ -512,6 +531,45 @@ mod windows {
         unsafe { TerminateProcess(process.0, 1) != 0 }
     }
 
+    /// Seconds between 1601-01-01 (the `FILETIME` epoch) and 1970-01-01.
+    const FILETIME_UNIX_OFFSET_SECS: u64 = 11_644_473_600;
+
+    /// The creation time of the process behind `process`, in Unix seconds.
+    fn created_at(process: &OwnedHandle) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is open with query rights; the four FILETIMEs
+        // outlive the call, which fills them.
+        let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) };
+        if ok == 0 {
+            return None;
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (ticks / 10_000_000).checked_sub(FILETIME_UNIX_OFFSET_SECS)
+    }
+
+    pub(super) fn pid_started_at(pid: u32) -> Option<u64> {
+        created_at(&open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)
+    }
+
+    pub(super) fn kill_pid_started_within(
+        pid: u32,
+        started: std::ops::RangeInclusive<u64>,
+    ) -> bool {
+        let Some(process) =
+            open_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
+            return false;
+        };
+        if !created_at(&process).is_some_and(|secs| started.contains(&secs)) {
+            return false;
+        }
+        // SAFETY: the handle is open with terminate rights.
+        unsafe { TerminateProcess(process.0, 1) != 0 }
+    }
+
     /// The pids of the processes running in `job`, at most 64 (tests).
     #[cfg(test)]
     pub(super) fn job_pids(job: &OwnedHandle) -> Vec<u32> {
@@ -610,6 +668,54 @@ mod tests {
         let pid = child.id();
         child.wait().expect("wait");
         assert!(!pid_alive(pid));
+    }
+
+    /// A process's creation time reads as "just now" in Unix seconds, and a
+    /// guarded kill ends it only when that time is inside the range given.
+    #[cfg(windows)]
+    #[test]
+    fn a_guarded_kill_needs_the_recorded_start_time() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        // Ends the child if an assertion fails first.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let before = now();
+        let mut child = Reap(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn ping"),
+        );
+        let after = now();
+        let pid = child.0.id();
+        let started = pid_started_at(pid).expect("a live child's start time");
+        assert!(
+            (before.saturating_sub(1)..=after + 1).contains(&started),
+            "{before} <= {started} <= {after}"
+        );
+
+        // A record whose time is not this process's: nothing is ended.
+        assert!(!kill_pid_started_within(pid, 0..=started - 10));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "ended on a stale time"
+        );
+
+        assert!(kill_pid_started_within(pid, started..=started));
+        let ended = std::time::Instant::now();
+        child.0.wait().expect("wait");
+        assert!(ended.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[cfg(windows)]

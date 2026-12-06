@@ -31,6 +31,19 @@ pub async fn run() -> anyhow::Result<()> {
         println!("stale manifest (pid {} dead), removed", manifest.pid);
         return Ok(());
     }
+    // Windows recycles pids fast: after a daemon died without removing its
+    // manifest, the pid may be some other process of this user's, which the
+    // fallback below would end. Only a process created when the manifest
+    // says the daemon started is the daemon.
+    #[cfg(windows)]
+    if !daemon_alive(&manifest) {
+        manifest.remove_if_owned()?;
+        println!(
+            "stale manifest (pid {} is now another process, left running), removed",
+            manifest.pid
+        );
+        return Ok(());
+    }
 
     request_stop(&manifest).await?;
     let died = wait_for_exit(&manifest, Duration::from_secs(5)).await;
@@ -61,10 +74,51 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the manifest's daemon is still running. Unix: its pid is alive
+/// (see [`Manifest::is_alive`]). Windows: its pid is alive and that process
+/// was created within [`started_window`] — a process that can't be shown to
+/// be the daemon is not treated as it.
+fn daemon_alive(manifest: &Manifest) -> bool {
+    #[cfg(unix)]
+    {
+        manifest.is_alive()
+    }
+    #[cfg(windows)]
+    {
+        manifest.is_alive()
+            && chimaera_core::proc::pid_started_at(manifest.pid)
+                .is_some_and(|secs| started_window(manifest).contains(&secs))
+    }
+}
+
+/// How long before writing its manifest a daemon's process may have been
+/// created: its startup (handoff, listener) runs before `started_at` is read.
+#[cfg(windows)]
+const STARTUP_SECS: u64 = 600;
+
+/// `started_at` is truncated to whole seconds, read after the process began.
+#[cfg(windows)]
+const CLOCK_SLACK_SECS: u64 = 2;
+
+/// The creation times (Unix seconds) a process may have and still be the
+/// daemon `manifest` records. A pid recycled after the daemon died names a
+/// process created after `started_at`, outside this window.
+#[cfg(windows)]
+fn started_window(manifest: &Manifest) -> std::ops::RangeInclusive<u64> {
+    manifest.started_at.saturating_sub(STARTUP_SECS)..=manifest.started_at + CLOCK_SLACK_SECS
+}
+
+/// `TerminateProcess` the manifest's pid, only while it is still the daemon
+/// (checked on the handle that ends it).
+#[cfg(windows)]
+fn end_daemon(manifest: &Manifest) {
+    chimaera_core::proc::kill_pid_started_within(manifest.pid, started_window(manifest));
+}
+
 async fn wait_for_exit(manifest: &Manifest, grace: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + grace;
     while tokio::time::Instant::now() < deadline {
-        if !manifest.is_alive() {
+        if !daemon_alive(manifest) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -89,7 +143,7 @@ async fn request_stop(manifest: &Manifest) -> anyhow::Result<()> {
             "the daemon did not take the stop request ({e:#}); ending pid {}",
             manifest.pid
         );
-        chimaera_core::proc::kill_pid(manifest.pid);
+        end_daemon(manifest);
     }
     Ok(())
 }
@@ -102,7 +156,7 @@ async fn force_stop(manifest: &Manifest) -> bool {
         "pid {} still running 5s after the stop request; ending it (its sessions are lost)",
         manifest.pid
     );
-    chimaera_core::proc::kill_pid(manifest.pid);
+    end_daemon(manifest);
     wait_for_exit(manifest, Duration::from_secs(2)).await
 }
 
@@ -283,53 +337,116 @@ mod tests {
     /// Windows: the stop request goes to the daemon's route; a daemon that
     /// takes it but doesn't exit is ended after the grace and its manifest
     /// removed, and one that refuses it is ended at once. Another node's
-    /// record is never touched. One test: all cases relocate `CHIMAERA_HOME`.
+    /// record is never touched, and neither is a live process whose pid a
+    /// stale manifest names but which started after it (a recycled pid): the
+    /// manifest goes, the process keeps running. One test: all cases
+    /// relocate `CHIMAERA_HOME`.
     #[cfg(windows)]
     #[tokio::test]
     async fn kill_stops_through_the_route_then_ends_the_pid() {
-        let home = std::env::temp_dir().join(format!("chimaera-kill-test-{}", std::process::id()));
+        // Puts `CHIMAERA_HOME` back when the test ends, pass or panic: `home`
+        // is removed then, and a later test in this process that resolves a
+        // per-user dir would make the folder again.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("CHIMAERA_HOME", home),
+                    None => std::env::remove_var("CHIMAERA_HOME"),
+                }
+            }
+        }
+        // A stand-in process, ended when dropped so a failed assertion
+        // leaves no `ping` running.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let home = chimaera_core::test_support::temp_path(format!(
+            "chimaera-kill-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&home).unwrap();
+        let _restore = Restore(std::env::var_os("CHIMAERA_HOME"));
         std::env::set_var("CHIMAERA_HOME", &home);
-        let manifest_for = |pid: u32, port: u16, hostname: String| Manifest {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let manifest_for = |pid: u32, port: u16, hostname: String, started_at: u64| Manifest {
             hostname,
             port,
             token: "t".into(),
             pid,
             version: "0.0.0".into(),
-            started_at: 0,
+            started_at,
             build: None,
             slurm_job_id: None,
             runtime_leases: false,
         };
         let sleeper = || {
-            std::process::Command::new("ping")
-                .args(["-n", "60", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn ping")
+            Reap(
+                std::process::Command::new("ping")
+                    .args(["-n", "60", "127.0.0.1"])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn ping"),
+            )
         };
         let here = chimaera_core::this_node().expect("the test host has a name");
 
         let mut bystander = sleeper();
-        manifest_for(bystander.id(), 1, "chimaera-other-login-node".into())
-            .write()
-            .unwrap();
+        manifest_for(
+            bystander.0.id(),
+            1,
+            "chimaera-other-login-node".into(),
+            now(),
+        )
+        .write()
+        .unwrap();
         run().await.expect("kill run");
         assert!(
-            bystander.try_wait().unwrap().is_none(),
+            bystander.0.try_wait().unwrap().is_none(),
             "another node's pid ended"
         );
         assert!(
             Manifest::load().unwrap().is_some(),
             "another node's manifest removed"
         );
-        let _ = bystander.kill();
-        let _ = bystander.wait();
+        drop(bystander);
+
+        // A daemon that died an hour ago without removing its manifest, whose
+        // pid now names an unrelated live process: nothing is asked or ended,
+        // and the stale record goes.
+        let mut recycled = sleeper();
+        let (port, served) = stub("200 OK").await;
+        manifest_for(recycled.0.id(), port, here.clone(), now() - 3600)
+            .write()
+            .unwrap();
+        run().await.expect("kill run");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            recycled.0.try_wait().unwrap().is_none(),
+            "a recycled pid's process was ended"
+        );
+        assert!(
+            Manifest::load().unwrap().is_none(),
+            "a stale manifest stayed"
+        );
+        assert!(!served.is_finished(), "a stale manifest's port was asked");
+        served.abort();
+        drop(recycled);
 
         // Takes the request, never exits: ended after the grace.
         let mut daemon = sleeper();
         let (port, served) = stub("200 OK").await;
-        manifest_for(daemon.id(), port, here.clone())
+        manifest_for(daemon.0.id(), port, here.clone(), now())
             .write()
             .unwrap();
         let started = std::time::Instant::now();
@@ -339,26 +456,26 @@ mod tests {
             started.elapsed() >= Duration::from_secs(5),
             "ended before the grace"
         );
-        assert!(daemon.wait().is_ok());
+        assert!(daemon.0.wait().is_ok());
         assert!(
             Manifest::load().unwrap().is_none(),
             "a dead daemon's manifest stays"
         );
+        drop(daemon);
 
         // Refuses the request: ended at once.
         let mut daemon = sleeper();
         let (port, _served) = stub("404 Not Found").await;
-        manifest_for(daemon.id(), port, here).write().unwrap();
+        manifest_for(daemon.0.id(), port, here, now())
+            .write()
+            .unwrap();
         let started = std::time::Instant::now();
         run().await.expect("kill run");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "waited out a refused stop"
         );
-        assert!(daemon.wait().is_ok());
+        assert!(daemon.0.wait().is_ok());
         assert!(Manifest::load().unwrap().is_none());
-
-        std::env::remove_var("CHIMAERA_HOME");
-        std::fs::remove_dir_all(&home).ok();
     }
 }
