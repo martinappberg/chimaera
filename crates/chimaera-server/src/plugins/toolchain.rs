@@ -328,17 +328,17 @@ fn current_name(dir: &Path) -> Option<String> {
             .take(256)
             .read_to_string(&mut text)
             .ok()?;
-        let name = text.trim();
-        (!name.is_empty() && !name.contains('\\')).then(|| name.to_string())
+        Some(text.trim().to_string())
     }
 }
 
-/// The installed version's folder and record (blocking).
+/// The installed version's folder and record (blocking). The name must be
+/// one a manifest could give a version (`packs::version_name`): a pointer a
+/// setup program rewrote to `..\x`, `C:x` or `C:\x` would otherwise lead
+/// `dir.join` out of the tool's folder.
 fn current(dir: &Path) -> Option<(PathBuf, Record)> {
     let name = current_name(dir)?;
-    if name.starts_with('.') || name.contains('/') {
-        return None;
-    }
+    let name = super::packs::version_name(name.as_bytes())?;
     let version_dir = dir.join(name);
     let record = read_record(&version_dir)?;
     Some((version_dir, record))
@@ -3178,8 +3178,20 @@ mod tests {
             assert_eq!(rec.version, v);
         }
         assert!(std::fs::metadata(dir.join("current")).unwrap().is_file());
-        std::fs::write(dir.join("current"), "..\\elsewhere").unwrap();
-        assert!(current(&dir).is_none());
+        // A path, even to a real version folder with its record, is no name.
+        let absolute = dir.join("2.0.0").display().to_string();
+        let drive_relative = absolute.replacen(":\\", ":", 1);
+        for escape in [
+            "..\\elsewhere",
+            "C:elsewhere",
+            &drive_relative,
+            &absolute,
+            "\\\\host\\share",
+            "current",
+        ] {
+            std::fs::write(dir.join("current"), escape).unwrap();
+            assert!(current(&dir).is_none(), "{escape}");
+        }
         assert!(free_bytes(&dir).is_some_and(|b| b > 0));
         let home = |name: &str| (name == "USERPROFILE").then(|| r"C:\Users\me".to_string());
         assert_eq!(

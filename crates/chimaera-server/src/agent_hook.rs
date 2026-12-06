@@ -235,7 +235,8 @@ fn shell_word(s: &str) -> Option<String> {
 /// - `%` is literal to bash and PowerShell; `cmd.exe` is judged on the whole
 ///   line ([`cmd_would_expand`]).
 /// - A backtick (PowerShell's escape, even inside double quotes), a double
-///   quote and control characters can't be written.
+///   quote (`"`, or U+201C–U+201E, which PowerShell reads as one) and
+///   control characters can't be written.
 ///
 /// What can't be written is `None`: the caller leaves that settings entry
 /// out, logged.
@@ -247,7 +248,11 @@ fn shell_word(s: &str) -> Option<String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_word(s: &str) -> Option<String> {
     let s = plain_windows_path(s)?;
-    if s.is_empty() || s.chars().any(|c| matches!(c, '"' | '`') || c.is_control()) {
+    if s.is_empty()
+        || s.chars().any(|c| {
+            matches!(c, '"' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}') || c.is_control()
+        })
+    {
         return None;
     }
     let chars: Vec<char> = s.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
@@ -1160,6 +1165,9 @@ mod tests {
             r"C:\a$ b\c.exe",
             r"C:\a`b\c.exe",
             r#"C:\a"b\c.exe"#,
+            "C:\\a\u{201C}b\\c.exe",
+            "C:\\a\u{201D}b\\c.exe",
+            "C:\\a\u{201E}b\\c.exe",
             "C:\\a\nb",
             r"\\.\pipe\chimaera",
             r"\\?\Volume{0b1c}\c.exe",
