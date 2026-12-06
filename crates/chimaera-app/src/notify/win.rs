@@ -11,13 +11,18 @@
 //! - **Take-back.** Each toast carries a tag derived from its identifier and
 //!   a group, so `remove` takes it out of the notification centre like
 //!   macOS does.
-//! - **Clicks** arrive as the toast's `Activated` event, in this process,
-//!   for as long as the toast is on screen. With no COM activator registered
-//!   a click on one already in the notification centre goes nowhere.
+//! - **Clicks.** A click on the popup is the toast's `Activated` event. A
+//!   click on a toast already in the notification centre reaches an app only
+//!   through COM: Windows creates the class its shortcut names as
+//!   `ToastActivatorCLSID` and calls `INotificationActivationCallback::Activate`
+//!   with the toast's `launch` string, which carries the toast's identifier
+//!   ([`activator`]). The class is registered in this process only, never in
+//!   the registry, so such a click lands while the app runs and is lost after
+//!   it quits. One click can arrive both ways; the second is dropped.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use windows::core::{IInspectable, HSTRING};
@@ -38,10 +43,6 @@ const POWERSHELL_APP_ID: &str =
     "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
 /// Every toast's group: `remove` names a toast by tag + group.
 const GROUP: &str = "chimaera";
-/// The newest toasts, held so their `Activated` handlers stay registered
-/// after the popup leaves the screen.
-static SHOWN: Mutex<VecDeque<ToastNotification>> = Mutex::new(VecDeque::new());
-const MAX_SHOWN: usize = 32;
 
 fn app_id() -> &'static str {
     APP_ID.get().map_or(POWERSHELL_APP_ID, String::as_str)
@@ -58,8 +59,172 @@ pub(crate) fn init(app: &AppHandle) {
         installed,
         super::toast_identity::checkout().as_deref(),
     );
-    if let Some(app_id) = super::toast_identity::apply(&identity) {
-        let _ = APP_ID.set(app_id);
+    let Some(applied) = super::toast_identity::apply(&identity) else {
+        return;
+    };
+    if applied.activator {
+        activator::register(super::toast_identity::activator_clsid(&applied.app_id));
+    }
+    let _ = APP_ID.set(applied.app_id);
+}
+
+/// A toast was clicked, by whichever path told us first.
+fn clicked(id: &str) {
+    // Both the popup's `Activated` event and the COM activator can report
+    // the same click.
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    {
+        let mut last = crate::shell::lock(&LAST);
+        if last
+            .as_ref()
+            .is_some_and(|(seen, at)| seen == id && at.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        *last = Some((id.to_string(), Instant::now()));
+    }
+    if let Some(app) = APP.get() {
+        super::clicked(app, id);
+    }
+}
+
+/// The toast's `launch` string: its identifier, percent-encoded, since the
+/// identifier's field separator is a control character XML refuses.
+fn launch_arg(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_launch_arg(arg: &str) -> Option<String> {
+    let bytes = arg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The toast activator: a COM class this process registers for the CLSID
+/// its Start-menu shortcut names, which Windows creates when a toast in the
+/// notification centre is clicked.
+mod activator {
+    use std::ffi::c_void;
+
+    use windows::core::{implement, IUnknown, Interface, Ref, BOOL, GUID, PCWSTR};
+    use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl,
+        CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, REGCLS_MULTIPLEUSE,
+    };
+    use windows::Win32::UI::Notifications::{
+        INotificationActivationCallback, INotificationActivationCallback_Impl,
+        NOTIFICATION_USER_INPUT_DATA,
+    };
+
+    #[implement(INotificationActivationCallback)]
+    struct Activator;
+
+    impl INotificationActivationCallback_Impl for Activator_Impl {
+        fn Activate(
+            &self,
+            _app_id: &PCWSTR,
+            args: &PCWSTR,
+            _data: *const NOTIFICATION_USER_INPUT_DATA,
+            _count: u32,
+        ) -> windows::core::Result<()> {
+            // SAFETY: Windows passes a NUL-terminated string (or null).
+            let args = if args.is_null() {
+                String::new()
+            } else {
+                unsafe { args.to_string() }.unwrap_or_default()
+            };
+            tracing::info!("toast activated from the notification centre");
+            match super::parse_launch_arg(&args) {
+                Some(id) => super::clicked(&id),
+                None => {
+                    if let Some(app) = super::APP.get() {
+                        crate::shell::activate_app(app, false);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[implement(IClassFactory)]
+    struct Factory;
+
+    impl IClassFactory_Impl for Factory_Impl {
+        fn CreateInstance(
+            &self,
+            outer: Ref<IUnknown>,
+            iid: *const GUID,
+            object: *mut *mut c_void,
+        ) -> windows::core::Result<()> {
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            let activator: INotificationActivationCallback = Activator.into();
+            // SAFETY: `iid` and `object` come from COM for this call.
+            unsafe { activator.query(iid, object).ok() }
+        }
+
+        fn LockServer(&self, _lock: BOOL) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Register the class for the life of the process, on a thread of its own
+    /// in the multithreaded apartment (the main thread's apartment belongs to
+    /// tao/WebView2), so calls arrive on COM's own threads.
+    pub(super) fn register(clsid: u128) {
+        let spawned = std::thread::Builder::new()
+            .name("toast-activator".into())
+            .spawn(move || {
+                // SAFETY: COM initialized for this thread, which never ends,
+                // so the class object stays registered while the app runs.
+                let registered = unsafe {
+                    CoInitializeEx(None, COINIT_MULTITHREADED)
+                        .ok()
+                        .and_then(|()| {
+                            let factory: IClassFactory = Factory.into();
+                            CoRegisterClassObject(
+                                &GUID::from_u128(clsid),
+                                &factory,
+                                CLSCTX_LOCAL_SERVER,
+                                REGCLS_MULTIPLEUSE,
+                            )
+                        })
+                };
+                match registered {
+                    Ok(_) => tracing::info!("toast activator registered"),
+                    Err(e) => {
+                        tracing::warn!("toast clicks in the notification centre go nowhere: {e}");
+                        return;
+                    }
+                }
+                loop {
+                    std::thread::park();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("could not start the toast activator: {e}");
+        }
     }
 }
 
@@ -102,7 +267,8 @@ fn toast_xml(toast: &Toast, silent: bool) -> String {
         _ => toast.body.clone(),
     };
     let mut xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text>",
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text>",
+        launch_arg(&toast.id),
         xml_escape(&toast.title),
     );
     if !body.is_empty() {
@@ -248,20 +414,11 @@ fn show(toast: Toast) -> windows::core::Result<()> {
     // A click on the toast's body (it has no buttons).
     notification.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
-            if let Some(app) = APP.get() {
-                super::clicked(app, &id);
-            }
+            clicked(&id);
             Ok(())
         },
     ))?;
     notifier.Show(&notification)?;
-    {
-        let mut shown = crate::shell::lock(&SHOWN);
-        shown.push_back(notification);
-        while shown.len() > MAX_SHOWN {
-            shown.pop_front();
-        }
-    }
     // Windows shows nothing while the app's or the user's notifications are
     // off, so the sound stays off with it.
     if let Some(file) = file {
@@ -348,6 +505,24 @@ mod tests {
             body: body.into(),
             sound: Some(Sound::Finished),
         }
+    }
+
+    #[test]
+    fn the_launch_string_round_trips_the_identifier() {
+        let id = "chimaera\u{1f}my host#2\u{1f}w-1\u{1f}s-1\u{1f}boot-7";
+        let arg = launch_arg(id);
+        assert!(
+            arg.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.%".contains(&b)),
+            "{arg}"
+        );
+        assert_eq!(parse_launch_arg(&arg).as_deref(), Some(id));
+        let t = toast("t", "", "");
+        assert!(
+            toast_xml(&t, true).starts_with(&format!("<toast launch=\"{}\">", launch_arg(&t.id)))
+        );
+        assert_eq!(parse_launch_arg("%zz"), None);
+        assert_eq!(parse_launch_arg("%4"), None);
     }
 
     #[test]
