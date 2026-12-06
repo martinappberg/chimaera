@@ -316,6 +316,11 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
   invisibly active. Claude's launch-gated Bypass permissions mode is not offered: structured chat
   sessions do not start with `--dangerously-skip-permissions`, so Claude would reject the switch.
+  Antigravity's modes are the ones agy lists. On `agy acp` that includes Auto only where agy's
+  terminal sandbox runs (Linux, macOS, Windows 11 24H2 and later). On Windows Server or an older
+  Windows, agy offers Default, Accept edits and Plan; both Default and Accept edits ask before each
+  shell command (PROTOCOL.md Pass 75). Its launch-only `--dangerously-skip-permissions` is not
+  offered, for the same reason Claude's Bypass permissions is not (martinappberg/chimaera#527).
   Grok Build advertises no modes over ACP; Chimaera offers Normal and Always-approve, switched
   with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
   turn ends). Plan is not offered yet: Grok asks the client to approve the plan in a request
