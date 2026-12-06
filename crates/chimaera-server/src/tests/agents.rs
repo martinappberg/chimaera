@@ -765,6 +765,7 @@ async fn a_failed_spawn_removes_its_runtime_files() {
     let workspace = lock(&state.workspaces).get(&ws_id).unwrap();
     let taken = inject_silent_agent(&state, "k");
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: Some(taken.clone()),
         name: None,

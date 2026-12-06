@@ -115,14 +115,18 @@ struct TermReplies {
 /// titled with its program's full path (`C:\\WINDOWS\\...\\powershell.exe`)
 /// until the program sets its own, and that names nothing the session's own
 /// naming (the shell, the agent's first prompt, the running command) doesn't
-/// name better, so it counts as no title. Any other title is kept.
+/// name better, so it counts as no title. cmd.exe appends the command it runs
+/// (`C:\\…\\cmd.exe - ping host`) and ConPTY never reports the title going
+/// back, so that form counts as no title too: the session's naming polls the
+/// running command itself. Any other title is kept.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn console_title(title: String) -> Option<String> {
+    let head = title
+        .split_once(" - ")
+        .map_or(title.as_str(), |(head, _)| head);
     // An elevated console prefixes its role in the user's language
     // ("Administrator: C:\\…\\pwsh.exe"), so the path is the title's tail.
-    let path = title
-        .rsplit_once(": ")
-        .map_or(title.as_str(), |(_, tail)| tail);
+    let path = head.rsplit_once(": ").map_or(head, |(_, tail)| tail);
     let bytes = path.as_bytes();
     let is_drive_path = bytes.len() > 3
         && bytes[0].is_ascii_alphabetic()

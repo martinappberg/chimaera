@@ -62,6 +62,7 @@ async fn ledger_resurrects_sessions_across_restart() {
         rows: 24,
         theme: "dark".to_string(),
         created_at: 0,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Codex,
             resume: None,
@@ -152,6 +153,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                 rows: 24,
                 theme: "dark".to_string(),
                 created_at: 0,
+                shell: None,
                 agent: None,
             },
             ledger::LedgerEntry {
@@ -163,6 +165,7 @@ async fn ledger_restore_disabled_still_lands_recents() {
                 rows: 24,
                 theme: "dark".to_string(),
                 created_at: 0,
+                shell: None,
                 agent: Some(ledger::LedgerAgent {
                     kind: agents::AgentKind::Claude,
                     resume: Some("conv-1".to_string()),
@@ -265,6 +268,7 @@ async fn journal_budget_spares_chats_the_ledger_resurrects() {
         rows: 40,
         theme: "dark".to_string(),
         created_at: 0,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
             resume: None,
@@ -390,6 +394,7 @@ fn ledger_shell(id: &str) -> ledger::LedgerEntry {
         rows: 24,
         theme: "dark".into(),
         created_at: 1,
+        shell: None,
         agent: None,
     }
 }
@@ -574,6 +579,7 @@ async fn mid_restore_ledger(
         rows: 40,
         theme: "dark".to_string(),
         created_at: 1_700_000_000,
+        shell: None,
         agent: Some(ledger::LedgerAgent {
             kind: agents::AgentKind::Claude,
             resume: None,

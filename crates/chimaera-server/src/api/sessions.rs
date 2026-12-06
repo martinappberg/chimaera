@@ -676,6 +676,7 @@ async fn spawn_requested(
     };
 
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: None,
         name: body.name,

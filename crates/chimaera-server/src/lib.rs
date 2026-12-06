@@ -60,6 +60,7 @@ mod shell_env;
 mod spawn;
 mod state;
 mod subagents;
+mod terminal_shell;
 mod thread_context;
 mod timeline;
 mod update;

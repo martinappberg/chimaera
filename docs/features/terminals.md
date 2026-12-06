@@ -14,8 +14,9 @@ with reconnect in `web-ui/src/lib/net/reconnect.ts`. Wire: `GET /ws/sessions/{id
 pipe), `POST /api/v1/sessions` (spawn), `POST /api/v1/sessions/{id}/exec`,
 `GET /api/v1/sessions/{id}/journal`. Rules: [rules/pty.md](../../.claude/rules/pty.md).
 
-**On Windows.** Terminals run on ConPTY (via portable-pty). The default shell is `pwsh.exe` if on
-PATH, else Windows PowerShell, else `%COMSPEC%`. PowerShell gets shell integration
+**On Windows.** Terminals run on ConPTY (via portable-pty). The automatic shell is `pwsh.exe` if on
+PATH, else Windows PowerShell, else `%COMSPEC%`; [Settings → Terminal → Shell](#choosing-the-shell)
+picks another. PowerShell gets shell integration
 (`shellint/integration.ps1`: OSC 133, 633;E, OSC 7), so command marks and integrated exec work;
 PowerShell loads the user's profiles as usual, and the integration script then puts the shim dir
 back in front of PATH and dot-sources the [Environment](environment.md#windows-powershell-preludes)
@@ -36,6 +37,55 @@ when the program exits. On Windows the workspace's [Environment](environment.md)
 applies, as it does to every session there: it is run apart and only the variables it sets are
 laid over the program's environment. The native app's login-node terminal uses it on Windows,
 where no shell sources a startup text; no UI offers it otherwise.
+
+## Choosing the shell
+
+- **What & when.** Settings → Terminal → **Shell** (`terminal.shell`) sets the shell new terminals
+  start. Automatic (the default, an empty value) is the login shell: `$SHELL`, else the passwd
+  entry, on macOS and Linux; PowerShell 7, else Windows PowerShell, else cmd.exe, on Windows. Use it
+  for Git Bash, cmd or WSL on Windows, or fish or a Homebrew bash on a Mac.
+- **How it's used.** The menu lists Automatic (naming the shell it starts), the shells found on
+  the host, and **Custom path…**, which takes a path or a name on PATH. The line under the menu
+  shows the chosen program and says when it gets no integration. A saved path the host doesn't
+  have reads "Not found on this host"; terminals then start the automatic shell. A choice applies
+  to terminals opened from then on. An open terminal keeps its shell, and a restart restores each
+  terminal with the shell it ran (the ledger records it; a shell since removed falls back to the
+  setting).
+- **Where it lives.** `crates/chimaera-server/src/terminal_shell.rs` (`terminal_program`, read per
+  spawn by `spawn.rs`; detection and `GET /api/v1/terminal/shells`), `settings.rs`
+  `terminal_shell`; the launch per shell is `chimaera_core::shellint::Flavor` and
+  `shell_launch_for`. Client: `web-ui/src/lib/settings/TerminalShellPicker.svelte` (a schema row,
+  `control: "terminal-shell"`) and `terminalShells.ts`.
+- **Key behaviors.** Detection runs on the daemon's host, so a remote workspace offers that
+  host's shells. macOS and Linux: `/etc/shells` (no `nologin`, `false`, `git-shell`), plus bash,
+  zsh and fish in `/opt/homebrew/bin`, `/usr/local/bin` and Linuxbrew, at most 32. Windows: pwsh
+  (PATH, then `Program Files\PowerShell\7`), Windows PowerShell, `%COMSPEC%`, Git Bash
+  (`<Git>\bin\bash.exe`, found beside the `git.exe` on PATH or in the usual install folders), and
+  `wsl.exe` only when a distribution is registered (`HKCU\…\Lxss` has a subkey; Windows ships
+  `wsl.exe` without one). Integration per shell:
+  - bash, zsh, fish (macOS, Linux) and PowerShell (Windows): marks, integrated exec, OSC 7 cwd,
+    shim dir and prelude, as before.
+  - Git Bash (any MSYS2 or Cygwin `bash.exe` outside the Windows directory): its own init file
+    (`bash-init-msys.sh`: the login files, the integration, the shim dir back first through
+    `cygpath`). The cwd report is the Windows path: `integration.bash` turns `/c/x` into `/c:/x`
+    and asks `cygpath -m` for any other folder. The prelude arrives as the captured environment,
+    as for cmd.exe, since it is PowerShell on Windows. The terminal is named "bash" (naming looks
+    past Git's `bin\bash.exe` launcher to the `usr\bin\bash.exe` it starts, and ignores the
+    `UCRT64:/c/…` title Git Bash's prompt sets).
+  - cmd.exe: no marks, sentinel exec; its folder follows `cd` through the OSC 7 in its `PROMPT`
+    (above). Its console title (`…\cmd.exe - <command>`, which ConPTY never reports going back) is
+    not used as the name.
+  - WSL (`wsl.exe`, or WSL's `bash.exe` in the Windows directory) and any other shell: plain. No
+    marks and no cwd tracking; exec uses the sentinel mode. A WSL shell's own startup is the
+    distribution's.
+  - pwsh on macOS or Linux: plain (no integration there yet).
+- **How to extend it.** Teach `Flavor::of` the new shell and give `shell_launch_for` its launch;
+  add its install folders to `detect` in `terminal_shell.rs`.
+- **Acceptance checks.** `cargo test -p chimaera-core shellint` (`flavor_per_shell_and_os`,
+  `windows_launch_shapes`, `git_bash_reports_a_windows_cwd` with Git installed),
+  `cargo test -p chimaera-server terminal_shell`, `web-ui` `settings/terminalShells.test.ts`.
+  Live: in the isolated preview pick each listed shell, open a terminal, and check that `cd` moves
+  the tab name (integrated shells) and that Automatic starts the login shell again.
 
 ## Persistent sessions & server-side state
 
