@@ -13,7 +13,7 @@
  * the same file.
  */
 
-import { ACTIONS, parseChord } from "../shared/keys";
+import { ACTIONS, isWindows, parseChord, PINNED } from "../shared/keys";
 import { themesOfKind, type ThemeDef } from "./themes";
 import { DICTATION_LANGUAGES } from "../chat/voiceLanguages";
 
@@ -527,7 +527,7 @@ const DEFS = {
     title: "Font Size",
     category: "Terminal",
     description:
-      "Default terminal text size in pixels. Individual panes can still override it with ⌘+/⌘− (persisted per pane).",
+      `Default terminal text size in pixels. Individual panes can still override it with ${PINNED.fontPlus} / ${PINNED.fontMinus} (persisted per pane).`,
     type: "number",
     default: 13.5,
     min: 9,
@@ -776,7 +776,7 @@ const DEFS = {
   "quickOpen.maxResults": {
     title: "Max Results",
     category: "Quick Open",
-    description: "Result rows the ⌘P palette shows.",
+    description: "Result rows the Quick Open palette shows.",
     type: "integer",
     default: 50,
     min: 10,
@@ -1044,7 +1044,9 @@ const DEFS = {
     default: "auto",
     options: [
       { value: "auto", label: "Auto" },
-      { value: "cmd", label: "⌘ / Meta" },
+      // Not on Windows: Meta is the Windows key there, and the OS keeps its
+      // chords (Win+E, Win+D…). A stored "cmd" reads as Auto (`sanitize`).
+      ...(isWindows ? [] : [{ value: "cmd", label: "⌘ / Meta" }]),
       { value: "ctrl-shift", label: "Ctrl+Shift" },
       { value: "alt", label: "Alt" },
     ],

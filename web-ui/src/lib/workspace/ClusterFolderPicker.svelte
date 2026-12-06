@@ -9,7 +9,7 @@
    * Typing works as in the workspace folder picker: the box filters this
    * folder (best matches first), or — starting with `/`, `~` or `$` — is a
    * path that completes from its folder's listing. ↑↓ pick, ↩ steps in,
-   * ⌫ on an empty box goes up, ⌘↩ adds the folder you're in.
+   * ⌫ on an empty box goes up, ⌘↩ (Ctrl+↵ off macOS) adds the folder you're in.
    */
   import { onMount } from "svelte";
   import {
@@ -19,6 +19,7 @@
     type ClusterWorkspace,
   } from "../net/native";
   import { modalFocus } from "../shared/modalFocus";
+  import { PRIMARY } from "../shared/keys";
   import { childPath, filterFolders, isTypedPath, parentPath, splitTypedPath } from "./cluster";
 
   interface Props {
@@ -393,7 +394,7 @@
             type="button"
             class="cta"
             disabled={!canAdd}
-            title="⌘↩"
+            title={PRIMARY.enter}
             onclick={() => void add(true)}>{busy ? "Adding…" : "Add and open"}</button
           >
         {:else}
@@ -401,7 +402,7 @@
             type="button"
             class="cta"
             disabled={!canAdd}
-            title="⌘↩"
+            title={PRIMARY.enter}
             onclick={() => void add(false)}>{busy ? "Adding…" : `Add ${targetName}`}</button
           >
         {/if}

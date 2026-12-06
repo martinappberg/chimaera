@@ -513,6 +513,16 @@ export const PINNED = {
 } as const;
 
 /**
+ * Labels for the fixed gestures that take the primary modifier (code that
+ * checks `metaKey || ctrlKey`): ⌘ on macOS, Ctrl elsewhere. Never "⌘" off
+ * macOS: on Windows that key is the Windows key, which the OS keeps.
+ */
+export const PRIMARY = {
+  enter: isMac ? "⌘↵" : "Ctrl+↵",
+  click: isMac ? "⌘-click" : "Ctrl-click",
+} as const;
+
+/**
  * The native app's menu-bar accelerators (⌘ on macOS, Ctrl elsewhere — fixed by
  * the menu bar, independent of the base-modifier setting). These fire only
  * inside the chimaera app, because a browser reserves ⌘W/⌘T/⌘N for itself; the

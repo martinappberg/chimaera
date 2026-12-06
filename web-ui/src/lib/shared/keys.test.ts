@@ -238,3 +238,41 @@ describe("Windows menu chords run in the page", () => {
     vi.resetModules();
   });
 });
+
+describe("primary-modifier labels", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  async function on(platform: string) {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("navigator", { platform });
+    vi.resetModules();
+    const keys = await import("./keys");
+    const schema = await import("../settings/schema");
+    const modifier = schema.settingDef("keys.modifier")!;
+    return { keys, schema, modifier };
+  }
+
+  it("say ⌘ on macOS and Ctrl elsewhere", async () => {
+    expect((await on("MacIntel")).keys.PRIMARY).toEqual({ enter: "⌘↵", click: "⌘-click" });
+    for (const platform of ["Win32", "Linux x86_64"]) {
+      const { keys, schema } = await on(platform);
+      expect(keys.PRIMARY).toEqual({ enter: "Ctrl+↵", click: "Ctrl-click" });
+      const all = schema.SETTINGS.map((d) => `${d.title} ${d.description}`).join("\n");
+      expect(all, platform).not.toContain("⌘+");
+      expect(all, platform).not.toContain("⌘P");
+    }
+  });
+
+  it("offer the Meta base modifier everywhere but Windows, where a stored one reads as Auto", async () => {
+    for (const platform of ["MacIntel", "Linux x86_64"]) {
+      const { schema, modifier } = await on(platform);
+      expect(schema.sanitize(modifier, "cmd"), platform).toBe("cmd");
+    }
+    const { schema, modifier } = await on("Win32");
+    expect(modifier.options?.map((o) => o.value)).toEqual(["auto", "ctrl-shift", "alt"]);
+    expect(schema.sanitize(modifier, "cmd")).toBeNull();
+  });
+});
