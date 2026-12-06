@@ -19,12 +19,13 @@ Depth: [chimaera-app/AGENTS.md](../../crates/chimaera-app/AGENTS.md).
 - **Version stamping matches the literal `0.0.1` sentinel** via `sed` across
   `tauri.conf.json` + both `Cargo.toml`s. A pre-bumped value makes the sed silently
   no-op and ship the wrong version.
-- **`agent-hook` and `--askpass` must stay lightweight** — the first is the status line
+- **`agent-hook`, `--relay-terminal` and `--askpass` must stay lightweight** — the first is the status line
   and SessionStart hook command the daemon writes into a session's settings (run on
-  every repaint, its argv shape load-bearing), the second the `SSH_ASKPASS` relay;
-  neither may spawn a daemon or window. The four-role argv dispatch order in `main.rs`
-  (`agent-hook`, then `--askpass`, then `--daemon`, then the windowed app) is
-  load-bearing.
+  every repaint, its argv shape load-bearing), the second a login-node terminal's
+  console bridge (run per terminal in the daemon's PTY), the third the `SSH_ASKPASS`
+  relay; none may spawn a daemon or window. The argv dispatch order in `main.rs`
+  (`agent-hook`, then `--relay-terminal`, then `--askpass`, then `--daemon`, then the
+  windowed app) is load-bearing.
 - Updater signing is release-only (`TAURI_SIGNING_PRIVATE_KEY*`); the `app.yml`
   PR build needs no key. macOS code signing still applies the hardened runtime
   and `Entitlements.plist` on PRs. Keep its Wasmtime executable-memory grant:

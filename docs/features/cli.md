@@ -44,6 +44,10 @@ same static binary is the daemon, the remote-connect client, and the operator's 
   start, so a status line repaint costs one small process, and the status line never waits for the
   daemon: a detached copy of the binary (`agent-hook statusline-post`) makes its post. Like `serve`,
   its argument shapes are load-bearing: running agents keep the line an older daemon wrote.
+- **Hidden `relay-terminal <port> <ticket>`:** the console bridge of a login-node terminal over the
+  relay (`chimaera_remote::terminal_bridge::run`; the app runs its own executable's
+  `--relay-terminal` for that, [remote connect](remote-connect.md)). The CLI carries it so a test
+  can run the real bridge on a real pty; nobody runs it by hand.
 - **Layering is strictly one-way:** the binary → server / remote → core. The binary crate is
   delegation-only.
 

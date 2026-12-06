@@ -804,11 +804,13 @@ struct Raw {
 }
 
 impl Raw {
-    async fn hello((mut reader, mut writer): Half) -> Raw {
-        writer
-            .write_all(&Hello::ours().to_frame().encode())
-            .await
-            .unwrap();
+    async fn hello(half: Half) -> Raw {
+        Raw::hello_as(half, Hello::ours()).await
+    }
+
+    /// [`Raw::hello`] announcing `ours`.
+    async fn hello_as((mut reader, mut writer): Half, ours: Hello) -> Raw {
+        writer.write_all(&ours.to_frame().encode()).await.unwrap();
         let frame = read_frame(&mut reader, MAX_DATA).await.unwrap().unwrap();
         assert_eq!(frame.kind, Kind::Hello);
         Raw { reader, writer }
@@ -1170,4 +1172,334 @@ async fn ping_answers_on_a_live_connection_and_fails_on_a_dead_one() {
         .await
         .unwrap_err();
     assert!(matches!(err, StreamError::Lost(_)), "{err}");
+}
+
+// --- Terminals ------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_client_never_asks_an_older_relay_for_a_terminal() {
+    // The relay end is driven by hand and announces version 1 only, as a
+    // chimaera from before terminals does.
+    let (client_side, relay_side) = pipe();
+    let raw = tokio::spawn(Raw::hello_as(relay_side, hello(1, 1)));
+    let client = Client::connect(client_side.0, client_side.1).await.unwrap();
+    let mut raw = raw.await.unwrap();
+    assert_eq!(client.version, 1);
+    assert!(!client.has_terminals());
+    let err = client.pty(80, 24, "xterm-256color").await.err().unwrap();
+    assert!(
+        matches!(&err, StreamError::Refused(why) if why.contains("no terminals")),
+        "{err}"
+    );
+    // Nothing went out for it: the next frame the relay sees is the ping.
+    let ping = tokio::spawn(async move { client.ping().await });
+    let frame = raw.next().await.unwrap();
+    assert_eq!(frame.kind, Kind::Ping, "{frame:?}");
+    raw.send(Frame::new(Kind::Pong, 0, frame.payload)).await;
+    assert!(ping.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn an_older_client_still_gets_every_other_stream_and_no_terminal() {
+    // A client from before terminals agrees on version 1 with this relay
+    // and is served as before.
+    let ((cr, cw), (sr, sw)) = pipe();
+    let _served = tokio::spawn(serve(sr, sw));
+    let client = Client::connect_with(cr, cw, hello(1, 1)).await.unwrap();
+    assert_eq!(client.version, 1);
+    let out = client
+        .exec(&command("echo hi", "echo hi"), None, CAP, CAP)
+        .await
+        .unwrap();
+    assert_eq!(text(&out.stdout).trim(), "hi");
+
+    // And a terminal asked for on a version-1 connection anyway is answered
+    // as a relay of that version answers a kind it does not know.
+    let (client_side, (sr, sw)) = pipe();
+    let _served = tokio::spawn(serve(sr, sw));
+    let mut raw = Raw::hello_as(client_side, hello(1, 1)).await;
+    let open = br#"{"kind":"pty","cols":80,"rows":24,"term":"xterm"}"#;
+    raw.send(Frame::new(Kind::Open, 1, open.to_vec())).await;
+    let answer = raw.next().await.unwrap();
+    assert_eq!((answer.kind, answer.stream), (Kind::Reset, 1));
+    let reset: Reset = serde_json::from_slice(&answer.payload).unwrap();
+    assert!(
+        reset.reason.contains("does not support"),
+        "{}",
+        reset.reason
+    );
+    raw.send(Frame::new(Kind::Ping, 0, 9u64.to_be_bytes().to_vec()))
+        .await;
+    assert_eq!(raw.next().await.unwrap().kind, Kind::Pong);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_relay_on_windows_refuses_a_terminal_and_keeps_serving() {
+    let (client, _served) = connected().await;
+    assert!(client.has_terminals());
+    let err = client.pty(80, 24, "xterm").await.err().unwrap();
+    assert!(
+        matches!(&err, StreamError::Refused(why) if why.contains("no terminals")),
+        "{err}"
+    );
+    assert!(client.ping().await.is_ok());
+}
+
+/// What a terminal has printed so far, collected as it arrives.
+#[cfg(unix)]
+struct Screen {
+    text: std::sync::Arc<std::sync::Mutex<String>>,
+    _reader: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Screen {
+    fn of(child: &mut super::client::PtyChild) -> Screen {
+        let mut output = child.output.take().unwrap();
+        let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let reader = tokio::spawn({
+            let text = std::sync::Arc::clone(&text);
+            async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(n) = output.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    text.lock()
+                        .unwrap()
+                        .push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+        Screen {
+            text,
+            _reader: reader,
+        }
+    }
+
+    /// Wait until `found` finds something in what was printed.
+    async fn until<T>(&self, what: &str, found: impl Fn(&str) -> Option<T>) -> T {
+        let started = Instant::now();
+        loop {
+            if let Some(it) = found(&self.text.lock().unwrap()) {
+                return it;
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                panic!(
+                    "no {what} in 20 s; the terminal printed: {:?}",
+                    self.text.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait for `needle` to be printed.
+    async fn shows(&self, needle: &str) {
+        self.until(needle, |t| t.contains(needle).then_some(()))
+            .await
+    }
+}
+
+/// The first `<prefix><digits>` printed: what `echo <prefix>$$` prints, and
+/// not the typed line's own echo (`<prefix>$$`).
+#[cfg(unix)]
+fn number_after(text: &str, prefix: &str) -> Option<u32> {
+    text.match_indices(prefix).find_map(|(at, _)| {
+        let digits: String = text[at + prefix.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_carries_bytes_both_ways_at_its_size_and_reports_the_exit() {
+    let (client, _served) = connected().await;
+    let mut child = client.pty(91, 27, "xterm-256color").await.unwrap();
+    let screen = Screen::of(&mut child);
+    child
+        .write(b"stty size; echo \"t=$TERM\"; tty; echo m$((6*7))m\n")
+        .await
+        .unwrap();
+    screen.shows("m42m").await;
+    let shown = screen.text.lock().unwrap().clone();
+    assert!(shown.contains("27 91"), "{shown}");
+    assert!(shown.contains("t=xterm-256color"), "{shown}");
+    // A real terminal, not a pipe.
+    assert!(!shown.contains("not a tty"), "{shown}");
+    // The shell leads its own session (`ps -o sid` is procps's).
+    if cfg!(target_os = "linux") {
+        child
+            .write(b"[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo lead$((1+1))er\n")
+            .await
+            .unwrap();
+        screen.shows("lead2er").await;
+    }
+    child.write(b"exit 3\n").await.unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the shell did not end")
+        .unwrap();
+    assert_eq!(close.code, Some(3));
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_takes_a_new_size() {
+    let (client, _served) = connected().await;
+    let mut child = client.pty(80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    child.write(b"echo r$((1))eady\n").await.unwrap();
+    screen.shows("r1eady").await;
+    // The size is the pty's own (the kernel tells the foreground job with
+    // SIGWINCH), so what `stty` reads is what the client sent.
+    child.resize(132, 43);
+    child.write(b"stty size; echo d$((2))one\n").await.unwrap();
+    screen.shows("d2one").await;
+    let shown = screen.text.lock().unwrap().clone();
+    assert!(shown.contains("43 132"), "{shown}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_the_client_drops_is_hung_up() {
+    let (client, _served) = connected().await;
+    let mut child = client.pty(80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    child.write(b"echo pid-$$\n").await.unwrap();
+    let shell = screen
+        .until("the shell's pid", |t| number_after(t, "pid-"))
+        .await;
+    assert!(chimaera_core::proc::pid_alive(shell));
+    drop(child);
+    assert!(gone(shell).await, "the shell {shell} outlived its stream");
+    assert_eq!(client.mux().stream_count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_relay_hangs_its_terminals_up_when_its_input_closes() {
+    let (client, served) = connected().await;
+    let mut child = client.pty(80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    child.write(b"echo pid-$$\n").await.unwrap();
+    let shell = screen
+        .until("the shell's pid", |t| number_after(t, "pid-"))
+        .await;
+    client.shutdown("test");
+    let ended = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("the relay kept running after its input closed")
+        .unwrap();
+    assert_eq!(ended, Ok(()));
+    assert!(gone(shell).await, "the shell {shell} outlived the relay");
+    assert!(child.wait().await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_moves_more_than_a_window_each_way() {
+    let (client, _served) = connected().await;
+    let mut child = client.pty(80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-pty-bulk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("typed.txt");
+    // In: 40 000 short lines typed into `cat`, several windows' worth, with
+    // the terminal's echo of each coming back at the same time.
+    child
+        .write(format!("stty -echo; cat > '{}'\n", file.display()).as_bytes())
+        .await
+        .unwrap();
+    let lines: Vec<u8> = (0..40_000u32)
+        .flat_map(|i| format!("{i:08}\n").into_bytes())
+        .collect();
+    assert!(lines.len() > WINDOW as usize);
+    child.write(&lines).await.unwrap();
+    // ^D ends `cat`'s input.
+    child.write(&[4]).await.unwrap();
+    child
+        .write(format!("wc -l < '{}' | tr -d ' ' | sed 's/^/n=/'\n", file.display()).as_bytes())
+        .await
+        .unwrap();
+    screen.shows("n=40000").await;
+    // Out: more than a window printed at once arrives whole.
+    child
+        .write(b"stty echo; yes | head -n 150000 | tr -d '\\n' | wc -c | sed 's/^/c=/'; yes y | head -n 120000; echo e$((9))nd\n")
+        .await
+        .unwrap();
+    screen.shows("e9nd").await;
+    let shown = screen.text.lock().unwrap().clone();
+    assert!(
+        shown.contains("c=150000"),
+        "{}",
+        &shown[..shown.len().min(400)]
+    );
+    assert!(shown.matches("y\r\n").count() >= 120_000);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_copy_does_not_hold_up_a_terminal() {
+    // As `a_large_copy_does_not_hold_up_interactive_traffic`, with a
+    // keystroke the pty itself echoes.
+    const RATE: usize = 1024 * 1024;
+    const COPY: usize = 4 * 1024 * 1024;
+    let (client_out, throttle_in) = tokio::io::duplex(16 * 1024);
+    let (throttle_out, relay_in) = tokio::io::duplex(16 * 1024);
+    let (relay_out, client_in) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(throttle(throttle_in, throttle_out, RATE));
+    let _served = tokio::spawn(serve(relay_in, relay_out));
+    let client = std::sync::Arc::new(Client::connect(client_in, client_out).await.unwrap());
+
+    let mut child = client.pty(80, 24, "xterm").await.unwrap();
+    let screen = Screen::of(&mut child);
+    // `cat` echoes nothing itself; what comes back is the line
+    // discipline's echo of each key, the moment it is typed.
+    child
+        .write(b"stty raw echo; echo r$((1))eady; exec cat >/dev/null\n")
+        .await
+        .unwrap();
+    screen.shows("r1eady").await;
+
+    let dir = chimaera_core::test_support::temp_path("chimaera-relay-pty-hol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("big.bin");
+    let body = vec![0x5Au8; COPY];
+    let copy_started = Instant::now();
+    let copy = tokio::spawn({
+        let client = std::sync::Arc::clone(&client);
+        let dest = dest.to_str().unwrap().to_string();
+        async move { client.put(&body[..], &dest).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut worst = Duration::ZERO;
+    let mut during_copy = 0;
+    for i in 0..12u8 {
+        let key = format!("<k{i:02}>");
+        let sent = Instant::now();
+        child.write(key.as_bytes()).await.unwrap();
+        screen.shows(&key).await;
+        if !copy.is_finished() {
+            during_copy += 1;
+            worst = worst.max(sent.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(during_copy >= 5, "the copy ended too soon to test against");
+    assert_eq!(copy.await.unwrap().unwrap(), COPY as u64);
+    let copy_took = copy_started.elapsed();
+    assert!(
+        copy_took > Duration::from_secs(3),
+        "the link was not throttled; the test proved nothing"
+    );
+    assert!(
+        worst < copy_took / 3,
+        "a keystroke's echo took {worst:?} behind a copy of {copy_took:?}"
+    );
 }

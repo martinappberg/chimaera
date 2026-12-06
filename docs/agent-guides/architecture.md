@@ -910,7 +910,7 @@ yielding exact prompt/command/output/exit boundaries and a **structured command 
 session: command, output span, exit code, duration. The daemon exposes an HTTP MCP server
 (config generated next to the per-agent settings file, per-session key auth) with three tools:
 
-- `list_terminals` — linked sessions with name, cwd, shell state, last command + exit.
+- `list_terminals` — linked sessions with name, shell state, the program in front, current cwd, last command + exit.
 - `run_in_terminal` — types only when the shell is **at prompt**; if busy, **queues with a
   timeout** (author decision; the chip shows "queued" so waiting is never invisible), waits
   for the done-marker, returns output + exit code.

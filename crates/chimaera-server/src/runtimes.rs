@@ -469,38 +469,58 @@ pub(crate) fn claude_statusline_config(
     user_settings_path: &Path,
     workspace_root: &Path,
 ) -> Option<serde_json::Value> {
+    claude_settings_files(user_settings_path, workspace_root)
+        .iter()
+        .find_map(|p| claude_user_statusline(p))
+}
+
+/// The claude settings files of a session at `workspace_root`,
+/// highest precedence first: project-local, project, then user.
+pub(crate) fn claude_settings_files(
+    user_settings_path: &Path,
+    workspace_root: &Path,
+) -> [PathBuf; 3] {
     [
         workspace_root.join(".claude/settings.local.json"),
         workspace_root.join(".claude/settings.json"),
         user_settings_path.to_path_buf(),
     ]
-    .iter()
-    .find_map(|p| claude_user_statusline(p))
 }
 
-/// The two claude settings gates a chat/TUI spawn needs — theme-set and the
-/// resolved statusline — batched under ONE `spawn_blocking` hop off the async
-/// reactor. Each gate does small synchronous `read_to_string`s
-/// (`claude_user_theme_set` + `claude_statusline_config`), and the spawn
-/// paths that call them run on Tokio workers; on an NFS/Lustre home a slow or
-/// dead mount would otherwise pin a worker mid-spawn (daemon rule: no blocking
-/// fs on the reactor). Returns `(theme_set, statusline)`; a join failure
-/// during runtime shutdown degrades to `(false, None)` — no theme injection,
-/// no statusline passthrough — rather than panicking.
+/// What a claude chat/TUI spawn reads of the settings files before writing
+/// its own (`agents::write_settings`).
+#[derive(Debug, Default)]
+pub(crate) struct ClaudeGates {
+    /// The user's own settings pick a theme: none is injected.
+    pub(crate) theme_set: bool,
+    /// The statusline claude would resolve (`claude_statusline_config`).
+    pub(crate) statusline: Option<serde_json::Value>,
+    /// The `"shell"` for Chimaera's own commands (`git_bash::hook_shell`).
+    pub(crate) hook_shell: Option<&'static str>,
+}
+
+/// The claude settings gates a chat/TUI spawn needs — theme-set, the
+/// resolved statusline and the hook shell — batched under ONE
+/// `spawn_blocking` hop off the async reactor. Each gate does small
+/// synchronous reads or stats, and the spawn paths that call them run on
+/// Tokio workers; on an NFS/Lustre home a slow or dead mount would otherwise
+/// pin a worker mid-spawn (daemon rule: no blocking fs on the reactor). A
+/// join failure during runtime shutdown degrades to the default — no theme
+/// injection, no statusline passthrough, claude's own shell — rather than
+/// panicking.
 pub(crate) async fn claude_settings_gates(
     user_settings_path: &Path,
     workspace_root: &Path,
-) -> (bool, Option<serde_json::Value>) {
+) -> ClaudeGates {
     let user = user_settings_path.to_path_buf();
     let root = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        (
-            claude_user_theme_set(&user),
-            claude_statusline_config(&user, &root),
-        )
+    tokio::task::spawn_blocking(move || ClaudeGates {
+        theme_set: claude_user_theme_set(&user),
+        statusline: claude_statusline_config(&user, &root),
+        hook_shell: crate::git_bash::hook_shell(&claude_settings_files(&user, &root)),
     })
     .await
-    .unwrap_or((false, None))
+    .unwrap_or_default()
 }
 
 /// Whether the user's own claude settings file sets a theme — if so,

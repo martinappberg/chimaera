@@ -56,7 +56,8 @@ pub const DETACHED_CREATION_FLAGS: u32 =
 /// keeps the flags and keeps tokio out of this crate. A later
 /// `creation_flags` call replaces these flags rather than adding to them, so
 /// flags set afterwards must carry `CREATE_NO_WINDOW` too, as
-/// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do.
+/// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do
+/// (`scripts/check-spawn-flags.mjs` holds every call to that).
 ///
 /// A Cursor CLI launcher (`cursor-agent.cmd`) is started as the program it
 /// launches, its bundled `node.exe` with `index.js` first

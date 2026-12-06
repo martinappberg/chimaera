@@ -827,10 +827,10 @@ async fn spawn_chat_ui(
     // theme themselves. A resumed recent is never a Mastermind (masterminds
     // never retire into recents), so no mastermind gating here.
     let settings = if agent_kind == crate::agents::AgentKind::Claude {
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &workspace.root)
                 .await;
-        let settings_theme = (!theme_set).then_some(theme);
+        let settings_theme = (!gates.theme_set).then_some(theme);
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let compaction = crate::chat::claude_compaction(state, body.resume.as_deref());
         match crate::agents::write_settings(
@@ -839,10 +839,11 @@ async fn spawn_chat_ui(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             None,
             &plugin_tools,
             compaction,
+            gates.hook_shell,
         ) {
             Ok(path) => Some(path),
             Err(err) => return internal(err),

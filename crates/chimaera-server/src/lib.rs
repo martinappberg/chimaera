@@ -31,6 +31,7 @@ mod exec;
 mod fs;
 mod fs_watch;
 mod git;
+mod git_bash;
 mod goal_outcome;
 mod history;
 mod job_host;

@@ -253,9 +253,29 @@ fn powershell_argv(shell: &str, script: &Path) -> Vec<String> {
     ]
 }
 
+/// cmd.exe's cwd report, OSC 7 in its prompt template: `$E` is ESC, `$P`
+/// the current drive and folder (`C:\x y`; the pty's parser takes the
+/// backslashes and raw spaces), and `$E\` the string terminator. Windows has
+/// no other way to read a cmd tab's folder, which its name, link resolution
+/// and restore follow.
+const CMD_CWD_MARK: &str = "$E]7;file://localhost/$P$E\\";
+
+/// The `PROMPT` a cmd.exe terminal gets: the cwd report ahead of the user's
+/// own prompt (cmd's default `$P$G` when they set none), never twice when a
+/// terminal's cmd starts another.
+fn cmd_prompt(user: Option<&str>) -> String {
+    let user = user.filter(|p| !p.is_empty()).unwrap_or("$P$G");
+    if user.starts_with(CMD_CWD_MARK) {
+        user.to_string()
+    } else {
+        format!("{CMD_CWD_MARK}{user}")
+    }
+}
+
 /// Compose the launch for `shell` with integration injected, materializing
 /// scripts under `base`. Unknown shells launch plain (no integration), and
-/// so does cmd.exe, whose execs run in sentinel mode.
+/// so does cmd.exe, whose execs run in sentinel mode; it only gets a `PROMPT`
+/// that reports its cwd (`cmd_prompt`).
 pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch> {
     let dir = materialize_in(base)?;
     let name = Path::new(shell)
@@ -275,6 +295,11 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
         ) {
             launch.argv = powershell_argv(shell, &dir.join("integration.ps1"));
             launch.sources_prelude = true;
+        } else if name.strip_suffix(".exe").unwrap_or(&name) == "cmd" {
+            let user = std::env::var("PROMPT").ok();
+            launch
+                .env
+                .push(("PROMPT".to_string(), cmd_prompt(user.as_deref())));
         }
         return Ok(launch);
     }
@@ -408,9 +433,46 @@ mod tests {
         assert_eq!(pwsh.argv.len(), 7);
         let cmd = shell_launch_for(r"C:\Windows\system32\cmd.exe", &base).unwrap();
         assert_eq!(cmd.argv, vec![r"C:\Windows\system32\cmd.exe"]);
-        assert!(cmd.env.is_empty());
+        assert_eq!(cmd.env.len(), 1);
+        assert_eq!(cmd.env[0].0, "PROMPT");
+        assert!(cmd.env[0].1.starts_with(CMD_CWD_MARK));
         assert!(!cmd.sources_prelude, "cmd.exe gets the captured prelude");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn cmd_prompt_reports_the_cwd_ahead_of_the_users_prompt() {
+        assert_eq!(cmd_prompt(None), format!("{CMD_CWD_MARK}$P$G"));
+        assert_eq!(cmd_prompt(Some("")), format!("{CMD_CWD_MARK}$P$G"));
+        assert_eq!(
+            cmd_prompt(Some("$T $P$G")),
+            format!("{CMD_CWD_MARK}$T $P$G")
+        );
+        // A terminal's cmd that starts another keeps one report.
+        let ours = cmd_prompt(None);
+        assert_eq!(cmd_prompt(Some(&ours)), ours);
+    }
+
+    /// cmd.exe expands the template into an OSC 7 the pty's parser reads:
+    /// ESC ] 7 ; file://localhost/<cwd> ESC \.
+    #[test]
+    #[cfg(windows)]
+    fn cmd_prompt_expands_to_osc7() {
+        let dir = crate::paths::canonicalize(&std::env::temp_dir()).unwrap();
+        // An interactive cmd reading a closed stdin prints one prompt, then ends.
+        let out = crate::proc::command("cmd.exe")
+            .arg("/d")
+            .env("PROMPT", cmd_prompt(None))
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let want = format!(
+            "\x1b]7;file://localhost/{}\x1b\\",
+            dir.display().to_string().trim_end_matches('\\')
+        );
+        assert!(text.contains(&want), "{text:?}");
     }
 
     /// The script parses and runs under the PowerShell this machine has

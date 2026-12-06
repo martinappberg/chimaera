@@ -316,6 +316,11 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
   invisibly active. Claude's launch-gated Bypass permissions mode is not offered: structured chat
   sessions do not start with `--dangerously-skip-permissions`, so Claude would reject the switch.
+  Antigravity's modes are the ones agy lists. On `agy acp` that includes Auto only where agy's
+  terminal sandbox runs (Linux, macOS, Windows 11 24H2 and later). On Windows Server or an older
+  Windows, agy offers Default, Accept edits and Plan; both Default and Accept edits ask before each
+  shell command (PROTOCOL.md Pass 75). Its launch-only `--dangerously-skip-permissions` is not
+  offered, for the same reason Claude's Bypass permissions is not (martinappberg/chimaera#527).
   Grok Build advertises no modes over ACP; Chimaera offers Normal and Always-approve, switched
   with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
   turn ends). Plan is not offered yet: Grok asks the client to approve the plan in a request
@@ -323,6 +328,15 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   the account and is not offered.
   New and resumed Codex chats default to **Auto review** at thread open — workspace writes remain
   sandboxed and escalation remains on-request, while `auto_review` assesses approval requests.
+  **On Windows the sandbox needs a one-time setup that Chimaera does not run yet.** Codex
+  0.174.0's app-server answers `windowsSandbox/readiness` with `notConfigured` until
+  `windowsSandbox/setupStart` (`mode`: `elevated`, which provisions sandbox accounts and needs an
+  administrator, or `unelevated`) has run, and Chimaera calls neither. Checked live: in an Auto
+  review chat every shell command, a read included, went to the reviewer first ("approved · risk
+  low") and then ran as the user, unsandboxed; the turn worked and wrote its file. So on Windows
+  Auto review means "each command reviewed", not "writes confined to the workspace" (Auto,
+  where the user approves, presumably asks about every command; not checked). Setting the sandbox up from Chimaera (readiness on the
+  Codex row, a consented setup) is a follow-up.
   The header reflects that state from the first `Init`; `/mode auto-review` switches it explicitly,
   and the common `/model auto-review` slip is recovered as a mode switch with a corrective notice.
   The model chosen when a Codex chat is created rides `thread/start` (and resume), rather than

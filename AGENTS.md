@@ -87,6 +87,7 @@ node scripts/check-workflow-security.mjs # immutable Actions pins + explicit per
 node scripts/check-feature-registry.mjs # docs/features/registry.json: every page has an entry, every owning path/map/rule exists; --write regenerates the README routing table
 node scripts/change-impact.mjs     # feature pages + area maps this diff (origin/main...HEAD) touches; CI posts it on the PR and fails unless they changed too or the body says "Docs unaffected: <ids> — <reason>"
 node scripts/check-dependency-direction.mjs # crate edges (core depends on nothing internal, server never on app) + shared/ and net/ UI imports against scripts/dependency-direction-exceptions.json
+node scripts/check-spawn-flags.mjs # every Windows creation_flags(...) keeps CREATE_NO_WINDOW (or TREE_/DETACHED_CREATION_FLAGS); a deliberate console says `console-ok: <reason>`
 scripts/worktree-gc                # which worktrees are idle + what cleanup frees (dry run)
 bash scripts/worktree-gc.test.sh   # worktree-gc's rules on a throwaway repo; skips real-process cases where ps is denied
 ```

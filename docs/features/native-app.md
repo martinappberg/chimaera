@@ -456,8 +456,8 @@ app-build` (never the root `cargo`).
     regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
     writes PNGs for review.
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so a host's default
-  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy
-  and tunnel, so a password/2FA host prompts once per connect
+  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy,
+  tunnel and the cluster page's login-node terminal, so a password/2FA host prompts once per connect
   ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
   ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
   with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
@@ -479,6 +479,15 @@ app-build` (never the root `cargo`).
   Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
   command read from a file, so no quoting rule touches it. It is stopped, with its whole process
   tree, after 10 s.
+- **Claude Code without Git for Windows.** Works: Claude Code uses PowerShell for its shell
+  tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
+  then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude
+  Code's once-a-session "a hook ran in PowerShell" warning only appears for a hook of yours, and
+  Settings → Agents says under Claude Code that commands run in PowerShell, with a link to Git
+  for Windows. Details: [agents](agents.md#agent-detection--catalog).
+- **Codex's sandbox.** Codex on Windows needs a one-time sandbox setup that Chimaera does not
+  run yet, so a Codex chat's commands run unsandboxed, each one approved first (by Auto review's
+  reviewer, checked live). Details: [chat mode](chat-mode.md).
 - **Runtime dir.** `%LOCALAPPDATA%\chimaera\run` has no OS scrub like Unix's `/tmp`, so each
   daemon start removes the per-session agent files (settings, MCP config, statusline) that sat
   untouched for 3 days, and the environment prelude files (`preludes\*.ps1`) a crash left,

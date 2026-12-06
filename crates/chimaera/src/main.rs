@@ -154,6 +154,15 @@ enum Command {
         #[arg(long)]
         probe: bool,
     },
+    /// A login-node terminal's program: carries the terminal it runs in to
+    /// the process that serves its endpoint over a relay connection
+    /// (`chimaera_remote::terminal_bridge`). Run in a daemon's session,
+    /// never by hand; the app's own executable has the same role.
+    #[command(hide = true, name = "relay-terminal", disable_help_flag = true)]
+    RelayTerminal {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// The status line and SessionStart hook command a session's agent runs
     /// (`chimaera_server::run_agent_hook` parses the rest): stdin to the
     /// daemon, its answer to stdout. Its argument shapes are load-bearing:
@@ -392,6 +401,11 @@ fn main() -> anyhow::Result<()> {
     // `relay` owns stdin and stdout as its wire and builds its own small
     // runtime: nothing else may print there, and it is one connection's
     // worth of work, not a daemon's.
+    // `relay-terminal` owns the console it runs in: raw mode, no logging,
+    // no runtime, and the remote shell's status as its own.
+    if let Command::RelayTerminal { args } = &cli.command {
+        std::process::exit(chimaera_remote::terminal_bridge::run(args.clone()));
+    }
     if let Command::Relay { probe } = &cli.command {
         if *probe {
             println!("{}", chimaera_remote::relay::bootstrap::probe_line());
@@ -535,6 +549,9 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::JobHost { job_dir } => chimaera_server::run_job_host(job_dir).await,
         Command::Browse { .. } => unreachable!("browse returns before the runtime starts"),
         Command::Relay { .. } => unreachable!("relay returns before the runtime starts"),
+        Command::RelayTerminal { .. } => {
+            unreachable!("relay-terminal exits before the runtime starts")
+        }
         Command::AgentHook { .. } => unreachable!("agent-hook exits before the runtime starts"),
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List => plugin::list().await,

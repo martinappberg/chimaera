@@ -1440,6 +1440,18 @@ pub(crate) async fn list_agents(
         detect_all.await
     };
     let latest_by_kind = crate::agent_updates::snapshot(&state);
+    // Claude Code without Git Bash (Windows): it works, in PowerShell, and
+    // its row says so. Stats and a settings read, off the reactor; no
+    // workspace here, so only the user's settings `env` is consulted.
+    let claude_notice = if cfg!(windows) {
+        let user = state.claude_settings_path.clone();
+        tokio::task::spawn_blocking(move || crate::git_bash::catalog_notice(&[user]))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     let rows = detections
         .into_iter()
@@ -1458,6 +1470,14 @@ pub(crate) async fn list_agents(
             }
             if let Some(setup) = crate::agent_setup::summary(&state, kind) {
                 row.insert("setup".into(), setup);
+            }
+            // Additive: something the installed agent lacks on this host
+            // that changes how it works, in words, with where to get it
+            // (`{text, url, label}`).
+            if kind == AgentKind::Claude && detection.path.is_ok() {
+                if let Some(notice) = &claude_notice {
+                    row.insert("prerequisite".into(), notice.clone());
+                }
             }
             if detection.path.is_ok() && is_outdated(kind, detection.version.as_deref()) {
                 // Installed but too old to run usefully: the UI offers the
