@@ -13,7 +13,7 @@ edge watcher, `GET /api/v1/notices`, the `notify` tool's back half) with the wor
 `chat.rs::note_for_notices` / `agents.rs::note_for_notices`, and the tool in `mcp.rs`. Native
 shell `crates/chimaera-app/src/shell/notices.rs` (per-daemon watchers, suppression, click
 routing, Dock badge, tray counts) over `crates/chimaera-app/src/notify.rs` (the platform
-APIs; Windows in `notify/win.rs`). UI `web-ui/src/lib/workspace/notices.ts` (browser delivery), the `notices` frame in
+APIs; Windows in `notify/win.rs`, its taskbar badge and flash in `notify/taskbar.rs`). UI `web-ui/src/lib/workspace/notices.ts` (browser delivery), the `notices` frame in
 `net/events.ts`, the notification bridge in `net/native.ts`, `settings/NotificationStatus.svelte`,
 and in `App.svelte` the view reporting + `focusFromNotification`.
 
@@ -114,6 +114,7 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
   `mark_seen`, `window_scoped`/`take_pending_focus`), `notify.rs` (macOS
   `UNUserNotificationCenter` + delegate, Dock tile badge/bounce; `notify-rust` on
   Linux), `notify/win.rs` (Windows: WinRT toasts posted directly, and their sound),
+  `notify/taskbar.rs` (Windows: the taskbar overlay badge and flash),
   `notify/toast_identity.rs` (whom Windows shows a toast from). Commands: `report_window_view`, `take_pending_focus`,
   `notification_permission`, `request_notification_permission`, `open_notification_settings`,
   `test_notification`; event `focus-session`.
@@ -149,6 +150,21 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
   - **Dock**: the badge counts sessions awaiting approval across every daemon; a new
     approval bounces the icon once while Chimaera is in the background. Both talk to
     `NSApp`'s dock tile directly, independent of which windows exist.
+  - **Windows: the taskbar.** Same count, same setting, same rule for the flash. A desktop
+    app's taskbar button has no badge label (Tauri's `set_badge_count` does nothing there),
+    so the badge is the button's overlay icon (`ITaskbarList3::SetOverlayIcon`): a red disc
+    with the count in white, "9+" past nine, drawn by the app at the small-icon size for
+    the window's DPI, and cleared at zero. Each icon is drawn once per label and size and kept
+    for the app's life: Explorer takes its copy after the call returns, so an icon freed
+    right away shows nothing. Its description, which screen readers announce
+    with the button, gives the exact count in the tray's words ("3 agents awaiting
+    approval"). An overlay belongs to one button, and every window has its own, so every
+    window gets it; each window is subclassed to hear Explorer's `TaskbarButtonCreated`, so a
+    window opened later, or every window after Explorer restarts, gets it back. Where macOS
+    bounces the Dock, the most recently focused window's button flashes (`FlashWindowEx`
+    through Tauri's `request_user_attention`; a grouped taskbar flashes the group). Windows'
+    own "Show badges on taskbar apps" switch (Settings → Personalization → Taskbar → Taskbar
+    behaviors) hides every app's overlay. The setting reads **Taskbar Badge** there.
   - **Chimaera's own sounds**, one per kind of news so they are told apart by ear:
     "finished" (`done`), "needs you" (`input`, `permission`, `question`, `error`,
     `rate_limited`, `wake`) and "message" (`agent`) — a soft low tone with a third, an
@@ -260,7 +276,8 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 Category **Notifications** (daemon-scoped, `settings/schema.ts`): `notifications.turnFinished`,
 `notifications.needsYou` (permission / question / waiting / error / limit / a message waiting to wake an agent),
 `notifications.agentMessages`, `notifications.sound`, `notifications.whileFocused`,
-`notifications.dockBadge` (badge + bounce). All default on. Per daemon, like every setting: a
+`notifications.dockBadge` (badge + bounce; titled "Taskbar Badge" on Windows, where it is the
+overlay + flash). All default on. Per daemon, like every setting: a
 remote host's alerts follow that host's settings.
 
 ## Status: partial
@@ -278,10 +295,15 @@ remote host's alerts follow that host's settings.
     window doesn't;
   - a newer notice takes the older toast back;
   - a mouse click on the toast in the notification centre reaches the activator, brings the
-    session's workspace window to the front with its tab focused, and clears the toast.
+    session's workspace window to the front with its tab focused, and clears the toast;
+  - the taskbar badge, with real Haiku chats waiting on a permission: "2", then "1" as one
+    ended, gone at zero, gone with the badge setting off and back with it on, and the
+    button flashing when a chat got blocked while the app was in the background.
 
-  Not checked yet: a click on the popup itself (the `Activated` path), the taskbar badge,
-  and an installed build.
+  Not checked yet: a click on the popup itself (the `Activated` path), "9+" on the taskbar
+  (the drawing is unit-tested), the badge coming back after an Explorer restart or on a
+  window opened while the count stands, what a screen reader announces, and an installed
+  build.
 - Hook-less agent TUIs (Codex, Antigravity, Grok and Cursor; legacy Gemini records) have no
   authoritative attention edges, so they produce no automatic turn/approval notices. Their
   rail dots use output activity. All five chat providers use protocol state; an eligible

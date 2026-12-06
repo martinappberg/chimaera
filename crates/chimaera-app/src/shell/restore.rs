@@ -400,6 +400,10 @@ pub(super) fn open_shell_window(
     super::webview_drop::install(&window);
     #[cfg(windows)]
     browser_keys_to_page(&window);
+    // The "agents waiting" badge on its taskbar button, now and whenever
+    // Explorer recreates the button.
+    #[cfg(windows)]
+    crate::notify::taskbar::install(&window);
     // Persist the new window so the next launch reopens it. Startup manages
     // Shell before opening any window, so every daemon window registered
     // above has an authoritative scope before its first native command.

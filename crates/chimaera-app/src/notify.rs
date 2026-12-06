@@ -14,13 +14,16 @@
 //!   shown notifications wait for their click.
 //! - **Windows** — WinRT toasts posted directly (`notify/win.rs`), under the
 //!   app's own AppUserModelID ([`toast_identity`]), silent, with Chimaera's
-//!   own sound played beside them.
+//!   own sound played beside them. The Dock's badge and bounce become the
+//!   taskbar's overlay icon and flash (`notify/taskbar.rs`).
 //!
 //! A notification's identifier carries its route (host, workspace, session),
 //! so a click on an alert posted by an earlier run of the app still lands.
 
 use tauri::AppHandle;
 
+#[cfg(windows)]
+pub(crate) mod taskbar;
 #[cfg(windows)]
 mod toast_identity;
 #[cfg(windows)]

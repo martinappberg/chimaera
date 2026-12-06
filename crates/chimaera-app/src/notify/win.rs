@@ -477,20 +477,8 @@ pub(crate) fn open_settings() {
     }
 }
 
-/// The taskbar overlay hangs off a window; with none open there is nothing
-/// to badge — and closing the last Home window exits the app here anyway.
-pub(crate) fn set_badge(app: &AppHandle, count: usize) {
-    let count = (count > 0).then_some(count as i64);
-    for window in app.webview_windows().values() {
-        let _ = window.set_badge_count(count);
-    }
-}
-
-pub(crate) fn bounce(app: &AppHandle) {
-    if let Some(window) = app.webview_windows().values().next() {
-        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-    }
-}
+/// The badge and the flash live on the taskbar (`taskbar.rs`).
+pub(crate) use super::taskbar::{bounce, set_badge};
 
 #[cfg(test)]
 mod tests {

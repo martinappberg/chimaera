@@ -100,7 +100,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
 - **Labels follow the platform.** Fixed ⌘-or-Ctrl gestures read ⌘ only on macOS (`PRIMARY`,
   `PINNED` in `shared/keys.ts`): Quick Open's Ctrl+↵ split, Ctrl-click for a new split. On Windows
   the Base Modifier (`keys.modifier`) offers no "⌘ / Meta": Meta is the Windows key there, whose
-  chords the OS keeps, so a stored `cmd` reads as Auto.
+  chords the OS keeps, so a stored `cmd` reads as Auto. `notifications.dockBadge` is titled
+  "Taskbar Badge" on Windows, where it is the taskbar button's overlay badge and flash
+  ([notifications.md](notifications.md)), and "Dock Badge" elsewhere.
 
 ## Updates status
 
@@ -138,7 +140,7 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   Advanced holds custom executable paths, Reinstall and Uninstall. An installed agent's card shows
   the catalog's `prerequisite` note when there is one, with its link opened in the system browser:
   today only Claude Code on a Windows host without Git for Windows, which says Claude Code runs
-  commands in PowerShell ([agents.md](agents.md)).
+  commands in PowerShell and shows `winget install --id Git.Git -e` to copy ([agents.md](agents.md)).
   None of these needs an open workspace: agents are installed and signed in per host, and Settings
   over Home acts on the host whose daemon serves the window (this machine for local Home, the
   remote host for its own Home).
