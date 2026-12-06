@@ -456,8 +456,8 @@ app-build` (never the root `cargo`).
     regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
     writes PNGs for review.
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so a host's default
-  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy
-  and tunnel, so a password/2FA host prompts once per connect
+  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy,
+  tunnel and the cluster page's login-node terminal, so a password/2FA host prompts once per connect
   ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
   ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
   with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those

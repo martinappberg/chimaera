@@ -1991,7 +1991,7 @@ pub(super) async fn cluster_open_terminal(
         (local.port, local.token.clone())
     };
     let name = format!("{alias} · login node");
-    let session = terminal_session(&chimaera_remote::interactive_ssh_argv(&alias), &name);
+    let session = terminal_session(&terminal_argv(&alias).await?, &name);
     let (ws, session) = {
         let token = token.clone();
         tokio::task::spawn_blocking(move || {
@@ -2121,8 +2121,71 @@ pub(crate) fn end_all_terminals(app: &AppHandle) {
     }
 }
 
-/// The session a login-node terminal asks the local daemon for: `ssh` (as
-/// `argv`) in a terminal, named `name`. On Unix the user's shell starts
+/// The program a login-node terminal runs. Over the relay transport (always
+/// on Windows) it is this app's own terminal bridge, carried by the host's
+/// relay connection, so it asks for no sign-in of its own
+/// (`chimaera_remote::terminal_bridge`). Otherwise, or when the host's
+/// chimaera predates terminals, it is `ssh -t <alias>`: over a ControlMaster
+/// that rides the master and asks nothing either; over Direct it is a login
+/// of its own, its prompts in the terminal.
+async fn terminal_argv(alias: &str) -> Result<Vec<String>, String> {
+    use chimaera_remote::{terminal_bridge, transport, TransportKind};
+    let ssh = || chimaera_remote::interactive_ssh_argv(alias);
+    if chimaera_remote::transport_kind(alias) != TransportKind::Relay {
+        return Ok(ssh());
+    }
+    // Raises the connection when there is none: the one sign-in, in the
+    // app's askpass window, that every later terminal rides.
+    if !transport::relay_has_terminals(alias).await.map_err(err)? {
+        tracing::info!(
+            "the relay on {alias} predates terminals; its login-node terminal signs in itself"
+        );
+        return Ok(ssh());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(mut argv) = bridge_argv(&exe) else {
+        tracing::warn!(
+            "the app's path {} cannot be run through cmd.exe; the login-node terminal signs in itself",
+            exe.display()
+        );
+        return Ok(ssh());
+    };
+    let host = alias.to_string();
+    let ticket = terminal_bridge::serve(move |size| async move {
+        transport::terminal(&host, size)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("could not open the terminal: {e}"))?;
+    argv.extend(ticket.args());
+    Ok(argv)
+}
+
+/// How a session starts the bridge, `exe` being this app: the exe itself on
+/// macOS and Linux. On Windows the release build is a GUI-subsystem exe,
+/// which gets no console when the daemon starts it on a ConPTY; `cmd.exe`
+/// does, waits for it, and the bridge attaches to cmd's console. `cmd /c`
+/// keeps the quotes around a program path with spaces only when that path
+/// holds none of `&<>()@^|` (and expands `%` and, with delayed expansion,
+/// `!`), so such a path gets `None`: the caller falls back to ssh.
+fn bridge_argv(exe: &std::path::Path) -> Option<Vec<String>> {
+    let exe = exe.to_str()?.to_string();
+    if !cfg!(windows) {
+        return Some(vec![exe]);
+    }
+    if exe.contains(['&', '<', '>', '(', ')', '@', '^', '|', '%', '!', '"']) {
+        return None;
+    }
+    let cmd = std::env::var_os("SystemRoot")
+        .map(|root| std::path::Path::new(&root).join("System32").join("cmd.exe"))
+        .and_then(|cmd| cmd.to_str().map(str::to_string))
+        .unwrap_or_else(|| "cmd.exe".to_string());
+    Some(vec![cmd, "/d".into(), "/c".into(), exe])
+}
+
+/// The session a login-node terminal asks the local daemon for: `argv` (an
+/// ssh, or the terminal bridge) in a terminal, named `name`. On Unix the user's shell starts
 /// first and its last startup line replaces it with the ssh, so the ssh has
 /// what their profile sets (an agent's socket, a PATH). Windows sessions
 /// source no startup text, so there the ssh is the session's own program.
@@ -2182,6 +2245,35 @@ pub(crate) fn sweep_terminals(port: u16, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bridge is this exe; on Windows through `cmd.exe /c`, and only for
+    /// a path `cmd` keeps whole.
+    #[test]
+    fn a_terminal_bridge_runs_this_exe_and_through_cmd_on_windows() {
+        let plain = std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\A User\AppData\Local\chimaera\chimaera.exe"
+        } else {
+            "/Applications/chimaera.app/Contents/MacOS/chimaera"
+        });
+        let argv = bridge_argv(plain).unwrap();
+        assert_eq!(argv.last().unwrap(), plain.to_str().unwrap());
+        if cfg!(windows) {
+            assert!(
+                argv[0].to_ascii_lowercase().ends_with("cmd.exe"),
+                "{argv:?}"
+            );
+            assert_eq!(&argv[1..3], ["/d", "/c"]);
+            for odd in [
+                r"C:\Program Files (x86)\chimaera\chimaera.exe",
+                r"C:\Users\R&D\chimaera.exe",
+                r"C:\Users\50%\chimaera.exe",
+            ] {
+                assert_eq!(bridge_argv(std::path::Path::new(odd)), None, "{odd}");
+            }
+        } else {
+            assert_eq!(argv.len(), 1);
+        }
+    }
 
     /// Windows sessions source no startup text, so a terminal's ssh must be
     /// the session's program there; elsewhere the user's shell becomes it.
