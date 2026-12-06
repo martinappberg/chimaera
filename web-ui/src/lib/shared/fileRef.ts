@@ -14,6 +14,8 @@
  *   src/x.rs#L12  src/x.rs#L12-L20  src/x.rs#L12C3  file:///abs/x.rs
  *   C:/proj/x.rs:12  file:///C:/proj/x.rs (a Windows host's wire form: a
  *   single letter and `:/` at the start is a drive, not a line suffix)
+ *   C:\proj\x.rs:12  src\x.rs (a native Windows path an agent wrote: read
+ *   as its wire form, `nativeWindowsPath`)
  *   paper.pdf#page=3&xywh=72,90,200,120  data.csv#row=5-9  demo.mp4#t=12,20
  *   (a locator: `locator.ts` parses it into the spot the viewer reveals)
  *   @src/x.ts (a Claude mention)  @"raw data/qc report.tsv" (Claude's quoted
@@ -65,6 +67,10 @@ export interface FileRefOptions {
    *  `justfile`). The terminal's per-line hover path only: prose is never
    *  mass-validated on the daemon (it runs on shared login nodes). */
   bare?: boolean;
+  /** Read a native Windows path (`C:\x.rs`, `src\x.rs`) as its wire form
+   *  (`nativeWindowsPath`). On unless false: the terminal turns it off, as it
+   *  knows its host and converts a Windows shell's text itself. */
+  native?: boolean;
 }
 
 /** The daemon's per-candidate ceiling, in UTF-8 bytes. */
@@ -89,8 +95,9 @@ const TRAIL = new Set([...".,;:!?…。，、；：！？"]);
 /** `name.ext`: a letter-led extension. Long ones are real (`.safetensors`). */
 const NAME_EXT_RE = /^(.+)\.([\p{L}][\p{L}\p{N}_]{0,15})$/u;
 /** Characters no path candidate carries: controls, globs, shell syntax,
- *  backslashes (a Windows host speaks `C:/…`; the terminal converts a native
- *  `C:\…` itself, `terminal/links.ts`). */
+ *  backslashes (a Windows host speaks `C:/…`: a native path an agent wrote
+ *  is converted first, `nativeWindowsPath`; the terminal converts its own,
+ *  `terminal/links.ts`). */
 const FORBIDDEN_RE = /[\u0000-\u001f\u007f\\*?"<>|`{}$]/;
 /** A drive-rooted path's prefix (`C:/`): its colon is not a line suffix. */
 const DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
@@ -99,6 +106,26 @@ const DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
 function colonFrom(path: string): number {
   return DRIVE_PREFIX_RE.test(path) ? 2 : 0;
 }
+/** `src\x.rs`: backslash-separated names, none empty (a doubled one is an
+ *  escape or a UNC root) and no `/` among them. */
+const NATIVE_RELATIVE_RE = /^[^\\/]+(?:\\[^\\/]+)+$/;
+
+/**
+ * A native Windows path in wire form, index for index: `C:\repo\x.rs:12`
+ * → `C:/repo/x.rs:12`, `src\x.rs` → `src/x.rs`. Agents on a Windows host
+ * write these in prose, but the daemon speaks `C:/…` (`shared/paths.ts`).
+ * Only a drive-rooted path, or names whose last one has an extension, so
+ * `\n`, `a\tb` and a regex stay as written (and fail `FORBIDDEN_RE`).
+ */
+function nativeWindowsPath(p: string): string {
+  if (!p.includes("\\")) return p;
+  if (/^[A-Za-z]:\\/.test(p)) return `${p[0].toUpperCase()}:${p.slice(2).replace(/\\/g, "/")}`;
+  if (!NATIVE_RELATIVE_RE.test(p)) return p;
+  // The last name, without a line suffix or an anchor, carries an extension.
+  const last = p.slice(p.lastIndexOf("\\") + 1).replace(/[:#(].*$/s, "");
+  return NAME_EXT_RE.test(last) ? p.replace(/\\/g, "/") : p;
+}
+
 /** `me@example.com`: an address, not `icon@2x.png`. */
 const EMAIL_RE =
   /^[^@/\s]+@[^@/\s]+\.(?:com|org|net|edu|gov|io|dev|ai|co|uk|de|fr|jp|cn|ch|info|me|app)$/i;
@@ -299,7 +326,7 @@ export function findFileRef(text: string, opts: FileRefOptions = {}): FoundRef |
   let from = s; // where the path text starts in `text`
   let end = e; // where the link ends in `text`
   if (text[from] === "@" && text[from + 1] !== "@") from += 1;
-  let p = text.slice(from, e);
+  let p = opts.native === false ? text.slice(from, e) : nativeWindowsPath(text.slice(from, e));
 
   let url = false;
   if (/^file:/i.test(p)) {
@@ -559,23 +586,23 @@ function quotedRef(body: string, bare: boolean): FileRef | null {
  * mention is one reference or none: its words are pieces of one path, never
  * candidates of their own.
  */
-export function extractFileRefs(text: string, opts: { bare?: boolean } = {}): FoundRef[] {
+export function extractFileRefs(text: string, opts: Pick<FileRefOptions, "bare" | "native"> = {}): FoundRef[] {
   const out: FoundRef[] = [];
   const bare = opts.bare === true;
   let from = 0;
   for (const { start, end, body } of text.includes("@") ? quotedMentions(text) : []) {
-    tokenRefs(text.slice(from, start), from, bare, out);
+    tokenRefs(text.slice(from, start), from, opts, out);
     const ref = quotedRef(body, bare);
     if (ref !== null) out.push({ ref, start, end });
     from = end;
   }
-  tokenRefs(text.slice(from), from, bare, out);
+  tokenRefs(text.slice(from), from, opts, out);
   return out;
 }
 
 /** The whitespace-token pass over `text` (a stretch of a longer string that
  *  starts at `offset`), pushed onto `out` with offsets into that string. */
-function tokenRefs(text: string, offset: number, bare: boolean, out: FoundRef[]): void {
+function tokenRefs(text: string, offset: number, opts: Pick<FileRefOptions, "bare" | "native">, out: FoundRef[]): void {
   const re = new RegExp(TOKEN_RE.source, TOKEN_RE.flags);
   for (let m = re.exec(text); m !== null; m = re.exec(text)) {
     let token = m[0];
@@ -586,7 +613,7 @@ function tokenRefs(text: string, offset: number, bare: boolean, out: FoundRef[])
       token += rest;
       re.lastIndex += rest.length;
     }
-    const found = findFileRef(token, { bare });
+    const found = findFileRef(token, { bare: opts.bare, native: opts.native });
     if (found === null) continue;
     const start = m.index + found.start;
     const end = m.index + found.end;

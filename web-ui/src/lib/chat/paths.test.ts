@@ -19,7 +19,9 @@ import {
 describe("codeSpanRefs", () => {
   it("reads a Windows host's drive paths", () => {
     expect(codeSpanRefs("C:/proj/src/x.rs:12")).toEqual({ whole: { path: "C:/proj/src/x.rs", line: 12 }, parts: [] });
-    expect(codeSpanRefs("C:\\proj\\x.rs").whole).toBeNull();
+    // A native path an agent wrote reads as its wire form.
+    expect(codeSpanRefs("C:\\proj\\x.rs").whole).toEqual({ path: "C:/proj/x.rs" });
+    expect(codeSpanRefs("C:\\Program Files\\app\\notes.txt").whole).toEqual({ path: "C:/Program Files/app/notes.txt" });
   });
   it("offers the whole span when it is a reference", () => {
     expect(codeSpanRefs("src/x.rs:12")).toEqual({ whole: { path: "src/x.rs", line: 12 }, parts: [] });

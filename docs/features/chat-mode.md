@@ -477,7 +477,9 @@ unused week reads 0%); an
   absolute path it names; the daemon resolves an absolute path inside the workspace or outside
   it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
-  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
+  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode; a native
+  Windows path an agent writes, `C:\repo\x.rs:12` or `src\x.rs`, reads as its wire form
+  `C:/repo/x.rs`, while `\n` or a doubled `\\` stays text: `nativeWindowsPath`), and
   the candidates resolve against the session's live cwd, its spawn cwd and the workspace root,
   then the workspace index (unique basename or path suffix). Click opens the file at the line, or
   at a locator's spot (`paper.pdf#page=3&xywh=…`, `de.tsv#row=5-9`, `demo.mp4#t=30`);
