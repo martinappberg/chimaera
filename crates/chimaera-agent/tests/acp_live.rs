@@ -446,6 +446,25 @@ async fn exercise_combined_model_id(
     );
 }
 
+/// A file a shell command wrote: Windows PowerShell 5.1's `>` writes
+/// UTF-16LE with a BOM, every other shell plain bytes.
+fn written_text(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(utf16) => String::from_utf16_lossy(
+            &utf16
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect::<Vec<_>>(),
+        ),
+        None => String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_owned(),
+    }
+}
+
 async fn until(
     rx: &mut tokio::sync::broadcast::Receiver<Arc<SeqEvent>>,
     predicate: impl Fn(&AgentEvent) -> bool,
@@ -511,8 +530,14 @@ async fn exercise_controls(
         // Cursor applies its own file edits without a permission request
         // over ACP (probed 2026-10-15: "Edit File" wrote at once); a shell
         // command outside its allowlist asks ("Not in allowlist: printf").
+        // `agy acp` (1.5.25) writes a new workspace file in `default` mode
+        // without asking; a shell command asks (Pass 74). Its shell may be
+        // Windows PowerShell, so the command is left to the agent.
+        let agy_cli = adapter.kind == ANTIGRAVITY_CLI.kind && adapter.steers;
         let prompt = if adapter.kind == CURSOR.kind {
             format!("Use your shell tool to run exactly: printf copper > {name} . Do not use the file-writing tool or delegate. If denied or cancelled, stop without retrying.")
+        } else if agy_cli {
+            format!("Use your shell command tool to run one command that writes the single word copper into a new file named {name} in the current directory. Do not use the file-writing tool or delegate. If denied or cancelled, stop without retrying.")
         } else {
             format!("Use your file-writing tool to create {name} in the current directory containing only copper. Do not use shell commands or delegate. If denied or cancelled, stop without retrying.")
         };
@@ -589,10 +614,7 @@ async fn exercise_controls(
         .await;
         if choice == "allow" {
             assert!(matches!(ended, AgentEvent::TurnCompleted { .. }));
-            assert_eq!(
-                std::fs::read_to_string(cwd.join(&name)).unwrap().trim(),
-                "copper"
-            );
+            assert_eq!(written_text(&cwd.join(&name)).trim(), "copper");
             let mut reply = String::new();
             loop {
                 let e = until(rx, |e| {
