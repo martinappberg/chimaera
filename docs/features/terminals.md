@@ -21,7 +21,9 @@ PowerShell loads the user's profiles as usual, and the integration script then p
 back in front of PATH and dot-sources the [Environment](environment.md#windows-powershell-preludes)
 prelude, as a Unix terminal does after the rc files; a program stopped
 with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as a failed command;
-`cmd.exe` has none and uses the sentinel exec mode. The daemon answers ConPTY's startup cursor query
+`cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
+OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),
+so its folder follows `cd` like the other shells'. The daemon answers ConPTY's startup cursor query
 while no client is attached. A terminal is named after its program, in lower case without `.exe`
 ("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
 daemon (kill-on-close job), the analogue of the Unix PTY hangup; only a program started to break away

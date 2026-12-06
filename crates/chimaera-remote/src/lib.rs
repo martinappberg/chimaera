@@ -30,6 +30,7 @@ pub mod hosts;
 mod key_agent;
 pub mod relay;
 mod ssh_stdin;
+pub mod terminal_bridge;
 pub mod transport;
 
 pub use transport::{

@@ -4,7 +4,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the terminal sessions linked to this agent: name, id, working directory, shell state (ready/running), and the most recent command. Linked terminals are the only ones reachable.",
+      "description": "List the terminal sessions linked to this agent: name, id, shell state (ready/running), the program in front (its shell, or ssh), working directory, and the most recent command. Linked terminals are the only ones reachable.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -13,12 +13,12 @@
       "name": "list_terminals"
     },
     {
-      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms). The user watches this shell and shares it with you: read it first when you haven't yet (read_terminal), run one thing at a time, keep commands short-running, and start long jobs with the shell's own facilities (sbatch, nohup ... &) or a larger timeout_ms.",
+      "description": "Type a command into a linked terminal's live shell and wait for it to finish; returns its output and exit code. The shell's state (cwd, env, modules, remote ssh) applies and persists. If a command is already running, this queues until the prompt returns (bounded by queue_timeout_ms). The user watches this shell and shares it with you: read it first when you haven't yet (read_terminal), run one thing at a time, keep commands short-running, and start long jobs with the shell's own facilities (sbatch, nohup ... &, Start-Process) or a larger timeout_ms.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "command": {
-            "description": "Single-line shell command (join steps with ';' or '&&')",
+            "description": "Single-line command in the terminal's own shell, as list_terminals names it (join steps with ';', or '&' in cmd; Windows PowerShell 5 has no '&&')",
             "type": "string"
           },
           "queue_timeout_ms": {
