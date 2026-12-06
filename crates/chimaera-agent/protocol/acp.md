@@ -207,6 +207,10 @@ Separate from ACP; the daemon probes these (2026-10-01).
 - `agy -p /skills --output-format json --print-timeout 15s` returns `command.name: "skills"`, `num_turns: 0`, `status: "SUCCESS"` and `command.data.skills`. Probe only known supported versions. AGY `plugin list` imports have no enablement state and omit project-only packages. A loaded skill is positive evidence for its own scope, not for another copy with the same name. In agy 1.2.14 `/plugins` is a model prompt, not a management menu; use the native plugin CLI commands.
 - Live (2026-10-01): Antigravity CLI 1.2.14 and Grok 1.0.46 ran through Chat → ACP → the chimaera MCP server: both listed workspace peers, sent a message and read the reply, held a message while busy, reached the Ask wake policy on turn completion, and consumed the message once after the user-approved wake. Antigravity's `/chimaera-fixture:probe` and Grok's loaded `probe` skill returned the disposable plugin's verification word.
 
+## Stop
+
+- The harness stop is close stdin, the grace, then end the process tree ([cross-agent.md#stop-and-teardown](cross-agent.md#stop-and-teardown)). On Windows, `agy acp` 1.5.25 exits 0 in 36 ms on stdin EOF, so it gets no Ctrl+Break (Pass 77). `cursor-agent acp` ignores EOF and is ended by its tree (Pass 74).
+
 ## Live verification
 
 - `just chat-smoke-acp` covers, for each registration: copied-context recall, ordered streaming, replay, same-id resume, model read-back, allow/deny, stop while awaiting permission, queue cancellation, and delivery after the active turn. Set `CHIMAERA_TEST_AGY_ACP` (the resolved `.par`), `CHIMAERA_TEST_GROK` and `CHIMAERA_TEST_CURSOR` to official executables; the tests reuse existing logins, create files only in temporary workspaces, and bill tiny turns (`cargo test -p chimaera-agent --test acp_live -- --ignored --test-threads=1`) (2026-10-01; Pass 45).

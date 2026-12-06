@@ -101,6 +101,25 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::proces
     }
 }
 
+/// Run `on_end` when this process's console closes, or the user signs out
+/// or the machine shuts down while it runs in one (`CTRL_CLOSE_EVENT`,
+/// `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT`), and keep the process alive
+/// for as long as Windows allows after it (about 5 s for a closed console).
+/// Once per process; Ctrl+C and Ctrl+Break are left to other handlers.
+///
+/// Windows runs a control handler on a thread of its own and ends the
+/// process when the handler returns, so this one never returns. While it
+/// runs, every console call from any other thread of the process blocks
+/// (probed on Windows Server 2025): so it first leaves the dying console,
+/// then makes [`terminate_pid`]'s calls itself on behalf of the threads
+/// that ask, which is what lets a graceful stop still send its agents
+/// Ctrl+Break. Output written to the console afterwards is dropped; a file
+/// or pipe the standard handles name is unaffected.
+#[cfg(windows)]
+pub fn on_console_end(on_end: impl Fn(&'static str) + Send + Sync + 'static) -> io::Result<()> {
+    windows::on_console_end(Box::new(on_end))
+}
+
 /// Let the processes this one starts from now on take Ctrl+C.
 ///
 /// A process started with `CREATE_NEW_PROCESS_GROUP` ignores Ctrl+C, and
@@ -316,8 +335,20 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Ask one process (not its tree) to stop. Unix: SIGTERM. Windows: no polite
-/// signal exists for a console-less process, so this returns `false`.
+/// Ask a process to stop. Unix: SIGTERM to that one process.
+///
+/// Windows has no SIGTERM; its counterpart is Ctrl+Break, which a console
+/// program sees as `SIGBREAK` and, with no handler, exits on. It goes to the
+/// process group `pid` leads, in the console `pid` runs in: a child spawned
+/// with [`TREE_CREATION_FLAGS`] from a console-less daemon has a hidden
+/// console of its own and leads its own group, so the break reaches the agent
+/// and whatever it started in that group, and nothing outside it. A process
+/// that leads no group, or has no console, gets nothing. Returns `false`
+/// when nothing could be sent, including when this process has a console of
+/// its own (a daemon started in the foreground of a terminal): leaving it to
+/// reach another console would cut this one's standard handles. Once that
+/// console is closing ([`on_console_end`]) it has been left, and the break
+/// goes out again.
 pub fn terminate_pid(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -332,8 +363,7 @@ pub fn terminate_pid(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        false
+        windows::ctrl_break(pid)
     }
 }
 
@@ -379,6 +409,7 @@ pub fn kill_pid_started_within(pid: u32, started: std::ops::RangeInclusive<u64>)
 #[cfg(windows)]
 mod windows {
     use std::io;
+    use std::sync::{Mutex, PoisonError};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
@@ -669,6 +700,136 @@ mod windows {
         // SAFETY: the handle is open; zero is the failure case.
         let class = unsafe { GetPriorityClass(process.0) };
         (class != 0).then_some(class)
+    }
+
+    /// Held while this process borrows or gives up a console, which it has
+    /// one of at a time.
+    static CONSOLE: Mutex<()> = Mutex::new(());
+
+    /// Ctrl+Break to the group `pid` leads, sent from inside its console.
+    ///
+    /// `GenerateConsoleCtrlEvent` reaches only processes that share the
+    /// caller's console, so this process attaches to `pid`'s for the call.
+    /// A process holds one console at a time: the lock keeps two of these
+    /// from crossing, and an `AttachConsole` refused because this process
+    /// already has a console ends the attempt (`false`) rather than freeing a
+    /// console it may be using. The standard handles are put back afterwards
+    /// in case attaching filled empty ones in with the borrowed console's.
+    /// This process leads its own group (the daemon is spawned so), so the
+    /// break, aimed at `pid`'s group alone, never comes back to it.
+    pub(super) fn ctrl_break(pid: u32) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        // After a console control event only the handler's thread may make
+        // console calls; anywhere else they block until the process ends.
+        let ending = ENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(handler) = ending {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            if handler.send((pid, reply)).is_err() {
+                return false;
+            }
+            return answer.recv_timeout(BREAK_RELAY_WAIT).unwrap_or(false);
+        }
+        let _one_at_a_time = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+        break_into(pid)
+    }
+
+    fn break_into(pid: u32) -> bool {
+        use windows_sys::Win32::System::Console::{
+            AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetStdHandle, SetStdHandle,
+            CTRL_BREAK_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let std_handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        // SAFETY: plain reads of this process's standard handles.
+        let saved = std_handles.map(|which| (which, unsafe { GetStdHandle(which) }));
+        // SAFETY: plain call; zero is the failure case (no such process, it
+        // has no console, or this process already has one).
+        if unsafe { AttachConsole(pid) } == 0 {
+            return false;
+        }
+        // SAFETY: plain call, made while attached to the target's console.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } != 0;
+        // SAFETY: detaches the console attached just above.
+        unsafe { FreeConsole() };
+        for (which, handle) in saved {
+            // SAFETY: restores a value read above; a failure leaves the
+            // handle as the attach left it, which is no worse.
+            unsafe { SetStdHandle(which, handle) };
+        }
+        sent
+    }
+
+    /// A Ctrl+Break the console-end handler's thread sends for another
+    /// thread, and where its outcome goes.
+    type BreakRequest = (u32, std::sync::mpsc::SyncSender<bool>);
+
+    /// Set once a console control event is being handled: the handler's
+    /// thread takes [`ctrl_break`]'s calls from then on.
+    static ENDING: Mutex<Option<std::sync::mpsc::Sender<BreakRequest>>> = Mutex::new(None);
+
+    /// The caller's reaction to a console control event.
+    static ON_END: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>> =
+        std::sync::OnceLock::new();
+
+    /// How long a thread waits for the handler's thread to send its break.
+    const BREAK_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    pub(super) fn on_console_end(
+        on_end: Box<dyn Fn(&'static str) + Send + Sync>,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        ON_END
+            .set(on_end)
+            .map_err(|_| io::Error::other("a console-end reaction is already set"))?;
+        // SAFETY: registers a handler with the 'static lifetime of the fn.
+        if unsafe { SetConsoleCtrlHandler(Some(console_end_handler), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    unsafe extern "system" fn console_end_handler(kind: u32) -> windows_sys::core::BOOL {
+        use windows_sys::Win32::System::Console::{
+            FreeConsole, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        };
+        let what = match kind {
+            CTRL_CLOSE_EVENT => "the console closed",
+            CTRL_LOGOFF_EVENT => "sign-out",
+            CTRL_SHUTDOWN_EVENT => "shutdown",
+            // Not ours: the next handler (tokio's Ctrl+C) decides.
+            _ => return 0,
+        };
+        let (requests, served) = std::sync::mpsc::channel::<BreakRequest>();
+        {
+            let mut ending = ENDING.lock().unwrap_or_else(PoisonError::into_inner);
+            if ending.is_some() {
+                // A second event while the first is handled: the first
+                // thread serves both; this one only holds the process up.
+                drop(ending);
+                loop {
+                    std::thread::park();
+                }
+            }
+            *ending = Some(requests);
+        }
+        // SAFETY: plain call, on the one thread whose console calls still
+        // run; failing (no console) leaves nothing to undo.
+        unsafe { FreeConsole() };
+        if let Some(on_end) = ON_END.get() {
+            on_end(what);
+        }
+        for (pid, reply) in served {
+            let _ = reply.send(break_into(pid));
+        }
+        // Unreachable while ENDING keeps a sender; never return either way,
+        // since returning ends the process.
+        loop {
+            std::thread::park();
+        }
     }
 
     pub(super) fn take_ctrl_c() -> io::Result<()> {

@@ -30,7 +30,7 @@ One line each; the full ownership per file is in the
 | `main.rs` | The 3-role argv dispatch, after the `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
-| `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
+| `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout), and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |
 | `shell/commands.rs::open_external` | The ONLY route from a rendered link to the user's browser; **http/https only**. |
 | `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |

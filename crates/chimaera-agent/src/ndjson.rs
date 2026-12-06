@@ -210,6 +210,8 @@ impl JsonlChild {
                 child,
                 #[cfg(windows)]
                 tree,
+                #[cfg(windows)]
+                ctrl_break: false,
                 stderr_tail,
                 stderr_task,
             },
@@ -319,6 +321,9 @@ pub struct ChildGuard {
     /// handle, not pid, so it stays valid after the leader is reaped.
     #[cfg(windows)]
     tree: Option<chimaera_core::proc::ProcessTree>,
+    /// Whether [`Self::terminate`] sends Ctrl+Break ([`Self::stop_with_ctrl_break`]).
+    #[cfg(windows)]
+    ctrl_break: bool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_task: tokio::task::JoinHandle<()>,
 }
@@ -334,13 +339,36 @@ impl ChildGuard {
     /// (PROTOCOL.md Pass 32). A no-op once the child has been reaped (tokio
     /// clears the pid then, so a recycled pid is never signalled).
     ///
-    /// Windows has no SIGTERM for a console-less child, so this does nothing
-    /// there: the closed stdin and the shutdown grace are the only notice,
-    /// and the grace ends in a kill of the whole job.
+    /// Windows has no SIGTERM. Its stand-in is Ctrl+Break into the child's
+    /// own hidden console (`proc::terminate_pid`), sent only when the
+    /// driver said the agent stops cleanly on it
+    /// ([`Self::stop_with_ctrl_break`]): an agent without a handler is ended
+    /// by Windows' default one at once (`STATUS_CONTROL_C_EXIT`), cutting
+    /// short whatever it was writing, where a closed stdin lets it exit on its
+    /// own. Otherwise this does nothing there: the closed stdin and the
+    /// shutdown grace are the only notice, and the grace ends in a kill of the
+    /// whole job.
     pub fn terminate(&self) {
+        #[cfg(windows)]
+        if !self.ctrl_break {
+            return;
+        }
         if let Some(pid) = self.child.id() {
             chimaera_core::proc::terminate_pid(pid);
         }
+    }
+
+    /// Windows: let [`Self::terminate`] send Ctrl+Break, for an agent whose
+    /// own handler stops it the way SIGTERM does on Unix
+    /// ([`crate::driver::Driver::stops_on_ctrl_break`]). A no-op on Unix,
+    /// where SIGTERM always goes.
+    pub fn stop_with_ctrl_break(&mut self, yes: bool) {
+        #[cfg(windows)]
+        {
+            self.ctrl_break = yes;
+        }
+        #[cfg(not(windows))]
+        let _ = yes;
     }
 
     /// Give the child a grace period after sinks were dropped, then kill. The

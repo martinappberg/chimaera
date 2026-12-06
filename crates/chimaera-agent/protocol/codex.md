@@ -327,7 +327,8 @@ Recorded at codex 0.162.1 (Pass 47).
 
 ## Stop and teardown
 
-- `codex app-server` exits 0 in 0.04 s on stdin EOF and on SIGTERM alike, and no descendants survive (Pass 32, codex 0.156.1). The harness stop sequence is in [cross-agent.md#stop-and-teardown](cross-agent.md#stop-and-teardown).
+- `codex app-server` exits 0 in 0.04 s on stdin EOF and on SIGTERM alike, and no descendants survive (Pass 32, codex 0.156.1).
+- Windows: it exits 0 in 55 ms on stdin EOF. It has no Ctrl+Break handler (a break ends it at once with `0xC000013A`), so the harness never sends it one (Pass 77, codex 0.174.0). The harness stop sequence is in [cross-agent.md#stop-and-teardown](cross-agent.md#stop-and-teardown).
 - `thread/resume` restores the conversation, not its processes (Pass 32).
 
 ## Daemon-side inventory probes

@@ -796,6 +796,35 @@ pub(crate) fn finish_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// Quit through [`finish_quit`] on SIGTERM or SIGHUP, which otherwise end the
+/// process at once: no window set saved, no `quit_teardown` for its attached
+/// jobs, tunnels and relays. A Linux logout or shutdown ends a GUI app with
+/// SIGTERM (macOS asks through `terminate:` first, see `unsaved`; Windows
+/// through `WM_ENDSESSION`, which tao turns into `RunEvent::Exit`). Nobody is
+/// there to answer an unsaved-edits prompt, so this does not ask.
+#[cfg(unix)]
+fn quit_on_signal(app: &AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            tracing::warn!(
+                "no SIGTERM/SIGHUP handler: a logout will end the app without its quit teardown"
+            );
+            return;
+        };
+        let what = tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = hup.recv() => "SIGHUP",
+        };
+        tracing::info!(signal = what, "quitting on a signal");
+        finish_quit(&app);
+    });
+}
+
 /// Activate the app the way a macOS app conventionally answers a Dock click
 /// or a repeated launch — never by un-minimizing the whole window set:
 ///
@@ -1480,6 +1509,11 @@ pub fn run() {
             // through this AppKit delegate hook (see `unsaved`).
             #[cfg(target_os = "macos")]
             unsaved::install_os_quit_hook(&handle);
+            // A logout or shutdown on Linux ends the app with SIGTERM (and
+            // a closed terminal it was started from with SIGHUP); both quit
+            // through the normal teardown instead of killing the process.
+            #[cfg(unix)]
+            quit_on_signal(&handle);
             // The page names its window large while Mission Control is open.
             #[cfg(target_os = "macos")]
             mission_control::install(&handle);

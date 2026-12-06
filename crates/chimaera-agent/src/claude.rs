@@ -686,6 +686,14 @@ impl Driver for ClaudeDriver {
         TESTED_CLAUDE_VERSION
     }
 
+    /// Claude handles Ctrl+Break as it does SIGTERM: idle, mid-turn or with a
+    /// `run_in_background` Bash running, it exited 0 within 0.75 s with
+    /// nothing left in its job (PROTOCOL.md Pass 77, claude 2.1.337 on
+    /// Windows). A closed stdin alone left that shell running past the grace.
+    fn stops_on_ctrl_break(&self) -> bool {
+        true
+    }
+
     fn env_extra(&self) -> Vec<(String, String)> {
         vec![
             ("DISABLE_AUTOUPDATER".to_string(), "1".to_string()),

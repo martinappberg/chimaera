@@ -562,6 +562,7 @@
       "paths": [
         "crates/chimaera-server/src/ledger.rs",
         "crates/chimaera-server/src/lifecycle.rs",
+        "crates/chimaera-server/src/session_end.rs",
         "crates/chimaera-server/src/persist.rs",
         "crates/chimaera-server/src/update.rs",
         "crates/chimaera-server/src/api/shutdown.rs",
