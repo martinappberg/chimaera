@@ -422,9 +422,10 @@ app-build` (never the root `cargo`).
   - **The fork's upkeep.** `update.rs`'s tests fail when `package-lock.json` moves to another
     `@tauri-apps/cli` than the one the fork's header names, and when the fork stops reading an
     updater flag. To merge a new upstream, `node scripts/nsis-upstream.mjs` prints the template
-    built into the installed CLI; diff it against the fork's base (the commit that added
-    `installer.nsi` holds Tauri's file verbatim). `bundle.copyright` fills the exe's copyright
-    field.
+    built into the installed CLI; diff it against the fork's base,
+    Tauri's own template (crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi in tag `tauri-bundler-v2.10.3` of
+    `tauri-apps/tauri`), carry the changes over, then bump the versions in the fork's header.
+    `bundle.copyright` fills the exe's copyright field.
   - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, and the
     installer's and uninstaller's window) is not the macOS tile, which read as a small grey glyph in
     a white box there: the mark fills the frame, its hexagon filled in charcoal under the

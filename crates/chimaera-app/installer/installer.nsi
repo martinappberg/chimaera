@@ -1,11 +1,12 @@
 ; chimaera's Windows installer: Tauri's NSIS template (tauri-bundler 2.10.3,
 ; as shipped in @tauri-apps/cli 2.12.3) with a one-click run on top. Every
-; change from upstream carries a "chimaera:" comment; the commit that added
-; this file holds the verbatim original, so `git diff` against it shows the
-; whole fork. update.rs's tests fail when package-lock.json moves to another
-; CLI: diff the new upstream template (`node scripts/nsis-upstream.mjs`)
-; against that original and carry its changes over before bumping the line
-; above.
+; change from upstream carries a "chimaera:" comment. The base is
+; crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi at tag
+; tauri-bundler-v2.10.3 of tauri-apps/tauri; diff this file against it to see
+; the whole fork. update.rs's tests fail when package-lock.json moves to
+; another CLI: diff that base against the new upstream template
+; (`node scripts/nsis-upstream.mjs` prints the installed CLI's) and carry the
+; changes over before bumping the versions above.
 ;
 ; A double-click (no /P, no /S) runs Tauri's passive path, the one the updater
 ; already uses: no pages, a progress window that closes itself, an existing

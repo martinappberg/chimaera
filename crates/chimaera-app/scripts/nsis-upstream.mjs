@@ -3,12 +3,14 @@
 // that installer/installer.nsi forks, so a CLI bump can be merged by hand:
 //
 //   npm ci                                   (in crates/chimaera-app)
-//   node scripts/nsis-upstream.mjs > /tmp/upstream.nsi
-//   git diff --no-index <the fork's base> /tmp/upstream.nsi
+//   node scripts/nsis-upstream.mjs > new.nsi
+//   git diff --no-index base.nsi new.nsi
 //
-// The fork's base is installer.nsi as of the commit that added it (its first
-// commit holds Tauri's file verbatim). Carry upstream's changes into the fork,
-// then update the versions in its header and in update.rs's pin test.
+// base.nsi is the template the fork was taken from, named in installer.nsi's
+// header: crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi at the
+// tauri-bundler tag of tauri-apps/tauri. Carry upstream's changes into the
+// fork, then update the versions in its header (update.rs's pin test reads
+// the CLI version there).
 //
 // The CLI is a native Node module per platform (@tauri-apps/cli-<platform>);
 // the bundler keeps the template in it as one string, from "Unicode true" to
