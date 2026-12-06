@@ -46,7 +46,7 @@ One line each; the full ownership per file is in the
 | `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
-| `notify.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays; Windows: the AppUserModelID toasts and the taskbar use. |
+| `notify.rs` · `notify/win.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. Windows (`win.rs`): WinRT toasts posted silent while the app plays the WAV itself (only when Windows would sound the toast), tagged so they can be taken back, and a click from the notification centre reaching the app through an in-process COM toast activator; `toast_identity.rs`: the AppUserModelID toasts and the taskbar use, and the activator's CLSID on the Start-menu shortcut. |
 | `windows.rs` | The per-window registry (frame; on Windows also the physical position, the maximized flag and its monitor) and the pure work-area fit. |
 | `update.rs` | The auto-updater intent chain and the last signed-update check. |
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
