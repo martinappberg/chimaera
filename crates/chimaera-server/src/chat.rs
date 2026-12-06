@@ -1345,10 +1345,15 @@ async fn resolve_respawn_inputs(
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
         // The reused settings' status line and SessionStart hook read the
         // key's header file: written again, since a scrub may have taken it
-        // alone (the hook would fail at every start and compaction).
+        // alone (the hook would fail at every start and compaction). So is
+        // the user's own status line command the status line runs.
         let hook = crate::lock(&state.agents)
             .get(id)
             .map(|record| (state.runtime_dir(), id.to_string(), record.key.clone()));
+        let (user_settings, root) = (
+            state.claude_settings_path.clone(),
+            workspace_root.to_path_buf(),
+        );
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1358,9 +1363,12 @@ async fn resolve_respawn_inputs(
             }
             let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
                 .and_then(|()| match &hook {
-                    Some((runtime, id, key)) => {
-                        crate::agents::write_header_file(runtime, id, key).map(|_| ())
-                    }
+                    Some((runtime, id, key)) => crate::agents::write_header_file(runtime, id, key)
+                        .and_then(|_| {
+                            let user =
+                                crate::runtimes::claude_statusline_config(&user_settings, &root);
+                            crate::agents::refresh_user_line(runtime, id, user.as_ref())
+                        }),
                     None => Ok(()),
                 });
             match refreshed {

@@ -349,8 +349,9 @@ pub(crate) fn write_fork_context(
 
 /// Every per-session file under the runtime folder for `session_id`: the
 /// generated settings and MCP config, the fork context, the key's header
-/// file and the status line's two stamp files (`agent_hook::stamp_paths`,
-/// written by the `agent-hook` command). A new kind of per-session file
+/// file, the user's own status line command ([`user_line_path`]) and the
+/// status line's two stamp files (`agent_hook::stamp_paths`, written by the
+/// `agent-hook` command). A new kind of per-session file
 /// belongs here, or it outlives its session. Also the statusline and
 /// SessionStart scripts earlier versions wrote per session, so a session
 /// that began before an update leaves none behind.
@@ -366,6 +367,7 @@ pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) ->
         stamp,
         conv,
         header,
+        user_line_path(runtime, session_id),
         dir.join(format!("{session_id}-statusline.{script_ext}")),
         dir.join(format!("{session_id}-hook.{script_ext}")),
     ]
@@ -385,7 +387,7 @@ pub(crate) fn remove_session_files(runtime: &std::path::Path, session_id: &str) 
 }
 
 /// [`remove_session_files`] off the reactor when one is running (the runtime
-/// folder's resolution and eight unlinks; a stalled NFS-backed runtime
+/// folder's resolution and nine unlinks; a stalled NFS-backed runtime
 /// folder must not hold a worker), inline otherwise. `runtime` is
 /// `AppState::runtime_dir_later`.
 pub(crate) fn remove_session_files_later(
@@ -453,16 +455,26 @@ pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
 }
 
+/// Path to the file (mode 0600) holding the user's own status line command,
+/// which the session's `agent-hook statusline` runs after its post
+/// (`--passthrough-file`). A file, not an argument, so no shell's quoting
+/// ever touches the command: it may hold quotes, `$(…)`, backslashes or
+/// line breaks, on Windows too.
+pub(crate) fn user_line_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.user"))
+}
+
 /// What follows `{session_id}` in each file name [`session_file_paths`]
 /// lists, on either platform (the stamps are the status line's own throttle
 /// files; the scripts are the ones earlier versions wrote).
-const RUNTIME_FILE_SUFFIXES: [&str; 10] = [
+const RUNTIME_FILE_SUFFIXES: [&str; 11] = [
     "-settings.json",
     "-mcp.json",
     "-fork-context.txt",
     "-statusline.sh",
     "-statusline.ps1",
     "-statusline.hdr",
+    "-statusline.user",
     "-statusline.stamp",
     "-statusline.conv",
     "-hook.sh",
@@ -601,9 +613,11 @@ pub(crate) struct Compaction {
 /// `statusLine` command (`agent-hook statusline`, [`statusline_command`])
 /// that posts claude's statusline JSON to the ingest route
 /// (`?event=statusline` — per-turn model/context/cost for TUI rows) while
-/// preserving the user's statusline exactly. Injected under the
-/// same condition as the hooks themselves; a user statusLine we cannot
-/// reproduce (no single-line command string) wins outright — no injection.
+/// preserving the user's statusline exactly: the command runs theirs with
+/// the same input, through the agent's own shell, and prints its output.
+/// Injected under the same condition as the hooks themselves; a user
+/// statusLine we cannot reproduce (no command string) wins outright — no
+/// injection.
 ///
 /// `mastermind` gates the workspace Mastermind's act-tier MCP tools through
 /// claude's own permission system (the dashboard plan §6): `Ask` pre-allows
@@ -744,8 +758,9 @@ fn unwritable_command(session_id: &str, what: &str) {
 /// The status line command (`agent-hook statusline`) for a session, its
 /// header file written: it posts the agent's status line JSON to the ingest
 /// route (`?event=statusline`: usage for TUI rows, agy's conversation id),
-/// throttled, and prints the user's own status line through `passthrough`.
-/// `Ok(None)` when the command can't be written.
+/// throttled, and prints the user's own status line through `passthrough`
+/// (its command written to [`user_line_path`]). `Ok(None)` when the
+/// command can't be written.
 fn statusline_command(
     runtime: &std::path::Path,
     session_id: &str,
@@ -754,13 +769,55 @@ fn statusline_command(
     passthrough: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let header = write_header_file(runtime, session_id, key)?;
+    let user_line = write_user_line_file(runtime, session_id, passthrough)?;
     Ok(crate::agent_hook::command(
         crate::agent_hook::Mode::StatusLine,
         port,
         session_id,
         &header,
-        passthrough,
+        user_line.as_deref(),
     ))
+}
+
+/// Write the user's own status line command to [`user_line_path`] (0600),
+/// or remove a file an earlier spawn left when there is none. Returns the
+/// path when written.
+pub(crate) fn write_user_line_file(
+    runtime: &std::path::Path,
+    session_id: &str,
+    command: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let path = user_line_path(runtime, session_id);
+    match command {
+        Some(command) => {
+            ensure_agents_dir(runtime)?;
+            write_private_file(&path, command.as_bytes(), 0o600)?;
+            Ok(Some(path))
+        }
+        None => {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error)
+                        .with_context(|| format!("failed to remove {}", path.display()));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Bring a reused settings file's user status line up to date (a respawn
+/// that keeps the file, `chat::resolve_respawn_inputs`): the command file
+/// is written again from the user's statusLine as it is now, since a scrub
+/// may have taken it alone, and an injection the file carries would then
+/// print nothing where their line was. Blocking.
+pub(crate) fn refresh_user_line(
+    runtime: &std::path::Path,
+    session_id: &str,
+    user_statusline: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let command = statusline_passthrough(user_statusline).flatten();
+    write_user_line_file(runtime, session_id, command.as_deref()).map(|_| ())
 }
 
 /// Write an Antigravity terminal's session settings (`agy --settings <file>`,
@@ -907,8 +964,10 @@ pub(crate) fn refresh_settings_compaction(
 /// with the same stdin when one exists; with none it prints nothing and
 /// claude renders no statusline — the TUI looks unchanged either way).
 /// `None` = the user's statusLine can't be reproduced faithfully (not a
-/// single-line `command`), so injection is skipped entirely and their own
-/// config applies untouched.
+/// `command`), so injection is skipped entirely and their own config
+/// applies untouched. Any command string is: it rides a file
+/// ([`user_line_path`]), never the settings command line, and runs through
+/// the shell the agent ran the wrapper through (`agent_hook::user_line`).
 fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<String>> {
     let Some(user) = user else {
         return Some(None);
@@ -923,13 +982,6 @@ fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<Str
     }
     match user.get("command").and_then(|c| c.as_str()).map(str::trim) {
         None | Some("") => Some(None),
-        // A multi-line command is not reproduced: as `--passthrough` it
-        // would put a line break into the settings command line.
-        Some(cmd) if cmd.contains('\n') || cmd.contains('\r') => None,
-        // Windows: which shell claude runs the user's command through (Git
-        // Bash, `cmd.exe` or PowerShell) isn't knowable here, so it is not
-        // re-run from our command; theirs applies untouched.
-        Some(_) if cfg!(windows) => None,
         Some(cmd) => Some(Some(cmd.to_string())),
     }
 }
@@ -2160,36 +2212,39 @@ mod tests {
         // other keys (and its own stacking choice) as they were.
         let sid = fresh_session_id();
         let user = json!({"type": "command", "command": "my-line --short", "padding": 1});
-        // Windows: which shell would run their command can't be known, so
-        // it is not re-run from the command and their line stays theirs.
-        #[cfg(windows)]
-        assert!(write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
+        let path = write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
             .unwrap()
-            .is_none());
-        #[cfg(unix)]
-        {
-            let path = write_agy_settings(&rt, &sid, "k", 43999, Some(&user))
-                .unwrap()
-                .unwrap();
-            let value: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(value["statusLine"]["padding"], 1);
-            assert!(value["statusLine"].get("stack_with_default").is_none());
-            let command = value["statusLine"]["command"].as_str().unwrap();
-            assert!(
-                command.ends_with(" --passthrough 'my-line --short'"),
-                "{command}"
-            );
-        }
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["statusLine"]["padding"], 1);
+        assert!(value["statusLine"].get("stack_with_default").is_none());
+        let user_file = user_line_path(&rt, &sid);
+        assert_eq!(
+            value["statusLine"]["command"],
+            json!(crate::agent_hook::command(
+                crate::agent_hook::Mode::StatusLine,
+                43999,
+                &sid,
+                &statusline_header_path(&rt, &sid),
+                Some(&user_file),
+            )
+            .unwrap())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_file).unwrap(),
+            "my-line --short"
+        );
         for sid in [first, sid] {
             std::fs::remove_file(settings_path(&rt, &sid)).ok();
             std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+            std::fs::remove_file(user_line_path(&rt, &sid)).ok();
         }
 
-        // A line the command can't reproduce stays the user's: no settings.
-        let multi = json!({"type": "command", "command": "a\nb"});
+        // A line of another type than `command` stays the user's: no settings.
+        let widget = json!({"type": "widget"});
         assert!(
-            write_agy_settings(&rt, &fresh_session_id(), "k", 43999, Some(&multi))
+            write_agy_settings(&rt, &fresh_session_id(), "k", 43999, Some(&widget))
                 .unwrap()
                 .is_none()
         );
@@ -2257,9 +2312,9 @@ mod tests {
     /// The statusline heartbeat: the settings point `statusLine` at this
     /// binary's `agent-hook statusline`, which posts stdin to the ingest
     /// route. With no user statusline it prints nothing; a user command
-    /// rides `--passthrough` and is run with the same stdin (their TUI looks
-    /// unchanged; Unix only, see `statusline_passthrough`); an un-embeddable
-    /// user statusLine suppresses injection entirely.
+    /// rides its own file (`--passthrough-file`), whatever it holds, and is
+    /// run with the same stdin (their TUI looks unchanged); a user statusLine
+    /// that isn't a command suppresses injection entirely.
     #[test]
     fn settings_statusline_command_preserves_user_statusline() {
         let rt = run_dir();
@@ -2321,10 +2376,12 @@ mod tests {
         std::fs::remove_file(&header).ok();
         std::fs::remove_file(&path).ok();
 
-        // (b) A user statusline command: Unix runs it through the command,
-        // padding kept; Windows leaves the user's line in charge.
+        // (b) A user statusline command, on every platform: it runs through
+        // the command from its file, padding kept. Quotes, `$(…)`,
+        // backslashes and line breaks no command line could carry everywhere.
         let sid = fresh_session_id();
-        let user = json!({"type": "command", "command": "my-status --flag 'x'", "padding": 0});
+        let theirs = "node \"C:\\My Tools\\line.js\" --x $(date) `y`\nexit 0";
+        let user = json!({"type": "command", "command": format!("  {theirs}\n"), "padding": 0});
         let path = write_settings(
             &rt,
             &sid,
@@ -2340,45 +2397,44 @@ mod tests {
         .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        if cfg!(windows) {
-            assert!(value.get("statusLine").is_none(), "{value}");
-        } else {
-            assert_eq!(value["statusLine"]["padding"], 0);
-            let command = value["statusLine"]["command"].as_str().unwrap();
-            assert!(
-                command.ends_with(r#" --passthrough 'my-status --flag '\''x'\'''"#),
-                "{command}"
-            );
-        }
+        assert_eq!(value["statusLine"]["padding"], 0);
+        let user_file = user_line_path(&rt, &sid);
+        let command = value["statusLine"]["command"].as_str().unwrap();
+        assert!(command.contains(" --passthrough-file "), "{command}");
+        assert!(!command.contains("My Tools"), "{command}");
+        assert_eq!(std::fs::read_to_string(&user_file).unwrap(), theirs);
+        // Respawned with no statusLine of theirs any more: the command file
+        // goes, so a reused settings file's line prints nothing.
+        refresh_user_line(&rt, &sid, None).unwrap();
+        assert!(!user_file.exists());
+        refresh_user_line(&rt, &sid, Some(&user)).unwrap();
+        assert_eq!(std::fs::read_to_string(&user_file).unwrap(), theirs);
         std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+        std::fs::remove_file(&user_file).ok();
         std::fs::remove_file(&path).ok();
 
-        // (c) A user statusLine we can't reproduce (multi-line command or a
-        // non-command type): no injection at all — theirs applies untouched.
-        for user in [
-            json!({"type": "command", "command": "line1\nline2"}),
-            json!({"type": "widget"}),
-        ] {
-            let sid = fresh_session_id();
-            let path = write_settings(
-                &rt,
-                &sid,
-                &key,
-                43999,
-                None,
-                Some(&user),
-                None,
-                &[],
-                Compaction::default(),
-                None,
-            )
-            .unwrap();
-            let value: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert!(value.get("statusLine").is_none(), "{user}");
-            std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
-            std::fs::remove_file(&path).ok();
-        }
+        // (c) A user statusLine we can't reproduce (a non-command type): no
+        // injection at all — theirs applies untouched.
+        let user = json!({"type": "widget"});
+        let sid = fresh_session_id();
+        let path = write_settings(
+            &rt,
+            &sid,
+            &key,
+            43999,
+            None,
+            Some(&user),
+            None,
+            &[],
+            Compaction::default(),
+            None,
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.get("statusLine").is_none(), "{value}");
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+        std::fs::remove_file(&path).ok();
     }
 
     /// The files a session ends with are the ones it wrote, plus the scripts
@@ -2400,6 +2456,7 @@ mod tests {
                 "s-1-statusline.stamp".into(),
                 "s-1-statusline.conv".into(),
                 "s-1-statusline.hdr".into(),
+                "s-1-statusline.user".into(),
                 format!("s-1-statusline.{ext}"),
                 format!("s-1-hook.{ext}"),
             ]

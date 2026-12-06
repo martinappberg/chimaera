@@ -12,12 +12,17 @@ use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_chimaera");
 
+/// The tests take turns: a timed run must not share the machine with
+/// another test starting shells.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A daemon that reads the post but never answers: the status line ends
 /// without waiting for it (and, on Unix, prints the user's own line), its
 /// output ends with it (the copy holds none of its pipes), and the post
 /// still arrives.
 #[test]
 fn the_status_line_never_waits_for_a_stalled_daemon() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = chimaera_core::test_support::temp_path("chimaera-hook-detached");
     std::fs::create_dir_all(&dir).unwrap();
     let header = dir.join("s-int1-statusline.hdr");
@@ -91,4 +96,78 @@ fn the_status_line_never_waits_for_a_stalled_daemon() {
         "{request}"
     );
     assert!(request.ends_with(std::str::from_utf8(input).unwrap()));
+}
+
+/// Windows: the user's own status line runs through the shell that ran the
+/// command, as the agent runs it: Git Bash's syntax under Git Bash,
+/// PowerShell's under PowerShell. The command rides its file, so quotes,
+/// `$(…)` and backslashes reach that shell as written.
+#[cfg(windows)]
+#[test]
+fn the_users_line_runs_in_the_shell_that_ran_the_command() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = chimaera_core::test_support::temp_path("chimaera-hook-shells");
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = dir.join("s-int2-statusline.hdr");
+    std::fs::write(&header, "Authorization: Bearer K\n").unwrap();
+    let user = dir.join("s-int2-statusline.user");
+    // Nothing listens: the post fails quietly, the line still renders.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let exe = EXE.replace('\\', "/");
+    let header_arg = header.to_str().unwrap().replace('\\', "/");
+    let user_arg = user.to_str().unwrap().replace('\\', "/");
+    let hook = format!(
+        "\"{exe}\" agent-hook statusline --port {port} --session s-int2 --header \"{header_arg}\" \
+         --passthrough-file \"{user_arg}\""
+    );
+    let input = "{\"model\":{\"id\":\"opus\"},\"cwd\":\"C:\\\\a b\"}";
+    let run = |shell: &str, args: &[&str]| {
+        let mut child = Command::new(shell)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string()
+    };
+
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    std::fs::write(
+        &user,
+        "$j = [Console]::In.ReadToEnd() | ConvertFrom-Json\n\"ps: $($j.model.id) in $($j.cwd)\"",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            powershell.to_str().unwrap(),
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("& {hook}")
+            ],
+        ),
+        "ps: opus in C:\\a b"
+    );
+
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    if std::path::Path::new(bash).exists() {
+        std::fs::write(&user, "j=$(cat); printf 'sh:%s' \"${j:0:22}\"").unwrap();
+        assert_eq!(run(bash, &["-c", &hook]), "sh:{\"model\":{\"id\":\"opus\"}");
+    }
 }
