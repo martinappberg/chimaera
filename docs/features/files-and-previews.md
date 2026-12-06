@@ -133,7 +133,14 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
   (recursive; symlinks recreated as links, never followed; `unique` picks a free "name copy"
   sibling; refuses copying a dir into its own subtree; 250k-entry ceiling), `POST /api/v1/fs/move
   {from, to}` (rename, falling back to a guarded copy+delete across filesystems; refuses `$HOME`
-  and dir-into-itself), `POST /api/v1/fs/delete {path}` (recursive; refuses `/` and `$HOME`),
+  and dir-into-itself). Where the OS refuses to make a symbolic link (Windows without Developer
+  Mode or an administrator; a junction needs neither and is always recreated), a copy puts the
+  link's target in its place (a file always, a folder only when it lies inside the copied tree
+  and doesn't hold the link) and leaves any other link out; the answer then carries `links`
+  (`copied_targets`/`skipped` counts, up to 20 names each) and the paste's chip says what
+  happened, so a copy never silently lacks entries. A move across drives that would leave a link
+  out moves nothing (`fs.rs` `copy_recursive`, `workspace/fileTransfer.ts` `linkNotice`).
+  `POST /api/v1/fs/delete {path}` (recursive; refuses `/` and `$HOME`),
   all bearer-authed. `fs/list` entries now carry `symlink`/`target`/`broken` (additive, absent
   on older daemons). Downloads ride the ticket pattern: `POST /api/v1/fs/ticket` accepts
   directories too, and the unauthenticated `GET /download/{ticket}` streams a file (with

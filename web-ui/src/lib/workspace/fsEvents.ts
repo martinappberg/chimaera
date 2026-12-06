@@ -11,7 +11,14 @@
  */
 
 import { writable } from "svelte/store";
-import { fsCopy, fsCreate, fsDelete, fsMove, fsRename } from "../previews/files";
+import {
+  fsCopy,
+  fsCreate,
+  fsDelete,
+  fsMove,
+  fsRename,
+  type FsTransferResult,
+} from "../previews/files";
 
 export type FsMutation =
   | { seq: number; kind: "create"; path: string }
@@ -61,22 +68,24 @@ export async function fsRenameOp(from: string, to: string): Promise<string> {
 }
 
 /** Copy + notify. Published as a `create` (a new path appeared) so listings
- *  re-list; nothing follows a copy's source. Resolves to the new path. */
+ *  re-list; nothing follows a copy's source. Resolves to the new path and
+ *  any links the copy could not recreate. */
 export async function fsCopyOp(
   from: string,
   to: string,
   onConflict: "fail" | "unique" = "fail",
-): Promise<string> {
+): Promise<FsTransferResult> {
   const created = await fsCopy(from, to, onConflict);
-  notify({ kind: "create", path: created });
+  notify({ kind: "create", path: created.path });
   return created;
 }
 
 /** Move + notify. Published as a `rename` so open tabs FOLLOW the moved path
- *  (App's tab rewrite keys on rename). Resolves to the new path. */
-export async function fsMoveOp(from: string, to: string): Promise<string> {
+ *  (App's tab rewrite keys on rename). Resolves to the new path and any
+ *  links a move across drives could not recreate. */
+export async function fsMoveOp(from: string, to: string): Promise<FsTransferResult> {
   const moved = await fsMove(from, to);
-  notify({ kind: "rename", from, to: moved });
+  notify({ kind: "rename", from, to: moved.path });
   return moved;
 }
 
