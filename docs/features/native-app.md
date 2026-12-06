@@ -528,7 +528,9 @@ app-build` (never the root `cargo`).
   page action bound to the same chord wins, and a focused terminal keeps Ctrl+W (delete word) and
   Ctrl+T (transpose); Ctrl+Shift+T and Ctrl+, work there too. New Window and Quit have no chord on
   Windows: Ctrl+Shift+N is New Empty Pane, Ctrl+Q belongs to the shell, and Quit is the File menu's
-  item (Alt+F4 closes a window, as in VS Code). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
+  item (Alt+F4 closes a window, as in VS Code). F11 toggles full screen (`isFullScreenKey`), as View's Toggle Full Screen does:
+  muda has no native item for it on Windows, so the shell's `menu_action` sets it (`menu.rs`
+  `run_for_window`). On Linux GTK fires accelerators before the page, so Ctrl+W/Ctrl+T still reach the menu
   from a terminal there. The Windows path is unit-tested and compile-checked only so far.
   **Settings** is daemon-scoped: it opens the settings surface for the focused window's daemon (a
   remote window → the remote daemon's settings), same as the in-UI gear. It is enabled on Home too

@@ -323,6 +323,7 @@
     fontChord,
     isMac,
     isReloadWindowKey,
+    isFullScreenKey,
     matchChord,
     menuChord,
     REFERENCE_CHORD,
@@ -338,6 +339,7 @@
     closeThisWindow,
     droppedPaths,
     isNativeShell,
+    nativeMenuAction,
     onMissionControl,
     onFocusSession,
     referencesLocalDrops,
@@ -2949,6 +2951,14 @@
       e.preventDefault();
       e.stopPropagation();
       requestWindowReload();
+      return;
+    }
+    // Toggle Full Screen's F11 in the Windows app: the page has the menu
+    // there, so it runs the chord, modal or not, as the native menu would.
+    if (isNativeShell() && isFullScreenKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void nativeMenuAction("fullscreen");
       return;
     }
     // A shown modal owns the keyboard: workbench chords stand down behind it
