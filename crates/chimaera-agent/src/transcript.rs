@@ -130,6 +130,8 @@ pub fn import_transcript(path: &Path) -> Vec<AgentEvent> {
         }
     }
     tx.finish(&mut out);
+    // The same path form as the live rows the history sits beside.
+    out.iter_mut().for_each(crate::model::wire_paths);
     out
 }
 
@@ -222,6 +224,7 @@ pub fn import_subagent_transcript(
         tx.finish(&mut out);
     }
     timestamps.resize(out.len(), 0);
+    out.iter_mut().for_each(crate::model::wire_paths);
     Some(crate::subagent::SubagentTranscript {
         events: out,
         epoch: start.to_string(),
@@ -682,6 +685,46 @@ mod tests {
         let path = dir.path().join("agent-a1.jsonl");
         std::fs::write(&path, lines.concat()).unwrap();
         import_subagent_transcript(&path, live).unwrap()
+    }
+
+    /// Imported history names a file the way the live pump does, so a
+    /// resumed chat's old rows and new rows agree.
+    #[cfg(windows)]
+    #[test]
+    fn imported_paths_come_out_in_wire_form() {
+        let edit = r#"{"type":"tool_use","id":"tu_edit","name":"Edit","input":{"file_path":"c:\\work\\x.rs","old_string":"a","new_string":"b"}}"#;
+        let transcript = [
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"fix it"}}"#
+                .to_string(),
+            format!(
+                r#"{{"type":"assistant","uuid":"a1","message":{{"id":"m1","content":[{edit}]}}}}"#
+            ),
+        ]
+        .join("\n")
+            + "\n";
+        let wired = |events: &[AgentEvent]| {
+            let location = events.iter().find_map(|e| match e {
+                AgentEvent::ToolCall { id, locations, .. } if id == "tu_edit" => {
+                    locations.first().cloned()
+                }
+                _ => None,
+            });
+            let diff = events.iter().find_map(|e| match e {
+                AgentEvent::ToolCallUpdate {
+                    content: Some(ToolContent::Diff { path, .. }),
+                    ..
+                } => Some(path.clone()),
+                _ => None,
+            });
+            (location, diff)
+        };
+        let want = (Some("C:/work/x.rs".into()), Some("C:/work/x.rs".into()));
+        assert_eq!(wired(&import_str(&transcript)), want);
+
+        let sub = subagent_line(&format!(
+            r#""type":"assistant","message":{{"id":"m1","content":[{edit}]}}"#
+        ));
+        assert_eq!(wired(&import_subagent(&[sub], false).events), want);
     }
 
     #[test]

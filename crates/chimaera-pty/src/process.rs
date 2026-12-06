@@ -113,6 +113,10 @@ impl PtyProcess {
             if let Err(e) = tree.end_with_owner() {
                 tracing::warn!(error = %e, "the program's tree may outlive the daemon");
             }
+            // As a terminal's job: only an explicit breakaway leaves.
+            if let Err(e) = tree.allow_breakaway() {
+                tracing::warn!(error = %e, "a daemon the program starts will die with it");
+            }
             Some(tree)
         });
         let killer = child.clone_killer();
@@ -173,8 +177,11 @@ impl PtyProcess {
                     let _ = exit_tx.send(Some(code));
                     std::thread::sleep(PtyProcess::CLOSE_GRACE);
                     // ClosePseudoConsole can wait for the console host to
-                    // finish; this thread is the place to wait.
-                    drop(lock_unpoisoned(&console).take());
+                    // finish; this thread is the place to wait, but never
+                    // under the lock (a `drop(lock().take())` would hold the
+                    // guard for the whole close).
+                    let closing = lock_unpoisoned(&console).take();
+                    drop(closing);
                 })?;
         }
 
@@ -240,7 +247,11 @@ impl Drop for PtyProcess {
         let console = Arc::clone(&self.console);
         let _ = std::thread::Builder::new()
             .name("pty-process-close".into())
-            .spawn(move || drop(lock_unpoisoned(&console).take()));
+            .spawn(move || {
+                // Out from under the lock first, then the (blocking) close.
+                let closing = lock_unpoisoned(&console).take();
+                drop(closing);
+            });
     }
 }
 

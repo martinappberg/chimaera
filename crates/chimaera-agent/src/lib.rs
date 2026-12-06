@@ -940,38 +940,6 @@ pub struct ChatManager {
     journals: Mutex<HashMap<String, Weak<Journal>>>,
 }
 
-/// Agents on Windows name files natively (`C:\\x\\y`); the wire carries
-/// one path form (`chimaera_core::paths::wire_path`). Every path an event
-/// hands the UI goes through here before it is journaled.
-#[cfg(windows)]
-fn wire_paths(ev: &mut AgentEvent) {
-    use chimaera_core::paths::wire_path_windows as wire;
-    match ev {
-        AgentEvent::ToolCall { locations, .. } => {
-            for location in locations.iter_mut() {
-                *location = wire(location);
-            }
-        }
-        AgentEvent::ToolCallUpdate {
-            content: Some(model::ToolContent::Diff { path, .. }),
-            ..
-        } => *path = wire(path),
-        AgentEvent::RewindResult { files_changed, .. } => {
-            for file in files_changed.iter_mut() {
-                *file = wire(file);
-            }
-        }
-        AgentEvent::BackgroundTasks { closed, .. } => {
-            for close in closed.iter_mut() {
-                if let Some(file) = close.output_file.as_mut() {
-                    *file = wire(file);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 impl ChatManager {
     pub fn new(journal_dir: PathBuf, on_event: EventHook, on_exit: ExitHook) -> Self {
         Self {
@@ -1274,8 +1242,7 @@ impl ChatManager {
         {
             *sign_in = model::sign_in_failure(message);
         }
-        #[cfg(windows)]
-        wire_paths(&mut ev);
+        model::wire_paths(&mut ev);
         session
             .command_budget
             .lock()
@@ -1601,7 +1568,11 @@ impl ChatManager {
                 }
             })?;
         match tokio::time::timeout(SUBAGENT_READ_TIMEOUT, answer).await {
-            Ok(Ok(Ok(transcript))) => Ok(transcript),
+            Ok(Ok(Ok(mut transcript))) => {
+                // Never through the pump: normalized here instead.
+                transcript.events.iter_mut().for_each(model::wire_paths);
+                Ok(transcript)
+            }
             Ok(Ok(Err(reason))) => Err(anyhow::anyhow!(reason)),
             Ok(Err(_)) => Err(anyhow::anyhow!("the agent stopped before it answered")),
             Err(_) => Err(anyhow::anyhow!("the agent did not answer in time")),
