@@ -436,7 +436,9 @@ fn capture_blocking(
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null())
-    .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    // Suspended until it is in its job (`win_start`), so nothing the
+    // prelude starts runs outside it.
+    .creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS | crate::win_start::CREATE_SUSPENDED);
     // The daemon's launcher markers and any prelude pair it inherited are
     // no more the prelude's than a session's (`api::spawn_env_remove`).
     for name in crate::api::spawn_env_remove(&[]) {
@@ -458,6 +460,7 @@ fn capture_blocking(
     // the prelude is not run at all.
     let tree = match chimaera_core::proc::ProcessTree::adopt(child.id())
         .and_then(|tree| tree.end_with_owner().map(|()| tree))
+        .and_then(|tree| crate::win_start::resume(child.id()).map(|()| tree))
     {
         Ok(tree) => Arc::new(tree),
         Err(err) => {

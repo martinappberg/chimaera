@@ -19,7 +19,8 @@ pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
     /// A program in the terminal in place of the shell (`argv` on the create
-    /// route): run as given, with no shell integration and nothing sourced.
+    /// route): run as given, with no shell integration and no environment
+    /// prelude, so nothing sourced and no prelude's environment laid over it.
     Program(Vec<String>),
     /// An agent TUI. `resume` is a native conversation id; callers
     /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
@@ -89,15 +90,22 @@ pub(crate) async fn spawn_session(
     let usage;
     // The user's environment prelude (startup ⊕ host ⊕ workspace ⊕ launch),
     // written per session and sourced once by the shell rc / agent wrapper.
-    // Runs per real spawn only — reconnects reattach to the live PTY.
-    let startup = crate::environment::job_startup().await;
-    let prelude = crate::environment::materialize_prelude(
-        state,
-        &id,
-        &workspace.id,
-        spec.prelude.as_deref(),
-        startup.as_deref(),
-    );
+    // Runs per real spawn only — reconnects reattach to the live PTY. A
+    // program runs as given, with none: nothing on Unix would source it,
+    // and on Windows `overlay_prelude` would lay its captured environment
+    // over the program.
+    let prelude = if matches!(spec.kind, SpawnKind::Program(_)) {
+        None
+    } else {
+        let startup = crate::environment::job_startup().await;
+        crate::environment::materialize_prelude(
+            state,
+            &id,
+            &workspace.id,
+            spec.prelude.as_deref(),
+            startup.as_deref(),
+        )
+    };
     let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
     // Windows runs the prelude from the workspace's own root, not this
     // session's `cwd` (a restored terminal's last folder, a worktree

@@ -1178,7 +1178,7 @@ mod tests {
     async fn stop_route_signals_shutdown_and_keeps_sessions() {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-stop-route-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()
@@ -1245,7 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn stop_route_requires_the_bearer_token() {
         use tower::ServiceExt;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-stop-auth-{}-{}",
             std::process::id(),
             chimaera_core::generate_token()

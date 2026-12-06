@@ -76,8 +76,9 @@ pub(crate) struct CreateSession {
     prelude: Option<String>,
     /// A program to run in the terminal in place of the user's shell (kind
     /// "shell" only): spawned as given, its first word found on the
-    /// daemon's PATH. No shell integration and no prelude (nothing would
-    /// source one), so never together with `prelude`. The session ends when
+    /// daemon's PATH. No shell integration and no prelude of any scope
+    /// (nothing would source one; on Windows no prelude's variables are laid
+    /// over it), so never together with `prelude`. The session ends when
     /// the program does, and a daemon restart brings it back as a shell. Old
     /// clients never send it.
     #[serde(default)]
