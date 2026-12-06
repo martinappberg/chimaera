@@ -10,6 +10,7 @@
 pub mod cluster;
 pub mod paths;
 pub mod proc;
+pub mod script_launcher;
 pub mod shellint;
 pub mod slurm;
 #[cfg(any(test, feature = "test-support"))]

@@ -29,7 +29,7 @@ pub const TESTED_AGY_CLI_VERSION: &str = "1.5.18";
 pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// `cursor-agent --version` of the build whose `acp` server was probed
 /// (PROTOCOL.md, ACP › Cursor; Pass 59).
-pub const TESTED_CURSOR_VERSION: &str = "2026.10.22-27dcf5f";
+pub const TESTED_CURSOR_VERSION: &str = "2026.12.04-3564be9";
 const MAX_PENDING: usize = 64;
 const MAX_CHOICES: usize = 64;
 
