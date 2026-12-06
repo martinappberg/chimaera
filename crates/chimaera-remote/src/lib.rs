@@ -25,6 +25,9 @@
 
 pub mod cluster;
 pub mod hosts;
+// Read only on Windows; its classifier is unit-tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod key_agent;
 pub mod relay;
 mod ssh_stdin;
 pub mod transport;
@@ -456,6 +459,13 @@ fn mac_opts(host: &str) -> Vec<String> {
 static HOST_MACS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Per alias: the `IdentityAgent` its ssh config sets (from `ssh -G`),
+/// learned with [`HOST_KEY_STRICT`]; absent when it sets none. Read only on
+/// Windows, to explain a refused public-key sign-in ([`key_agent`]).
+static HOST_IDENTITY_AGENT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Per alias: whether the user's effective `StrictHostKeyChecking` (from
 /// `ssh -G`) is stricter than trust-on-first-use. Absent = not learned yet.
 static HOST_KEY_STRICT: std::sync::LazyLock<
@@ -478,16 +488,23 @@ pub async fn learn_ssh_config(host: &str) {
     }
     let mut cmd = transport_command("ssh");
     cmd.env(ASKPASS_ALIAS_ENV, host).arg("-G").arg(host);
-    let (stricter, macs) = match output_bounded(&mut cmd, 15, "ssh -G").await {
+    let (stricter, macs, agent) = match output_bounded(&mut cmd, 15, "ssh -G").await {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             (
                 stricter_than_tofu(ssh_g_value(&stdout, "stricthostkeychecking")),
                 ssh_g_value(&stdout, "macs").map(str::to_string),
+                ssh_g_value(&stdout, "identityagent").map(str::to_string),
             )
         }
         _ => return,
     };
+    if let Some(agent) = agent {
+        HOST_IDENTITY_AGENT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_string(), agent);
+    }
     if let Some(macs) = macs {
         HOST_MACS
             .lock()
@@ -1986,7 +2003,19 @@ impl ProbeFailure {
 /// further exec fails the same way, and a refused password is asked for
 /// again on each. Matched on OpenSSH's own client messages, stable across
 /// releases. Never a reason to touch `known_hosts`: that is the user's call.
+/// A refused public-key sign-in on Windows says why, when this machine's
+/// agents explain it ([`publickey_hint`]).
 fn fatal_ssh_failure(host: &str, stderr: &str) -> Option<String> {
+    fatal_ssh_failure_with(host, stderr, publickey_hint)
+}
+
+/// [`fatal_ssh_failure`] with the public-key hint as a seam: tests pass
+/// their own instead of reading this machine's agents.
+fn fatal_ssh_failure_with(
+    host: &str,
+    stderr: &str,
+    publickey_hint: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
     let has = |marker: &str| stderr.contains(marker);
     if has("Host key verification failed") || has("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         return Some(format!(
@@ -2003,20 +2032,47 @@ fn fatal_ssh_failure(host: &str, stderr: &str) -> Option<String> {
     }
     // OpenSSH's own form only — `Permission denied (publickey,password).`:
     // a remote tool's "Permission denied (os error 13)" is not a sign-in.
-    let denied = stderr.lines().map(str::trim).find(|l| {
-        l.split_once("Permission denied (")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .is_some_and(|(methods, _)| {
-                !methods.is_empty()
-                    && methods.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-,@.".contains(&b)
-                    })
-            })
+    let (denied, methods) = stderr.lines().map(str::trim).find_map(|l| {
+        let (_, rest) = l.split_once("Permission denied (")?;
+        let (methods, _) = rest.split_once(')')?;
+        (!methods.is_empty()
+            && methods
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-,@.".contains(&b)))
+        .then_some((l, methods))
     })?;
-    Some(format!(
+    let mut why = format!(
         "{host} refused the sign-in ({}). Check the user, key or password ssh uses for it.",
         denied.trim_end_matches('.')
-    ))
+    );
+    if methods.split(',').any(|m| m == "publickey") {
+        if let Some(hint) = publickey_hint(host) {
+            why.push('\n');
+            why.push_str(&hint);
+        }
+    }
+    Some(why)
+}
+
+/// Why `host` may have refused a public key, from this machine's agents:
+/// Windows only, where the `ssh-agent` service is off by default and ssh
+/// never reads Pageant on its own. Elsewhere the agent is the user's setup
+/// and the plain refusal stands.
+fn publickey_hint(host: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let agent = HOST_IDENTITY_AGENT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(host)
+            .cloned();
+        key_agent::publickey_hint(&key_agent::detect(agent))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = host;
+        None
+    }
 }
 
 impl std::fmt::Display for ProbeFailure {
@@ -6257,9 +6313,10 @@ mod tests {
     fn fatal_ssh_failures_are_named_plainly() {
         let host_key = fatal_ssh_failure("cluster", "Host key verification failed.").unwrap();
         assert!(host_key.contains("cluster's host key"), "{host_key}");
-        let denied = fatal_ssh_failure(
+        let denied = fatal_ssh_failure_with(
             "cluster",
             "Welcome!\nu@cluster: Permission denied (publickey).\n",
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -6278,6 +6335,44 @@ mod tests {
         ] {
             assert_eq!(fatal_ssh_failure("cluster", not_fatal), None, "{not_fatal}");
         }
+    }
+
+    /// A public key among the refused methods gets the machine's hint on a
+    /// line of its own; any other refusal, or no hint, leaves the plain one.
+    #[test]
+    fn a_refused_public_key_carries_the_agent_hint() {
+        let hint = |host: &str| Some(format!("hint for {host}"));
+        for stderr in [
+            "u@cluster: Permission denied (publickey).",
+            "u@cluster: Permission denied (publickey,password).",
+            "u@cluster: Permission denied (gssapi-with-mic,publickey,keyboard-interactive).",
+        ] {
+            let why = fatal_ssh_failure_with("cluster", stderr, hint).unwrap();
+            let (plain, extra) = why.split_once('\n').expect(&why);
+            assert!(plain.starts_with("cluster refused the sign-in ("), "{why}");
+            assert!(plain.ends_with("ssh uses for it."), "{why}");
+            assert_eq!(extra, "hint for cluster", "{why}");
+        }
+        for stderr in [
+            "u@cluster: Permission denied (password).",
+            "u@cluster: Permission denied (gssapi-with-mic,keyboard-interactive).",
+            "u@cluster: Permission denied (publickey-hostbound-v00@openssh.com).",
+        ] {
+            let why = fatal_ssh_failure_with("cluster", stderr, |_| panic!("hint read")).unwrap();
+            assert!(!why.contains('\n'), "{why}");
+        }
+        let why = fatal_ssh_failure_with(
+            "cluster",
+            "u@cluster: Permission denied (publickey).",
+            |_| None,
+        )
+        .unwrap();
+        assert!(!why.contains('\n'), "{why}");
+        // Not a refusal: the hint is never read.
+        let host_key =
+            fatal_ssh_failure_with("cluster", "Host key verification failed.", |_| panic!())
+                .unwrap();
+        assert!(host_key.contains("host key"), "{host_key}");
     }
 
     /// The update uploads the new binary while the old daemon still serves

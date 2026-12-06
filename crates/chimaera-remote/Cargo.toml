@@ -18,3 +18,8 @@ chimaera-core.workspace = true
 [dev-dependencies]
 # Tests only: temp paths that remove themselves (`chimaera_core::test_support`).
 chimaera-core = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows: the `ssh-agent` service's start type, read from the registry to
+# explain a refused public-key sign-in (`key_agent.rs`).
+windows-sys.workspace = true

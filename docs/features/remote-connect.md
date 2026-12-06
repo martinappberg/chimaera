@@ -240,6 +240,16 @@ option: the host's own effective list (a `MACs` line in your ssh config included
 over a token-gated loopback relay (the askpass helper's, unrelated to the ssh relay above). The
 "one ControlMaster per host" behavior below describes the ControlMaster transport.
 
+**On Windows**, a sign-in refused with `publickey` among its methods says why when this machine's
+agents explain it, on a line under the plain refusal (`key_agent.rs`). The built-in OpenSSH gets
+agent keys only from the OpenSSH Authentication Agent service (`ssh-agent`), which a fresh install
+leaves disabled, and it never reads Pageant unless `IdentityAgent` points at Pageant's named pipe. So
+when Pageant runs and the host's `IdentityAgent` (or `SSH_AUTH_SOCK`) isn't Pageant's, the hint names
+Pageant's `--openssh-config` option and its pipe; otherwise, when no agent of the user's own is set and
+the service is disabled or stopped, it gives the PowerShell that starts it. It reads the service's
+registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothing is changed.
+`IdentityAgent none` or a running service leaves the plain refusal. Mac and Linux are unchanged.
+
 ## Key behaviors & gotchas
 
 - **One ControlMaster per host** (the ControlMaster transport). Every ssh/scp call rides one chimaera-owned master
