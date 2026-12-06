@@ -95,7 +95,7 @@ export function nativeToWire(text: string): string {
  * reads native Windows paths (see the module header).
  */
 export function extractCandidates(text: string, bare = false, windows = false): Candidate[] {
-  return extractFileRefs(windows ? nativeToWire(text) : text, { bare }).map((f) => ({
+  return extractFileRefs(windows ? nativeToWire(text) : text, { bare, native: false }).map((f) => ({
     raw: f.ref.path,
     start: f.start,
     length: f.end - f.start,
@@ -112,7 +112,7 @@ function lineWords(text: string): string[] {
   const out: string[] = [];
   for (const w of text.trim().split(/\s+/)) {
     if (w.length === 0) continue;
-    out.push(findFileRef(w, { bare: true })?.ref.path ?? w);
+    out.push(findFileRef(w, { bare: true, native: false })?.ref.path ?? w);
   }
   return out;
 }
@@ -207,7 +207,7 @@ export interface WrappedRef {
 export function wrappedRefs(rows: string[]): WrappedRef[] {
   const out: WrappedRef[] = [];
   for (const w of wrappedTokens(rows)) {
-    const f = findFileRef(w.text);
+    const f = findFileRef(w.text, { native: false });
     if (f === null) continue;
     // Map joined-string offsets back onto the pieces.
     const locate = (k: number): { row: number; index: number } | null => {

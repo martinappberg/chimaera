@@ -455,11 +455,11 @@ app-build` (never the root `cargo`).
     `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
     regenerates it from the brand mark's geometry through headless Edge; `--preview <dir>` also
     writes PNGs for review.
-- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so each host gets one ssh
-  connection running `chimaera relay` instead
-  ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)): commands,
-  copies, tunnels and the cluster page's login-node terminal ride it, and a password/2FA host
-  asks once per app run. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
+- **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so a host's default
+  transport there is the relay: one long-lived `ssh <host>` that carries every command, file copy,
+  tunnel and the cluster page's login-node terminal, so a password/2FA host prompts once per connect
+  ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
+  ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
   with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
   variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
@@ -499,11 +499,9 @@ app-build` (never the root `cargo`).
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** `module load` in an environment
   prelude (preludes are PowerShell there, run once with their variables carried over:
-  [Windows preludes](environment.md#windows-powershell-preludes)), a per-file size limit for
-  plugin jobs, the [agent browser](agent-browser.md)'s app engine (its tools run on the Chromium
-  engine there), and code signing: it is wired through Azure Artifact Signing, and its repository
-  variables and the `windows-signing` environment are set, but no signed release has shipped yet, so
-  installs are unsigned and SmartScreen warns until one does
+  [Windows preludes](environment.md#windows-powershell-preludes)) and a per-file size limit for
+  plugin jobs. Releases are code-signed through Azure Artifact Signing, which its repository
+  variables switch on
   ([Windows signing](../agent-guides/releases.md#windows-signing-azure-artifact-signing)). The site's
   Windows download stays labeled beta until a real-hardware pass.
 - **Where it lives.** `daemon.rs` (spawn/adopt, shared with the other platforms), `update.rs`,
