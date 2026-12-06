@@ -598,7 +598,8 @@ unused week reads 0%); an
   at every visual wrap point. Blockquotes render as a quiet accent-washed quote card, distinct
   from code chrome.
 - **Run a shell block.** A settled fence a shell reads (```` ```bash ````, `sh`, `zsh`, `console`,
-  `shell-session`, `sbatch`, …) also carries a ▶ **run in terminal** button beside Copy. A click
+  `shell-session`, `sbatch`, …; on a Windows host also `powershell`, `pwsh`, `ps1`, `cmd`, `bat`)
+  also carries a ▶ **run in terminal** button beside Copy. A click
   types the block into the chat's terminal and presses Enter (details on the
   [terminals](terminals.md#commands-typed-in-from-a-chat) page). A transcript-style block (lines
   starting `$ `, and always a `console`-family fence) runs only those lines, prompt removed, with

@@ -267,8 +267,10 @@ official `@xterm/addon-search`; shared routing is described in
   `ready`) and runs no agent command; never one running something or without the integration,
   whose program could read the text. Otherwise a new shell in the chat's live folder on the chat's
   host, opened beside the chat. A new shell gets the text once it reports its prompt, or after 15 s
-  when it has no shell integration; a reused one gets Ctrl-U first, so nothing half-typed on its
-  line runs glued to the command. One chat's runs go one after another, in click order.
+  when it has no shell integration; a reused one has its line cleared first, so nothing half-typed
+  on it runs glued to the command: Ctrl-U in a POSIX shell, End then Ctrl+Home on a Windows host
+  (PSReadLine's Windows edit mode binds no Ctrl-U and would type it in; cmd.exe reads Ctrl+Home the
+  same way; `runCommand.ts` `lineClear`). One chat's runs go one after another, in click order.
 - **Where it lives.** App's `runCommandFromPane` (the per-chat queue) / `runOnce` /
   `waitForPrompt`, through the pane controller's `runCommandFrom`; the text goes through
   `sendText`, else a one-shot `typeIntoDetachedSession`.
