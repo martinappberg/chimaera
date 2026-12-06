@@ -4569,6 +4569,17 @@ mod tests {
             &args(&node_ssh_base(host, &Route::Alias)),
             removed
         ));
+        // The relay rung's node ssh builds its own argv.
+        assert!(follows_o(
+            &args(&transport::relay_node_ssh(
+                host,
+                40000,
+                "node1",
+                "40001:127.0.0.1:40002",
+                "user@node1"
+            )),
+            removed
+        ));
         // The inner ssh of a ProxyCommand is one more client.
         assert!(
             master_proxy_command(host, None).contains(&format!("\"{removed}\"")),
