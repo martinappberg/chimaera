@@ -249,7 +249,10 @@ official `@xterm/addon-search`; shared routing is described in
   (`terminal/terminalKeys.ts` `pasteChord`: the key handler stops xterm from sending ^V and leaves
   the default alone), so it goes through xterm's paste path (bracketed paste when the program asked
   for it), the image-paste upload and the copy-provenance listener; before this, Ctrl+V on Windows
-  sent ^V, which only PowerShell's PSReadLine turned into a paste. The Windows menu's Edit → Paste
+  sent ^V, which only PowerShell's PSReadLine turned into a paste. The chord follows the client,
+  not the host: on a Windows client Ctrl+V pastes in every terminal, sessions on remote Linux/HPC
+  hosts included, as in Windows Terminal and VS Code. That is intended; the trade-off is that vim's
+  visual-block mode and readline's quoted-insert lose ^V there. The Windows menu's Edit → Paste
   accelerator never sees the key (WebView2 gives it to the page), so a paste happens once. OSC 52
   *writes* are honored (a remote agent's only path back to the Mac clipboard), but rejected before
   decode above 1.4M base64 characters (about 1 MiB decoded); OSC 52 *reads* are silently swallowed

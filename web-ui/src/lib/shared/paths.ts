@@ -62,24 +62,50 @@ export function joinPath(dir: string, leaf: string): string {
   return dir.endsWith("/") ? `${dir}${leaf}` : `${dir}/${leaf}`;
 }
 
-/** Whether `path` is `dir` itself or inside it. */
-export function isUnder(path: string, dir: string): boolean {
+/**
+ * Upper-cases `s` one code point at a time, keeping any character whose
+ * upper case has a different length (`ß` → `SS`) as it is, so an index into
+ * the folded string is an index into `s`.
+ */
+function foldCase(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const up = ch.toUpperCase();
+    out += up.length === ch.length ? up : ch;
+  }
+  return out;
+}
+
+/**
+ * `dir` (slash-trimmed) as a prefix that ends in `/`, and the two strings to
+ * compare. A drive or UNC root is a Windows path, where names match
+ * regardless of case: a cwd typed `c:\users\me` reaches the UI as
+ * `C:/users/me` (wire_path upper-cases only the drive letter), and must still
+ * contain `C:/Users/me/x`. A POSIX path compares exactly.
+ */
+function containment(path: string, dir: string) {
   const d = trimSlash(dir);
   const p = trimSlash(path);
-  if (p === d) return true;
-  return p.startsWith(d.endsWith("/") ? d : `${d}/`);
+  const prefix = d.endsWith("/") ? d : `${d}/`;
+  const root = rootOf(d);
+  if (root === "" || root === "/") return { p, d, prefix, cmpP: p, cmpD: d, cmpPrefix: prefix };
+  return { p, d, prefix, cmpP: foldCase(p), cmpD: foldCase(d), cmpPrefix: foldCase(prefix) };
+}
+
+/** Whether `path` is `dir` itself or inside it. */
+export function isUnder(path: string, dir: string): boolean {
+  const { cmpP, cmpD, cmpPrefix } = containment(path, dir);
+  return cmpP === cmpD || cmpP.startsWith(cmpPrefix);
 }
 
 /**
  * `path` relative to `dir` (`"."` when equal), or `null` when it is not
- * under `dir`.
+ * under `dir`. The result keeps `path`'s own case.
  */
 export function relativeTo(path: string, dir: string): string | null {
-  const d = trimSlash(dir);
-  const p = trimSlash(path);
-  if (p === d) return ".";
-  const prefix = d.endsWith("/") ? d : `${d}/`;
-  return p.startsWith(prefix) ? p.slice(prefix.length) : null;
+  const { p, prefix, cmpP, cmpD, cmpPrefix } = containment(path, dir);
+  if (cmpP === cmpD) return ".";
+  return cmpP.startsWith(cmpPrefix) ? p.slice(prefix.length) : null;
 }
 
 /**

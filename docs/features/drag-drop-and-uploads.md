@@ -77,9 +77,11 @@ selection references (see [terminals.md](terminals.md)).
   own completion writes for a spaced path); every agent mention the app composes (drops, uploads,
   selection references, paste provenance, the composer's `@` picks) goes through one writer,
   `reference.ts` `agentMention`, and the chat's link parser reads the quoted form back as one link
-  (`extractFileRefs`). Shells get such a path single-quoted. Relativity is
-  per-target: workspace-relative for agents, live-cwd-relative for shells, absolute fallback
-  outside either root — identical to file references. Each dir drag mints a fresh Finder id, so
+  (`extractFileRefs`). Shells get such a path single-quoted; a PowerShell session on a Windows host
+  gets it in native form, with the typographic quotes PowerShell also reads as `'` (U+2018–U+201B)
+  doubled like `'`. Relativity is per-target: workspace-relative for agents, live-cwd-relative for
+  shells (case-insensitive under a Windows drive or UNC root), absolute fallback outside either
+  root — identical to file references. Each dir drag mints a fresh Finder id, so
   dropping the same folder onto a zone twice opens two Finder tabs (files dedupe by path); a
   reference drop opens nothing. Pure client — no wire change.
 
