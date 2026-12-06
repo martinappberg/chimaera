@@ -15,6 +15,13 @@
 //! options also set a trust-on-first-use host-key policy, so a freshly
 //! installed app can connect to a host it has never seen without a tty to
 //! confirm the key.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod cluster;
 pub mod hosts;
@@ -180,11 +187,7 @@ fn transport_program(program: &str) -> Command {
         c.arg(program);
         return c;
     }
-    #[allow(unused_mut)]
-    let mut c = Command::new(program);
-    #[cfg(windows)]
-    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    c
+    Command::from(chimaera_core::proc::command(program))
 }
 
 #[cfg(test)]
@@ -199,11 +202,7 @@ thread_local! {
 /// A `curl` invocation with the same no-console discipline as every other
 /// child this GUI-adjacent crate spawns on Windows.
 fn curl_command() -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new("curl");
-    #[cfg(windows)]
-    c.creation_flags(chimaera_core::CREATE_NO_WINDOW);
-    c
+    Command::from(chimaera_core::proc::command("curl"))
 }
 
 /// Per-child output ceilings. Every caller expects small control-plane JSON,

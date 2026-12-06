@@ -1,6 +1,10 @@
 //! The `fake-login` stand-in keeps the promise its live checks rely on: like
 //! the real CLIs, a login refuses a stdin that isn't a terminal, and status
 //! commands answer from what a login landed.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::process::{Command, Stdio};
 

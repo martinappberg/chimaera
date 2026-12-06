@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 mod compute;
 mod connect;
 mod daemonize;

@@ -70,7 +70,7 @@ async fn request(method: &str, path: &str, body: Option<&Value>) -> anyhow::Resu
     }
     // 5 minutes: an install fetches the release, its checksums and a
     // component of up to 16 MiB (the daemon bounds each step itself).
-    let mut child = tokio::process::Command::new("curl")
+    let mut child = tokio::process::Command::from(chimaera_core::proc::command("curl"))
         .args(["-sS", "-m", "300", "--config", "-", "-X", method])
         .args(["-w", "\n%{http_code}", &url])
         .stdin(Stdio::piped())

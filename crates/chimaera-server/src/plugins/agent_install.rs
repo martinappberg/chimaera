@@ -358,7 +358,7 @@ async fn claude_git_trouble(kind: AgentKind, env: &[(String, String)]) -> Option
     if kind != AgentKind::Claude {
         return None;
     }
-    let mut git = tokio::process::Command::new("git");
+    let mut git = tokio::process::Command::from(chimaera_core::proc::command("git"));
     git.args(["clone", "-h"])
         .envs(
             env.iter()
@@ -369,8 +369,6 @@ async fn claude_git_trouble(kind: AgentKind, env: &[(String, String)]) -> Option
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    git.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     match tokio::time::timeout(Duration::from_secs(10), git.output()).await {
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Some(
             "Claude needs Git to fetch this marketplace, but git is not on PATH.\n\

@@ -247,7 +247,7 @@ pub(crate) fn curl_command(
     timeout_secs: u64,
     schemes: Schemes,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("curl");
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("curl"));
     // -S keeps curl's own one-line diagnosis on stderr under -s: it is the
     // part of a failed check a user can act on ("Could not resolve host").
     cmd.args(["-fsSL", "-S", "--globoff", "-m", &timeout_secs.to_string()]);
@@ -267,10 +267,6 @@ pub(crate) fn curl_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // Windows 10+ ships curl.exe; a console child of a windowless daemon
-    // would flash a console window.
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     cmd
 }
 

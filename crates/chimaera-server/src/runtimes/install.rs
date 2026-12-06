@@ -274,7 +274,7 @@ async fn host_is_musl() -> bool {
     if known {
         return true;
     }
-    let mut cmd = tokio::process::Command::new("ldd");
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("ldd"));
     cmd.arg("/bin/ls")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -537,7 +537,7 @@ async fn agy(ctx: &Ctx, scratch: &Scratch) -> Result<(), String> {
     let placed = place_binary(ctx, kind, &package, file).await?;
     if ctx.platform.os == Os::Darwin {
         // As the script did: a quarantine flag would stop the first run.
-        let mut xattr = tokio::process::Command::new("xattr");
+        let mut xattr = tokio::process::Command::from(chimaera_core::proc::command("xattr"));
         xattr
             .args(["-d", "com.apple.quarantine"])
             .arg(&placed)
@@ -1496,7 +1496,7 @@ async fn run_program_bounded(
 ) -> Result<Ended, String> {
     ctx.stopped()?;
     let shown = program.display().to_string();
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(program));
     let (go_name, go_value) = crate::launcher::VERSION_PROBE_ENV;
     cmd.args(args)
         .env(go_name, go_value)

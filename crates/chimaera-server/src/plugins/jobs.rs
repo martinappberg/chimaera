@@ -624,7 +624,7 @@ async fn capture_env(
         &crate::launcher::login_shell(),
         vec!["env".into(), "-0".into()],
     );
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1191,7 +1191,7 @@ async fn run_process(
 ) -> Outcome {
     #[cfg(unix)]
     let mut cmd = {
-        let mut cmd = tokio::process::Command::new("/bin/sh");
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("/bin/sh"));
         cmd.arg("-c")
             .arg(preamble(launch.wall))
             .arg(&launch.program);
@@ -1199,7 +1199,7 @@ async fn run_process(
     };
     // No shell: the limits are the job's (`ProcessTree::limit` below).
     #[cfg(windows)]
-    let mut cmd = tokio::process::Command::new(&launch.program);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&launch.program));
     cmd.args(&launch.args)
         .current_dir(&launch.cwd)
         .env_clear()

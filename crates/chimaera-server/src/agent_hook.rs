@@ -550,7 +550,7 @@ fn post_detached(call: &Call, body: &[u8]) {
     let Ok(exe) = std::env::current_exe().map(live_exe_path) else {
         return;
     };
-    let mut command = std::process::Command::new(exe);
+    let mut command = chimaera_core::proc::command(exe);
     command
         .arg(SUBCOMMAND)
         .arg(Mode::StatusLinePost.arg())
@@ -564,14 +564,7 @@ fn post_detached(call: &Call, body: &[u8]) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        keep_std_handles_from_children();
-        // A console of its own that never shows: the agent may run the
-        // status line with no console at all (a GUI-subsystem app, a hidden
-        // window), and a console child would then open a visible one.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
+    keep_std_handles_from_children();
     let Ok(mut child) = command.spawn() else {
         return;
     };
@@ -825,7 +818,7 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 /// never run through a guessed shell.
 fn user_line(cmd: &str, input: &Input, rest: &mut (impl Read + Send), out: &mut impl Write) -> i32 {
     #[cfg(unix)]
-    let spawned = std::process::Command::new("sh")
+    let spawned = chimaera_core::proc::command("sh")
         .arg("-c")
         .arg(cmd)
         .stdin(std::process::Stdio::piped())

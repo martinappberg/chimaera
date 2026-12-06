@@ -1345,7 +1345,7 @@ fn start_error(exe: &Path, what: &str, e: std::io::Error) -> BrowserError {
 /// on its fds 3 and 4, and our ends of that pipe.
 #[cfg(unix)]
 fn start_with_pipe(exe: &Path, args: Vec<String>) -> Result<Started, BrowserError> {
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(exe));
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -525,7 +525,7 @@ fn capture_blocking(
 ) -> Result<Found, Failure> {
     use std::os::windows::process::CommandExt;
     let nonce = chimaera_core::generate_token();
-    let mut cmd = std::process::Command::new(shell);
+    let mut cmd = chimaera_core::proc::command(shell);
     cmd.args([
         "-NoLogo",
         "-NoProfile",

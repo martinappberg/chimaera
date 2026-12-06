@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 mod agent_auth;
 mod agent_browser;
 mod agent_docs;

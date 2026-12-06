@@ -1669,7 +1669,7 @@ pub(super) async fn reveal_in_file_manager(
 
 #[cfg(target_os = "macos")]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
+    let status = chimaera_core::proc::command("/usr/bin/open")
         .arg("-R")
         .arg("--")
         .arg(path)
@@ -1689,7 +1689,7 @@ fn reveal(path: &std::path::Path) -> Result<(), String> {
 #[cfg(windows)]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer.exe")
+    chimaera_core::proc::command("explorer.exe")
         .raw_arg(explorer_select_arg(path))
         .spawn()
         .map(drop)
@@ -1707,7 +1707,7 @@ fn explorer_select_arg(path: &std::path::Path) -> String {
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     let shown = tauri::Url::from_file_path(path).is_ok_and(|url| {
-        std::process::Command::new("dbus-send")
+        chimaera_core::proc::command("dbus-send")
             .args([
                 "--session",
                 "--print-reply",

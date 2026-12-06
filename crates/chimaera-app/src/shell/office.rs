@@ -1224,7 +1224,7 @@ impl<W: Write> Write for HashingWriter<W> {
 #[cfg(target_os = "macos")]
 fn open_in_app(path: &Path) -> Result<String, String> {
     let open = |args: &[&str]| {
-        std::process::Command::new("/usr/bin/open")
+        chimaera_core::proc::command("/usr/bin/open")
             .args(args)
             .arg("--")
             .arg(path)

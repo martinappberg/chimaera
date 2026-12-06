@@ -319,7 +319,7 @@ impl Launch {
             let wrapped = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
             return super::base_command(&wrapped, cwd, self.prelude.path());
         };
-        let mut cmd = tokio::process::Command::new(&argv[0]);
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
         cmd.args(&argv[1..])
             .env_clear()
             .envs(env.iter().cloned())
@@ -329,9 +329,6 @@ impl Launch {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // No console window per probe (`base_command`).
-        #[cfg(windows)]
-        cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }

@@ -15,6 +15,13 @@
 //! registry of live structured sessions, each one a driver task (child
 //! process + protocol translation) feeding a pump that assigns sequence
 //! numbers, journals every event, and fans out to attached clients.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod acp;
 pub mod autonomy;

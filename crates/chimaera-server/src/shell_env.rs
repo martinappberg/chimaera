@@ -296,7 +296,7 @@ async fn capture(source: &Source, budget: Duration) -> Result<Vec<(String, Strin
     let nonce = chimaera_core::generate_token();
     let start = format!("chimaera-env-{nonce}-start");
     let end = format!("chimaera-env-{nonce}-end");
-    let mut command = tokio::process::Command::new(&source.shell);
+    let mut command = tokio::process::Command::from(chimaera_core::proc::command(&source.shell));
     command
         .arg("-ilc")
         .arg(capture_script(&source.shell, &start, &end))

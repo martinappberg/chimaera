@@ -45,6 +45,30 @@ pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 pub const DETACHED_CREATION_FLAGS: u32 =
     DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | crate::CREATE_NO_WINDOW;
 
+/// A [`std::process::Command`] for `program` that opens no console window on
+/// Windows: the daemon (and the app) have no console, so a console-subsystem
+/// child started without `CREATE_NO_WINDOW` gets a window of its own on the
+/// user's desktop. Unix: a plain `Command::new`.
+///
+/// Every production spawn starts here: `clippy.toml` disallows both
+/// `std::process::Command::new` and `tokio::process::Command::new`. An async
+/// spawn is `tokio::process::Command::from(proc::command(program))`, which
+/// keeps the flags and keeps tokio out of this crate. A later
+/// `creation_flags` call replaces these flags rather than adding to them, so
+/// flags set afterwards must carry `CREATE_NO_WINDOW` too, as
+/// [`TREE_CREATION_FLAGS`] and [`DETACHED_CREATION_FLAGS`] do.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(clippy::disallowed_methods, reason = "the sanctioned constructor")]
+    #[cfg_attr(not(windows), allow(unused_mut, reason = "flags are Windows-only"))]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Spawn `cmd` detached ([`DETACHED_CREATION_FLAGS`]), outside its parent's
 /// job when that is allowed: a terminal, IDE or ssh session that runs its
 /// children in a kill-on-close job would otherwise take the daemon down

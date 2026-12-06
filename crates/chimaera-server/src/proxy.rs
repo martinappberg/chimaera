@@ -990,9 +990,7 @@ async fn start_relay(host: &str, port: u16) -> Result<(tokio::process::Child, u1
             .map_err(|e| format!("no local port for the relay: {e}"))?
             .port()
     };
-    let mut ssh = tokio::process::Command::new("ssh");
-    #[cfg(windows)]
-    ssh.creation_flags(chimaera_core::CREATE_NO_WINDOW);
+    let mut ssh = tokio::process::Command::from(chimaera_core::proc::command("ssh"));
     let mut child = ssh
         .args([
             "-o",

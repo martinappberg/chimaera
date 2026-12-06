@@ -6,6 +6,10 @@
 //! These tests ARE the compatibility contract: if one fails after a CLI
 //! update, the wire format drifted and `claude.rs` / `codex.rs` (and their
 //! `TESTED_*_VERSION` pins) need re-verification.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::time::Duration;
 

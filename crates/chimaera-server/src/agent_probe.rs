@@ -408,16 +408,12 @@ pub(crate) fn base_command(
     cwd: Option<&Path>,
     prelude: Option<&Path>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // The daemon has no console: a probe without this opens a console
-    // window per CLI it asks. [`own_tree`] replaces it with flags that keep it.
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     // Every session spawn's env hygiene (`api::spawn_env_remove`): the
     // daemon's own launcher markers (a daemon started inside Claude Code)
     // must not make the probe a nested child session, and an inherited

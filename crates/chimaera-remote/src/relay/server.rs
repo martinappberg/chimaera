@@ -314,7 +314,7 @@ fn shell(command: &str) -> Command {
         let shell = std::env::var_os("SHELL")
             .filter(|s| std::path::Path::new(s).is_absolute())
             .unwrap_or_else(|| "/bin/sh".into());
-        let mut cmd = Command::new(shell);
+        let mut cmd = Command::from(chimaera_core::proc::command(shell));
         cmd.arg("-c").arg(command);
         // Its own process group: the handle a hangup needs.
         cmd.process_group(0);
@@ -325,7 +325,7 @@ fn shell(command: &str) -> Command {
         // Not a supported remote (the connect scripts are POSIX sh), but the
         // relay still runs commands faithfully where it is started: through
         // cmd.exe, in a job that ends with the stream.
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = Command::from(chimaera_core::proc::command("cmd.exe"));
         cmd.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
         cmd.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
         cmd

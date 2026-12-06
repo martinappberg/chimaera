@@ -1,6 +1,10 @@
 //! `chimaera agent-hook` run as an agent runs it: the real binary, so the
 //! status line's detached post (a copy of this binary) is the real one,
 //! which the server crate's unit tests can't start.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};

@@ -11,6 +11,13 @@
 //! [`PtyProcess`] is the other shape: one short-lived program on its own
 //! pty with no session around it, for a daemon job that must give a CLI a
 //! terminal (a sign-in) and only reads its output.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod exec;
 pub mod marks;

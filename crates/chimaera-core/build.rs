@@ -3,6 +3,10 @@
 //! built from. The daemon self-update flow compares these across machines;
 //! before build ids, every build called itself 0.0.1 and a 21-hour-old
 //! daemon was indistinguishable from a fresh one (field find on a cluster).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "runs git on the build machine at compile time, never in a shipped process"
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
