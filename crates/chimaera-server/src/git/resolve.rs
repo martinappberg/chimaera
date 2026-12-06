@@ -18,9 +18,14 @@ enum GitSource {
     /// The explicit `git.path` setting.
     Setting,
     /// `command -v git` in the user's login shell (picks up module loads).
+    #[cfg_attr(windows, allow(dead_code))]
     LoginShell,
-    /// The daemon's own PATH (`git`) — the last resort.
+    /// The daemon's own PATH: a Windows hit, or bare `git` as the last resort.
     Path,
+    /// Windows: Git for Windows' default install folder, off the daemon's PATH
+    /// (installed after the daemon started, or without its PATH entry).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    InstallFolder,
 }
 
 impl GitSource {
@@ -29,6 +34,7 @@ impl GitSource {
             GitSource::Setting => "setting",
             GitSource::LoginShell => "login-shell",
             GitSource::Path => "path",
+            GitSource::InstallFolder => "install-folder",
         }
     }
 }
@@ -65,21 +71,23 @@ impl GitBinary {
             "version": self.version_str(),
             "raw": self.raw,
             "min": format!("{}.{}", MIN_GIT.0, MIN_GIT.1),
+            // Which advice fits the daemon's host (the client may be elsewhere).
+            "windows": cfg!(windows),
         })
     }
 }
 
 /// Resolve the git binary: an explicit path wins, then the login shell's git
-/// (so `module load git` in a user's dotfiles is picked up with zero config),
-/// then the daemon's PATH. Whatever is chosen is version-probed so the caller
+/// (so `module load git` in a user's dotfiles is picked up with zero config;
+/// on Windows the daemon's PATH, then Git for Windows' install folder), then
+/// bare `git`. Whatever is chosen is version-probed so the caller
 /// can gate on [`MIN_GIT`].
 pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary {
     let (path, source) = match configured {
         Some(p) => (PathBuf::from(p), GitSource::Setting),
-        None => match login_shell_git().await {
-            Some(p) => (p, GitSource::LoginShell),
-            None => (PathBuf::from("git"), GitSource::Path),
-        },
+        None => login_shell_git()
+            .await
+            .unwrap_or_else(|| (PathBuf::from("git"), GitSource::Path)),
     };
     let raw = probe_git_version(&path).await;
     let parsed = raw.as_deref().and_then(parse_git_version);
@@ -105,22 +113,22 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
 /// daemon's PATH (`git.exe`, its installer adds `Git\cmd`), else in its
 /// default machine-wide or per-user install folder.
 #[cfg(windows)]
-async fn login_shell_git() -> Option<PathBuf> {
+async fn login_shell_git() -> Option<(PathBuf, GitSource)> {
     tokio::task::spawn_blocking(|| {
-        chimaera_core::paths::find_on_path("git", None)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                let base = |var: &str| std::env::var_os(var).map(PathBuf::from);
-                [
-                    base("ProgramFiles").map(|p| p.join("Git")),
-                    base("ProgramW6432").map(|p| p.join("Git")),
-                    base("LOCALAPPDATA").map(|p| p.join("Programs").join("Git")),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|git| git.join("cmd").join("git.exe"))
-                .find(|p| p.is_file())
-            })
+        let on_path = chimaera_core::paths::find_on_path("git", None).filter(|p| p.is_absolute());
+        on_path.map(|p| (p, GitSource::Path)).or_else(|| {
+            let base = |var: &str| std::env::var_os(var).map(PathBuf::from);
+            [
+                base("ProgramFiles").map(|p| p.join("Git")),
+                base("ProgramW6432").map(|p| p.join("Git")),
+                base("LOCALAPPDATA").map(|p| p.join("Programs").join("Git")),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|git| git.join("cmd").join("git.exe"))
+            .find(|p| p.is_file())
+            .map(|p| (p, GitSource::InstallFolder))
+        })
     })
     .await
     .ok()
@@ -128,7 +136,7 @@ async fn login_shell_git() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-async fn login_shell_git() -> Option<PathBuf> {
+async fn login_shell_git() -> Option<(PathBuf, GitSource)> {
     let shell = chimaera_core::login_shell();
     let output = tokio::process::Command::from(chimaera_core::proc::command(&shell))
         .arg("-ilc")
@@ -150,7 +158,8 @@ async fn login_shell_git() -> Option<PathBuf> {
         .map(str::trim)
         .find(|l| !l.is_empty())?
         .to_string();
-    path.starts_with('/').then(|| PathBuf::from(path))
+    path.starts_with('/')
+        .then(|| (PathBuf::from(path), GitSource::LoginShell))
 }
 
 /// First non-empty line of `<bin> --version`, or `None` if it cannot run.
@@ -211,5 +220,15 @@ mod tests {
         assert!(!adequate("git version 2.14.9"));
         assert!(adequate("git version 2.15.0"));
         assert!(adequate("git version 2.39.1"));
+    }
+
+    #[tokio::test]
+    async fn a_git_that_cannot_run_says_where_it_came_from_and_which_host() {
+        let bin = resolve_git_binary(Some("chimaera-no-such-git".into())).await;
+        assert!(!bin.adequate);
+        let json = bin.json();
+        assert_eq!(json["source"], "setting");
+        assert_eq!(json["version"], serde_json::Value::Null);
+        assert_eq!(json["windows"], cfg!(windows));
     }
 }

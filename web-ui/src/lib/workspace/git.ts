@@ -49,14 +49,18 @@ export interface GitEnv {
   ok: boolean;
   /** Absolute path (or bare "git") the daemon is invoking. */
   path: string;
-  /** How it was found: an explicit setting, the login shell, or PATH. */
-  source: "setting" | "login-shell" | "path";
+  /** How it was found: an explicit setting, the login shell, PATH, or (on
+   *  Windows) Git for Windows' install folder. */
+  source: "setting" | "login-shell" | "path" | "install-folder";
   /** Parsed "MAJOR.MINOR.PATCH", or null when git could not be run at all. */
   version: string | null;
   /** Raw `git --version` line, for the diagnostic. */
   raw: string | null;
   /** The minimum version chimaera needs ("2.15"). */
   min: string;
+  /** The daemon runs on Windows: its advice is Git for Windows', not a
+   *  login shell's. Absent from an older daemon. */
+  windows?: boolean;
 }
 
 export interface GitStatus {
