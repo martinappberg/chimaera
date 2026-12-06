@@ -1,3 +1,17 @@
+; chimaera's Windows installer: Tauri's NSIS template (tauri-bundler 2.10.3,
+; as shipped in @tauri-apps/cli 2.12.3) with a one-click run on top. Every
+; change from upstream carries a "chimaera:" comment; the commit that added
+; this file holds the verbatim original, so `git diff` against it shows the
+; whole fork. update.rs's tests fail when package-lock.json moves to another
+; CLI: diff the new upstream template (`node scripts/nsis-upstream.mjs`)
+; against that original and carry its changes over before bumping the line
+; above.
+;
+; A double-click (no /P, no /S) runs Tauri's passive path, the one the updater
+; already uses: no pages, a progress window that closes itself, an existing
+; install updated in place. The run then opens the app and waits for its
+; window. installer/window.nsh (the hooks include) restyles the window;
+; installer/English.nsh holds the words.
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -76,6 +90,10 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+; chimaera: 1 for a run with neither /P nor /S (a double-click); see .onInit.
+Var OneClick
+; chimaera: 1 when chimaera was already installed (a reinstall or an upgrade).
+Var Reinstall
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -166,6 +184,9 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Installer Language"
 
 ; Installer pages, must be ordered as they appear
+;
+; chimaera: every run is passive or silent (.onInit), so each page below but the
+; progress page (7) skips itself; they stay to keep the fork's diff small.
 ; 1. Welcome Page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_WELCOME
@@ -317,7 +338,10 @@ Function PageLeaveReinstall
   ${EndIf}
 
   ; In update mode, always proceeds without uninstalling
+  ; chimaera: and so does a double-click, whatever version is there: it
+  ; installs over it, as the updater does.
   ${If} $UpdateMode = 1
+  ${OrIf} $OneClick = 1
     Goto reinst_done
   ${EndIf}
 
@@ -409,6 +433,8 @@ Var AppStartMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
 ; 7. Installation page
+; chimaera: the compact progress view (window.nsh).
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ChimaeraProgressShow
 !insertmacro MUI_PAGE_INSTFILES
 
 ; 8. Finish page
@@ -430,49 +456,73 @@ Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
 FunctionEnd
 
+; chimaera: opens the app as the person who ran Setup (not elevated), then
+; keeps this window until one of the app's windows shows, at most 10 s, so the
+; hand-off has no gap where nothing is on screen.
+Function ChimaeraOpenApp
+  Push "$(chimaeraOpening)"
+  Call ChimaeraSetStatus
+  Call RunMainBinary
+  StrCpy $R9 0
+  ${Do}
+    Sleep 250
+    IntOp $R9 $R9 + 1
+    Call ChimaeraAppWindowShown
+    Pop $R8
+    ${If} $R8 = 1
+    ${OrIf} $R9 >= 40
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+FunctionEnd
+
+; chimaera: pushes 1 when a visible Tauri window belongs to the installed exe,
+; else 0. "Tauri Window" is the class every Tauri app's windows share
+; (tauri-runtime-wry), so the owning process's image path decides. Uses $0-$5.
+Function ChimaeraAppWindowShown
+  StrCpy $0 0
+  StrCpy $5 0
+  ${Do}
+    System::Call 'user32::FindWindowExW(p 0, p r0, w "Tauri Window", p 0) p .r0'
+    ${If} $0 = 0
+      ${ExitDo}
+    ${EndIf}
+    System::Call "user32::IsWindowVisible(p r0) i .r1"
+    ${If} $1 <> 0
+      System::Call "user32::GetWindowThreadProcessId(p r0, *i .r2)"
+      ; PROCESS_QUERY_LIMITED_INFORMATION
+      System::Call "kernel32::OpenProcess(i 0x1000, i 0, i r2) p .r3"
+      ${If} $3 <> 0
+        System::Call "kernel32::QueryFullProcessImageNameW(p r3, i 0, w .r4, *i ${NSIS_MAX_STRLEN})"
+        System::Call "kernel32::CloseHandle(p r3)"
+        ${If} $4 == "$INSTDIR\${MAINBINARYNAME}.exe"
+          StrCpy $5 1
+          ${ExitDo}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${Loop}
+  Push $5
+FunctionEnd
+
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
-Var DeleteAppDataCheckbox
+; chimaera: one compact question with the app-data choice and Uninstall /
+; Cancel (window.nsh draws it), in place of MUI's confirm page and its added
+; check box.
 Var DeleteAppDataCheckboxState
-!define /ifndef WS_EX_LAYOUTRTL         0x00400000
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
-Function un.ConfirmShow ; Add add a `Delete app data` check box
-  ; $1 inner dialog HWND
-  ; $2 window DPI
-  ; $3 style
-  ; $4 x
-  ; $5 y
-  ; $6 width
-  ; $7 height
-  FindWindow $1 "#32770" "" $HWNDPARENT ; Find inner dialog
-  System::Call "user32::GetDpiForWindow(p r1) i .r2"
-  ${If} $(^RTL) = 1
-    StrCpy $3 "${__NSD_CheckBox_EXSTYLE} | ${WS_EX_LAYOUTRTL}"
-    IntOp $4 50 * $2
-  ${Else}
-    StrCpy $3 "${__NSD_CheckBox_EXSTYLE}"
-    IntOp $4 0 * $2
-  ${EndIf}
-  IntOp $5 100 * $2
-  IntOp $6 400 * $2
-  IntOp $7 25 * $2
-  IntOp $4 $4 / 96
-  IntOp $5 $5 / 96
-  IntOp $6 $6 / 96
-  IntOp $7 $7 / 96
-  System::Call 'user32::CreateWindowEx(i r3, w "${__NSD_CheckBox_CLASS}", w "$(deleteAppData)", i ${__NSD_CheckBox_STYLE}, i r4, i r5, i r6, i r7, p r1, i0, i0, i0) i .s'
-  Pop $DeleteAppDataCheckbox
-  SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $1
-  SendMessage $DeleteAppDataCheckbox ${WM_SETFONT} $1 1
+UninstPage custom un.PageConfirm un.PageConfirmLeave
+Function un.PageConfirm
+  Call un.SkipIfPassive
+  Call un.ChimaeraConfirmPage
 FunctionEnd
-!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
-Function un.ConfirmLeave
-  SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
+Function un.PageConfirmLeave
+  ${NSD_GetState} $ChimaeraDataCheckbox $DeleteAppDataCheckboxState
 FunctionEnd
-!define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
-!insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page
+; chimaera: the same compact progress view as the installer's.
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ChimaeraProgressShow
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
@@ -500,11 +550,29 @@ Function .onInit
     StrCpy $UpdateMode 1
   ${EndIf}
 
+  ; chimaera: a run with neither /P nor /S is a double-click. It takes the
+  ; passive path, so it shows no pages and closes itself, and Section Install
+  ; then opens the app (ChimaeraOpenApp).
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode <> 1
+    StrCpy $OneClick 1
+    StrCpy $PassiveMode 1
+  ${EndIf}
+  ${If} $UpdateMode = 1
+    StrCpy $ChimaeraStatus "$(chimaeraUpdating)"
+  ${Else}
+    StrCpy $ChimaeraStatus "$(chimaeraInstalling)"
+  ${EndIf}
+
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
   !endif
 
   !insertmacro SetContext
+
+  ; chimaera: is chimaera already installed?
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${IfThen} $0 != "" ${|} StrCpy $Reinstall 1 ${|}
 
   ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
     ; Set default install location
@@ -652,13 +720,23 @@ Section WebView2
 SectionEnd
 
 Section Install
+  ; chimaera: the status line shows this script's words, not NSIS's file log.
+  SetDetailsPrint none
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
+  ; chimaera: a double-click asks before it closes a running chimaera (and its
+  ; daemon, which runs from the same exe); /P and /S runs, the updater's among
+  ; them, close it without asking, as upstream. A refusal's reason goes to the
+  ; status line.
+  SetDetailsPrint textonly
+  ${IfThen} $OneClick = 1 ${|} StrCpy $PassiveMode 0 ${|}
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${IfThen} $OneClick = 1 ${|} StrCpy $PassiveMode 1 ${|}
+  SetDetailsPrint none
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -743,12 +821,22 @@ Section Install
   ; because finish page will be skipped
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
-    Call CreateOrUpdateDesktopShortcut
+    ; chimaera: but a double-click over an existing install leaves the desktop
+    ; as the person left it.
+    ${If} $OneClick <> 1
+    ${OrIf} $Reinstall <> 1
+      Call CreateOrUpdateDesktopShortcut
+    ${EndIf}
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
+
+  ; chimaera: a double-click ends in the app.
+  ${If} $OneClick = 1
+    Call ChimaeraOpenApp
+  ${EndIf}
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -787,15 +875,20 @@ Function un.onInit
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
+
+  StrCpy $ChimaeraStatus "$(chimaeraRemoving)" ; chimaera
 FunctionEnd
 
 Section Uninstall
+  ; chimaera: the status line shows this script's words, not NSIS's file log.
+  SetDetailsPrint textonly
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  SetDetailsPrint none ; chimaera
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -906,6 +999,12 @@ Section Uninstall
   ; Auto close if passive mode or updating
   ${If} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
+    SetAutoClose true
+  ${Else}
+    ; chimaera: the window has no Close button: say it is done, then close.
+    Push "$(chimaeraRemoved)"
+    Call un.ChimaeraSetStatus
+    Sleep 1200
     SetAutoClose true
   ${EndIf}
 SectionEnd

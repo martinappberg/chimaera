@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-// Generates the Windows-only brand assets under icons/windows/:
+// Generates the Windows-only brand asset under icons/windows/:
 //
-//   icon.ico               the app/exe/taskbar/tray/installer icon
-//   installer-header.bmp   NSIS MUI2 header (150x57)
-//   installer-sidebar.bmp  NSIS MUI2 welcome/finish sidebar (164x314)
+//   icon.ico   the app/exe/taskbar/tray icon, and the installer's and
+//              uninstaller's (installer/window.nsh draws it in their window)
 //
 // The mark is the same geometry as web-ui/src/lib/shared/BrandMark.svelte and
 // web-ui/public/favicon.svg (a hexagon shell around a "C", 240-unit grid). The
@@ -14,16 +13,14 @@
 // with a smaller "C" so the shell and the C don't merge into one grey blot, and
 // 16-24 px use one flat silver.
 //
-// Rendering goes through headless Edge (or Chrome) so the wordmark is set in the
-// system UI font the app itself uses; nothing is downloaded. Regenerate on
-// Windows 11 or Server 2025, whose Segoe UI Variable the committed bitmaps use:
-// elsewhere the wordmark falls back to another face. Each icon is drawn on
-// black and on white and the alpha recovered from the pair, which doesn't
-// depend on the browser keeping a transparent screenshot background.
+// Rendering goes through headless Edge (or Chrome); nothing is downloaded.
+// Each icon is drawn on black and on white and the alpha recovered from the
+// pair, which doesn't depend on the browser keeping a transparent screenshot
+// background.
 //
 //   node scripts/gen-windows-assets.mjs [--preview <dir>]
 //
-// --preview also writes PNGs of every asset plus a strip of the icon sizes on
+// --preview also writes PNGs of every icon size plus a strip of them on
 // light and dark grounds, for review. Set CHIMAERA_BROWSER to pick the browser.
 
 import { execFileSync } from "node:child_process";
@@ -39,8 +36,7 @@ const outDir = join(here, "..", "icons", "windows");
 // --- the mark ---------------------------------------------------------------
 
 const HEX = "120,46 186,84 186,156 120,194 54,156 54,84";
-// The light-theme ramp (BrandMark on a light surface) and the dark-theme ramp.
-const RAMP_LIGHT = ["#2c2c30", "#5c5c62", "#9a9aa0"];
+// The dark-theme ramp (BrandMark on a dark surface).
 const RAMP_DARK = ["#7c7c82", "#b4b4ba", "#f2f2f5"];
 // The icon's hexagon interior: the dark theme's ground, a touch lighter at the
 // top so the large sizes don't read as a flat hole.
@@ -110,43 +106,6 @@ const ICON_SIZES = [
   { px: 256, vb: 174, width: 15, r: 47, ramp: RAMP_DARK },
 ];
 
-// Single quotes: this lands inside a double-quoted style attribute.
-const FONT = `'Segoe UI Variable Display', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif`;
-// The app's own wordmark styling (HomeNavigation's .brand > span).
-const wordmark = (size, color) =>
-  `<span style="font: 550 ${size}px ${FONT}; letter-spacing: -0.035em; color: ${color}; line-height: 1">chimaera</span>`;
-
-// An NSIS MUI2 window's welcome page and header band are the system window
-// colour (white) and its other pages a light grey: the sidebar is the app's
-// light rail beside that white, the header bitmap white so it melts into its band.
-const RAIL = "#f3f3f5";
-const EDGE = "#e3e3e7";
-const INK = "#1d1d20";
-
-const SIDEBAR = { w: 164, h: 314 };
-const HEADER = { w: 150, h: 57 };
-
-function sidebarHtml() {
-  return (
-    `<div style="position:absolute;inset:0;background:${RAIL};box-shadow:inset -1px 0 0 ${EDGE}">` +
-    `<div style="position:absolute;left:0;right:1px;top:72px;display:flex;flex-direction:column;align-items:center;gap:12px">` +
-    markSvg({ px: 84, ramp: RAMP_LIGHT }) +
-    wordmark(25, INK) +
-    `</div></div>`
-  );
-}
-
-// Right-aligned: installer-hooks.nsh puts the bitmap at the header's right end
-// (MUI_HEADERIMAGE_RIGHT), and the page title runs on the left.
-function headerHtml() {
-  return (
-    `<div style="position:absolute;inset:0;background:#ffffff;display:flex;align-items:center;justify-content:flex-end;gap:7px;padding-right:12px">` +
-    markSvg({ px: 26, ramp: RAMP_LIGHT }) +
-    wordmark(17, INK) +
-    `</div>`
-  );
-}
-
 // --- layout + render ----------------------------------------------------------
 
 const PAGE_W = 1000;
@@ -164,8 +123,7 @@ const PAGE_H = ICON_Y + 600;
 function pageHtml() {
   const box = (x, y, w, h, inner, bg = "transparent") =>
     `<div style="position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${h}px;overflow:hidden;background:${bg}">${inner}</div>`;
-  let body = box(0, 0, SIDEBAR.w, SIDEBAR.h, sidebarHtml());
-  body += box(200, 0, HEADER.w, HEADER.h, headerHtml());
+  let body = "";
   ICON_SIZES.forEach((s, i) => {
     const svg = markSvg({ ...s, fill: CHARCOAL });
     body += box(iconX[i], ICON_Y, s.px, s.px, svg, "#000000");
@@ -336,34 +294,6 @@ function unmatte(onBlack, onWhite) {
   return { w, h, px };
 }
 
-/** 24-bit uncompressed bottom-up BMP: the format NSIS MUI2 loads. */
-function encodeBmp({ w, h, px }) {
-  const rowBytes = Math.ceil((w * 3) / 4) * 4;
-  const out = Buffer.alloc(54 + rowBytes * h);
-  out.write("BM", 0, "ascii");
-  out.writeUInt32LE(out.length, 2);
-  out.writeUInt32LE(54, 10);
-  out.writeUInt32LE(40, 14);
-  out.writeInt32LE(w, 18);
-  out.writeInt32LE(h, 22);
-  out.writeUInt16LE(1, 26);
-  out.writeUInt16LE(24, 28);
-  out.writeUInt32LE(0, 30); // BI_RGB
-  out.writeUInt32LE(rowBytes * h, 34);
-  out.writeInt32LE(2835, 38); // 72 dpi
-  out.writeInt32LE(2835, 42);
-  for (let y = 0; y < h; y++) {
-    const row = 54 + (h - 1 - y) * rowBytes;
-    for (let x = 0; x < w; x++) {
-      const s = (y * w + x) * 4;
-      out[row + x * 3] = px[s + 2];
-      out[row + x * 3 + 1] = px[s + 1];
-      out[row + x * 3 + 2] = px[s];
-    }
-  }
-  return out;
-}
-
 /** A classic 32-bit BGRA DIB icon entry (with its AND mask). */
 function icoDib({ w, h, px }) {
   const maskRow = Math.ceil(w / 32) * 4;
@@ -456,22 +386,16 @@ const previewArg = process.argv.indexOf("--preview");
 const previewDir = previewArg > 0 ? process.argv[previewArg + 1] : null;
 
 const shot = screenshot();
-const sidebar = crop(shot, 0, 0, SIDEBAR.w, SIDEBAR.h);
-const header = crop(shot, 200, 0, HEADER.w, HEADER.h);
 const icons = ICON_SIZES.map((s, i) =>
   unmatte(crop(shot, iconX[i], ICON_Y, s.px, s.px), crop(shot, iconX[i], ICON_Y + 300, s.px, s.px)),
 );
 
 mkdirSync(outDir, { recursive: true });
-writeFileSync(join(outDir, "installer-sidebar.bmp"), encodeBmp(sidebar));
-writeFileSync(join(outDir, "installer-header.bmp"), encodeBmp(header));
 writeFileSync(join(outDir, "icon.ico"), encodeIco(icons));
-console.log(`wrote ${outDir}: icon.ico, installer-header.bmp, installer-sidebar.bmp`);
+console.log(`wrote ${outDir}: icon.ico`);
 
 if (previewDir) {
   mkdirSync(previewDir, { recursive: true });
-  writeFileSync(join(previewDir, "installer-sidebar.png"), encodePng(sidebar));
-  writeFileSync(join(previewDir, "installer-header.png"), encodePng(header));
   icons.forEach((img) => writeFileSync(join(previewDir, `icon-${img.w}.png`), encodePng(img)));
   const pick = icons.filter((i) => [16, 24, 32, 48, 256].includes(i.w));
   // Windows 11's light and dark taskbar grounds.
