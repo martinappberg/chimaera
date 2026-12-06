@@ -1856,8 +1856,8 @@ _Captured 2026-11-04 (the maintainer, in the session that built it)._
 - **How settled it is:** "Can change" — the whole implementation is provisional (pane views,
   the bridge, the pill, the area tool, the wording). Only the why above is settled.
 - **Do not change (or: open to change):** nothing is frozen; the area is open to improvement.
-- **Left open:** native pane views on Linux/Windows (they keep the iframe for now), and the agent
-  browser's pane engine (#273) building on pane views.
+- **Left open:** native pane views on Linux (it keeps the iframe for now). The agent browser's
+  app engine (#273) builds on pane views in the macOS and Windows apps.
 
 ### Zooming an HTML page — why it exists
 _Intent pending — drafted from the maintainer's request, 2026-11-05; questionnaire not yet run._

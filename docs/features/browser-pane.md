@@ -191,7 +191,7 @@ mode's ticketed `ANY /proxy/{id}[/{*path}]`; agent-opened panes add the MCP `ope
   real browser, and a script's own navigation away is cancelled. Selecting text in the page offers `@ reference in agent`
   (`FileSelection` whose path is the app's own address, `http://host:port/path#hash`, never
   the query — Jupyter's `?token=` is a credential — nor the proxy ticket). In a browser tab,
-  on Linux/Windows, or against an app build without pane views the page is an iframe: on the
+  on Linux, or against an app build without pane views the page is an iframe: on the
   app's origin when the window's ping passed (sandboxed: everything but moving the window;
   the main window's navigation guard admits that frame, `shell.rs` `app_navigation_allowed`),
   else the same-origin path-mode iframe. A frame on an app origin is cross-origin, so the pane

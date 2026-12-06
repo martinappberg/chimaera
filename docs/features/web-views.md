@@ -98,7 +98,7 @@ A plugin can ship its own HTML and JavaScript page for a drawing area that an ex
   - **Libraries.**
     - `/lib/{ticket}/<name>/…` serves a library only from a plugin that is on in a workspace holding the page.
     - Where the plugin is installed but off, the daemon names it in the same `page-key` answer (`needs`), never the page. The card or the preview then shows "This page uses <name>. Turn it on here", by the plugin's own name. Turning it on reloads the page.
-  - **The navigation guard (browser, Linux, Windows).**
+  - **The navigation guard (wherever the page is framed: a browser tab, the Linux app).**
     - Hosts put the sandboxed frame inside a same-origin `srcdoc` wrapper whose CSP is `frame-src 'self'`. The browser checks the container's `frame-src` before the frame navigates, so `location = "https://…"` sends no request.
     - The wrapper relays `postMessage` both ways.
     - Neither frame paints a backdrop, so the host's own background shows while the page loads. The wrapper wears the window's colour scheme from its first paint and follows a theme switch, and the page's frame stays on the default scheme a page starts with. A mismatch in either pair made Chrome paint white in a dark window whenever a view was created, until the page painted.

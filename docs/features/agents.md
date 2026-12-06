@@ -515,8 +515,8 @@ which the free plans still have. Once available, the host's account-specific cat
   Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
   A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
   scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
-  `statusLine` is not passed through Chimaera's status line command (theirs stays in charge); Claude MCP
-  connector sign-in through a PTY is unsupported (use `/mcp` in a Claude session).
+  `statusLine` is not passed through Chimaera's status line command (theirs stays in charge). Claude MCP
+  connector sign-in runs on a ConPTY, as the sign-ins that need a terminal do.
 - **Key behaviors.** Detection runs the registered agents' login shells + version probes concurrently (serial would
   visibly stall the popover), with a 6s timeout and a 64 KiB output cap. A runnable
   `agents.<id>.path` wins, followed by the interactive login shell's choice. Only a completed
