@@ -1232,13 +1232,17 @@ fn track_geometry(shell: &Shell, window: &tauri::Window) {
 pub(crate) fn window_has_focus(window: &tauri::WebviewWindow) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
         match window.hwnd() {
-            // SAFETY: GetForegroundWindow takes no arguments and only reads.
-            Ok(hwnd) => std::ptr::eq(
-                unsafe { GetForegroundWindow() },
-                hwnd.0 as windows_sys::Win32::Foundation::HWND,
-            ),
+            // A minimized window can stay the foreground window (the last
+            // one open minimizes to the taskbar), but nobody is looking at it.
+            // SAFETY: both only read window state; the handle is the
+            // window's own.
+            Ok(hwnd) => {
+                let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                std::ptr::eq(unsafe { GetForegroundWindow() }, hwnd)
+                    && unsafe { IsIconic(hwnd) } == 0
+            }
             Err(_) => false,
         }
     }
