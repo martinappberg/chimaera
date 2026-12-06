@@ -120,5 +120,7 @@ nix = { workspace = true, features = ["term", "signal", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+# The Documents folder, where PowerShell keeps the user's profile.
+dirs.workspace = true
 junction.workspace = true
 socket2.workspace = true

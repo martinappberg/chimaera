@@ -12,6 +12,27 @@
 if ($global:__chimaera_integration) { return }
 $global:__chimaera_integration = $true
 
+# This runs after the user's profiles. The shim dir (CHIMAERA_SHIMS) leads
+# PATH again, listed once, after a profile put its own entries in front.
+if ($env:CHIMAERA_SHIMS) {
+    $global:__chimaera_shims = $env:CHIMAERA_SHIMS.TrimEnd('\')
+    $env:Path = (@($env:CHIMAERA_SHIMS) + @($env:Path -split ';' | Where-Object {
+        $_ -and $_.TrimEnd('\') -ne $global:__chimaera_shims
+    })) -join ';'
+    Remove-Variable -Name __chimaera_shims -Scope Global
+}
+
+# The session's environment prelude (CHIMAERA_PRELUDE), once per session
+# (the DONE guard covers a nested shell), dot-sourced after the profiles as
+# a Unix prelude follows the rc files, and before the prompt is wrapped so a
+# prompt it defines keeps the marks. One that throws is reported here and
+# the shell goes on.
+if ($env:CHIMAERA_PRELUDE -and -not $env:CHIMAERA_PRELUDE_DONE -and
+    (Test-Path -LiteralPath $env:CHIMAERA_PRELUDE -PathType Leaf)) {
+    $env:CHIMAERA_PRELUDE_DONE = '1'
+    try { . $env:CHIMAERA_PRELUDE } catch { Write-Error -ErrorRecord $_ }
+}
+
 $global:__chimaera_in_command = $false
 $global:__chimaera_lec = $global:LASTEXITCODE
 $global:__chimaera_marks = [bool](Get-Module -Name PSReadLine)
