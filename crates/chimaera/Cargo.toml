@@ -31,3 +31,5 @@ windows-sys.workspace = true
 [dev-dependencies]
 # Tests only: temp paths that remove themselves (`chimaera_core::test_support`).
 chimaera-core = { workspace = true, features = ["test-support"] }
+# Tests only: the terminal bridge run on a real pty (a ConPTY on Windows).
+portable-pty.workspace = true

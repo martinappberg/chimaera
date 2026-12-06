@@ -13,7 +13,8 @@ in-app SSH askpass, a signed auto-updater). Parent map: repo-root
    `just app-check` / `just app-build` ([why](REFERENCE.md#its-own-standalone-cargo-workspace)).
 2. **One binary, three roles, selected by argv in `main.rs`:** the shell,
    `--daemon`, and the lightweight `--askpass` relay; before all three, `agent-hook …`, the
-   status line and SessionStart hook command the daemon writes into sessions' settings
+   status line and SessionStart hook command the daemon writes into sessions' settings,
+   then `--relay-terminal`, a login-node terminal's bridge to the app's relay connection
    ([detail](REFERENCE.md#one-binary-three-roles)).
 3. **Windows runs the same way:** `--daemon` is this exe there too, stopped
    in-band (`POST /api/v1/stop`); `app.yml`'s `windows` job is the compile gate
@@ -26,7 +27,7 @@ One line each; the full ownership per file is in the
 
 | File | What it owns |
 |---|---|
-| `main.rs` | The 3-role argv dispatch, after the `agent-hook` check (order is load-bearing). |
+| `main.rs` | The 3-role argv dispatch, after the `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
 | `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
@@ -35,7 +36,7 @@ One line each; the full ownership per file is in the
 | `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
 | `shell/webview_drop.rs` | Windows: the paths of the dropped `File`s a page posts through WebView2. |
 | `shell/connect.rs` | The coalesced, cancellable `connect` flight, the host-row wire, `with_hosts` (the app's one path to hosts.json). |
-| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal, the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
+| `shell/cluster.rs` | The cluster page's `cluster_*` commands, jobs and their workspaces, the login-node terminal (`ssh -t`, or over the relay the `--relay-terminal` bridge), the job watcher. An attached job is held as a `chimaera_remote::RemoteChild`: an ssh child with a pid, or over the relay transport a stream with none, in which case quitting closes the host's relay connection (`end_attached_jobs`). |
 | `shell/restore.rs` | `open_ui_window`, the tunnel health monitor, launch-time restore. |
 | `shell/unsaved.rs` | Window close / quit never drop unsaved editor text. |
 | `shell/title_bar.rs` | Windows: the frameless window, the caption-button window behind snap layouts, the app menu's About and Edit keys. |

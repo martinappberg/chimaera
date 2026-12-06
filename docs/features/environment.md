@@ -34,8 +34,8 @@ has no shell to source it in.
     program; extension actions, sign-ins, agent probes, plugin jobs): before it starts, the
     daemon runs the user's profiles and then the composed prelude in one PowerShell and lays
     the **environment variables** they leave over that spawn. Functions, aliases and the
-    prompt stay in that PowerShell. (Agent-plugin installs are not available on Windows yet,
-    [native app](native-app.md); their script runs `/bin/bash`.)
+    prompt stay in that PowerShell. (An agent-plugin install there is always the background job,
+    which starts the agent's own commands itself: its terminal script runs `/bin/bash`.)
   - So a terminal and an agent of the same workspace start from the same order — daemon
     environment, profiles, prelude — and end with the same variables, except what a profile
     does differently when interactive.

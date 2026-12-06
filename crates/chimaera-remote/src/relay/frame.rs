@@ -11,7 +11,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// The protocol versions this build speaks, oldest and newest.
 pub const PROTOCOL_MIN: u16 = 1;
-pub const PROTOCOL_MAX: u16 = 1;
+pub const PROTOCOL_MAX: u16 = 2;
+
+/// The first version with terminals: the `pty` stream kind and the
+/// `RESIZE` frame. A client never asks a connection that agreed on less for
+/// either (an older relay would end the connection on the unknown frame).
+pub const PTY_VERSION: u16 = 2;
 
 /// Credit a stream starts with in each direction, and the most a receiver
 /// ever holds for one stream. It bounds two things at once: memory per
@@ -49,6 +54,9 @@ pub enum Kind {
     Window = 8,
     Ping = 9,
     Pong = 10,
+    /// Client to relay, on a `pty` stream: the terminal's new size (JSON,
+    /// see [`Resize`]). Version 2 and later only.
+    Resize = 11,
 }
 
 impl Kind {
@@ -65,6 +73,7 @@ impl Kind {
             8 => Kind::Window,
             9 => Kind::Ping,
             10 => Kind::Pong,
+            11 => Kind::Resize,
             _ => return None,
         })
     }
@@ -279,6 +288,24 @@ pub enum Open {
     /// Write the stream's data to a file. A relative path is under the
     /// remote home, as `scp host:path` is.
     Put { path: String },
+    /// The user's login shell on a terminal of its own, as `ssh -t host`
+    /// gives it: a session leader on a fresh pty of `cols` × `rows`, with
+    /// `TERM` set to `term`. Its bytes go both ways as `DATA` (the pty
+    /// merges stdout and stderr), `RESIZE` changes its size, and it is hung
+    /// up when the stream or the connection ends. Version 2 and later only.
+    Pty {
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        term: String,
+    },
+}
+
+/// `RESIZE`'s payload: a terminal's size in character cells.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 /// `CLOSE`'s payload.
@@ -330,6 +357,14 @@ mod tests {
             Frame::new(Kind::Data, 7, b"hello".to_vec()),
             Frame::new(Kind::Eof, 7, Vec::new()),
             Frame::new(Kind::Window, u32::MAX, 4096u32.to_be_bytes().to_vec()),
+            Frame::json(
+                Kind::Resize,
+                7,
+                &Resize {
+                    cols: 132,
+                    rows: 43,
+                },
+            ),
         ];
         let bytes: Vec<u8> = sent.iter().flat_map(Frame::encode).collect();
         assert_eq!(read_all(&bytes).await.unwrap(), sent);
@@ -385,6 +420,8 @@ mod tests {
         assert_eq!(agree(&hello(1, 1), &hello(1, 1)), Ok(1));
         // A newer app against an older remote binary, and the reverse: each
         // side computes the same answer from the two ranges.
+        assert_eq!(agree(&hello(1, 2), &hello(1, 1)), Ok(1));
+        assert_eq!(agree(&hello(1, 1), &hello(1, 2)), Ok(1));
         assert_eq!(agree(&hello(1, 3), &hello(1, 1)), Ok(1));
         assert_eq!(agree(&hello(1, 1), &hello(1, 3)), Ok(1));
         assert_eq!(agree(&hello(2, 5), &hello(1, 3)), Ok(3));
@@ -436,6 +473,15 @@ mod tests {
             Open::Exec {
                 command: "true".into(),
                 stdin: false
+            }
+        );
+        let pty: Open = serde_json::from_str(r#"{"kind":"pty","cols":80,"rows":24}"#).unwrap();
+        assert_eq!(
+            pty,
+            Open::Pty {
+                cols: 80,
+                rows: 24,
+                term: String::new()
             }
         );
         // Nothing that listens exists, so asking for it is not a stream.

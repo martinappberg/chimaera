@@ -6,7 +6,8 @@
 //! - [`mux`] is the multiplexer both ends run: credit windows and the
 //!   interactive-before-bulk writer.
 //! - [`server`] is `chimaera relay`, the remote end.
-//! - [`client`] is the local end: exec, put, tcp streams and ping.
+//! - [`client`] is the local end: exec, put, tcp and pty streams, and ping.
+//! - [`pty`] is the relay's terminal: a login shell on a pty of its own.
 //! - [`bootstrap`] is the `sh` script the one ssh runs to find (or receive)
 //!   a chimaera binary and become the relay.
 //!
@@ -16,6 +17,7 @@ pub mod bootstrap;
 pub mod client;
 pub mod frame;
 mod mux;
+mod pty;
 pub mod server;
 
 #[cfg(test)]

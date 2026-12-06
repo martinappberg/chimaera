@@ -316,6 +316,11 @@ providers' native boundaries are verified. See [integration design](../agent-gui
   settings tuple so a prior reviewer, sandbox, approval policy, or collaboration mode cannot stay
   invisibly active. Claude's launch-gated Bypass permissions mode is not offered: structured chat
   sessions do not start with `--dangerously-skip-permissions`, so Claude would reject the switch.
+  Antigravity's modes are the ones agy lists. On `agy acp` that includes Auto only where agy's
+  terminal sandbox runs (Linux, macOS, Windows 11 24H2 and later). On Windows Server or an older
+  Windows, agy offers Default, Accept edits and Plan; both Default and Accept edits ask before each
+  shell command (PROTOCOL.md Pass 75). Its launch-only `--dangerously-skip-permissions` is not
+  offered, for the same reason Claude's Bypass permissions is not (martinappberg/chimaera#527).
   Grok Build advertises no modes over ACP; Chimaera offers Normal and Always-approve, switched
   with Grok's own `/always-approve on|off` (between turns: a pick made mid-turn applies when the
   turn ends). Plan is not offered yet: Grok asks the client to approve the plan in a request
@@ -486,7 +491,9 @@ unused week reads 0%); an
   absolute path it names; the daemon resolves an absolute path inside the workspace or outside
   it. The parser is the terminal's (`shared/fileRef.ts`: `:12`, `:12:3`, `#L12-L20`,
   `@mentions` and claude's quoted `@"raw data/qc report.tsv"` — one link, spaces and all —
-  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode), and
+  `a/`/`b/` diff sides, `…/` tails, `file://`, wrappers and punctuation, Unicode; a native
+  Windows path an agent writes, `C:\repo\x.rs:12` or `src\x.rs`, reads as its wire form
+  `C:/repo/x.rs`, while `\n` or a doubled `\\` stays text: `nativeWindowsPath`), and
   the candidates resolve against the session's live cwd, its spawn cwd and the workspace root,
   then the workspace index (unique basename or path suffix). Click opens the file at the line, or
   at a locator's spot (`paper.pdf#page=3&xywh=…`, `de.tsv#row=5-9`, `demo.mp4#t=30`);

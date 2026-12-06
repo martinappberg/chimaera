@@ -224,12 +224,22 @@ holds is in a job the system ends with the app, together with anything that ssh 
 
 **Limits.** The relay connection belongs to the process that opened it: the app signs in once
 per host, but each `chimaera` CLI command signs in once (a ControlMaster outlives the command
-that raised it). A login-node terminal is still its own ssh in a local PTY and signs in itself, in the terminal
-(on Windows that ssh is the terminal session's own program, since a session there sources no
-startup text).
+that raised it). The CLI opens no terminals; `ssh <host>` is the user's own.
 A login-node pool routes as before: a pinned node gets its own relay connection, and a node
 reached through the alias rides the alias's connection. Design and reasons:
 [SSH relay](../design/ssh-relay-plan.md).
+
+**Login-node terminals ride the connection.** The app's login-node terminal
+([clusters](compute.md)) is a stream on the host's relay connection (protocol 2's `pty`
+stream): the relay starts the login shell on a pseudo-terminal of its own, and resizes
+and hangs it up when the window does. The terminal session the daemon runs locally holds a
+small bridge (the app's own executable, `--relay-terminal`; behind `cmd.exe` on Windows)
+that reaches the app over a one-use, token-gated loopback endpoint and puts the console in
+raw mode; the token is in a 0600 file the bridge removes, never in argv. Opening it asks for
+nothing. When the host's chimaera is older than protocol 2 the relay has no terminals, and
+the terminal is an `ssh -t` in the local PTY that signs in itself, as before, until the
+host's chimaera is updated and the connection is dialed again. Over the ControlMaster and
+Direct transports the terminal is always `ssh -t`.
 
 **On Windows**, Chimaera keeps the built-in OpenSSH client off the two umac-128 MACs, which that client
 (OpenSSH_for_Windows 9.5p2) computes wrongly: against a server that picks one, the connection ended
