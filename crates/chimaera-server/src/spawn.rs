@@ -224,12 +224,12 @@ pub(crate) async fn spawn_session(
             // theme rides in the same settings file — unless the user's own
             // settings already set one (respect the explicit choice).
             let settings = if agent_kind == AgentKind::Claude {
-                let (theme_set, user_statusline) = crate::runtimes::claude_settings_gates(
+                let gates = crate::runtimes::claude_settings_gates(
                     &state.claude_settings_path,
                     &workspace.root,
                 )
                 .await;
-                let settings_theme = (!theme_set).then_some(spec.theme.as_str());
+                let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
                 let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
                 // A resumed conversation's own auto-compact pick (its chat
                 // view's switch), else the daemon's setting; the threshold
@@ -243,10 +243,11 @@ pub(crate) async fn spawn_session(
                     &key,
                     state.port,
                     settings_theme,
-                    user_statusline.as_ref(),
+                    gates.statusline.as_ref(),
                     None,
                     &plugin_tools,
                     compaction,
+                    gates.hook_shell,
                 ) {
                     Ok(path) => Some(path),
                     Err(err) => {

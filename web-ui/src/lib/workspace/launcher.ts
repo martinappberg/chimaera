@@ -20,6 +20,10 @@ export interface AgentInfo {
   /** Installed but too old to run usefully — offer an in-app update
    *  instead of spawning blind (npm-era codex, pre-login). */
   outdated: boolean;
+  /** Installed, but missing something on this host that changes how it
+   *  works, in words, with where to get it (Claude Code without Git for
+   *  Windows runs its commands in PowerShell). Null when nothing is. */
+  prerequisite: AgentPrerequisite | null;
   /** `--version` first line for installed agents, when the probe worked. */
   version: string | null;
   /** The resolved binary lives under ~/.chimaera/agents — installed (or
@@ -64,6 +68,12 @@ export interface AgentInfo {
    *  daemon with a page (and maybe a code) to open, or in its own terminal
    *  UI; and the sign-in in progress, if any. */
   signIn?: AgentSignIn;
+}
+
+export interface AgentPrerequisite {
+  text: string;
+  url: string;
+  label: string;
 }
 
 export interface AgentSignIn {
@@ -255,6 +265,7 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
         installed: a.installed === true,
         unchecked: a.installed !== true && typeof a.unchecked === "string" ? a.unchecked.slice(0, 512) : null,
         outdated: a.outdated === true,
+        prerequisite: normalizePrerequisite(a.prerequisite),
         version: typeof a.version === "string" ? a.version : null,
         managed: a.managed === true,
         explicit: a.explicit === true,
@@ -282,6 +293,17 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
       },
     ];
   });
+}
+
+function normalizePrerequisite(raw: unknown): AgentPrerequisite | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const p = raw as Record<string, unknown>;
+  if (typeof p.text !== "string" || !p.text || typeof p.url !== "string" || !p.url.startsWith("https://")) return null;
+  return {
+    text: p.text.slice(0, 512),
+    url: p.url.slice(0, 512),
+    label: typeof p.label === "string" && p.label ? p.label.slice(0, 64) : "Learn more",
+  };
 }
 
 function normalizeSignIn(raw: unknown): AgentSignIn | undefined {

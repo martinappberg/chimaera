@@ -612,6 +612,12 @@ pub(crate) struct Compaction {
 /// `None` (every non-mastermind session) writes no permissions block. A
 /// running claude never re-reads this file, so a mode change re-creates the
 /// session (the PUT mastermind route) rather than editing in place.
+///
+/// `hook_shell` (`git_bash::hook_shell`, via `runtimes::ClaudeGates`) is
+/// the `"shell"` the SessionStart command and the status line carry:
+/// `"powershell"` on a Windows host without Git Bash, where claude runs
+/// them in PowerShell anyway but warns in the session for each one that
+/// does not name its shell. `None` leaves claude's default (bash).
 #[allow(clippy::too_many_arguments)] // one arg per optional key, like the argv builders
 pub(crate) fn write_settings(
     runtime: &std::path::Path,
@@ -623,6 +629,7 @@ pub(crate) fn write_settings(
     mastermind: Option<crate::workspaces::MastermindMode>,
     plugin_tools: &[String],
     compaction: Compaction,
+    hook_shell: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?key={key}");
     let hook = json!({ "type": "http", "url": url, "timeout": 10 });
@@ -642,12 +649,13 @@ pub(crate) fn write_settings(
         None,
     ) {
         Some(command) => {
+            let mut hook = json!({ "type": "command", "command": command, "timeout": 10 });
+            if let Some(shell) = hook_shell {
+                hook["shell"] = json!(shell);
+            }
             hooks.insert(
                 "SessionStart".into(),
-                json!([{
-                    "matcher": SESSION_START_MATCHER,
-                    "hooks": [{ "type": "command", "command": command, "timeout": 10 }],
-                }]),
+                json!([{ "matcher": SESSION_START_MATCHER, "hooks": [hook] }]),
             );
         }
         None => unwritable_command(session_id, "SessionStart hook"),
@@ -706,6 +714,9 @@ pub(crate) fn write_settings(
         match statusline_command(runtime, session_id, key, port, passthrough.as_deref())? {
             Some(command) => {
                 settings["statusLine"] = json!({ "type": "command", "command": command });
+                if let Some(shell) = hook_shell {
+                    settings["statusLine"]["shell"] = json!(shell);
+                }
                 // Mirror the user's padding so their statusline spacing is unchanged.
                 if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
                     settings["statusLine"]["padding"] = padding.clone();
@@ -1719,6 +1730,7 @@ mod tests {
                 enabled: Some(false),
                 at: Some(70),
             },
+            None,
         )
         .unwrap();
         let read = || -> serde_json::Value {
@@ -1771,6 +1783,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -1917,6 +1930,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         write_mcp_config(&rt, "s-2", "k2", 9).unwrap();
@@ -1986,6 +2000,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2020,6 +2035,7 @@ mod tests {
             Some(MastermindMode::Ask),
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2072,6 +2088,7 @@ mod tests {
             Some(MastermindMode::Ask),
             &extras,
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2098,6 +2115,7 @@ mod tests {
             Some(MastermindMode::Auto),
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2198,6 +2216,44 @@ mod tests {
         assert_eq!(agy_conversation_id(&json!({})), None);
     }
 
+    /// With no Git Bash on Windows (`git_bash::hook_shell`), Chimaera's two
+    /// commands name PowerShell, so claude doesn't warn about them; the
+    /// `http` hooks never run in a shell and stay as they are. With no
+    /// shell given, the commands carry none (claude's default).
+    #[test]
+    fn hook_shell_rides_both_commands_only() {
+        let rt = run_dir();
+        let read = |shell: Option<&str>| {
+            let path = write_settings(
+                &rt,
+                &fresh_session_id(),
+                &fresh_agent_key(),
+                43999,
+                None,
+                None,
+                None,
+                &[],
+                Compaction::default(),
+                shell,
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap())
+                .unwrap()
+        };
+        let value = read(Some("powershell"));
+        assert_eq!(
+            value["hooks"]["SessionStart"][0]["hooks"][0]["shell"],
+            "powershell"
+        );
+        assert_eq!(value["statusLine"]["shell"], "powershell");
+        assert!(value["hooks"]["Stop"][0]["hooks"][0].get("shell").is_none());
+        let value = read(None);
+        assert!(value["hooks"]["SessionStart"][0]["hooks"][0]
+            .get("shell")
+            .is_none());
+        assert!(value["statusLine"].get("shell").is_none());
+    }
+
     /// The statusline heartbeat: the settings point `statusLine` at this
     /// binary's `agent-hook statusline`, which posts stdin to the ingest
     /// route. With no user statusline it prints nothing; a user command
@@ -2221,6 +2277,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -2278,6 +2335,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2312,6 +2370,7 @@ mod tests {
                 None,
                 &[],
                 Compaction::default(),
+                None,
             )
             .unwrap();
             let value: serde_json::Value =

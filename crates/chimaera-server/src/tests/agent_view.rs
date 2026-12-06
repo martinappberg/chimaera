@@ -229,6 +229,7 @@ fn worker_generated_settings_and_codex_argv_are_unchanged() {
         None,
         &[],
         crate::agents::Compaction::default(),
+        None,
     )
     .expect("write settings");
     let body = std::fs::read_to_string(&path).unwrap();

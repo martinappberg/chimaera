@@ -1381,10 +1381,10 @@ async fn resolve_respawn_inputs(
                 .map(|record| record.key.clone())
                 .ok_or_else(|| "agent session state is missing".to_string())?;
             let mastermind = crate::workspaces::workspace_mastermind_mode(state, workspace_id, id);
-            let (theme_set, user_statusline) =
+            let gates =
                 crate::runtimes::claude_settings_gates(&state.claude_settings_path, workspace_root)
                     .await;
-            let settings_theme = (!theme_set).then_some(theme);
+            let settings_theme = (!gates.theme_set).then_some(theme);
             let plugin_tools = crate::plugins::spawn_allow(state, workspace_id).await;
             let settings = crate::agents::write_settings(
                 &state.runtime_dir(),
@@ -1392,10 +1392,11 @@ async fn resolve_respawn_inputs(
                 &key,
                 state.port,
                 settings_theme,
-                user_statusline.as_ref(),
+                gates.statusline.as_ref(),
                 mastermind,
                 &plugin_tools,
                 claude_compaction(state, resume),
+                gates.hook_shell,
             )
             .map_err(|err| err.to_string())?;
             let mcp = crate::agents::write_mcp_config(&state.runtime_dir(), id, &key, state.port)
@@ -3604,10 +3605,10 @@ pub(crate) async fn spawn_fresh_chat_at(
         let settings_dir = crate::lock(&state.worktree_setups)
             .get(&id)
             .map_or_else(|| root.clone(), |setup| setup.mirrors.clone());
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &settings_dir)
                 .await;
-        let settings_theme = (!theme_set).then_some(spec.theme.as_str());
+        let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         // A branch starts from its parent's pick.
         let mut compaction = claude_compaction(
@@ -3621,10 +3622,11 @@ pub(crate) async fn spawn_fresh_chat_at(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             spec.mastermind,
             &plugin_tools,
             compaction,
+            gates.hook_shell,
         )
         .map_err(ChatSpawnFailure::Internal)?;
         let m = crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port)
@@ -4291,9 +4293,9 @@ pub(crate) async fn resurrect_chat(
     // Regenerate the per-session hook/mcp files (claude only) against THIS
     // daemon's port — the runtime dir is not durable across a restart.
     let (settings, mcp_config) = if agent.kind == AgentKind::Claude {
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &root).await;
-        let settings_theme = (!theme_set).then_some(entry.theme.as_str());
+        let settings_theme = (!gates.theme_set).then_some(entry.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let s = crate::agents::write_settings(
             &state.runtime_dir(),
@@ -4301,10 +4303,11 @@ pub(crate) async fn resurrect_chat(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             mastermind_mode,
             &plugin_tools,
             claude_compaction(state, agent.resume.as_deref()),
+            gates.hook_shell,
         )?;
         let m = crate::agents::write_mcp_config(&state.runtime_dir(), &entry.id, &key, state.port)?;
         (Some(s), Some(m))
