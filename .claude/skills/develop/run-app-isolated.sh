@@ -103,9 +103,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
   plutil -insert NSAppTransportSecurity -xml "$ATS_XML" "$DEV_PLIST"
   # The notification sounds (tauri.conf.json `bundle.resources`): the source
   # `notify::install_sounds` copies into ~/Library/Sounds at launch, where
-  # macOS looks a notification's named sound up. Same file names as the
-  # released app's: a branch with regenerated sounds swaps them for both
-  # until the other app's next launch puts its own back.
+  # macOS looks a notification's named sound up. Named after their bytes, so
+  # the dev and released apps share a copy when the sounds match and keep
+  # their own when a branch regenerates them.
   mkdir -p "$DEV_APP/Contents/Resources"
   cp "$ROOT"/web-ui/public/sounds/chimaera-*.wav "$DEV_APP/Contents/Resources/"
   # Seal the wrapper as a real (ad-hoc) bundle signature. The linker's own
