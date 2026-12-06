@@ -175,6 +175,7 @@ jobs:
   windows:
     needs: ui-build
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

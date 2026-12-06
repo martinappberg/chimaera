@@ -179,10 +179,10 @@ fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// claude's home: `$HOME` on Unix, the profile folder on Windows, where an
+/// app started from Explorer has no `HOME` at all.
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    chimaera_core::paths::home_dir()
 }
 
 /// `.credentials.json` in claude's config dir; `None` when there is none.

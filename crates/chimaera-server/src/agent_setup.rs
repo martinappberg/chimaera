@@ -47,7 +47,8 @@ pub(crate) struct Progress {
     id: String,
     action: Action,
     phase: Phase,
-    workspace_id: String,
+    /// The workspace it was asked from; null when asked with none open.
+    workspace_id: Option<String>,
     started_at: u64,
     /// Always null: the install is not a process. Kept for the wire.
     exit_status: Option<i32>,
@@ -105,7 +106,12 @@ type Operation = operation::Operation<Progress>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    workspace_id: String,
+    /// Absent or null: asked from Home with no workspace open. Agents are
+    /// installed per host, and the host is the daemon serving this route, so
+    /// a workspace adds nothing the install needs; one that is named must
+    /// still exist.
+    #[serde(default)]
+    workspace_id: Option<String>,
     action: Action,
     request_id: String,
 }
@@ -145,10 +151,14 @@ pub(crate) async fn start(
     if let Some(p) = state.agent_setup.joinable(kind, &body.request_id) {
         return Json(p).into_response();
     }
-    if lock(&state.workspaces).get(&body.workspace_id).is_none() {
+    if body
+        .workspace_id
+        .as_ref()
+        .is_some_and(|id| lock(&state.workspaces).get(id).is_none())
+    {
         return operation::error(
             StatusCode::NOT_FOUND,
-            "Open a workspace on this host first.",
+            "That workspace is no longer open on this host.",
         );
     }
     if crate::agent_auth::running(&state, kind) {
@@ -472,7 +482,7 @@ mod tests {
     }
     fn request(id: &str) -> Request {
         Request {
-            workspace_id: "test".into(),
+            workspace_id: Some("test".into()),
             action: Action::Install,
             request_id: id.into(),
         }
@@ -765,7 +775,7 @@ mod tests {
             id: "one".into(),
             action: Action::Install,
             phase: Phase::Running,
-            workspace_id: "test".into(),
+            workspace_id: Some("test".into()),
             started_at: 0,
             exit_status: None,
             message: String::new(),

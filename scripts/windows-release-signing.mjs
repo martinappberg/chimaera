@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// The Authenticode-signed Windows release leg of release.yml's `app-bundles`
+// The Authenticode-signed Windows release build of release.yml's `app-windows`
 // job (docs/agent-guides/releases.md#windows-signing-azure-artifact-signing).
-// Only that leg runs this; the unsigned build never does. Three commands, all
+// Only the signed build runs this; the unsigned build never does. Three commands, all
 // run from crates/chimaera-app:
 //
 //   compile [tauri args]  `tauri build --no-bundle` with the signing config, so

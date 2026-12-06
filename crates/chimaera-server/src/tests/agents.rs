@@ -1048,6 +1048,93 @@ async fn setup_route_gates_and_the_retired_terminal_install_verbs() {
     }
 }
 
+/// Settings opened from Home has no workspace: setup and sign-in then target
+/// the host this daemon runs on. An absent or null `workspace_id` passes the
+/// workspace gate: setup stops at the next gate (the user's own copy), never
+/// at "no such workspace", and a sign-in starts with a null `workspace_id`
+/// on its record. A named workspace that is gone still answers 404, and auth
+/// still applies.
+#[tokio::test]
+async fn setup_and_sign_in_need_no_workspace() {
+    let state = test_state();
+    preset_agent(
+        &state,
+        agents::AgentKind::Codex,
+        Ok(PathBuf::from("/usr/local/bin/codex")),
+        Some("codex-cli 0.144.1"),
+    );
+    for body in [
+        serde_json::json!({"action": "update", "request_id": "req-home-1"}),
+        serde_json::json!({"workspace_id": null, "action": "update", "request_id": "req-home-2"}),
+    ] {
+        let (status, body) = request(
+            &state,
+            Method::POST,
+            "/api/v1/agents/codex/setup",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("its own copy"),
+            "{body}"
+        );
+    }
+
+    // A preset path that does not exist: the login fails to start without
+    // ever reaching an agent CLI on the test host.
+    let missing = test_dir("signin-no-workspace").join("claude");
+    preset_agent(
+        &state,
+        agents::AgentKind::Claude,
+        Ok(missing),
+        Some("9.9.9 (Claude Code)"),
+    );
+    let (status, body) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agents/claude/sign-in",
+        Some(serde_json::json!({"workspace_id": "w-00000000", "request_id": "r-home-0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, started) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agents/claude/sign-in",
+        Some(serde_json::json!({"request_id": "r-home-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["id"], "r-home-1");
+    assert!(started["workspace_id"].is_null(), "{started}");
+    let _ = request(
+        &state,
+        Method::DELETE,
+        "/api/v1/agents/claude/sign-in/r-home-1",
+        None,
+    )
+    .await;
+
+    for uri in [
+        "/api/v1/agents/codex/setup",
+        "/api/v1/agents/claude/sign-in",
+    ] {
+        let res = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"install","request_id":"r-0"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
 /// The scheme theme fills the gap in the generated claude settings —
 /// and steps aside when the user's own settings.json picks a theme.
 #[tokio::test]
