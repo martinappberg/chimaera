@@ -1547,11 +1547,9 @@ fn cwd_base<'a>(root: &Path, cwd: &'a Path, home: Option<&Path>) -> Option<&'a P
     Some(cwd)
 }
 
-/// The user's home directory, as the environment names it.
+/// The user's home directory (`$HOME` on Unix, the profile folder on Windows).
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    chimaera_core::paths::home_dir()
 }
 
 /// Where a candidate points, lexically: absolute as written, else under
