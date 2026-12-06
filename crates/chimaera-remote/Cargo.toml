@@ -21,7 +21,9 @@ chimaera-core.workspace = true
 nix = { workspace = true, features = ["term", "fs", "signal", "ioctl"] }
 
 [target.'cfg(windows)'.dependencies]
-# The terminal bridge's console: raw VT input and output, resize events.
+# The terminal bridge's console: raw VT input and output, resize events; the
+# `ssh-agent` service's start type, read from the registry to explain a refused
+# public-key sign-in (`key_agent.rs`).
 windows-sys.workspace = true
 
 [dev-dependencies]
