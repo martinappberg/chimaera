@@ -703,7 +703,7 @@ pub(crate) fn command(
     env: Vec<(String, String)>,
     remove: Vec<String>,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(&argv[0]);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&argv[0]));
     cmd.args(&argv[1..]).current_dir(cwd).envs(env);
     for name in remove {
         cmd.env_remove(name);

@@ -773,7 +773,7 @@ async fn spawn_workspace(
         opts.open(&log_path).await.context("opening serve.log")?
     };
     let log = Arc::new(tokio::sync::Mutex::new(LogSink::new(log)));
-    let mut cmd = tokio::process::Command::new(&host.exe);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&host.exe));
     cmd.arg("serve")
         .arg("--bind-routable")
         .env(ENV_DATA_DIR, ws_dir.join("data"))

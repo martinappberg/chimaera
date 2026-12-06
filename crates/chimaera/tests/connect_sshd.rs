@@ -16,6 +16,10 @@
 //! Without a usable `sshd` the tests skip. `CHIMAERA_SSHD_E2E=1` (CI) makes
 //! that a failure.
 #![cfg(unix)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;

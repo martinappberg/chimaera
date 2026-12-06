@@ -5,6 +5,13 @@
 //! host management — without forking the UI.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 mod appearance;
 mod askpass;

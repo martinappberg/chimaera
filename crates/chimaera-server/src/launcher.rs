@@ -960,7 +960,7 @@ async fn probe_login_shell_all(shell: &str, bins: &[&str], timeout: Duration) ->
             " command -v {bin} || true; printf '\\n{after}\\n';"
         ));
     }
-    let mut command = tokio::process::Command::new(shell);
+    let mut command = tokio::process::Command::from(chimaera_core::proc::command(shell));
     command
         .arg("-ilc")
         .arg(script)
@@ -1368,14 +1368,11 @@ pub(crate) const VERSION_PROBE_ENV: (&str, &str) = ("GOMAXPROCS", "1");
 
 /// First non-empty line of `<bin> --version`, or `None` on any failure.
 pub(crate) async fn probe_version(bin: &Path) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
     cmd.arg("--version")
         .env(VERSION_PROBE_ENV.0, VERSION_PROBE_ENV.1)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    // A console child of a windowless daemon would flash a console window.
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     let output = cmd.output();
     let out = tokio::time::timeout(VERSION_TIMEOUT, output)
         .await

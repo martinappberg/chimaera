@@ -254,7 +254,8 @@ async fn read_keychain() -> Result<Option<String>, LoginError> {
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         })
         .unwrap_or_else(|| "claude-code-user".to_string());
-    let mut command = tokio::process::Command::new("/usr/bin/security");
+    let mut command =
+        tokio::process::Command::from(chimaera_core::proc::command("/usr/bin/security"));
     command
         .args([
             "find-generic-password",

@@ -1072,16 +1072,13 @@ pub(crate) async fn run_capped(bin: &str, args: &[String]) -> Option<String> {
 /// would otherwise hold it until the deadline) and is reported unsuccessful,
 /// so memory is bounded by the cap, not by what the tool prints in 5 s.
 pub(crate) async fn run_checked(bin: &str, args: &[String]) -> Option<CmdResult> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Timeout drops the future, dropping the child; this reaps it.
         .kill_on_drop(true);
-    // The daemon has no console: no window per command.
-    #[cfg(windows)]
-    cmd.creation_flags(chimaera_core::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().ok()?;
     let (mut stdout, mut stderr) = (child.stdout.take()?, child.stderr.take()?);
     let run = async move {

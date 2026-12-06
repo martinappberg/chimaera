@@ -375,7 +375,7 @@ fn spawn_detached() -> anyhow::Result<()> {
 /// app's modal and any agent could raise a native prompt for a real host.
 /// The user's own askpass settings from before the app's (`user`) go back.
 fn daemon_command(exe: &std::path::Path, user: &[(String, String)]) -> std::process::Command {
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = chimaera_core::proc::command(exe);
     cmd.arg("--daemon").stdin(std::process::Stdio::null());
     #[cfg(unix)]
     cmd.process_group(0);

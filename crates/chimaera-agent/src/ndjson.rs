@@ -121,7 +121,7 @@ impl JsonlChild {
         env: &[(String, String)],
         env_remove: &[String],
     ) -> Result<Self> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::from(chimaera_core::proc::command(bin));
         // Its own process group: the executable can be a launcher (npm's
         // codex entry is a node script around the native binary), and
         // killing only the direct child would strand that native process,

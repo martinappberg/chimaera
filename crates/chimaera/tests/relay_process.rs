@@ -3,6 +3,10 @@
 //! covered in `chimaera-remote`; this is the process: the hidden subcommand,
 //! real pipes, and that it goes away (with what it started) when its input
 //! closes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn under the test runner's console"
+)]
 
 use std::path::PathBuf;
 use std::process::Stdio;

@@ -275,14 +275,13 @@ async fn run_wsl(
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
     use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(exe));
     cmd.args(args)
         .env("WSL_UTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(chimaera_core::CREATE_NO_WINDOW);
+        .kill_on_drop(true);
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not run WSL ({}): {e}", exe.display()))?;

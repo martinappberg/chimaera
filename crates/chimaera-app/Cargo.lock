@@ -933,6 +933,7 @@ dependencies = [
  "chimaera-pty",
  "comrak",
  "csv",
+ "dirs",
  "ed25519-dalek",
  "flate2",
  "futures",
