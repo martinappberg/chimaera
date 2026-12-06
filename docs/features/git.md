@@ -264,7 +264,22 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   too-old/missing git offers a `git.path` setting input naming how the path was resolved. On a
   Windows daemon (the diagnostic's `windows`) git is found on the daemon's PATH, then in Git for
   Windows' install folder (`install-folder`), and the advice is to install Git for Windows, not
-  `module load git`. A git that can't drive the service is looked for again after 30 s
+  `module load git`. The diagnostic's `install` block (`git/install.rs`, present only when git
+  can't drive the service) says how to get git on the daemon's host, never the client's, and the
+  panel shows it as a command to copy plus a git-scm.com link; Chimaera never installs git (it
+  works without one) and a git already there always wins:
+  - **Windows:** `winget install --id Git.Git -e`.
+  - **macOS:** `xcode-select --install`. `/usr/bin/git` is Apple's stub until the Command Line
+    Tools are installed, and running it can open Apple's install dialog, so when the resolved git
+    is that stub the resolver asks `xcode-select -p` first and, with no developer folder holding a
+    git, never runs it (`clt_missing`: the panel says the stub is only a stand-in).
+  - **Linux:** the distribution's package manager, from `/etc/os-release` `ID` then `ID_LIKE`
+    (apt, dnf, pacman, zypper, apk, nix-env), else "your distribution's package manager". A host
+    with environment modules (`MODULESHOME` or `LMOD_CMD` set) leads with `module load git`.
+  - An older daemon without `install` keeps the old advice (Windows: winget; else
+    `module load git`).
+
+  A git that can't drive the service is looked for again after 30 s
   (`MISSING_GIT_RETRY`), so one installed while the daemon runs is found without a restart. A "dubious
   ownership" error extracts the path and prints the exact `git config --global --add safe.directory
   <path>` remedy. Every git invocation is bounded (a hard timeout that **kills** the child, output/entry

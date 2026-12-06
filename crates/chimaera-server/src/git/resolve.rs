@@ -53,6 +53,9 @@ pub(super) struct GitBinary {
     parsed: Option<(u32, u32, u32)>,
     /// The parsed version clears [`MIN_GIT`] — the service can actually run.
     pub(super) adequate: bool,
+    /// How to get git on this host ([`super::install::advice`]), when this
+    /// one is missing or too old; `None` when it runs.
+    install: Option<serde_json::Value>,
 }
 
 impl GitBinary {
@@ -72,7 +75,9 @@ impl GitBinary {
             "raw": self.raw,
             "min": format!("{}.{}", MIN_GIT.0, MIN_GIT.1),
             // Which advice fits the daemon's host (the client may be elsewhere).
+            // `windows` predates `install.host` and is kept for older clients.
             "windows": cfg!(windows),
+            "install": self.install,
         })
     }
 }
@@ -89,16 +94,65 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
             .await
             .unwrap_or_else(|| (PathBuf::from("git"), GitSource::Path)),
     };
-    let raw = probe_git_version(&path).await;
+    // macOS: running the `/usr/bin/git` stub without the Command Line Tools
+    // can open Apple's install dialog on the user's screen, so it is asked
+    // about first and never run without them.
+    let clt_missing = macos_stub_without_tools(&path).await;
+    let raw = if clt_missing {
+        None
+    } else {
+        probe_git_version(&path).await
+    };
     let parsed = raw.as_deref().and_then(parse_git_version);
     let adequate = parsed.is_some_and(|(maj, min, _)| (maj, min) >= MIN_GIT);
+    let install = if adequate {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || super::install::advice(clt_missing))
+            .await
+            .ok()
+    };
     GitBinary {
         path,
         source,
         raw,
         parsed,
         adequate,
+        install,
     }
+}
+
+/// Whether `path` is macOS's `/usr/bin/git` stub (named, or what a bare
+/// `git` finds on the daemon's PATH) with no Command Line Tools or Xcode
+/// behind it: `xcode-select -p` names no developer folder holding a git.
+#[cfg(target_os = "macos")]
+async fn macos_stub_without_tools(path: &Path) -> bool {
+    let stub = Path::new(super::install::MACOS_STUB);
+    let is_stub = path == stub
+        || (path == Path::new("git")
+            && chimaera_core::paths::find_on_path("git", None).as_deref() == Some(stub));
+    if !is_stub {
+        return false;
+    }
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("xcode-select"));
+    cmd.arg("-p").stdin(Stdio::null()).kill_on_drop(true);
+    let answer = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    let has_git = tokio::task::spawn_blocking(move || {
+        super::install::developer_dir_has_git(answer.as_deref(), Path::is_file)
+    })
+    .await
+    .unwrap_or(false);
+    !has_git
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn macos_stub_without_tools(_path: &Path) -> bool {
+    false
 }
 
 /// `command -v git` through the user's interactive login shell — the same
@@ -230,5 +284,15 @@ mod tests {
         assert_eq!(json["source"], "setting");
         assert_eq!(json["version"], serde_json::Value::Null);
         assert_eq!(json["windows"], cfg!(windows));
+        // A git that cannot run carries this host's install advice.
+        let host = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
+        assert_eq!(json["install"]["host"], host);
+        assert_eq!(json["install"]["clt_missing"], false);
     }
 }

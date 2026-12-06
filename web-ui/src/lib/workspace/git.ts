@@ -61,6 +61,55 @@ export interface GitEnv {
   /** The daemon runs on Windows: its advice is Git for Windows', not a
    *  login shell's. Absent from an older daemon. */
   windows?: boolean;
+  /** How to get git on the daemon's host, when this one can't drive the
+   *  service (`git/install.rs`). Absent from an older daemon, null when ok. */
+  install?: GitInstallWire | null;
+}
+
+/** The daemon's `install` block, as sent. */
+export interface GitInstallWire {
+  host?: string;
+  command?: string | null;
+  url?: string;
+  clt_missing?: boolean;
+  modules?: boolean;
+}
+
+/** What the Git panel says to get git, for the daemon's host (never this
+ *  client's: the workspace may be remote). */
+export interface GitInstallAdvice {
+  /** "unknown": an older daemon that sent no `install`, not on Windows. */
+  host: "windows" | "macos" | "linux" | "unknown";
+  /** A command to copy (the UI never runs it), or null. */
+  command: string | null;
+  /** An https page about installing git, or null. */
+  url: string | null;
+  /** macOS: `/usr/bin/git` is Apple's stub, without the Command Line Tools. */
+  cltMissing: boolean;
+  /** The host has environment modules (a cluster): `module load git` first. */
+  modules: boolean;
+}
+
+const WINDOWS_INSTALL = "winget install --id Git.Git -e";
+
+export function gitInstallAdvice(env: GitEnv | null): GitInstallAdvice {
+  const wire = env?.install;
+  if (!wire || typeof wire !== "object") {
+    // An older daemon: its `windows` flag is all there is to go on.
+    return env?.windows
+      ? { host: "windows", command: WINDOWS_INSTALL, url: "https://git-scm.com/downloads/win", cltMissing: false, modules: false }
+      : { host: "unknown", command: null, url: null, cltMissing: false, modules: true };
+  }
+  const host = wire.host === "windows" || wire.host === "macos" || wire.host === "linux" ? wire.host : "unknown";
+  const command = typeof wire.command === "string" && wire.command ? wire.command.slice(0, 200) : null;
+  const url = typeof wire.url === "string" && wire.url.startsWith("https://") ? wire.url.slice(0, 512) : null;
+  return {
+    host,
+    command,
+    url,
+    cltMissing: host === "macos" && wire.clt_missing === true,
+    modules: wire.modules === true || host === "unknown",
+  };
 }
 
 export interface GitStatus {
