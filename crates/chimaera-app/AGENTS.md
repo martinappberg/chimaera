@@ -52,6 +52,7 @@ One line each; the full ownership per file is in the
 | `wsl_beta.rs` | Windows: the one-time Home landing for an update from the WSL2 beta (detected from files and the registry, never `wsl.exe`; the old daemon stopped only on a click). |
 | `telemetry.rs` | The once-a-day anonymous active-install ping, its gate and `telemetry.json` ([feature](../../docs/features/telemetry.md)). App only: no daemon sends anything. |
 | `menu.rs` · `tray.rs` | The menu bar (Help last on every platform; none on Windows: the page's title bar opens the same menu and runs its chords); the tray status item. |
+| `tauri.windows.conf.json` · `installer-hooks.nsh` · `icons/windows/` · `crates/chimaera-app/scripts/gen-windows-assets.mjs` | Windows bundling: the NSIS installer's settings, its wording and header placement (MUI2 defines through Tauri's hooks include; no forked template), its bitmaps, and the tile-less Windows `icon.ico` (exe, taskbar, tray, shortcuts). `npm run icon:windows` regenerates all three (never hand-edit them); `npm run icon` (`tauri icon`) still writes `icons/icon.ico`, which the Windows build no longer reads. |
 
 ## Invariants / gotchas
 

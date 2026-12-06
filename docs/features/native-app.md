@@ -390,6 +390,27 @@ app-build` (never the root `cargo`).
   per-id folder under `chimaera-dev`), so it never shares a taskbar group or a notification
   switch with the installed app
   ([notifications](notifications.md#native-notifications-the-app)).
+- **Installer and icon.** The Windows build is an NSIS installer (`tauri.windows.conf.json`), a
+  per-user install as before (no admin prompt), English only with no language dialog. Tauri's
+  template is used as is (no forked `.nsi`); the branding is configuration:
+  - `icons/windows/`: the icon, a header bitmap (the mark and "chimaera" on white, MUI2's header
+    band) and a welcome/finish sidebar in the light rail palette (`#f3f3f5`, with an `#e3e3e7`
+    hairline where it meets the white page).
+  - `crates/chimaera-app/installer-hooks.nsh`, which Tauri includes ahead of its page macros: the welcome and
+    finish wording, "Open chimaera" for the launch checkbox, and the header bitmap at the
+    header's right end (on the left, MUI2's default, the wordmark ran into each page title). It
+    defines no install hook. `bundle.copyright` (Windows only) replaces NSIS's own "Nullsoft
+    Install System" line on the bottom divider and fills the exe's copyright field.
+  - The Windows `icon.ico` (exe, window caption, taskbar, Alt-Tab, tray, shortcuts, installer and
+    uninstaller) is not the macOS tile, which read as a small grey glyph in a white box there:
+    the mark fills the frame, its hexagon filled in charcoal under the dark-theme silver ramp, so
+    it holds on a light and a dark taskbar. 16 to 32 px are solved so the strokes land on whole
+    pixels, with a smaller "C" and, below 32, flat silver.
+
+  `node scripts/gen-windows-assets.mjs` (from `crates/chimaera-app`, or `npm run icon:windows`)
+  regenerates the three assets from the brand mark's geometry through headless Edge, so the
+  wordmark is set in the system UI font the app uses; `--preview <dir>` also writes PNGs for review.
+  The bitmaps are 1x: at a display scale above 100% MUI2 stretches them, slightly soft.
 - **Remote hosts.** Windows' built-in OpenSSH has no ControlMaster, so every ssh call is its own
   connection (`ControlMaster=no`, `ControlPath=none`): key auth works, just slower; password/2FA
   hosts prompt once per ssh call. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
