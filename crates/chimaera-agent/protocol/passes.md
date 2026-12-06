@@ -2350,3 +2350,29 @@ A managed Antigravity install on Windows ended "Installed · Chat companion miss
 
 - Live, an isolated debug daemon with 16 busy loops on the 8 CPUs: Settings → Agents → Antigravity → Install succeeded; the install's `--version` (with `GOMAXPROCS=1`) printed `1.5.25`. The catalog's 2 s probe still gave no answer under that load, and the daemon logged the package-version fallback. The row read "Antigravity 1.5.25 · Installed · Supports chat and terminal · Managed by Chimaera · Up to date"; the catalog had `version: "1.5.25"`, `chat_capable: true`, `chat_setup_required: false`. "Open chat" spawned `agy.exe acp`, which answered `initialize` 25 s after the spawn, still under the load, and the chat reached "Antigravity is ready". Over 7 minutes of catalog refreshes the daemon logged each agent's resolution once.
 - `acp_live` `antigravity_stream_replay_and_resume` against agy 1.5.25: streaming, replay, same-id resume and model readback passed. Then the turn asked to write `allow.txt` completed without a `session/request_permission`, and the test failed at its approval step. That is the pinned 1.5.18 path drifting or this host's agy settings; it is not startup, which this pass does not touch. Left for the next agy pin bump.
+
+## Pass 74 — 2026-12-06: why an Antigravity chat on Windows has no Auto mode (agy 1.5.25)
+
+A user's Antigravity chat on this Windows box raised 15 permission requests, one per shell command and file write, each offering only `allow` / `deny`; its mode picker showed Default, Accept edits and Plan. On their Mac, agy opens in Auto. Probed the managed agy 1.5.25 on Windows Server 2025 Datacenter (build 26100.7462) with Node harnesses over `agy acp` stdio, plus `agy --help`, `agy acp --help`, `agy changelog`, agy's log under `~/.gemini/antigravity-cli/log` and the binary's strings.
+
+### Observed
+
+- `session/new` lists `default` / `accept-edits` / `plan` in `modes.availableModes` and in the `mode` config option; `session/set_mode {modeId: "auto"}` answers `-32602 "Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet"`. agy's log at start: "Terminal sandbox unavailable: sandboxing on Windows requires Windows 11 24H2 or later with the August 2026 or later update: process security environments are not supported: The specified module could not be found."
+- agy's changelog: Auto "is available on Linux and macOS", later "on Windows 11 version 24H2 and later for personal Google Accounts"; the default Agent Mode is Auto "wherever Auto mode is available and in Default elsewhere"; `agy acp` offers `auto` "wherever the CLI itself offers Auto mode"; options that need the sandbox are hidden where it can't run. Passes 62 and 64 saw `auto` listed on hosts with the sandbox.
+- `initialize` advertises `agentCapabilities._meta.antigravity.autoReview: true` (1.5.25: `autoReview` metadata on `tool_call` and `session/request_permission` in `auto` and `accept-edits` modes, per the changelog; not seen here, the probe ran in `default`).
+- Permission options are still `allow` (allow_once) / `deny` (reject_once) only.
+- `agy acp --dangerously-skip-permissions` (also on the TUI): with it, the session still lists the same three modes and opens in `default`. The prompt "run `echo probe-shell` with your command tool, then create probe.txt containing hello with your file-writing tool" (billed, two tiny turns, fresh temporary workspaces) raised 1 `session/request_permission` (the command) without the flag and 0 with it; both turns ran the command and wrote the file. Writing a new file in the workspace did not ask in `default`, which is also why Pass 73's `antigravity_stream_replay_and_resume` found no approval for `allow.txt`.
+- `session/set_mode` with `always-proceed`, `turbo`, `bypassPermissions`, `dangerously-skip-permissions` or `yolo`: "Unknown mode: …".
+- agy's settings carry `toolPermission` (`always-proceed` — "always-proceed (turbo)" —, `request-review`, `strict`, `proceed-in-sandbox`), set from its `/config` Tool Execution Policy and stored in the user's global settings; `agy acp` takes no `--settings`. Not probed.
+
+### Adopted
+
+Nothing in code: the adapter already shows the modes agy lists, so a chat on a host with agy's sandbox offers Auto. The facts went into [acp.md](acp.md#runtimes-and-launch), and the chat-mode and agents feature pages say Auto follows the host.
+
+### Not adopted
+
+- A launch-gated "skip permissions" mode (agy's `--dangerously-skip-permissions`, a relaunch in place on `session/resume`): chat does not offer Claude's launch-gated Bypass permissions either. It belongs in one decision for every agent, tracked as an issue.
+
+### Gate
+
+None run: no driver change. The two billed probe turns above are the live evidence.
