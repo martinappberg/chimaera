@@ -44,6 +44,9 @@ import { isMac, isWindows } from "../shared/keys";
 import { copyText } from "../shared/clipboard";
 import { pasteChord, wordNavigationInput, type TerminalPlatform } from "./terminalKeys";
 
+// The client's platform, not the session host's, on purpose: a Windows client
+// pastes on Ctrl+V in a remote Linux shell too, like Windows Terminal and VS
+// Code, at the cost of ^V there (vim visual-block, readline quoted-insert).
 const PASTE_PLATFORM: TerminalPlatform = isMac ? "mac" : isWindows ? "windows" : "other";
 
 const POOL_CAP = 12;

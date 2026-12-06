@@ -161,8 +161,16 @@ The Windows installer, the app inside it, and its uninstaller are Authenticode-s
 through [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
 (formerly Trusted Signing). **It is off until configured.** With the
 `AZURE_SIGNING_ACCOUNT` repository variable unset, every signing step in
-`release.yml`'s `app-bundles` job is skipped and the windows leg builds and publishes
+`release.yml`'s `app-windows` job is skipped and the windows leg builds and publishes
 exactly as before: unsigned, so SmartScreen warns about an unknown publisher.
+
+The Linux and Windows bundles are two jobs, `app-linux` then `app-windows`
+(`needs` keeps them one after the other, since concurrent tauri-action runs race
+on `latest.json`; a failed Linux bundle does not stop the Windows one). Only
+`app-windows` is granted `id-token: write`, and it runs in the `windows-signing`
+GitHub environment, so the OIDC token it can mint carries the subject
+`repo:martinappberg/chimaera:environment:windows-signing`. That is the one subject
+Azure trusts: no other job, branch or pull request of the repository can sign.
 Setting the variables below switches signing on for the next release, with no code
 change. Deleting `AZURE_SIGNING_ACCOUNT` switches it off again.
 
@@ -244,19 +252,20 @@ certificate profile already exist. Then:
    the **Directory (tenant) ID**. It needs no client secret or certificate.
 2. **Federated credential.** In that app's *Certificates & secrets → Federated
    credentials*, add a credential for *GitHub Actions deploying Azure resources*:
-   organization `martinappberg`, repository `chimaera`, entity type **Branch**,
-   branch `main`. That yields issuer `https://token.actions.githubusercontent.com`,
-   audience `api://AzureADTokenExchange`, and subject
-   `repo:martinappberg/chimaera:ref:refs/heads/main`. Release runs come only from
-   `main`: the schedule runs on the default branch, and `version` skips any
-   dispatch from another ref. The job uses no GitHub environment, so the subject
-   is the branch form. With the CLI:
+   organization `martinappberg`, repository `chimaera`, entity type
+   **Environment**, environment `windows-signing`. That yields issuer
+   `https://token.actions.githubusercontent.com`, audience
+   `api://AzureADTokenExchange`, and subject
+   `repo:martinappberg/chimaera:environment:windows-signing`. A job bound to an
+   environment gets the environment form of the subject, never the branch form
+   (`repo:…:ref:refs/heads/main`), so a branch credential would reject every
+   login. With the CLI:
 
    ```sh
    az ad app federated-credential create --id <application (client) id> --parameters '{
-     "name": "chimaera-release-main",
+     "name": "chimaera-release-windows-signing",
      "issuer": "https://token.actions.githubusercontent.com",
-     "subject": "repo:martinappberg/chimaera:ref:refs/heads/main",
+     "subject": "repo:martinappberg/chimaera:environment:windows-signing",
      "audiences": ["api://AzureADTokenExchange"]
    }'
    ```
@@ -276,9 +285,30 @@ certificate profile already exist. Then:
    if the login step reports the subscription is not found, assign the role at
    the account scope.
 
+### One-time setup in GitHub
+
+Create the **`windows-signing`** environment (*Settings → Environments → New
+environment*). GitHub would create it, bare, the first time `app-windows` runs, so
+the unsigned path needs nothing; create it yourself to restrict it. Under
+*Deployment branches and tags*, choose **Selected branches and tags** and add
+`main`: release runs come only from `main` (the schedule runs on the default
+branch, and `version` skips a dispatch from another ref), and the rule makes
+GitHub refuse the environment, and so the signing token, to any other ref. Add no
+required reviewers unless every release should wait for an approval, and no
+environment secrets: signing needs none. With the CLI:
+
+```sh
+gh api -X PUT repos/martinappberg/chimaera/environments/windows-signing \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/martinappberg/chimaera/environments/windows-signing/deployment-branch-policies \
+  -f name=main -f type=branch
+```
+
 ### Repository variables
 
-All six are **variables**, not secrets; none is a credential.
+All six are **repository** variables, set on the repository rather than on the
+`windows-signing` environment; none is a secret or a credential.
 
 | Variable | Value |
 |---|---|

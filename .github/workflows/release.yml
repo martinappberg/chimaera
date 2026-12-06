@@ -21,7 +21,7 @@ name: release
 # App update signing needs TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]
 # repo secrets (see .github/CONTRIBUTING.md); auto-update only resolves once the repo
 # (or its releases) is public. Windows Authenticode signing turns on with the
-# AZURE_SIGNING_* repository variables (see app-bundles).
+# AZURE_SIGNING_* repository variables (see app-windows).
 on:
   schedule:
     # 16:41 UTC: morning in the maintainer's time zone, so a bad release
@@ -284,44 +284,24 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/chimaera-notary.p8"
 
-  # Linux + Windows app bundles join the SAME release, as ONE matrix so the
-  # recipe cannot drift per-OS. Deliberately serialized (app -> linux ->
-  # windows via max-parallel): every tauri-action run does a read-modify-write
-  # on the shared latest.json updater manifest, and concurrent jobs have a
-  # documented race (tauri-action #409/#927/#1270) that silently ships a
-  # latest.json missing a platform — which breaks that platform's auto-update
-  # invisibly. Slower, always correct.
-  #
-  # Windows Authenticode signing (Azure Artifact Signing) is OFF until the
-  # AZURE_SIGNING_ACCOUNT repository variable is set. Unset, every step gated on
-  # SIGN_WINDOWS is skipped and the windows leg builds and publishes exactly as
-  # before, unsigned. Setup and design:
-  # docs/agent-guides/releases.md#windows-signing-azure-artifact-signing.
-  app-bundles:
+  # Linux + Windows app bundles join the SAME release, in two jobs that run one
+  # after the other (app -> app-linux -> app-windows, through `needs`): every
+  # tauri-action run does a read-modify-write on the shared latest.json updater
+  # manifest, and concurrent jobs have a documented race (tauri-action
+  # #409/#927/#1270) that silently ships a latest.json missing a platform —
+  # which breaks that platform's auto-update invisibly. Slower, always correct.
+  # They are two jobs, not one matrix, so only the windows job holds an OIDC
+  # token (see app-windows). Their shared steps, checkout through tauri-action,
+  # are one recipe: change both together so it cannot drift per-OS.
+  app-linux:
     needs: [version, app]
     if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     permissions:
       contents: write
-      # azure/login's OIDC token for the signed windows leg. A permission
-      # cannot be granted per matrix leg or by expression, so both legs hold
-      # it; the token opens nothing unless Azure's federated credential for
-      # this repository's main branch accepts it.
-      id-token: write
-    strategy:
-      max-parallel: 1
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    # The signed leg builds the app crate twice: tauri-build watches a
-    # `capabilities` directory this app does not have, so cargo rebuilds the
-    # crate (and its LTO link) on every `tauri build`, after the compile step too.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && vars.AZURE_SIGNING_ACCOUNT != '' && 90 || 60 }}
-    env:
-      SIGN_WINDOWS: ${{ matrix.os == 'windows-latest' && vars.AZURE_SIGNING_ACCOUNT != '' }}
     defaults:
       run:
-        # GNU sed + one quoting dialect everywhere (Git-for-Windows bash).
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -332,12 +312,11 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: crates/chimaera-app/package-lock.json
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      # chimaera-server embeds web-ui/dist on every platform, Windows included.
+      # The app embeds chimaera-server, which embeds web-ui/dist.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-ui-dist
@@ -357,7 +336,81 @@ jobs:
           sed -i "s/\"version\": \"0.0.1\"/\"version\": \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/tauri.conf.json
           sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/Cargo.toml
           sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
-      # Signed windows leg only, from here to tauri-action. Tauri's own
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: crates/chimaera-app
+          # The UI was built once, downloaded above; don't rebuild it.
+          args: --config '{"build":{"beforeBuildCommand":""}}'
+          tagName: v${{ needs.version.outputs.version }}
+          releaseCommitish: ${{ needs.version.outputs.sha }}
+          releaseName: "chimaera v${{ needs.version.outputs.version }}"
+          releaseDraft: false
+          uploadUpdaterJson: true
+
+  # Windows Authenticode signing (Azure Artifact Signing) is OFF until the
+  # AZURE_SIGNING_ACCOUNT repository variable is set. Unset, every step gated on
+  # SIGN_WINDOWS is skipped and the job builds and publishes exactly as before,
+  # unsigned. Setup and design:
+  # docs/agent-guides/releases.md#windows-signing-azure-artifact-signing.
+  app-windows:
+    needs: [version, app, app-linux]
+    # After app-linux, never beside it, but whatever its outcome: a failed
+    # linux bundle does not hold back Windows.
+    if: ${{ !cancelled() && needs.version.outputs.release == 'true' && needs.app.result == 'success' }}
+    runs-on: windows-latest
+    # The OIDC token's subject names this environment
+    # (repo:<owner>/<repo>:environment:windows-signing), and that subject is
+    # the only one Azure's federated credential trusts: no other job of this
+    # repository can sign, and the environment's branch rule can pin it to
+    # main. GitHub creates the environment on first use if it is missing, so
+    # the unsigned path needs no setup.
+    environment: windows-signing
+    permissions:
+      contents: write
+      # azure/login's OIDC token, for the signed build only.
+      id-token: write
+    # The signed build compiles the app crate twice: tauri-build watches a
+    # `capabilities` directory this app does not have, so cargo rebuilds the
+    # crate (and its LTO link) on every `tauri build`, after the compile step too.
+    timeout-minutes: ${{ vars.AZURE_SIGNING_ACCOUNT != '' && 90 || 60 }}
+    env:
+      SIGN_WINDOWS: ${{ vars.AZURE_SIGNING_ACCOUNT != '' }}
+    defaults:
+      run:
+        # GNU sed + the same quoting dialect as app-linux (Git-for-Windows bash).
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: crates/chimaera-app/package-lock.json
+      # The app embeds chimaera-server, which embeds web-ui/dist.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-ui-dist
+          path: web-ui/dist
+      - run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates/chimaera-app
+          # As in app-linux: the writer for app.yml's windows bundle cache.
+          shared-key: app
+      - run: npm ci
+        working-directory: crates/chimaera-app
+      # Same three stamps as the macOS app job (GNU sed, no BSD -i "").
+      - run: |
+          sed -i "s/\"version\": \"0.0.1\"/\"version\": \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/tauri.conf.json
+          sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/Cargo.toml
+          sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
+      # Signed build only, from here to tauri-action. Tauri's own
       # signCommand signs the app, the uninstaller and the installer at the
       # right points of `tauri build`, so the updater .sig is made over the
       # signed installer (scripts/windows-release-signing.mjs).
@@ -466,11 +519,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/chimaera-app
-          # Unset (the default runner, a plain `tauri build`) unless the windows
-          # leg signs: then the script builds with the signCommand and checks
+          # Unset (the default runner, a plain `tauri build`) unless the build
+          # signs: then the script builds with the signCommand and checks
           # every signature before the action uploads anything.
           tauriScript: ${{ env.SIGN_WINDOWS == 'true' && 'node ../../scripts/windows-release-signing.mjs' || '' }}
-          # Linux embeds the shared UI artifact; Windows has no embedded daemon.
+          # The UI was built once, downloaded above; don't rebuild it.
           args: --config '{"build":{"beforeBuildCommand":""}}'
           tagName: v${{ needs.version.outputs.version }}
           releaseCommitish: ${{ needs.version.outputs.sha }}
