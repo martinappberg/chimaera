@@ -272,16 +272,16 @@ remote host's alerts follow that host's settings.
   turns. Checked:
   - the toast shows under the build's own name and icon;
   - the app's audio session peaks at the bundled WAV's level, with the toast itself silent;
-  - nothing plays with the app's sound switch off;
+  - nothing plays with the app's sound switch off, nor under Do Not Disturb (the toast still
+    lands in the notification centre);
   - a minimized window (still the foreground window) gets the toast, and a focused workspace
     window doesn't;
   - a newer notice takes the older toast back;
-  - the toast activator, created over COM the way Windows does it, opens the session's
-    workspace window and focuses its tab.
+  - a mouse click on the toast in the notification centre reaches the activator, brings the
+    session's workspace window to the front with its tab focused, and clears the toast.
 
-  Not checked yet: a real mouse click on a popup or in the notification centre (which also
-  decides whether a newly opened window comes to the front), Do Not Disturb, the taskbar
-  badge, and an installed build.
+  Not checked yet: a click on the popup itself (the `Activated` path), the taskbar badge,
+  and an installed build.
 - Hook-less agent TUIs (Codex, Antigravity, Grok and Cursor; legacy Gemini records) have no
   authoritative attention edges, so they produce no automatic turn/approval notices. Their
   rail dots use output activity. All five chat providers use protocol state; an eligible
