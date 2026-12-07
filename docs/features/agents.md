@@ -950,7 +950,19 @@ which the free plans still have. Once available, the host's account-specific cat
   answer; it prints nothing and exits 0 when the daemon is away. Its answer carries the cluster
   context at start and resume and again after a compaction or a `/clear`, active plugins'
   SessionStart lines at start and resume only, and after a chat's compaction its unfinished plan
-  (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. SessionStart sets
+  (PROTOCOL.md Pass 69). Waiting agent messages wait for the next step instead. The command, and
+  the status line's, names this build's own copy of the daemon's executable,
+  `<data>/builds/<build id>/chimaera` (`~/.chimaera/builds`; `agent_hook/pin.rs`), not the
+  daemon's path: a running agent keeps the line it was started with, and a remote host's or
+  cluster's shared `~/.chimaera/bin/chimaera` is replaced by any connect from another version, an
+  older one included (one from before `agent-hook` would fail every repaint and SessionStart; one
+  from before `--passthrough-file` would drop your own status line). At start the daemon hard-links
+  its executable there (a copy where the filesystem refuses a link: another volume, an NFS export,
+  a file someone else owns), checks that the copy runs and says this build (`agent-hook build-id`),
+  and only then names it; otherwise the command names the daemon's own path, as before. Each live
+  daemon touches its build's `used` stamp hourly and puts the copy back if it went; a build no
+  daemon touched for 14 days is swept (at start and daily), never one Windows won't let go of
+  because it runs. SessionStart sets
   no attention state: it fires for idle sessions. Nor does `SubagentStop`: a compaction fires
   one (Claude runs it as a subagent of its own), and a background subagent's can come after the
   session's `Stop`, so an idle terminal stays idle through `/compact` (Pass 70). Measured on a Claude terminal: the hook took
@@ -971,7 +983,11 @@ which the free plans still have. Once available, the host's account-specific cat
   agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
   as it did. Their command rides a 0600 file beside the session's settings (`--passthrough-file`),
   so quotes, `$(…)`, backslashes and line breaks reach their shell as written; it runs through the
-  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 30 s.
+  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 30 s
+  with everything it started: on Unix it stays in the hook's process group (a foreground process
+  on the agent's terminal, so a line that reads `/dev/tty` or runs `stty` doesn't stop) and its
+  tree is found by parent ids at the limit; on Windows it runs in a job that also ends when the
+  agent ends a superseded run, while what a finished line left running keeps running.
   Only a statusLine that isn't a command is left in charge, and the id then stays unknown. agy's `transcript_path` there is one shared log, not a
   per-conversation file, and is never recorded.
 
