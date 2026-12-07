@@ -74,6 +74,16 @@ pub(crate) struct CreateSession {
     /// `environment`). Old clients never send it; nothing changes shape.
     #[serde(default)]
     prelude: Option<String>,
+    /// A program to run in the terminal in place of the user's shell (kind
+    /// "shell" only): spawned as given, its first word found on the
+    /// daemon's PATH. No shell integration and no launch-scope prelude
+    /// (nothing would source one), so never together with `prelude`; on
+    /// Windows the Environment prelude's variables are still laid over the
+    /// program, as over every session there. The session ends when
+    /// the program does, and a daemon restart brings it back as a shell. Old
+    /// clients never send it.
+    #[serde(default)]
+    argv: Option<Vec<String>>,
     /// Where the session starts, when not the workspace root: a folder
     /// inside the workspace or one of its repository's worktrees (validated —
     /// never an arbitrary path). Old clients never send it.
@@ -146,6 +156,21 @@ fn thread_parent(state: &AppState, workspace_id: &str, parent: &str) -> Option<T
     })
 }
 
+/// Whether `argv` may be spawned as a session's program: a named program,
+/// no NUL (it would cut the word short), and no more text than a prelude.
+fn program_argv_ok(argv: &[String]) -> Result<(), &'static str> {
+    if argv.first().is_none_or(|program| program.trim().is_empty()) {
+        return Err("argv names no program");
+    }
+    if argv.iter().any(|word| word.contains('\0')) {
+        return Err("argv contains a NUL byte");
+    }
+    if argv.iter().map(|word| word.len() + 1).sum::<usize>() > crate::environment::MAX_SCOPE_BYTES {
+        return Err("argv is too long");
+    }
+    Ok(())
+}
+
 /// POST /api/v1/sessions — spawn a shell (kind "shell", the default) or an
 /// agent TUI (kind "agent") at the workspace root. Claude agents get the
 /// injected hook settings (and `--model`/`--resume` when given); codex and
@@ -194,6 +219,21 @@ pub(crate) async fn create_session(
         }
     }
 
+    if let Some(argv) = &body.argv {
+        if let Err(msg) = program_argv_ok(argv) {
+            return bad_request(msg.to_string());
+        }
+        if body.kind != SessionKind::Shell || body.ui.as_deref() == Some("chat") {
+            return bad_request("argv requires kind \"shell\"".to_string());
+        }
+        if body
+            .prelude
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return bad_request("argv cannot be combined with prelude".to_string());
+        }
+    }
     // A thread of a live agent session. Refused when that session is gone:
     // the rail offers it only on a running row, so this is a row that ended
     // under the click.
@@ -541,7 +581,7 @@ async fn spawn_requested(
             let remembered = crate::lock(&state.recents).cwd_of(&workspace.id, id);
             match remembered {
                 Some(dir) => {
-                    let raw = dir.to_string_lossy().into_owned();
+                    let raw = chimaera_core::paths::wire_path(&dir);
                     crate::git::allowed_session_cwd(state, &workspace, &raw)
                         .await
                         .ok()
@@ -583,7 +623,10 @@ async fn spawn_requested(
     }
 
     let kind = match body.kind {
-        SessionKind::Shell => crate::spawn::SpawnKind::Shell,
+        SessionKind::Shell => match body.argv {
+            Some(argv) => crate::spawn::SpawnKind::Program(argv),
+            None => crate::spawn::SpawnKind::Shell,
+        },
         SessionKind::Agent => {
             let agent_kind = match &body.agent {
                 None => crate::agents::AgentKind::Claude,
@@ -633,6 +676,7 @@ async fn spawn_requested(
     };
 
     let spec = crate::spawn::SpawnSpec {
+        shell: None,
         workspace,
         id: None,
         name: body.name,
@@ -784,10 +828,10 @@ async fn spawn_chat_ui(
     // theme themselves. A resumed recent is never a Mastermind (masterminds
     // never retire into recents), so no mastermind gating here.
     let settings = if agent_kind == crate::agents::AgentKind::Claude {
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &workspace.root)
                 .await;
-        let settings_theme = (!theme_set).then_some(theme);
+        let settings_theme = (!gates.theme_set).then_some(theme);
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let compaction = crate::chat::claude_compaction(state, body.resume.as_deref());
         match crate::agents::write_settings(
@@ -796,10 +840,11 @@ async fn spawn_chat_ui(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             None,
             &plugin_tools,
             compaction,
+            gates.hook_shell,
         ) {
             Ok(path) => Some(path),
             Err(err) => return internal(err),

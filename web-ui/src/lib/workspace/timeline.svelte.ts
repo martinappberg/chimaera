@@ -14,6 +14,7 @@
  * quota errors must never break the surface).
  */
 import { api, ApiError } from "../net/api";
+import { isAbsolute, joinPath } from "../shared/paths";
 
 export type TimelineKind = "episode" | "command" | "job" | "session" | "knowledge" | "note" | "highlight";
 export type EpisodeEnd = "finished" | "interrupted" | "errored" | "exited" | "unknown";
@@ -54,7 +55,7 @@ export const OUTPUTS_MAX = 12;
  *  the workspace root and absolute otherwise (a chat in a managed worktree
  *  outside it). The rule `TimelineRow`'s own `abs` applies. */
 export function evidencePath(wsRoot: string | null, p: string): string {
-  return p.startsWith("/") || wsRoot === null ? p : `${wsRoot}/${p}`;
+  return isAbsolute(p) || wsRoot === null ? p : joinPath(wsRoot, p);
 }
 
 export interface TimelineCommand {

@@ -13,6 +13,7 @@ import { writable, derived, get, type Readable } from "svelte/store";
 import type { DiffTab, GitDetailTab } from "../layout/layout";
 
 import { api, ApiError } from "../net/api";
+import { basename, dirname, isRoot, isUnder } from "../shared/paths";
 
 export interface GitEntry {
   /** Absolute path (matches FsEntry.path, so the tree can look it up directly). */
@@ -48,14 +49,67 @@ export interface GitEnv {
   ok: boolean;
   /** Absolute path (or bare "git") the daemon is invoking. */
   path: string;
-  /** How it was found: an explicit setting, the login shell, or PATH. */
-  source: "setting" | "login-shell" | "path";
+  /** How it was found: an explicit setting, the login shell, PATH, or (on
+   *  Windows) Git for Windows' install folder. */
+  source: "setting" | "login-shell" | "path" | "install-folder";
   /** Parsed "MAJOR.MINOR.PATCH", or null when git could not be run at all. */
   version: string | null;
   /** Raw `git --version` line, for the diagnostic. */
   raw: string | null;
   /** The minimum version chimaera needs ("2.15"). */
   min: string;
+  /** The daemon runs on Windows: its advice is Git for Windows', not a
+   *  login shell's. Absent from an older daemon. */
+  windows?: boolean;
+  /** How to get git on the daemon's host, when this one can't drive the
+   *  service (`git/install.rs`). Absent from an older daemon, null when ok. */
+  install?: GitInstallWire | null;
+}
+
+/** The daemon's `install` block, as sent. */
+export interface GitInstallWire {
+  host?: string;
+  command?: string | null;
+  url?: string;
+  clt_missing?: boolean;
+  modules?: boolean;
+}
+
+/** What the Git panel says to get git, for the daemon's host (never this
+ *  client's: the workspace may be remote). */
+export interface GitInstallAdvice {
+  /** "unknown": an older daemon that sent no `install`, not on Windows. */
+  host: "windows" | "macos" | "linux" | "unknown";
+  /** A command to copy (the UI never runs it), or null. */
+  command: string | null;
+  /** An https page about installing git, or null. */
+  url: string | null;
+  /** macOS: `/usr/bin/git` is Apple's stub, without the Command Line Tools. */
+  cltMissing: boolean;
+  /** The host has environment modules (a cluster): `module load git` first. */
+  modules: boolean;
+}
+
+const WINDOWS_INSTALL = "winget install --id Git.Git -e";
+
+export function gitInstallAdvice(env: GitEnv | null): GitInstallAdvice {
+  const wire = env?.install;
+  if (!wire || typeof wire !== "object") {
+    // An older daemon: its `windows` flag is all there is to go on.
+    return env?.windows
+      ? { host: "windows", command: WINDOWS_INSTALL, url: "https://git-scm.com/downloads/win", cltMissing: false, modules: false }
+      : { host: "unknown", command: null, url: null, cltMissing: false, modules: true };
+  }
+  const host = wire.host === "windows" || wire.host === "macos" || wire.host === "linux" ? wire.host : "unknown";
+  const command = typeof wire.command === "string" && wire.command ? wire.command.slice(0, 200) : null;
+  const url = typeof wire.url === "string" && wire.url.startsWith("https://") ? wire.url.slice(0, 512) : null;
+  return {
+    host,
+    command,
+    url,
+    cltMissing: host === "macos" && wire.clt_missing === true,
+    modules: wire.modules === true || host === "unknown",
+  };
 }
 
 export interface GitStatus {
@@ -742,20 +796,21 @@ function addStatus(
     // Roll the category up to every ancestor directory so a collapsed folder
     // shows that something inside it changed — stopping at the repository's
     // own folder: a change inside a nested repository never colours the
-    // outer repository's folders. Absolute POSIX paths (the daemon is Unix).
+    // outer repository's folders. The filesystem root itself never carries a
+    // rollup.
     let p = bare;
     for (;;) {
-      const slash = p.lastIndexOf("/");
-      if (slash <= 0) break;
+      const parent = dirname(p);
+      if (parent === p || parent === "." || isRoot(parent)) break;
       if (top !== null && p === top) break;
-      p = p.slice(0, slash);
+      p = parent;
       if (top !== null && p.length < top.length) break;
       if (dirRank(cat) > dirRank(dirs.get(p))) dirs.set(p, cat);
     }
   }
 }
 
-function buildIndex(
+export function buildIndex(
   primary: GitStatus | null,
   others: Map<string, GitStatus>,
   repos: GitRepo[],
@@ -785,8 +840,7 @@ export function repoForPath(repos: GitRepo[], path: string | null | undefined): 
   if (!path) return null;
   let best: GitRepo | null = null;
   for (const r of repos) {
-    const root = r.path.endsWith("/") ? r.path : `${r.path}/`;
-    if (path === r.path || path.startsWith(root)) {
+    if (isUnder(path, r.path)) {
       if (best === null || r.path.length > best.path.length) best = r;
     }
   }
@@ -818,7 +872,7 @@ export function openFileHistory(path: string): void {
     view: "history",
     repo,
     path,
-    title: path.split("/").filter(Boolean).pop() ?? path,
+    title: basename(path) || path,
   });
 }
 
@@ -828,7 +882,7 @@ export function openBranchChanges(git: { worktree: string; branch: string | null
     surface: "gitx",
     view: "branch",
     repo: git.worktree,
-    title: git.branch ?? (git.worktree.split("/").filter(Boolean).pop() ?? git.worktree),
+    title: git.branch ?? (basename(git.worktree) || git.worktree),
   });
 }
 

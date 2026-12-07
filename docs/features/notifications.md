@@ -13,7 +13,7 @@ edge watcher, `GET /api/v1/notices`, the `notify` tool's back half) with the wor
 `chat.rs::note_for_notices` / `agents.rs::note_for_notices`, and the tool in `mcp.rs`. Native
 shell `crates/chimaera-app/src/shell/notices.rs` (per-daemon watchers, suppression, click
 routing, Dock badge, tray counts) over `crates/chimaera-app/src/notify.rs` (the platform
-APIs). UI `web-ui/src/lib/workspace/notices.ts` (browser delivery), the `notices` frame in
+APIs; Windows in `notify/win.rs`, its taskbar badge and flash in `notify/taskbar.rs`). UI `web-ui/src/lib/workspace/notices.ts` (browser delivery), the `notices` frame in
 `net/events.ts`, the notification bridge in `net/native.ts`, `settings/NotificationStatus.svelte`,
 and in `App.svelte` the view reporting + `focusFromNotification`.
 
@@ -108,11 +108,14 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 - **How it's used.** Automatic. Clicking one raises the window already showing that session
   (else a window on its workspace, else opens one) and focuses its tab. Settings →
   Notifications shows whether the OS allows them, with **Allow notifications** (asks now),
-  **Open System Settings** (after a denial), and **Send test**.
+  **Open System Settings** (after a denial; on Windows **Open Settings**, at Settings →
+  System → Notifications, where Windows keeps the switch: it never asks), and **Send test**.
 - **Where it lives.** `shell/notices.rs` (`start`, `watch`, `apply`, `route_click`,
   `mark_seen`, `window_scoped`/`take_pending_focus`), `notify.rs` (macOS
   `UNUserNotificationCenter` + delegate, Dock tile badge/bounce; `notify-rust` on
-  Linux/Windows). Commands: `report_window_view`, `take_pending_focus`,
+  Linux), `notify/win.rs` (Windows: WinRT toasts posted directly, and their sound),
+  `notify/taskbar.rs` (Windows: the taskbar overlay badge and flash),
+  `notify/toast_identity.rs` (whom Windows shows a toast from). Commands: `report_window_view`, `take_pending_focus`,
   `notification_permission`, `request_notification_permission`, `open_notification_settings`,
   `test_notification`; event `focus-session`.
 - **Key behaviors.**
@@ -127,19 +130,41 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     the zoomed pane while zoomed). Sessions in a window that isn't focused DO alert while
     Chimaera is in front — another workspace, or a session on screen in another window
     (even of the same workspace) — unless "Notify While Chimaera Is in Front" is off. macOS
-    presents these banners in the foreground (the delegate's `willPresent`).
+    presents these banners in the foreground (the delegate's `willPresent`). The focused
+    window is `shell::window_has_focus`: the foreground window on Windows, where tauri's
+    own `is_focused` answers false once WebView2's page holds the keyboard focus, and
+    never a minimized one (the last window open stays the foreground window when it is
+    minimized to the taskbar).
   - **One alert per session.** A newer state takes back the session's older alert (agent
     messages are kept); a blocker that stops blocking (answered anywhere) takes its alert
     back; focusing a window clears alerts for the sessions it shows. Alerts group per
     workspace in Notification Center (thread id = host + workspace); remote hosts append the
-    host to the subtitle.
-  - **Clicks survive a relaunch**: the notification identifier encodes host, workspace, and
-    session, so a click on an alert from an earlier run still routes. A window opened by a
+    host to the subtitle. On Windows each toast carries a tag (a hash of its identifier,
+    Windows caps tags at 64 characters) and the group `chimaera`, which is how it is taken
+    back out of the notification centre; Linux alerts can't be taken back.
+  - **Clicks survive a relaunch** (macOS): the notification identifier encodes host, workspace,
+    and session, so a click on an alert from an earlier run still routes. On Linux a click is
+    heard only by the run that posted it, and on Windows only while the app runs (below). A window opened by a
     click is owed its focus until the page asks (`take_pending_focus`), so the event can't
     race the page's listener.
   - **Dock**: the badge counts sessions awaiting approval across every daemon; a new
     approval bounces the icon once while Chimaera is in the background. Both talk to
     `NSApp`'s dock tile directly, independent of which windows exist.
+  - **Windows: the taskbar.** Same count, same setting, same rule for the flash. A desktop
+    app's taskbar button has no badge label (Tauri's `set_badge_count` does nothing there),
+    so the badge is the button's overlay icon (`ITaskbarList3::SetOverlayIcon`): a red disc
+    with the count in white, "9+" past nine, drawn by the app at the small-icon size for
+    the window's DPI, and cleared at zero. Each icon is drawn once per label and size and kept
+    for the app's life: Explorer takes its copy after the call returns, so an icon freed
+    right away shows nothing. Its description, which screen readers announce
+    with the button, gives the exact count in the tray's words ("3 agents awaiting
+    approval"). An overlay belongs to one button, and every window has its own, so every
+    window gets it; each window is subclassed to hear Explorer's `TaskbarButtonCreated`, so a
+    window opened later, or every window after Explorer restarts, gets it back. Where macOS
+    bounces the Dock, the most recently focused window's button flashes (`FlashWindowEx`
+    through Tauri's `request_user_attention`; a grouped taskbar flashes the group). Windows'
+    own "Show badges on taskbar apps" switch (Settings → Personalization → Taskbar → Taskbar
+    behaviors) hides every app's overlay. The setting reads **Taskbar Badge** there.
   - **Chimaera's own sounds**, one per kind of news so they are told apart by ear:
     "finished" (`done`), "needs you" (`input`, `permission`, `question`, `error`,
     `rate_limited`, `wake`) and "message" (`agent`) — a soft low tone with a third, an
@@ -154,16 +179,70 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
     only once its copy is in place (until then, the default sound): Notification Center
     remembers per app, until it restarts, a name it once failed to find, and plays the default
     for it without looking again. A changed sound is a new name, and an older hashed copy stays
-    (another install may still name it); the unhashed names 0.81.1 used are removed. Linux passes the file as the `sound-file` hint; Windows toasts can't play a
-    file, so they keep the system sound. The isolated dev app copies the files into its
-    wrapper bundle.
+    (another install may still name it); the unhashed names 0.81.1 used are removed. Linux passes the file as the `sound-file` hint. A Windows toast from an
+    unpackaged app can play only a system sound (`ms-winsoundevent:`), never a file, so the
+    toast is posted silent (`<audio silent="true"/>`) and the app plays the WAV beside it
+    (`PlaySoundW`, from the install folder, or the checkout for a debug build), only when
+    Windows would have sounded the toast itself: the app's and the user's notifications on,
+    the user accepting notifications (`SHQueryUserNotificationState`: not Do Not Disturb, a
+    full-screen app or a presentation), and the app's own "Play a sound when a notification
+    arrives" switch on (an empty `SoundFile` value under its key in
+    `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings` means off).
+    Without the file the toast falls back to Windows' default sound. The isolated dev app copies the files into its macOS wrapper
+    bundle.
   - **macOS needs a real bundle.** `UNUserNotificationCenter` throws outside an `.app` and
     silently refuses a bundle whose signature doesn't bind its `Info.plist` — a bare
     `cargo run` has no notifications (logged once), and the isolated dev app ad-hoc signs its
     wrapper bundle for exactly this reason. The first notification ever raises the OS
     permission prompt.
-  - Linux/Windows: no subtitle line (it leads the body); a bounded number of shown
-    notifications wait for their click; alerts can't be taken back.
+  - **Windows: toasts come from chimaera.** Windows shows a toast only for an
+    AppUserModelID it can resolve to an app, and names the toast, its notification-centre
+    group and its switch in Settings → System → Notifications after that app; a toast under
+    any other id is dropped silently (it never reports an event either), so without an id
+    toasts go out as Windows PowerShell. What resolves an unpackaged app is a Start-menu
+    shortcut carrying the id (`System.AppUserModel.ID`; name = the shortcut's, icon = its
+    target exe's). A per-user `HKCU\Software\Classes\AppUserModelId\<id>` registration alone
+    does not: on Windows Server 2025 such a toast reaches the notification history but is
+    never shown (checked live). So the app posts under its own id only once a shortcut
+    carrying it is known to exist, and otherwise keeps PowerShell's id (logged once at start):
+    a toast under the wrong name beats one that vanishes.
+    - The installed app's id is its bundle identifier `dev.chimaera.app`. Tauri's NSIS
+      installer writes `<Programs>\chimaera.lnk` (the user's Programs folder for a per-user
+      install, all users' for a per-machine one) and a desktop shortcut, both stamped with
+      it; the app checks both Programs folders for it and adds only the toast activator
+      (below). The uninstaller deletes the shortcuts. A bundled exe without that shortcut
+      (never installed, installed with `/NS`, the shortcut deleted) keeps PowerShell's id
+      rather than add a Start-menu entry nobody asked for.
+    - An unbundled build (`target/debug`, the isolated `chimaera-dev`) keeps a shortcut of
+      its own, `chimaera-dev\<id>\chimaera-dev (<checkout>).lnk` in the user's Programs,
+      under the isolated app's per-worktree identifier (or `dev.chimaera.app.dev` for a plain
+      build), never the release id; the per-id folder keeps two checkouts that share a folder
+      name apart. It is rewritten at start when missing, pointing at another exe (compared
+      canonical and case-insensitive) or carrying another id or activator. Shortcuts there whose exe is
+      gone (a removed worktree) are deleted at start. Plain builds from different checkouts
+      share `dev.chimaera.app.dev`, and with it one shortcut, renamed for whichever started
+      last; they also share the single-instance key, so only one runs at a time, and its
+      name is the one shown.
+    - No registry key is written for either. The process takes the same id
+      (`SetCurrentProcessExplicitAppUserModelID`), so its windows group on the taskbar under
+      the id its toasts carry however it was started (a launch from the shortcut already has
+      it; a direct launch, such as an update's relaunch, would otherwise group by exe path,
+      apart from a pinned shortcut).
+  - **Windows: clicks.** A click on the popup is the toast's `Activated` event. A click on
+    a toast already in the notification centre reaches the app only through COM: Windows
+    creates the class the shortcut names as `System.AppUserModel.ToastActivatorCLSID` and
+    calls `INotificationActivationCallback::Activate` with the toast's `launch` string (its
+    identifier, percent-encoded). The CLSID is derived from the app id, so no two builds
+    share one. The app registers that class in its own process only
+    (`CoRegisterClassObject`, never a registry key), so a click lands while it runs and goes
+    nowhere after it quits. A dev build writes the CLSID into its own shortcut. Tauri's
+    installer can't, so the app adds it to the installer's shortcut when it can write that
+    file (a per-user install's); a per-machine install's all-users shortcut needs
+    elevation, so there only the popup's clicks route. One click can arrive both ways; a
+    repeat within 3 s is dropped.
+  - Linux/Windows: no subtitle line (it leads the body). Linux: a bounded number of shown
+    notifications wait for their click (at most 8 parked waits, after which notifications
+    still show but without a click route), and alerts can't be taken back.
 
 ## Browser notifications
 
@@ -204,15 +283,34 @@ and in `App.svelte` the view reporting + `focusFromNotification`.
 Category **Notifications** (daemon-scoped, `settings/schema.ts`): `notifications.turnFinished`,
 `notifications.needsYou` (permission / question / waiting / error / limit / a message waiting to wake an agent),
 `notifications.agentMessages`, `notifications.sound`, `notifications.whileFocused`,
-`notifications.dockBadge` (badge + bounce). All default on. Per daemon, like every setting: a
+`notifications.dockBadge` (badge + bounce; titled "Taskbar Badge" on Windows, where it is the
+overlay + flash). All default on. Per daemon, like every setting: a
 remote host's alerts follow that host's settings.
 
 ## Status: partial
 
 - Chimaera's sounds on Linux depend on the notification server honouring `sound-file`.
 
-- Linux and Windows notifications are build-checked only; the click route and the Dock/launcher
-  badge there have not been driven on real desktops.
+- Linux notifications are build-checked only.
+- Windows, checked live on Windows Server 2025 with an isolated dev build and real Claude Code
+  turns. Checked:
+  - the toast shows under the build's own name and icon;
+  - the app's audio session peaks at the bundled WAV's level, with the toast itself silent;
+  - nothing plays with the app's sound switch off, nor under Do Not Disturb (the toast still
+    lands in the notification centre);
+  - a minimized window (still the foreground window) gets the toast, and a focused workspace
+    window doesn't;
+  - a newer notice takes the older toast back;
+  - a mouse click on the toast in the notification centre reaches the activator, brings the
+    session's workspace window to the front with its tab focused, and clears the toast;
+  - the taskbar badge, with real Haiku chats waiting on a permission: "2", then "1" as one
+    ended, gone at zero, gone with the badge setting off and back with it on, and the
+    button flashing when a chat got blocked while the app was in the background.
+
+  Not checked yet: a click on the popup itself (the `Activated` path), "9+" on the taskbar
+  (the drawing is unit-tested), the badge coming back after an Explorer restart or on a
+  window opened while the count stands, what a screen reader announces, and an installed
+  build.
 - Hook-less agent TUIs (Codex, Antigravity, Grok and Cursor; legacy Gemini records) have no
   authoritative attention edges, so they produce no automatic turn/approval notices. Their
   rail dots use output activity. All five chat providers use protocol state; an eligible

@@ -18,6 +18,15 @@ use super::parse::{
 };
 use super::resolve::{resolve_git_binary, GitBinary};
 
+/// How long a git that can't drive the service (missing, or older than
+/// `MIN_GIT`) is trusted before it is looked for again: long enough that the
+/// panel's status polls don't run a login shell each, short enough that Git for
+/// Windows installed while the daemon runs shows up on the next re-check.
+const MISSING_GIT_RETRY: Duration = Duration::from_secs(30);
+
+/// The cached resolution: the `git.path` it answered, the binary, and when.
+type ResolvedGit = (Option<String>, Arc<GitBinary>, Instant);
+
 /// Kill any git child that outlives this. A hung status on a wedged network
 /// filesystem must never pin a daemon task.
 const GIT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -49,7 +58,7 @@ const STATUS_REUSE: Duration = Duration::from_secs(1);
 /// workspace. The primary repository uses its own top level too, so a
 /// request naming it and one naming nothing share one slot.
 pub(super) fn repo_slot(ws_id: &str, toplevel: &Path) -> String {
-    format!("{ws_id}\u{0}{}", toplevel.display())
+    format!("{ws_id}\u{0}{}", chimaera_core::paths::wire_path(toplevel))
 }
 
 fn slot_prefix(ws_id: &str) -> String {
@@ -90,8 +99,10 @@ pub(crate) struct GitService {
     /// The resolved git binary, cached keyed by the `git.path` setting so an
     /// edit re-resolves. Resolution runs a login shell (to pick up a
     /// module-loaded git in the user's dotfiles), so it must not happen per
-    /// invocation — every git call reads the cached path.
-    resolved_git: Mutex<Option<(Option<String>, Arc<GitBinary>)>>,
+    /// invocation — every git call reads the cached path. A git that can't
+    /// drive the service is looked for again after [`MISSING_GIT_RETRY`], so
+    /// one installed (or module-loaded) later is found without a restart.
+    resolved_git: Mutex<Option<ResolvedGit>>,
     /// Bounds concurrent `git` processes across the whole daemon.
     pub(super) procs: Arc<Semaphore>,
     /// Per-repository single-flight + short reuse for status runs, keyed by
@@ -315,18 +326,19 @@ impl GitService {
     /// Resolve the git binary to use, honoring an explicit `git.path` setting
     /// (`configured`) and otherwise the user's login-shell git, then the daemon
     /// PATH. Cached and keyed by `configured`, so changing the setting (or
-    /// clearing it) re-resolves on the next call and nothing else does.
+    /// clearing it) re-resolves on the next call; a git that can't drive the
+    /// service also re-resolves once it is [`MISSING_GIT_RETRY`] old.
     pub(super) async fn resolve_git(&self, configured: Option<String>) -> Arc<GitBinary> {
         {
             let cache = crate::lock(&self.resolved_git);
-            if let Some((key, bin)) = cache.as_ref() {
-                if *key == configured {
+            if let Some((key, bin, at)) = cache.as_ref() {
+                if *key == configured && (bin.adequate || at.elapsed() < MISSING_GIT_RETRY) {
                     return bin.clone();
                 }
             }
         }
         let bin = Arc::new(resolve_git_binary(configured.clone()).await);
-        *crate::lock(&self.resolved_git) = Some((configured, bin.clone()));
+        *crate::lock(&self.resolved_git) = Some((configured, bin.clone(), Instant::now()));
         bin
     }
 
@@ -870,8 +882,8 @@ pub(super) async fn run_git_within(
         .acquire()
         .await
         .expect("git semaphore is never closed");
-    let mut child = Command::new(git)
-        .current_dir(dir)
+    let mut cmd = Command::from(chimaera_core::proc::command(git));
+    cmd.current_dir(dir)
         .args(args)
         // Belt-and-suspenders with `--no-optional-locks`, and never block on a
         // credential/terminal prompt — this is a headless read. The rest of the
@@ -882,14 +894,13 @@ pub(super) async fn run_git_within(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to spawn git at {} (is it installed?): {e}",
-                git.display()
-            )
-        })?;
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to spawn git at {} (is it installed?): {e}",
+            git.display()
+        )
+    })?;
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -1029,10 +1040,12 @@ pub(crate) async fn mark_path_dirty(state: &AppState, path: &str) {
     // (a just-deleted file) — that preserves the prior behavior for that case.
     let target = {
         let expanded = expanded.clone();
-        tokio::task::spawn_blocking(move || std::fs::canonicalize(&expanded))
-            .await
-            .ok()
-            .and_then(Result::ok)
+        tokio::task::spawn_blocking(move || {
+            chimaera_core::paths::canonicalize(Path::new(&expanded))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
     }
     .unwrap_or_else(|| std::path::PathBuf::from(&expanded));
     // Tell watching windows first, whether or not a workspace holds the path
@@ -1056,7 +1069,12 @@ pub(crate) async fn mark_path_dirty(state: &AppState, path: &str) {
             continue;
         }
         if let Ok(rel) = target.strip_prefix(&ws.root) {
-            crate::plugins::files::touched(state, &expanded, &ws.id, &rel.to_string_lossy());
+            crate::plugins::files::touched(
+                state,
+                &expanded,
+                &ws.id,
+                &chimaera_core::paths::wire_path(rel),
+            );
         }
         // Only the repository containing the path refreshes (and a
         // submodule's superproject, whose status marks it). We just
@@ -1084,12 +1102,7 @@ pub(crate) async fn mark_path_dirty(state: &AppState, path: &str) {
 }
 
 fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(rest).to_string_lossy().into_owned();
-        }
-    }
-    path.to_string()
+    chimaera_core::paths::wire_path(&chimaera_core::paths::expand_tilde(path))
 }
 
 /// Backstop poll: for each workspace a connected client is looking at, recompute
@@ -1559,7 +1572,7 @@ mod tests {
         // Workspace roots are stored canonical (the create handler
         // canonicalizes) — match that, or the macOS /var -> /private/var
         // symlink defeats mark_path_dirty's prefix check.
-        let root = std::fs::canonicalize(&root).unwrap();
+        let root = chimaera_core::paths::canonicalize(&root).unwrap();
         let state = crate::AppState::new(
             "t".into(),
             "h".into(),

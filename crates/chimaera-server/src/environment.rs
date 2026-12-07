@@ -11,6 +11,10 @@
 //! never re-run it and reconnects — which are not spawns — never see it at
 //! all).
 //!
+//! On Windows the text is PowerShell, and nothing sources the file: it is
+//! run once apart from the spawn and the environment it leaves is laid over
+//! the spawn's ([`overlay_prelude`], `powershell`).
+//!
 //! The outermost `startup` scope exists only in a cluster workspace job: the
 //! job's startup commands (the cluster default ⊕ the workspace's ⊕ this
 //! run's, composed by the app into the file `CHIMAERA_HOST_PRELUDE_FILE`
@@ -48,6 +52,14 @@ use serde_json::json;
 
 use crate::persist::{DiskGate, Encode, Hook, Look};
 use crate::AppState;
+
+// Built everywhere so its pure parts are tested on every CI host; only
+// Windows runs it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod powershell;
+/// The daemon's own environment follows the registry while it runs.
+#[cfg(windows)]
+pub(crate) mod registry;
 
 /// Per-scope text cap: generous for "commands you'd type into a fresh
 /// terminal", tiny next to the daemon's budgets. Also the cap on the
@@ -407,7 +419,11 @@ pub(crate) fn materialize_prelude(
     let text = crate::lock(&state.env_preludes)
         .data
         .effective(startup, workspace_id, launch);
-    write_prelude(&state.runtime_dir(), &format!("{session_id}.sh"), &text)
+    write_prelude(
+        &state.runtime_dir(),
+        &format!("{session_id}.{PRELUDE_EXT}"),
+        &text,
+    )
 }
 
 /// [`materialize_prelude`] for an agent probe (`agent_probe`): the startup
@@ -421,9 +437,152 @@ pub(crate) fn materialize_probe_prelude(
     workspace_id: Option<&str>,
 ) -> Option<PathBuf> {
     let text = probe_prelude_text(state, workspace_id);
-    let name = format!("probe-{}.sh", chimaera_core::generate_token());
+    let name = format!("probe-{}.{PRELUDE_EXT}", chimaera_core::generate_token());
     write_prelude(&state.runtime_dir(), &name, &text)
 }
+
+/// A prelude file's extension: POSIX shell, sourced; PowerShell on Windows,
+/// which runs a script file only by this extension.
+const PRELUDE_EXT: &str = if cfg!(windows) { "ps1" } else { "sh" };
+
+/// Lay a materialized prelude over a spawn's environment additions `env`
+/// (call it once they are all in, before `api::spawn_env_remove`). Unix:
+/// nothing to do — `api::session_env` names the file in `CHIMAERA_PRELUDE`
+/// and the session's own shell sources it. Windows: the prelude runs in
+/// PowerShell from `cwd`, the workspace root for a session (captured once
+/// and reused, `powershell`), and what
+/// it set joins `env`; the file has done its work and goes. A prelude that
+/// failed adds nothing: the spawn starts without it.
+pub(crate) async fn overlay_prelude(
+    prelude: Option<&Path>,
+    cwd: &Path,
+    env: &mut Vec<(String, String)>,
+) {
+    #[cfg(windows)]
+    {
+        let Some(path) = prelude else {
+            return;
+        };
+        // A probe's prelude (`agent_probe::ProbePrelude`) already ran, and
+        // one that did not apply is not run again under another key.
+        let captured = match powershell::applied_entry(path) {
+            Some(env) => env,
+            None => {
+                // The file has done its work once the capture has its text;
+                // it goes even when this spawn is abandoned mid-capture.
+                let _remove = RemoveOnDrop(path.to_path_buf());
+                powershell::captured(path, cwd).await
+            }
+        };
+        if let Some(captured) = captured {
+            captured.overlay(env, &std::env::var("PATH").unwrap_or_default());
+        }
+    }
+    #[cfg(unix)]
+    let _ = (prelude, cwd, env);
+}
+
+/// A prelude file removed when this is dropped, off the reactor when there
+/// is one.
+#[cfg(windows)]
+struct RemoveOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.0);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(move || remove_prelude_path(&path));
+            }
+            Err(_) => remove_prelude_path(&path),
+        }
+    }
+}
+
+/// Run a probe's prelude file (from the home folder) and keep what it set
+/// for [`applied_prelude`] until [`forget_applied`]. That it did not apply is
+/// kept too, so a later [`overlay_prelude`] of the same file (a sign-in's)
+/// does not run it again from another folder. (Unix needs none of this: the
+/// probe's login shell sources the file.)
+#[cfg(windows)]
+pub(crate) async fn apply_probe_prelude(path: &Path) {
+    let cwd = chimaera_core::paths::home_dir()
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let env = powershell::captured(path, &cwd).await;
+    powershell::register(path, env);
+}
+
+/// The folder a Windows prelude runs from for a session of `workspace_id`:
+/// the workspace's own root, for every view of the session (terminal or
+/// chat) and whether it runs in a worktree checkout or not, so one
+/// workspace is one capture; `fallback` when the workspace is gone. Unix
+/// needs no folder (each session's own shell sources the prelude where it
+/// starts) and gets `fallback` without a lookup.
+pub(crate) fn prelude_folder(state: &AppState, workspace_id: &str, fallback: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(workspace) = crate::lock(&state.workspaces).get(workspace_id) {
+        return workspace.root;
+    }
+    let _ = (state, workspace_id);
+    fallback.to_path_buf()
+}
+
+/// The daemon is stopping: end every running prelude capture now, so the
+/// stop never waits out a hung prelude's budget.
+#[cfg(windows)]
+pub(crate) fn end_captures() {
+    powershell::end_all();
+}
+
+/// What [`apply_probe_prelude`] kept for `path`.
+#[cfg(windows)]
+pub(crate) fn applied_prelude(path: &Path) -> Option<Arc<powershell::PreludeEnv>> {
+    powershell::applied(path)
+}
+
+/// Drop what [`apply_probe_prelude`] kept for `path`.
+#[cfg(windows)]
+pub(crate) fn forget_applied(path: &Path) {
+    powershell::unregister(path);
+}
+
+/// Tests: how many probe preludes under `dir` still have what they applied
+/// kept.
+#[cfg(all(test, windows))]
+pub(crate) fn applied_under(dir: &Path) -> usize {
+    powershell::applied_under(dir)
+}
+
+/// The user asked to look again: a Windows prelude runs afresh at the next
+/// spawn (it may compute values). Unix sources it at every spawn anyway.
+#[cfg(windows)]
+pub(crate) fn forget_captures() {
+    powershell::forget();
+}
+
+/// Whether a session gets a prelude capture with no prelude text: Windows,
+/// when the user has a PowerShell profile. Blocking (stats).
+fn profile_present() -> bool {
+    cfg!(windows) && powershell::profile_present()
+}
+
+/// What a probe's reused environment depends on beyond its prelude text:
+/// on Windows the PowerShell profiles and the daemon's own environment
+/// (`powershell::capture_inputs`); nothing on Unix, whose probe shell reads
+/// the rc files itself. Blocking (stats).
+pub(crate) fn capture_inputs() -> Vec<u8> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    powershell::powershell()
+        .map(|shell| powershell::capture_inputs(&shell))
+        .unwrap_or_default()
+}
+
+/// The shell prelude text is written for, as the Environment page names it.
+pub(crate) const PRELUDE_SHELL: &str = if cfg!(windows) { "powershell" } else { "posix" };
 
 /// The text [`materialize_probe_prelude`] would write: what a probe's
 /// environment depends on (`agent_probe::probe_env` keys its reuse on it).
@@ -436,7 +595,11 @@ pub(crate) fn probe_prelude_text(state: &AppState, workspace_id: Option<&str>) -
 }
 
 fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf> {
-    if text.is_empty() {
+    // Windows: a user's PowerShell profile reaches sessions through the
+    // capture that runs it before the prelude (`powershell`), as on Unix
+    // every agent gets what the rc files set, so an empty prelude is still
+    // written when there is a profile to run.
+    if text.is_empty() && !profile_present() {
         return None;
     }
     let dir = runtime.join("preludes");
@@ -445,7 +608,10 @@ fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf>
         return None;
     }
     let path = dir.join(file_name);
-    match std::fs::write(&path, text) {
+    // Windows PowerShell reads a script without a byte-order mark in the
+    // ANSI code page, which would mangle any non-ASCII path or value.
+    let bom = if cfg!(windows) { "\u{FEFF}" } else { "" };
+    match std::fs::write(&path, format!("{bom}{text}")) {
         Ok(()) => Some(path),
         Err(err) => {
             tracing::warn!(%err, path = %path.display(), "cannot write prelude; spawning without it");
@@ -454,9 +620,48 @@ fn write_prelude(runtime: &Path, file_name: &str, text: &str) -> Option<PathBuf>
     }
 }
 
+/// How long a prelude file sits untouched before the startup sweep takes
+/// it. One serves a spawn or a probe (seconds to minutes); the margin keeps
+/// it off a file another daemon sharing this runtime dir is using.
+const STALE_PRELUDE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The most entries one sweep reads in the preludes folder.
+const PRELUDE_SWEEP_MAX: usize = 10_000;
+
+/// Remove the prelude files (`*.ps1` / `*.sh`, plain files) under
+/// `runtime`'s preludes folder untouched for [`STALE_PRELUDE_AGE`]: what a
+/// crash or kill left there, where on Windows no OS scrub ever comes
+/// (`agents::sweep_runtime_files_at_start` calls it). Returns how many went.
+/// Blocking.
+pub(crate) fn sweep_stale_preludes(runtime: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(runtime.join("preludes")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.take(PRELUDE_SWEEP_MAX).flatten() {
+        let ours = Path::new(&entry.file_name())
+            .extension()
+            .is_some_and(|ext| ext == PRELUDE_EXT);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_PRELUDE_AGE);
+        if ours && meta.is_file() && stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Best-effort removal of a session's prelude file (session teardown).
 pub(crate) fn remove_prelude_file(runtime: &Path, session_id: &str) {
-    let path = runtime.join("preludes").join(format!("{session_id}.sh"));
+    let path = runtime
+        .join("preludes")
+        .join(format!("{session_id}.{PRELUDE_EXT}"));
     remove_prelude_path(&path);
 }
 
@@ -469,9 +674,15 @@ pub(crate) fn remove_prelude_path(path: &std::path::Path) {
     }
 }
 
-/// GET /api/v1/environment — the whole prelude map.
+/// GET /api/v1/environment — the whole prelude map, and `shell`: what the
+/// text is run as on this host ([`PRELUDE_SHELL`]), so the editor can say
+/// so. A PUT that sends `shell` back has it ignored, like any unknown key.
 pub(crate) async fn get_environment(State(state): State<Arc<AppState>>) -> Response {
-    Json(snapshot(&state).await).into_response()
+    let mut body = serde_json::to_value(snapshot(&state).await).unwrap_or_else(|_| json!({}));
+    if let Some(map) = body.as_object_mut() {
+        map.insert("shell".into(), json!(PRELUDE_SHELL));
+    }
+    Json(body).into_response()
 }
 
 fn error(status: StatusCode, message: String) -> Response {
@@ -660,6 +871,50 @@ pub(crate) async fn patch_environment(State(state): State<Arc<AppState>>, body: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The startup sweep takes prelude files a crash left, once stale, and
+    /// nothing else in the folder.
+    #[test]
+    fn stale_prelude_files_are_swept_and_nothing_else() {
+        let runtime = chimaera_core::test_support::temp_path(format!(
+            "chimaera-prelude-sweep-{}",
+            std::process::id()
+        ));
+        let dir = runtime.join("preludes");
+        std::fs::create_dir_all(dir.join(format!("folder.{PRELUDE_EXT}"))).unwrap();
+        let left = dir.join(format!("s-crashed.{PRELUDE_EXT}"));
+        let other = dir.join("notes.txt");
+        std::fs::write(&left, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let now = std::time::SystemTime::now();
+        assert_eq!(sweep_stale_preludes(&runtime, now), 0, "a fresh file stays");
+        let later = now + STALE_PRELUDE_AGE + std::time::Duration::from_secs(60);
+        assert_eq!(sweep_stale_preludes(&runtime, later), 1);
+        assert!(!left.exists());
+        assert!(other.exists());
+        assert!(dir.join(format!("folder.{PRELUDE_EXT}")).is_dir());
+        assert_eq!(sweep_stale_preludes(&runtime.join("absent"), later), 0);
+    }
+
+    /// A probe's prelude file whose capture failed (a sign-in's
+    /// `ProbePrelude`) is not run again by the overlay under another folder:
+    /// the failure is what it gets. Had it run, `env` would carry `AGAIN`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_failed_probe_prelude_is_not_run_again_by_the_overlay() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-prelude-failed-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe-failed.ps1");
+        std::fs::write(&path, "\u{FEFF}$env:AGAIN = '1'\n").unwrap();
+        powershell::register(&path, None);
+        let mut env = Vec::new();
+        overlay_prelude(Some(&path), &dir, &mut env).await;
+        powershell::unregister(&path);
+        assert!(env.is_empty(), "the overlay ran the failed prelude again");
+    }
 
     #[test]
     fn effective_concatenates_in_scope_order_and_skips_empties() {

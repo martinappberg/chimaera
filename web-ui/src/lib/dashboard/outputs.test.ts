@@ -109,6 +109,9 @@ describe("absolute outputs (a chat in a worktree outside the root)", () => {
     expect(evidencePath("/w", "figures/a.png")).toBe("/w/figures/a.png");
     expect(evidencePath("/w", abs)).toBe(abs);
     expect(evidencePath(null, "figures/a.png")).toBe("figures/a.png");
+    // A Windows daemon's paths: a drive path is absolute as it is.
+    expect(evidencePath("C:/w", "figures/a.png")).toBe("C:/w/figures/a.png");
+    expect(evidencePath("C:/w", "D:/out/a.png")).toBe("D:/out/a.png");
   });
 });
 

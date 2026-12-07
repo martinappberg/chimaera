@@ -6,10 +6,7 @@ use super::support::*;
 use crate::AppState;
 
 fn canon(path: &std::path::Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned()
+    wire(&canonical(path))
 }
 
 fn png(w: u32, h: u32) -> Vec<u8> {
@@ -227,6 +224,45 @@ async fn resolve_targets_is_strict_and_tries_bases_in_order() {
     std::fs::remove_dir_all(&spawn).ok();
 }
 
+/// A document or agent reply naming another machine's share gets `missing`
+/// under every spelling, at once: on Windows a lookup would sign in to that
+/// server. (192.0.2.1 is TEST-NET-1: even a regression reaches no one.)
+#[cfg(windows)]
+#[tokio::test]
+async fn resolve_targets_never_dials_a_share_it_does_not_stand_on() {
+    let state = test_state();
+    let docs = test_dir("embed-unc");
+    let targets = [
+        r"\\192.0.2.1\s\a.png",
+        "%5C%5C192.0.2.1%5Cs%5Ca.png",
+        "file:////192.0.2.1/s/a.png",
+        "/%2F192.0.2.1/s/a.png",
+        r"\\192.0.2.1@80\s\a.png",
+        "%5C%5C192.0.2.1@SSL%5CDavWWWRoot%5Ca.png",
+        r"\\?\UNC\192.0.2.1\s\a.png",
+        r"\??\UNC\192.0.2.1\s\a.png",
+    ];
+    let started = std::time::Instant::now();
+    let results = resolve(
+        &state,
+        serde_json::json!({"base": docs.to_string_lossy(), "targets": targets}),
+    )
+    .await;
+    for target in targets {
+        assert_eq!(
+            results[target],
+            serde_json::json!({"missing": true}),
+            "{target}"
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "answered without a connection attempt: {:?}",
+        started.elapsed()
+    );
+    std::fs::remove_dir_all(&docs).ok();
+}
+
 #[tokio::test]
 async fn raw_is_cacheable_and_revalidates_to_304() {
     let state = test_state();
@@ -280,6 +316,7 @@ async fn raw_is_cacheable_and_revalidates_to_304() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn raw_asset_serves_a_reports_folder_and_nothing_outside_it() {
     use std::os::unix::fs::symlink;
@@ -486,6 +523,7 @@ async fn raw_sandboxes_markup_and_every_report_asset() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[cfg(unix)]
 /// A frame addresses its page by the canonical name the ticket mint answers:
 /// an HTML report opened through a symlink, or under a hidden name, loads
 /// itself and its assets; hidden names stay refused for every OTHER file.
@@ -696,7 +734,12 @@ async fn a_preview_page_can_carry_the_pane_bridge() {
 async fn escaped_filesystem_paths_resolve_to_the_file_they_name() {
     let state = test_state();
     let root = test_dir("embed-raw-paths");
-    for dir in ["run#2", "50%", "50%25", "why?", "sp ace "] {
+    // Windows forbids `?` in a name and drops a trailing space.
+    #[cfg(unix)]
+    let dirs = ["run#2", "50%", "50%25", "why?", "sp ace "];
+    #[cfg(windows)]
+    let dirs = ["run#2", "50%", "50%25", "sp ace"];
+    for dir in dirs {
         std::fs::create_dir_all(root.join(dir)).unwrap();
         std::fs::write(root.join(dir).join("plot.png"), png(2, 2)).unwrap();
     }
@@ -714,14 +757,16 @@ async fn escaped_filesystem_paths_resolve_to_the_file_they_name() {
         }
         out
     };
-    let paths: Vec<String> = ["run#2", "50%", "50%25", "why?", "sp ace "]
+    let paths: Vec<String> = dirs
         .iter()
         .map(|dir| format!("{base}/{dir}/plot.png"))
         .collect();
     let targets: Vec<String> = paths.iter().map(|p| escape(p)).collect();
+    // The filesystem root: `/`, or the drive's (`C:/`).
+    let fs_root = if cfg!(windows) { &base[..3] } else { "/" };
     let results = resolve(
         &state,
-        serde_json::json!({"base": "/", "targets": targets.clone()}),
+        serde_json::json!({"base": fs_root, "targets": targets.clone()}),
     )
     .await;
     for (path, target) in paths.iter().zip(&targets) {
@@ -733,7 +778,7 @@ async fn escaped_filesystem_paths_resolve_to_the_file_they_name() {
     // fragment, `50%25` decodes to `50%`, `why?` starts a query.
     let raw = resolve(
         &state,
-        serde_json::json!({"base": "/", "targets": [
+        serde_json::json!({"base": fs_root, "targets": [
             format!("{base}/run#2/plot.png"),
             format!("{base}/50%25/plot.png"),
         ]}),
@@ -749,6 +794,7 @@ async fn escaped_filesystem_paths_resolve_to_the_file_they_name() {
 
 /// A FIFO swapped in at a ticketed path since the mint must answer 404 at
 /// once, never park a blocking thread in `open` waiting for a writer.
+#[cfg(unix)] // FIFOs and `mkfifo` exist only on Unix.
 #[tokio::test]
 async fn raw_never_blocks_on_a_fifo_at_the_ticketed_path() {
     let state = test_state();

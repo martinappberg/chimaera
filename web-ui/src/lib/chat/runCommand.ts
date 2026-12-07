@@ -17,14 +17,38 @@
  */
 
 import { copyPayload } from "../shared/copyDecor";
+import { rootOf } from "../shared/paths";
 
 /** The context key under which a chat hands its Markdown the run action. */
 export const runCommandKey = Symbol("chimaera.runCommand");
 
 export type RunCommand = (command: string) => void;
 
+/** The family of shell a chat's Run types into: a POSIX shell, or on a
+ *  Windows host its default terminal, PowerShell (cmd.exe without one). */
+export type RunShell = "posix" | "windows";
+
+/** What a chat hands its Markdown under `runCommandKey`: the action, and
+ *  which shell family it types into (read when a block settles). */
+export interface RunTarget {
+  run: RunCommand;
+  shell: () => RunShell;
+}
+
+/** The shell family a Run types into for a session in `cwd`: a drive or
+ *  UNC root is a Windows host (`shared/paths.ts`). */
+export function runShellAt(cwd: string): RunShell {
+  const root = rootOf(cwd);
+  return root === "/" || root === "" ? "posix" : "windows";
+}
+
 /** Fence names a shell reads: the block is commands, not a script to save. */
 const SHELL_FENCES = new Set(["bash", "sh", "shell", "zsh", "ksh", "fish", "sbatch", "slurm"]);
+
+/** Fences a Windows terminal reads, offered only where Run types into one:
+ *  a POSIX shell would choke on them. POSIX fences stay runnable there,
+ *  since agents on Windows write simple commands as `bash` blocks. */
+const WINDOWS_FENCES = new Set(["powershell", "pwsh", "ps1", "ps", "posh", "cmd", "bat", "batch"]);
 
 /** Fence names for a terminal transcript: only the `$ ` lines are commands,
  *  so a block of these with no prompt is output and runs nothing. */
@@ -37,9 +61,22 @@ export function fenceLanguage(pre: Element): string {
   return "";
 }
 
-export function isShellFence(lang: string): boolean {
+export function isShellFence(lang: string, shell: RunShell = "posix"): boolean {
   const l = lang.toLowerCase();
-  return SHELL_FENCES.has(l) || TRANSCRIPT_FENCES.has(l);
+  return SHELL_FENCES.has(l) || TRANSCRIPT_FENCES.has(l) || (shell === "windows" && WINDOWS_FENCES.has(l));
+}
+
+/**
+ * What empties a reused prompt's line before a run, so the command never
+ * runs glued to something half-typed. POSIX shells take Ctrl-U (bash, zsh
+ * and fish, emacs and vi insert modes alike). PSReadLine's default Windows
+ * edit mode binds no Ctrl-U (it inserts it, and `abc` + a run ran as
+ * `abcecho …`), so a Windows shell gets End then Ctrl+Home: to the end of
+ * the line, then delete back to its start (PSReadLine's BackwardDeleteLine;
+ * cmd.exe reads Ctrl+Home the same way).
+ */
+export function lineClear(shell: RunShell): string {
+  return shell === "windows" ? "\x1b[F\x1b[1;5H" : "\x15";
 }
 
 const PROMPT = /^\s*\$ /;
@@ -112,12 +149,12 @@ export function isRunButton(el: Element): boolean {
 /** Add a Run button to every shell fence under `root` that lacks one and
  *  has something to run. APPEND-only inside the pre, like the copy button
  *  (`copyDecor.ts`). */
-export function decorateRunTargets(root: HTMLElement): void {
+export function decorateRunTargets(root: HTMLElement, shell: RunShell = "posix"): void {
   for (const pre of root.querySelectorAll("pre")) {
     if (pre.closest(".embed-card") !== null) continue;
     if ([...pre.querySelectorAll(":scope > button.md-run")].some(isRunButton)) continue;
     const lang = fenceLanguage(pre);
-    if (!isShellFence(lang)) continue;
+    if (!isShellFence(lang, shell)) continue;
     if (commandText(pre.querySelector(":scope > code")?.textContent ?? "", lang) === "") continue;
     const btn = document.createElement("button");
     btn.type = "button";

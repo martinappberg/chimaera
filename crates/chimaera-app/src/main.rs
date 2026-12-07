@@ -5,6 +5,13 @@
 //! host management — without forking the UI.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 mod appearance;
 mod askpass;
@@ -18,35 +25,53 @@ mod telemetry;
 mod tray;
 mod update;
 mod windows;
-mod wsl;
+mod wsl_beta;
 
 fn main() {
-    // Triple role. `--askpass <prompt>` is the tiny SSH_ASKPASS helper ssh
-    // runs to prompt for a password / 2FA: it relays to the running app over
-    // a socket and prints the answer, no Tauri init. Checked first — it must
-    // stay lightweight and never spawn a daemon or a window.
-    if std::env::args().any(|a| a == "--askpass") {
+    // `chimaera-app agent-hook …`: this executable is the daemon (`--daemon`
+    // below), so it is also the status line and SessionStart hook command
+    // the daemon writes into a session's settings
+    // (`chimaera_server::run_agent_hook`). Checked first and by the first
+    // argument only: it runs on every status line repaint, before anything
+    // else starts, and none of the other roles' arguments look like it.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == chimaera_server::AGENT_HOOK_SUBCOMMAND)
+    {
+        std::process::exit(chimaera_server::run_agent_hook(std::env::args_os().skip(2)));
+    }
+
+    // `chimaera-app --relay-terminal <port> <ticket>`: a login-node
+    // terminal's program, run by the local daemon in the terminal's pty (on
+    // Windows through `cmd.exe /c`, whose console it attaches to). It
+    // carries the console to the running app, which holds the host's relay
+    // connection (`chimaera_remote::terminal_bridge`). By the first argument
+    // only, and before the others: it starts no runtime, daemon or window.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == chimaera_remote::terminal_bridge::SUBCOMMAND)
+    {
+        std::process::exit(chimaera_remote::terminal_bridge::run(
+            std::env::args_os().skip(2),
+        ));
+    }
+
+    // The other three roles. `--askpass <prompt>` (on Windows: ssh running
+    // this exe with the prompt alone) is the tiny SSH_ASKPASS helper ssh runs
+    // to prompt for a password / 2FA: it relays to the running app over a
+    // socket and prints the answer, no Tauri init. Checked before the daemon
+    // and the windowed app: it must stay lightweight and never spawn a daemon
+    // or a window.
+    if askpass::is_helper_invocation() {
         askpass::run_helper();
         return;
     }
 
     // `chimaera-app --daemon` IS the local daemon (headless, no Tauri init),
-    // so the .app is self-contained — the shell spawns its own executable
-    // detached and the daemon outlives every window. On Windows the daemon
-    // is the Linux musl binary inside WSL2, never this exe — the flag must
-    // fail loudly, not silently fall through to a GUI launch.
+    // so the app is self-contained — the shell spawns its own executable
+    // detached and the daemon outlives every window.
     if std::env::args().any(|a| a == "--daemon") {
-        #[cfg(unix)]
         daemon::run_headless();
-        #[cfg(windows)]
-        {
-            eprintln!(
-                "chimaera --daemon does not exist on Windows: the daemon runs inside \
-                 WSL2 (wsl -d <distro> -- ~/.chimaera/bin/chimaera serve)"
-            );
-            std::process::exit(2);
-        }
-        #[cfg(unix)]
         return;
     }
 

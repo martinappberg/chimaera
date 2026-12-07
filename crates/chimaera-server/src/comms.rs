@@ -2343,6 +2343,7 @@ fn ask_user(state: &Arc<AppState>, ws: &str, req: WakeRequest) {
 /// Take `ws`'s first waiting request out and ask about it again, as a send
 /// decided under an older policy lands its request after the sweep (tests
 /// drive that race).
+#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(test)]
 pub(crate) fn reask_for_tests(state: &Arc<AppState>, ws: &str) {
     let req = crate::lock(&state.comms.inner)
@@ -2355,6 +2356,7 @@ pub(crate) fn reask_for_tests(state: &Arc<AppState>, ws: &str) {
 }
 
 /// How many wakes conversation `root` in `ws` has counted.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(test)]
 pub(crate) fn thread_wakes_for_tests(state: &AppState, ws: &str, root: u64) -> usize {
     crate::lock(&state.comms.inner).thread_wakes(&(ws.to_string(), root))

@@ -63,6 +63,12 @@ const ALERT_TYPES: [&str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"
 /// Absolute local-path prefixes that never belong in a shared document.
 const LOCAL_PREFIXES: [&str; 4] = ["/home/", "/Users/", "/scratch/", "/tmp/"];
 
+/// A drive path behind a leading slash (`/C:/x`, the path of a `file:///C:/x`
+/// link), as machine-local as `/home/`.
+fn is_slashed_drive_path(s: &str) -> bool {
+    s.strip_prefix('/').is_some_and(is_windows_absolute)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Severity {
@@ -114,11 +120,14 @@ pub(crate) struct CheckQuery {
 /// GET /api/v1/fs/check_document?path=&root= — `{issues, truncated}`.
 pub(crate) async fn check_document(Query(query): Query<CheckQuery>) -> Response {
     let result = run_blocking(move || {
-        let path = expand_tilde(&query.path);
+        let path = chimaera_core::paths::expand_tilde(&query.path);
         if !path.is_absolute() {
             anyhow::bail!("path {:?} is not absolute", query.path);
         }
-        let root = query.root.as_deref().map(expand_tilde);
+        let root = query
+            .root
+            .as_deref()
+            .map(chimaera_core::paths::expand_tilde);
         check_path(&path, root.as_deref())
     })
     .await;
@@ -169,21 +178,6 @@ where
     .map_err(|join| anyhow::anyhow!("document check failed: {join}"))?
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    let home = || std::env::var_os("HOME").filter(|h| !h.is_empty());
-    if raw == "~" {
-        if let Some(home) = home() {
-            return PathBuf::from(home);
-        }
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = home() {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
-}
-
 /// An agent's `path`: absolute (or `~`) as given; otherwise the first of
 /// `cwd/path`, `root/path` that exists.
 pub(crate) fn resolve_for_agent(
@@ -195,7 +189,7 @@ pub(crate) fn resolve_for_agent(
     if raw.is_empty() {
         anyhow::bail!("missing required argument: path");
     }
-    let given = expand_tilde(raw);
+    let given = chimaera_core::paths::expand_tilde(raw);
     if given.is_absolute() {
         return Ok(given);
     }
@@ -223,7 +217,8 @@ pub(crate) fn resolve_for_agent(
 
 /// Check the markdown file at `path`.
 pub(crate) fn check_path(path: &Path, root: Option<&Path>) -> anyhow::Result<Report> {
-    let doc = std::fs::canonicalize(path).with_context(|| path.display().to_string())?;
+    let doc =
+        chimaera_core::paths::canonicalize(path).with_context(|| path.display().to_string())?;
     let meta =
         std::fs::metadata(&doc).with_context(|| format!("{}: failed to stat", doc.display()))?;
     if !meta.is_file() {
@@ -247,7 +242,8 @@ pub(crate) fn check_path(path: &Path, root: Option<&Path>) -> anyhow::Result<Rep
             )
         })?;
     let text = String::from_utf8_lossy(&bytes);
-    let root = root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+    let root =
+        root.map(|r| chimaera_core::paths::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
     Ok(check_text(&text, &doc, root.as_deref()))
 }
 
@@ -331,6 +327,8 @@ enum Stat {
     Found(Meta),
     Missing,
     Unchecked,
+    /// On another machine's share, not looked at (`Checker::may_touch`).
+    Elsewhere,
 }
 
 /// What a target read yields: its line count, and for a markdown target the
@@ -384,6 +382,9 @@ struct Checker<'a> {
     listings: HashMap<PathBuf, Option<Listing>>,
     unchecked: usize,
     first_unchecked_line: usize,
+    /// Targets on another machine's share, never looked at.
+    elsewhere: usize,
+    first_elsewhere_line: usize,
     checked_targets: usize,
     deadline: Instant,
     /// (line, from byte, to byte) of code spans that wrap across lines.
@@ -411,6 +412,8 @@ pub(crate) fn check_text(text: &str, doc: &Path, root: Option<&Path>) -> Report 
         listings: HashMap::new(),
         unchecked: 0,
         first_unchecked_line: 0,
+        elsewhere: 0,
+        first_elsewhere_line: 0,
         checked_targets: 0,
         deadline: Instant::now() + CHECK_BUDGET,
         own_lines: text.lines().count(),
@@ -563,6 +566,21 @@ pub(crate) fn check_text(text: &str, doc: &Path, root: Option<&Path>) -> Report 
             "Split a very large document, or check the remaining links by hand.".to_string(),
         );
     }
+    if checker.elsewhere > 0 {
+        let n = checker.elsewhere;
+        checker.push(
+            checker.first_elsewhere_line,
+            Severity::Info,
+            "unchecked",
+            format!(
+                "{n} link or embed target{} on another computer's network share{} not \
+                 checked: looking would sign in to that computer.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { " was" } else { "s were" },
+            ),
+            "Check it by hand, or link a copy inside this workspace.".to_string(),
+        );
+    }
     checker.finish()
 }
 
@@ -610,9 +628,23 @@ impl Checker<'_> {
         self.unchecked += 1;
     }
 
+    /// Whether a target may be looked at: on Windows a share only on a server
+    /// the document's folder or the workspace stands on
+    /// ([`crate::fs::ladder_may_touch`]). The document names its targets, and
+    /// a look at another machine's share signs in to it, as soon as the
+    /// document is opened.
+    fn may_touch(&self, path: &Path) -> bool {
+        let mut near = vec![self.doc_dir.clone()];
+        near.extend(self.root.map(Path::to_path_buf));
+        crate::fs::ladder_may_touch(path, &near)
+    }
+
     fn stat(&mut self, path: &Path) -> Stat {
         if let Some(meta) = self.stats.get(path) {
             return meta.map_or(Stat::Missing, Stat::Found);
+        }
+        if !self.may_touch(path) {
+            return Stat::Elsewhere;
         }
         if self.stats.len() >= MAX_TARGET_STATS || Instant::now() >= self.deadline {
             return Stat::Unchecked;
@@ -980,7 +1012,10 @@ impl Checker<'_> {
             return;
         }
         if windows {
-            self.absolute_path(t, url, None);
+            // On a Windows host a drive path is a local one, so the fix can
+            // name it relative to this document; elsewhere it is not ours.
+            let local = cfg!(windows).then(|| PathBuf::from(percent_decode(url)));
+            self.absolute_path(t, url, local.as_deref());
             return;
         }
         let (before_fragment, fragment) = match url.split_once('#') {
@@ -993,9 +1028,14 @@ impl Checker<'_> {
             return;
         }
         let (resolved, spelling) = if decoded == "~" || decoded.starts_with("~/") {
-            (expand_tilde(&decoded), Spelling::Absolute)
+            (
+                chimaera_core::paths::expand_tilde(&decoded),
+                Spelling::Absolute,
+            )
         } else if decoded.starts_with('/') {
-            if LOCAL_PREFIXES.iter().any(|p| decoded.starts_with(p)) {
+            if LOCAL_PREFIXES.iter().any(|p| decoded.starts_with(p))
+                || is_slashed_drive_path(&decoded)
+            {
                 (PathBuf::from(&decoded), Spelling::Absolute)
             } else {
                 match self.root {
@@ -1031,6 +1071,12 @@ impl Checker<'_> {
         };
         match stat {
             Stat::Unchecked => self.note_unchecked(t.line),
+            Stat::Elsewhere => {
+                if self.elsewhere == 0 {
+                    self.first_elsewhere_line = t.line;
+                }
+                self.elsewhere += 1;
+            }
             Stat::Missing => {
                 self.checked_targets += 1;
                 self.broken(t, url, &decoded, &resolved, spelling, base.as_deref());
@@ -1243,7 +1289,10 @@ impl Checker<'_> {
     /// `None` when unavailable — the caller then has nothing to prove with.
     fn listing(&mut self, dir: &Path) -> Option<&Listing> {
         if !self.listings.contains_key(dir) {
-            if self.listings.len() >= MAX_DIR_LISTINGS || Instant::now() >= self.deadline {
+            if self.listings.len() >= MAX_DIR_LISTINGS
+                || Instant::now() >= self.deadline
+                || !self.may_touch(dir)
+            {
                 return None;
             }
             let listing = std::fs::read_dir(dir).ok().map(|entries| {
@@ -1559,7 +1608,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn encode_spaces(path: &Path) -> String {
-    path.to_string_lossy().replace(' ', "%20")
+    chimaera_core::paths::wire_path(path).replace(' ', "%20")
 }
 
 /// Resolve `.` and `..` lexically (no disk access; symlinks are the stat's

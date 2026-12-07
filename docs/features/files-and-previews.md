@@ -118,7 +118,8 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
 - **Symlinks.** A symlinked file/dir renders with an italic name and a small alias-arrow badge,
   its `→ target` on hover; navigation still resolves the target (a symlinked dir opens it). A
   **broken (dangling) symlink** is now visible — err-tinted, refuses to open — so it can be
-  renamed or deleted (both act on the link itself, never its target).
+  renamed or deleted (both act on the link itself, never its target; on Windows a junction or
+  directory symlink is removed as the empty directory it is to Windows, `fs.rs` `is_directory_link`).
 - **Where it lives.** UI: `shared/contextMenu.svelte.ts` + `ContextMenuHost.svelte` (the one
   right-click menu), `shared/ConfirmDialog.svelte`, `shared/fsNames.ts` (name validation +
   stem preselect), `workspace/fsEvents.ts` (the mutation bus), `workspace/fileClipboard.svelte.ts`
@@ -132,7 +133,14 @@ viewer (`DiffView.svelte`) is shared with git — see [git.md](git.md).
   (recursive; symlinks recreated as links, never followed; `unique` picks a free "name copy"
   sibling; refuses copying a dir into its own subtree; 250k-entry ceiling), `POST /api/v1/fs/move
   {from, to}` (rename, falling back to a guarded copy+delete across filesystems; refuses `$HOME`
-  and dir-into-itself), `POST /api/v1/fs/delete {path}` (recursive; refuses `/` and `$HOME`),
+  and dir-into-itself). Where the OS refuses to make a symbolic link (Windows without Developer
+  Mode or an administrator; a junction needs neither and is always recreated), a copy puts the
+  link's target in its place (a file always, a folder only when it lies inside the copied tree
+  and doesn't hold the link) and leaves any other link out; the answer then carries `links`
+  (`copied_targets`/`skipped` counts, up to 20 names each) and the paste's chip says what
+  happened, so a copy never silently lacks entries. A move across drives that would leave a link
+  out moves nothing (`fs.rs` `copy_recursive`, `workspace/fileTransfer.ts` `linkNotice`).
+  `POST /api/v1/fs/delete {path}` (recursive; refuses `/` and `$HOME`),
   all bearer-authed. `fs/list` entries now carry `symlink`/`target`/`broken` (additive, absent
   on older daemons). Downloads ride the ticket pattern: `POST /api/v1/fs/ticket` accepts
   directories too, and the unauthenticated `GET /download/{ticket}` streams a file (with
@@ -510,7 +518,11 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
       **one** `fs/resolve_targets` round trip (`doc/embeds.ts` `DocEmbeds`, shared by the two
       views; asked again when the set changes or the file changes on disk — not for this
       window's own saves; a `![[name]]` that misses beside the document costs one by-name
-      lookup more). What the daemon leaves unanswered (unreachable, out of time) is asked
+      lookup more). On Windows a network share is looked at only on a server the document's
+      folder, a base or the workspace stands on; any other (`![x](file:////srv/s/a.png)`,
+      `\\srv\s\a.png`, `\\srv@80\…`, escaped or not) is `missing` without a connection, since a
+      look signs in to that server ([native app](native-app.md#windows-the-native-daemon-beta)).
+      What the daemon leaves unanswered (unreachable, out of time) is asked
       again with a bounded backoff, and at once when the daemon link returns — never while
       the page is hidden. A drawn-again block reuses its answer, so nothing flashes; an answer
       past its ticket's life is asked again before anything draws or opens from it; cards are
@@ -736,9 +748,9 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   tags) but never *read* them with `fetch`/XHR, so a report cannot read out the files around it —
   a report that fetches its data as JSON still needs it inline. The split live preview (`srcdoc`)
   has no URL, so its relative assets still do not load.
-  **Zoom like a browser:** in the macOS app ⌘+/⌘−/⌘0 zoom the page and a trackpad pinch
-  magnifies it (per pane, kept across a move).
-  **In the macOS app, Preview is a web view of its own** (`shared/paneView.ts` over
+  **Zoom like a browser:** in the macOS and Windows apps ⌘+/⌘−/⌘0 (Ctrl there) zoom the page
+  and a trackpad pinch magnifies it (per pane, kept across a move).
+  **In the macOS and Windows apps, Preview is a web view of its own** (`shared/paneView.ts` over
   `chimaera-app` `shell/native_view.rs`), laid over the pane: its own web process, so a heavy page
   can only slow itself down. An iframe shares the window's process and main thread with chat,
   terminals and every pane — a 40 MB, 3.4 M-element report cost that process 1–1.7 GB, tipped it
@@ -749,14 +761,15 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   wash overlaps it, and closes with its
   tab or the window's page. Dragging the tab to another pane keeps the page — the same view is
   re-placed, not reloaded (`paneView`'s `keep`, see [browser-pane](browser-pane.md)) — unless the
-  file changed on disk meanwhile, which loads the new version. In a browser tab, on Linux/Windows, or against an app build without
+  file changed on disk meanwhile, which loads the new version. In a browser tab, in the Linux app, or against an app build without
   pane views it stays the iframe.
   **Marking** (context bridge, like PDFs): a text selection in the page publishes the file, the
   quote and the nearest heading (`§ Heading`) with the usual `@ reference in agent` pill by the
   selection and the reference chord; the area tool (app only) freezes the view to a snapshot,
   and a dragged box sends its PNG crop, the text under it and `#xywh=` in document CSS px. Both
-  ride the pane bridge (`chimaera_core::PANE_BRIDGE_JS`): in the app it runs in a WebKit content
-  world of its own that the page's scripts can't see; on the framed path the daemon appends it to
+  ride the pane bridge (`chimaera_core::PANE_BRIDGE_JS`): in the app it runs in a script world
+  of its own that the page's scripts can't see (a WebKit content world on macOS, a DevTools
+  isolated world on Windows); on the framed path the daemon appends it to
   the page asked for with `?bridge=1` and it posts to the parent, which accepts only that frame.
   It acts only on trusted input: a selection right after real input, a chord the page didn't
   handle itself, and (in the app) only a link the user clicked opens the real browser — a
@@ -1359,7 +1372,7 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   failed loads say why, with **try again** — never a blank box. A file rewritten several times in
   a row is resolved again once the writes settle (600 ms quiet, at least every 3 s), so a burst
   gives the body one new version to load, not one per write.
-- **HTML cards in the app.** In the macOS app an HTML card is a web view of its own laid over the
+- **HTML cards in the app.** In the macOS and Windows apps an HTML card is a web view of its own laid over the
   card, like an HTML preview (`shared/embed/HtmlBody.svelte` on `shared/paneView.ts`'s embedded
   mode): an iframe shares the window's web process, and a 52 MB, 3.6 M-element report in one card
   took that process to 8–9 GB and 20–75 % CPU at rest, freezing the window with the chat in it
@@ -1659,6 +1672,11 @@ These are existing preview endpoints; no new daemon routes or persisted layout f
   [rules/daemon.md](../../.claude/rules/daemon.md)).
 - Capability tickets expire after 10 minutes and the in-memory store is capped at 4096; expiry-first
   eviction keeps unauthenticated preview URLs bounded even under repeated minting.
+- On Windows every path the daemon sends is in one wire form (`C:/Users/me/x`, via
+  `chimaera_core::paths::wire_path`); directory-confined writes (downloads, plugin output) run on
+  cap-std there, so a junction or symlink can't lead out of a root. Listings leave out what Explorer
+  hides (the hidden attribute: AppData, a home folder's legacy junctions, `desktop.ini`) the way they
+  leave out dot names, until hidden entries are shown (`fs.rs` `is_hidden`).
 
 ---
 
@@ -1850,8 +1868,8 @@ _Captured 2026-11-04 (the maintainer, in the session that built it)._
 - **How settled it is:** "Can change" — the whole implementation is provisional (pane views,
   the bridge, the pill, the area tool, the wording). Only the why above is settled.
 - **Do not change (or: open to change):** nothing is frozen; the area is open to improvement.
-- **Left open:** native pane views on Linux/Windows (they keep the iframe for now), and the agent
-  browser's pane engine (#273) building on pane views.
+- **Left open:** native pane views on Linux (it keeps the iframe for now). The agent browser's
+  app engine (#273) builds on pane views in the macOS and Windows apps.
 
 ### Zooming an HTML page — why it exists
 _Intent pending — drafted from the maintainer's request, 2026-11-05; questionnaire not yet run._

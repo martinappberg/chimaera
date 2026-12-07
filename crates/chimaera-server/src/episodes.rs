@@ -740,24 +740,96 @@ pub(crate) fn command_is_notable(meta: &chimaera_pty::CommandMeta) -> bool {
     }
 }
 
+/// Windows shells and launchers: interactive when started bare or with
+/// flags alone (`pwsh -NoLogo`), never with a command (`cmd /c build.bat`).
+const WINDOWS_SHELLS: [&str; 5] = ["pwsh", "powershell", "cmd", "wsl", "py"];
+/// The flags that hand a Windows shell a command to run.
+const WINDOWS_RUN_FLAGS: [&str; 9] = [
+    "-c",
+    "-command",
+    "-f",
+    "-file",
+    "-encodedcommand",
+    "/c",
+    "-e",
+    "--exec",
+    "--",
+];
+
+/// Flags of theirs that take a value and still start a session
+/// (`wsl -d Ubuntu --cd ~`, `pwsh -WorkingDirectory C:\repo`).
+const WINDOWS_VALUE_FLAGS: [&str; 7] = [
+    "-d",
+    "--distribution",
+    "--cd",
+    "-u",
+    "--user",
+    "-workingdirectory",
+    "-executionpolicy",
+];
+
 fn is_interactive(text: &str) -> bool {
-    let mut words = text
+    let text = text.trim_start();
+    // PowerShell's call operator: `& "C:\Program Files\x\python.exe"`.
+    let text = text.strip_prefix("& ").map_or(text, str::trim_start);
+    // A quoted program path keeps its spaces.
+    let (first, tail) = match text.strip_prefix(['"', '\'']) {
+        Some(quoted) => match quoted.find(['"', '\'']) {
+            Some(end) => (Some(&quoted[..end]), &quoted[end + 1..]),
+            None => (Some(quoted), ""),
+        },
+        None => (None, text),
+    };
+    let mut words = tail
         .split_whitespace()
         // Leading VAR=value assignments.
-        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
-    let Some(first) = words.next() else {
+        .skip_while(|w| first.is_none() && w.contains('=') && !w.starts_with('-'));
+    let Some(first) = first.or_else(|| words.next()) else {
         return true;
     };
-    let base = first.rsplit('/').next().unwrap_or(first);
     let rest: Vec<&str> = words.collect();
-    if INTERACTIVE.contains(&base) {
+    let (base, windows) = program_name(first);
+    let named = |list: &[&str]| {
+        list.iter()
+            .any(|p| *p == base || (windows && p.eq_ignore_ascii_case(base)))
+    };
+    if named(&INTERACTIVE) {
         return true;
     }
-    if REPLS.contains(&base) && rest.is_empty() {
+    if named(&REPLS) && rest.is_empty() {
+        return true;
+    }
+    if WINDOWS_SHELLS.iter().any(|p| p.eq_ignore_ascii_case(base)) {
+        let flag_in = |list: &[&str], w: &str| list.iter().any(|f| w.eq_ignore_ascii_case(f));
+        let mut words = rest.iter();
+        while let Some(w) = words.next() {
+            if !(w.starts_with('-') || w.starts_with('/')) || flag_in(&WINDOWS_RUN_FLAGS, w) {
+                return false;
+            }
+            if flag_in(&WINDOWS_VALUE_FLAGS, w) {
+                words.next();
+            }
+        }
         return true;
     }
     // An interactive allocation (`srun --pty bash`, `salloc`) is a session.
     base == "salloc" || (base == "srun" && rest.contains(&"--pty"))
+}
+
+/// A command word's program name: the last path segment (`/` or a Windows
+/// `\`) without a Windows executable extension, and whether it reads as a
+/// Windows name (a `\` path or an extension), which matches case-blind as
+/// Windows does (`Python.exe`); a POSIX name stays exact (`R` is not `r`).
+fn program_name(word: &str) -> (&str, bool) {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = [".exe", ".cmd", ".bat", ".com"].iter().find_map(|ext| {
+        let cut = base.len().checked_sub(ext.len())?;
+        (base.is_char_boundary(cut) && base[cut..].eq_ignore_ascii_case(ext)).then(|| &base[..cut])
+    });
+    match stem {
+        Some(stem) => (stem, true),
+        None => (base, word.contains('\\')),
+    }
 }
 
 /// `scheme://user:pass@host` → `scheme://user:•••@host`; a bare
@@ -951,7 +1023,7 @@ pub(crate) fn spawn_jobs_task(state: Arc<AppState>) {
     {
         return;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = chimaera_core::paths::home_dir();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(JOBS_TICK).await;
@@ -1452,9 +1524,10 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
     if rel.as_os_str().is_empty() || in_machine_folder(rel) {
         return None;
     }
+    // In wire form, as the UI reads every path (`C:/x`, `a/b` on Windows).
     Some(match path.strip_prefix(root) {
-        Ok(under_root) => under_root.to_string_lossy().into_owned(),
-        Err(_) => path.to_string_lossy().into_owned(),
+        Ok(under_root) => chimaera_core::paths::wire_path(under_root),
+        Err(_) => chimaera_core::paths::wire_path(path),
     })
 }
 
@@ -1468,7 +1541,7 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
 pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<String, String> {
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let Some(abs) = candidate_path(written.trim(), &real_cwd) else {
+    let Some(abs) = candidate_path(written.trim(), &real_cwd, &real_root) else {
         return Err(format!(
             "{written}: give the path relative to your working directory, or absolute"
         ));
@@ -1546,16 +1619,18 @@ fn cwd_base<'a>(root: &Path, cwd: &'a Path, home: Option<&Path>) -> Option<&'a P
     Some(cwd)
 }
 
-/// The user's home directory, as the environment names it.
+/// The user's home directory (`$HOME` on Unix, the profile folder on Windows).
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+    chimaera_core::paths::home_dir()
 }
 
 /// Where a candidate points, lexically: absolute as written, else under
-/// `cwd`; `None` for `~` paths and `..` past the top.
-fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
+/// `cwd`; `None` for `~` paths, `..` past the top, and (on Windows) a share
+/// on a server neither `cwd` nor the workspace `root` stands on, or a device
+/// path: an agent wrote the name, and a stat of another machine's share
+/// signs in to it ([`crate::fs::ladder_may_touch`]). Nothing outside the
+/// root and the session's folder is an output anyway.
+fn candidate_path(written: &str, cwd: &Path, root: &Path) -> Option<PathBuf> {
     if written.starts_with('~') {
         return None;
     }
@@ -1564,6 +1639,9 @@ fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(written)
     };
+    if !crate::fs::ladder_may_touch(&joined, &[cwd.to_path_buf(), root.to_path_buf()]) {
+        return None;
+    }
     normalized(&joined)
 }
 
@@ -1624,7 +1702,7 @@ fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, Source)> {
         .candidates
         .iter()
         .filter(|(_, edit)| *edit)
-        .filter_map(|(written, _)| candidate_path(written, cwd))
+        .filter_map(|(written, _)| candidate_path(written, cwd, &job.root))
         .collect();
     let mut out: Vec<(String, Source)> = job
         .embeds
@@ -1632,7 +1710,8 @@ fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, Source)> {
         .filter(|(target, _)| is_artifact_path(target))
         .take(timeline::OUTPUTS_MAX)
         .map(|(target, _)| {
-            let edit = candidate_path(target, cwd).is_some_and(|abs| edited.contains(&abs));
+            let edit =
+                candidate_path(target, cwd, &job.root).is_some_and(|abs| edited.contains(&abs));
             let source = if edit { Source::Edit } else { Source::Embed };
             (target.clone(), source)
         })
@@ -1657,7 +1736,7 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
         if *source != Source::Edit {
             continue;
         }
-        let Some(abs) = candidate_path(written, &job.cwd) else {
+        let Some(abs) = candidate_path(written, &job.cwd, &job.root) else {
             continue;
         };
         let Some(rel) = place_output(&abs, &job.root, cwd) else {
@@ -1669,7 +1748,7 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
     }
     kept.truncate(timeline::OUTPUTS_MAX);
     let shown = shown_of(&job.embeds, |target| {
-        let abs = candidate_path(target, &job.cwd)?;
+        let abs = candidate_path(target, &job.cwd, &job.root)?;
         kept.iter().find(|(a, _)| *a == abs).map(|(_, r)| r.clone())
     });
     Confirmed {
@@ -1694,7 +1773,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
     for (written, source) in &embeds_first(job, &real_cwd) {
-        let Some(abs) = candidate_path(written, &real_cwd) else {
+        let Some(abs) = candidate_path(written, &real_cwd, &real_root) else {
             continue;
         };
         if kept_by_machinery(&abs.to_string_lossy()) {
@@ -1737,7 +1816,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     // An embed names an output when its target, resolved as a mention is,
     // is one of the files just confirmed (the same real path).
     let shown = shown_of(&job.embeds, |target| {
-        let real = std::fs::canonicalize(candidate_path(target, &real_cwd)?).ok()?;
+        let real = std::fs::canonicalize(candidate_path(target, &real_cwd, &real_root)?).ok()?;
         kept.iter()
             .find(|(r, _)| *r == real)
             .map(|(_, rel)| rel.clone())
@@ -1790,7 +1869,7 @@ async fn confirm_outputs(ws: &str, job: OutputJob, window: Option<(u64, u64)>) -
 
 fn relative_to(root: Option<&Path>, path: &str) -> String {
     root.and_then(|r| Path::new(path).strip_prefix(r).ok())
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(chimaera_core::paths::wire_path)
         .unwrap_or_else(|| path.to_string())
 }
 
@@ -1968,6 +2047,28 @@ mod tests {
         }
     }
 
+    /// An agent's reply naming another machine's share never becomes a
+    /// path to stat (on Windows the stat would sign in to that server); a
+    /// share the workspace or the session's folder stands on still does.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_the_workspace_does_not_stand_on_is_not_a_candidate() {
+        let (root, cwd) = (Path::new("C:/w"), Path::new("C:/w/run"));
+        for written in [
+            r"\\evil.example\s\plot.png",
+            "//evil.example/s/plot.png",
+            r"\\evil.example@80\s\plot.png",
+            r"\\?\UNC\evil.example\s\plot.png",
+            r"\\.\pipe\x",
+        ] {
+            assert_eq!(candidate_path(written, cwd, root), None, "{written}");
+        }
+        let share = Path::new("//fs.example/proj");
+        assert!(candidate_path(r"\\fs.example\proj\plot.png", cwd, share).is_some());
+        assert!(candidate_path("plot.png", &share.join("run"), root).is_some());
+        assert!(candidate_path(r"\\fs.example\proj\plot.png", cwd, root).is_none());
+    }
+
     /// A mention is kept only when its file exists and was modified inside
     /// the turn (with the clock slack); an edit tool's file needs no fresh
     /// mtime; relative mentions resolve against the session's folder; at
@@ -2141,7 +2242,9 @@ mod tests {
         let real_outer = std::fs::canonicalize(&outer).unwrap();
         assert_eq!(
             confirm_outputs("ws-wt-out", job(&root, &outer, &candidates), window).await,
-            [real_outer.join("figs/a.png").to_string_lossy().into_owned()]
+            [chimaera_core::paths::wire_path(
+                &real_outer.join("figs/a.png")
+            )]
         );
         // Lexically too, for an edit file in each.
         let edit = [("figs/a.png", true), (".venv/x.png", true)];
@@ -2151,7 +2254,7 @@ mod tests {
         );
         assert_eq!(
             lexical_outputs(&job(&root, &outer, &edit)).outputs,
-            [outer.join("figs/a.png").to_string_lossy().into_owned()]
+            [chimaera_core::paths::wire_path(&outer.join("figs/a.png"))]
         );
         // A chat at the root does not list what lies in its `.claude`.
         assert!(confirm_outputs(
@@ -2425,10 +2528,7 @@ mod tests {
             confirmed.outputs,
             ["other/new.png", "other/edited_old.png", "figs/old.png"].map(|p| {
                 if p.starts_with("other/") {
-                    std::fs::canonicalize(cwd.join(p))
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
+                    chimaera_core::paths::wire_path(&std::fs::canonicalize(cwd.join(p)).unwrap())
                 } else {
                     p.to_string()
                 }
@@ -2776,6 +2876,41 @@ mod tests {
         assert!(command_is_notable(&meta("python3 train.py", Some(0), 600)));
         assert!(!command_is_notable(&meta("srun --pty bash", Some(0), 3600)));
         assert!(!command_is_notable(&meta("FOO=1 htop", Some(0), 600)));
+    }
+
+    #[test]
+    fn windows_shells_and_repls_are_sessions_not_work() {
+        for cmd in [
+            "pwsh",
+            "powershell -NoLogo",
+            "cmd",
+            "CMD.EXE",
+            "wsl",
+            "wsl -d Ubuntu --cd ~",
+            "py",
+            "python.exe",
+            "Python.exe",
+            r"C:\Python312\python.exe",
+            r#"& "C:\Program Files\nodejs\node.exe""#,
+            r"C:\tools\vim.exe notes.md",
+            "ssh.exe cluster",
+        ] {
+            assert!(!command_is_notable(&meta(cmd, Some(0), 900)), "{cmd}");
+        }
+        for cmd in [
+            "cmd /c build.bat",
+            "pwsh -File build.ps1",
+            "powershell -Command Invoke-Build",
+            "wsl -e make",
+            "wsl make test",
+            "python.exe train.py",
+            r#"& "C:\Program Files\nodejs\node.exe" server.js"#,
+            "py -3 train.py",
+        ] {
+            assert!(command_is_notable(&meta(cmd, Some(0), 900)), "{cmd}");
+        }
+        // A POSIX name keeps its case: `r` is not R's REPL.
+        assert!(command_is_notable(&meta("r", Some(0), 900)));
     }
 
     #[test]

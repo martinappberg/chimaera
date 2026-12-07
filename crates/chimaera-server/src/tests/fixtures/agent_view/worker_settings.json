@@ -48,7 +48,7 @@
       {
         "hooks": [
           {
-            "command": "'<RUNTIME>/agents/s-agentview-hook.sh'",
+            "command": "'<EXE>' agent-hook session-start --port 4242 --session s-agentview --header '<RUNTIME>/agents/s-agentview-statusline.hdr'",
             "timeout": 10,
             "type": "command"
           }
@@ -135,7 +135,7 @@
     ]
   },
   "statusLine": {
-    "command": "'<RUNTIME>/agents/s-agentview-statusline.sh'",
+    "command": "'<EXE>' agent-hook statusline --port 4242 --session s-agentview --header '<RUNTIME>/agents/s-agentview-statusline.hdr'",
     "type": "command"
   },
   "theme": "dark"

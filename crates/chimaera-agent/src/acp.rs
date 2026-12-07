@@ -19,9 +19,9 @@ pub const TESTED_GROK_VERSION: &str = "1.0.70";
 /// CLI's built-in `agy acp`, a different server.
 pub const TESTED_AGY_VERSION: &str = "1.4.5";
 /// The agy CLI whose own `agy acp` server was probed (PROTOCOL.md Pass 62
-/// on 1.5.12, Pass 64 on 1.5.18). Chat prefers it from [`AGY_CLI_CHAT_MIN`]
-/// (the daemon's launcher).
-pub const TESTED_AGY_CLI_VERSION: &str = "1.5.18";
+/// on 1.5.12, Pass 64 on 1.5.18, Pass 75 on 1.5.25). Chat prefers it from
+/// [`AGY_CLI_CHAT_MIN`] (the daemon's launcher).
+pub const TESTED_AGY_CLI_VERSION: &str = "1.5.25";
 /// The first agy CLI whose `agy acp` keeps a turn open while a subagent it
 /// started still runs: 1.5.12 ended the turn first, and 1.5.15 fixed it per
 /// agy's changelog. Verified live on 1.5.18 (Pass 64: `end_turn` came after
@@ -29,7 +29,7 @@ pub const TESTED_AGY_CLI_VERSION: &str = "1.5.18";
 pub const AGY_CLI_CHAT_MIN: (u64, u64, u64) = (1, 5, 15);
 /// `cursor-agent --version` of the build whose `acp` server was probed
 /// (PROTOCOL.md, ACP › Cursor; Pass 59).
-pub const TESTED_CURSOR_VERSION: &str = "2026.10.22-27dcf5f";
+pub const TESTED_CURSOR_VERSION: &str = "2026.12.04-3564be9";
 const MAX_PENDING: usize = 64;
 const MAX_CHOICES: usize = 64;
 

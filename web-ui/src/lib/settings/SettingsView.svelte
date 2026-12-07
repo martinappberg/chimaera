@@ -228,6 +228,7 @@
    * chimaera app (a browser reserves ⌘W/⌘T/⌘N). Shown so the full map lives in
    * one place: ⌘W is why a view closes when the rebindable Close View chord is
    * elsewhere. Not reactive to keys.modifier — the menu owns concrete chords.
+   * An item with no chord on this platform (New Window on Windows) has no row.
    */
   const appMenuRows = [
     { label: "Close view", chord: APP_MENU.closeView },
@@ -235,7 +236,7 @@
     { label: "New agent", chord: APP_MENU.newAgent },
     { label: "New window", chord: APP_MENU.newWindow },
     { label: "Reload window", chord: APP_MENU.reloadWindow },
-  ];
+  ].filter((row) => row.chord !== "");
 </script>
 
 <div class="settings">

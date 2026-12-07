@@ -18,9 +18,10 @@
 //! text, focus and chords come back as `native-view` events on the owner;
 //! snapshots, the reference pill and back/forward go the other way.
 //!
-//! macOS only for now (`mac.rs`: a `WKWebView` subview the shell owns, not a
-//! Tauri web view — see its header for why). Elsewhere `native_view_show`
-//! refuses and the page keeps its iframe.
+//! macOS (`mac.rs`: a `WKWebView` subview the shell owns) and Windows
+//! (`win.rs`: a WebView2 controller the shell owns, in a child window over
+//! the pane). Neither is a Tauri web view — see their headers for why. On
+//! Linux `native_view_show` refuses and the page keeps its iframe.
 //!
 //! Security: a view's main frame loads only its owner's daemon origin, under
 //! `/raw/` (a ticketed file, served with a sandbox CSP) or `/proxy/` (the
@@ -30,7 +31,10 @@
 //! origin is put back under its `/proxy/{id}`; a clicked link anywhere else goes to the
 //! user's browser through `open_external`'s rules, and a script's own
 //! navigation away is just cancelled. The view is not a Tauri web view, so
-//! it has no IPC at all.
+//! it has no IPC at all. The bridge runs where the page's scripts can't
+//! reach it (a WebKit content world; on Windows a DevTools isolated world
+//! with a binding only that world has), so a page can't forge what it
+//! reports.
 //!
 //! Agents drive views through `native_view_drive` (the agent browser's app
 //! engine, #273): real input, evals, screenshots and the console/network
@@ -38,7 +42,8 @@
 //! shown with `agent` (framed outside the owner's bounds by the page, so
 //! WebKit keeps it running at full speed) and carries the page-world
 //! recorder (`chimaera_core::PANE_AGENT_JS`). The parsing and the pure rules
-//! are `drive.rs`; the native half is `mac/agent.rs`.
+//! are `drive.rs`; the native half is `mac/agent.rs` (AppKit events) and
+//! `win/agent.rs` (the view's DevTools protocol).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -51,6 +56,14 @@ use tauri::{AppHandle, Manager, Webview};
 mod drive;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(windows)]
+mod win;
+
+// The platform half: the same functions on each.
+#[cfg(target_os = "macos")]
+use mac as native;
+#[cfg(windows)]
+use win as native;
 
 use super::{app_navigation_allowed, daemon_navigation_allowed, lock};
 
@@ -72,7 +85,7 @@ impl ViewRect {
             && self.height >= 0.0
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     fn parts(&self) -> (f64, f64, f64, f64) {
         (self.x, self.y, self.width, self.height)
     }
@@ -82,7 +95,7 @@ impl ViewRect {
 /// the scroller an embed card sits in), or `None` when nothing of it is
 /// left. The page keeps `rect`'s position inside that box, so a card half
 /// scrolled out is cropped rather than squeezed or shifted.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn clip_box(rect: ViewRect, clip: Option<ViewRect>) -> Option<ViewRect> {
     let Some(clip) = clip else {
         return Some(rect);
@@ -115,7 +128,7 @@ pub(super) struct NativeViews {
 }
 
 /// `(owner label, view id)` of a live view.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn owner_of(app: &AppHandle, label: &str) -> Option<(String, String)> {
     let views = app.try_state::<NativeViews>()?;
     let views = lock(&views.views);
@@ -145,7 +158,7 @@ const ZOOM_LEVELS: [f64; 13] = [
 /// The next zoom level from `current` (`up` or down), clamped to the ends.
 /// A level between two steps (a page zoom set elsewhere) moves to the
 /// nearest step in that direction.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(super) fn zoom_step(current: f64, up: bool) -> f64 {
     const EPS: f64 = 1e-3;
     if up {
@@ -165,7 +178,7 @@ pub(super) fn zoom_step(current: f64, up: bool) -> f64 {
 }
 
 /// What a view does with a main-frame navigation.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 enum Policy {
     Allow,
@@ -233,7 +246,7 @@ fn decide(asked: &str, same_origin: bool, app_origin: bool, url: &tauri::Url) ->
 }
 
 /// The policy for a main-frame navigation in view `label`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn main_frame_policy(app: &AppHandle, label: &str, url: &tauri::Url) -> Policy {
     let Some(views) = app.try_state::<NativeViews>() else {
         return Policy::HandOff(url.clone());
@@ -265,7 +278,7 @@ fn agent_subframe(url: &tauri::Url, same_origin: bool, app_origin: bool) -> bool
 }
 
 /// `agent_subframe` for view `label`, against its owner's origin.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn agent_subframe_allowed(app: &AppHandle, label: &str, url: &tauri::Url) -> bool {
     let Some(views) = app.try_state::<NativeViews>() else {
         return false;
@@ -288,7 +301,7 @@ const LINK_FRESH: Duration = Duration::from_millis(1500);
 /// link the user clicked at `at` (a trusted click the bridge reported), the
 /// same URL bar the fragment, and recent. A script's `a.click()` is a link
 /// activation to WebKit too, so this — not `navigationType` — is the gate.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn link_lets_out(href: &str, at: Instant, now: Instant, url: &tauri::Url) -> bool {
     if now.saturating_duration_since(at) >= LINK_FRESH {
         return false;
@@ -303,7 +316,7 @@ fn link_lets_out(href: &str, at: Instant, now: Instant, url: &tauri::Url) -> boo
 
 /// A link out of a view: the user's real browser for web URLs (validated
 /// the same way as every other rendered link), nothing for the rest.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn hand_off(url: &tauri::Url) {
     if matches!(url.scheme(), "http" | "https") {
         let _ = super::commands::open_external(url.to_string());
@@ -318,15 +331,32 @@ fn own_label(webview: &Webview, id: &str) -> Result<String, String> {
     Ok(child_label(webview.label(), id))
 }
 
-#[cfg(not(target_os = "macos"))]
-const UNSUPPORTED: &str = "pane views are macOS-only for now";
+#[cfg(not(any(target_os = "macos", windows)))]
+const UNSUPPORTED: &str = "pane views need the macOS or Windows app for now";
+
+/// How a platform's `show` treats a view.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct ShowAs {
+    /// Load the URL into an existing view (the page asked for a new one).
+    navigate: bool,
+    /// Keep it hidden (the page reveals it once its document reports in,
+    /// so nothing flashes over the loading state).
+    hidden: bool,
+    /// Cut it to this part of its scroller (an embed card).
+    clip: Option<ViewRect>,
+    /// The wheel over it goes to the owner page (`Pane::passive`).
+    passive: bool,
+    /// An agent's own view (`Pane::agent`), with the page-world recorder.
+    agent: bool,
+}
 
 /// What `native_view_show` answers: the placement options this shell
 /// honours. A page that needs `clip`/`passive` (an embed card) checks it:
 /// an older shell drops unknown arguments without a word, and a card it
 /// laid out uncropped would draw over the window's chrome.
 #[derive(Debug, Serialize)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(super) struct Shown {
     fit: bool,
 }
@@ -376,15 +406,15 @@ pub(super) fn native_view_show(
         },
     );
     let navigate = previous.is_some_and(|v| v.url != parsed.as_str());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        let shown = mac::show(
+        let shown = native::show(
             &app,
             &webview,
             label.clone(),
             parsed,
             rect,
-            mac::ShowAs {
+            ShowAs {
                 navigate,
                 hidden,
                 clip,
@@ -399,7 +429,7 @@ pub(super) fn native_view_show(
         }
         shown.map(|()| Shown { fit: true })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         lock(&views.views).remove(&label);
         let _ = (navigate, hidden, clip, passive, agent);
@@ -425,11 +455,11 @@ pub(super) fn native_view_place(
         return Err("bad view request".into());
     }
     tracing::trace!(%label, ?rect, ?clip, ?passive, "native view: place");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::place(&webview, label, rect, clip, passive.unwrap_or(false))
+        native::place(&webview, label, rect, clip, passive.unwrap_or(false))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (label, rect, clip, passive);
         Ok(())
@@ -456,12 +486,12 @@ pub(super) async fn native_view_snapshot(
     id: String,
 ) -> Result<serde_json::Value, String> {
     let label = own_label(&webview, &id)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        let snapshot = mac::snapshot(&app, label).await?;
+        let snapshot = native::snapshot(&app, label).await?;
         serde_json::to_value(snapshot).map_err(|e| e.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label);
         Err(UNSUPPORTED.into())
@@ -482,11 +512,11 @@ pub(super) async fn native_view_chip(
     if chip.to_string().len() > 4096 {
         return Err("bad view request".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::call(&app, label, "chip", chip).await.map(|_| ())
+        native::call(&app, label, "chip", chip).await.map(|_| ())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label, chip);
         Err(UNSUPPORTED.into())
@@ -507,13 +537,13 @@ pub(super) async fn native_view_command(
     if command.len() > COMMAND_MAX {
         return Err("bad view request".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::call(&app, label, "command", serde_json::Value::String(command))
+        native::call(&app, label, "command", serde_json::Value::String(command))
             .await
             .map(|_| ())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label, command);
         Err(UNSUPPORTED.into())
@@ -538,11 +568,11 @@ pub(super) async fn native_view_region(
     }
     let arg =
         serde_json::json!({"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height});
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::call(&app, label, "region", arg).await
+        native::call(&app, label, "region", arg).await
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label, arg);
         Err(UNSUPPORTED.into())
@@ -558,11 +588,11 @@ pub(super) fn native_view_nav(
     action: NavAction,
 ) -> Result<(), String> {
     let label = own_label(&webview, &id)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::nav(&app, label, action)
+        native::nav(&app, label, action)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label, action);
         Err(UNSUPPORTED.into())
@@ -581,11 +611,11 @@ pub(super) async fn native_view_drive(
 ) -> Result<serde_json::Value, String> {
     let label = own_label(&webview, &id)?;
     let action = drive::parse(action)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        mac::agent_drive(&app, label, action).await
+        native::agent_drive(&app, label, action).await
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, label, action);
         Err(UNSUPPORTED.into())
@@ -599,8 +629,17 @@ fn close_view(app: &AppHandle, label: &str) {
         }
     }
     tracing::debug!(%label, "native view: close");
-    #[cfg(target_os = "macos")]
-    mac::close(app, label.to_string());
+    #[cfg(any(target_os = "macos", windows))]
+    native::close(app, label.to_string());
+}
+
+/// The page's title bar in top-level window `window` came or went (Windows,
+/// on the main thread): its views keep out of the title row only while the
+/// bar shows, and a placement the page sent around the change was laid out
+/// for the other state.
+#[cfg(windows)]
+pub(super) fn title_bar_changed(window: isize) {
+    win::relayout(window);
 }
 
 /// Close every view `owner` holds: its page navigated or reloaded (the new

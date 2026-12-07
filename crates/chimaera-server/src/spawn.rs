@@ -18,6 +18,11 @@ use crate::AppState;
 pub(crate) enum SpawnKind {
     /// The user's interactive shell, with shell integration when available.
     Shell,
+    /// A program in the terminal in place of the shell (`argv` on the create
+    /// route): run as given, with no shell integration and nothing sourced
+    /// (on Windows the Environment prelude's variables are still laid over
+    /// it, as over every session there).
+    Program(Vec<String>),
     /// An agent TUI. `resume` is a native conversation id; callers
     /// guarantee it is only set where [`AgentKind::terminal_resume`] holds.
     Agent {
@@ -53,6 +58,10 @@ pub(crate) struct SpawnSpec {
     /// resurrection passes None: a resurrected session re-runs the durable
     /// scopes only.
     pub(crate) prelude: Option<String>,
+    /// The program a plain terminal runs in place of `terminal.shell`:
+    /// resurrection passes the shell the dead session ran. One that no
+    /// longer exists falls back to the setting. Ignored for other kinds.
+    pub(crate) shell: Option<String>,
     pub(crate) kind: SpawnKind,
     /// Who started it, for an agent session's history record (shells keep
     /// none).
@@ -86,16 +95,63 @@ pub(crate) async fn spawn_session(
     let usage;
     // The user's environment prelude (startup ⊕ host ⊕ workspace ⊕ launch),
     // written per session and sourced once by the shell rc / agent wrapper.
-    // Runs per real spawn only — reconnects reattach to the live PTY.
-    let startup = crate::environment::job_startup().await;
-    let prelude = crate::environment::materialize_prelude(
-        state,
-        &id,
-        &workspace.id,
-        spec.prelude.as_deref(),
-        startup.as_deref(),
-    );
-    let env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    // Runs per real spawn only — reconnects reattach to the live PTY. A
+    // program on Unix gets none: no shell would source it. On Windows it
+    // does, deliberately: `overlay_prelude` lays the prelude's variables
+    // over every session there, the app's login-node `ssh` included.
+    let prelude = if cfg!(unix) && matches!(spec.kind, SpawnKind::Program(_)) {
+        None
+    } else {
+        let startup = crate::environment::job_startup().await;
+        crate::environment::materialize_prelude(
+            state,
+            &id,
+            &workspace.id,
+            spec.prelude.as_deref(),
+            startup.as_deref(),
+        )
+    };
+    let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
+    // A plain shell's launch, composed here because it decides how the
+    // prelude arrives: the user's `terminal.shell`, else the login shell.
+    let shell_program = match spec.kind {
+        SpawnKind::Shell => {
+            Some(crate::terminal_shell::terminal_program(state, spec.shell.as_deref()).await)
+        }
+        _ => None,
+    };
+    // Off the reactor: it writes the integration scripts when they changed.
+    let shell_launch = match &shell_program {
+        Some((program, _)) => {
+            let (program, base) = (program.clone(), state.runtime_dir_later());
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    chimaera_core::shellint::shell_launch_for(&program, &base())
+                })
+                .await
+                .unwrap_or_else(|err| Err(anyhow::anyhow!("shell integration panicked: {err}"))),
+            )
+        }
+        None => None,
+    };
+    let shell_sources_prelude = matches!(&shell_launch, Some(Ok(l)) if l.sources_prelude);
+    if cfg!(windows) && shell_sources_prelude {
+        // A PowerShell terminal loads the user's profiles itself, then its
+        // integration script dot-sources the prelude, as a Unix terminal
+        // sources it after the rc files: the same order as the capture an
+        // agent gets, functions and aliases included, and nothing to wait
+        // for. Laying the capture over it as well would have the profiles
+        // run again after it and undo what the prelude changed.
+        if let Some(path) = &prelude {
+            env.push(("CHIMAERA_PRELUDE".to_string(), path.display().to_string()));
+        }
+    } else {
+        // Windows runs the prelude from the workspace's own root, not this
+        // session's `cwd` (a restored terminal's last folder, a worktree
+        // checkout): one capture serves every session and view of the
+        // workspace, the rule chats follow too (`environment::prelude_folder`).
+        crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
+    }
     let env_remove = crate::api::spawn_env_remove(&env);
     let mut opts = chimaera_pty::SpawnOpts {
         cwd,
@@ -128,18 +184,28 @@ pub(crate) async fn spawn_session(
                 .await
                 .map_err(SpawnFailure::Internal)?
                 .0;
-            match chimaera_core::shellint::shell_launch_for(
-                &chimaera_core::login_shell(),
-                &state.runtime_dir(),
-            ) {
-                Ok(launch) => {
+            match shell_launch {
+                Some(Ok(launch)) => {
                     opts.command = Some(launch.argv);
                     opts.env.extend(launch.env);
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     tracing::warn!(%err, "shell integration unavailable; spawning plain shell");
+                    // A chosen shell still starts, without integration;
+                    // the automatic one keeps the PTY's own login launch.
+                    if let Some((program, true)) = &shell_program {
+                        opts.command = Some(vec![program.clone()]);
+                    }
                 }
+                None => {}
             }
+        }
+        SpawnKind::Program(argv) => {
+            usage = crate::runtime_retention::acquire(state, None, vec![])
+                .await
+                .map_err(SpawnFailure::Internal)?
+                .0;
+            opts.command = Some(argv.clone());
         }
         // Agent sessions: resolve the agent binary (cached, via the login
         // shell; user install first, managed fallback), and — for claude —
@@ -181,12 +247,12 @@ pub(crate) async fn spawn_session(
             // theme rides in the same settings file — unless the user's own
             // settings already set one (respect the explicit choice).
             let settings = if agent_kind == AgentKind::Claude {
-                let (theme_set, user_statusline) = crate::runtimes::claude_settings_gates(
+                let gates = crate::runtimes::claude_settings_gates(
                     &state.claude_settings_path,
                     &workspace.root,
                 )
                 .await;
-                let settings_theme = (!theme_set).then_some(spec.theme.as_str());
+                let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
                 let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
                 // A resumed conversation's own auto-compact pick (its chat
                 // view's switch), else the daemon's setting; the threshold
@@ -200,10 +266,11 @@ pub(crate) async fn spawn_session(
                     &key,
                     state.port,
                     settings_theme,
-                    user_statusline.as_ref(),
+                    gates.statusline.as_ref(),
                     None,
                     &plugin_tools,
                     compaction,
+                    gates.hook_shell,
                 ) {
                     Ok(path) => Some(path),
                     Err(err) => {
@@ -278,6 +345,9 @@ pub(crate) async fn spawn_session(
                 argv.push("--mcp-config".to_string());
                 argv.push(mcp.to_string_lossy().into_owned());
             }
+            argv.extend(
+                crate::runtimes::managed_tui_args_for(agent_kind, detection.managed, &bin).await,
+            );
             if agent_kind == AgentKind::Codex {
                 let at = crate::lock(&state.settings).auto_compact_at();
                 crate::launcher::push_codex_compact_at(&mut argv, at);
@@ -335,6 +405,9 @@ pub(crate) async fn spawn_session(
             // Remember the spawn theme: resurrection re-themes the session's
             // successor with it (there is no other durable record of it).
             crate::lock(&state.session_themes).insert(info.id.clone(), spec.theme.clone());
+            if let Some((program, _)) = &shell_program {
+                crate::lock(&state.session_shells).insert(info.id.clone(), program.clone());
+            }
             let mut polled = None;
             if spawned_agent.is_some() {
                 crate::agents::spawn_agent_watch(
@@ -345,7 +418,10 @@ pub(crate) async fn spawn_session(
             } else {
                 // Prime the display name (a fresh shell sits at the root, so
                 // it is the shell itself) and start the naming watcher.
-                let shell = crate::naming::default_shell_name();
+                let shell = match &shell_program {
+                    Some((program, true)) => crate::naming::shell_name_of(program),
+                    _ => crate::naming::default_shell_name(),
+                };
                 crate::lock(&state.display_names).insert(info.id.clone(), shell.clone());
                 polled = Some(shell);
                 crate::naming::spawn_shell_watch(state.clone(), info.id.clone());

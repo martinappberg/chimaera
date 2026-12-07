@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { bareLinkable, extractCandidates, wrappedRefs, wrappedTokens } from "./links";
+import {
+  bareLinkable,
+  extractCandidates,
+  nativeToWire,
+  powershellEntry,
+  spacedPaths,
+  windowsHost,
+  wrappedRefs,
+  wrappedTokens,
+} from "./links";
 
 const raws = (s: string) => extractCandidates(s).map((c) => c.raw);
 const bareRaws = (s: string) => extractCandidates(s, true).map((c) => c.raw);
@@ -109,5 +118,199 @@ describe("hard-wrapped paths", () => {
 
   it("drops a join that is not a path", () => {
     expect(wrappedRefs(pad(["1.2.3", "4.5"], 5))).toEqual([]);
+  });
+});
+
+describe("Windows shells", () => {
+  const winRaws = (s: string) => extractCandidates(s, false, true).map((c) => c.raw);
+
+  it("knows a Windows host by its directories' root", () => {
+    expect(windowsHost({ cwd: "C:/Users/me/proj", root: "C:/Users/me/proj", workspaceId: null })).toBe(true);
+    expect(windowsHost({ cwd: null, spawnCwd: null, root: "//srv/share/proj", workspaceId: null })).toBe(true);
+    expect(windowsHost({ cwd: "/home/u", root: "/home/u", workspaceId: null })).toBe(false);
+    expect(windowsHost({ cwd: null, root: null, workspaceId: null })).toBe(false);
+  });
+
+  it("converts native paths index for index", () => {
+    const line = "  --> c:\\Users\\me\\proj\\src\\a.rs:12:5";
+    const wire = nativeToWire(line);
+    expect(wire).toBe("  --> C:/Users/me/proj/src/a.rs:12:5");
+    expect(wire.length).toBe(line.length);
+    expect(nativeToWire("no separators")).toBe("no separators");
+  });
+
+  it("links PowerShell's native paths in wire form", () => {
+    const [c] = extractCandidates("error at C:\\Users\\me\\proj\\src\\a.rs:12 here", false, true);
+    expect(c.raw).toBe("C:/Users/me/proj/src/a.rs");
+    expect(c.line).toBe(12);
+    expect(c.start).toBe("error at ".length);
+    expect(c.length).toBe("C:\\Users\\me\\proj\\src\\a.rs:12".length);
+    expect(winRaws("see .\\src\\a.rs and ..\\up\\b.txt")).toEqual(["./src/a.rs", "../up/b.txt"]);
+    expect(winRaws("  --> src\\main.rs:2:5")).toEqual(["src/main.rs"]);
+    expect(winRaws("Directory: C:\\Users\\me")).toEqual(["C:/Users/me"]);
+    expect(winRaws("wrote C:/Users/me/out.png")).toEqual(["C:/Users/me/out.png"]);
+  });
+
+  it("leaves a Unix host's backslashes alone", () => {
+    expect(raws("C:\\Users\\me\\x.txt and .\\src\\a.rs")).toEqual([]);
+    expect(raws("printf 'a\\nb' > out/x.txt")).toEqual(["out/x.txt"]);
+  });
+
+  it("links UNC paths on a Windows host only", () => {
+    const [c] = extractCandidates("open \\\\fs\\share\\proj\\a.rs:3 now", false, true);
+    expect(c.raw).toBe("//fs/share/proj/a.rs");
+    expect(c.line).toBe(3);
+    expect(c.start).toBe("open ".length);
+    expect(c.length).toBe("\\\\fs\\share\\proj\\a.rs:3".length);
+    expect(winRaws("\\\\wsl.localhost\\Ubuntu\\home\\me\\x.txt")).toEqual(["//wsl.localhost/Ubuntu/home/me/x.txt"]);
+    expect(winRaws("\\\\srv\\C$\\logs\\a.log")).toEqual(["//srv/C$/logs/a.log"]);
+    // A Unix host's `//` stays a comment, a URL or a path it was always.
+    expect(raws("//srv/share/a.rs")).toEqual([]);
+  });
+
+  it("never offers a device path", () => {
+    expect(winRaws("\\\\.\\pipe\\chimaera")).toEqual([]);
+    expect(winRaws("\\\\?\\C:\\Windows\\x.txt")).toEqual([]);
+    expect(winRaws("\\\\?\\UNC\\srv\\share\\x.txt")).toEqual([]);
+    expect(winRaws("\\\\.\\PhysicalDrive0")).toEqual([]);
+  });
+});
+
+describe("Windows paths with spaces", () => {
+  const spaced = (s: string) => spacedPaths(nativeToWire(s)).map((c) => [c.raw, c.start, c.length]);
+
+  it("reads PowerShell's Directory header whole", () => {
+    const line = "    Directory: C:\\Program Files\\My App";
+    expect(spaced(line)).toEqual([["C:/Program Files/My App", 15, "C:\\Program Files\\My App".length]]);
+    const unc = "    Directory: Microsoft.PowerShell.Core\\FileSystem::\\\\fs\\share\\my dir";
+    const at = unc.indexOf("\\\\fs");
+    expect(spaced(unc)).toEqual([["//fs/share/my dir", at, unc.length - at]]);
+  });
+
+  it("reads a quoted path whole", () => {
+    const line = "Get-Item: Cannot find path 'C:\\Program Files\\nope x' because it does not exist.";
+    const at = line.indexOf("C:");
+    expect(spaced(line)).toEqual([["C:/Program Files/nope x", at, "C:\\Program Files\\nope x".length]]);
+    expect(spaced("\"\\\\fs\\share\\a b\\c.txt\"")).toEqual([["//fs/share/a b/c.txt", 1, 20]]);
+  });
+
+  it("reads a line that is one path whole", () => {
+    expect(spaced("C:\\Program Files\\Git\\cmd\\git.exe")).toEqual([["C:/Program Files/Git/cmd/git.exe", 0, 32]]);
+    expect(spaced("  C:\\Program Files  ")).toEqual([["C:/Program Files", 2, 16]]);
+  });
+
+  it("leaves prose, messages and unrooted text to the token pass", () => {
+    expect(spaced("installed to C:\\Program Files\\x")).toEqual([]);
+    expect(spaced("C:\\a b\\x.rs:3: error: nope")).toEqual([]);
+    expect(spaced("C:\\nospaces\\x.rs")).toEqual([]);
+    expect(spaced("'it is' and 'so is this'")).toEqual([]);
+    expect(spaced("src\\a b\\x.rs")).toEqual([]);
+  });
+});
+
+describe("PowerShell Get-ChildItem tables", () => {
+  /** A terminal's rows; `entry(i)` reads row i the way the provider does. */
+  const table = (rows: string[]) => {
+    const wire = rows.map(nativeToWire);
+    return (i: number) =>
+      powershellEntry(wire[i], (k) => (i - k >= 0 ? wire[i - k] : null));
+  };
+
+  const pwsh7 = [
+    "PS C:\\Users\\me> ls",
+    "",
+    "    Directory: C:\\Users\\me\\proj",
+    "",
+    "Mode                 LastWriteTime         Length Name",
+    "----                 -------------         ------ ----",
+    "d----           12/6/2026  9:12 AM                src",
+    "d-r--           12/6/2026  9:12 AM                My Folder",
+    "-a---           12/6/2026  9:12 AM           1234 notes final.txt",
+    "la---           12/6/2026  9:12 AM              0 current -> C:\\Users\\me\\proj\\src",
+    "",
+  ];
+
+  it("joins the Name column onto the Directory header", () => {
+    const entry = table(pwsh7);
+    const nameCol = pwsh7[5].lastIndexOf("----");
+    expect(entry(6)).toEqual({ path: "C:/Users/me/proj/src", start: nameCol, length: 3 });
+    expect(entry(7)).toEqual({ path: "C:/Users/me/proj/My Folder", start: nameCol, length: 9 });
+    expect(entry(8)).toEqual({ path: "C:/Users/me/proj/notes final.txt", start: nameCol, length: 15 });
+    // A link's target is not its name.
+    expect(entry(9)).toEqual({ path: "C:/Users/me/proj/current", start: nameCol, length: 7 });
+  });
+
+  it("is not fooled by the header, the rules, the prompt or a blank line", () => {
+    const entry = table(pwsh7);
+    for (const i of [0, 1, 2, 3, 4, 5, 10]) expect(entry(i)).toBeNull();
+  });
+
+  it("reads Windows PowerShell's six-letter modes, two blank lines and a UNC header", () => {
+    const rows = [
+      "",
+      "",
+      "    Directory: Microsoft.PowerShell.Core\\FileSystem::\\\\fs\\share\\team",
+      "",
+      "",
+      "Mode                LastWriteTime         Length Name",
+      "----                -------------         ------ ----",
+      "d-----        12/6/2026   9:12 AM                docs",
+      "-a----        12/6/2026   9:12 AM          51234 report 2026.xlsx",
+    ];
+    const entry = table(rows);
+    const nameCol = rows[6].lastIndexOf("----");
+    expect(entry(7)).toEqual({ path: "//fs/share/team/docs", start: nameCol, length: 4 });
+    expect(entry(8)).toEqual({ path: "//fs/share/team/report 2026.xlsx", start: nameCol, length: 16 });
+  });
+
+  it("follows a header PowerShell wrapped onto the next rows", () => {
+    const rows = (first: string, second: string) => [
+      `    Directory: ${first}`,
+      `    ${second}`,
+      "",
+      "",
+      "Mode          LastWriteTime Length Name",
+      "----          ------------- ------ ----",
+      "d-----  12/6/2026   9:25 PM        My Folder",
+    ];
+    const entry = (r: string[], cols: number) =>
+      powershellEntry(nativeToWire(r[6]), (k) => (6 - k >= 0 ? nativeToWire(r[6 - k]) : null), cols);
+    // Wrapped at a space: the first row stops short of the window's edge.
+    const atSpace = rows("C:\\Users\\me\\Chimaera", "project\\linktest");
+    expect(entry(atSpace, 60)?.path).toBe("C:/Users/me/Chimaera project/linktest/My Folder");
+    // Cut inside a name: the first row fills the window.
+    const inName = rows("C:\\Users\\me\\Chim", "aera\\linktest");
+    expect(entry(inName, inName[0].length)?.path).toBe("C:/Users/me/Chimaera/linktest/My Folder");
+  });
+
+  it("finds the nearest header in a recursive listing", () => {
+    const rows = [
+      "    Directory: C:\\w",
+      "",
+      "Mode                 LastWriteTime         Length Name",
+      "----                 -------------         ------ ----",
+      "d----           12/6/2026  9:12 AM                a",
+      "",
+      "    Directory: C:\\w\\a",
+      "",
+      "Mode                 LastWriteTime         Length Name",
+      "----                 -------------         ------ ----",
+      "-a---           12/6/2026  9:12 AM              3 x.txt",
+    ];
+    expect(table(rows)(10)?.path).toBe("C:/w/a/x.txt");
+    expect(table(rows)(4)?.path).toBe("C:/w/a");
+  });
+
+  it("needs the whole table shape", () => {
+    // Mode-looking rows with no headings above them: not a listing.
+    expect(table(["d----           12/6/2026  9:12 AM                src"])(0)).toBeNull();
+    // Headings but no Directory header (a `Get-Item | Format-Table`).
+    expect(
+      table([
+        "Mode                 LastWriteTime         Length Name",
+        "----                 -------------         ------ ----",
+        "d----           12/6/2026  9:12 AM                src",
+      ])(2),
+    ).toBeNull();
   });
 });

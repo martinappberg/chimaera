@@ -399,7 +399,7 @@ export class AgentBrowserChannel {
           false,
           true,
         );
-        if (!ok) throw new Refusal("this window can't host an agent page (pane views need the macOS app)");
+        if (!ok) throw new Refusal("this window can't host an agent page (pane views need the macOS or Windows app)");
         if (known !== undefined) {
           known.url = url;
           known.width = width;

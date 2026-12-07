@@ -15,6 +15,7 @@ pub(crate) struct Action {
     pub(crate) target: Option<String>,
 }
 
+#[cfg(unix)]
 const SCRIPT: &str = r#"completion=$1
 trust=$2
 shift 2
@@ -40,6 +41,174 @@ if [ "$trust" = grok-install ]; then
 fi
 "$@"
 "#;
+
+/// [`SCRIPT`] for Windows PowerShell 5.1 and later. Fixed text: the
+/// completion file, the trust mode, the program and its command lines
+/// arrive in the environment, never as source.
+///
+/// The program is started through `ProcessStartInfo` with a command line
+/// Rust quoted ([`windows_command_line`]), never `& $program @args`:
+/// Windows PowerShell 5.1 hands a native program its arguments with legacy
+/// quoting (a spaced argument wrapped in quotes, inner quotes left bare), so
+/// a target like `owner/x" "--flag` would arrive as two arguments.
+#[cfg(windows)]
+const SCRIPT_PS: &str = r#"$line = $env:CHIMAERA_ACTION_LINE
+$result = 0
+$run = $true
+if ($env:CHIMAERA_ACTION_TRUST -eq 'grok-install') {
+    Write-Output 'Grok plugins can run hooks, tools, and connections on this machine.'
+    $answer = Read-Host ('Install and trust ' + $env:CHIMAERA_ACTION_SUBJECT + '? [y/N]')
+    if ($answer -cmatch '^(y|Y|yes|YES)$') { $line = $env:CHIMAERA_ACTION_LINE_TRUST } else { Write-Output 'Installation cancelled.'; $run = $false }
+}
+if ($run) {
+    try {
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $env:CHIMAERA_ACTION_PROGRAM
+        $start.Arguments = $line
+        $start.UseShellExecute = $false
+        $child = [System.Diagnostics.Process]::Start($start)
+        while (-not $child.WaitForExit(200)) { }
+        $result = $child.ExitCode
+    } catch {
+        Write-Output $_.Exception.Message
+        $result = 1
+    }
+}
+Write-Output ''
+if ($result -eq 0) {
+    Write-Output 'Finished. Return to Extensions to check the result.'
+    Write-Output 'Start a new agent session to load changed extensions.'
+} else {
+    Write-Output ('The agent command failed (exit ' + $result + '). Review its message above.')
+}
+Set-Content -NoNewline -Path $env:CHIMAERA_ACTION_DONE -Value '1'
+if (-not [Console]::IsInputRedirected) { Write-Output ''; [void](Read-Host 'Press Enter to close') }
+exit $result
+"#;
+
+/// The PTY argv that runs an action, and the environment it reads.
+type ActionCommand = (Vec<String>, Vec<(String, String)>);
+
+/// The PTY command that runs `bin args` as the action, and the environment
+/// it reads. Unix: [`SCRIPT`] in bash, through the login shell.
+#[cfg(unix)]
+fn action_command(
+    completion: &Path,
+    trust: &str,
+    bin: &Path,
+    args: Vec<String>,
+) -> Result<ActionCommand, &'static str> {
+    let mut argv = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        SCRIPT.into(),
+        "chimaera-extension-action".into(),
+        completion.display().to_string(),
+        trust.to_string(),
+        bin.display().to_string(),
+    ];
+    argv.extend(args);
+    Ok((
+        crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv),
+        Vec::new(),
+    ))
+}
+
+/// Windows: [`SCRIPT_PS`], passed encoded so no quoting rule touches it.
+/// An npm `.cmd` shim is replaced by the program it starts
+/// (`launcher::unwrap_npm_shim`); a batch file that stays one runs under
+/// `cmd.exe`, which re-parses its command line, so it gets every argument
+/// quoted and none carrying what `cmd.exe` acts on inside quotes.
+#[cfg(windows)]
+fn action_command(
+    completion: &Path,
+    trust: &str,
+    bin: &Path,
+    args: Vec<String>,
+) -> Result<ActionCommand, &'static str> {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = SCRIPT_PS
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let subject = args.last().cloned().unwrap_or_default();
+    let mut command = vec![bin.display().to_string()];
+    command.extend(args);
+    let mut command = crate::launcher::unwrap_npm_shim(command);
+    let program = command.remove(0);
+    let batch = is_batch(Path::new(&program));
+    let line = windows_command_line(&command, batch)?;
+    command.push("--trust".into());
+    let line_trust = windows_command_line(&command, batch)?;
+    let argv = vec![
+        "powershell.exe".to_string(),
+        "-NoProfile".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-EncodedCommand".to_string(),
+        base64::engine::general_purpose::STANDARD.encode(utf16),
+    ];
+    let env = vec![
+        (
+            "CHIMAERA_ACTION_DONE".to_string(),
+            completion.display().to_string(),
+        ),
+        ("CHIMAERA_ACTION_TRUST".to_string(), trust.to_string()),
+        ("CHIMAERA_ACTION_SUBJECT".to_string(), subject),
+        ("CHIMAERA_ACTION_PROGRAM".to_string(), program),
+        ("CHIMAERA_ACTION_LINE".to_string(), line),
+        ("CHIMAERA_ACTION_LINE_TRUST".to_string(), line_trust),
+    ];
+    Ok((argv, env))
+}
+
+#[cfg(windows)]
+fn is_batch(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// `args` as the tail of a Windows command line, quoted the way the MSVC
+/// runtime (and Rust, Go and node) split one back into the same arguments.
+/// For a batch file (`batch`) every argument is quoted, so `&`, `|`, `<`,
+/// `>`, `^` and parentheses stay literal under `cmd.exe`, and one carrying
+/// what `cmd.exe` still acts on inside quotes is refused: `"` ends the
+/// quoting, `%` and `!` expand.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_command_line(args: &[String], batch: bool) -> Result<String, &'static str> {
+    let mut line = String::new();
+    for arg in args {
+        if batch && arg.contains(['"', '%', '!']) {
+            return Err("This agent's launcher can't take that name on Windows.");
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let quote = batch || arg.is_empty() || arg.contains(char::is_whitespace);
+        if quote {
+            line.push('"');
+        }
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else {
+                if c == '"' {
+                    line.extend(std::iter::repeat_n('\\', backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        if quote {
+            line.extend(std::iter::repeat_n('\\', backslashes));
+            line.push('"');
+        }
+    }
+    Ok(line)
+}
 
 pub(crate) async fn run(
     State(state): State<Arc<AppState>>,
@@ -81,14 +250,24 @@ pub(crate) async fn run(
         Err(_) => return crate::plugins::bad_request("Install this agent first."),
     };
     let sid = crate::agents::fresh_session_id();
+    let trust = if kind == AgentKind::Grok && body.action == "install_plugin" {
+        "grok-install"
+    } else {
+        "native"
+    };
     let prepare_state = state.clone();
     let prepare_sid = sid.clone();
     let prepare_ws = ws.clone();
+    // Off the reactor: the command reads an npm shim on Windows.
     let prepared = tokio::task::spawn_blocking(move || {
         let completion = prepare_state.runtime_dir().join(format!(
             "extension-action-{}",
             chimaera_core::generate_token()
         ));
+        let command = match action_command(&completion, trust, &bin, args) {
+            Ok(command) => command,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         std::fs::File::create_new(&completion)?;
         let startup = crate::environment::job_startup_blocking();
         let prelude = crate::environment::materialize_prelude(
@@ -98,42 +277,29 @@ pub(crate) async fn run(
             None,
             startup.as_deref(),
         );
-        Ok::<_, std::io::Error>((completion, prelude))
+        Ok::<_, std::io::Error>(Ok((completion, prelude, command)))
     })
     .await;
-    let Ok(Ok((completion, prelude))) = prepared else {
-        return crate::plugins::bad_request("Couldn't prepare extension management.");
+    let (completion, prelude, (command, action_env)) = match prepared {
+        Ok(Ok(Ok(prepared))) => prepared,
+        Ok(Ok(Err(refusal))) => return crate::plugins::bad_request(refusal),
+        _ => return crate::plugins::bad_request("Couldn't prepare extension management."),
     };
     let mut env = crate::api::session_env(&state, &sid, "dark", prelude.as_deref());
+    env.extend(action_env);
     // `bin` is the leased package path; detection (cached) judged the
     // activation path. agy's updater would rewrite that link mid-action.
     let managed = crate::launcher::detect(&state, kind, false).await.managed;
     env.extend(crate::runtimes::managed_agent_env(kind, managed));
     crate::shell_env::overlay(&mut env).await;
+    crate::environment::overlay_prelude(prelude.as_deref(), &workspace.root, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
-    let mut argv = vec![
-        "/bin/bash".into(),
-        "-c".into(),
-        SCRIPT.into(),
-        "chimaera-extension-action".into(),
-        completion.display().to_string(),
-        if kind == AgentKind::Grok && body.action == "install_plugin" {
-            "grok-install".into()
-        } else {
-            "native".into()
-        },
-        bin.display().to_string(),
-    ];
-    argv.extend(args);
     let result = state.sessions.spawn(chimaera_pty::SpawnOpts {
         cwd: workspace.root,
         name: Some(format!("{} extensions", body.agent)),
         cols: 100,
         rows: 28,
-        command: Some(crate::launcher::wrap_login_shell(
-            &crate::launcher::login_shell(),
-            argv,
-        )),
+        command: Some(command),
         id: Some(sid.clone()),
         env,
         env_remove,
@@ -175,6 +341,135 @@ pub(crate) async fn run(
 }
 
 #[cfg(test)]
+mod command_line_tests {
+    use super::windows_command_line;
+
+    fn line(args: &[&str], batch: bool) -> Result<String, &'static str> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        windows_command_line(&args, batch)
+    }
+
+    #[test]
+    fn arguments_are_quoted_the_way_the_msvc_runtime_splits_them() {
+        assert_eq!(
+            line(&["plugin", "install", "a/b"], false).unwrap(),
+            "plugin install a/b"
+        );
+        assert_eq!(line(&["x y", ""], false).unwrap(), r#""x y" """#);
+        assert_eq!(
+            line(&[r#"owner/x" "--flag"#], false).unwrap(),
+            r#""owner/x\" \"--flag""#
+        );
+        assert_eq!(
+            line(&[r"C:\dir with space\"], false).unwrap(),
+            r#""C:\dir with space\\""#
+        );
+        assert_eq!(line(&[r#"a\"b"#], false).unwrap(), r#"a\\\"b"#);
+        // Curly quotes are ordinary characters to the MSVC runtime.
+        assert_eq!(line(&["a\u{201c}b"], false).unwrap(), "a\u{201c}b");
+    }
+
+    #[test]
+    fn a_batch_file_gets_every_argument_quoted_and_nothing_cmd_expands() {
+        assert_eq!(
+            line(&["plugin", "a&b|c"], true).unwrap(),
+            r#""plugin" "a&b|c""#
+        );
+        for refused in [r#"a"b"#, "%PATH%", "a!b"] {
+            assert!(line(&["plugin", refused], true).is_err(), "{refused}");
+        }
+    }
+}
+
+/// The PowerShell wrapper starts the program with the command line Rust
+/// quoted. The program is this test binary: run with the dump variable set,
+/// [`argv_dump_fixture`] writes the arguments it received.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::process::{Command, Stdio};
+
+    const DUMP: &str = "CHIMAERA_TEST_ACTION_ARGV_DUMP";
+    const FIXTURE: &str = "agent_probe::actions::windows_tests::argv_dump_fixture";
+
+    #[test]
+    #[ignore = "a fixture the wrapper test starts"]
+    fn argv_dump_fixture() {
+        if let Some(path) = std::env::var_os(DUMP) {
+            let args: Vec<String> = std::env::args().collect();
+            std::fs::write(path, serde_json::to_string(&args).unwrap()).unwrap();
+        }
+    }
+
+    fn run(trust: &str, answer: &str, target: &str) -> (Vec<String>, String) {
+        let root = chimaera_core::test_support::temp_path(format!(
+            "chimaera-extension-action-{}",
+            chimaera_core::generate_token()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let done = root.join("done");
+        let dump = root.join("argv.json");
+        let exe = std::env::current_exe().unwrap();
+        let args: Vec<String> = ["--ignored", "--exact", FIXTURE, "--", "plugin", "install"]
+            .into_iter()
+            .map(String::from)
+            .chain([target.to_string()])
+            .collect();
+        let (argv, env) = super::action_command(&done, trust, &exe, args).unwrap();
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .envs(env)
+            .env(DUMP, &dump)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(answer.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        let received = std::fs::read_to_string(&dump)
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .unwrap_or_default();
+        let done = std::fs::read_to_string(&done).unwrap();
+        (received, done)
+    }
+
+    #[test]
+    fn a_quoted_target_arrives_as_one_argument() {
+        for target in [
+            r#"owner/x" "--flag"#,
+            "owner/x \u{201c}--flag\u{201d}",
+            r"C:\dir with space\",
+            "a&b|c",
+        ] {
+            let (received, done) = run("native", "", target);
+            assert_eq!(done, "1");
+            assert_eq!(
+                received.last().map(String::as_str),
+                Some(target),
+                "{received:?}"
+            );
+            assert_eq!(
+                &received[received.len() - 3..received.len() - 1],
+                ["plugin", "install"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_grok_install_trusts_only_on_yes() {
+        let (received, _) = run("grok-install", "yes\n", "owner/x y");
+        assert_eq!(&received[received.len() - 2..], ["owner/x y", "--trust"]);
+        let (received, done) = run("grok-install", "\n", "owner/x y");
+        assert!(received.is_empty());
+        assert_eq!(done, "1");
+    }
+}
+
+// The trust prompt is the bash script's.
+#[cfg(all(test, unix))]
 mod tests {
     use super::SCRIPT;
     use std::io::Write;

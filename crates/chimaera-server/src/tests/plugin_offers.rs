@@ -142,6 +142,26 @@ async fn kept_file(state: &Arc<AppState>, m: &Manifest) -> Value {
     }
 }
 
+/// Wait until nothing will write `m`'s kept file: its offer kept in
+/// `state`'s memory (so a later caller asks nothing) and no task finding it
+/// left in any runtime. The install's warm-up and the switch-on's (whose
+/// `reset` lets the first ask go on beside its own) each store what they
+/// found, and the later store would replace a file the test wrote between
+/// them.
+async fn until_settled(state: &Arc<AppState>, m: &Manifest) {
+    let started = Instant::now();
+    while crate::plugins::runtime::finds_for_tests(m) > 0
+        || !state.plugin_runtime.kept_offer_for_tests(m)
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{}'s offer never settled",
+            m.id
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The kept file at `path`, parsed (None while it is not there or is not
 /// JSON).
 fn read_value(path: &std::path::Path) -> Option<Value> {
@@ -361,6 +381,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     switch_on(&state, &ws, id).await;
     let file = kept_file(&state, &m).await;
     let path = offers::file_for_tests(&state, &m.wasm.sha256);
+    until_settled(&state, &m).await;
 
     // An altered file (a description changed) is served, then replaced
     // once the build compiled.
@@ -389,6 +410,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
     // An answer whose tools are not the manifest's can't refuse the build:
     // it is ignored, the session gets the provisional offer while the build
     // compiles, then the component's own, which rewrites the file.
+    until_settled(&state, &m).await;
     let mut mismatched = file.clone();
     mismatched["offer"]["tools"] = json!([file["offer"]["tools"][0].clone()]);
     std::fs::write(&path, mismatched.to_string()).unwrap();
@@ -410,6 +432,7 @@ async fn a_kept_offer_passes_the_gates_and_checks_a_fresh_answer_does() {
 
     // A file that says it is another build's is ignored: with the compile
     // slow, the session gets the provisional offer.
+    until_settled(&state, &m).await;
     let mut other = file.clone();
     other["sha256"] = "0".repeat(64).into();
     std::fs::write(&path, other.to_string()).unwrap();
@@ -503,6 +526,13 @@ async fn a_build_whose_trust_goes_during_its_compile_never_runs() {
     set_compile_delay_for_tests(id, Some(Duration::from_secs(3)));
     // The install warms it: the offer is asked behind the delayed compile.
     let m = install_as(&state, "test-fixture", id, "Offers withdrawn").await;
+    // The warm-up checks trust before it compiles: withdrawn only once the
+    // compile is under way, or a slow host never starts it.
+    let started = Instant::now();
+    while !crate::plugins::runtime::compile_begun_for_tests(&m) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never began");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (status, body) = request(
         &state,
         Method::DELETE,
@@ -541,6 +571,9 @@ async fn a_kept_offer_whose_build_cannot_answer_is_dropped() {
     switch_on(&state, &ws, id).await;
     let file = kept_file(&state, &m).await;
     let path = offers::file_for_tests(&state, &m.wasm.sha256);
+    // A store still to come from this daemon's warm-ups would put the file
+    // back after the restarted one dropped it.
+    until_settled(&state, &m).await;
 
     for (case, why) in [("trap", "did not answer"), ("compile", "can run")] {
         match case {

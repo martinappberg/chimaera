@@ -70,6 +70,13 @@ export interface ResolveOptions {
  * absent from the result is unknown (the daemon's time budget ran out, or
  * a later batch failed), never a miss. Batches of RESOLVE_MAX run one after
  * another. Throws only when nothing was answered.
+ *
+ * `base`, `bases` and the workspace are also what lets the daemon look at a
+ * network share on Windows: it answers `missing` for a share on a server
+ * none of them stands on, without looking (a look signs in to that server).
+ * So they are always folders the caller is about (the document's, the
+ * session's, the workspace root), never derived from a target that a
+ * document or an agent wrote.
  */
 export async function resolveTargets(
   targets: readonly string[],
@@ -159,6 +166,9 @@ const COALESCE_MS = 16;
  * `%XX`, trims whitespace, unwraps `<…>` and refuses a `//host` — so every
  * character it would interpret is percent-escaped, and the path names the
  * same file after its decode: `/scratch/run#2/plot.png`, `/data/50%/x.png`.
+ * A share path (`//fs/proj/x.png`, a workspace on a network share) goes as
+ * `/%2Ffs/…`; the daemon still looks at it only from a base on that server
+ * (see `resolveTargets`).
  */
 export function pathTarget(path: string): string {
   return path.replace(/[%#?<>\s]/gu, (c) => encodeURIComponent(c)).replace(/^\/\//, "/%2F");

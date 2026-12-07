@@ -218,15 +218,16 @@ pub(crate) fn fresh_agent_key() -> String {
 }
 
 /// The runtime directory holding per-agent `--settings` / `--mcp-config`
-/// files. Hot state (scrubbed from `$XDG_RUNTIME_DIR`); reconstructed on
-/// respawn when absent.
+/// files. Hot state (scrubbed from `$XDG_RUNTIME_DIR` by the OS; on Windows
+/// by [`sweep_runtime_files_at_start`]); reconstructed on respawn when
+/// absent.
 fn agents_runtime_dir(runtime: &std::path::Path) -> PathBuf {
     runtime.join("agents")
 }
 
 /// Make the runtime folder and its `agents/` folder private before a
-/// session's files go in: they hold the session key and scripts the agent
-/// runs. The runtime folder can be a predictable name under a shared `/tmp`
+/// session's files go in: they hold the session key and the settings the
+/// agent runs commands from. The runtime folder can be a predictable name under a shared `/tmp`
 /// (`/tmp/chimaera-<uid>`) that another user could have made first; one
 /// that is not this user's own real folder is refused with the reason (the
 /// spawn fails visibly), and one of ours that is only too open is tightened
@@ -251,6 +252,7 @@ pub(crate) fn ensure_agents_dir(runtime: &std::path::Path) -> anyhow::Result<Pat
 /// and real but group- or world-accessible (an older daemon made `agents/`
 /// 0755) instead of refusing it, and following a link of our own to its
 /// target (see [`ensure_agents_dir`]).
+#[cfg(unix)]
 fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -273,13 +275,20 @@ fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
     chimaera_core::ensure_private_dir(path)
 }
 
+/// Windows: no mode bits or uid to check. The runtime dir sits in the
+/// user's profile, whose inherited ACL grants only that user, so the folder
+/// is made where it is missing (`chimaera_core::ensure_private_dir`).
+#[cfg(windows)]
+fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    chimaera_core::ensure_private_dir(path)
+}
+
 /// Write `bytes` to `path` with `mode` from the first byte: a fresh file is
 /// created under a temporary name with that mode, then renamed over `path`,
 /// so the content is never readable with wider permissions and an existing
 /// file (whatever its mode or owner) is replaced, not written through.
 fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(
@@ -287,11 +296,15 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow
         &chimaera_core::generate_token()[..12]
     ));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Windows has no mode bits: the profile's inherited ACL is the
+        // privacy (see `private_dir`).
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         std::fs::rename(&tmp, path)
     })();
@@ -334,22 +347,29 @@ pub(crate) fn write_fork_context(
     Ok(path)
 }
 
-/// Every per-session file the daemon may have written under the runtime
-/// folder for `session_id`: the generated settings and MCP config, the fork
-/// context, the statusline wrapper and its two stamp files, the auth header
-/// and the SessionStart hook script. A new kind of per-session file belongs
-/// here, or it outlives its session.
+/// Every per-session file under the runtime folder for `session_id`: the
+/// generated settings and MCP config, the fork context, the key's header
+/// file, the user's own status line command ([`user_line_path`]) and the
+/// status line's two stamp files (`agent_hook::stamp_paths`, written by the
+/// `agent-hook` command). A new kind of per-session file
+/// belongs here, or it outlives its session. Also the statusline and
+/// SessionStart scripts earlier versions wrote per session, so a session
+/// that began before an update leaves none behind.
 pub(crate) fn session_file_paths(runtime: &std::path::Path, session_id: &str) -> Vec<PathBuf> {
-    let script = statusline_script_path(runtime, session_id);
+    let header = statusline_header_path(runtime, session_id);
+    let (stamp, conv) = crate::agent_hook::stamp_paths(&header);
+    let script_ext = if cfg!(windows) { "ps1" } else { "sh" };
+    let dir = agents_runtime_dir(runtime);
     vec![
         settings_path(runtime, session_id),
         mcp_config_path(runtime, session_id),
         fork_context_path(runtime, session_id),
-        script.with_extension("stamp"),
-        script.with_extension("conv"),
-        script,
-        statusline_header_path(runtime, session_id),
-        hook_script_path(runtime, session_id),
+        stamp,
+        conv,
+        header,
+        user_line_path(runtime, session_id),
+        dir.join(format!("{session_id}-statusline.{script_ext}")),
+        dir.join(format!("{session_id}-hook.{script_ext}")),
     ]
 }
 
@@ -367,7 +387,7 @@ pub(crate) fn remove_session_files(runtime: &std::path::Path, session_id: &str) 
 }
 
 /// [`remove_session_files`] off the reactor when one is running (the runtime
-/// folder's resolution and eight unlinks; a stalled NFS-backed runtime
+/// folder's resolution and nine unlinks; a stalled NFS-backed runtime
 /// folder must not hold a worker), inline otherwise. `runtime` is
 /// `AppState::runtime_dir_later`.
 pub(crate) fn remove_session_files_later(
@@ -414,13 +434,6 @@ const HOOK_EVENTS: [&str; 9] = [
     "SessionEnd",
 ];
 
-/// Path to a session's generated statusline wrapper script (see
-/// [`write_settings`]). Lives next to the settings file that references it,
-/// so the two are scrubbed and regenerated together.
-pub(crate) fn statusline_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
-    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.sh"))
-}
-
 /// The SessionStart sources the command hook answers: a start and a resume
 /// carry the cluster context (once per record) and active plugins' lines;
 /// `compact` and `clear`, which lose what the context held, the cluster
@@ -429,23 +442,151 @@ const SESSION_START_MATCHER: &str = "startup|resume|compact|clear";
 
 /// How long a SessionStart answer waits for the cluster context and for
 /// active plugins' lines, each (they are found together): well inside the
-/// hook script's `curl -m 8`, so the answer is written before curl gives up.
-/// What misses it is left for a later carrier.
+/// `agent-hook` command's 8 s for the whole request, so the answer is
+/// written before it gives up. What misses it is left for a later carrier.
 const SESSION_START_BUDGET: Duration = Duration::from_secs(4);
 
-/// Path to a session's SessionStart hook script ([`write_hook_script`]).
-pub(crate) fn hook_script_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
-    agents_runtime_dir(runtime).join(format!("{session_id}-hook.sh"))
-}
-
 /// Path to a session's auth-header file (mode 0600): it holds the
-/// `Authorization: Bearer <key>` line the statusline wrapper's and the
-/// SessionStart hook's curl read via `-H @file`.
-/// The key rides this file, NOT the curl argv — `/proc/<pid>/cmdline` is
-/// world-readable on shared login nodes, so the live curl must never carry
-/// the secret as an argument. Same runtime dir / lifecycle as the scripts.
+/// `Authorization: Bearer <key>` line the `agent-hook` command (the status
+/// line, the SessionStart hook) sends. The key rides this file, never the
+/// command's argv — `/proc/<pid>/cmdline` is world-readable on shared login
+/// nodes — and never a URL; the command line names only the file.
 pub(crate) fn statusline_header_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
     agents_runtime_dir(runtime).join(format!("{session_id}-statusline.hdr"))
+}
+
+/// Path to the file (mode 0600) holding the user's own status line command,
+/// which the session's `agent-hook statusline` runs after its post
+/// (`--passthrough-file`). A file, not an argument, so no shell's quoting
+/// ever touches the command: it may hold quotes, `$(…)`, backslashes or
+/// line breaks, on Windows too.
+pub(crate) fn user_line_path(runtime: &std::path::Path, session_id: &str) -> PathBuf {
+    agents_runtime_dir(runtime).join(format!("{session_id}-statusline.user"))
+}
+
+/// What follows `{session_id}` in each file name [`session_file_paths`]
+/// lists, on either platform (the stamps are the status line's own throttle
+/// files; the scripts are the ones earlier versions wrote).
+const RUNTIME_FILE_SUFFIXES: [&str; 11] = [
+    "-settings.json",
+    "-mcp.json",
+    "-fork-context.txt",
+    "-statusline.sh",
+    "-statusline.ps1",
+    "-statusline.hdr",
+    "-statusline.user",
+    "-statusline.stamp",
+    "-statusline.conv",
+    "-hook.sh",
+    "-hook.ps1",
+];
+
+/// The session a runtime file name belongs to, if it is one of ours.
+pub(crate) fn runtime_file_session(name: &str) -> Option<&str> {
+    RUNTIME_FILE_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether the daemon clears the agents runtime dir itself at start. The OS
+/// scrubs the Unix one (`$XDG_RUNTIME_DIR`, `/tmp`); nothing scrubs the
+/// Windows one (`%LOCALAPPDATA%\chimaera\run`), where every session would
+/// leave its files for good.
+const SWEEP_AT_START: bool = cfg!(windows);
+
+/// How long a session's runtime files sit untouched before the startup
+/// sweep takes them.
+pub(crate) const STALE_RUNTIME_FILE_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+/// The most directory entries one sweep reads: a bound for a pathological
+/// folder, far above what days of sessions leave. Past it a session's set
+/// may be seen only in part; the next start goes on from there.
+const SWEEP_MAX_ENTRIES: usize = 20_000;
+
+/// Clear what earlier daemons' sessions left in the agents runtime dir,
+/// where the OS never will ([`SWEEP_AT_START`]). Awaited before the ledger
+/// restores sessions, so a restored session finds its files either kept or
+/// gone (and writes them anew), never removed under it. `runtime` names the
+/// runtime dir (`AppState::runtime_dir_later`); it runs off the reactor,
+/// where resolving the dir creates it.
+pub(crate) async fn sweep_runtime_files_at_start(
+    runtime: impl FnOnce() -> PathBuf + Send + 'static,
+) {
+    if !SWEEP_AT_START {
+        return;
+    }
+    let swept = tokio::task::spawn_blocking(move || {
+        let runtime = runtime();
+        let now = std::time::SystemTime::now();
+        // A prelude file lives for one spawn or probe; what a crash or kill
+        // left of them goes too (`environment::sweep_stale_preludes`).
+        crate::environment::sweep_stale_preludes(&runtime, now)
+            + sweep_stale_runtime_files(&agents_runtime_dir(&runtime), STALE_RUNTIME_FILE_AGE, now)
+    })
+    .await;
+    match swept {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "removed stale agent runtime files"),
+        Err(error) => tracing::warn!(%error, "the agent runtime sweep failed"),
+    }
+}
+
+/// Remove the runtime files in `dir` of every session none of whose files
+/// changed within `max_age` of `now`; returns how many went. A session's
+/// files go together: a respawn reuses the settings and MCP config when both
+/// are there, so a refreshed settings file kept beside a removed statusline
+/// script would leave the session without its statusline. Names that aren't
+/// [`runtime_file_session`]'s, and anything that isn't a plain file, stay.
+/// A file that can't be removed (on Windows, one open without delete
+/// sharing) is left for the next start.
+pub(crate) fn sweep_stale_runtime_files(
+    dir: &std::path::Path,
+    max_age: Duration,
+    now: std::time::SystemTime,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    // Per session: its files, and whether any of them is recent. An mtime
+    // that can't be read or lies ahead of `now` counts as recent.
+    let mut sessions: std::collections::HashMap<String, (Vec<PathBuf>, bool)> =
+        std::collections::HashMap::new();
+    for entry in entries.take(SWEEP_MAX_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(runtime_file_session) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let recent = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_none_or(|age| age < max_age);
+        let (files, any_recent) = sessions.entry(id.to_owned()).or_default();
+        files.push(entry.path());
+        *any_recent |= recent;
+    }
+    let mut removed = 0;
+    for path in sessions
+        .into_values()
+        .filter(|(_, any_recent)| !any_recent)
+        .flat_map(|(files, _)| files)
+    {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::debug!(%error, path = %path.display(), "stale runtime file left in place");
+            }
+        }
+    }
+    removed
 }
 
 /// What a Claude session's generated `--settings` file says about
@@ -469,11 +610,14 @@ pub(crate) struct Compaction {
 ///
 /// `user_statusline` is the user's own `statusLine` config (see
 /// `runtimes::claude_user_statusline`): the settings also inject a
-/// `statusLine` wrapper script that tees claude's statusline JSON to the
-/// ingest route (`?event=statusline` — per-turn model/context/cost for TUI
-/// rows) while preserving the user's statusline exactly. Injected under the
-/// same condition as the hooks themselves; a user statusLine we cannot
-/// reproduce (no single-line command string) wins outright — no injection.
+/// `statusLine` command (`agent-hook statusline`, [`statusline_command`])
+/// that posts claude's statusline JSON to the ingest route
+/// (`?event=statusline` — per-turn model/context/cost for TUI rows) while
+/// preserving the user's statusline exactly: the command runs theirs with
+/// the same input, through the agent's own shell, and prints its output.
+/// Injected under the same condition as the hooks themselves; a user
+/// statusLine we cannot reproduce (no command string) wins outright — no
+/// injection.
 ///
 /// `mastermind` gates the workspace Mastermind's act-tier MCP tools through
 /// claude's own permission system (the dashboard plan §6): `Ask` pre-allows
@@ -482,6 +626,12 @@ pub(crate) struct Compaction {
 /// `None` (every non-mastermind session) writes no permissions block. A
 /// running claude never re-reads this file, so a mode change re-creates the
 /// session (the PUT mastermind route) rather than editing in place.
+///
+/// `hook_shell` (`git_bash::hook_shell`, via `runtimes::ClaudeGates`) is
+/// the `"shell"` the SessionStart command and the status line carry:
+/// `"powershell"` on a Windows host without Git Bash, where claude runs
+/// them in PowerShell anyway but warns in the session for each one that
+/// does not name its shell. `None` leaves claude's default (bash).
 #[allow(clippy::too_many_arguments)] // one arg per optional key, like the argv builders
 pub(crate) fn write_settings(
     runtime: &std::path::Path,
@@ -493,6 +643,7 @@ pub(crate) fn write_settings(
     mastermind: Option<crate::workspaces::MastermindMode>,
     plugin_tools: &[String],
     compaction: Compaction,
+    hook_shell: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?key={key}");
     let hook = json!({ "type": "http", "url": url, "timeout": 10 });
@@ -501,15 +652,28 @@ pub(crate) fn write_settings(
         hooks.insert(event.to_string(), json!([{ "hooks": [hook] }]));
     }
     // The flag layer's hooks run beside the user's and the project's, never
-    // instead of them.
-    let script = write_hook_script(runtime, session_id, key, port)?;
-    hooks.insert(
-        "SessionStart".into(),
-        json!([{
-            "matcher": SESSION_START_MATCHER,
-            "hooks": [{ "type": "command", "command": sh_quote(&script), "timeout": 10 }],
-        }]),
-    );
+    // instead of them. The command (this binary, `agent_hook`) reads the
+    // key from the header file.
+    let header = write_header_file(runtime, session_id, key)?;
+    match crate::agent_hook::command(
+        crate::agent_hook::Mode::SessionStart,
+        port,
+        session_id,
+        &header,
+        None,
+    ) {
+        Some(command) => {
+            let mut hook = json!({ "type": "command", "command": command, "timeout": 10 });
+            if let Some(shell) = hook_shell {
+                hook["shell"] = json!(shell);
+            }
+            hooks.insert(
+                "SessionStart".into(),
+                json!([{ "matcher": SESSION_START_MATCHER, "hooks": [hook] }]),
+            );
+        }
+        None => unwritable_command(session_id, "SessionStart hook"),
+    }
     let mut settings = json!({ "hooks": hooks });
     if let Some(theme) = theme {
         settings["theme"] = json!(theme);
@@ -561,14 +725,18 @@ pub(crate) fn write_settings(
     }
     settings["permissions"] = json!({ "allow": allow });
     if let Some(passthrough) = statusline_passthrough(user_statusline) {
-        let script =
-            write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
-        // claude runs statusLine commands through a shell: quote the path so
-        // whitespace in a user-set state home can't split the command.
-        settings["statusLine"] = json!({ "type": "command", "command": sh_quote(&script) });
-        // Mirror the user's padding so their statusline spacing is unchanged.
-        if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
-            settings["statusLine"]["padding"] = padding.clone();
+        match statusline_command(runtime, session_id, key, port, passthrough.as_deref())? {
+            Some(command) => {
+                settings["statusLine"] = json!({ "type": "command", "command": command });
+                if let Some(shell) = hook_shell {
+                    settings["statusLine"]["shell"] = json!(shell);
+                }
+                // Mirror the user's padding so their statusline spacing is unchanged.
+                if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
+                    settings["statusLine"]["padding"] = padding.clone();
+                }
+            }
+            None => unwritable_command(session_id, "status line"),
         }
     }
 
@@ -578,19 +746,93 @@ pub(crate) fn write_settings(
     Ok(path)
 }
 
+/// A settings entry left out because its `agent-hook` command can't be
+/// written (`agent_hook::command`): the session runs without it.
+fn unwritable_command(session_id: &str, what: &str) {
+    tracing::warn!(
+        session = %session_id,
+        "no {what}: this executable's or the runtime folder's path can't be put on a command line"
+    );
+}
+
+/// The status line command (`agent-hook statusline`) for a session, its
+/// header file written: it posts the agent's status line JSON to the ingest
+/// route (`?event=statusline`: usage for TUI rows, agy's conversation id),
+/// throttled, and prints the user's own status line through `passthrough`
+/// (its command written to [`user_line_path`]). `Ok(None)` when the
+/// command can't be written.
+fn statusline_command(
+    runtime: &std::path::Path,
+    session_id: &str,
+    key: &str,
+    port: u16,
+    passthrough: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let header = write_header_file(runtime, session_id, key)?;
+    let user_line = write_user_line_file(runtime, session_id, passthrough)?;
+    Ok(crate::agent_hook::command(
+        crate::agent_hook::Mode::StatusLine,
+        port,
+        session_id,
+        &header,
+        user_line.as_deref(),
+    ))
+}
+
+/// Write the user's own status line command to [`user_line_path`] (0600),
+/// or remove a file an earlier spawn left when there is none. Returns the
+/// path when written.
+pub(crate) fn write_user_line_file(
+    runtime: &std::path::Path,
+    session_id: &str,
+    command: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let path = user_line_path(runtime, session_id);
+    match command {
+        Some(command) => {
+            ensure_agents_dir(runtime)?;
+            write_private_file(&path, command.as_bytes(), 0o600)?;
+            Ok(Some(path))
+        }
+        None => {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error)
+                        .with_context(|| format!("failed to remove {}", path.display()));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Bring a reused settings file's user status line up to date (a respawn
+/// that keeps the file, `chat::resolve_respawn_inputs`): the command file
+/// is written again from the user's statusLine as it is now, since a scrub
+/// may have taken it alone, and an injection the file carries would then
+/// print nothing where their line was. Blocking.
+pub(crate) fn refresh_user_line(
+    runtime: &std::path::Path,
+    session_id: &str,
+    user_statusline: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let command = statusline_passthrough(user_statusline).flatten();
+    write_user_line_file(runtime, session_id, command.as_deref()).map(|_| ())
+}
+
 /// Write an Antigravity terminal's session settings (`agy --settings <file>`,
-/// "settings for this session only, never saved"; mode 0600, the wrapper it
-/// names holds the session key's header file): the same statusLine wrapper
-/// a Claude TUI gets ([`write_statusline_script`]), here for the
-/// conversation id agy puts in the statusLine input (`conversation_id`,
+/// "settings for this session only, never saved"; mode 0600): the same
+/// status line command a Claude TUI gets ([`statusline_command`]), here for
+/// the conversation id agy puts in the statusLine input (`conversation_id`,
 /// empty until the first prompt; agy 1.5.18), plus the usage fields its
 /// Claude-shaped input carries. The user's own statusLine (`user`, from
-/// `runtimes::agy_user_statusline`) keeps rendering through the wrapper,
-/// with its other keys as they were; with none, `stack_with_default` keeps
-/// agy's default status line, so the empty wrapper leaves the TUI as it was
-/// (seen live: a custom line without it replaces the default). `None` when
-/// the user's statusLine cannot be reproduced: their own config stays in
-/// charge and the id stays unknown.
+/// `runtimes::agy_user_statusline`) keeps rendering through it, with its
+/// other keys as they were; with none, `stack_with_default` keeps agy's
+/// default status line, so the command, which then prints nothing, leaves
+/// the TUI as it was (seen live: a custom line without it replaces the
+/// default). `None` when the user's statusLine cannot be reproduced (or the
+/// command can't be written): their own config stays in charge and the id
+/// stays unknown.
 pub(crate) fn write_agy_settings(
     runtime: &std::path::Path,
     session_id: &str,
@@ -601,13 +843,17 @@ pub(crate) fn write_agy_settings(
     let Some(passthrough) = statusline_passthrough(user) else {
         return Ok(None);
     };
-    let script = write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
+    let Some(command) = statusline_command(runtime, session_id, key, port, passthrough.as_deref())?
+    else {
+        unwritable_command(session_id, "status line");
+        return Ok(None);
+    };
     let mut statusline = user
         .and_then(|u| u.as_object())
         .cloned()
         .unwrap_or_default();
     statusline.insert("type".into(), json!("command"));
-    statusline.insert("command".into(), json!(sh_quote(&script)));
+    statusline.insert("command".into(), json!(command));
     if passthrough.is_none() {
         statusline.insert("stack_with_default".into(), json!(true));
     }
@@ -713,12 +959,15 @@ pub(crate) fn refresh_settings_compaction(
     write_private_file(path, &serde_json::to_vec_pretty(&settings)?, 0o600)
 }
 
-/// Whether/how to wrap the user's statusline: `Some(passthrough_command)` =
-/// inject the wrapper (piping stdin through the command when one exists;
-/// with none the wrapper prints nothing and claude renders no statusline —
-/// the TUI looks unchanged either way). `None` = the user's statusLine can't
-/// be reproduced faithfully (not a single-line `command`), so injection is
-/// skipped entirely and their own config applies untouched.
+/// Whether/how to take over the user's statusline: `Some(passthrough)` =
+/// inject the `agent-hook statusline` command (running the user's command
+/// with the same stdin when one exists; with none it prints nothing and
+/// claude renders no statusline — the TUI looks unchanged either way).
+/// `None` = the user's statusLine can't be reproduced faithfully (not a
+/// `command`), so injection is skipped entirely and their own config
+/// applies untouched. Any command string is: it rides a file
+/// ([`user_line_path`]), never the settings command line, and runs through
+/// the shell the agent ran the wrapper through (`agent_hook::user_line`).
 fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<String>> {
     let Some(user) = user else {
         return Some(None);
@@ -733,34 +982,15 @@ fn statusline_passthrough(user: Option<&serde_json::Value>) -> Option<Option<Str
     }
     match user.get("command").and_then(|c| c.as_str()).map(str::trim) {
         None | Some("") => Some(None),
-        // A multi-line command can't be embedded on the wrapper's pipe line.
-        Some(cmd) if cmd.contains('\n') || cmd.contains('\r') => None,
         Some(cmd) => Some(Some(cmd.to_string())),
     }
 }
 
-/// Write the statusline wrapper script (mode 0700 — the URL embeds the
-/// session secret): tee stdin to the ingest route in the background, then
-/// pipe the same stdin through the user's own statusline command, if any.
-/// Shell-single-quote a string for embedding in generated sh source (and
-/// for the settings `command`, which claude runs through a shell): the one
-/// escape single quotes need is closing, backslash-quoting, reopening.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// How the generated scripts start curl: `-q` (it must come first) skips the
-/// user's `.curlrc`, whose `-i`, `-w` or `--trace` would corrupt what the
-/// hook prints (Claude reads it as context) and whose proxy would reroute
-/// the POST; `--noproxy '*'` keeps a `http_proxy` / `ALL_PROXY` from the
-/// environment (common on cluster nodes) from sending the session key to a
-/// proxy instead of the loopback daemon.
-const CURL: &str = "curl -q --noproxy '*'";
-
-/// Write the Bearer-header file (0600) the generated scripts' curl
+/// Write the Bearer-header file (0600) the `agent-hook` command
 /// authenticates with ([`statusline_header_path`]); regenerated on every
-/// spawn.
-fn write_header_file(
+/// spawn, and on a respawn that reuses the settings naming it
+/// (`chat::resolve_respawn_inputs`: a scrub may have taken it alone).
+pub(crate) fn write_header_file(
     runtime: &std::path::Path,
     session_id: &str,
     key: &str,
@@ -773,112 +1003,6 @@ fn write_header_file(
         0o600,
     )?;
     Ok(hdr_path)
-}
-
-/// Write the SessionStart command hook (mode 0700): post the hook input to
-/// the ingest route and print its answer, which Claude reads as the hook's
-/// output. The key rides the 0600 header file, never argv or the URL. A
-/// daemon that is away or refuses costs nothing: curl gives up within
-/// seconds, prints nothing (`-f`), and the hook exits 0. The daemon runs on
-/// the workspace host, so the loopback URL is local to claude there too.
-/// [`CURL`] keeps a user's `.curlrc` and proxy settings out of it.
-pub(crate) fn write_hook_script(
-    runtime: &std::path::Path,
-    session_id: &str,
-    key: &str,
-    port: u16,
-) -> anyhow::Result<String> {
-    let hdr_q = sh_quote(&write_header_file(runtime, session_id, key)?.to_string_lossy());
-    let url_q = sh_quote(&format!(
-        "http://127.0.0.1:{port}/api/v1/agent-events/{session_id}"
-    ));
-    let script = format!(
-        "#!/bin/sh\n\
-         # generated by chimaera — do not edit (rewritten on session spawn)\n\
-         # Hands this Claude Code SessionStart hook to the chimaera daemon and\n\
-         # prints the context it adds; prints nothing when the daemon is away.\n\
-         {CURL} -sf --connect-timeout 2 -m 8 -H @{hdr_q} -H 'Content-Type: application/json' \
-         --data-binary @- {url_q} 2>/dev/null || :\n\
-         exit 0\n"
-    );
-    let path = hook_script_path(runtime, session_id);
-    write_private_file(&path, script.as_bytes(), 0o700)?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-/// Returns the script path as the string the settings `command` carries.
-fn write_statusline_script(
-    runtime: &std::path::Path,
-    session_id: &str,
-    key: &str,
-    port: u16,
-    passthrough: Option<&str>,
-) -> anyhow::Result<String> {
-    // The URL is SECRET-FREE: the key would otherwise ride the curl argv, and
-    // /proc/<pid>/cmdline is world-readable on the shared login nodes — any
-    // other user could scrape the session id + key and reach this session's
-    // MCP endpoint (for a Mastermind, its act tools). Instead the key lives in
-    // a 0600 header file curl reads via `-H @file` (below), off argv entirely.
-    let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?event=statusline");
-    let hdr_path = write_header_file(runtime, session_id, key)?;
-    let stamp = statusline_script_path(runtime, session_id).with_extension("stamp");
-    let conv_stamp = statusline_script_path(runtime, session_id).with_extension("conv");
-    // The runtime dir usually has a safe charset, but a user-set
-    // CHIMAERA_HOME (or a dev build's home dir) can carry spaces or quotes —
-    // embed it shell-quoted so the script never breaks on its own path.
-    // The URL is generated hex/digits; quoted anyway for uniformity.
-    let stamp = sh_quote(&stamp.to_string_lossy());
-    let conv_stamp = sh_quote(&conv_stamp.to_string_lossy());
-    let url_q = sh_quote(&url);
-    let hdr_q = sh_quote(&hdr_path.to_string_lossy());
-    // The POST is throttled to one per 2s via an epoch stamp file: claude
-    // repaints the statusline continuously while streaming, and an
-    // unthrottled tee would fork curl per repaint on a shared login node.
-    // The daemon quantizes to whole percent/cents anyway, so nothing is
-    // lost. The user's own statusline (below) still runs on EVERY repaint —
-    // their TUI must look unchanged. The stamp read is the shell's `read`
-    // builtin (zero forks per repaint — only the gated curl forks); read
-    // reports EOF-without-newline as failure while still filling the
-    // variable, so the value survives `|| :` and the case guards empty or
-    // corrupt content.
-    //
-    // A changed conversation id (agy's `conversation_id`: empty before the
-    // first prompt, then the id, a new one after `/resume` or `/new`) posts
-    // at once, whatever the throttle says: the id decides the view switch
-    // and the restart's resume, and agy may not repaint again soon. It is
-    // cut out with parameter expansion (no fork); Claude's input has no such
-    // key, so its id stays empty and only the throttle applies.
-    let mut script = format!(
-        "#!/bin/sh\n\
-         # generated by chimaera — do not edit (rewritten on session spawn)\n\
-         # Tees the agent's statusline JSON to the chimaera daemon (usage and\n\
-         # conversation id, at most one POST per 2s unless the id changed);\n\
-         # your own statusline, if configured, still renders exactly as before.\n\
-         input=$(cat)\n\
-         now=$(date +%s)\n\
-         last=0\n\
-         if [ -f {stamp} ]; then IFS= read -r last < {stamp} || :; fi\n\
-         case $last in ''|*[!0-9]*) last=0;; esac\n\
-         conv=\n\
-         case $input in *'\"conversation_id\"'*) conv=${{input#*'\"conversation_id\"'}}; conv=${{conv#*'\"'}}; conv=${{conv%%'\"'*}};; esac\n\
-         lastconv=\n\
-         if [ -f {conv_stamp} ]; then IFS= read -r lastconv < {conv_stamp} || :; fi\n\
-         if [ \"$((now - last))\" -ge 2 ] || [ \"$conv\" != \"$lastconv\" ]; then\n\
-         printf '%s' \"$now\" > {stamp}\n\
-         printf '%s' \"$conv\" > {conv_stamp}\n\
-         printf '%s' \"$input\" | {CURL} -s -m 5 -H @{hdr_q} -H 'Content-Type: application/json' \
-         --data-binary @- {url_q} >/dev/null 2>&1 &\n\
-         fi\n"
-    );
-    if let Some(cmd) = passthrough {
-        // %s\n, not %s: $(cat) stripped the trailing newline claude sent,
-        // and a line-oriented user statusline (`read -r line && render`)
-        // treats EOF-without-newline as failure and renders nothing.
-        script.push_str(&format!("printf '%s\\n' \"$input\" | {cmd}\n"));
-    }
-    let path = statusline_script_path(runtime, session_id);
-    write_private_file(&path, script.as_bytes(), 0o700)?;
-    Ok(path.to_string_lossy().into_owned())
 }
 
 /// The per-session MCP endpoint URL with key-in-URL auth — for the claude
@@ -919,7 +1043,7 @@ pub(crate) fn write_mcp_config(
 pub(crate) struct IngestQuery {
     #[serde(default)]
     key: String,
-    /// Non-hook deliveries on the same route: the statusline wrapper posts
+    /// Non-hook deliveries on the same route: the status line command posts
     /// with `event=statusline` (its payload has no meaningful
     /// `hook_event_name` for the state machine).
     #[serde(default)]
@@ -927,8 +1051,8 @@ pub(crate) struct IngestQuery {
 }
 
 /// The bare token from an `Authorization: Bearer <token>` header, if present
-/// and well-formed. The statusline wrapper's curl authenticates this way so
-/// the key stays off its argv.
+/// and well-formed. The `agent-hook` command authenticates this way so the
+/// key stays off its argv.
 fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -978,11 +1102,11 @@ fn note_for_notices(record: &mut AgentRecord, event: &str, payload: &serde_json:
 ///
 /// Not behind bearer auth (claude's hook cannot know the daemon token); the
 /// per-session random key authorizes it. The hooks (`type:http`, made in
-/// claude's own process) pass it as `?key=`; the statusline wrapper and the
-/// SessionStart command hook, which shell out to `curl`, pass it as
-/// `Authorization: Bearer` instead so the secret never rides a
-/// world-readable curl argv — both channels carry the same per-session key
-/// and either satisfies the check.
+/// claude's own process) pass it as `?key=`; the status line and the
+/// SessionStart command hook (the `agent-hook` command, a process of its
+/// own) pass it as `Authorization: Bearer` instead so the secret never rides
+/// a world-readable argv — both channels carry the same per-session key and
+/// either satisfies the check.
 pub(crate) async fn ingest(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -992,18 +1116,18 @@ pub(crate) async fn ingest(
 ) -> Response {
     // The presented key rides one of two disjoint channels: the `?key=` query
     // param (the http hooks — always present) or, when that is absent, the
-    // `Authorization: Bearer` header (the statusline curl, which keeps the key
-    // off its argv). Query-first so an unrelated Authorization header (a
+    // `Authorization: Bearer` header (the `agent-hook` command, which keeps
+    // the key off its argv). Query-first so an unrelated Authorization header (a
     // client that always sends the daemon token) can't shadow the hook key.
     let presented_key = if query.key.is_empty() {
         bearer_token(&headers).unwrap_or_default()
     } else {
         query.key.as_str()
     };
-    // Statusline heartbeat (the generated wrapper posts the TUI's statusline
-    // JSON with `?event=statusline`): quantized usage telemetry only — it
-    // never touches the hook state machine. Liberal ingest: an unknown shape
-    // is logged and dropped, never an error back at the wrapper.
+    // Statusline heartbeat (the status line command posts the TUI's
+    // statusline JSON with `?event=statusline`): quantized usage telemetry
+    // only — it never touches the hook state machine. Liberal ingest: an
+    // unknown shape is logged and dropped, never an error back at it.
     if query.event.as_deref() == Some("statusline") {
         let changed = {
             let mut agents = crate::lock(&state.agents);
@@ -1270,8 +1394,8 @@ pub(crate) async fn ingest(
     // one Option check and one atomic load — response unchanged.
     //
     // The context and active plugins' lines are found together, and on
-    // SessionStart each within `SESSION_START_BUDGET`: the hook's curl gives
-    // up at 8 s, and a cold start in a job is when both are slow (a first
+    // SessionStart each within `SESSION_START_BUDGET`: the hook command
+    // gives up at 8 s, and a cold start in a job is when both are slow (a first
     // squeue, a plugin's first compile). The context counts as delivered
     // only once the whole answer is built, at the very end: a request
     // dropped before then (the client gone) leaves it for the next carrier.
@@ -1658,6 +1782,7 @@ mod tests {
                 enabled: Some(false),
                 at: Some(70),
             },
+            None,
         )
         .unwrap();
         let read = || -> serde_json::Value {
@@ -1692,7 +1817,7 @@ mod tests {
         assert_eq!(cleared["autoCompactEnabled"], json!(true));
         assert!(cleared.get("env").is_none());
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
     }
 
     #[test]
@@ -1710,6 +1835,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -1723,48 +1849,47 @@ mod tests {
             assert_eq!(value["hooks"][event][0]["hooks"][0]["url"], json!(url));
         }
         // SessionStart is a command hook (Claude Code runs no http hook for
-        // it): the generated script posts with the key from the 0600 header
-        // file, never on its command line or in its URL.
+        // it): this binary's `agent-hook session-start`, which posts with the
+        // key from the 0600 header file, never on its command line or in its
+        // URL.
         let start = &value["hooks"]["SessionStart"][0];
         assert_eq!(start["matcher"], "startup|resume|compact|clear");
         assert_eq!(start["hooks"][0]["type"], "command");
-        let script_path = hook_script_path(&rt, &sid);
-        assert_eq!(
-            start["hooks"][0]["command"],
-            json!(sh_quote(&script_path.to_string_lossy()))
-        );
-        let script = std::fs::read_to_string(&script_path).unwrap();
-        assert!(!script.contains(&key) && !contents.contains(&format!("{key}'")));
-        assert!(
-            script.contains(&format!(
-                "'http://127.0.0.1:43999/api/v1/agent-events/{sid}'"
-            )),
-            "{script}"
-        );
+        assert_eq!(start["hooks"][0]["timeout"], 10);
         let hdr_path = statusline_header_path(&rt, &sid);
-        assert!(
-            script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
-            "{script}"
+        let command = start["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(
+            command,
+            crate::agent_hook::command(
+                crate::agent_hook::Mode::SessionStart,
+                43999,
+                &sid,
+                &hdr_path,
+                None
+            )
+            .unwrap()
         );
         assert!(
-            script.contains("|| :") && script.ends_with("exit 0\n"),
-            "{script}"
+            command.contains(&format!(
+                " agent-hook session-start --port 43999 --session {sid} --header "
+            )),
+            "{command}"
         );
-        // Neither generated curl reads the user's `.curlrc` (`-q` first) or
-        // goes through a proxy from the environment.
-        let statusline = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
-        for text in [&script, &statusline] {
-            assert!(text.contains("curl -q --noproxy '*' -s"), "{text}");
-            assert_eq!(text.matches("curl ").count(), 1, "{text}");
-        }
+        assert!(!command.contains(&key), "{command}");
+        assert!(!value["statusLine"]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&key));
         assert_eq!(
             std::fs::read_to_string(&hdr_path).unwrap(),
             format!("Authorization: Bearer {key}\n")
         );
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&hdr_path), 0o600);
-        assert_eq!(mode(&script_path), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hdr_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         // No theme requested: the settings stay hooks-only (a user with an
         // explicit theme choice is never overridden).
         assert!(value.get("theme").is_none());
@@ -1797,7 +1922,12 @@ mod tests {
                 "mcp__chimaera__browser_pages",
             ])
         );
-        assert_eq!(mode(&path), 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     /// The session files' folders are private: a folder of ours that is too
@@ -1806,6 +1936,9 @@ mod tests {
     /// replaced with its mode from the first byte, whatever the old one was
     /// (a link included). Another user's folder needs root to set up: that
     /// refusal is `chimaera_core::ensure_private_dir`'s own, tested there.
+    // Modes, uids and links are Unix's; on Windows the profile's ACL is the
+    // privacy (`private_dir`).
+    #[cfg(unix)]
     #[test]
     fn session_files_go_only_into_private_folders() {
         use std::os::unix::fs::PermissionsExt;
@@ -1849,6 +1982,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         write_mcp_config(&rt, "s-2", "k2", 9).unwrap();
@@ -1918,6 +2052,7 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -1926,7 +2061,7 @@ mod tests {
         // The hooks still ride along untouched.
         assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
     }
 
     /// The Mastermind's harness gating rides the generated settings: ask
@@ -1952,6 +2087,7 @@ mod tests {
             Some(MastermindMode::Ask),
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -1988,7 +2124,7 @@ mod tests {
             ])
         );
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
 
         // The workspace's extras ride along — but an ask-first
         // Mastermind's sends keep their prompt.
@@ -2004,6 +2140,7 @@ mod tests {
             Some(MastermindMode::Ask),
             &extras,
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
@@ -2017,7 +2154,7 @@ mod tests {
         // The hooks still ride along untouched.
         assert_eq!(value["hooks"]["Stop"][0]["hooks"][0]["type"], "http");
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
 
         let sid = fresh_session_id();
         let path = write_settings(
@@ -2030,22 +2167,23 @@ mod tests {
             Some(MastermindMode::Auto),
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["permissions"]["allow"], json!(["mcp__chimaera"]));
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
     }
 
-    /// An agy terminal's session settings: the same heartbeat wrapper, which
-    /// reports the conversation id, with agy's default line kept when the
-    /// user has no statusLine of their own.
+    /// An agy terminal's session settings: the same status line command,
+    /// which reports the conversation id, with agy's default line kept when
+    /// the user has no statusLine of their own.
     #[test]
     fn agy_settings_report_the_conversation_and_keep_the_tui_as_it_was() {
         let rt = run_dir();
-        // No statusLine of the user's: the wrapper prints nothing and agy's
+        // No statusLine of the user's: the command prints nothing and agy's
         // default line stays (stack_with_default).
         let sid = fresh_session_id();
         let path = write_agy_settings(&rt, &sid, "k", 43999, None)
@@ -2053,24 +2191,24 @@ mod tests {
             .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let script_path = statusline_script_path(&rt, &sid);
+        let header = statusline_header_path(&rt, &sid);
         assert_eq!(
             value,
             json!({"statusLine": {
                 "type": "command",
-                "command": format!("'{}'", script_path.to_string_lossy()),
+                "command": crate::agent_hook::command(
+                    crate::agent_hook::Mode::StatusLine, 43999, &sid, &header, None
+                ).unwrap(),
                 "stack_with_default": true,
             }})
         );
-        let script = std::fs::read_to_string(&script_path).unwrap();
-        assert!(script.contains("?event=statusline"), "{script}");
-        assert!(
-            !script.contains("printf '%s\\n'"),
-            "no passthrough: {script}"
+        assert_eq!(
+            std::fs::read_to_string(&header).unwrap(),
+            "Authorization: Bearer k\n"
         );
         let first = sid;
 
-        // The user's own line keeps rendering through the wrapper, with its
+        // The user's own line keeps rendering through the command, with its
         // other keys (and its own stacking choice) as they were.
         let sid = fresh_session_id();
         let user = json!({"type": "command", "command": "my-line --short", "padding": 1});
@@ -2081,65 +2219,35 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["statusLine"]["padding"], 1);
         assert!(value["statusLine"].get("stack_with_default").is_none());
-        let script = std::fs::read_to_string(statusline_script_path(&rt, &sid)).unwrap();
-        assert!(script.contains("| my-line --short"), "{script}");
+        let user_file = user_line_path(&rt, &sid);
+        assert_eq!(
+            value["statusLine"]["command"],
+            json!(crate::agent_hook::command(
+                crate::agent_hook::Mode::StatusLine,
+                43999,
+                &sid,
+                &statusline_header_path(&rt, &sid),
+                Some(&user_file),
+            )
+            .unwrap())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_file).unwrap(),
+            "my-line --short"
+        );
         for sid in [first, sid] {
             std::fs::remove_file(settings_path(&rt, &sid)).ok();
-            std::fs::remove_file(statusline_script_path(&rt, &sid)).ok();
             std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+            std::fs::remove_file(user_line_path(&rt, &sid)).ok();
         }
 
-        // A line the wrapper can't reproduce stays the user's: no settings.
-        let multi = json!({"type": "command", "command": "a\nb"});
+        // A line of another type than `command` stays the user's: no settings.
+        let widget = json!({"type": "widget"});
         assert!(
-            write_agy_settings(&rt, &fresh_session_id(), "k", 43999, Some(&multi))
+            write_agy_settings(&rt, &fresh_session_id(), "k", 43999, Some(&widget))
                 .unwrap()
                 .is_none()
         );
-    }
-
-    /// The wrapper's throttle lets a changed conversation id through at
-    /// once (agy names it on the paint after the first prompt, which may
-    /// fall inside the 2 s window), parsed with no fork in either spacing.
-    #[test]
-    fn a_changed_conversation_id_passes_the_statusline_throttle() {
-        let rt = run_dir();
-        use std::io::Write;
-        let sid = fresh_session_id();
-        let script = write_statusline_script(&rt, &sid, "k", 9, None).unwrap();
-        let conv = statusline_script_path(&rt, &sid).with_extension("conv");
-        let run = |input: &str| {
-            let mut child = std::process::Command::new("sh")
-                .arg(&script)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-            assert!(child.wait().unwrap().success());
-            std::fs::read_to_string(&conv).unwrap_or_default()
-        };
-        assert_eq!(run(r#"{"conversation_id": "", "model": {}}"#), "");
-        assert_eq!(
-            run(r#"{"conversation_id": "1f0c2a9e-77b1", "model": {}}"#),
-            "1f0c2a9e-77b1",
-            "a new id inside the window still posts"
-        );
-        assert_eq!(run(r#"{"model":{},"conversation_id":"conv-2"}"#), "conv-2");
-        // Claude's input names no conversation: the throttle alone decides.
-        assert_eq!(run(r#"{"session_id": "abc"}"#), "");
-        for path in [
-            statusline_script_path(&rt, &sid),
-            statusline_script_path(&rt, &sid).with_extension("stamp"),
-            conv,
-            statusline_header_path(&rt, &sid),
-        ] {
-            std::fs::remove_file(path).ok();
-        }
     }
 
     #[test]
@@ -2163,17 +2271,55 @@ mod tests {
         assert_eq!(agy_conversation_id(&json!({})), None);
     }
 
-    /// The statusline heartbeat: the settings point `statusLine` at a
-    /// generated wrapper that tees stdin to the ingest route in the
-    /// background. With no user statusline the wrapper prints nothing; a
-    /// user command is piped the same stdin (their TUI looks unchanged); an
-    /// un-embeddable user statusLine suppresses injection entirely.
+    /// With no Git Bash on Windows (`git_bash::hook_shell`), Chimaera's two
+    /// commands name PowerShell, so claude doesn't warn about them; the
+    /// `http` hooks never run in a shell and stay as they are. With no
+    /// shell given, the commands carry none (claude's default).
     #[test]
-    fn settings_statusline_wrapper_preserves_user_statusline() {
+    fn hook_shell_rides_both_commands_only() {
         let rt = run_dir();
-        use std::os::unix::fs::PermissionsExt;
+        let read = |shell: Option<&str>| {
+            let path = write_settings(
+                &rt,
+                &fresh_session_id(),
+                &fresh_agent_key(),
+                43999,
+                None,
+                None,
+                None,
+                &[],
+                Compaction::default(),
+                shell,
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap())
+                .unwrap()
+        };
+        let value = read(Some("powershell"));
+        assert_eq!(
+            value["hooks"]["SessionStart"][0]["hooks"][0]["shell"],
+            "powershell"
+        );
+        assert_eq!(value["statusLine"]["shell"], "powershell");
+        assert!(value["hooks"]["Stop"][0]["hooks"][0].get("shell").is_none());
+        let value = read(None);
+        assert!(value["hooks"]["SessionStart"][0]["hooks"][0]
+            .get("shell")
+            .is_none());
+        assert!(value["statusLine"].get("shell").is_none());
+    }
 
-        // (a) No user statusline: wrapper injected, prints nothing itself.
+    /// The statusline heartbeat: the settings point `statusLine` at this
+    /// binary's `agent-hook statusline`, which posts stdin to the ingest
+    /// route. With no user statusline it prints nothing; a user command
+    /// rides its own file (`--passthrough-file`), whatever it holds, and is
+    /// run with the same stdin (their TUI looks unchanged); a user statusLine
+    /// that isn't a command suppresses injection entirely.
+    #[test]
+    fn settings_statusline_command_preserves_user_statusline() {
+        let rt = run_dir();
+
+        // (a) No user statusline: the command, naming the header file only.
         let sid = fresh_session_id();
         let key = fresh_agent_key();
         let path = write_settings(
@@ -2186,63 +2332,56 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let script_path = statusline_script_path(&rt, &sid);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        let header = statusline_header_path(&rt, &sid);
         assert_eq!(value["statusLine"]["type"], "command");
-        // Shell-quoted: claude runs the command through a shell, and the
-        // state-home path may carry whitespace.
         assert_eq!(
             value["statusLine"]["command"],
-            json!(format!("'{}'", script_path.to_string_lossy()))
+            json!(crate::agent_hook::command(
+                crate::agent_hook::Mode::StatusLine,
+                43999,
+                &sid,
+                &header,
+                None
+            )
+            .unwrap())
+        );
+        let command = value["statusLine"]["command"].as_str().unwrap();
+        assert!(
+            command.contains(&format!(
+                " agent-hook statusline --port 43999 --session {sid} --header "
+            )),
+            "{command}"
         );
         assert!(value["statusLine"].get("padding").is_none());
-        let script = std::fs::read_to_string(&script_path).unwrap();
-        // The URL is SECRET-FREE — the key must NOT ride the curl argv (it is
-        // world-readable via /proc on shared login nodes).
-        let url = format!("http://127.0.0.1:43999/api/v1/agent-events/{sid}?event=statusline");
-        assert!(script.contains(&format!("'{url}'")), "{script}");
-        assert!(
-            !script.contains(&key),
-            "the key must never appear in the argv: {script}"
-        );
-        assert!(!script.contains("?key="), "no key in the URL: {script}");
-        // The key rides a 0600 header file curl reads via `-H @file`.
-        let hdr_path = statusline_header_path(&rt, &sid);
-        assert!(
-            script.contains(&format!("-H @'{}'", hdr_path.to_string_lossy())),
-            "{script}"
-        );
-        let hdr = std::fs::read_to_string(&hdr_path).unwrap();
-        assert_eq!(hdr, format!("Authorization: Bearer {key}\n"));
-        let hdr_mode = std::fs::metadata(&hdr_path).unwrap().permissions().mode();
-        assert_eq!(hdr_mode & 0o777, 0o600, "the header file is owner-only");
-        // The POST is backgrounded (never delays a user statusline) and the
-        // wrapper's only output line is the optional passthrough — absent here.
-        assert!(script.contains(">/dev/null 2>&1 &"), "{script}");
-        assert_eq!(script.matches("printf '%s' \"$input\"").count(), 1);
-        // The stamp read is the zero-fork `read` builtin, corrupt-safe.
-        assert!(script.contains("IFS= read -r last <"), "{script}");
-        // Fork throttle: claude repaints continuously while streaming; the
-        // POST (and its curl fork) is gated on a ≥2s epoch stamp — login-node
-        // fork churn is a review criterion.
-        assert!(script.contains("-ge 2"), "{script}");
-        assert!(script.contains(".stamp"), "{script}");
-        // Executable, owner-only.
-        let mode = std::fs::metadata(&script_path)
+        // No script is written for it any more: the session's files are the
+        // settings, the MCP config (not here) and the key's header.
+        let mut files: Vec<String> = std::fs::read_dir(rt.join("agents"))
             .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
-        std::fs::remove_file(&hdr_path).ok();
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&sid))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                format!("{sid}-settings.json"),
+                format!("{sid}-statusline.hdr")
+            ]
+        );
+        std::fs::remove_file(&header).ok();
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(&script_path).ok();
 
-        // (b) A user statusline command: piped the same stdin, padding kept.
+        // (b) A user statusline command, on every platform: it runs through
+        // the command from its file, padding kept. Quotes, `$(…)`,
+        // backslashes and line breaks no command line could carry everywhere.
         let sid = fresh_session_id();
-        let user = json!({"type": "command", "command": "my-status --flag", "padding": 0});
+        let theirs = "node \"C:\\My Tools\\line.js\" --x $(date) `y`\nexit 0";
+        let user = json!({"type": "command", "command": format!("  {theirs}\n"), "padding": 0});
         let path = write_settings(
             &rt,
             &sid,
@@ -2253,54 +2392,74 @@ mod tests {
             None,
             &[],
             Compaction::default(),
+            None,
         )
         .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["statusLine"]["padding"], 0);
-        let script_path = statusline_script_path(&rt, &sid);
-        let script = std::fs::read_to_string(&script_path).unwrap();
-        assert!(
-            // %s\n: the command substitution stripped the trailing newline;
-            // line-oriented user statuslines need it back.
-            script.contains("printf '%s\\n' \"$input\" | my-status --flag"),
-            "{script}"
-        );
-        // The wrapper is a real sh program: it must at least parse.
-        let parses = std::process::Command::new("/bin/sh")
-            .arg("-n")
-            .arg(&script_path)
-            .status()
-            .unwrap()
-            .success();
-        assert!(parses, "{script}");
+        let user_file = user_line_path(&rt, &sid);
+        let command = value["statusLine"]["command"].as_str().unwrap();
+        assert!(command.contains(" --passthrough-file "), "{command}");
+        assert!(!command.contains("My Tools"), "{command}");
+        assert_eq!(std::fs::read_to_string(&user_file).unwrap(), theirs);
+        // Respawned with no statusLine of theirs any more: the command file
+        // goes, so a reused settings file's line prints nothing.
+        refresh_user_line(&rt, &sid, None).unwrap();
+        assert!(!user_file.exists());
+        refresh_user_line(&rt, &sid, Some(&user)).unwrap();
+        assert_eq!(std::fs::read_to_string(&user_file).unwrap(), theirs);
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+        std::fs::remove_file(&user_file).ok();
         std::fs::remove_file(&path).ok();
-        std::fs::remove_file(&script_path).ok();
 
-        // (c) A user statusLine we can't reproduce (multi-line command or a
-        // non-command type): no injection at all — theirs applies untouched.
-        for user in [
-            json!({"type": "command", "command": "line1\nline2"}),
-            json!({"type": "widget"}),
-        ] {
-            let sid = fresh_session_id();
-            let path = write_settings(
-                &rt,
-                &sid,
-                &key,
-                43999,
-                None,
-                Some(&user),
-                None,
-                &[],
-                Compaction::default(),
-            )
-            .unwrap();
-            let value: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert!(value.get("statusLine").is_none(), "{user}");
-            assert!(!statusline_script_path(&rt, &sid).exists());
-            std::fs::remove_file(&path).ok();
-        }
+        // (c) A user statusLine we can't reproduce (a non-command type): no
+        // injection at all — theirs applies untouched.
+        let user = json!({"type": "widget"});
+        let sid = fresh_session_id();
+        let path = write_settings(
+            &rt,
+            &sid,
+            &key,
+            43999,
+            None,
+            Some(&user),
+            None,
+            &[],
+            Compaction::default(),
+            None,
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.get("statusLine").is_none(), "{value}");
+        std::fs::remove_file(statusline_header_path(&rt, &sid)).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The files a session ends with are the ones it wrote, plus the scripts
+    /// an earlier version wrote for it.
+    #[test]
+    fn session_file_paths_cover_the_stamps_and_the_old_scripts() {
+        let rt = std::path::Path::new("/run/u");
+        let names: Vec<String> = session_file_paths(rt, "s-1")
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let ext = if cfg!(windows) { "ps1" } else { "sh" };
+        assert_eq!(
+            names,
+            [
+                "s-1-settings.json".to_string(),
+                "s-1-mcp.json".into(),
+                "s-1-fork-context.txt".into(),
+                "s-1-statusline.stamp".into(),
+                "s-1-statusline.conv".into(),
+                "s-1-statusline.hdr".into(),
+                "s-1-statusline.user".into(),
+                format!("s-1-statusline.{ext}"),
+                format!("s-1-hook.{ext}"),
+            ]
+        );
     }
 }

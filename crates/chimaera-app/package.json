@@ -7,7 +7,8 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "tauri": "tauri",
-    "icon": "node scripts/gen-icon.mjs && tauri icon icons/icon.png -o icons"
+    "icon": "node scripts/gen-icon.mjs && tauri icon icons/icon.png -o icons",
+    "icon:windows": "node scripts/gen-windows-assets.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.3"

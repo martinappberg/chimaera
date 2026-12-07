@@ -1001,6 +1001,14 @@ async fn switch_to_pty(
         codex_theme,
         fork_context_file.as_deref(),
     );
+    argv.extend(
+        crate::runtimes::managed_tui_args_for(
+            recipe.kind,
+            crate::runtimes::owns_binary(state, &recipe.bin),
+            &recipe.bin,
+        )
+        .await,
+    );
     if recipe.kind == AgentKind::Codex {
         let at = crate::lock(&state.settings).auto_compact_at();
         crate::launcher::push_codex_compact_at(&mut argv, at);
@@ -1024,6 +1032,9 @@ async fn switch_to_pty(
         crate::runtimes::owns_binary(state, &recipe.bin),
     ));
     crate::shell_env::overlay(&mut env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut env).await;
     let env_remove = crate::api::spawn_env_remove(&env);
     let opts = chimaera_pty::SpawnOpts {
         cwd: recipe.workspace_root,
@@ -1115,7 +1126,7 @@ pub(crate) fn chat_session_json(
     let mut row = json!({
         "id": info.id,
         "name": info.agent,
-        "cwd": info.cwd,
+        "cwd": chimaera_core::paths::wire_path(&info.cwd),
         "cols": 0,
         "rows": 0,
         "created_at": info.created_at_ms / 1000,
@@ -1127,7 +1138,7 @@ pub(crate) fn chat_session_json(
         // the pin and stops deriving a name over it).
         "renamed": agent.is_some_and(|a| a.custom_title.is_some()),
         "phase": "unknown",
-        "cwd_current": info.cwd,
+        "cwd_current": chimaera_core::paths::wire_path(&info.cwd),
         "exec_stage": null,
         "workspace_id": workspace_id,
         "kind": "agent",
@@ -1335,17 +1346,17 @@ async fn resolve_respawn_inputs(
         // The presence checks and the refresh (a read, maybe a rewrite) are
         // blocking fs: one trip off the reactor.
         let (probe_settings, probe_mcp) = (settings_path.clone(), mcp_path.clone());
-        // The reused settings name the SessionStart hook script and its
-        // header file: written again, since a scrub may have taken them
-        // alone (the hook would fail at every start and compaction).
-        let hook = crate::lock(&state.agents).get(id).map(|record| {
-            (
-                state.runtime_dir(),
-                id.to_string(),
-                record.key.clone(),
-                state.port,
-            )
-        });
+        // The reused settings' status line and SessionStart hook read the
+        // key's header file: written again, since a scrub may have taken it
+        // alone (the hook would fail at every start and compaction). So is
+        // the user's own status line command the status line runs.
+        let hook = crate::lock(&state.agents)
+            .get(id)
+            .map(|record| (state.runtime_dir(), id.to_string(), record.key.clone()));
+        let (user_settings, root) = (
+            state.claude_settings_path.clone(),
+            workspace_root.to_path_buf(),
+        );
         // A file the refresh can't use (cut short by a full disk, say) is
         // regenerated like a scrubbed one: refusing would fail every later
         // rewind and view switch of the session with no way out.
@@ -1355,9 +1366,12 @@ async fn resolve_respawn_inputs(
             }
             let refreshed = crate::agents::refresh_settings_compaction(&probe_settings, compaction)
                 .and_then(|()| match &hook {
-                    Some((runtime, id, key, port)) => {
-                        crate::agents::write_hook_script(runtime, id, key, *port).map(|_| ())
-                    }
+                    Some((runtime, id, key)) => crate::agents::write_header_file(runtime, id, key)
+                        .and_then(|_| {
+                            let user =
+                                crate::runtimes::claude_statusline_config(&user_settings, &root);
+                            crate::agents::refresh_user_line(runtime, id, user.as_ref())
+                        }),
                     None => Ok(()),
                 });
             match refreshed {
@@ -1383,10 +1397,10 @@ async fn resolve_respawn_inputs(
                 .map(|record| record.key.clone())
                 .ok_or_else(|| "agent session state is missing".to_string())?;
             let mastermind = crate::workspaces::workspace_mastermind_mode(state, workspace_id, id);
-            let (theme_set, user_statusline) =
+            let gates =
                 crate::runtimes::claude_settings_gates(&state.claude_settings_path, workspace_root)
                     .await;
-            let settings_theme = (!theme_set).then_some(theme);
+            let settings_theme = (!gates.theme_set).then_some(theme);
             let plugin_tools = crate::plugins::spawn_allow(state, workspace_id).await;
             let settings = crate::agents::write_settings(
                 &state.runtime_dir(),
@@ -1394,10 +1408,11 @@ async fn resolve_respawn_inputs(
                 &key,
                 state.port,
                 settings_theme,
-                user_statusline.as_ref(),
+                gates.statusline.as_ref(),
                 mastermind,
                 &plugin_tools,
                 claude_compaction(state, resume),
+                gates.hook_shell,
             )
             .map_err(|err| err.to_string())?;
             let mcp = crate::agents::write_mcp_config(&state.runtime_dir(), id, &key, state.port)
@@ -3606,10 +3621,10 @@ pub(crate) async fn spawn_fresh_chat_at(
         let settings_dir = crate::lock(&state.worktree_setups)
             .get(&id)
             .map_or_else(|| root.clone(), |setup| setup.mirrors.clone());
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &settings_dir)
                 .await;
-        let settings_theme = (!theme_set).then_some(spec.theme.as_str());
+        let settings_theme = (!gates.theme_set).then_some(spec.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         // A branch starts from its parent's pick.
         let mut compaction = claude_compaction(
@@ -3623,10 +3638,11 @@ pub(crate) async fn spawn_fresh_chat_at(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             spec.mastermind,
             &plugin_tools,
             compaction,
+            gates.hook_shell,
         )
         .map_err(ChatSpawnFailure::Internal)?;
         let m = crate::agents::write_mcp_config(&state.runtime_dir(), &id, &key, state.port)
@@ -3822,6 +3838,18 @@ fn conversation_auto_compact(state: &AppState, native: &str) -> Option<bool> {
     state.chat.index().settings(native).auto_compact
 }
 
+/// An Antigravity chat's startup deadline, in place of the drivers' 60 s.
+/// agy (a 280 MB Go program) starts slowly while the computer's CPUs are
+/// saturated: on Windows its `initialize` answered after 29 s and 46 s and
+/// `session/new` after 46 s and past 75 s under parallel builds, against 2 s
+/// idle (PROTOCOL.md, ACP › Runtimes). Three minutes covers those with room
+/// and still ends a hung agent. A start slower than that (none answered
+/// within 300 s with twice as many busy threads as CPUs) fails with a reason
+/// that says the agent was still starting. agy reads `GOMAXPROCS`, and one
+/// thread starts it in 20 s even then, but an agent's tools would inherit
+/// the variable, so a chat never sets it.
+const AGY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 pub(crate) async fn spawn_chat_session(
     state: &Arc<AppState>,
     id: String,
@@ -3986,6 +4014,9 @@ pub(crate) async fn spawn_chat_session(
     let argv = crate::launcher::wrap_login_shell(&crate::launcher::login_shell(), argv);
     let mut spec =
         chimaera_agent::driver::SpawnSpec::new(id.clone(), argv, recipe.workspace_root.clone());
+    if recipe.kind == AgentKind::Antigravity {
+        spec.handshake_timeout = AGY_HANDSHAKE_TIMEOUT;
+    }
     // A chat whose worktree is still being checked out starts its driver
     // now and its process once the folder exists.
     spec.start_gate = crate::lock(&state.worktree_setups)
@@ -4053,6 +4084,9 @@ pub(crate) async fn spawn_chat_session(
     // Last, so everything set above wins: what the user's rc files export
     // (the login wrap reads the profile only).
     crate::shell_env::overlay(&mut spec.env).await;
+    let folder =
+        crate::environment::prelude_folder(state, &recipe.workspace_id, &recipe.workspace_root);
+    crate::environment::overlay_prelude(prelude.as_deref(), &folder, &mut spec.env).await;
     // Strip the daemon's own launcher context (same set the PTY path removes)
     // so a chimaera launched from inside an agent can't leak that context into
     // the chat agent it spawns. Built once every add is in: the two must stay
@@ -4275,9 +4309,9 @@ pub(crate) async fn resurrect_chat(
     // Regenerate the per-session hook/mcp files (claude only) against THIS
     // daemon's port — the runtime dir is not durable across a restart.
     let (settings, mcp_config) = if agent.kind == AgentKind::Claude {
-        let (theme_set, user_statusline) =
+        let gates =
             crate::runtimes::claude_settings_gates(&state.claude_settings_path, &root).await;
-        let settings_theme = (!theme_set).then_some(entry.theme.as_str());
+        let settings_theme = (!gates.theme_set).then_some(entry.theme.as_str());
         let plugin_tools = crate::plugins::spawn_allow(state, &workspace.id).await;
         let s = crate::agents::write_settings(
             &state.runtime_dir(),
@@ -4285,10 +4319,11 @@ pub(crate) async fn resurrect_chat(
             &key,
             state.port,
             settings_theme,
-            user_statusline.as_ref(),
+            gates.statusline.as_ref(),
             mastermind_mode,
             &plugin_tools,
             claude_compaction(state, agent.resume.as_deref()),
+            gates.hook_shell,
         )?;
         let m = crate::agents::write_mcp_config(&state.runtime_dir(), &entry.id, &key, state.port)?;
         (Some(s), Some(m))

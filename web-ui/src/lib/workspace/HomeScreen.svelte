@@ -29,10 +29,14 @@
     clusterSetLoginServe,
     shutdownHost,
     updateLocalDaemon,
+    wslBetaStatus,
     type ConnectProgress,
     type HostState,
     type LocalDaemonState,
+    type WslBetaStatus,
   } from "../net/native";
+  import WslBetaNotice from "./WslBetaNotice.svelte";
+  import { requestSettingsSection } from "../settings/jump";
   import { computeStatus } from "./compute";
   import ComputeBanner from "./ComputeBanner.svelte";
   import { clusterNow, clusterOverviews } from "./clusterStore.svelte";
@@ -251,6 +255,8 @@
   // --- local daemon build parity (native shell, local window only) ------------
 
   let localState = $state<LocalDaemonState | null>(null);
+  /** What the Windows app found of its WSL2 beta; null = nothing to say. */
+  let wslBeta = $state<WslBetaStatus | null>(null);
   let localUpdating = $state(false);
   let localError = $state<string | null>(null);
 
@@ -360,6 +366,7 @@
     // build exists.
     if (hostLabel === "local") {
       void checkAppUpdate().then((v) => (appUpdate = v));
+      void wslBetaStatus().then((s) => (wslBeta = s));
     }
     const unlisteners: Array<() => void> = [];
     // A cluster's workspaces changed (a start, stop, or handoff — from this
@@ -684,9 +691,10 @@
     return node.split(".")[0] || node;
   }
 
-  /** Shorten an absolute path with ~ for scanability. */
+  /** Shorten an absolute path with ~ for scanability (a Windows daemon's
+   *  profile folder `C:/Users/<name>` too). */
   function tildify(path: string): string {
-    const m = path.match(/^\/(?:home|Users)\/[^/]+(\/.*)?$/);
+    const m = path.match(/^(?:\/(?:home|Users)|[A-Za-z]:\/Users)\/[^/]+(\/.*)?$/);
     return m ? `~${m[1] ?? ""}` : path;
   }
 
@@ -1107,6 +1115,18 @@
         {/if}
       {/if}
     </header>
+
+    {#if wslBeta !== null && hostLabel === "local"}
+      <WslBetaNotice
+        status={wslBeta}
+        hasHosts={hosts.length > 0}
+        onAgentSettings={() => {
+          onSettings();
+          requestSettingsSection("Agents");
+        }}
+        onDismissed={() => (wslBeta = null)}
+      />
+    {/if}
 
     <TelemetryNotice />
 

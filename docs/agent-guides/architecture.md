@@ -20,8 +20,8 @@ Views can disconnect without stopping daemon-owned work while the host and daemo
 remain alive. Restart restoration starts new processes and resumes supported
 conversations through their native handles and Chimaera journals; it does not
 preserve shell or agent process state. See [lifecycle and persistence](../features/lifecycle-and-persistence.md).
-The Tauri app is implemented for macOS, Linux and Windows (the Windows engine
-runs in WSL2); see [the native map](../../crates/chimaera-app/AGENTS.md).
+The Tauri app is implemented for macOS, Linux and Windows (Windows runs the
+daemon natively); see [the native map](../../crates/chimaera-app/AGENTS.md).
 
 Cluster connections use `chimaera-remote::cluster` to discover and submit Slurm
 jobs. A job runs `chimaera job-host` on its compute node and opens a separate
@@ -130,7 +130,8 @@ on the alternate screen cannot restore the primary screen's scrollback
 - Hot state (socket, session index, replay rings) on node-local disk
   (`$XDG_RUNTIME_DIR`/`/tmp/chimaera-$UID`) — with the caveat that tmpfs is wiped on
   last-logout and cluster `/tmp` is night-scrubbed; the daemon must treat hot state as
-  reconstructible.
+  reconstructible. Windows has no such scrub (`%LOCALAPPDATA%\chimaera\run`), so the
+  daemon sweeps its stale per-session agent files there itself at start.
 - Durable state as append-only, size-capped JSONL under `~/.chimaera` (opencode's multi-GB
   unbounded-growth mistake is a named anti-goal; HPC home quotas are small).
 - Native conversation stores provide resume handles; Chimaera also persists its
@@ -169,7 +170,9 @@ Sessions run the **real interactive `claude` TUI in a daemon-owned PTY** — the
 mode as an integrated terminal, with Claude Code's own interactive UI and login.
 Billing policy belongs to the provider and must be checked against its current guidance. Chimaerad **never scrapes ANSI for state**; it
 injects Claude Code hooks (`http` type: `Notification(permission_prompt|idle_prompt)`,
-`PermissionRequest`, `Stop`, `StopFailure`, `SessionStart/End` → POST to the daemon) so TUI
+`PermissionRequest`, `Stop`, `StopFailure`, `SessionEnd` → POST to the daemon; `SessionStart`,
+which Claude never runs as `http`, and the status line run the `chimaera agent-hook` command,
+which posts to the same route with the key from a 0600 header file) so TUI
 sessions get reliable needs-attention/finished/errored badges, and rich *read-only* transcript
 rendering comes from the `~/.claude` JSONL. Other interactive TUIs can run in
 PTYs, but Claude's injected-hook attention integration is specific to Claude;
@@ -226,7 +229,7 @@ instinct was "Rust + GPU like Ghostty":
   for raw typing. You keep Ghostty for bare shells; Chimaera is the workbench.
 - The implemented **Tauri 2 native shell** wraps the same UI: real workspace
   windows, remote-host management, native notifications, SSH askpass and a signed
-  updater. Windows runs the daemon in WSL2. The one thing deliberately *not* on the roadmap is a bespoke GPU-native
+  updater. Windows runs the daemon natively. The one thing deliberately *not* on the roadmap is a bespoke GPU-native
   client (GPUI): adversarial review priced it at 18–24 solo-months on a pre-1.0
   Zed-source-as-docs framework, buying only raw-typing latency that WebGL xterm.js mostly
   matches — that's not the optimal build, it's a different and riskier project. The
@@ -631,8 +634,9 @@ keeps auth in the user's HOME (~/.claude + keychain, ~/.codex/auth.json, ~/.gemi
 and managed binaries run as the user with their HOME + login-shell env, so login flows
 are identical regardless of who installed the binary. Design:
 - Daemon downloads OFFICIAL artifacts only (hardcoded curated sources, HTTPS, never
-  sudo) into `~/.chimaera/agents/<agent>/<version>/` with a `bin/` symlink swap; spawn
-  prefers the user's own PATH install, falls back to managed.
+  sudo) into `~/.chimaera/agents/<agent>/<version>/` with a `bin/` symlink swap (on
+  Windows a pointer file; the installer is Rust in the daemon on every platform, not a
+  shell script); spawn prefers the user's own PATH install, falls back to managed.
 - Phase 1 needs NO bundled runtime: claude (official installer, self-contained), codex
   (GitHub release binaries), agy (single Go binary) — only gemini-cli truly needs node.
   Phase 2 (if wanted): an official node runtime under `~/.chimaera/runtimes/` (the
@@ -906,7 +910,7 @@ yielding exact prompt/command/output/exit boundaries and a **structured command 
 session: command, output span, exit code, duration. The daemon exposes an HTTP MCP server
 (config generated next to the per-agent settings file, per-session key auth) with three tools:
 
-- `list_terminals` — linked sessions with name, cwd, shell state, last command + exit.
+- `list_terminals` — linked sessions with name, shell state, the program in front, current cwd, last command + exit.
 - `run_in_terminal` — types only when the shell is **at prompt**; if busy, **queues with a
   timeout** (author decision; the chip shows "queued" so waiting is never invisible), waits
   for the done-marker, returns output + exit code.

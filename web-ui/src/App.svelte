@@ -2,7 +2,7 @@
   import { RecentSessions } from "./lib/workspace/recentSessions";
   import type AgentSetupDialog from "./lib/workspace/AgentSetupDialog.svelte";
   import { agentSetup } from "./lib/workspace/agentSetup";
-  import { agentCatalog } from "./lib/workspace/launcher";
+  import { agentCatalog, watchCatalogOnFocus } from "./lib/workspace/launcher";
   import { LauncherState } from "./lib/workspace/launcherState.svelte";
   import { RecentsRail } from "./lib/workspace/recents.svelte";
   import {
@@ -99,7 +99,7 @@
     type LinkCtrl,
   } from "./lib/workspace/agentLinks";
   import { typeIntoDetachedSession } from "./lib/terminal/ws";
-  import { terminalInput } from "./lib/chat/runCommand";
+  import { lineClear, runShellAt, terminalInput } from "./lib/chat/runCommand";
   import { reconnectingSockets } from "./lib/net/reconnect";
   import { followToBottom, insertIntoComposer } from "./lib/chat/composerBus";
   import { insertReplyTags, quoteTag } from "./lib/chat/replyTags";
@@ -224,7 +224,8 @@
   import { setChatLinkContext } from "./lib/chat/linkContext";
   import type { UrlTarget } from "./lib/terminal/urlLinks";
   import { setUrlPaneOpener, urlMenuEntries } from "./lib/shared/urlOpen";
-  import { basename, fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { fileTabTitles, fsProbe, viewKindFor } from "./lib/previews/files";
+  import { basename, relativeTo } from "./lib/shared/paths";
   import {
     CLOSE_SAVE_DEADLINE_MS,
     dirtyFiles,
@@ -322,7 +323,9 @@
     fontChord,
     isMac,
     isReloadWindowKey,
+    isFullScreenKey,
     matchChord,
+    menuChord,
     REFERENCE_CHORD,
   } from "./lib/shared/keys";
   import {
@@ -336,6 +339,7 @@
     closeThisWindow,
     droppedPaths,
     isNativeShell,
+    nativeMenuAction,
     onMissionControl,
     onFocusSession,
     referencesLocalDrops,
@@ -447,6 +451,8 @@
   import FileTree from "./lib/workspace/FileTree.svelte";
   import SplitTree from "./lib/layout/SplitNode.svelte";
   import Pane from "./lib/layout/Pane.svelte";
+  import type WindowTitleBar from "./lib/layout/WindowTitleBar.svelte";
+  import { titleBarPanes, titleBarRole, windowsShell } from "./lib/layout/windowChrome";
 
   /** macOS workbench windows put the native controls over the webview instead
    *  of spending a separate row on the repeated window title. */
@@ -523,6 +529,18 @@
       (err: unknown) => console.error("job window notices failed to load", err),
     );
   }
+  /** The Windows title bar's controls and app menu — their own chunk,
+   *  loaded only in the Windows app (the row's room is reserved by CSS from
+   *  the first paint, so the late mount moves nothing). */
+  let TitleBarView = $state<typeof WindowTitleBar | null>(null);
+  if (windowsShell) {
+    import("./lib/layout/WindowTitleBar.svelte").then(
+      (m) => {
+        TitleBarView = m.default;
+      },
+      (err: unknown) => console.error("title bar failed to load", err),
+    );
+  }
   /** A cluster workspace window's cluster page (its own chunk), shown over
    *  the workspace in place of the folder picker: this window's chimaera
    *  knows only its one workspace; the cluster page knows them all. */
@@ -559,6 +577,12 @@
     },
   });
   $effect(() => { launcher.adoptCatalog($agentCatalog); });
+  // The rail's new-agent row shows whether its agent is installed: re-read
+  // the catalog when the window regains focus (an install in another
+  // terminal), while a workspace — and so the rail — is on screen.
+  $effect(() => {
+    if (activeWsId !== null) return watchCatalogOnFocus();
+  });
   // --- the rail's Recents section (ended agent conversations) ---
   /** Recents rows, their fit, expand, archive and reopen
    *  (workspace/recents.svelte.ts). Its fit observer is declared here; the
@@ -1122,7 +1146,7 @@
               ? $gitStatus
               : ($gitRepoStatuses.get(repo.path) ?? null);
           if (status !== null && status.repo) {
-            const name = repo.path.split("/").filter(Boolean).pop() ?? repo.path;
+            const name = basename(repo.path) || repo.path;
             return { status, label: repo.kind === "root" ? null : name, path: repo.path };
           }
         }
@@ -1152,6 +1176,14 @@
     mmCfg !== null ? (sessionsById.get(mmCfg.session_id) ?? null) : null,
   );
   const mmCornerPaneId = $derived(zoomedPane?.id ?? topRightPane(layout.root).id);
+  /** The Windows title bar row: the top panes whose tab strips are in it
+   *  (none while the focus strip is the row, or the Mastermind panel holds
+   *  the corner under the window buttons, which then reserves its top). */
+  const titleBarSet = $derived.by(() => {
+    if (!windowsShell || !layoutReady || activeWsId === null || layout.focusMode) return null;
+    const panes = titleBarPanes(zoomedPane ?? layout.root);
+    return mastermindOn && mastermindPanel.open ? { top: panes.top, corner: "" } : panes;
+  });
   let bodyWidth = $state(0);
   // The agent setup dialog opens rarely (a missing or signed-out CLI), so it
   // loads with its first request instead of riding the always-loaded entry.
@@ -1839,31 +1871,7 @@
       );
       // Build-skew + app-update signals for the update toast.
       unlistenAppUpdate = conn.listenAppUpdate();
-      unlistenMenu = asyncDisposer(
-        onMenu((action) => {
-          // Workbench commands wait while a modal asks something.
-          if (modalOpen() && action !== "check-updates") return;
-          switch (action) {
-            case "close-view":
-              if (homeSettingsOpen) homeSettingsOpen = false;
-              else if (activeWsId === null) closeThisWindow();
-              else if (layoutReady) closeView(layout.focusedPaneId);
-              break;
-            case "new-terminal":
-              newShell();
-              break;
-            case "new-agent":
-              launcher.newAgentPrimary();
-              break;
-            case "settings":
-              openSettingsSurface();
-              break;
-            case "check-updates":
-              void checkForUpdates(true);
-              break;
-          }
-        }),
-      );
+      unlistenMenu = asyncDisposer(onMenu(runMenuAction));
       // The local daemon was replaced (self-update): re-home or reload.
       unlistenDaemonMoved = conn.listenLocalDaemonUpdated();
       // This remote window's tunnel dropped or came back.
@@ -2217,7 +2225,8 @@
     if (s === null) return;
     // Asked now, while the drag that just ended is still the system's last:
     // on this computer's own daemon the files are referenced where they are.
-    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths() : null);
+    const files = picked.flatMap(({ file }) => (file === null ? [] : [file]));
+    void dropFilesOnSession(s.id, picked, referencesLocalDrops() ? droppedPaths(files) : null);
   }
 
   /** Upload each dropped file INTO `dir` (a file-manager folder target), then
@@ -2755,10 +2764,9 @@
     // rc files never read it and it is not echoed twice; a shell without the
     // integration gets it after the wait, as typed-ahead input.
     if (!reuse) await waitForPrompt(shellId, RUN_PROMPT_WAIT_MS);
-    // A reused prompt may hold something half-typed: Ctrl-U clears the line
-    // first (bash, zsh and fish, emacs and vi insert modes alike), so the
-    // command never runs glued to it.
-    const text = reuse ? `\x15${input}` : input;
+    // A reused prompt may hold something half-typed: the line is cleared
+    // first (`lineClear`), so the command never runs glued to it.
+    const text = reuse ? `${lineClear(runShellAt(chat.cwd))}${input}` : input;
     // No pooled socket yet (the tab is still mounting): the one-shot socket
     // sends once the server is ready.
     if (!pool.sendText(shellId, text)) typeIntoDetachedSession(shellId, text);
@@ -2902,8 +2910,33 @@
    * platform (tmux Ctrl+B, EOF Ctrl+D, zsh/vim Ctrl+O all reach the PTY
    * untouched). Only the reference chord, Mod+1–9, and the font chords are
    * spec-pinned. Cmd+W/Cmd+T never reach a browser page (the native app
-   * menu carries them instead).
+   * menu carries them instead; on Windows the page runs them, `menuChord`).
    */
+  /** A native menu item, clicked or (Windows) pressed as its chord. */
+  function runMenuAction(action: string): void {
+    // Workbench commands wait while a modal asks something.
+    if (modalOpen() && action !== "check-updates") return;
+    switch (action) {
+      case "close-view":
+        if (homeSettingsOpen) homeSettingsOpen = false;
+        else if (activeWsId === null) closeThisWindow();
+        else if (layoutReady) closeView(layout.focusedPaneId);
+        break;
+      case "new-terminal":
+        newShell();
+        break;
+      case "new-agent":
+        launcher.newAgentPrimary();
+        break;
+      case "settings":
+        openSettingsSurface();
+        break;
+      case "check-updates":
+        void checkForUpdates(true);
+        break;
+    }
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     // A settings row is recording a chord — the press is the recorder's.
     if (isCapturing()) return;
@@ -2917,6 +2950,14 @@
       e.preventDefault();
       e.stopPropagation();
       requestWindowReload();
+      return;
+    }
+    // Toggle Full Screen's F11 in the Windows app: the page has the menu
+    // there, so it runs the chord, modal or not, as the native menu would.
+    if (isNativeShell() && isFullScreenKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void nativeMenuAction("fullscreen");
       return;
     }
     // A shown modal owns the keyboard: workbench chords stand down behind it
@@ -2991,6 +3032,18 @@
         closePicker();
       }
       return;
+    }
+    // The menu's accelerators on Windows, where WebView2 keeps them from the
+    // menu. A page action on the same chord wins (it is the user's binding);
+    // a focused terminal keeps Ctrl+W/Ctrl+T (menuChord).
+    if (hit === null && windowsShell) {
+      const target = e.target;
+      const menu = menuChord(e, target instanceof HTMLElement && target.classList.contains("xterm-helper-textarea"));
+      if (menu !== null) {
+        intercept();
+        runMenuAction(menu);
+        return;
+      }
     }
     if (homeSettingsOpen && e.key === "Escape" && !escapeBelongsElsewhere(e.target)) {
       intercept();
@@ -3729,10 +3782,11 @@
     if (openRequest === null || !layoutReady || workspace === null) return;
     const path = openRequest;
     openRequest = null;
-    const root = workspace.root.replace(/\/+$/, "");
     // Inside this workspace only (the shell copies peeks into the folder it
-    // opened this window on); a `..` segment can't climb back out.
-    if (!path.startsWith(`${root}/`) || path.split("/").includes("..")) return;
+    // opened this window on); a `..` segment (either separator, for a Windows
+    // daemon) can't climb back out.
+    const rel = relativeTo(path, workspace.root);
+    if (rel === null || rel === "." || rel.split(/[\\/]/).includes("..")) return;
     void fsProbe(path).then((found) => {
       if (found === "ok") untrack(() => openFilePath(path));
     });
@@ -4508,6 +4562,9 @@
   // --- layout controller (invoked by the pane tree) -------------------------
 
   const ctrl: LayoutCtrl = {
+    titleBarRole(paneId) {
+      return titleBarRole(titleBarSet, paneId);
+    },
     paneTargets() {
       return panesOf(layout.root).map((p) => ({ id: p.id, number: p.number! })).sort((a, b) => a.number - b.number);
     },
@@ -5017,8 +5074,8 @@
   {/key}
 {/if}
 
-<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay}>
-  {#if nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)}
+<div class="shell" class:native-titlebar-overlay={nativeTitlebarOverlay} class:windows-title-bar={windowsShell}>
+  {#if (nativeTitlebarOverlay && (activeWsId === null || !layout.focusMode)) || (windowsShell && activeWsId === null)}
     <!-- Overlay chrome keeps the native traffic lights but needs an explicit
          drag target. It is control-height over the rail/home's reserved blank
          corner. Focus mode uses the context strip's own full-height drag
@@ -5026,10 +5083,13 @@
          windows never render either target. -->
     <div
       class="native-drag-region"
-      style:right={activeWsId !== null
-        ? `calc(100% - ${railWidth}px)`
-        : "48px"}
+      style:right={windowsShell
+        ? undefined
+        : activeWsId !== null
+          ? `calc(100% - ${railWidth}px)`
+          : "48px"}
       data-tauri-drag-region
+      data-title-drag
       aria-hidden="true"
     ></div>
   {/if}
@@ -5128,7 +5188,7 @@
       </div>
     {/if}
   {:else}
-  <div class="body" bind:clientWidth={bodyWidth}>
+  <div class="body" class:title-row={titleBarSet !== null} bind:clientWidth={bodyWidth}>
     <!-- In focus mode the rail is collapsed and inert until the strip peeks
          it: then it is drawn over the stage, out of flow, so showing it moves
          nothing. `data-overlay` + the `inert` flip tell a native pane view
@@ -5149,7 +5209,7 @@
       onfocusout={onRailFocusOut}
       bind:this={railEl}
     >
-      <div class="workspace">
+      <div class="workspace" data-title-drag={windowsShell ? "" : undefined}>
         <button
           class="ws-btn"
           class:placeholder={workspace === null && activeWsId === null}
@@ -5177,6 +5237,11 @@
           >
             {needsYou}
           </span>
+        {/if}
+        {#if windowsShell}
+          <!-- The header's free space is the window's caption: a long
+               workspace name ellipsizes before it is gone. -->
+          <span class="title-gap" aria-hidden="true"></span>
         {/if}
         <button
           class="rail-collapse"
@@ -6246,7 +6311,11 @@
          says where you are. Hidden whenever the rail is visible. -->
     <!-- Deep native drag regions include the strip's padding and flex gaps;
          Tauri excludes interactive descendants, so its buttons still work. -->
-    <footer class="strip" data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}>
+    <footer
+      class="strip"
+      data-tauri-drag-region={nativeTitlebarOverlay ? "deep" : undefined}
+      data-title-drag={windowsShell ? "" : undefined}
+    >
       {#if !detachedWindow}
         <!-- Sidebar reveal is the MAIN window's affordance. A detached solo
              window offers no rail at all — it is just its pane; the way back
@@ -6347,7 +6416,7 @@
           {/each}
         </div>
       {/if}
-      {#if nativeTitlebarOverlay}
+      {#if nativeTitlebarOverlay || windowsShell}
         <!-- Native focus mode promotes this strip to the titlebar. Keep a
              generous, control-height empty target so dragging never competes
              with the workspace/session buttons. -->
@@ -6388,6 +6457,17 @@
       {/if}
     </footer>
   {/if}
+  {/if}
+  {#if TitleBarView !== null}
+    <!-- Windows: the page draws the title bar (lib/layout/windowChrome.ts).
+         The window's first row reserves the mark's and the buttons' room
+         and makes its free space the drag area. Last in the shell: WebView2
+         resolves overlapping drag and no-drag regions in document order, not
+         by z-order, so the controls must come after the row they sit on. -->
+    <TitleBarView
+      onPageAction={runMenuAction}
+      terminalFocused={() => document.activeElement?.classList.contains("xterm-helper-textarea") === true}
+    />
   {/if}
 </div>
 
@@ -6582,7 +6662,7 @@
 {#if $uploadJobs.length > 0}
   <div class="upload-jobs" role="status" aria-live="polite">
     {#each $uploadJobs as job (job.id)}
-      <div class="upload-job" class:err={job.error !== null}>
+      <div class="upload-job" class:err={job.error !== null} class:notice={job.notice === true}>
         {#if job.error === null}
           {#if job.progress === null}
             <span class="upload-spinner" aria-hidden="true"></span>
@@ -8376,6 +8456,72 @@
     flex: 0 1 auto;
   }
 
+  /* Windows draws its title bar in the page (lib/layout/windowChrome.ts):
+     the window's first row is the title bar. Its left end is the app-menu
+     mark and its right end the window buttons (WindowTitleBar.svelte, fixed
+     over the row), so the row leaves their room; its free space drags the
+     window (data-title-drag, app.css). With the rail shown the row is the
+     rail's workspace header beside the top panes' tab strips, flush with the
+     window's top edge; in focus mode and detached windows the strip is
+     promoted to it, as on macOS. */
+  .windows-title-bar .rail {
+    padding-top: 0;
+  }
+
+  .windows-title-bar .workspace {
+    height: var(--title-bar-height);
+    padding: 0 8px 0 var(--title-menu-width);
+    margin-bottom: 10px;
+  }
+
+  .windows-title-bar .workspace .title-gap {
+    flex: 1 0 var(--title-drag-min);
+    align-self: stretch;
+  }
+
+  /* A peeked rail floats over the stage below the title row (the strip is
+     the row in focus mode): its header is no part of the row, so it neither
+     drags the window nor leaves the mark's room. */
+  .windows-title-bar .rail.peek .workspace {
+    padding-left: 8px;
+    -webkit-app-region: no-drag;
+  }
+
+  .windows-title-bar .body.title-row .stage {
+    padding-top: 0;
+  }
+
+  /* The Mastermind panel holds the corner under the buttons: it starts below
+     them, and the band above it drags like the rest of the row. */
+  .windows-title-bar .body.title-row :global(.mmpanel) {
+    padding-top: var(--title-bar-height);
+    -webkit-app-region: drag;
+  }
+
+  .windows-title-bar .body.title-row :global(.mmpanel > *) {
+    -webkit-app-region: no-drag;
+  }
+
+  .windows-title-bar .strip {
+    order: -1;
+    position: relative;
+    height: var(--title-bar-height);
+    padding: 0 calc(var(--title-controls-width) + 8px) 0 calc(var(--title-menu-width) + 2px);
+    gap: 10px;
+    border-top: none;
+    border-bottom: 1px solid var(--edge);
+  }
+
+  .windows-title-bar .strip .chips {
+    flex: 0 1 auto;
+  }
+
+  .windows-title-bar .native-drag-region {
+    left: var(--title-menu-width);
+    right: var(--title-controls-width);
+    height: var(--title-bar-height);
+  }
+
   .strip-drag {
     align-self: stretch;
     flex: 1 0 80px;
@@ -8888,6 +9034,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* A copy that had to leave links out names them: let it wrap and read. */
+  .upload-job.notice {
+    border-radius: 10px;
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--edge));
+  }
+
+  .upload-job.notice .upload-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .upload-spinner {

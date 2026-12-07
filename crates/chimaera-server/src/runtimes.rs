@@ -3,22 +3,44 @@
 //!
 //! Chimaera installs and updates the agent CLIs itself — credentials stay
 //! entirely the user's (every CLI keeps auth in the user's HOME, and managed
-//! binaries run as the user with their HOME + login-shell env). The daemon
-//! composes a CURATED install script per agent (official artifact sources
-//! only, checksums verified where the source publishes them, never sudo)
-//! and spawns it as an ordinary kind-"shell" session, so the installer
-//! streams into a visible pane: no silent execution.
+//! binaries run as the user with their HOME + login-shell env). The install
+//! is the daemon's own code ([`install`]: official artifact sources only,
+//! checksums verified where the source publishes them, never elevated), the
+//! same on macOS, Linux and Windows, run as a bounded job whose lines the
+//! setup dialog shows (`agent_setup.rs`): no silent execution. Until
+//! 2026-12 it was a `/bin/bash` script per agent in a terminal session; the
+//! notes below still say "the script" where they record what that script
+//! was checked against.
 //!
-//! Layout: `~/.chimaera/agents/<agent>/<version>/bin/<agent>` with an atomic
-//! per-agent symlink swap into `~/.chimaera/agents/bin/` (symlink to a fresh
-//! name, then `mv -f` = rename(2) over the old link). Running sessions keep
-//! their binary across updates; new spawns resolve the new link. A version
+//! Layout: `~/.chimaera/agents/<agent>/<package>/bin/<agent>` with one
+//! pointer per agent in `~/.chimaera/agents/bin/`, moved in one rename
+//! ([`activation`]: a relative symlink on Unix, a small pointer file on
+//! Windows, which needs a privilege to make a symlink). Running sessions keep
+//! their binary across updates; new spawns resolve the new pointer. A package
 //! dir is not always just that one binary: codex ships a package whose
 //! entrypoint needs its siblings, so the whole tree lands around its `bin/`
 //! — and it is the TREE, not just the exec'd inode, that a running session
 //! still needs (it spawns its code-mode host and bundled rg/zsh by path).
 //! Cleanup keeps the activated package and defers while sessions hold shared
 //! usage locks; older workspace daemons also prevent reclamation until closed.
+//! Windows cannot replace or remove a running program's file, so an install
+//! there never writes into a package folder twice, and a folder goes only
+//! once it can be renamed.
+//!
+//! Windows artifacts, read from each vendor's own `install.ps1` on
+//! 2026-12-05 (the scripts as text; no build was fetched): claude
+//! `win32-<x64|arm64>/claude.exe` under the same base and manifest; codex
+//! `codex-package-<arch>-pc-windows-msvc.tar.gz` in the same release and
+//! SUMS file; agy the `windows_<amd64|arm64>` manifest, whose url is the
+//! bare `agy.exe`; cursor `windows/<x64|arm64>/agent-cli-package.zip`,
+//! laid out as its installer leaves it (`versions\<release>\` with the
+//! `cursor-agent` launchers above; the real 2026.12.04-3564be9 zip, fetched
+//! 2026-12-06, holds `cursor-agent.cmd` and `.ps1` around a bundled
+//! `node.exe` + `index.js` and no `.exe`, so a spawn runs that node
+//! directly: `chimaera_core::script_launcher`); grok
+//! `grok-<version>-windows-<arch>.exe`. Not installed on Windows: agy's
+//! separate chat runtime (an agy this new chats through `agy acp`) and
+//! grok's optional hook helpers and bundled Git.
 //!
 //! Artifact sources, each verified against the real endpoint on 2026-07-06:
 //! - claude: `https://downloads.claude.ai/claude-code-releases` — the exact
@@ -58,12 +80,15 @@
 //!   `index.js` chunks and native modules) whose `cursor-agent` script finds
 //!   its siblings through `realpath "$0"`; the whole tree lands as the
 //!   version dir and `bin/cursor` links its entrypoint. The installer's
-//!   `~/.local/bin/{agent,cursor-agent}` links are deliberately not made.
-//! - gemini: no curated install in phase 1 — gemini-cli genuinely needs a
-//!   node runtime (DESIGN: phase 2). POST install returns an honest 400.
+//!   `~/.local/bin/{agent,cursor-agent}` links are deliberately not made,
+//!   and Cursor's own updater is kept from making them
+//!   ([`CURSOR_NO_SELF_UPDATE`]).
+//! - gemini: no curated install — gemini-cli genuinely needs a node
+//!   runtime (DESIGN: phase 2), and the catalog retired it for Antigravity.
 //!
 //! Shims: `~/.chimaera/shims/{claude,codex,gemini,agy}` — tiny sh wrappers
-//! prepended to a chimaera session's PATH via spawn env only. Agent spawns
+//! prepended to a chimaera session's PATH via spawn env only (on Windows a
+//! small `.exe` and its `.shim` config per agent, [`windows_shims`]). Agent spawns
 //! are guaranteed to resolve them (the login-shell wrap re-prepends the dir
 //! via `$CHIMAERA_SHIMS` after profile init), and so are zsh and bash
 //! terminals: shell integration moves the dir back to the front after the
@@ -103,15 +128,18 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::agents::AgentKind;
 use crate::launcher::managed_fallback;
 use crate::AppState;
 
-/// The managed bin dir: one symlink per installed agent, swapped atomically
-/// on install/update. This is also detection's fallback when the login
+pub(crate) mod activation;
+pub(crate) mod install;
+pub(crate) mod windows_shims;
+
+/// The managed bin dir: one pointer per installed agent (`activation`), moved
+/// in one step on install/update. This is also detection's fallback when the login
 /// shell misses.
 pub(crate) fn managed_bin_dir(managed_root: &Path) -> PathBuf {
     managed_root.join("bin")
@@ -162,21 +190,175 @@ pub(crate) fn agy_no_self_update() -> (String, String) {
     (name.to_string(), value.to_string())
 }
 
+/// Cursor's updater never updates the copy it runs from: it installs the
+/// vendor's own layout (read from the 2026.12.04-3564be9 bundles for Windows,
+/// Linux and macOS, and run against a managed copy on Windows, 2026-12-06).
+/// On macOS and Linux that is `~/.local/share/cursor-agent/versions/<release>`,
+/// links `~/.local/bin/{agent,cursor-agent}` and a `~/.local/bin/cursor`
+/// script that hands on to the Cursor editor. On Windows it is
+/// `%LOCALAPPDATA%\cursor-agent` plus a user PATH entry, written even when
+/// nothing is newer. Detection ranks that second copy above the managed
+/// one, so after one update the agent silently stops being Chimaera's, and
+/// its pin no longer holds. The CLI reads its update check from this
+/// variable and refuses, before any network call or write, a URL whose
+/// host is not Cursor's, naming the host in its error ("…not
+/// chimaera-updates-this-cursor."). So a managed copy's `update` and its
+/// TUI's `/update` fail with that hint and change nothing; Chimaera's own
+/// Update replaces the package. [`CURSOR_NO_AUTO_UPDATE`] switches the
+/// TUI's background run off outright.
+pub(crate) const CURSOR_NO_SELF_UPDATE: (&str, &str) = (
+    "AGENT_CLI_UPDATE_CHECK_URL",
+    "https://chimaera-updates-this-cursor/",
+);
+
+/// The Cursor CLI's own (hidden) root option that skips the background work
+/// an interactive or print run starts 2 s in. That work is the update above
+/// ([`CURSOR_NO_SELF_UPDATE`]), and on macOS and Linux, ahead of it, the
+/// Grok Build host switch, which the update-check pin does not reach.
+/// Without it every terminal view of a managed Cursor on Windows wrote the
+/// user PATH entry, and on any platform would install the vendor's copy
+/// once a release is out.
+pub(crate) const CURSOR_NO_AUTO_UPDATE: &str = "--disable-auto-update";
+
 /// The environment a spawn needs because Chimaera manages the binary it
 /// runs. `managed` is detection's verdict (`AgentDetection::managed`), read
 /// on the activation path: a leased, canonicalized path may not start with
-/// a managed root that has a symlinked component. A user's own agy keeps
-/// its updater: that install is theirs.
+/// a managed root that has a symlinked component. A user's own agy or
+/// Cursor keeps its updater: that install is theirs.
 pub(crate) fn managed_agent_env(kind: AgentKind, managed: bool) -> Option<(String, String)> {
-    (kind == AgentKind::Antigravity && managed).then(agy_no_self_update)
+    if !managed {
+        return None;
+    }
+    match kind {
+        AgentKind::Antigravity => Some(agy_no_self_update()),
+        AgentKind::Cursor => {
+            let (name, value) = CURSOR_NO_SELF_UPDATE;
+            Some((name.to_string(), value.to_string()))
+        }
+        _ => None,
+    }
 }
 
-// --- curated install scripts -------------------------------------------------
+/// The arguments a terminal view (the agent's own TUI) or a typed command
+/// adds because Chimaera manages the binary it runs; `managed` as for
+/// [`managed_agent_env`], `no_auto_update` what [`cursor_no_auto_update`]
+/// learned of that Cursor (`None`: not yet). Appended after the launcher's
+/// argv: Cursor's TUI takes no subcommand there, so a root option may come
+/// last.
+///
+/// [`CURSOR_NO_AUTO_UPDATE`] is hidden from Cursor's `--help` and was
+/// checked against one build, and a release that dropped it would refuse to
+/// start with it. So it goes only on a package known to take it; until then
+/// the update-check pin ([`CURSOR_NO_SELF_UPDATE`]) still refuses the update
+/// itself.
+pub(crate) fn managed_tui_args(
+    kind: AgentKind,
+    managed: bool,
+    no_auto_update: Option<bool>,
+) -> Vec<String> {
+    if managed && kind == AgentKind::Cursor && no_auto_update == Some(true) {
+        vec![CURSOR_NO_AUTO_UPDATE.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`managed_tui_args`] for `program`, asking a managed Cursor first
+/// ([`cursor_no_auto_update`]; a known answer costs nothing).
+pub(crate) async fn managed_tui_args_for(
+    kind: AgentKind,
+    managed: bool,
+    program: &Path,
+) -> Vec<String> {
+    let no_auto_update = if managed && kind == AgentKind::Cursor {
+        cursor_no_auto_update(program).await
+    } else {
+        None
+    };
+    managed_tui_args(kind, managed, no_auto_update)
+}
+
+/// Per Cursor package (its program, canonicalized): whether it takes
+/// [`CURSOR_NO_AUTO_UPDATE`]. Asked once per package and process; callers
+/// that arrive while it is being asked share the answer.
+type CursorAnswers = HashMap<PathBuf, Arc<tokio::sync::OnceCell<bool>>>;
+static CURSOR_NO_AUTO_UPDATE_ANSWERS: std::sync::LazyLock<std::sync::Mutex<CursorAnswers>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How long the question may take: a first start of Cursor's bundled node
+/// takes seconds on Windows, more on a busy machine.
+const CURSOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn cursor_package_key(program: &Path) -> PathBuf {
+    chimaera_core::paths::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
+}
+
+/// What is already known of the Cursor at `program`, without asking
+/// (blocking: a canonicalize).
+pub(crate) fn cursor_no_auto_update_known(program: &Path) -> Option<bool> {
+    let key = cursor_package_key(program);
+    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+        .get(&key)
+        .and_then(|answer| answer.get().copied())
+}
+
+/// Tests: set what is known of the Cursor at `program`.
+#[cfg(test)]
+pub(crate) fn remember_cursor_no_auto_update(program: &Path, takes: bool) {
+    let cell = tokio::sync::OnceCell::new_with(Some(takes));
+    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS).insert(cursor_package_key(program), Arc::new(cell));
+}
+
+/// Whether the Cursor at `program` takes [`CURSOR_NO_AUTO_UPDATE`]:
+/// `<program> --disable-auto-update --version` prints the version only when
+/// it does, since Cursor's option parser refuses an unknown root option
+/// before it acts on `--version`. Run with the update-check pin, like every
+/// managed start. `None` when it gave no answer in time: nothing is
+/// remembered, and the next caller asks again.
+pub(crate) async fn cursor_no_auto_update(program: &Path) -> Option<bool> {
+    let program = program.to_path_buf();
+    let key = {
+        let program = program.clone();
+        tokio::task::spawn_blocking(move || cursor_package_key(&program))
+            .await
+            .ok()?
+    };
+    let cell = Arc::clone(
+        crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+            .entry(key)
+            .or_default(),
+    );
+    let ask = || async {
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&program));
+        let (name, value) = CURSOR_NO_SELF_UPDATE;
+        cmd.args([CURSOR_NO_AUTO_UPDATE, "--version"])
+            .env(name, value)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(CURSOR_PROBE_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let takes = out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty();
+        if !takes {
+            tracing::warn!(
+                program = %program.display(),
+                "this Cursor CLI does not take {CURSOR_NO_AUTO_UPDATE}; it starts without it"
+            );
+        }
+        Ok::<bool, ()>(takes)
+    };
+    cell.get_or_try_init(ask).await.ok().copied()
+}
+
+// --- install sources, locks and cleanup ----------------------------------------
 
 /// Official artifact base URLs (see module docs for verification notes).
 /// `agent_updates` probes the same endpoints for latest-version awareness.
 pub(crate) const CLAUDE_DOWNLOAD_BASE: &str = "https://downloads.claude.ai/claude-code-releases";
-const CODEX_RELEASE_BASE: &str = "https://github.com/openai/codex/releases/latest/download";
+pub(crate) const CODEX_RELEASE_BASE: &str =
+    "https://github.com/openai/codex/releases/latest/download";
 /// Pinned inside https://antigravity.google/cli/install.sh (fetched
 /// 2026-07-06); serves `manifests/<platform>.json` with version/url/sha512.
 pub(crate) const AGY_MANIFEST_BASE: &str =
@@ -185,518 +367,10 @@ pub(crate) const AGY_MANIFEST_BASE: &str =
 pub(crate) const CURSOR_INSTALLER: &str = "https://cursor.com/install";
 
 /// Single-quote `s` for sh (`'` becomes `'\''`): every path interpolated
-/// into a generated script or shim lands inside one of these — a quote in
+/// into a generated shim lands inside one of these — a quote in
 /// the prefix must not terminate the quoting context.
 pub(crate) fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// Shared script prelude: strict mode, platform detection, and the helpers
-/// every per-agent script uses. `root` is embedded through `sq` (it is the
-/// daemon's own `~/.chimaera/agents`; no user input reaches it, but a home
-/// directory may still carry a quote).
-fn script_prelude(root: &Path) -> String {
-    format!(
-        r#"set -euo pipefail
-root={root}
-case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo "chimaera: unsupported OS $(uname -s)" >&2; exit 1 ;; esac
-case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) echo "chimaera: unsupported architecture $(uname -m)" >&2; exit 1 ;; esac
-musl=no
-if [ "$os" = linux ]; then
-  if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ] || ldd /bin/ls 2>&1 | grep -q musl; then musl=yes; fi
-fi
-sha256() {{ if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }}
-sha512() {{ if command -v sha512sum >/dev/null 2>&1; then sha512sum "$1"; else shasum -a 512 "$1"; fi | cut -d' ' -f1; }}
-# Atomic activation: symlink under a fresh name, then rename(2) over the old
-# link — readers see the old or the new target, never a missing one.
-swap() {{ # swap <agent> <version>
-  mkdir -p "$root/bin"
-  ln -sfn "../$1/$2/bin/$1" "$root/bin/.$1.new"
-  mv -f "$root/bin/.$1.new" "$root/bin/$1"
-}}
-"#,
-        root = sq(&root.display().to_string()),
-    )
-}
-
-/// The curated install/update script for one agent, or `None` when no
-/// phase-1 managed install exists (gemini needs a node runtime). The daemon
-/// composes this itself — never from the client — and every script ends by
-/// printing the installed version through the swapped symlink.
-pub(crate) fn install_script(kind: AgentKind, managed_root: &Path) -> Option<String> {
-    let prelude = script_prelude(managed_root);
-    let body = match kind {
-        AgentKind::Claude => format!(
-            r#"base='{base}'
-echo "chimaera: installing Claude Code from $base into $root/claude"
-case "$arch" in x86_64) carch=x64 ;; *) carch=arm64 ;; esac
-platform="$os-$carch"
-[ "$musl" = yes ] && platform="$os-$carch-musl"
-version="$(curl -fsSL "$base/latest")"
-# The version builds filesystem paths and echo lines: anything outside
-# [0-9.A-Za-z-] (traversal, control bytes) is refused, unechoed.
-case "$version" in
-  *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected version string from $base/latest" >&2; exit 1 ;;
-  [0-9]*.[0-9]*) ;;
-  *) echo "chimaera: unexpected version '$version' from $base/latest" >&2; exit 1 ;;
-esac
-manifest="$(curl -fsSL "$base/$version/manifest.json")"
-if [[ "$manifest" =~ \"$platform\"[^}}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-f0-9]{{64}})\" ]]; then
-  checksum="${{BASH_REMATCH[1]}}"
-else
-  echo "chimaera: no checksum for $platform in the release manifest" >&2; exit 1
-fi
-tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-claude.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
-echo "chimaera: fetching claude $version ($platform)"
-curl -fsSL -o "$tmp/claude" "$base/$version/$platform/claude"
-actual="$(sha256 "$tmp/claude")"
-if [ "$actual" != "$checksum" ]; then
-  echo "chimaera: sha256 mismatch (expected $checksum, got $actual)" >&2; exit 1
-fi
-chmod +x "$tmp/claude"
-dest="$root/claude/$version/bin"
-mkdir -p "$dest"
-mv -f "$tmp/claude" "$dest/claude"
-swap claude "$version"
-echo "chimaera: installed claude -> $root/bin/claude"
-"$root/bin/claude" --version
-"#,
-            base = CLAUDE_DOWNLOAD_BASE,
-        ),
-        // The codex-package-<triple>.tar.gz variant, not the bare
-        // codex-<triple>.tar.gz: only the package variant is covered by the
-        // release's published codex-package_SHA256SUMS, and its bin/codex is
-        // byte-identical to the bare binary (verified at rust-v0.142.5).
-        //
-        // The WHOLE package tree lands under the version dir, not just its
-        // bin/codex entrypoint: codex resolves its companions relative to
-        // its own executable. Extracting the entrypoint alone shipped a
-        // codex whose code mode fails closed at runtime ("failed to spawn
-        // code-mode host .../codex/0.152.0/bin/codex-code-mode-host: host
-        // executable was not found" — field failure on 0.152.0), and whose
-        // shell tooling has no bundled rg/zsh/bwrap to reach either
-        // (codex-package.json declares both companion dirs).
-        AgentKind::Codex => format!(
-            r#"base='{base}'
-case "$os" in darwin) triple="$arch-apple-darwin" ;; *) triple="$arch-unknown-linux-musl" ;; esac
-echo "chimaera: installing Codex from $base into $root/codex"
-tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-codex.XXXXXX")"
-# The package extracts next to its destination rather than into $tmp, so
-# activation is a rename(2) on one filesystem instead of a ~270 MB copy off
-# a (commonly tmpfs or node-local) TMPDIR. Nothing can resolve the staging
-# tree: no link points at it until the rename. Killing the install pane
-# still reclaims it — the PTY engine kills with SIGHUP first so shells run
-# their exit traps — and a SIGKILLed run is swept by the next install.
-stage="$root/codex/.staging"
-trap 'rm -rf "$tmp" "$stage" "$stage.old"' EXIT
-curl -fsSL -o "$tmp/codex.tar.gz" "$base/codex-package-$triple.tar.gz"
-curl -fsSL -o "$tmp/SHA256SUMS" "$base/codex-package_SHA256SUMS"
-checksum="$(sed -n "s/^\([0-9a-f]\{{64\}}\)[[:space:]][[:space:]]*codex-package-$triple\.tar\.gz$/\1/p" "$tmp/SHA256SUMS")"
-if [ -z "$checksum" ]; then
-  echo "chimaera: no checksum for codex-package-$triple.tar.gz in codex-package_SHA256SUMS" >&2; exit 1
-fi
-actual="$(sha256 "$tmp/codex.tar.gz")"
-if [ "$actual" != "$checksum" ]; then
-  echo "chimaera: sha256 mismatch (expected $checksum, got $actual)" >&2; exit 1
-fi
-# One install per agent is enforced by the daemon (409), so the fixed
-# staging names are unshared — reclaim whatever a SIGKILLed run stranded.
-rm -rf "$stage" "$stage.old"
-mkdir -p "$stage"
-tar -xzf "$tmp/codex.tar.gz" -C "$stage"
-chmod -R +x "$stage/bin"
-version="$("$stage/bin/codex" --version | sed -n 's/^codex-cli //p')"
-if [ -z "$version" ]; then echo "chimaera: could not read the codex version" >&2; exit 1; fi
-# The version builds filesystem paths and echo lines: anything outside
-# [0-9.A-Za-z-] (traversal, control bytes) is refused, unechoed.
-case "$version" in
-  *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected codex version string" >&2; exit 1 ;;
-esac
-# Every activation has its own tree, including a same-version repair. A
-# running session can still open companions relative to its original binary.
-package="$version-$(date +%s)-$$"
-dest="$root/codex/$package"
-mv "$stage" "$dest"
-swap codex "$package"
-echo "chimaera: installed codex -> $root/bin/codex"
-"$root/bin/codex" --version
-"#,
-            base = CODEX_RELEASE_BASE,
-        ),
-        AgentKind::Antigravity => format!(
-            r#"base='{base}'
-echo "chimaera: installing the Antigravity CLI from $base into $root/agy"
-case "$arch" in x86_64) garch=amd64 ;; *) garch=arm64 ;; esac
-platform="${{os}}_${{garch}}"
-[ "$musl" = yes ] && platform="${{platform}}_musl"
-manifest="$(curl -fsSL "$base/manifests/$platform.json")"
-jsonkey() {{ printf '%s\n' "$manifest" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1; }}
-version="$(jsonkey version)"
-url="$(jsonkey url)"
-sha="$(jsonkey sha512)"
-if [ -z "$version" ] || [ -z "$url" ] || [ -z "$sha" ]; then
-  echo "chimaera: could not parse the release manifest" >&2; exit 1
-fi
-# The version builds filesystem paths and echo lines: anything outside
-# [0-9.A-Za-z-] (traversal, control bytes) is refused, unechoed.
-case "$version" in
-  *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected version string in the release manifest" >&2; exit 1 ;;
-esac
-tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-agy.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
-echo "chimaera: fetching agy $version"
-curl -fsSL -o "$tmp/agy.pkg" "$url"
-actual="$(sha512 "$tmp/agy.pkg")"
-if [ "$actual" != "$sha" ]; then
-  echo "chimaera: sha512 mismatch (expected $sha, got $actual)" >&2; exit 1
-fi
-case "$url" in
-  *.tar.gz*) tar -xzf "$tmp/agy.pkg" -C "$tmp" antigravity; bin="$tmp/antigravity" ;;
-  *) bin="$tmp/agy.pkg" ;;
-esac
-chmod +x "$bin"
-dest="$root/agy/$version/bin"
-mkdir -p "$dest"
-mv -f "$bin" "$dest/agy"
-if [ "$os" = darwin ]; then xattr -d com.apple.quarantine "$dest/agy" 2>/dev/null || true; fi
-# Google distributes chat as a separate runtime. Keep its companion harness
-# beside the server and activate it only after the entire package is present.
-if [ "$musl" = yes ]; then
-  echo "chimaera: Google's chat runtime requires glibc; terminal remains available" >&2
-else
-  command -v unzip >/dev/null || {{ echo "chimaera: install unzip to finish Antigravity chat setup" >&2; exit 1; }}
-  case "$os" in darwin) acp_os=macos ;; *) acp_os=linux ;; esac
-  case "$arch" in aarch64) acp_arch=arm64 ;; *) acp_arch=x86_64 ;; esac
-  acp_version='{acp_version}'
-  curl -fsSL -o "$tmp/chat.zip" "https://dl.google.com/agy-extensions/releases/$acp_os/agy-acp-server-$acp_version-$os-$acp_arch.zip"
-  mkdir -p "$tmp/chat"
-  unzip -q "$tmp/chat.zip" -d "$tmp/chat"
-  test -f "$tmp/chat/agy_acp_server.par"
-  test -f "$tmp/chat/localharness_external"
-  chmod +x "$tmp/chat/agy_acp_server.par" "$tmp/chat/localharness_external"
-  acp_release="$acp_version-$(date +%s)-$$"
-  mkdir -p "$root/agy/$version/chat" "$root/bin"
-  mv "$tmp/chat" "$root/agy/$version/chat/$acp_release"
-  ln -sfn "../agy/$version/chat/$acp_release/agy_acp_server.par" "$root/bin/.agy-acp.new"
-  mv -f "$root/bin/.agy-acp.new" "$root/bin/agy-acp"
-fi
-swap agy "$version"
-echo "chimaera: installed agy -> $root/bin/agy"
-echo "chimaera: (the official installer would now run 'agy install' to edit your shell config; chimaera skips that on purpose)"
-"$root/bin/agy" --version
-"#,
-            base = AGY_MANIFEST_BASE,
-            acp_version = chimaera_agent::acp::TESTED_AGY_VERSION,
-        ),
-        AgentKind::Cursor => format!(
-            r#"installer='{installer}'
-echo "chimaera: reading the current Cursor CLI release from $installer"
-script="$(curl -fsSL "$installer")"
-version="$(printf '%s\n' "$script" | sed -n 's|.*downloads\.cursor\.com/lab/\([^/"]*\)/.*|\1|p' | head -n1)"
-# The version builds filesystem paths and echo lines: anything outside
-# [0-9.A-Za-z-] (traversal, control bytes) is refused, unechoed.
-case "$version" in
-  *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected Cursor CLI version in the installer" >&2; exit 1 ;;
-  [0-9]*.[0-9]*) ;;
-  *) echo "chimaera: invalid Cursor CLI release version" >&2; exit 1 ;;
-esac
-case "$arch" in x86_64) carch=x64 ;; *) carch=arm64 ;; esac
-url="https://downloads.cursor.com/lab/$version/$os/$carch/agent-cli-package.tar.gz"
-tmp="$(mktemp -d "${{TMPDIR:-/tmp}}/chimaera-cursor.XXXXXX")"
-# Extract beside the destination so activation is one rename(2), as codex.
-stage="$root/cursor/.staging"
-trap 'rm -rf "$tmp" "$stage"' EXIT
-echo "chimaera: fetching Cursor CLI $version ($os/$carch)"
-curl -fsSL -o "$tmp/cursor.tar.gz" "$url"
-rm -rf "$stage"
-mkdir -p "$stage"
-tar --strip-components=1 -xzf "$tmp/cursor.tar.gz" -C "$stage"
-if [ ! -x "$stage/cursor-agent" ]; then echo "chimaera: the Cursor CLI package has no cursor-agent entrypoint" >&2; exit 1; fi
-mkdir -p "$stage/bin"
-ln -sfn ../cursor-agent "$stage/bin/cursor"
-# A same-version repair gets its own tree: a running session keeps opening
-# the package's node and native modules by path.
-package="$version-$(date +%s)-$$"
-mv "$stage" "$root/cursor/$package"
-swap cursor "$package"
-echo "chimaera: installed the Cursor CLI -> $root/bin/cursor"
-echo "chimaera: (the official installer would also link agent and cursor-agent into your home; chimaera skips that on purpose)"
-"$root/bin/cursor" --version
-"#,
-            installer = CURSOR_INSTALLER,
-        ),
-        // Retained for existing records, retired from the new-agent catalog.
-        AgentKind::Gemini => return None,
-        AgentKind::Grok => r#"base='https://x.ai/cli'
-version="$(curl -fsSL "$base/stable")"
-case "$version" in
-  *[!0-9.A-Za-z-]*|'') echo "chimaera: unexpected Grok version" >&2; exit 1 ;;
-  [0-9]*.[0-9]*) ;;
-  *) echo "chimaera: invalid Grok release version" >&2; exit 1 ;;
-esac
-if [ "$musl" = yes ]; then echo "chimaera: Grok requires glibc on Linux" >&2; exit 1; fi
-case "$os" in darwin) grok_os=macos ;; *) grok_os=linux ;; esac
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/chimaera-grok.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
-echo "chimaera: installing Grok Build $version from $base"
-curl -fsSL -o "$tmp/grok.gz" "$base/grok-$version-$grok_os-$arch.gz"
-gzip -dc "$tmp/grok.gz" > "$tmp/grok"
-chmod +x "$tmp/grok"
-dest="$root/grok/$version/bin"
-mkdir -p "$dest"
-mv -f "$tmp/grok" "$dest/grok"
-swap grok "$version"
-"$root/bin/grok" --version
-"#
-        .to_string(),
-    };
-    Some(format!("{prelude}{body}"))
-}
-
-// --- POST /api/v1/agents/{id}/install ----------------------------------------
-
-#[derive(Deserialize)]
-pub(crate) struct InstallBody {
-    workspace_id: String,
-}
-
-/// How long an install reservation stays authoritative without a visible
-/// session: `start_install` inserts it before `SessionManager::spawn`
-/// registers the session, so inside this window "no live session" proves
-/// nothing — a same-agent POST must 409, not overwrite.
-pub(crate) const INSTALL_RESERVATION_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(10);
-
-/// POST /api/v1/agents/{id}/install — spawn the curated install/update
-/// command as an ordinary kind-"shell" session in the given workspace, so
-/// installer output streams into a normal pane. 200 `{"session_id"}`;
-/// 404 unknown agent id or workspace; 409 while an install session for the
-/// same agent is still running; 400 for agents with no curated install
-/// (gemini, phase 2).
-pub(crate) async fn install_agent(
-    State(state): State<Arc<AppState>>,
-    UrlPath(id): UrlPath<String>,
-    Json(body): Json<InstallBody>,
-) -> Response {
-    let Some(kind) = AgentKind::parse(&id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("unknown agent {id:?}")})),
-        )
-            .into_response();
-    };
-    let Some(workspace) = crate::lock(&state.workspaces).get(&body.workspace_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("unknown workspace {}", body.workspace_id)})),
-        )
-            .into_response();
-    };
-    let Some(script) = install_script(kind, &state.managed_root) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!(
-                "Chimaera no longer installs {}. Choose Antigravity for new Google conversations, \
-                 or manage your existing installation with `{}`",
-                kind.product_name(),
-                crate::launcher::install_command(kind),
-            )})),
-        )
-            .into_response();
-    };
-    match start_install(&state, kind, &workspace, "install", script).await {
-        Ok(session_id) => Json(json!({"session_id": session_id})).into_response(),
-        Err(response) => *response,
-    }
-}
-
-// --- POST /api/v1/agents/{id}/update ------------------------------------------
-
-/// POST /api/v1/agents/{id}/update — bring a chimaera-MANAGED binary to the
-/// latest release: the curated install script already fetches latest and
-/// atomically re-swaps the symlink, so an update is the same script under a
-/// session honestly named "update <agent>". Managed only — chimaera never
-/// touches a binary it doesn't own; the UI shows a personal install's newer
-/// release as information, not an action. 404 unknown agent id or workspace;
-/// 400 when the resolved binary isn't chimaera-managed (or none is
-/// installed); 409 while an install/update session for the same agent runs.
-pub(crate) async fn update_agent(
-    State(state): State<Arc<AppState>>,
-    UrlPath(id): UrlPath<String>,
-    Json(body): Json<InstallBody>,
-) -> Response {
-    let Some(kind) = AgentKind::parse(&id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("unknown agent {id:?}")})),
-        )
-            .into_response();
-    };
-    // Cached detection (mtime-validated): the gate is what a spawn would
-    // actually run, so a personal install shadowing a managed copy reads —
-    // and refuses — as "yours".
-    let detection = crate::launcher::detect(&state, kind, false).await;
-    let managed_path = match &detection.path {
-        Ok(path) if detection.managed => path.display().to_string(),
-        Ok(path) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!(
-                    "{} resolves to your own install ({}) — chimaera only updates binaries \
-                     it manages under ~/.chimaera/agents",
-                    kind.product_name(),
-                    path.display(),
-                )})),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!(
-                    "{} is not installed — install it first",
-                    kind.product_name(),
-                )})),
-            )
-                .into_response();
-        }
-    };
-    let Some(workspace) = crate::lock(&state.workspaces).get(&body.workspace_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("unknown workspace {}", body.workspace_id)})),
-        )
-            .into_response();
-    };
-    let Some(script) = install_script(kind, &state.managed_root) else {
-        // Unreachable through the UI (nothing managed exists without a
-        // curated script), but a hand-placed binary under the managed
-        // prefix gets the honest answer.
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!(
-                "no curated update exists for {}",
-                kind.product_name(),
-            )})),
-        )
-            .into_response();
-    };
-    // The swap is atomic and running agents keep their exec'd inode — say so
-    // up front, in the pane, where the person watching the update is. The
-    // whole message goes through sq: managed_path derives from the home
-    // directory, which may carry a quote (the module-wide interpolation rule).
-    let script = format!(
-        "echo {}\n{script}",
-        sq(&format!(
-            "chimaera: updating {} in place ({}) — running sessions keep the old build until relaunched",
-            kind.product_name(),
-            managed_path,
-        )),
-    );
-    match start_install(&state, kind, &workspace, "update", script).await {
-        Ok(session_id) => Json(json!({"session_id": session_id})).into_response(),
-        Err(response) => *response,
-    }
-}
-
-/// Spawn one install/update session (kind "shell", pinned name
-/// "`<action>` `<agent>`", standard session env) and its exit watcher.
-/// `Err` carries the ready-made 409/500 response (boxed: a `Response` is
-/// bulky next to the id). Factored from the handlers so tests can drive the
-/// session mechanics with a stub script instead of the real (network-bound)
-/// curated one.
-pub(crate) async fn start_install(
-    state: &Arc<AppState>,
-    kind: AgentKind,
-    workspace: &crate::workspaces::Workspace,
-    action: &str,
-    script: String,
-) -> Result<String, Box<Response>> {
-    let session_id = crate::agents::fresh_session_id();
-    {
-        // One install session per agent: replace only stale entries. Stale
-        // means no live session AND older than the reservation grace — the
-        // session is registered only after spawn, so a fresh reservation
-        // with no visible session is a spawn in flight, not a leftover.
-        let mut installs = crate::lock(&state.installs);
-        if let Some((existing, reserved)) = installs.get(&kind) {
-            if state.sessions.get(existing).is_some()
-                || reserved.elapsed() < INSTALL_RESERVATION_GRACE
-            {
-                return Err(Box::new(
-                    (
-                        StatusCode::CONFLICT,
-                        Json(json!({
-                            "error": format!(
-                                "an install or update session for {} is already running",
-                                kind.product_name()
-                            ),
-                            "session_id": existing,
-                        })),
-                    )
-                        .into_response(),
-                ));
-            }
-        }
-        installs.insert(kind, (session_id.clone(), std::time::Instant::now()));
-    }
-
-    let install_lock = match lock_install(&state.managed_root, kind).await {
-        Ok(lock) => lock,
-        Err(response) => {
-            let mut installs = crate::lock(&state.installs);
-            if installs.get(&kind).map(|(sid, _)| sid.as_str()) == Some(session_id.as_str()) {
-                installs.remove(&kind);
-            }
-            return Err(response);
-        }
-    };
-
-    prune_install_versions(state.managed_root.clone(), kind).await;
-
-    // Installer sessions run a chimaera-authored script — never a user
-    // prelude (None), and inherited prelude vars are scrubbed like
-    // everywhere else.
-    let env = crate::api::session_env(state, &session_id, "dark", None);
-    let env_remove = crate::api::spawn_env_remove(&env);
-    let opts = chimaera_pty::SpawnOpts {
-        cwd: workspace.root.clone(),
-        // Pinned name: the pane reads as what it is on every surface.
-        name: Some(format!("{action} {}", kind.as_str())),
-        cols: 80,
-        rows: 24,
-        command: Some(vec!["/bin/bash".to_string(), "-c".to_string(), script]),
-        id: Some(session_id.clone()),
-        env,
-        env_remove,
-        scrollback: crate::lock(&state.settings).scrollback_lines(),
-    };
-    match state.sessions.spawn(opts) {
-        Ok(info) => {
-            crate::lock(&state.session_workspaces).insert(info.id.clone(), workspace.id.clone());
-            spawn_install_watch(state.clone(), kind, info.id.clone(), install_lock);
-            state.changes.notify_waiters();
-            Ok(info.id)
-        }
-        Err(err) => {
-            // Clear only this call's own reservation: a concurrent caller
-            // may have legitimately reclaimed the slot already.
-            let mut installs = crate::lock(&state.installs);
-            if installs.get(&kind).map(|(sid, _)| sid.as_str()) == Some(session_id.as_str()) {
-                installs.remove(&kind);
-            }
-            drop(installs);
-            tracing::error!(%err, "failed to spawn install session");
-            Err(Box::new(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": err.to_string()})),
-                )
-                    .into_response(),
-            ))
-        }
-    }
 }
 
 pub(crate) async fn prune_install_versions(root: PathBuf, kind: AgentKind) {
@@ -764,88 +438,37 @@ fn install_lock_error(root: &Path, kind: AgentKind, error: std::io::Error) -> Bo
     Box::new((status, Json(json!({"error": message}))).into_response())
 }
 
-#[derive(Clone, serde::Serialize)]
-pub(crate) struct InstallResult {
-    session_id: String,
-    exit_status: Option<i32>,
-}
-
-/// One shared catalog shape for Settings and future extension-provided agents.
-/// PTY rows disappear at exit, so clients must not infer success from absence.
-pub(crate) fn installation_status(state: &AppState, kind: AgentKind) -> Option<serde_json::Value> {
-    if let Some((id, _)) = crate::lock(&state.installs).get(&kind) {
-        return Some(json!({"session_id": id, "running": true}));
-    }
-    crate::lock(&state.install_results).get(&kind).map(|result| {
-        json!({"session_id": result.session_id, "running": false, "exit_status": result.exit_status})
-    })
-}
-
-/// Watch an install session; when it ends, re-detect that agent (bypassing
-/// the daemon-lifetime cache) and regenerate the shims so the next spawn —
-/// and the open popover, via the change notification — sees the new binary.
-fn spawn_install_watch(
-    state: Arc<AppState>,
-    kind: AgentKind,
-    session_id: String,
-    install_lock: InstallLock,
-) {
-    tokio::spawn(async move {
-        while state.sessions.get(&session_id).is_some() {
-            tokio::time::sleep(crate::agents::poll_interval()).await;
-        }
-        let exit_status = state
-            .sessions
-            .last_words(&session_id)
-            .and_then(|w| w.info.exit_status);
-        if exit_status == Some(0) {
-            prune_install_versions(state.managed_root.clone(), kind).await;
-        }
-        drop(install_lock);
-        let detection = crate::launcher::detect(&state, kind, true).await;
-        tracing::info!(
-            agent = kind.as_str(),
-            installed = detection.path.is_ok(),
-            "re-detected agent after install session ended"
-        );
-        // A managed install just landed — a shim for it should now exist.
-        regenerate_shims(&state);
-        // Clear only this watcher's own session: a stale-slot reclaim may
-        // have installed a newer reservation under the same agent.
-        let mut installs = crate::lock(&state.installs);
-        if installs.get(&kind).map(|(sid, _)| sid.as_str()) == Some(session_id.as_str()) {
-            crate::lock(&state.install_results).insert(
-                kind,
-                InstallResult {
-                    session_id: session_id.clone(),
-                    exit_status,
-                },
-            );
-            installs.remove(&kind);
-        }
-        drop(installs);
-        state.changes.notify_waiters();
-    });
-}
-
 // --- DELETE /api/v1/agents/{id}/install --------------------------------------
 
-/// Remove a directory tree, treating "already gone" as success.
-fn remove_dir_if_exists(path: &Path) -> anyhow::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+/// An agent's whole tree, on its way out of one root.
+enum AgentTree {
+    /// Unused, and taken out of use (`activation::take_unused_tree`).
+    Taken(activation::Taken),
+    /// Already gone: only the pointer is left to remove.
+    Gone,
+    /// Something still runs from it (Windows can tell, and refuses to remove
+    /// a running program); nothing was touched.
+    InUse,
+}
+
+fn take_agent_tree(path: &Path) -> anyhow::Result<AgentTree> {
+    // Patient: the answer goes to the user, and a refusal tells them to
+    // close their sessions.
+    match activation::take_unused_tree(path, activation::IN_USE_SETTLE) {
+        Ok(Some(taken)) => Ok(AgentTree::Taken(taken)),
+        Ok(None) => Ok(AgentTree::InUse),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentTree::Gone),
         Err(e) => Err(e).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
 
 /// DELETE /api/v1/agents/{id}/install — uninstall a chimaera-MANAGED agent: the
-/// active symlink plus its version tree under `~/.chimaera/agents`. Only ever
+/// active pointer plus its package tree under `~/.chimaera/agents`. Only ever
 /// touches chimaera's own prefix — the user's own install (and its auth in
 /// `$HOME`) is never touched. Usage leases protect companions a running agent
 /// resolves by path later, including sessions in other workspace daemons.
-/// 404 unknown id; 409 while an install or a session using the package is
-/// in flight; 200 `{"removed": bool}` otherwise (`false` = nothing
+/// 404 unknown id; 409 while an install (it holds the install lock) or a
+/// session using the package is in flight; 200 `{"removed": bool}` otherwise (`false` = nothing
 /// chimaera-managed to remove).
 pub(crate) async fn uninstall_agent(
     State(state): State<Arc<AppState>>,
@@ -858,23 +481,6 @@ pub(crate) async fn uninstall_agent(
         )
             .into_response();
     };
-    // Never yank files from under a running install of the same agent.
-    {
-        let installs = crate::lock(&state.installs);
-        if let Some((existing, reserved)) = installs.get(&kind) {
-            if state.sessions.get(existing).is_some()
-                || reserved.elapsed() < INSTALL_RESERVATION_GRACE
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({"error": format!(
-                        "an install session for {} is running", kind.product_name()
-                    )})),
-                )
-                    .into_response();
-            }
-        }
-    }
     let mut roots = vec![state.managed_root.clone()];
     if let Some(legacy) = &state.legacy_managed_root {
         if legacy.join("bin").exists() {
@@ -899,18 +505,51 @@ pub(crate) async fn uninstall_agent(
             };
             _usage.extend(leases);
         }
-        let mut removed = false;
-        for root in roots {
-            let bin = managed_bin_dir(&root);
+        // Every root's tree is taken out of use before any is removed:
+        // where a running program stops one (Windows), the ones already
+        // taken go back, so a refusal leaves every pointer naming a whole
+        // installation, in the shared root and the legacy one alike.
+        let mut taken = Vec::new();
+        let mut refusal = None;
+        for root in &roots {
+            let bin = managed_bin_dir(root);
             if managed_fallback(kind.as_str(), &bin).is_none() {
                 continue;
+            }
+            match take_agent_tree(&root.join(kind.as_str())) {
+                Ok(AgentTree::InUse) => refusal = Some(Ok(None)),
+                Ok(tree) => taken.push((root, bin, tree)),
+                Err(e) => refusal = Some(Err(e)),
+            }
+            if refusal.is_some() {
+                break;
+            }
+        }
+        if let Some(refusal) = refusal {
+            for (_, _, tree) in taken {
+                if let AgentTree::Taken(tree) = tree {
+                    if let Err(e) = tree.put_back() {
+                        tracing::warn!(
+                            agent = kind.as_str(),
+                            "an agent's folder could not be put back: {e}"
+                        );
+                    }
+                }
+            }
+            return refusal;
+        }
+        let removed = !taken.is_empty();
+        for (root, bin, tree) in taken {
+            // The tree first, then what points at it.
+            if let AgentTree::Taken(tree) = tree {
+                tree.remove()
+                    .with_context(|| format!("failed to remove {}", kind.as_str()))?;
             }
             remove_if_exists(&bin.join(kind.as_str()))?;
             if kind == AgentKind::Antigravity {
                 remove_if_exists(&bin.join("agy-acp"))?;
             }
-            remove_dir_if_exists(&root.join(kind.as_str()))?;
-            removed = true;
+            activation::sweep_gone(root);
         }
         Ok(Some(removed))
     })
@@ -987,38 +626,58 @@ pub(crate) fn claude_statusline_config(
     user_settings_path: &Path,
     workspace_root: &Path,
 ) -> Option<serde_json::Value> {
+    claude_settings_files(user_settings_path, workspace_root)
+        .iter()
+        .find_map(|p| claude_user_statusline(p))
+}
+
+/// The claude settings files of a session at `workspace_root`,
+/// highest precedence first: project-local, project, then user.
+pub(crate) fn claude_settings_files(
+    user_settings_path: &Path,
+    workspace_root: &Path,
+) -> [PathBuf; 3] {
     [
         workspace_root.join(".claude/settings.local.json"),
         workspace_root.join(".claude/settings.json"),
         user_settings_path.to_path_buf(),
     ]
-    .iter()
-    .find_map(|p| claude_user_statusline(p))
 }
 
-/// The two claude settings gates a chat/TUI spawn needs — theme-set and the
-/// resolved statusline — batched under ONE `spawn_blocking` hop off the async
-/// reactor. Each gate does small synchronous `read_to_string`s
-/// (`claude_user_theme_set` + `claude_statusline_config`), and the spawn
-/// paths that call them run on Tokio workers; on an NFS/Lustre home a slow or
-/// dead mount would otherwise pin a worker mid-spawn (daemon rule: no blocking
-/// fs on the reactor). Returns `(theme_set, statusline)`; a join failure
-/// during runtime shutdown degrades to `(false, None)` — no theme injection,
-/// no statusline passthrough — rather than panicking.
+/// What a claude chat/TUI spawn reads of the settings files before writing
+/// its own (`agents::write_settings`).
+#[derive(Debug, Default)]
+pub(crate) struct ClaudeGates {
+    /// The user's own settings pick a theme: none is injected.
+    pub(crate) theme_set: bool,
+    /// The statusline claude would resolve (`claude_statusline_config`).
+    pub(crate) statusline: Option<serde_json::Value>,
+    /// The `"shell"` for Chimaera's own commands (`git_bash::hook_shell`).
+    pub(crate) hook_shell: Option<&'static str>,
+}
+
+/// The claude settings gates a chat/TUI spawn needs — theme-set, the
+/// resolved statusline and the hook shell — batched under ONE
+/// `spawn_blocking` hop off the async reactor. Each gate does small
+/// synchronous reads or stats, and the spawn paths that call them run on
+/// Tokio workers; on an NFS/Lustre home a slow or dead mount would otherwise
+/// pin a worker mid-spawn (daemon rule: no blocking fs on the reactor). A
+/// join failure during runtime shutdown degrades to the default — no theme
+/// injection, no statusline passthrough, claude's own shell — rather than
+/// panicking.
 pub(crate) async fn claude_settings_gates(
     user_settings_path: &Path,
     workspace_root: &Path,
-) -> (bool, Option<serde_json::Value>) {
+) -> ClaudeGates {
     let user = user_settings_path.to_path_buf();
     let root = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        (
-            claude_user_theme_set(&user),
-            claude_statusline_config(&user, &root),
-        )
+    tokio::task::spawn_blocking(move || ClaudeGates {
+        theme_set: claude_user_theme_set(&user),
+        statusline: claude_statusline_config(&user, &root),
+        hook_shell: crate::git_bash::hook_shell(&claude_settings_files(&user, &root)),
     })
     .await
-    .unwrap_or((false, None))
+    .unwrap_or_default()
 }
 
 /// Whether the user's own claude settings file sets a theme — if so,
@@ -1085,6 +744,9 @@ pub(crate) fn explicit_agent_paths(state: &AppState) -> HashMap<AgentKind, Strin
 /// check re-detects its agent), because a dropped hit is re-probed through the
 /// login shell — on a slow host, every installed agent would read "couldn't
 /// check" after any one install.
+///
+/// On Windows each shim is a small program and its config
+/// ([`windows_shims`]), since cmd and PowerShell run no `#!/bin/sh` script.
 pub(crate) fn regenerate_shims(state: &AppState) {
     let explicit = explicit_agent_paths(state);
     if let Err(err) = write_shims_for(
@@ -1094,6 +756,41 @@ pub(crate) fn regenerate_shims(state: &AppState) {
     ) {
         tracing::warn!(%err, "failed to regenerate shims");
     }
+    ask_managed_cursor_then_regenerate(state, explicit);
+}
+
+/// A managed Cursor whose package has not been asked whether it takes
+/// [`CURSOR_NO_AUTO_UPDATE`] got a shim without it: ask in the background,
+/// and write the shims again once it says it does.
+fn ask_managed_cursor_then_regenerate(state: &AppState, explicit: HashMap<AgentKind, String>) {
+    let kind = AgentKind::Cursor;
+    let Some(program) = managed_fallback(kind.as_str(), &managed_bin_for(state, kind.as_str()))
+    else {
+        return;
+    };
+    if cursor_no_auto_update_known(&program).is_some() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let shims_dir = state.shims_dir.clone();
+    let bins: HashMap<AgentKind, PathBuf> = AgentKind::ALL
+        .into_iter()
+        .map(|kind| (kind, managed_bin_for(state, kind.as_str())))
+        .collect();
+    runtime.spawn(async move {
+        if cursor_no_auto_update(&program).await != Some(true) {
+            return;
+        }
+        let wrote = tokio::task::spawn_blocking(move || {
+            write_shims_for(&shims_dir, |kind| bins[&kind].clone(), &explicit)
+        })
+        .await;
+        if let Ok(Err(err)) = wrote {
+            tracing::warn!(%err, "failed to regenerate shims");
+        }
+    });
 }
 
 /// Generate `~/.chimaera/shims/*`: called at daemon start and after every
@@ -1106,6 +803,7 @@ pub(crate) fn regenerate_shims(state: &AppState) {
 /// `agents.<kind>.path`. Otherwise the shim is REMOVED (or never created), so
 /// typing `<bin>` resolves through the user's own PATH exactly like a plain
 /// terminal — chimaera never shadows an install it doesn't own and then fails.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(test)]
 pub(crate) fn write_shims(
     shim_dir: &Path,
@@ -1132,6 +830,9 @@ fn write_shims_for(
             0o644,
         )?;
     }
+    #[cfg(windows)]
+    return windows_shims::write_all(shim_dir, managed_bin, explicit);
+    #[cfg(not(windows))]
     for kind in AgentKind::ALL {
         // Named for what a user types: a `cursor` shim would shadow the
         // Cursor editor's own launcher.
@@ -1151,6 +852,7 @@ fn write_shims_for(
             remove_if_exists(&path)?;
         }
     }
+    #[cfg(not(windows))]
     Ok(())
 }
 
@@ -1169,14 +871,18 @@ fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
 /// failures. Permissions land on the tmp, so the target never transitions
 /// through a wrong mode.
 fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, contents).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("failed to chmod {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("failed to chmod {}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     std::fs::rename(&tmp, path)
         .with_context(|| format!("failed to move {} into place", tmp.display()))?;
     Ok(())
@@ -1186,6 +892,7 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
 /// then the user's own install — with the shim dir stripped from PATH so the
 /// shim never finds itself — then a chimaera-managed install), then exec with
 /// the scheme-matched theme when inside a chimaera session.
+#[cfg_attr(windows, allow(dead_code))]
 fn shim_script(
     kind: AgentKind,
     shim_dir: &Path,
@@ -1253,9 +960,10 @@ fi
         managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
     );
     // agy's own updater would overwrite the managed activation link with a
-    // regular file (`AGY_NO_SELF_UPDATE`); a user's own agy keeps it.
-    let fallback = if kind == AgentKind::Antigravity {
-        let (name, value) = AGY_NO_SELF_UPDATE;
+    // regular file (`AGY_NO_SELF_UPDATE`), Cursor's would install a second
+    // copy that outranks it (`CURSOR_NO_SELF_UPDATE`); a user's own keeps it.
+    let fallback = if let Some((name, value)) = managed_agent_env(kind, true) {
+        let value = sq(&value);
         format!(
             "{fallback}if [ \"$real\" = {managed} ]; then {name}={value}; export {name}; fi\n",
             managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
@@ -1294,8 +1002,26 @@ exec "$real" "$@"
         // settings.json theme is the user's own file). ANSI-16 UIs follow
         // the pane palette.
         // Cursor CLI 2026.10.14: no theme flag in `--help`.
-        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Grok | AgentKind::Cursor => {
+        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Grok => {
             "exec \"$real\" \"$@\"\n".to_string()
+        }
+        // A managed Cursor's TUI would start its background update, and
+        // on macOS and Linux the Grok Build switch ahead of it, which the
+        // update-check pin does not reach (`CURSOR_NO_AUTO_UPDATE`), once
+        // that package is known to take it (`managed_tui_args`). A root
+        // option, so it goes ahead of whatever subcommand was typed.
+        AgentKind::Cursor => {
+            let program = managed_bin.join(kind.as_str());
+            let args = managed_tui_args(kind, true, cursor_no_auto_update_known(&program));
+            if args.is_empty() {
+                "exec \"$real\" \"$@\"\n".to_string()
+            } else {
+                format!(
+                    "if [ \"$real\" = {managed} ]; then exec \"$real\" {flag} \"$@\"; fi\nexec \"$real\" \"$@\"\n",
+                    managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
+                    flag = args.join(" "),
+                )
+            }
         }
     };
     match kind {
@@ -1304,7 +1030,92 @@ exec "$real" "$@"
     }
 }
 
+/// What a spawn of a managed agent adds, on every platform.
 #[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    /// A managed Cursor's update is refused before it writes; its terminal
+    /// view skips the background update. A user's own Cursor keeps both.
+    #[test]
+    fn only_a_managed_cursor_spawn_turns_off_its_updater() {
+        let pin = Some((
+            CURSOR_NO_SELF_UPDATE.0.to_string(),
+            CURSOR_NO_SELF_UPDATE.1.to_string(),
+        ));
+        assert_eq!(managed_agent_env(AgentKind::Cursor, true), pin);
+        assert_eq!(managed_agent_env(AgentKind::Cursor, false), None);
+        let none: Vec<String> = Vec::new();
+        assert_eq!(managed_tui_args(AgentKind::Cursor, false, Some(true)), none);
+        assert_eq!(
+            managed_tui_args(AgentKind::Antigravity, true, Some(true)),
+            none
+        );
+        assert_eq!(
+            managed_tui_args(AgentKind::Cursor, true, Some(true)),
+            [CURSOR_NO_AUTO_UPDATE]
+        );
+        // A build that refused the option, or one not asked yet, starts
+        // without it: the update-check pin still refuses the update.
+        assert_eq!(managed_tui_args(AgentKind::Cursor, true, Some(false)), none);
+        assert_eq!(managed_tui_args(AgentKind::Cursor, true, None), none);
+    }
+
+    /// The option is asked about once per package: a build that takes it
+    /// answers `--version` behind it, one that does not exits non-zero, as
+    /// Cursor's parser does for an unknown root option.
+    #[tokio::test]
+    async fn a_cursor_is_asked_once_whether_it_takes_the_option() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-cursor-flag-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("count");
+        let fake = |name: &str, takes: bool| -> PathBuf {
+            let log = count.display();
+            #[cfg(unix)]
+            let (path, body) = (
+                dir.join(name),
+                format!(
+                    "#!/bin/sh\necho x >> '{log}'\n[ \"$1\" = {CURSOR_NO_AUTO_UPDATE} ] && {}\n",
+                    if takes {
+                        "echo 2026.12.04 && exit 0"
+                    } else {
+                        "echo 'error: unknown option' >&2 && exit 1"
+                    }
+                ),
+            );
+            #[cfg(windows)]
+            let (path, body) = (
+                dir.join(format!("{name}.cmd")),
+                format!(
+                    "@echo off\r\necho x>>\"{log}\"\r\nif \"%1\"==\"{CURSOR_NO_AUTO_UPDATE}\" ({})\r\n",
+                    if takes { "echo 2026.12.04& exit /b 0" } else { "echo error: unknown option 1>&2& exit /b 1" }
+                ),
+            );
+            std::fs::write(&path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let takes = fake("takes", true);
+        let refuses = fake("refuses", false);
+        assert_eq!(cursor_no_auto_update_known(&takes), None);
+        assert_eq!(cursor_no_auto_update(&takes).await, Some(true));
+        assert_eq!(cursor_no_auto_update(&takes).await, Some(true));
+        assert_eq!(cursor_no_auto_update_known(&takes), Some(true));
+        assert_eq!(cursor_no_auto_update(&refuses).await, Some(false));
+        let asked = std::fs::read_to_string(&count).unwrap();
+        assert_eq!(asked.lines().count(), 2, "one question per package");
+    }
+}
+
+/// The managed installs and shims are POSIX programs these tests run.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1440,326 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn install_scripts_are_curated_and_safe() {
-        let root = PathBuf::from("/home/u/.chimaera/agents");
-        for kind in AgentKind::ALL {
-            let script = install_script(kind, &root).expect("curated install");
-            // Strict mode, official HTTPS sources only, never sudo.
-            assert!(script.starts_with("set -euo pipefail"), "{kind:?}");
-            assert!(!script.contains("sudo"), "{kind:?}");
-            assert!(!script.contains("http://"), "{kind:?}");
-            // Installs land under <root>/<agent>/<version>/bin and activate
-            // via the atomic symlink swap into <root>/bin.
-            assert!(script.contains("root='/home/u/.chimaera/agents'"));
-            assert!(script.contains("mv -f \"$root/bin/.$1.new\" \"$root/bin/$1\""));
-            let agent = kind.as_str();
-            assert!(
-                script.contains(&format!(
-                    "swap {agent} \"${}\"",
-                    if matches!(kind, AgentKind::Codex | AgentKind::Cursor) {
-                        "package"
-                    } else {
-                        "version"
-                    }
-                )),
-                "{kind:?}"
-            );
-            // Ends by printing the installed version through the new link.
-            assert!(
-                script
-                    .trim_end()
-                    .ends_with(&format!("\"$root/bin/{agent}\" --version")),
-                "{kind:?}"
-            );
-            // Every script whitelists the version charset before the value
-            // reaches a path or an echo (traversal, terminal escapes).
-            assert!(
-                script.contains("*[!0-9.A-Za-z-]*|'')"),
-                "{kind:?} gates the version charset"
-            );
-            // Downloads land in a mktemp dir removed on any exit, so a
-            // mid-transfer death leaves no partials under the prefix.
-            // Codex unpacks beside its destination instead (a rename, not a
-            // cross-device copy of the package) — the same trap sweeps it.
-            assert!(
-                script.contains(r#"trap 'rm -rf "$tmp"' EXIT"#)
-                    || script.contains(r#"trap 'rm -rf "$tmp" "$stage" "$stage.old"' EXIT"#)
-                    || script.contains(r#"trap 'rm -rf "$tmp" "$stage"' EXIT"#),
-                "{kind:?} cleans up what it staged"
-            );
-        }
-
-        let claude = install_script(AgentKind::Claude, &root).unwrap();
-        assert!(claude.contains(CLAUDE_DOWNLOAD_BASE));
-        assert!(
-            claude.contains("sha256"),
-            "claude verifies the manifest checksum"
-        );
-        let codex = install_script(AgentKind::Codex, &root).unwrap();
-        assert!(codex.contains("https://github.com/openai/codex/releases/latest/download"));
-        // The package tarball variant: the one the release publishes
-        // checksums for; its sha256 is verified against its SUMS line.
-        assert!(codex.contains("codex-package-$triple.tar.gz"));
-        assert!(codex.contains("codex-package_SHA256SUMS"));
-        assert!(
-            codex.contains(r#"if [ "$actual" != "$checksum" ]"#),
-            "codex verifies the tarball against the published checksum"
-        );
-        // The package unpacks WHOLE: codex spawns bin/codex-code-mode-host
-        // from beside its own executable, so an entrypoint-only extraction
-        // ships a codex whose code mode fails closed.
-        assert!(codex.contains(r#"tar -xzf "$tmp/codex.tar.gz" -C "$stage""#));
-        assert!(
-            !codex.contains(r#"-C "$tmp" bin/codex"#),
-            "codex extracts the package, not the entrypoint alone"
-        );
-        // Activation renames the staged tree in; reinstalling the version
-        // already on disk (the repair path) never rm -rf's a live one.
-        assert!(codex.contains(r#"package="$version-$(date +%s)-$$""#));
-        assert!(!codex.contains(r#"mv -f "$dest""#));
-        assert!(codex.contains(r#"mv "$stage" "$dest""#));
-        // Cursor: the release named by the official installer, the whole
-        // package (node + modules) as the version dir, `bin/cursor` linking
-        // its entrypoint; the user's ~/.local/bin is never touched.
-        let cursor = install_script(AgentKind::Cursor, &root).unwrap();
-        assert!(cursor.contains(CURSOR_INSTALLER));
-        assert!(cursor.contains(
-            "https://downloads.cursor.com/lab/$version/$os/$carch/agent-cli-package.tar.gz"
-        ));
-        assert!(
-            cursor.contains(r#"tar --strip-components=1 -xzf "$tmp/cursor.tar.gz" -C "$stage""#)
-        );
-        assert!(cursor.contains(r#"ln -sfn ../cursor-agent "$stage/bin/cursor""#));
-        assert!(!cursor.contains(".local/bin/"));
-        let agy = install_script(AgentKind::Antigravity, &root).unwrap();
-        assert!(agy.contains(AGY_MANIFEST_BASE));
-        assert!(agy.contains("sha512"), "agy verifies the manifest checksum");
-        assert!(
-            agy.contains("chimaera skips that on purpose"),
-            "the skipped `agy install` dotfile handoff is disclosed in the pane"
-        );
-
-        // gemini: honestly no curated install (needs a node runtime).
-        assert!(install_script(AgentKind::Gemini, &root).is_none());
-    }
-
-    /// The curated codex script, run for real against a stubbed release.
-    /// The field failure it guards: extracting only `bin/codex` left codex
-    /// unable to spawn its `bin/codex-code-mode-host` sibling, so code mode
-    /// failed closed at runtime. Pass 2 is the repair path — reinstalling
-    /// the version already on disk must land the same complete tree.
-    #[test]
-    fn codex_install_lands_the_whole_package() {
-        let dir = test_dir("codex-install");
-        let root = dir.join("agents");
-
-        // A miniature package with the real 0.152.0 layout.
-        let pkg = dir.join("pkg");
-        std::fs::create_dir_all(pkg.join("bin")).unwrap();
-        std::fs::create_dir_all(pkg.join("codex-path")).unwrap();
-        std::fs::create_dir_all(pkg.join("codex-resources/zsh/bin")).unwrap();
-        write_exec(&pkg.join("bin/codex-code-mode-host"), "#!/bin/sh\nexit 0\n");
-        write_exec(&pkg.join("codex-path/rg"), "#!/bin/sh\nexit 0\n");
-        write_exec(
-            &pkg.join("codex-resources/zsh/bin/zsh"),
-            "#!/bin/sh\nexit 0\n",
-        );
-        std::fs::write(
-            pkg.join("codex-package.json"),
-            r#"{"layoutVersion":1,"entrypoint":"bin/codex"}"#,
-        )
-        .unwrap();
-        let tarball = dir.join("codex-package.tar.gz");
-        // Re-pack the fixture with the version its `codex --version` reports,
-        // so the release can be rolled forward mid-test.
-        let pack = |version: &str| {
-            write_exec(
-                &pkg.join("bin/codex"),
-                &format!("#!/bin/sh\necho 'codex-cli {version}'\n"),
-            );
-            let packed = std::process::Command::new("tar")
-                .arg("-czf")
-                .arg(&tarball)
-                .arg("-C")
-                .arg(&pkg)
-                .args(["bin", "codex-path", "codex-resources", "codex-package.json"])
-                .status()
-                .unwrap();
-            assert!(packed.success(), "packed the fixture package");
-        };
-        pack("9.9.9");
-
-        // A `curl` that serves that tarball for whatever triple this host
-        // asks for, plus a SUMS file digested the way the script verifies.
-        let stub_bin = dir.join("stub-bin");
-        std::fs::create_dir_all(&stub_bin).unwrap();
-        write_exec(
-            &stub_bin.join("curl"),
-            &format!(
-                r#"#!/bin/bash
-out=''; url=''
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    -*) shift ;;
-    *) url="$1"; shift ;;
-  esac
-done
-digest() {{ if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }}
-case "${{url##*/}}" in
-  codex-package_SHA256SUMS)
-    d="$(digest {tarball})"
-    : > "$out"
-    for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
-      printf '%s  codex-package-%s.tar.gz\n' "$d" "$t" >> "$out"
-    done
-    ;;
-  *) cp {tarball} "$out" ;;
-esac
-"#,
-                tarball = sq(&tarball.display().to_string()),
-            ),
-        );
-
-        // Installer sessions are spawned as `/bin/bash -c <script>`.
-        let script = install_script(AgentKind::Codex, &root).expect("curated install");
-        let path = format!(
-            "{}:{}",
-            stub_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let install = |pass: &str| {
-            let out = std::process::Command::new("/bin/bash")
-                .args(["-c", &script])
-                .env("PATH", &path)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{pass}: {}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-        };
-        // Every file the package declares, not just the entrypoint.
-        let assert_complete = |version: &str, pass: &str| {
-            let version_dir = root.join("codex").join(version);
-            assert!(version_dir.join("bin/codex").exists(), "{pass}");
-            assert!(
-                version_dir.join("bin/codex-code-mode-host").exists(),
-                "{pass}: the code-mode host ships beside the entrypoint"
-            );
-            assert!(version_dir.join("codex-path/rg").exists(), "{pass}");
-            assert!(
-                version_dir.join("codex-resources/zsh/bin/zsh").exists(),
-                "{pass}"
-            );
-            assert!(version_dir.join("codex-package.json").exists(), "{pass}");
-        };
-        // Activated through the managed symlink, nothing staged left behind.
-        let assert_activated = |version: &str, pass: &str| {
-            assert_eq!(
-                managed_fallback("codex", &managed_bin_dir(&root)),
-                Some(root.join("bin/codex")),
-                "{pass}"
-            );
-            let target = std::fs::read_link(root.join("bin/codex")).unwrap();
-            assert!(
-                target
-                    .to_string_lossy()
-                    .starts_with(&format!("../codex/{version}-")),
-                "{pass}"
-            );
-            assert!(!root.join("codex/.staging").exists(), "{pass}");
-            assert!(!root.join("codex/.staging.old").exists(), "{pass}");
-        };
-
-        let activated = || {
-            root.join("bin/codex")
-                .canonicalize()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        };
-        install("fresh install");
-        let first = activated();
-        assert_complete(&first, "fresh install");
-        assert_activated("9.9.9", "fresh install");
-
-        // Keep a marker and inode at the original path: repair must leave a
-        // running session's package untouched, not just reconstruct its files.
-        let companion = root
-            .join("codex")
-            .join(&first)
-            .join("bin/codex-code-mode-host");
-        std::fs::write(&companion, "running-session companion").unwrap();
-        install("same-version reinstall");
-        let repaired = activated();
-        assert_ne!(first, repaired);
-        assert_complete(&repaired, "same-version reinstall");
-        assert_activated("9.9.9", "same-version reinstall");
-        assert_eq!(
-            std::fs::read_to_string(&companion).unwrap(),
-            "running-session companion"
-        );
-
-        pack("9.9.10");
-        install("upgrade");
-        assert_complete(&activated(), "upgrade");
-        assert_activated("9.9.10", "upgrade");
-        assert_complete(&first, "upgrade keeps the original tree");
-        assert_complete(&repaired, "upgrade keeps the repaired tree");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The version charset gate, executed as real sh against the hostile
-    /// shapes it exists for: path traversal out of the managed root,
-    /// terminal escape bytes, newlines, whitespace.
-    #[test]
-    fn version_whitelist_rejects_hostile_strings() {
-        let gate = r#"case "$1" in *[!0-9.A-Za-z-]*|'') exit 1 ;; esac; exit 0"#;
-        let ok = |v: &str| {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", gate, "sh", v])
-                .status()
-                .unwrap()
-                .success()
-        };
-        assert!(ok("2.1.202"));
-        assert!(ok("0.142.5"));
-        assert!(ok("1.0.16-beta"));
-        assert!(!ok(""));
-        assert!(!ok("2.1/../../../x"));
-        assert!(!ok("2.1\u{1b}[31m"));
-        assert!(!ok("2.1\nrm -rf /"));
-        assert!(!ok("2.1 202"));
-        assert!(!ok("$(id)"));
-    }
-
-    /// A quote in the install prefix cannot terminate the scripts' quoting
-    /// contexts: every interpolated path goes through sq.
-    #[test]
-    fn quoted_prefix_survives_script_interpolation() {
-        let root = PathBuf::from("/home/o'brien/.chimaera/agents");
-        for kind in AgentKind::ALL {
-            let script = install_script(kind, &root).expect("curated install");
-            assert!(
-                script.contains(r#"root='/home/o'\''brien/.chimaera/agents'"#),
-                "{kind:?}"
-            );
-        }
-        assert_eq!(sq("plain"), "'plain'");
-        assert_eq!(sq("o'brien"), r#"'o'\''brien'"#);
-    }
-
-    #[test]
     fn shims_resolve_user_first_then_managed_and_gate_on_session() {
         let dir = test_dir("shims");
         let shim_dir = dir.join("shims");
@@ -1805,6 +1296,19 @@ esac
         assert!(!shim_dir.join("cursor").exists());
         let cursor = std::fs::read_to_string(shim_dir.join("cursor-agent")).unwrap();
         assert!(!cursor.contains("CHIMAERA_THEME"));
+        // A managed Cursor's updater is refused (`CURSOR_NO_SELF_UPDATE`).
+        assert!(cursor.contains(&format!(
+            "{}='{}'; export {}",
+            CURSOR_NO_SELF_UPDATE.0, CURSOR_NO_SELF_UPDATE.1, CURSOR_NO_SELF_UPDATE.0
+        )));
+        // Its background update is skipped only once this package is known
+        // to take the option (`managed_tui_args`).
+        let skip = format!("exec \"$real\" {CURSOR_NO_AUTO_UPDATE} \"$@\"; fi");
+        assert!(!cursor.contains(&skip), "{cursor}");
+        remember_cursor_no_auto_update(&managed.join("cursor"), true);
+        write_shims(&shim_dir, &managed, &HashMap::new()).unwrap();
+        let cursor = std::fs::read_to_string(shim_dir.join("cursor-agent")).unwrap();
+        assert!(cursor.contains(&skip), "{cursor}");
         // The IDE-launcher trap guard rides in the agy shim.
         assert!(agy.contains("Antigravity.app"));
 
@@ -2268,5 +1772,29 @@ esac
         ));
         assert!(!is_managed(Path::new("/usr/local/bin/codex"), &root));
         assert!(!is_managed(Path::new("/home/u/.local/bin/claude"), &root));
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    /// Every agent of the catalog but the retired Gemini installs from the
+    /// app on every platform, Windows included.
+    #[test]
+    fn every_catalog_agent_has_a_managed_install() {
+        for kind in AgentKind::ALL {
+            assert_eq!(
+                install::supported(kind),
+                kind != AgentKind::Gemini,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_in_a_path_never_ends_the_quoting_of_a_shim() {
+        assert_eq!(sq("/home/u/.chimaera"), "'/home/u/.chimaera'");
+        assert_eq!(sq("/home/o'brien"), r"'/home/o'\''brien'");
     }
 }

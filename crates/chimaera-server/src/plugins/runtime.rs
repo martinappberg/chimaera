@@ -625,6 +625,13 @@ static COMPILES: TestHook<usize> = Mutex::new(Vec::new());
 /// Tests only: instances made, per (plugin id, build).
 #[cfg(test)]
 static INSTANCES: TestHook<usize> = Mutex::new(Vec::new());
+/// Tests only: tasks finding an offer alive now, per (plugin id, build),
+/// in any runtime. A `reset` (a switch flipped) or `forget_plugin` lets a
+/// task still asking go on beside the next caller's own, and each stores
+/// what it found when it ends: a test that writes a kept file first waits
+/// for none.
+#[cfg(test)]
+static FINDS: TestHook<usize> = Mutex::new(Vec::new());
 /// Tests only: builds with a `COMPILE_HOLD` in a compile slot now, and the
 /// most there were since the test reset it. Counted by the task that holds
 /// the slot, and left as its compile returns (or when the task is dropped,
@@ -693,10 +700,51 @@ pub(crate) fn compiled_for_tests(m: &Manifest) -> bool {
     })
 }
 
+/// Tests only: whether `m`'s build is compiling, or compiled already.
+#[cfg(test)]
+pub(crate) fn compile_begun_for_tests(m: &Manifest) -> bool {
+    shared().is_ok_and(|shared| {
+        let mut compiled = crate::lock(&shared.compiled);
+        compiled.hit(&m.id, &m.wasm.sha256).is_some()
+            || compiled
+                .inflight
+                .contains_key(&(m.id.clone(), m.wasm.sha256.clone()))
+    })
+}
+
 /// Tests only: instances made of `m`'s build, by any path.
 #[cfg(test)]
 pub(crate) fn instances_for_tests(m: &Manifest) -> usize {
     test_value(&INSTANCES, &format!("{}@{}", m.id, m.wasm.sha256)).unwrap_or(0)
+}
+
+/// Tests only: tasks finding `m`'s build's offer now, in any runtime.
+#[cfg(test)]
+pub(crate) fn finds_for_tests(m: &Manifest) -> usize {
+    test_value(&FINDS, &format!("{}@{}", m.id, m.wasm.sha256)).unwrap_or(0)
+}
+
+/// Tests only: one find task's place in `FINDS`, taken before the task is
+/// spawned (a task not yet polled counts) and left when it ends.
+#[cfg(test)]
+struct Finding(String);
+
+#[cfg(test)]
+impl Finding {
+    fn enter(m: &Manifest) -> Self {
+        let key = format!("{}@{}", m.id, m.wasm.sha256);
+        count(&FINDS, &key);
+        Finding(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Finding {
+    fn drop(&mut self) {
+        if let Some((_, n)) = crate::lock(&FINDS).iter_mut().find(|(k, _)| *k == self.0) {
+            *n -= 1;
+        }
+    }
 }
 
 /// Tests only: stores alive per `plugin@workspace` now, and the most there
@@ -2279,15 +2327,25 @@ impl PluginRuntime {
     fn ask(&self, state: &Arc<AppState>, m: &Manifest) -> Asking {
         let key = offer_key(m);
         let mut asking = crate::lock(&self.asking);
+        // The task answers before `AskDone` releases its entry, so an entry
+        // that already holds an answer (or whose task is gone) is a finished
+        // ask: the caller after that answer asks again, as one after the
+        // release does. Joining it would hand back the last trap uncounted.
         if let Some(rx) = asking.get(&key) {
-            return rx.clone();
+            if rx.borrow().is_none() && rx.has_changed().is_ok() {
+                return rx.clone();
+            }
         }
         let (tx, rx) = tokio::sync::watch::channel(None);
         asking.insert(key.clone(), rx.clone());
         drop(asking);
         let (state, m) = (state.clone(), m.clone());
         let mine = rx.clone();
+        #[cfg(test)]
+        let finding = Finding::enter(&m);
         tokio::spawn(async move {
+            #[cfg(test)]
+            let _finding = finding;
             // Released however the task ends: a later caller never waits on
             // a task that is gone.
             let _done = AskDone {

@@ -281,6 +281,9 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         // The only way (besides an OS signal) to bring the daemon down — the
         // app drives it through the tunnel to shut a remote host down.
         .route("/shutdown", post(api::shutdown))
+        // In-band SIGTERM: stop the daemon, keeping every session for the
+        // next start (how a Windows client stops it).
+        .route("/stop", post(crate::lifecycle::stop))
         .route("/sessions/{id}/exec", post(api::exec_session))
         // Streamed to disk with its own per-file/per-session caps (see
         // `upload`); the DefaultBodyLimit override only lifts axum's 2MB
@@ -324,11 +327,16 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/links/browser/{tab}", delete(links::delete_browser_link))
         .route("/links/{terminal_id}", delete(links::delete_link))
         .route("/agents", get(launcher::list_agents))
+        // Each agent's command sandbox on this host (only Windows reports
+        // anything), and Codex's own administrator setup.
+        .route("/agents/sandbox", get(agent_probe::sandbox::get))
         .route(
-            "/agents/{id}/install",
-            post(runtimes::install_agent).delete(runtimes::uninstall_agent),
+            "/agents/{id}/sandbox/setup",
+            post(agent_probe::sandbox::setup),
         )
-        .route("/agents/{id}/update", post(runtimes::update_agent))
+        // Installing and updating are `/agents/{id}/setup`'s (a bounded
+        // job, `agent_setup`); this path only removes.
+        .route("/agents/{id}/install", delete(runtimes::uninstall_agent))
         // Look again for one agent, patiently (a Retry of a check that
         // couldn't conclude).
         .route("/agents/{id}/detect", post(launcher::detect_agent))
@@ -381,6 +389,7 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
             "/settings",
             get(settings::get_settings).put(settings::put_settings),
         )
+        .route("/terminal/shells", get(crate::terminal_shell::shells))
         .route(
             "/environment",
             get(environment::get_environment)

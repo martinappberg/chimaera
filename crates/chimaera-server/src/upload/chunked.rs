@@ -58,9 +58,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::{
-    dir_usage, human_bytes, mention_safe_name, publish_in_dir, publish_in_session,
-    resolve_upload_dir, sanitize_name, session_known, session_refusal, settle, too_large,
-    write_refusal, MAX_SESSION_UPLOAD_BYTES, MAX_SESSION_UPLOAD_FILES,
+    dir_usage, folder_name_error, human_bytes, mention_safe_name, publish_in_dir,
+    publish_in_session, resolve_upload_dir, sanitize_name, session_known, session_refusal, settle,
+    too_large, write_refusal, MAX_SESSION_UPLOAD_BYTES, MAX_SESSION_UPLOAD_FILES,
 };
 use crate::AppState;
 
@@ -251,12 +251,6 @@ fn markers_dir(state: &AppState) -> PathBuf {
     state.uploads_root.with_file_name("uploads-open")
 }
 
-/// Bytes free to this user on the filesystem holding `dir` (blocking).
-fn free_bytes(dir: &Path) -> Option<u64> {
-    let st = rustix::fs::statvfs(dir).ok()?;
-    Some(st.f_bavail.saturating_mul(st.f_frsize))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct Begin {
     /// The session whose landing pad takes the file …
@@ -319,6 +313,9 @@ async fn begin_upload(state: Arc<AppState>, req: Begin) -> Response {
             (Dest::Session(id), dir, mention_safe_name(&name))
         }
         (None, Some(raw)) => {
+            if let Some(why) = folder_name_error(&name) {
+                return refuse(StatusCode::BAD_REQUEST, why);
+            }
             if req.size > MAX_UPLOAD_BYTES {
                 return too_large(format!(
                     "{name} is {}; an upload can be at most {}",
@@ -343,7 +340,7 @@ async fn begin_upload(state: Arc<AppState>, req: Begin) -> Response {
     // A filesystem that cannot hold the file says so now. Best effort: a
     // quota is not visible here and surfaces at the next sync instead.
     let probe = dir.clone();
-    let free = tokio::task::spawn_blocking(move || free_bytes(&probe))
+    let free = tokio::task::spawn_blocking(move || crate::plugins::toolchain::free_bytes(&probe))
         .await
         .ok()
         .flatten();
@@ -840,7 +837,7 @@ async fn finish_upload(state: Arc<AppState>, id: String, chain: Option<String>) 
     // Recorded before anything else awaits: the file is published, and a
     // retried `finish` must get this answer rather than a failed rename.
     let outcome = json!({
-        "path": target.to_string_lossy(),
+        "path": chimaera_core::paths::wire_path(&target),
         "name": final_name,
         "size": upload.size,
     });

@@ -48,6 +48,11 @@
 //!   judged afterwards, when readers may already have seen the new one.
 //!   Package writes are serialized daemon-wide (`Writes::writer`), so two
 //!   plugin writes never interleave on one file.
+//! - **On Windows** the same steps go through cap-std beneath the parent's
+//!   handle (`create_temp`, `rename_into`): no modes or owners to carry, a
+//!   read-only target is refused, a version is its size, write time and
+//!   creation time (no stable file id), and a new file is checked for just
+//!   before the move (no no-replace rename).
 //! - **What may be written.** A zip `zip_splice::read_archive` accepts, with
 //!   `[Content_Types].xml`; never a CFB file (an encrypted or legacy Office
 //!   file), a macro-enabled package or Strict Open XML, and never an edit
@@ -126,17 +131,20 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use serde_json::{json, Value};
 
 use super::holds::HoldBy;
 use super::runtime::wit;
 use super::Manifest;
+use crate::download::Beneath;
 use crate::fs::zip_splice::{self, EntryData, EntryEdit, SpliceError};
 use crate::fs::MAX_PACKAGE_BYTES;
 use crate::AppState;
@@ -202,6 +210,7 @@ const ROOT_RELS: &str = "_rels/.rels";
 /// ctime ns).
 type FileKey = (u64, u64, u64, i128, i128);
 
+#[cfg(unix)]
 fn file_key(meta: &std::fs::Metadata) -> FileKey {
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
     (
@@ -210,6 +219,20 @@ fn file_key(meta: &std::fs::Metadata) -> FileKey {
         meta.len(),
         ns(meta.mtime(), meta.mtime_nsec()),
         ns(meta.ctime(), meta.ctime_nsec()),
+    )
+}
+
+/// Windows `Metadata` carries no stable file id (that needs an open
+/// handle's query), so a version is its size, write time and creation time.
+#[cfg(windows)]
+fn file_key(meta: &std::fs::Metadata) -> FileKey {
+    use std::os::windows::fs::MetadataExt;
+    (
+        0,
+        0,
+        meta.len(),
+        i128::from(meta.last_write_time()),
+        i128::from(meta.creation_time()),
     )
 }
 
@@ -391,17 +414,23 @@ fn plain(c: char) -> bool {
     super::surfaces::plain_char(c, false)
 }
 
+/// A path as a plugin and the Activity dialog read it: `/`-separated on
+/// every platform.
 fn shown(rel: &Path) -> String {
-    rel.display().to_string()
+    chimaera_core::paths::wire_path(rel)
 }
 
 /// `rel` as written, '/'-separated: what `writes` patterns match.
 fn slash(rel: &Path) -> Result<String, String> {
-    rel.to_str()
-        .map(str::to_string)
+    // By component: Windows joins them with `\`.
+    rel.components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
         .ok_or_else(|| format!("{}: not UTF-8", rel.display()))
 }
 
+#[cfg(unix)]
 fn open_dir(path: &Path, what: &str) -> Result<File, String> {
     rustix::fs::open(
         path,
@@ -412,18 +441,15 @@ fn open_dir(path: &Path, what: &str) -> Result<File, String> {
     .map_err(|e| format!("{what}: {e}"))
 }
 
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-fn file_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+#[cfg(windows)]
+fn open_dir(path: &Path, what: &str) -> Result<File, String> {
+    crate::download::open_dir_path(path).map_err(|e| format!("{what}: {e}"))
 }
 
 /// A regular file `rel` beneath `root_fd` (`root` names it in messages),
 /// with no symlink anywhere on the way.
 fn open_file(root_fd: &File, root: &Path, rel: &Path) -> Result<(File, std::fs::Metadata), String> {
-    let file = crate::download::open_beneath(root_fd, rel, file_flags())
+    let file = crate::download::open_beneath(root_fd, rel, Beneath::Any)
         .map_err(|e| super::hostfns::refused(root, rel, e))?;
     let meta = file
         .metadata()
@@ -830,7 +856,7 @@ impl Origin {
     fn shown(&self) -> String {
         match self {
             Origin::Workspace(rel) => shown(rel),
-            Origin::Output(rel) => format!("output:{}", rel.display()),
+            Origin::Output(rel) => format!("output:{}", shown(rel)),
         }
     }
 }
@@ -1106,7 +1132,10 @@ struct TempAt<'a> {
 impl Drop for TempAt<'_> {
     fn drop(&mut self) {
         if self.armed {
+            #[cfg(unix)]
             let _ = rustix::fs::unlinkat(self.dir, &self.name, AtFlags::empty());
+            #[cfg(windows)]
+            let _ = crate::download::cap_dir(self.dir).and_then(|dir| dir.remove_file(&self.name));
         }
     }
 }
@@ -1130,7 +1159,7 @@ fn open_from(
         Origin::Workspace(rel) => open_file(root_fd, &job.root, rel),
         Origin::Output(rel) => {
             let dir = open_dir(&job.output_dir, &from.shown())?;
-            let file = crate::download::open_beneath(&dir, rel, file_flags())
+            let file = crate::download::open_beneath(&dir, rel, Beneath::Any)
                 .map_err(|e| format!("{}: {e}", from.shown()))?;
             let meta = file
                 .metadata()
@@ -1230,8 +1259,14 @@ fn hash_or(file: &mut File, what: &str) -> Result<String, String> {
 
 /// The target, opened by name in `parent` without following a link: None
 /// when it is not there.
+#[cfg(unix)]
 fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, String> {
-    match rustix::fs::openat(parent, name, file_flags(), Mode::empty()) {
+    match rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
         Ok(fd) => Ok(Some(File::from(fd))),
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(rustix::io::Errno::LOOP) => Err(format!(
@@ -1241,12 +1276,34 @@ fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, 
     }
 }
 
+#[cfg(windows)]
+fn open_target(parent: &File, name: &OsStr, what: &str) -> Result<Option<File>, String> {
+    // ERROR_INVALID_NAME: a name Windows can't hold (a newline, say) is not
+    // there, as on Unix; the new-name check then refuses it in words.
+    const ERROR_INVALID_NAME: i32 = 123;
+    match crate::download::open_beneath(parent, Path::new(name), Beneath::Any) {
+        Ok(file) => Ok(Some(file)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(ERROR_INVALID_NAME) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
 /// A target that may be replaced: a regular file with one link.
 fn check_target(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{what}: not a regular file"));
     }
-    if meta.nlink() > 1 {
+    // Windows won't rename over a read-only file.
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        return Err(format!("{what}: read-only; refused"));
+    }
+    if crate::fs::hard_linked(meta) {
         return Err(format!(
             "{what}: has other hard links, which a write would split from it; refused"
         ));
@@ -1278,7 +1335,7 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     let root_fd = open_dir(&job.root, "the workspace root")?;
     let name = job.target.file_name().expect("prepare checked a file name");
     let parent_rel = job.target.parent().unwrap_or(Path::new(""));
-    let parent = crate::download::open_beneath(&root_fd, parent_rel, dir_flags())
+    let parent = crate::download::open_beneath(&root_fd, parent_rel, Beneath::Dir)
         .map_err(|e| super::hostfns::refused(&job.root, parent_rel, e))?;
 
     // The target now, and the version check against `expect`.
@@ -1376,28 +1433,14 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
     }
 
     // The temp, beside the target in the same descriptor.
-    let mode = seen
-        .as_ref()
-        .map_or(0o644, |(meta, _)| meta.permissions().mode() & 0o7777);
     let tmp_name = crate::fs::temp_name(name);
-    let tmp_fd = rustix::fs::openat(
-        &parent,
-        &tmp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(mode as _),
-    )
-    .map_err(|e| format!("{what}: could not create a temporary file beside it: {e}"))?;
+    let tmp = create_temp(&parent, &tmp_name, seen.as_ref().map(|(meta, _)| meta))
+        .map_err(|e| format!("{what}: could not create a temporary file beside it: {e}"))?;
     let mut temp = TempAt {
         dir: &parent,
         name: tmp_name,
         armed: true,
     };
-    let tmp = File::from(tmp_fd);
-    if let Some((meta, _)) = &seen {
-        crate::fs::carry_owner(&tmp, meta);
-    }
-    // The open's mode was filtered by the umask.
-    let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
     let mut out = std::io::BufWriter::with_capacity(256 << 10, crate::fs::HashingWriter::new(tmp));
     let total = replace.len() + add.len() + job.remove.len();
     if total == 0 {
@@ -1479,20 +1522,12 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
         (None, None) => {}
     }
 
-    let renamed = if seen.is_none() {
-        // A new file: never over one that appeared since the check.
-        match rustix::fs::renameat_with(&parent, &temp.name, &parent, name, RenameFlags::NOREPLACE)
-        {
-            Err(rustix::io::Errno::EXIST) => return Ok(Done::Changed(None)),
-            Err(
-                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP,
-            ) => rustix::fs::renameat(&parent, &temp.name, &parent, name),
-            other => other,
-        }
-    } else {
-        rustix::fs::renameat(&parent, &temp.name, &parent, name)
-    };
-    renamed.map_err(|e| format!("{what}: could not move the new version into place: {e}"))?;
+    // A new file: never over one that appeared since the check.
+    let moved = rename_into(&parent, &temp.name, name, seen.is_none())
+        .map_err(|e| format!("{what}: could not move the new version into place: {e}"))?;
+    if !moved {
+        return Ok(Done::Changed(None));
+    }
     temp.armed = false;
     // Best effort: some filesystems refuse to sync a directory.
     let _ = parent.sync_all();
@@ -1502,6 +1537,77 @@ pub(super) fn write_blocking(job: &WriteJob, checks: &Checks<'_>) -> Result<Done
         old: seen.map(|(_, h)| h),
         over_hold,
     })
+}
+
+/// The temp beside the target in `parent`, created exclusively, born with
+/// the target's mode (0644 for a new file) and given its owner where
+/// allowed.
+#[cfg(unix)]
+fn create_temp(
+    parent: &File,
+    name: &OsStr,
+    target: Option<&std::fs::Metadata>,
+) -> std::io::Result<File> {
+    let mode = target.map_or(0o644, |meta| meta.permissions().mode() & 0o7777);
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode as _),
+    )?;
+    let tmp = File::from(fd);
+    if let Some(meta) = target {
+        crate::fs::carry_owner(&tmp, meta);
+    }
+    // The open's mode was filtered by the umask.
+    let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
+    Ok(tmp)
+}
+
+/// Windows: created exclusively beneath `parent` (cap-std confines the
+/// name to it); there are no modes or owners to carry.
+#[cfg(windows)]
+fn create_temp(
+    parent: &File,
+    name: &OsStr,
+    _target: Option<&std::fs::Metadata>,
+) -> std::io::Result<File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    crate::download::cap_dir(parent)?
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+}
+
+/// Move the temp `from` onto `to` within `parent`. A `new_file` never
+/// replaces one that appeared since the check: `Ok(false)` then.
+#[cfg(unix)]
+fn rename_into(parent: &File, from: &OsStr, to: &OsStr, new_file: bool) -> std::io::Result<bool> {
+    let renamed = if new_file {
+        match rustix::fs::renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE) {
+            Err(rustix::io::Errno::EXIST) => return Ok(false),
+            Err(
+                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP,
+            ) => rustix::fs::renameat(parent, from, parent, to),
+            other => other,
+        }
+    } else {
+        rustix::fs::renameat(parent, from, parent, to)
+    };
+    renamed?;
+    Ok(true)
+}
+
+/// Windows has no no-replace rename here: a new file is checked for just
+/// before the move, as on a Unix filesystem without `RENAME_NOREPLACE`.
+#[cfg(windows)]
+fn rename_into(parent: &File, from: &OsStr, to: &OsStr, new_file: bool) -> std::io::Result<bool> {
+    let dir = crate::download::cap_dir(parent)?;
+    if new_file && dir.symlink_metadata(to).is_ok() {
+        return Ok(false);
+    }
+    dir.rename(from, &dir, to)?;
+    Ok(true)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1641,6 +1747,7 @@ pub(super) async fn write(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use zip::write::SimpleFileOptions;
@@ -1843,6 +1950,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Windows files have no mode.
+    #[cfg(unix)]
     #[test]
     fn keeps_the_mode_of_the_file_it_replaces() {
         let root = tree("mode");
@@ -2217,6 +2326,7 @@ mod tests {
         let made = std::fs::read(root.join("b.pptx")).unwrap();
         assert!(matches!(&done, Done::Written { hash, old: None, .. } if *hash == sha(&made)));
         assert_eq!(contents(&made)["ppt/slides/slide1.xml"], b"<p:sld/>");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(root.join("b.pptx"))
                 .unwrap()
@@ -2243,6 +2353,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Symlinks need privileges on Windows, which also reports no link count.
+    #[cfg(unix)]
     #[test]
     fn refuses_symlinks_and_hard_links() {
         let root = tree("links");
@@ -2271,6 +2383,8 @@ mod tests {
     /// The parent swapped for a symlink after it was opened: the write
     /// stays in the directory it opened (now moved aside), never the link's
     /// target.
+    // Symlinks need privileges on Windows, which also reports no link count.
+    #[cfg(unix)]
     #[test]
     fn a_parent_swapped_for_a_symlink_mid_write_cannot_redirect_it() {
         let root = tree("swap");
@@ -2394,10 +2508,14 @@ mod tests {
         std::fs::write(root.join("many.pptx"), zip_of(&parts)).unwrap();
         let err = read_blocking(&writes, &root, Path::new("many.pptx"), &[], 0, 10).unwrap_err();
         assert!(err.contains("more than the 4096"), "{err}");
-        // Symlinks refused for reads too.
-        symlink(root.join("a.pptx"), root.join("l.pptx")).unwrap();
-        let err = read_blocking(&writes, &root, Path::new("l.pptx"), &[], 0, 10).unwrap_err();
-        assert!(err.contains("is a symlink"), "{err}");
+        // Symlinks refused for reads too (making one needs privileges on
+        // Windows).
+        #[cfg(unix)]
+        {
+            symlink(root.join("a.pptx"), root.join("l.pptx")).unwrap();
+            let err = read_blocking(&writes, &root, Path::new("l.pptx"), &[], 0, 10).unwrap_err();
+            assert!(err.contains("is a symlink"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2654,6 +2772,7 @@ mod tests {
 
     /// What lands between the temp and the rename, staged by
     /// `BEFORE_RENAME`, and what the late check answers.
+    #[cfg(unix)]
     fn raced(root: &Path, target: &str, stage: impl FnOnce() + 'static) -> Result<Done, String> {
         let before = deck();
         let j = job(root, target, Some(sha(&before)), one_edit()).unwrap();
@@ -2661,6 +2780,8 @@ mod tests {
         run(&j)
     }
 
+    // Symlinks need privileges on Windows, which also reports no link count.
+    #[cfg(unix)]
     #[test]
     fn the_late_check_refuses_what_replaced_the_target() {
         let root = tree("late");

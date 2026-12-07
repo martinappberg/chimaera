@@ -80,7 +80,7 @@ describe("file: URLs in chat links", () => {
     expect(html).toContain(">file:///tmp/x.log</a>");
   });
 
-  it("leaves other hosts, a `//` path, character references and drives alone (the sanitizer rules on them)", () => {
+  it("leaves other hosts, a `//` path, character references and a bare drive alone (the sanitizer rules on them)", () => {
     for (const url of [
       "file://server/share/x.png",
       "file:////server/share/x.png",
@@ -90,14 +90,21 @@ describe("file: URLs in chat links", () => {
       "file:///&#47;evil.com/x.png",
       "file:///&#92;evil.com/x.png",
       "file:///&sol;evil.com/x.png",
-      // A Windows drive never resolves here: the label stays the fallback.
-      "file:///C:/Users/me/x.png",
-      "file:///c%3A/x.png",
+      // A drive with no path after it names no file.
+      "file:///C:",
+      "file:///c%3A",
     ]) {
       expect(fileUrlPath(url), url).toBeNull();
       expect(hrefs(parse(`[x](${url})`)), url).toEqual(hrefs(parseBefore(`[x](${url})`)));
       expect(hrefs(parse(`![x](${url})`)), url).toEqual(hrefs(parseBefore(`![x](${url})`)));
     }
+  });
+
+  it("reads a Windows drive as the drive path, in the daemon's spelling", () => {
+    expect(fileUrlPath("file:///C:/Users/me/x.png")).toBe("C:/Users/me/x.png");
+    expect(fileUrlPath("file:///c%3A/out/plot.png#L3")).toBe("C:/out/plot.png#L3");
+    expect(fileUrlPath("file://localhost/D:/run/a.png")).toBe("D:/run/a.png");
+    expect(hrefs(parse("[x](file:///C:/Users/me/x.png)"))).toEqual(["C:/Users/me/x.png"]);
   });
 
   it("never turns another scheme into a path, so dangerous ones stay the sanitizer's to drop", () => {

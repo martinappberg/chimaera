@@ -8,7 +8,7 @@ use crate::{lock, AppState};
 /// A document folder with a few real targets, canonicalized (the checker
 /// reports canonical paths).
 fn fixture(label: &str) -> PathBuf {
-    let dir = std::fs::canonicalize(test_dir(label)).unwrap();
+    let dir = canonical(&test_dir(label));
     std::fs::create_dir_all(dir.join("figs")).unwrap();
     std::fs::write(dir.join("figs/UMAP.png"), b"png").unwrap();
     std::fs::write(
@@ -32,6 +32,45 @@ fn check_root(dir: &std::path::Path, doc: &str, root: Option<&std::path::Path>) 
 
 fn codes(issues: &[Issue]) -> Vec<(usize, &'static str)> {
     issues.iter().map(|i| (i.line, i.code)).collect()
+}
+
+/// A document naming another machine's share is checked without a look at
+/// it: on Windows a look signs in to that server, and the UI checks an open
+/// document by itself. (192.0.2.1 is TEST-NET-1: even a regression reaches
+/// no one, and its SMB connect would take ~21 s.)
+#[cfg(windows)]
+#[test]
+fn a_share_the_document_does_not_stand_on_is_never_looked_at() {
+    let dir = fixture("doc-check-unc");
+    let path = dir.join("doc.md");
+    std::fs::write(
+        &path,
+        "# Shares\n\n\
+         ![a](%5C%5C192.0.2.1%5Cs%5Ca.png)\n\n\
+         ![b](/%2F192.0.2.1/s/b.png)\n\n\
+         [c](%5C%5C192.0.2.1@80%5Cs%5Cc.md)\n\n\
+         ![[\\\\192.0.2.1\\s\\d.png]]\n\n\
+         ![here](figs/UMAP.png)\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let report = check_path(&path, Some(&dir)).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a share was dialed: {:?}",
+        started.elapsed()
+    );
+    // The figure, and `/%2F…` read root-relative (a local path); the two
+    // shares are said to be unchecked, and why.
+    assert_eq!(report.checked_targets, 2, "{:?}", report.issues);
+    let note = find(&report.issues, "unchecked");
+    assert!(
+        note.message
+            .starts_with("2 link or embed targets on another computer's network shares"),
+        "{}",
+        note.message
+    );
+    assert_eq!(note.line, 3);
 }
 
 fn find<'a>(issues: &'a [Issue], code: &str) -> &'a Issue {
@@ -418,6 +457,8 @@ fn check_within(path: PathBuf, root: Option<PathBuf>, secs: u64) -> Vec<Issue> {
         .unwrap()
 }
 
+// FIFOs, `mkfifo` and `/dev/zero` exist only on Unix.
+#[cfg(unix)]
 fn mkfifo(path: &std::path::Path) {
     let status = std::process::Command::new("mkfifo")
         .arg(path)
@@ -428,6 +469,7 @@ fn mkfifo(path: &std::path::Path) {
 
 /// A `#L` fragment makes the checker read its target: a device that never
 /// ends (`/dev/zero`) or a FIFO with no writer must never be opened.
+#[cfg(unix)]
 #[test]
 fn special_file_targets_are_never_read() {
     let dir = fixture("dc-special");
@@ -450,6 +492,7 @@ fn special_file_targets_are_never_read() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fifo_or_device_document_is_refused_without_opening_it() {
     let dir = fixture("dc-fifo-doc");
@@ -489,11 +532,14 @@ fn oversize_targets_are_not_read() {
         Some(&b"abcd"[..])
     );
     assert_eq!(crate::doc_check::read_regular(&small, 3).unwrap(), None);
-    let pipe = dir.join("pipe");
-    mkfifo(&pipe);
-    for special in [pipe.as_path(), std::path::Path::new("/dev/zero")] {
-        let err = crate::doc_check::read_regular(special, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{special:?}");
+    #[cfg(unix)]
+    {
+        let pipe = dir.join("pipe");
+        mkfifo(&pipe);
+        for special in [pipe.as_path(), std::path::Path::new("/dev/zero")] {
+            let err = crate::doc_check::read_regular(special, 16).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{special:?}");
+        }
     }
 }
 
@@ -705,7 +751,7 @@ async fn agent_docs_installs_are_idempotent() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created"], true);
     let skill = home.join(".claude/skills/chimaera-docs/SKILL.md");
-    assert_eq!(body["path"], skill.to_string_lossy().as_ref());
+    assert_eq!(body["path"], wire(&skill));
     assert_eq!(
         std::fs::read_to_string(&skill).unwrap(),
         crate::agent_docs::skill_text()

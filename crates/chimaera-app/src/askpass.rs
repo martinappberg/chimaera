@@ -5,7 +5,14 @@
 //! prompt to the running app over a unix socket, the app shows a modal, and
 //! the typed answer flows back to ssh on stdout. Because every ssh call to a
 //! host multiplexes one ControlMaster, the user is asked once per host, not
-//! once per command.
+//! once per command. Windows' OpenSSH has no ControlMaster, so there a
+//! password or 2FA host asks once per ssh call.
+//!
+//! Transport: a unix socket in a private dir (unix); a token-gated loopback
+//! TCP listener (Windows), where ssh runs this executable itself as
+//! `SSH_ASKPASS` — no shell shim exists there to add `--askpass`, so the
+//! relay's env var plus a single argument marks the helper role
+//! ([`is_helper_invocation`]).
 //!
 //! Keyboard-interactive prompts (Duo's "Passcode or option (1-3):") reach
 //! askpass too, so the same modal — prompt text over a single input — covers
@@ -48,16 +55,32 @@ use tokio::sync::oneshot;
 #[cfg(unix)]
 const SOCK_ENV: &str = "CHIMAERA_ASKPASS_SOCK";
 
-/// Every variable `install` (or a connect, for the alias) puts in this
-/// process's environment for its OWN ssh children. The local daemon must not
-/// inherit them: its terminals and agents would then prompt through the app's
-/// modal (hanging with no Home open, and letting any agent raise a native
-/// prompt labelled with a real host) — see `daemon::spawn_detached`.
+/// Env var carrying the loopback relay's `"<port> <token>"` to the helper
+/// (Windows). It also marks a single-argument run of this executable as the
+/// helper, so only ssh may see it: the app sets it on its ssh/scp children
+/// alone (`chimaera_remote::set_ssh_child_env`), never in its own
+/// environment, which every program it starts would inherit.
+#[cfg(windows)]
+const RELAY_ENV: &str = "CHIMAERA_ASKPASS_RELAY";
+
+/// Every variable `install` puts in this process's environment for its OWN
+/// ssh children (unix; on Windows they go on those children alone, and the
+/// list covers an environment inherited from an older app). The local daemon
+/// must not inherit them: its terminals and agents would then prompt through
+/// the app's modal (hanging with no Home open, and letting any agent raise a
+/// native prompt labelled with a real host) — see `daemon::spawn_detached`.
 #[cfg(unix)]
 pub(crate) const APP_ASKPASS_ENV: &[&str] = &[
     "SSH_ASKPASS",
     "SSH_ASKPASS_REQUIRE",
     "CHIMAERA_ASKPASS_SOCK",
+    chimaera_remote::ASKPASS_ALIAS_ENV,
+];
+#[cfg(windows)]
+pub(crate) const APP_ASKPASS_ENV: &[&str] = &[
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    RELAY_ENV,
     chimaera_remote::ASKPASS_ALIAS_ENV,
 ];
 pub(crate) const SCOPE_FRAME: &str = "chimaera-askpass-scope-v1";
@@ -66,11 +89,12 @@ pub(crate) const SCOPE_FRAME: &str = "chimaera-askpass-scope-v1";
 /// timed out, or its window gone). The shim ends the asking ssh on it.
 pub(crate) const CANCELLED_EXIT: i32 = 75;
 
-/// The tail of every askpass shim, unix and WSL: run right after the helper
-/// with its status in `$?`. A cancel ends the process that exec'd the shim —
-/// ssh, whose `$PPID` this is — because the only other thing a cancelled
-/// ssh does is ask again.
-pub(crate) fn cancel_epilogue() -> String {
+/// The tail of the unix askpass shim: run right after the helper with its
+/// status in `$?`. A cancel ends the process that exec'd the shim — ssh,
+/// whose `$PPID` this is — because the only other thing a cancelled ssh does
+/// is ask again. (Windows has no shim: the helper ends its ssh itself.)
+#[cfg(unix)]
+fn cancel_epilogue() -> String {
     format!(
         "rc=$?\n\
          [ \"$rc\" -eq {CANCELLED_EXIT} ] && kill -TERM \"$PPID\"\n\
@@ -116,10 +140,95 @@ fn decode_reply(reply: &str) -> Reply {
 }
 
 /// The helper's cancel: leave the note the connect flow reads on stderr
-/// (ssh's stderr is captured) and exit with the status the shim acts on.
+/// (ssh's stderr is captured) and exit with the status the shim acts on. On
+/// Windows there is no shim, so the helper ends the asking ssh itself.
 fn cancelled() -> ! {
     eprintln!("{}", chimaera_remote::ASKPASS_CANCELLED);
+    #[cfg(windows)]
+    end_asking_ssh();
     std::process::exit(CANCELLED_EXIT)
+}
+
+/// Whether this process is the askpass helper: `--askpass` (the unix shim's
+/// form), or on Windows the relay variable plus exactly one argument — how
+/// ssh runs `SSH_ASKPASS` (`<program> <prompt>`). Only the app's ssh/scp
+/// children (and what they start) carry the variable: no program the app
+/// opens, and no relaunch of it, inherits it.
+pub fn is_helper_invocation() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--askpass") {
+        return true;
+    }
+    #[cfg(windows)]
+    if args.len() == 1 && std::env::var_os(RELAY_ENV).is_some() {
+        return true;
+    }
+    false
+}
+
+/// The prompt ssh handed the helper: the argument after `--askpass`, else
+/// the only argument (Windows, where ssh runs this executable directly).
+fn helper_prompt(args: &[String]) -> String {
+    match args.iter().position(|a| a == "--askpass") {
+        Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
+        None => args.first().cloned().unwrap_or_default(),
+    }
+}
+
+/// End the ssh that ran this helper (its parent, checked by image name so a
+/// recycled pid is never hit). Best effort: if the parent is not ssh, the
+/// cancel degrades to ssh's own "no answer" — it asks again.
+#[cfg(windows)]
+fn end_asking_ssh() {
+    if let Some(pid) = parent_process()
+        .filter(|(_, image)| image.eq_ignore_ascii_case("ssh.exe"))
+        .map(|(pid, _)| pid)
+    {
+        chimaera_core::proc::kill_pid(pid);
+    }
+}
+
+/// This process's parent: its pid and image name, from one process snapshot.
+#[cfg(windows)]
+fn parent_process() -> Option<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let me = std::process::id();
+    // SAFETY: a snapshot handle checked against INVALID_HANDLE_VALUE, walked
+    // with a correctly sized entry, and closed exactly once.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entries: Vec<(u32, u32, String)> = Vec::new();
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            entries.push((
+                entry.th32ProcessID,
+                entry.th32ParentProcessID,
+                String::from_utf16_lossy(&entry.szExeFile[..len]),
+            ));
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        let parent = entries.iter().find(|(pid, _, _)| *pid == me)?.1;
+        entries
+            .into_iter()
+            .find(|(pid, _, _)| *pid == parent)
+            .map(|(pid, _, image)| (pid, image))
+    }
 }
 
 /// Held by the tests that write a script and exec it. A fork in one test
@@ -331,11 +440,11 @@ fn ensure_private_fallback(dir: &Path) -> Result<()> {
 /// `SSH_ASKPASS` / `SSH_ASKPASS_REQUIRE` as they were before `install`, for
 /// the local daemon's environment. Never the app's own shim (an app started
 /// from a terminal whose daemon inherited it from an older app).
-#[cfg(unix)]
 static USER_ASKPASS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
-#[cfg(unix)]
-fn remember_user_askpass(shim: &Path) {
+/// `shim` is what the app sets `SSH_ASKPASS` to: the unix shim script, or
+/// on Windows this executable itself.
+fn remember_user_askpass(shim: &std::path::Path) {
     let current: Vec<(String, String)> = ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"]
         .iter()
         .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
@@ -345,11 +454,10 @@ fn remember_user_askpass(shim: &Path) {
 
 /// The user's askpass settings among `current`: none at all when
 /// `SSH_ASKPASS` is unset or names the app's shim.
-#[cfg(unix)]
-fn user_askpass(current: Vec<(String, String)>, shim: &Path) -> Vec<(String, String)> {
+fn user_askpass(current: Vec<(String, String)>, shim: &std::path::Path) -> Vec<(String, String)> {
     let theirs = current
         .iter()
-        .any(|(k, v)| k == "SSH_ASKPASS" && !v.is_empty() && Path::new(v) != shim);
+        .any(|(k, v)| k == "SSH_ASKPASS" && !v.is_empty() && std::path::Path::new(v) != shim);
     if theirs {
         current
     } else {
@@ -358,7 +466,6 @@ fn user_askpass(current: Vec<(String, String)>, shim: &Path) -> Vec<(String, Str
 }
 
 /// What `remember_user_askpass` kept (empty before `install` or when none).
-#[cfg(unix)]
 pub(crate) fn user_askpass_env() -> &'static [(String, String)] {
     USER_ASKPASS.get().map_or(&[], Vec::as_slice)
 }
@@ -420,11 +527,17 @@ pub fn install(app: &AppHandle) -> Result<()> {
                 return;
             }
         };
+        let reading = Readers::default();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = reading.admit() else {
+                        continue;
+                    };
                     let app = app.clone();
-                    tauri::async_runtime::spawn(async move { serve_one(app, stream).await });
+                    tauri::async_runtime::spawn(async move {
+                        serve_one(app, stream, permit).await;
+                    });
                 }
                 Err(e) => {
                     tracing::warn!("askpass listener stopped: {e}");
@@ -435,23 +548,6 @@ pub fn install(app: &AppHandle) -> Result<()> {
     });
     tracing::info!("askpass ready on {}", sock.display());
     Ok(())
-}
-
-/// Windows: a token-gated loopback TCP listener. ssh runs INSIDE WSL and
-/// execs a distro-side wrapper script (installed by `wsl::wire_connect`,
-/// which bakes this listener's port + token in); the wrapper pipes the
-/// prompt to `chimaera.exe --askpass` over interop, and that helper connects
-/// back here — Windows-side loopback, never WSL→Windows TCP (firewalled by
-/// default under NAT). The token exists because loopback TCP lacks the unix
-/// socket's 0700-dir confidentiality: without it any local process could
-/// present a fake prompt and be handed a typed password.
-#[cfg(windows)]
-static RELAY: std::sync::OnceLock<(u16, String)> = std::sync::OnceLock::new();
-
-/// The relay's `(port, token)` for the WSL wrapper script to embed.
-#[cfg(windows)]
-pub fn relay_endpoint() -> Option<(u16, String)> {
-    RELAY.get().cloned()
 }
 
 /// A version marker and per-child host context precede the arbitrary ssh
@@ -474,6 +570,12 @@ fn split_prompt_request(input: String) -> (Option<String>, String) {
     )
 }
 
+/// Windows: a token-gated loopback TCP listener, and this executable as
+/// `SSH_ASKPASS` (Win32-OpenSSH runs it with the prompt as its one argument).
+/// The token exists because loopback TCP lacks the unix socket's private-dir
+/// confidentiality: without it any local process could present a fake prompt
+/// and be handed a typed password. It reaches the helper through the
+/// environment the app gives its ssh children, never argv.
 #[cfg(windows)]
 pub fn install(app: &AppHandle) -> Result<()> {
     let token = chimaera_core::generate_token();
@@ -481,7 +583,31 @@ pub fn install(app: &AppHandle) -> Result<()> {
         std::net::TcpListener::bind(("127.0.0.1", 0)).context("bind askpass relay")?;
     std_listener.set_nonblocking(true)?;
     let port = std_listener.local_addr()?.port();
-    let _ = RELAY.set((port, token.clone()));
+
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    // The user's own askpass, if any, before ours replaces it: the daemon's
+    // sessions get it back (`daemon::spawn_detached`).
+    remember_user_askpass(&exe);
+    // An older app that relaunched this one after an update (its installer
+    // inherited that app's environment) may have left its relay here.
+    forget_inherited_relay(&exe);
+    // On the ssh/scp children only, never this process's environment: every
+    // program the app starts would inherit it, and a one-argument run of
+    // this exe with the relay variable set is the helper role. REQUIRE=force:
+    // ssh would otherwise try the console first, and the app's ssh children
+    // have none.
+    let relay = format!("{port} {token}");
+    let vars = [
+        ("SSH_ASKPASS", exe.as_os_str()),
+        ("SSH_ASKPASS_REQUIRE", "force".as_ref()),
+        (RELAY_ENV, relay.as_ref()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.to_os_string()))
+    .collect();
+    if !chimaera_remote::set_ssh_child_env(vars) {
+        anyhow::bail!("the askpass relay was already installed");
+    }
 
     let app = app.clone();
     // Same reactor rule as the unix listener: convert inside the runtime.
@@ -493,13 +619,17 @@ pub fn install(app: &AppHandle) -> Result<()> {
                 return;
             }
         };
+        let reading = Readers::default();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = reading.admit() else {
+                        continue;
+                    };
                     let app = app.clone();
                     let token = token.clone();
                     tauri::async_runtime::spawn(async move {
-                        serve_one_tcp(app, stream, token).await;
+                        serve_one_tcp(app, stream, token, permit).await;
                     });
                 }
                 Err(e) => {
@@ -513,60 +643,98 @@ pub fn install(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// One relay request: first line is the auth token, the rest (to the
-/// client's half-close) is the prompt; reply secret + newline. The read is
-/// SIZE-CAPPED and TIMED: unlike the unix socket (gated by a 0700 dir), any
-/// local process can connect to this loopback port — without bounds one
-/// could stream gigabytes into this String or hold a task open forever.
-/// The token protects secrecy; these bounds protect availability.
+/// Drop the askpass settings an older app put in its own environment (before
+/// they moved to its ssh children) and so handed to the installer and to this
+/// relaunched app: its relay variable, and `SSH_ASKPASS` when it names this
+/// executable. A user's own `SSH_ASKPASS` stays.
 #[cfg(windows)]
-async fn serve_one_tcp(app: AppHandle, mut stream: tokio::net::TcpStream, token: String) {
-    /// Token line + a generous ceiling for any real ssh prompt.
-    const MAX_REQUEST: u64 = 64 * 1024;
-    const READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-    let mut input = String::new();
-    let read = tokio::time::timeout(
-        READ_TIMEOUT,
-        (&mut stream).take(MAX_REQUEST).read_to_string(&mut input),
-    )
-    .await;
-    match read {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            tracing::warn!("askpass: could not read relay request: {e}");
-            return;
-        }
-        Err(_) => {
-            tracing::warn!("askpass: relay request timed out");
-            return;
-        }
+fn forget_inherited_relay(exe: &std::path::Path) {
+    std::env::remove_var(RELAY_ENV);
+    if std::env::var_os("SSH_ASKPASS").is_some_and(|v| std::path::Path::new(&v) == exe) {
+        std::env::remove_var("SSH_ASKPASS");
+        std::env::remove_var("SSH_ASKPASS_REQUIRE");
     }
-    let Some((client_token, request)) = input.split_once('\n') else {
-        tracing::warn!("askpass: malformed relay request");
+}
+
+/// One relay request: first line is the auth token, the rest (to the
+/// client's half-close) is the scoped prompt; reply as [`encode_reply`].
+/// Unlike the unix socket, any local process can connect to this port, so
+/// the token guards secrecy and the request bounds guard availability.
+#[cfg(windows)]
+async fn serve_one_tcp(
+    app: AppHandle,
+    mut stream: tokio::net::TcpStream,
+    token: String,
+    reading: tokio::sync::OwnedSemaphorePermit,
+) {
+    let request = authenticated_request(&mut stream, &token).await;
+    // Proven or refused: it no longer counts against the cap.
+    drop(reading);
+    let Some(request) = request else {
         return;
     };
-    if client_token.trim() != token {
-        tracing::warn!("askpass: relay request with a bad token refused");
-        return;
-    }
-    let (alias, prompt) = split_prompt_request(request.to_string());
+    let (alias, prompt) = split_prompt_request(request);
     let answer = resolve_prompt(&app, alias, prompt).await;
     let _ = stream.write_all(&encode_reply(answer.as_deref())).await;
     let _ = stream.shutdown().await;
 }
 
+/// The request a Windows relay connection sent, once its first line proved
+/// it holds the token: compared in constant time, so how long a wrong guess
+/// takes says nothing of how much of it was right.
+#[cfg(windows)]
+async fn authenticated_request<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    token: &str,
+) -> Option<String> {
+    let input = read_request(stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await?;
+    let Some((client_token, request)) = input.split_once('\n') else {
+        tracing::warn!("askpass: malformed relay request");
+        return None;
+    };
+    if !chimaera_remote::terminal_bridge::same(client_token.trim().as_bytes(), token.as_bytes()) {
+        tracing::warn!("askpass: relay request with a bad token refused");
+        return None;
+    }
+    Some(request.to_string())
+}
+
+/// The connections still sending their request, at most
+/// [`chimaera_remote::terminal_bridge::MAX_PENDING`] at once, as the terminal
+/// bridge holds its unproven ones. Any local process can connect to the
+/// Windows relay (any of the user's own to the unix socket), and each may
+/// take [`PROMPT_READ_TIMEOUT`] to send nothing: past the cap a new
+/// connection is closed at once instead of piling up tasks. A request that
+/// was read leaves the count while its prompt waits for the user.
+struct Readers(std::sync::Arc<tokio::sync::Semaphore>);
+
+impl Default for Readers {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(
+            chimaera_remote::terminal_bridge::MAX_PENDING,
+        )))
+    }
+}
+
+impl Readers {
+    fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.0.clone().try_acquire_owned().ok();
+        if permit.is_none() {
+            tracing::warn!("askpass: too many connections sending at once; closing one");
+        }
+        permit
+    }
+}
+
 /// A generous ceiling for any real ssh prompt request, and how long a client
 /// may take to send it. Any same-user process can connect to the socket;
 /// without bounds one could stream without end into a String or pin a task.
-#[cfg(unix)]
+/// (The Windows token line fits well inside the same ceiling.)
 const MAX_PROMPT_REQUEST: u64 = 64 * 1024;
-#[cfg(unix)]
 const PROMPT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Read one whole request (to the client's half-close), or `None` when it is
 /// larger than `max` bytes, not UTF-8, or not finished within `timeout`.
-#[cfg(unix)]
 async fn read_request<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
     max: u64,
@@ -596,9 +764,14 @@ async fn read_request<R: tokio::io::AsyncRead + Unpin>(
 /// Serve one askpass request: read the prompt (the helper half-closes its
 /// write side to mark the end), ask the UI, write the answer back.
 #[cfg(unix)]
-async fn serve_one(app: AppHandle, mut stream: UnixStream) {
-    let Some(request) = read_request(&mut stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await
-    else {
+async fn serve_one(
+    app: AppHandle,
+    mut stream: UnixStream,
+    reading: tokio::sync::OwnedSemaphorePermit,
+) {
+    let request = read_request(&mut stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await;
+    drop(reading);
+    let Some(request) = request else {
         return;
     };
     let (alias, prompt) = split_prompt_request(request);
@@ -641,10 +814,7 @@ async fn resolve_prompt(app: &AppHandle, alias: Option<String>, prompt: String) 
 /// fails cleanly, never hangs).
 #[cfg(unix)]
 pub fn run_helper() {
-    let prompt = std::env::args()
-        .skip_while(|a| a != "--askpass")
-        .nth(1)
-        .unwrap_or_default();
+    let prompt = helper_prompt(&std::env::args().skip(1).collect::<Vec<_>>());
     let Some(sock) = std::env::var_os(SOCK_ENV) else {
         return;
     };
@@ -659,49 +829,56 @@ pub fn run_helper() {
     std::io::stdout().flush().ok();
 }
 
-/// Windows `--askpass`: invoked THROUGH WSL interop by the distro-side
-/// wrapper script. Everything arrives on stdin — line 1 `"<port> <token>"`,
-/// then the versioned scope frame, alias, and prompt to EOF — never argv,
-/// whose Linux→Windows marshaling for arbitrary prompt text is unverified.
+/// Windows: the same helper over the loopback relay named by [`RELAY_ENV`].
 /// Any failure prints nothing: ssh gets an empty answer and fails cleanly,
-/// never hangs. A prompt that got no answer exits [`CANCELLED_EXIT`], which
-/// the wrapper turns into ending ssh (see [`cancel_epilogue`]).
+/// never hangs. A prompt that got no answer ends the asking ssh
+/// ([`cancelled`]).
 #[cfg(windows)]
 pub fn run_helper() {
-    let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let prompt = helper_prompt(&args);
+    let Some(relay) = std::env::var(RELAY_ENV).ok() else {
         return;
+    };
+    let Some((port, token)) = relay
+        .split_once(' ')
+        .and_then(|(port, token)| Some((port.parse::<u16>().ok()?, token)))
+    else {
+        return;
+    };
+    let alias = std::env::var(chimaera_remote::ASKPASS_ALIAS_ENV)
+        .ok()
+        .filter(|alias| !alias.is_empty());
+    match ask_tcp(port, token, alias.as_deref(), &prompt) {
+        Ok(Reply::Secret(secret)) => print!("{secret}"),
+        Ok(Reply::Cancelled) => cancelled(),
+        Ok(Reply::Unanswered) | Err(_) => {}
     }
-    let Some((head, prompt)) = input.split_once('\n') else {
-        return;
-    };
-    let mut parts = head.split_whitespace();
-    let (Some(port), Some(token)) = (
-        parts.next().and_then(|p| p.parse::<u16>().ok()),
-        parts.next(),
-    ) else {
-        return;
-    };
-    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return;
-    };
-    if stream.write_all(token.as_bytes()).is_err()
-        || stream.write_all(b"\n").is_err()
-        || stream.write_all(prompt.as_bytes()).is_err()
-        || stream.shutdown(Shutdown::Write).is_err()
-    {
-        return;
-    }
+    std::io::stdout().flush().ok();
+}
+
+/// One loopback relay round trip: the token line, then the same framing as
+/// the unix socket's.
+#[cfg(windows)]
+fn ask_tcp(port: u16, token: &str, alias: Option<&str>, prompt: &str) -> Result<Reply> {
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", port)).context("connect askpass relay")?;
+    stream.write_all(token.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.write_all(&scoped_request(alias, prompt))?;
+    stream.shutdown(Shutdown::Write)?;
     let mut reply = String::new();
-    if stream.read_to_string(&mut reply).is_err() {
-        return;
-    }
-    match decode_reply(&reply) {
-        Reply::Secret(secret) => print!("{secret}"),
-        Reply::Cancelled => cancelled(),
-        Reply::Unanswered => {}
-    }
-    let _ = std::io::stdout().flush();
+    stream.read_to_string(&mut reply)?;
+    Ok(decode_reply(&reply))
+}
+
+/// The scope frame, the alias and the prompt, one per line (the prompt may
+/// span several).
+fn scoped_request(alias: Option<&str>, prompt: &str) -> Vec<u8> {
+    format!("{SCOPE_FRAME}\n{}\n{prompt}", alias.unwrap_or_default()).into_bytes()
 }
 
 /// How long the helper waits for the relay's reply. The relay gives up on the
@@ -774,11 +951,7 @@ fn read_to_eof(stream: &mut StdUnixStream, within: Duration) -> std::io::Result<
 #[cfg(unix)]
 fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str, wait: Duration) -> Result<Reply> {
     let mut stream = StdUnixStream::connect(sock).context("connect askpass socket")?;
-    stream.write_all(SCOPE_FRAME.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.write_all(alias.unwrap_or_default().as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.write_all(prompt.as_bytes())?;
+    stream.write_all(&scoped_request(alias, prompt))?;
     // Half-close so the server's read-to-EOF returns the whole prompt.
     stream.shutdown(Shutdown::Write)?;
     match read_to_eof(&mut stream, wait) {
@@ -786,6 +959,74 @@ fn ask(sock: &std::ffi::OsStr, alias: Option<&str>, prompt: &str, wait: Duration
         // See HELPER_REPLY_WAIT: past it, the prompt got no answer.
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(Reply::Cancelled),
         Err(e) => Err(e).context("read askpass reply"),
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_is_the_argument_after_the_flag_or_the_only_one() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            helper_prompt(&args(&["--askpass", "Password:"])),
+            "Password:"
+        );
+        assert_eq!(helper_prompt(&args(&["Password: "])), "Password: ");
+        assert_eq!(helper_prompt(&args(&["--askpass"])), "");
+        assert_eq!(helper_prompt(&[]), "");
+    }
+
+    #[test]
+    fn a_scoped_request_round_trips_through_the_relays_parser() {
+        let request = String::from_utf8(scoped_request(Some("cluster"), "Passcode:\nDuo")).unwrap();
+        let (alias, prompt) = split_prompt_request(request);
+        assert_eq!(alias.as_deref(), Some("cluster"));
+        assert_eq!(prompt, "Passcode:\nDuo");
+        let (alias, _) =
+            split_prompt_request(String::from_utf8(scoped_request(None, "Password:")).unwrap());
+        assert_eq!(alias, None);
+    }
+
+    /// The Windows helper's framing against a stand-in relay: token line
+    /// first, then the scoped prompt; the reply decodes as on unix.
+    #[cfg(windows)]
+    #[test]
+    fn the_tcp_helper_sends_the_token_then_the_scoped_prompt() {
+        for (reply, want) in [
+            (
+                encode_reply(Some("hunter2")),
+                Reply::Secret("hunter2".into()),
+            ),
+            (encode_reply(None), Reply::Cancelled),
+            (Vec::new(), Reply::Unanswered),
+        ] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                s.read_to_string(&mut request).unwrap();
+                s.write_all(&reply).unwrap();
+                request
+            });
+            let got = ask_tcp(port, "tok", Some("cluster"), "Password:").unwrap();
+            assert_eq!(
+                server.join().unwrap(),
+                "tok\nchimaera-askpass-scope-v1\ncluster\nPassword:"
+            );
+            assert_eq!(got, want);
+        }
+    }
+
+    /// The cancel path's parent lookup finds a real, different process.
+    #[cfg(windows)]
+    #[test]
+    fn the_parent_process_is_found_by_snapshot() {
+        let (pid, image) = parent_process().expect("a parent");
+        assert_ne!(pid, std::process::id());
+        assert!(!image.is_empty());
     }
 }
 
@@ -1155,6 +1396,48 @@ mod tests {
             read_request(&mut server, 200, Duration::from_millis(50)).await,
             None
         );
+    }
+
+    /// Connections still sending are capped; one that has been read (or
+    /// refused) frees its place.
+    #[test]
+    fn connections_still_sending_are_capped() {
+        let reading = Readers::default();
+        let held: Vec<_> = (0..chimaera_remote::terminal_bridge::MAX_PENDING)
+            .map(|_| reading.admit().expect("under the cap"))
+            .collect();
+        assert!(reading.admit().is_none(), "past the cap");
+        drop(held);
+        assert!(reading.admit().is_some());
+    }
+
+    /// The Windows relay hands on a request only after its token line.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_relay_request_needs_the_whole_token() {
+        use tokio::io::AsyncWriteExt;
+        let token = "a".repeat(64);
+        let send = |text: String| async move {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            client.write_all(text.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            authenticated_request(&mut server, &"a".repeat(64)).await
+        };
+        assert_eq!(
+            send(format!("{token}\nscoped prompt")).await.as_deref(),
+            Some("scoped prompt")
+        );
+        // A trailing CR or space is the helper's line ending, not the token.
+        assert!(send(format!("{token} \r\nx")).await.is_some());
+        for wrong in [
+            format!("{}b\nx", "a".repeat(63)),
+            format!("{}\nx", "a".repeat(63)),
+            format!("{token}a\nx"),
+            "\nx".to_string(),
+            token.clone(),
+        ] {
+            assert_eq!(send(wrong.clone()).await, None, "{wrong:?}");
+        }
     }
 
     /// The daemon gets back the user's own askpass, never the app's shim.

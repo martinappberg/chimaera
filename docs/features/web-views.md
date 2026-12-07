@@ -26,7 +26,7 @@ A plugin can ship its own HTML and JavaScript page for a drawing area that an ex
 - **How it's used.**
   1. A 0.3 plugin declares `[web] pages`, `libraries` and `network`, and returns its bundle from `web_bundle()`.
   2. One of its views returns a `web` node: `entry`, `label`, `data`, `key`, `id` and `fallback`.
-  3. Opening the view mints a grant and shows the page. In the macOS app the page runs in a native view of its own. Elsewhere it runs in a sandboxed frame inside the navigation guard.
+  3. Opening the view mints a grant and shows the page. In the macOS and Windows apps the page runs in a native view of its own. Elsewhere it runs in a sandboxed frame inside the navigation guard.
   4. The page reads `chimaera.data`. It calls `act`, `status`, `reference`, `url` and `save`. It follows `onTheme` and `onVisibility`.
 - **Key behaviors and constraints.**
   - **The bundle.** It is unpacked once per build, into `<output root>/.web/<id>-<sha16>/`. It holds files and folders only: no links, at most 64 MiB and 4,096 entries. Other builds' bundles are removed.
@@ -98,11 +98,11 @@ A plugin can ship its own HTML and JavaScript page for a drawing area that an ex
   - **Libraries.**
     - `/lib/{ticket}/<name>/…` serves a library only from a plugin that is on in a workspace holding the page.
     - Where the plugin is installed but off, the daemon names it in the same `page-key` answer (`needs`), never the page. The card or the preview then shows "This page uses <name>. Turn it on here", by the plugin's own name. Turning it on reloads the page.
-  - **The navigation guard (browser, Linux, Windows).**
+  - **The navigation guard (wherever the page is framed: a browser tab, the Linux app).**
     - Hosts put the sandboxed frame inside a same-origin `srcdoc` wrapper whose CSP is `frame-src 'self'`. The browser checks the container's `frame-src` before the frame navigates, so `location = "https://…"` sends no request.
     - The wrapper relays `postMessage` both ways.
     - Neither frame paints a backdrop, so the host's own background shows while the page loads. The wrapper wears the window's colour scheme from its first paint and follows a theme switch, and the page's frame stays on the default scheme a page starts with. A mismatch in either pair made Chrome paint white in a dark window whenever a view was created, until the page painted.
-    - The macOS app's view needs no guard: its shell refuses the navigation itself.
+    - The app's own view needs no guard: its shell refuses the navigation itself.
   - **References.** `chimaera.reference({text, crop})` drafts with a picture: into the chat whose answer shows the page, else into the agent the person works with. It is honoured only after a press in the page.
   - **What the rule does not stop** (accepted, as in the design): a few bytes encoded in a library CDN's URLs, WebRTC (CSP has no directive for it), DNS prefetch, and in the app a link the person clicks opening in their browser.
 - **Acceptance checks.**

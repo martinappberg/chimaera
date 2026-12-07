@@ -35,13 +35,16 @@ mod print_frame;
 mod restore;
 #[cfg(test)]
 mod surface_tests;
+pub(crate) mod title_bar;
 mod unsaved;
+#[cfg(windows)]
+mod webview_drop;
 
 pub use restore::open_ui_window;
 
 /// Permissions exposed to a daemon-served workbench window. These grants are
 /// installed at runtime for one volatile window label and one exact loopback
-/// origin; the only static capability is the shell-local WSL wizard.
+/// origin; the app has no static capability.
 ///
 /// Exactly what the web UI and Tauri's injected drag-region script call —
 /// never `core:default`: remote hosts' pages hold these grants too, and the
@@ -162,6 +165,9 @@ pub struct Shell {
     /// through): window teardown during quit must NOT remove records from the
     /// registry, or quitting would forget every window.
     quitting: AtomicBool,
+    /// Set by the first [`quit_teardown`]: the Windows update's exit runs it
+    /// from the updater's hook, and nothing may run it twice.
+    torn_down: AtomicBool,
     /// The last destroyed workbench needs a local Home before automatic exit.
     /// Consumed only by the runtime's last-window exit, never explicit Quit.
     last_close_needs_home: AtomicBool,
@@ -790,6 +796,47 @@ pub(crate) fn finish_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// Quit through [`finish_quit`] on SIGTERM or SIGHUP, which otherwise end the
+/// process at once: no window set saved, no `quit_teardown` for its attached
+/// jobs, tunnels and relays. A Linux logout or shutdown ends a GUI app with
+/// SIGTERM (macOS asks through `terminate:` first, see `unsaved`; Windows
+/// through `WM_ENDSESSION`, which tao turns into `RunEvent::Exit`). Nobody is
+/// there to answer an unsaved-edits prompt, so this does not ask.
+///
+/// A second SIGTERM or SIGHUP ends the process at once, as it would have
+/// without this handler: a teardown that hangs must not leave a process that
+/// no polite signal can end any more.
+#[cfg(unix)]
+fn quit_on_signal(app: &AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            tracing::warn!(
+                "no SIGTERM/SIGHUP handler: a logout will end the app without its quit teardown"
+            );
+            return;
+        };
+        let mut quitting = false;
+        loop {
+            let (what, number) = tokio::select! {
+                _ = term.recv() => ("SIGTERM", nix::libc::SIGTERM),
+                _ = hup.recv() => ("SIGHUP", nix::libc::SIGHUP),
+            };
+            if quitting {
+                tracing::warn!(signal = what, "a second signal while quitting; exiting now");
+                std::process::exit(128 + number);
+            }
+            quitting = true;
+            tracing::info!(signal = what, "quitting on a signal");
+            finish_quit(&app);
+        }
+    });
+}
+
 /// Activate the app the way a macOS app conventionally answers a Dock click
 /// or a repeated launch — never by un-minimizing the whole window set:
 ///
@@ -802,12 +849,7 @@ pub(crate) fn finish_quit(app: &AppHandle) {
 /// - no window at all (a repeated launch racing startup; closing the last
 ///   Home window quits the app) → open Home.
 pub(crate) fn activate_app(app: &AppHandle, dock_click: bool) {
-    let windows: Vec<_> = app
-        .webview_windows()
-        .into_values()
-        // The WSL wizard is its own flow; never count or raise it here.
-        .filter(|w| !w.label().starts_with("wsl-setup"))
-        .collect();
+    let windows: Vec<_> = app.webview_windows().into_values().collect();
     let on_screen = |w: &tauri::WebviewWindow| {
         w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
     };
@@ -863,6 +905,14 @@ fn most_recent_window<'a>(
         .iter()
         .filter(|w| eligible(w))
         .max_by(|a, b| a.label().cmp(b.label()))
+}
+
+/// The window to flash for attention (Windows' taskbar, where macOS bounces
+/// its Dock icon): the most recently focused one that has a taskbar button.
+#[cfg(windows)]
+pub(crate) fn attention_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let windows: Vec<_> = app.webview_windows().into_values().collect();
+    most_recent_window(app, &windows, |w| w.is_visible().unwrap_or(false)).cloned()
 }
 
 /// Re-home the singleton navigation window onto the local daemon or one live
@@ -1068,24 +1118,27 @@ pub(crate) fn show_local_home(
 
 /// Whether focus belongs to a managed daemon window (Home or a workspace).
 /// Drives the menu's Settings item. Reads the scope map (populated by
-/// `open_ui_window` and `report_window_scope`); false before startup, for the
-/// WSL wizard, which cannot show the daemon-served Settings surface, and for a
-/// login-node terminal window (`cluster_open_terminal`): daemon-served, but a
+/// `open_ui_window` and `report_window_scope`); false before startup, and for
+/// a login-node terminal window (`cluster_open_terminal`): daemon-served, but a
 /// bare terminal page with no settings surface and no `menu` listener.
+#[cfg(not(windows))]
 pub(crate) fn focused_daemon_open(app: &AppHandle) -> bool {
-    let Some(focused) = app
-        .webview_windows()
+    app.webview_windows()
         .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))
-    else {
-        return false;
-    };
+        .find(crate::shell::window_has_focus)
+        .is_some_and(|focused| daemon_window_open(app, focused.label()))
+}
+
+/// Whether the window `label` is a managed daemon window with a settings
+/// surface (Home or a workspace): `focused_daemon_open` for the focused
+/// window, and the Windows title bar's menu for its own.
+pub(crate) fn daemon_window_open(app: &AppHandle, label: &str) -> bool {
     let Some(shell) = app.try_state::<Shell>() else {
         return false;
     };
     // Two short locks, never held together.
     let stable_id = lock(&shell.windows)
-        .get(focused.label())
+        .get(label)
         .map(|scope| scope.stable_id.clone());
     match stable_id {
         Some(id) => !lock(&shell.terminal_windows).contains_key(&id),
@@ -1093,69 +1146,11 @@ pub(crate) fn focused_daemon_open(app: &AppHandle) -> bool {
     }
 }
 
-/// Startup completion is a real three-state gate, NOT `try_state::<Shell>()`:
-/// the wizard's finishing command must be excluded while another invocation
-/// is mid-flight (provisioning runs minutes, and a webview reload re-enables
-/// its button), and a finish that failed AFTER manage(Shell) must stay
-/// retryable — Shell existing does not mean startup completed.
-pub(crate) enum StartupClaim {
-    Claimed,
-    InFlight,
-    Done,
-}
-
-static STARTUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static STARTUP_DONE: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn claim_startup() -> StartupClaim {
-    if STARTUP_DONE.load(Ordering::SeqCst) {
-        return StartupClaim::Done;
-    }
-    if STARTUP_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        StartupClaim::Claimed
-    } else {
-        StartupClaim::InFlight
-    }
-}
-
-pub(crate) fn release_startup(success: bool) {
-    if success {
-        STARTUP_DONE.store(true, Ordering::SeqCst);
-    }
-    STARTUP_IN_FLIGHT.store(false, Ordering::SeqCst);
-}
-
-/// Post-completion self-heal: if startup finished but no real (non-wizard)
-/// window survived — a partial finish, or every window closed while a stale
-/// wizard lingered — open the home window so retiring the wizard can never
-/// leave the app window-less (last-window-closed would exit it).
-pub(crate) fn recover_windows(handle: &tauri::AppHandle) {
-    if handle.try_state::<Shell>().is_none() {
-        return;
-    }
-    let has_real = handle
-        .webview_windows()
-        .keys()
-        .any(|l| !l.starts_with("wsl-setup"));
-    if has_real {
-        return;
-    }
-    if let Err(e) = show_local_home(handle, None) {
-        tracing::error!("could not recover a home window: {e}");
-    }
-}
-
 /// Complete startup once a local daemon exists: manage `Shell` (BEFORE any
 /// window opens, so each registers its scope), reopen the persisted window
-/// set or the home window, and start the monitors. Two callers: `setup()` on
-/// the normal path, and the WSL wizard's finishing command on a Windows
-/// first run — where setup() deliberately returned early with no daemon.
-/// Re-entrant for the retry-after-partial-failure case: an already-managed
-/// Shell keeps its state (monitors are NOT spawned twice); only the daemon
-/// handle is refreshed and the windows re-attempted.
+/// set or the home window, and start the monitors. Re-entrant: an
+/// already-managed Shell keeps its state (monitors are NOT spawned twice);
+/// only the daemon handle is refreshed and the windows re-attempted.
 pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> tauri::Result<()> {
     let (port, token) = (local.port, local.token.clone());
     let fresh = handle.try_state::<Shell>().is_none();
@@ -1180,6 +1175,7 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
             registry: Mutex::new(WindowRegistry::load_default()),
             appearance: Mutex::new(crate::appearance::AppearanceCache::load_default()),
             quitting: AtomicBool::new(false),
+            torn_down: AtomicBool::new(false),
             last_close_needs_home: AtomicBool::new(false),
             unsaved: Mutex::new(unsaved::Guard::default()),
             drags: Mutex::new(HashMap::new()),
@@ -1223,20 +1219,84 @@ pub(crate) fn finish_startup(handle: &tauri::AppHandle, local: LocalDaemon) -> t
     Ok(())
 }
 
-/// The WSL first-run wizard window: shell-local assets (`setup.html`), not
-/// the daemon origin — on a fresh Windows machine no daemon exists to serve
-/// the UI yet.
-fn open_setup_window(handle: &tauri::AppHandle) -> tauri::Result<()> {
-    tauri::WebviewWindowBuilder::new(
-        handle,
-        "wsl-setup",
-        tauri::WebviewUrl::App("setup.html".into()),
-    )
-    .title("chimaera setup")
-    .inner_size(780.0, 640.0)
-    .min_inner_size(600.0, 520.0)
-    .build()?;
-    Ok(())
+/// Record where a window sits after a move or resize. On Windows a maximized
+/// window's frame is the monitor's (its next launch would come back as a
+/// screen-sized normal window), and a minimized one's is a parking spot far
+/// off screen: neither replaces the normal frame, and maximized is kept as a
+/// flag with the monitor it is on (Win+Shift+Arrow moves a maximized window
+/// to another monitor and leaves the normal frame where it was). Windows
+/// also records the physical position: a logical one names no monitor where
+/// their scales differ. macOS and Linux keep recording every frame: there
+/// the state cannot be read reliably at the moment the event fires.
+fn track_geometry(shell: &Shell, window: &tauri::Window) {
+    let Some(stable_id) = lock(&shell.windows)
+        .get(window.label())
+        .map(|s| s.stable_id.clone())
+    else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        // The window's style, not tao's flag: Windows sets WS_MAXIMIZE before
+        // the move that maximizes it, while tao's flag only changes in the
+        // WM_SIZE after it, so a Moved event in between would read stale.
+        if let Ok(hwnd) = window.hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+            let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: plain state queries on a window this process owns.
+            if unsafe { IsIconic(hwnd) } != 0 {
+                return;
+            }
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                let on = window.current_monitor().ok().flatten().map(|monitor| {
+                    let origin = monitor.work_area().position;
+                    (origin.x, origin.y)
+                });
+                lock(&shell.registry).set_maximized(&stable_id, on);
+                return;
+            }
+        }
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+        let physical = cfg!(windows).then_some((pos.x, pos.y));
+        let pos = pos.to_logical::<f64>(scale);
+        let size = size.to_logical::<f64>(scale);
+        lock(&shell.registry).set_geometry(
+            &stable_id,
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            physical,
+        );
+    }
+}
+
+/// Whether `window` has the user's focus. On Windows tauri's `is_focused`
+/// reads the top-level window's own keyboard focus, which WebView2's child
+/// window takes as soon as the page loads, so it answers false for the window
+/// the user is in (Settings… stayed greyed on Home). The foreground window is
+/// the one the user is in, the page focused or not.
+pub(crate) fn window_has_focus(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+        match window.hwnd() {
+            // A minimized window can stay the foreground window (the last
+            // one open minimizes to the taskbar), but nobody is looking at it.
+            // SAFETY: both only read window state; the handle is the
+            // window's own.
+            Ok(hwnd) => {
+                let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+                std::ptr::eq(unsafe { GetForegroundWindow() }, hwnd)
+                    && unsafe { IsIconic(hwnd) } == 0
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    window.is_focused().unwrap_or(false)
 }
 
 /// How long quit waits for every tunnel's teardown together. Each close can
@@ -1344,6 +1404,9 @@ pub fn run() {
             commands::answer_askpass,
             commands::list_askpass,
             commands::cache_appearance,
+            commands::wsl_beta_status,
+            commands::wsl_beta_dismiss,
+            commands::wsl_beta_stop,
             commands::report_window_scope,
             commands::report_window_view,
             commands::report_unsaved,
@@ -1353,11 +1416,9 @@ pub fn run() {
             commands::request_notification_permission,
             commands::open_notification_settings,
             commands::test_notification,
-            commands::wsl_status,
-            commands::wsl_install,
-            commands::wsl_update,
-            commands::wsl_install_distro,
-            commands::wsl_setup_daemon,
+            commands::menu_state,
+            commands::menu_action,
+            commands::title_bar_shown,
         ])
         .on_window_event(|window, event| {
             let Some(shell) = window.try_state::<Shell>() else {
@@ -1396,6 +1457,10 @@ pub fn run() {
                         commands::emit_drag_leave(window.app_handle(), &target);
                     }
                     lock(&shell.done_drags).remove(window.label());
+                    #[cfg(windows)]
+                    if let Some(stash) = window.try_state::<webview_drop::DropStash>() {
+                        stash.forget(window.label());
+                    }
                     lock(&shell.transfers)
                         .retain(|_, t| t.source != window.label() && t.target != window.label());
                     lock(&shell.focus_order).retain(|l| l != window.label());
@@ -1449,24 +1514,7 @@ pub fn run() {
                 // Track geometry in memory on every move/resize; a slow tick
                 // (and exit) persists — never a file write per drag event.
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    let Some(stable_id) = lock(&shell.windows)
-                        .get(window.label())
-                        .map(|s| s.stable_id.clone())
-                    else {
-                        return;
-                    };
-                    let scale = window.scale_factor().unwrap_or(1.0);
-                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                        let pos = pos.to_logical::<f64>(scale);
-                        let size = size.to_logical::<f64>(scale);
-                        lock(&shell.registry).set_geometry(
-                            &stable_id,
-                            pos.x,
-                            pos.y,
-                            size.width,
-                            size.height,
-                        );
-                    }
+                    track_geometry(&shell, window);
                 }
                 _ => {}
             }
@@ -1481,6 +1529,11 @@ pub fn run() {
             // through this AppKit delegate hook (see `unsaved`).
             #[cfg(target_os = "macos")]
             unsaved::install_os_quit_hook(&handle);
+            // A logout or shutdown on Linux ends the app with SIGTERM (and
+            // a closed terminal it was started from with SIGHUP); both quit
+            // through the normal teardown instead of killing the process.
+            #[cfg(unix)]
+            quit_on_signal(&handle);
             // The page names its window large while Mission Control is open.
             #[cfg(target_os = "macos")]
             mission_control::install(&handle);
@@ -1493,6 +1546,8 @@ pub fn run() {
             // Route ssh auth prompts (password / 2FA) to the UI. Managed
             // before the listener starts so an early prompt finds the state.
             app.manage(native_view::NativeViews::default());
+            #[cfg(windows)]
+            app.manage(webview_drop::DropStash::default());
             app.manage(crate::askpass::Askpass::default());
             if let Err(e) = crate::askpass::install(&handle) {
                 // Non-fatal: hosts with key/agent auth still connect; only
@@ -1504,21 +1559,6 @@ pub fn run() {
             let mut local =
                 match tauri::async_runtime::block_on(crate::daemon::ensure_local_daemon()) {
                     Ok(local) => local,
-                    // Windows: anything that needs provisioning — no WSL, no
-                    // distro, no (current) daemon — goes through the wizard,
-                    // which shows the work; startup itself never downloads or
-                    // installs invisibly. Its finishing command
-                    // (wsl_setup_daemon) completes the startup this skips.
-                    Err(e) if e.downcast_ref::<crate::wsl::WslNotReady>().is_some() => {
-                        tracing::info!("WSL daemon not adoptable — opening the setup wizard");
-                        // Any pending update intent is moot on this path: the
-                        // wizard's ensure replaces an old-build daemon anyway,
-                        // and a stale intent must not fire on a LATER launch
-                        // detached from the click that authorized it.
-                        crate::update::clear_intent();
-                        open_setup_window(&handle)?;
-                        return Ok(());
-                    }
                     Err(e) => {
                         tracing::error!("{e:#}");
                         return Err(std::io::Error::other(format!("{e:#}")).into());
@@ -1548,19 +1588,13 @@ pub fn run() {
                     }
                 }
             }
-            // Uncontended here (no windows exist yet), but the gate must
-            // still be claimed so a stale wizard invocation later reads
-            // "done" instead of racing a second startup.
-            let _ = claim_startup();
             // A login-node terminal a crash left without a window ends here
             // (off the startup path: two loopback calls at most).
             {
                 let (port, token) = (local.port, local.token.clone());
                 std::thread::spawn(move || cluster::sweep_terminals(port, token));
             }
-            let finished = finish_startup(&handle, local);
-            release_startup(finished.is_ok());
-            finished?;
+            finish_startup(&handle, local)?;
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -1619,47 +1653,98 @@ pub fn run() {
                     lock(&state.registry).save_if_dirty();
                 }
             }
-            tauri::RunEvent::Exit => {
-                // Kill tunnel children so forwarded ports don't leak past
-                // the app (the daemons keep running by design).
-                if let Some(state) = app.try_state::<Shell>() {
-                    lock(&state.registry).save_if_dirty();
-                    // Login-node terminals end with the app: a quit does not
-                    // reliably deliver each window's Destroyed first.
-                    cluster::end_all_terminals(app);
-                    cluster::end_attached_jobs(app);
-                    // An in-flight connect would otherwise finish after the
-                    // drain below and leave its tunnel's ssh behind.
-                    let in_flight: Vec<String> = lock(&state.connecting).keys().cloned().collect();
-                    for alias in in_flight {
-                        connect::cancel_connect(app, &alias);
-                    }
-                    tauri::async_runtime::block_on(async {
-                        let tunnels: Vec<_> =
-                            state.tunnels.lock().await.drain().map(|(_, t)| t).collect();
-                        // Compute-node tunnels too: closing a job's window
-                        // does not tear its forward down (a reconnect to the
-                        // same job reuses it), so quit is their cleanup.
-                        let compute: Vec<_> = state
-                            .compute_tunnels
-                            .lock()
-                            .await
-                            .drain()
-                            .map(|(_, t)| t)
-                            .collect();
-                        let mut closes: Vec<TunnelClose> = Vec::new();
-                        for tunnel in tunnels {
-                            closes.push(Box::pin(tunnel.close()));
-                        }
-                        for tunnel in compute {
-                            closes.push(Box::pin(tunnel.close()));
-                        }
-                        close_all_within(closes, QUIT_TUNNEL_DEADLINE).await;
-                    });
-                }
-            }
+            tauri::RunEvent::Exit => quit_teardown(app),
             _ => {}
         });
+}
+
+/// How long quit waits for the tunnel maps' locks before closing whatever it
+/// got: a task holding one across a stuck await must not hold the exit.
+const QUIT_TUNNEL_LOCK_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Everything this process owns that must not outlive it: login-node
+/// terminals, attached jobs (their `srun` would otherwise hold the allocation
+/// to its time limit), in-flight connects, tunnels and compute tunnels (their
+/// ssh children), the relay connections (each a `chimaera relay` on its
+/// host), and a last save of the window set. The daemons keep running by
+/// design.
+///
+/// Runs once, from `RunEvent::Exit` and, on Windows, from the updater's
+/// `on_before_exit` hook: the update's install launches the installer and
+/// then calls `std::process::exit`, which never reaches `RunEvent::Exit`.
+/// Blocking (it drives the tunnel closes to completion with `block_on`), so
+/// call it from the main thread or a blocking-pool thread, never from inside
+/// an async task.
+pub(crate) fn quit_teardown(app: &AppHandle) {
+    let Some(state) = app.try_state::<Shell>() else {
+        return;
+    };
+    if state.torn_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!("quit: ending this process's jobs, terminals, tunnels and relays");
+    // Normally already set by ExitRequested; the update's exit has none, and
+    // the window and tunnel events this teardown causes must read it.
+    state.quitting.store(true, Ordering::Relaxed);
+    lock(&state.registry).save_if_dirty();
+    // Login-node terminals end with the app: a quit does not reliably deliver
+    // each window's Destroyed first.
+    cluster::end_all_terminals(app);
+    cluster::end_attached_jobs(app);
+    // An in-flight connect would otherwise finish after the drain below and
+    // leave its tunnel's ssh behind.
+    let in_flight: Vec<String> = lock(&state.connecting).keys().cloned().collect();
+    for alias in in_flight {
+        connect::cancel_connect(app, &alias);
+    }
+    tauri::async_runtime::block_on(async {
+        let taken = tokio::time::timeout(QUIT_TUNNEL_LOCK_DEADLINE, async {
+            let tunnels: Vec<_> = state.tunnels.lock().await.drain().map(|(_, t)| t).collect();
+            // Compute-node tunnels too: closing a job's window does not tear
+            // its forward down (a reconnect to the same job reuses it), so
+            // quit is their cleanup.
+            let compute: Vec<_> = state
+                .compute_tunnels
+                .lock()
+                .await
+                .drain()
+                .map(|(_, t)| t)
+                .collect();
+            (tunnels, compute)
+        })
+        .await;
+        let Ok((tunnels, compute)) = taken else {
+            // Any tunnels already drained were dropped with the future, and
+            // dropping one kills its ssh child.
+            tracing::warn!("a tunnel map stayed locked at quit; its tunnels were not closed");
+            return;
+        };
+        let mut closes: Vec<TunnelClose> = Vec::new();
+        for tunnel in tunnels {
+            closes.push(Box::pin(tunnel.close()));
+        }
+        for tunnel in compute {
+            closes.push(Box::pin(tunnel.close()));
+        }
+        close_all_within(closes, QUIT_TUNNEL_DEADLINE).await;
+    });
+    // The relay connections last: the closes above may ride them. Each is one
+    // ssh of ours and, on the host, one `chimaera relay` that must not outlive
+    // this app.
+    chimaera_remote::transport::disconnect_all();
+}
+
+/// The exit [`quit_teardown`] ran for did not happen (Windows: the installer
+/// failed to start after the updater's hook). The app carries on, so a later
+/// quit must tear down what it opens from here, and window closes must edit
+/// the registry again.
+#[cfg(windows)]
+pub(crate) fn quit_teardown_abandoned(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Shell>() {
+        if state.torn_down.swap(false, Ordering::SeqCst) {
+            state.quitting.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

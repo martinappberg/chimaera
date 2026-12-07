@@ -1,6 +1,14 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 mod agent_auth;
 mod agent_browser;
 mod agent_docs;
+mod agent_hook;
 mod agent_probe;
 mod agent_setup;
 mod agent_state;
@@ -23,6 +31,7 @@ mod exec;
 mod fs;
 mod fs_watch;
 mod git;
+mod git_bash;
 mod goal_outcome;
 mod history;
 mod job_host;
@@ -45,18 +54,23 @@ mod recents_archive;
 mod router;
 mod runtime_retention;
 mod runtimes;
+#[cfg(windows)]
+mod session_end;
 mod session_view;
 mod settings;
 mod shell_env;
 mod spawn;
 mod state;
 mod subagents;
+mod terminal_shell;
 mod thread_context;
 mod timeline;
 mod update;
 mod upload;
 mod view_state;
 mod voice;
+#[cfg(windows)]
+mod win_start;
 mod workspaces;
 mod ws;
 
@@ -73,6 +87,30 @@ pub struct ServerConfig {
     pub routable_bind: bool,
 }
 
+/// `chimaera agent-hook …` (and the app's executable run the same way): the
+/// status line and SessionStart hook command a session's settings name.
+pub use agent_hook::{run as run_agent_hook, SUBCOMMAND as AGENT_HOOK_SUBCOMMAND};
+
+/// The status line command a session's settings carry when the hook runs
+/// `exe`, exactly as the daemon writes it: for the binary's own tests, which
+/// run it through each shell an agent may use.
+#[doc(hidden)]
+pub fn agent_hook_statusline_command(
+    exe: &std::path::Path,
+    port: u16,
+    session_id: &str,
+    header: &std::path::Path,
+    passthrough: Option<&std::path::Path>,
+) -> Option<String> {
+    agent_hook::command_for(
+        exe,
+        agent_hook::Mode::StatusLine,
+        port,
+        session_id,
+        header,
+        passthrough,
+    )
+}
 pub use job_host::run as run_job_host;
 pub use lifecycle::run;
 /// `chimaera plugin caps <release.toml> --against <pinned.toml>`: everything

@@ -57,6 +57,7 @@ pub fn write_intent() -> anyhow::Result<()> {
 }
 
 /// Discard a written intent (the install failed; the chain will not run).
+#[cfg(any(windows, test))]
 pub fn clear_intent() {
     std::fs::remove_file(intent_path()).ok();
 }
@@ -220,6 +221,54 @@ pub fn spawn_update_watch(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INSTALLER: &str = include_str!("../installer/installer.nsi");
+
+    /// The Windows installer forks the NSIS template built into the Tauri CLI
+    /// that package-lock.json pins, and its header names that CLI. A bump
+    /// must merge the new upstream into the fork first
+    /// (`scripts/nsis-upstream.mjs`): the bundler fills a template's
+    /// placeholders as its own version defines them.
+    #[test]
+    fn the_installer_fork_matches_the_pinned_tauri_cli() {
+        let lock: serde_json::Value =
+            serde_json::from_str(include_str!("../package-lock.json")).expect("package-lock.json");
+        let cli = lock["packages"]["node_modules/@tauri-apps/cli"]["version"]
+            .as_str()
+            .expect("@tauri-apps/cli in package-lock.json");
+        assert!(
+            INSTALLER.contains(&format!("@tauri-apps/cli {cli})")),
+            "@tauri-apps/cli is {cli}, but installer/installer.nsi was forked from another \
+             version: merge its upstream template, then update the fork's header"
+        );
+    }
+
+    /// tauri-plugin-updater runs the installer with `/P` (or `/S`),
+    /// `/UPDATE`, `/R` and `/ARGS`; the fork must keep reading every one.
+    #[test]
+    fn the_installer_fork_reads_the_updaters_flags() {
+        for flag in ["/P", "/UPDATE", "/R", "/ARGS"] {
+            assert!(
+                INSTALLER.contains(&format!("$CMDLINE \"{flag}\"")),
+                "installer/installer.nsi no longer reads {flag}"
+            );
+        }
+        assert!(INSTALLER.contains("${Silent}"), "nor /S");
+    }
+
+    /// Install and uninstall stop a running daemon the way `daemon.rs`
+    /// does before a hard close: the in-band stop, with the token read from
+    /// the manifest inside the script, never passed on a command line.
+    #[test]
+    fn the_installer_fork_stops_the_daemon_in_band() {
+        assert!(INSTALLER.contains("/api/v1/stop"));
+        assert!(INSTALLER.contains("$$m.token"));
+        let run = INSTALLER
+            .lines()
+            .find(|l| l.contains("nsExec::Exec") && l.contains("chimaera-daemon.ps1"))
+            .expect("the stop script's run");
+        assert!(!run.to_lowercase().contains("token"), "{run}");
+    }
 
     #[test]
     fn one_install_at_a_time_and_a_finished_one_frees_the_claim() {

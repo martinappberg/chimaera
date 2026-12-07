@@ -246,9 +246,7 @@ pub(crate) struct ProgramDecl {
 /// None when there is no home to expand.
 pub(crate) fn also_dir(dir: &str) -> Option<std::path::PathBuf> {
     match dir.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join(rest)),
+        Some(rest) => chimaera_core::paths::home_dir().map(|h| h.join(rest)),
         None => Some(std::path::PathBuf::from(dir)),
     }
 }
@@ -266,11 +264,46 @@ fn valid_also(dir: &str) -> bool {
 }
 
 /// Programs that run anything they are given: a plugin declaring one gets
-/// the strongest wording on its card.
+/// the strongest wording on its card. One list on every host — a manifest
+/// names its programs the same way wherever it runs — matched by
+/// [`is_shell`] without regard to case or a Windows extension.
 pub(crate) const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "perl", "ruby",
-    "node", "env", "xargs",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "node",
+    "env",
+    "xargs",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "wscript",
+    "cscript",
+    "wsl",
 ];
+
+/// Whether `program` (a bare name or a path, either separator) is one of
+/// [`SHELLS`]: compared case-insensitively, with a trailing `.exe`, `.cmd`,
+/// `.bat` or `.com` ignored, because Windows resolves `PowerShell.EXE` and
+/// `powershell` to the same program.
+pub(crate) fn is_shell(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    SHELLS.contains(&stem)
+}
 
 /// What a `[[tools]]` entry downloads: programs (the default), or data
 /// packs that are only ever read (0.6).
@@ -340,7 +373,8 @@ pub(crate) struct PackDecl {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ArtifactDecl {
-    /// `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`.
+    /// One of [`PLATFORMS`]: `linux-x86_64`, `linux-aarch64`, `macos-x86_64`,
+    /// `macos-aarch64`, `windows-x86_64`, `windows-aarch64`.
     pub(crate) platform: String,
     pub(crate) url: String,
     pub(crate) sha256: String,
@@ -367,6 +401,8 @@ pub(crate) const PLATFORMS: &[&str] = &[
     "linux-aarch64",
     "macos-x86_64",
     "macos-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
 ];
 const UNPACKS: &[&str] = &["tar", "tar.gz", "tar.xz", "zip", "none"];
 /// A pack is an archive of files: `none` would name a lone file after a
@@ -392,6 +428,8 @@ pub(crate) fn this_platform() -> Option<&'static str> {
         ("linux", "aarch64") => Some("linux-aarch64"),
         ("macos", "x86_64") => Some("macos-x86_64"),
         ("macos", "aarch64") => Some("macos-aarch64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        ("windows", "aarch64") => Some("windows-aarch64"),
         _ => None,
     }
 }
@@ -1099,6 +1137,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shells_match_whatever_the_case_or_windows_extension() {
+        for program in [
+            "sh",
+            "bash",
+            "PowerShell.EXE",
+            "pwsh",
+            "cmd.exe",
+            r"C:\Windows\System32\cmd.exe",
+            "/bin/sh",
+            "Python3",
+        ] {
+            assert!(is_shell(program), "{program}");
+        }
+        for program in ["latexmk", "typst", "shell", "cmdline.exe", "git"] {
+            assert!(!is_shell(program), "{program}");
+        }
+    }
+
+    #[test]
     fn globs_match_like_a_shell() {
         assert!(matches("*.tex", "main.tex"));
         assert!(matches("*.tex", "chapters/intro.tex"));
@@ -1163,6 +1220,15 @@ mod tests {
         let escaped = with(r"Evil\u001B[2KGood").unwrap_err();
         assert!(escaped.contains("control characters"), "{escaped}");
         assert!(with("  ").unwrap_err().contains("the name"));
+    }
+
+    /// Every host a daemon runs on picks its own `[[tools.artifacts]]`
+    /// entry; Windows hosts included.
+    #[test]
+    fn this_host_names_its_tool_downloads() {
+        let here = this_platform().expect("a platform for this host");
+        assert!(PLATFORMS.contains(&here), "{here}");
+        assert_eq!(here.starts_with("windows-"), cfg!(windows), "{here}");
     }
 
     #[test]

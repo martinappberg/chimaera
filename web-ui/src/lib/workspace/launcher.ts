@@ -6,6 +6,7 @@
 
 import { writable } from "svelte/store";
 import { api, ApiError } from "../net/api";
+import { focusRefresher } from "./catalogFocus";
 
 /** One agent CLI as reported by GET /api/v1/agents. */
 export interface AgentInfo {
@@ -19,6 +20,10 @@ export interface AgentInfo {
   /** Installed but too old to run usefully — offer an in-app update
    *  instead of spawning blind (npm-era codex, pre-login). */
   outdated: boolean;
+  /** Installed, but missing something on this host that changes how it
+   *  works, in words, with where to get it (Claude Code without Git for
+   *  Windows runs its commands in PowerShell). Null when nothing is. */
+  prerequisite: AgentPrerequisite | null;
   /** `--version` first line for installed agents, when the probe worked. */
   version: string | null;
   /** The resolved binary lives under ~/.chimaera/agents — installed (or
@@ -31,8 +36,8 @@ export interface AgentInfo {
    *  null when not installed. Surfaced in the launcher's version tooltip so
    *  "yours" vs "chimaera" is answerable at a glance. */
   path: string | null;
-  /** Whether POST /agents/{id}/install has a curated managed install.
-   *  False means the POST would 400 —
+  /** Whether the daemon has a curated managed install for this agent
+   *  (POST /agents/{id}/setup). False means that POST would be refused —
    *  no install chip; the docs link is the affordance. */
   managedInstall: boolean;
   /** Official docs URL — a clickable link on every launcher row. */
@@ -51,9 +56,8 @@ export interface AgentInfo {
   latestCheckedAt: number | null;
   latestError?: string | null;
   setup?: { id: string; running: boolean; phase: string };
-  installation?: { sessionId: string; running: boolean; exitStatus: number | null };
   /** Installed and strictly older than `latestVersion` — the update
-   *  affordance: one-click for a managed binary (POST update), quiet
+   *  affordance: one-click for a managed binary (the setup dialog), quiet
    *  information for the user's own. Never guessed: unparseable versions
    *  stay false. */
   updateAvailable: boolean;
@@ -64,6 +68,14 @@ export interface AgentInfo {
    *  daemon with a page (and maybe a code) to open, or in its own terminal
    *  UI; and the sign-in in progress, if any. */
   signIn?: AgentSignIn;
+}
+
+export interface AgentPrerequisite {
+  text: string;
+  /** A command that fixes it, shown to copy (never run by the UI). */
+  command: string | null;
+  url: string;
+  label: string;
 }
 
 export interface AgentSignIn {
@@ -174,12 +186,33 @@ export function primaryStart(
  *  and the daemon's slow probe keeps the cached answer fresh enough. */
 export function listAgents(refresh = false, check = false): Promise<AgentInfo[]> {
   if (!refresh && !check && agentsCache !== null) return agentsCache;
+  if (refresh || check) lastRefreshAt = Date.now();
   const pending = fetchAgents(refresh, check);
   agentsCache = pending;
   void pending.catch(() => {
     if (agentsCache === pending) agentsCache = null;
   });
   return pending;
+}
+
+/** When the last `refresh`/`check` catalog read started (catalogFocus.ts). */
+let lastRefreshAt = -Infinity;
+
+const focusRefresh =
+  typeof window === "undefined"
+    ? null
+    : focusRefresher({
+        target: window,
+        visible: () => document.visibilityState === "visible",
+        refresh: () => listAgents(true),
+        lastRefreshAt: () => lastRefreshAt,
+      });
+
+/** While a surface showing the catalog is on screen: re-read it when the
+ *  window regains focus (an agent installed outside Chimaera). Call from an
+ *  `$effect` and return the result as its teardown. */
+export function watchCatalogOnFocus(): () => void {
+  return focusRefresh?.watch() ?? (() => {});
 }
 
 /** Re-fetch the catalog WITHOUT `refresh` (poll cadence): bypasses this
@@ -224,15 +257,9 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
       typeof a.install === "object" && a.install !== null
         ? (a.install as Record<string, unknown>)
         : {};
-    const operation = typeof a.installation === "object" && a.installation !== null
-      ? a.installation as Record<string, unknown> : null;
     const setup = typeof a.setup === "object" && a.setup !== null ? a.setup as Record<string, unknown> : null;
     return [
       {
-        installation: operation && typeof operation.session_id === "string" ? {
-          sessionId: operation.session_id, running: operation.running === true,
-          exitStatus: typeof operation.exit_status === "number" ? operation.exit_status : null,
-        } : undefined,
         setup: setup && typeof setup.id === "string" && setup.id.length <= 128 && typeof setup.phase === "string"
           ? { id: setup.id, phase: setup.phase, running: setup.running === true } : undefined,
         id: a.id,
@@ -240,6 +267,7 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
         installed: a.installed === true,
         unchecked: a.installed !== true && typeof a.unchecked === "string" ? a.unchecked.slice(0, 512) : null,
         outdated: a.outdated === true,
+        prerequisite: normalizePrerequisite(a.prerequisite),
         version: typeof a.version === "string" ? a.version : null,
         managed: a.managed === true,
         explicit: a.explicit === true,
@@ -267,6 +295,18 @@ export function normalizeAgentCatalog(body: unknown): AgentInfo[] {
       },
     ];
   });
+}
+
+function normalizePrerequisite(raw: unknown): AgentPrerequisite | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const p = raw as Record<string, unknown>;
+  if (typeof p.text !== "string" || !p.text || typeof p.url !== "string" || !p.url.startsWith("https://")) return null;
+  return {
+    text: p.text.slice(0, 512),
+    command: typeof p.command === "string" && p.command ? p.command.slice(0, 200) : null,
+    url: p.url.slice(0, 512),
+    label: typeof p.label === "string" && p.label ? p.label.slice(0, 64) : "Learn more",
+  };
 }
 
 function normalizeSignIn(raw: unknown): AgentSignIn | undefined {
@@ -341,54 +381,12 @@ export function patchAgentSignedIn(id: string, signedIn: boolean | null): void {
 }
 
 /**
- * POST /api/v1/agents/{id}/install — managed runtimes: the daemon builds
- * the CURATED install/update command itself (official artifacts only, into
- * ~/.chimaera/agents) and spawns it as an ordinary shell session in
- * `workspaceId`, so the installer output streams into a normal pane.
- * Returns the spawned session id; 409 when an install for that agent is
- * already running.
- */
-export async function installAgent(agentId: string, workspaceId: string): Promise<string> {
-  const body = await json<{ session_id?: unknown }>(
-    await api(`/agents/${encodeURIComponent(agentId)}/install`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace_id: workspaceId }),
-    }),
-  );
-  if (typeof body.session_id !== "string") {
-    throw new ApiError(500, "malformed install response");
-  }
-  return body.session_id;
-}
-
-/**
- * POST /api/v1/agents/{id}/update — bring a chimaera-MANAGED binary to the
- * latest release: the daemon re-runs its curated script (fetch latest +
- * atomic symlink re-swap) as a visible "update <agent>" session in
- * `workspaceId`. Managed only — the daemon 400s for a personal binary, and
- * the UI never offers the action for one. Returns the spawned session id;
- * 409 while an install/update for that agent is already running.
- */
-export async function updateAgent(agentId: string, workspaceId: string): Promise<string> {
-  const body = await json<{ session_id?: unknown }>(
-    await api(`/agents/${encodeURIComponent(agentId)}/update`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspace_id: workspaceId }),
-    }),
-  );
-  if (typeof body.session_id !== "string") {
-    throw new ApiError(500, "malformed update response");
-  }
-  return body.session_id;
-}
-
-/**
  * DELETE /api/v1/agents/{id}/install — uninstall a chimaera-MANAGED agent
- * binary (the symlink + version tree under ~/.chimaera/agents). Only touches
- * chimaera's own prefix; a user's own install is never affected. Returns
- * whether anything managed was actually removed.
+ * binary (its activation pointer + package tree under ~/.chimaera/agents).
+ * Only touches chimaera's own prefix; a user's own install is never
+ * affected. Returns whether anything managed was actually removed; 409 while
+ * it is in use. Installing and updating are the setup dialog's
+ * (`agentSetup.ts`, POST /agents/{id}/setup).
  */
 export async function uninstallAgent(agentId: string): Promise<boolean> {
   const body = await json<{ removed?: unknown }>(

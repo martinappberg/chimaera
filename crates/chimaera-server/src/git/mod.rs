@@ -22,6 +22,7 @@ pub(crate) mod anchor;
 mod history;
 mod http;
 mod include;
+pub(crate) mod install;
 mod parse;
 mod repos;
 mod resolve;

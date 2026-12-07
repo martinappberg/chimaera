@@ -66,9 +66,13 @@ startup commands, the lease) in `crates/chimaera-server/src/{compute,lifecycle,e
   state; while it still calls the job live, nothing is kept and it is asked again
   later); the workspaces not open
   anywhere; one quiet count of the user's other Slurm jobs. Masthead: Home, Terminal (a
-  terminal-only window, "<host> · login node", running `ssh <host>` over the app's
-  ControlMaster — never listed as a workspace, never restored, its session ends when the
-  window closes), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
+  terminal-only window, "<host> · login node": the login shell, never listed as a
+  workspace, never restored, its session ends when the window closes. Over the
+  ControlMaster it is `ssh -t <host>` on the app's master; over the relay (as on
+  Windows) a terminal stream on the host's connection, so it asks for no sign-in, resizes
+  with the window and hangs the shell up when the window closes; with a host chimaera too
+  old for that it is an `ssh -t` that signs in itself —
+  [remote connect](remote-connect.md#one-connection-per-host-the-two-transports), [design](../design/ssh-relay-plan.md#login-node-terminals)), ⋯ (startup commands, rules for agents, refresh partitions, connection settings) and **Start a job**. The app's own binary install on the
   cluster shows on the Home row while it runs and ends with a `done` progress event.
 - **Workspaces.** Added with a folder picker (`chimaera browse --dir`: folders only, git
   and already-added marks) — the only browsing outside a workspace window. It types like
@@ -121,7 +125,10 @@ Nothing site-specific is ever coded.
   (`j/<id>/`: `job.sh`, `job.json`, `startup.sh`, `agent-rules.md`, `facts.json`) written
   on the cluster — every file rides the ssh exec's stdin, never argv. Partitions that take
   only interactive jobs get an `srun` held in the foreground by the app's own ssh
-  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so.
+  connection (`ssh -tt`): it stops when the app disconnects, and the UI says so. Over the
+  [relay transport](remote-connect.md#one-connection-per-host-the-two-transports) the
+  `srun` is a stream on the host's one connection, and the relay hangs it up when that
+  stream or the connection ends.
 - **A start is recorded or not at all.** The start script is one brace group, so a
   connection cut while it still arrives runs none of it; once it runs it ignores hangups
   and closed output, and it writes `job.json` (with the cluster's clock as the submit
@@ -149,6 +156,9 @@ Nothing site-specific is ever coded.
   through the login node — one to job-host, one per open workspace window — for as long
   as the job runs and the app is open. Fallback: ssh into the node; else "can't reach
   compute nodes here". Every rung is proven by an authenticated 200 through our forward.
+  Over the relay transport both rungs ride the login connection the cluster commands
+  already use — a stream to `<node>:<port>`, or to the node's sshd for the fallback — so
+  reaching a job asks for no further sign-in to the login node.
 - **Stop.** `scancel`; "Invalid job id" is success; the record says "stopped by you" only
   when the stop took. Confirming closes the dialog immediately; progress and any
   retryable error appear on the job card. The card and its workspace rows switch to

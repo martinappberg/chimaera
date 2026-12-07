@@ -2,8 +2,9 @@
 //! over two engines that each drive one page per agent.
 //!
 //! - The **app engine** (`app_engine`) drives a pane view in a connected
-//!   macOS app window: a shell-owned `WKWebView` the window's page creates
-//!   off its own bounds (or a pane the user shared). Requests ride
+//!   app window: a web view the shell owns (a `WKWebView` on macOS, a
+//!   WebView2 controller on Windows) that the window's page creates off its
+//!   own bounds (or a pane the user shared). Requests ride
 //!   `/ws/events` to that window (`channel`) and come back on the same socket.
 //! - The **Chromium engine** (`chromium`, `cdp`) drives a headless Chrome or
 //!   Chromium already on the daemon's host over `--remote-debugging-pipe`.
@@ -403,10 +404,12 @@ pub(crate) struct Browsers {
 }
 
 impl Browsers {
-    pub(crate) fn new() -> Self {
+    /// `profile_root`: where headless profiles go (`None`: the process-wide
+    /// runtime dir; a test state passes its own).
+    pub(crate) fn new(profile_root: Option<std::path::PathBuf>) -> Self {
         Browsers {
             channel: channel::Channel::default(),
-            chromium: chromium::Chromium::new(),
+            chromium: chromium::Chromium::with_profile_root(profile_root),
             files: file_page::FileTickets::default(),
             pages: Mutex::new(Pages::default()),
         }
@@ -707,16 +710,12 @@ pub(crate) async fn clock(at: SystemTime) -> String {
 }
 
 async fn local_offset() -> Option<i64> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("date")
-            .arg("+%z")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut date = tokio::process::Command::from(chimaera_core::proc::command("date"));
+    date.arg("+%z").kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(2), date.output())
+        .await
+        .ok()?
+        .ok()?;
     parse_offset(String::from_utf8_lossy(&out.stdout).trim())
 }
 

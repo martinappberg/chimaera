@@ -13,7 +13,7 @@
  * the same file.
  */
 
-import { ACTIONS, parseChord } from "../shared/keys";
+import { ACTIONS, isWindows, parseChord, PINNED } from "../shared/keys";
 import { themesOfKind, type ThemeDef } from "./themes";
 import { DICTATION_LANGUAGES } from "../chat/voiceLanguages";
 
@@ -70,7 +70,7 @@ export interface SettingDef {
   note?: string;
   /** Control override: "theme-cards" renders enum options as mini theme
    *  previews (requires options with `swatch`). */
-  control?: "theme-cards";
+  control?: "theme-cards" | "terminal-shell";
 }
 
 /** `keys.<action>` ids, generated from the keys.ts registry. */
@@ -111,6 +111,7 @@ export type SettingsMap = {
   "chat.fontFamily": string;
   "chat.lineHeight": number;
   "chat.contentWidth": number;
+  "terminal.shell": string;
   "terminal.fontSize": number;
   "terminal.fontFamily": string;
   "terminal.lineHeight": number;
@@ -460,10 +461,13 @@ const DEFS = {
     scope: "daemon",
   },
   "notifications.dockBadge": {
-    title: "Dock Badge",
+    // Windows has a taskbar, not a Dock: the badge is the taskbar button's
+    // overlay icon there, and the bounce a flash.
+    title: isWindows ? "Taskbar Badge" : "Dock Badge",
     category: "Notifications",
-    description:
-      "Show how many agents are waiting on you on the app icon, and bounce it once when one gets blocked while Chimaera is in the background (native app).",
+    description: isWindows
+      ? "Show how many agents are waiting on you on Chimaera's taskbar buttons, and flash the taskbar once when one gets blocked while Chimaera is in the background (native app)."
+      : "Show how many agents are waiting on you on the app icon, and bounce it once when one gets blocked while Chimaera is in the background (native app).",
     type: "boolean",
     default: true,
     scope: "daemon",
@@ -523,11 +527,23 @@ const DEFS = {
   },
 
   // --- Terminal --------------------------------------------------------------
+  "terminal.shell": {
+    title: "Shell",
+    category: "Terminal",
+    description:
+      "The shell new terminals start. Automatic is the login shell. The list shows the shells found on the host the workspace runs on.",
+    type: "string",
+    default: "",
+    placeholder: "automatic",
+    scope: "daemon",
+    note: "Applies to terminals opened from now on.",
+    control: "terminal-shell",
+  },
   "terminal.fontSize": {
     title: "Font Size",
     category: "Terminal",
     description:
-      "Default terminal text size in pixels. Individual panes can still override it with ⌘+/⌘− (persisted per pane).",
+      `Default terminal text size in pixels. Individual panes can still override it with ${PINNED.fontPlus} / ${PINNED.fontMinus} (persisted per pane).`,
     type: "number",
     default: 13.5,
     min: 9,
@@ -776,7 +792,7 @@ const DEFS = {
   "quickOpen.maxResults": {
     title: "Max Results",
     category: "Quick Open",
-    description: "Result rows the ⌘P palette shows.",
+    description: "Result rows the Quick Open palette shows.",
     type: "integer",
     default: 50,
     min: 10,
@@ -1044,7 +1060,9 @@ const DEFS = {
     default: "auto",
     options: [
       { value: "auto", label: "Auto" },
-      { value: "cmd", label: "⌘ / Meta" },
+      // Not on Windows: Meta is the Windows key there, and the OS keeps its
+      // chords (Win+E, Win+D…). A stored "cmd" reads as Auto (`sanitize`).
+      ...(isWindows ? [] : [{ value: "cmd", label: "⌘ / Meta" }]),
       { value: "ctrl-shift", label: "Ctrl+Shift" },
       { value: "alt", label: "Alt" },
     ],

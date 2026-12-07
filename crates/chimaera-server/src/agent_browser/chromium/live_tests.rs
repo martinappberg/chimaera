@@ -1,5 +1,6 @@
 //! The Chromium engine against a real browser: ignored unless
-//! `CHIMAERA_TEST_CHROMIUM` names a Chrome/Chromium/chrome-headless-shell.
+//! `CHIMAERA_TEST_CHROMIUM` names a Chrome/Chromium/chrome-headless-shell
+//! (on Windows also Edge: `msedge.exe`).
 //!
 //! ```sh
 //! CHIMAERA_TEST_CHROMIUM=/path/to/chrome cargo test -p chimaera-server \
@@ -38,6 +39,11 @@ const PAGE: &str = r#"<!doctype html>
 </body></html>"#;
 
 type Hits = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// 100 ms polls for a closed browser's process tree to go. Windows gives
+/// 20 s: Chrome's own shutdown there took 0.2 to 3 s after `Browser.close`.
+/// The profiles are checked after both trees ([`super::tests::profiles_removed`]).
+const GONE_POLLS: u32 = if cfg!(windows) { 200 } else { 50 };
 
 /// A tiny HTTP/1.1 server on all loopback names: `/` the page, `/next` a
 /// second page, `/framed` a frame, `/slow` after 1.2 s, `/redirect` to a
@@ -169,7 +175,8 @@ async fn drives_a_real_chromium() {
     lock(&state.settings).put(map).unwrap();
 
     let (port, hits) = serve().await;
-    let c = Chromium::new();
+    // Profiles under the test's folder, as the state's own engine does.
+    let c = Chromium::with_profile_root(Some(data.join("run")));
     // The engine refuses while the login-node question is open; the core
     // runs this detection before it asks (tools.rs does).
     let _ = state.compute.detection().await;
@@ -214,11 +221,15 @@ async fn drives_a_real_chromium() {
     assert_eq!(v["title"], "Fixture");
     assert_eq!(v["status"], 200);
 
-    let (pgid, profile) = {
+    let (tree, profile) = {
         let b = lock(&c.browser).clone().unwrap();
-        (b.pgid, b.profile.clone())
+        (
+            b.tree.clone().expect("the browser runs in a tree"),
+            b.profile.clone(),
+        )
     };
     assert!(profile.is_dir());
+    assert!(profile.starts_with(&data), "the profile is the test's");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -856,27 +867,25 @@ async fn drives_a_real_chromium() {
         let pg = lock(&b.pages).get("p").cloned().unwrap();
         *lock(&pg.last_used) = Instant::now() - IDLE - Duration::from_secs(1);
     }
+    let t0 = Instant::now();
     c.reap_idle().await;
+    eprintln!("reap (incl. Browser.close): {:?}", t0.elapsed());
     assert!(
         lock(&c.browser).is_none(),
         "the browser closed with its last page"
     );
     let mut gone = false;
-    for _ in 0..50 {
-        if nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_err()
-            && !profile.exists()
-        {
+    for _ in 0..GONE_POLLS {
+        if !tree.alive() {
             gone = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        gone,
-        "the process group and the profile are gone after the reap"
-    );
+    assert!(gone, "the process tree is gone after the reap");
+    let reaped = profile;
 
-    // A new Open relaunches; shutdown kills the group at once.
+    // A new Open relaunches; shutdown kills the tree at once.
     c.act(
         &state,
         None,
@@ -889,27 +898,27 @@ async fn drives_a_real_chromium() {
     )
     .await
     .unwrap();
-    let (pgid, profile) = {
+    let (tree, profile) = {
         let b = lock(&c.browser).clone().unwrap();
-        (b.pgid, b.profile.clone())
+        (
+            b.tree.clone().expect("the browser runs in a tree"),
+            b.profile.clone(),
+        )
     };
-    c.shutdown();
+    // The removal thread's handle: the daemon joins it off the reactor
+    // (lifecycle.rs); here the polls below wait instead.
+    drop(c.shutdown());
     let mut gone = false;
     for _ in 0..50 {
-        if nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_err() {
+        if !tree.alive() {
             gone = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(gone, "shutdown killed the process group");
-    for _ in 0..30 {
-        if !profile.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!profile.exists(), "shutdown removed the profile");
+    assert!(gone, "shutdown killed the process tree");
+    // Both profiles at once (Unix: a hard check, as the trees are).
+    super::tests::profiles_removed(&[reaped, profile], Duration::from_secs(5), &data).await;
     assert!(matches!(
         c.act(
             &state,

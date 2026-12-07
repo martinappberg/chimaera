@@ -20,7 +20,8 @@ name: release
 # on its branch and not necessarily on the tree its merge produced.
 # App update signing needs TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]
 # repo secrets (see .github/CONTRIBUTING.md); auto-update only resolves once the repo
-# (or its releases) is public.
+# (or its releases) is public. Windows Authenticode signing turns on with the
+# AZURE_SIGNING_* repository variables (see app-windows).
 on:
   schedule:
     # 16:41 UTC: morning in the maintainer's time zone, so a bad release
@@ -283,28 +284,24 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/chimaera-notary.p8"
 
-  # Linux + Windows app bundles join the SAME release, as ONE matrix so the
-  # recipe cannot drift per-OS. Deliberately serialized (app -> linux ->
-  # windows via max-parallel): every tauri-action run does a read-modify-write
-  # on the shared latest.json updater manifest, and concurrent jobs have a
-  # documented race (tauri-action #409/#927/#1270) that silently ships a
-  # latest.json missing a platform — which breaks that platform's auto-update
-  # invisibly. Slower, always correct.
-  app-bundles:
+  # Linux + Windows app bundles join the SAME release, in two jobs that run one
+  # after the other (app -> app-linux -> app-windows, through `needs`): every
+  # tauri-action run does a read-modify-write on the shared latest.json updater
+  # manifest, and concurrent jobs have a documented race (tauri-action
+  # #409/#927/#1270) that silently ships a latest.json missing a platform —
+  # which breaks that platform's auto-update invisibly. Slower, always correct.
+  # They are two jobs, not one matrix, so only the windows job holds an OIDC
+  # token (see app-windows). Their shared steps, checkout through tauri-action,
+  # are one recipe: change both together so it cannot drift per-OS.
+  app-linux:
     needs: [version, app]
     if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     permissions:
       contents: write
-    strategy:
-      max-parallel: 1
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
     defaults:
       run:
-        # GNU sed + one quoting dialect everywhere (Git-for-Windows bash).
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -315,13 +312,12 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: crates/chimaera-app/package-lock.json
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      # The app embeds chimaera-server, which embeds web-ui/dist.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: runner.os == 'Linux'
         with:
           name: web-ui-dist
           path: web-ui/dist
@@ -347,7 +343,186 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/chimaera-app
-          # Linux embeds the shared UI artifact; Windows has no embedded daemon.
+          # The UI was built once, downloaded above; don't rebuild it.
+          args: --config '{"build":{"beforeBuildCommand":""}}'
+          tagName: v${{ needs.version.outputs.version }}
+          releaseCommitish: ${{ needs.version.outputs.sha }}
+          releaseName: "chimaera v${{ needs.version.outputs.version }}"
+          releaseDraft: false
+          uploadUpdaterJson: true
+
+  # Windows Authenticode signing (Azure Artifact Signing) is OFF until the
+  # AZURE_SIGNING_ACCOUNT repository variable is set. Unset, every step gated on
+  # SIGN_WINDOWS is skipped and the job builds and publishes exactly as before,
+  # unsigned. Setup and design:
+  # docs/agent-guides/releases.md#windows-signing-azure-artifact-signing.
+  app-windows:
+    needs: [version, app, app-linux]
+    # After app-linux, never beside it, but whatever its outcome: a failed
+    # linux bundle does not hold back Windows.
+    if: ${{ !cancelled() && needs.version.outputs.release == 'true' && needs.app.result == 'success' }}
+    runs-on: windows-latest
+    # The OIDC token's subject names this environment
+    # (repo:<owner>/<repo>:environment:windows-signing), and that subject is
+    # the only one Azure's federated credential trusts: no other job of this
+    # repository can sign, and the environment's branch rule can pin it to
+    # main. GitHub creates the environment on first use if it is missing, so
+    # the unsigned path needs no setup.
+    environment: windows-signing
+    permissions:
+      contents: write
+      # azure/login's OIDC token, for the signed build only.
+      id-token: write
+    # The signed build compiles before it logs in to Azure, then signs inside
+    # `tauri build`: give it more room than the unsigned path.
+    timeout-minutes: ${{ vars.AZURE_SIGNING_ACCOUNT != '' && 90 || 60 }}
+    env:
+      SIGN_WINDOWS: ${{ vars.AZURE_SIGNING_ACCOUNT != '' }}
+    defaults:
+      run:
+        # GNU sed + the same quoting dialect as app-linux (Git-for-Windows bash).
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: crates/chimaera-app/package-lock.json
+      # The app embeds chimaera-server, which embeds web-ui/dist.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-ui-dist
+          path: web-ui/dist
+      - run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates/chimaera-app
+          # As in app-linux: the writer for app.yml's windows bundle cache.
+          shared-key: app
+      - run: npm ci
+        working-directory: crates/chimaera-app
+      # Same three stamps as the macOS app job (GNU sed, no BSD -i "").
+      - run: |
+          sed -i "s/\"version\": \"0.0.1\"/\"version\": \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/tauri.conf.json
+          sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" crates/chimaera-app/Cargo.toml
+          sed -i "s/^version = \"0.0.1\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
+      # Signed build only, from here to tauri-action. Tauri's own
+      # signCommand signs the app, the uninstaller and the installer at the
+      # right points of `tauri build`, so the updater .sig is made over the
+      # signed installer (scripts/windows-release-signing.mjs).
+      - name: Check the Windows signing configuration
+        if: env.SIGN_WINDOWS == 'true'
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          missing=""
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_SIGNING_ENDPOINT AZURE_SIGNING_PROFILE; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=windows signing::AZURE_SIGNING_ACCOUNT is set but these repository variables are not:$missing. Set them, or delete AZURE_SIGNING_ACCOUNT to publish unsigned."
+            exit 1
+          fi
+          if ! [[ "$AZURE_SIGNING_ENDPOINT" =~ ^https://[a-z0-9]+\.codesigning\.azure\.net/?$ ]]; then
+            echo "::error title=windows signing::AZURE_SIGNING_ENDPOINT must be the account's regional endpoint, like https://weu.codesigning.azure.net"
+            exit 1
+          fi
+      - name: Install the Artifact Signing client
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          # Microsoft.ArtifactSigning.Client, the dlib SignTool loads, pinned
+          # by the SHA-512 nuget.org's catalog records (packageHash, as hex).
+          # Bump the two together.
+          CLIENT_VERSION: 1.0.151
+          CLIENT_SHA512: 06f3c0a43fc1c5bce3dae7fca81609d303e8658bc0c921dfaec20c6762643105f2ecd7536d0f351acef50349ffb4e60e216937c69298dd8559d55b47d2371985
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $dir = Join-Path $env:RUNNER_TEMP 'artifact-signing'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $package = Join-Path $dir 'client.zip'
+          $id = 'microsoft.artifactsigning.client'
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$id/$env:CLIENT_VERSION/$id.$env:CLIENT_VERSION.nupkg" -OutFile $package
+          $sha512 = (Get-FileHash -Algorithm SHA512 $package).Hash.ToLowerInvariant()
+          if ($sha512 -ne $env:CLIENT_SHA512) { throw "Artifact Signing client ${env:CLIENT_VERSION}: SHA-512 $sha512 is not the pinned one" }
+          Expand-Archive $package (Join-Path $dir 'client') -Force
+          $dlib = Join-Path $dir 'client\bin\x64\Azure.CodeSigning.Dlib.dll'
+          $publisher = Get-AuthenticodeSignature $dlib
+          if ($publisher.Status -ne 'Valid' -or $publisher.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation,') {
+            throw "the Artifact Signing dlib is not Microsoft-signed: $($publisher.Status) $($publisher.SignerCertificate.Subject)"
+          }
+          # The dlib targets .NET 10 and rolls forward to newer majors.
+          $majors = @(dotnet --list-runtimes | ForEach-Object { if ($_ -match '^Microsoft\.NETCore\.App (\d+)\.') { [int]$Matches[1] } })
+          if (-not ($majors | Where-Object { $_ -ge 10 })) { throw "the Artifact Signing dlib needs the .NET 10 runtime; this runner has $($majors -join ', ')" }
+          # The newest Windows SDK's SignTool; Microsoft's floor for the dlib is 10.0.22621.755.
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          if (-not $signtool) { throw 'no Windows SDK SignTool on this runner' }
+          $v = $signtool.VersionInfo
+          $signtoolVersion = [version]('{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart)
+          if ($signtoolVersion -lt [version]'10.0.22621.755') { throw "SignTool $signtoolVersion is older than the dlib needs (10.0.22621.755)" }
+          $metadata = Join-Path $dir 'metadata.json'
+          [ordered]@{
+            Endpoint = $env:AZURE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+            CertificateProfileName = $env:AZURE_SIGNING_PROFILE
+            CorrelationId = "$env:GITHUB_REPOSITORY release run $env:GITHUB_RUN_ID"
+            # Sign only as the Azure CLI session azure/login opens.
+            ExcludeCredentials = @(
+              'ManagedIdentityCredential', 'WorkloadIdentityCredential', 'SharedTokenCacheCredential',
+              'VisualStudioCredential', 'VisualStudioCodeCredential', 'AzurePowerShellCredential',
+              'AzureDeveloperCliCredential', 'InteractiveBrowserCredential'
+            )
+          } | ConvertTo-Json | Set-Content -Encoding utf8 $metadata
+          "WINDOWS_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "WINDOWS_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV
+          "WINDOWS_SIGNING_METADATA=$metadata" >> $env:GITHUB_ENV
+          "SignTool $signtoolVersion, Artifact Signing client $env:CLIENT_VERSION, .NET $($majors -join '/')"
+      # The dependencies compile (their build scripts included) before the job
+      # holds Azure credentials; tauri-action's build then recompiles only the
+      # app crate. Keep --config equal to tauri-action's args below, or the
+      # changed TAURI_CONFIG makes cargo redo more than that.
+      - name: Compile the app before logging in to Azure
+        if: env.SIGN_WINDOWS == 'true'
+        working-directory: crates/chimaera-app
+        run: node ../../scripts/windows-release-signing.mjs compile --config '{"build":{"beforeBuildCommand":""}}'
+      - name: Log in to Azure (OIDC)
+        if: env.SIGN_WINDOWS == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The Azure CLI cannot renew GitHub's short-lived assertion
+      # (Azure/login#372), so the signing token is fetched now, while it is
+      # fresh; the dlib's Azure CLI credential is then served from the cache.
+      - name: Fetch the signing token
+        if: env.SIGN_WINDOWS == 'true'
+        shell: pwsh
+        run: az account get-access-token --resource https://codesigning.azure.net --output none
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: crates/chimaera-app
+          # Unset (the default runner, a plain `tauri build`) unless the build
+          # signs: then the script builds with the signCommand and checks
+          # every signature before the action uploads anything.
+          tauriScript: ${{ env.SIGN_WINDOWS == 'true' && 'node ../../scripts/windows-release-signing.mjs' || '' }}
+          # The UI was built once, downloaded above; don't rebuild it.
           args: --config '{"build":{"beforeBuildCommand":""}}'
           tagName: v${{ needs.version.outputs.version }}
           releaseCommitish: ${{ needs.version.outputs.sha }}

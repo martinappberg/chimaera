@@ -14,6 +14,9 @@ import {
   referenceNow,
   setReferenceHandler,
   type FileSelection,
+  composeShellPathReference,
+  powershellEscapePath,
+  workspaceRelative,
 } from "./reference";
 
 const crop = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
@@ -217,5 +220,64 @@ describe("composeCommitReference", () => {
       `commit 3f2a1c9 ("fix: 'rounding'") in tools/cloned `,
     );
     expect(composeCommitReference({ ...sel, subject: "" }, "/w")).toBe("commit 3f2a1c9 ");
+  });
+});
+
+describe("workspaceRelative", () => {
+  it("relativizes under a Unix root", () => {
+    expect(workspaceRelative("/w/p/a.rs", "/w/p")).toBe("a.rs");
+    expect(workspaceRelative("/w/p", "/w/p/")).toBe(".");
+    expect(workspaceRelative("/w/pp/a.rs", "/w/p")).toBe("/w/pp/a.rs");
+    expect(workspaceRelative("/a.rs", "/")).toBe("a.rs");
+  });
+
+  it("relativizes under a Windows drive or share", () => {
+    expect(workspaceRelative("C:/w/p/a.rs", "C:/w/p")).toBe("a.rs");
+    expect(workspaceRelative("C:/w/p", "C:/w/p")).toBe(".");
+    expect(workspaceRelative("D:/w/p/a.rs", "C:/w/p")).toBe("D:/w/p/a.rs");
+    expect(workspaceRelative("C:/a.rs", "C:/")).toBe("a.rs");
+    expect(workspaceRelative("C:/", "C:/")).toBe(".");
+    expect(workspaceRelative("D:/a.rs", "C:/")).toBe("D:/a.rs");
+    expect(workspaceRelative("//srv/share/x/a.rs", "//srv/share")).toBe("x/a.rs");
+  });
+});
+
+describe("composeShellPathReference", () => {
+  it("quotes for a POSIX shell on a Unix host, unchanged", () => {
+    expect(composeShellPathReference("/w/data/x.tsv", "/w/data")).toBe("x.tsv ");
+    expect(composeShellPathReference("/w/a b/it's.txt", "/w")).toBe("'a b/it'\\''s.txt' ");
+    expect(composeShellPathReference("/o/x.tsv", "/w")).toBe("/o/x.tsv ");
+  });
+
+  it("quotes for PowerShell, in native form, on a Windows host", () => {
+    expect(composeShellPathReference("C:/w/data/x.tsv", "C:/w")).toBe("data\\x.tsv ");
+    expect(composeShellPathReference("C:/a b/x.txt", "D:/w")).toBe("'C:\\a b\\x.txt' ");
+    expect(composeShellPathReference("C:/w/it's.txt", "C:/w")).toBe("'it''s.txt' ");
+    expect(composeShellPathReference("//srv/share/x.txt", "//srv/share/w")).toBe("\\\\srv\\share\\x.txt ");
+    expect(powershellEscapePath("C:/x/$env.txt")).toBe("'C:\\x\\$env.txt'");
+    expect(powershellEscapePath("")).toBe("''");
+  });
+
+  it("doubles PowerShell's typographic single quotes too", () => {
+    expect(powershellEscapePath("C:/Users/me/Martin\u2019s notes.md")).toBe(
+      "'C:\\Users\\me\\Martin\u2019\u2019s notes.md'",
+    );
+    for (const q of ["\u2018", "\u2019", "\u201A", "\u201B"]) {
+      expect(powershellEscapePath(`C:/a${q}b`)).toBe(`'C:\\a${q}${q}b'`);
+    }
+    // A name that would close the string and run a command stays one literal.
+    expect(powershellEscapePath("C:/x\u2019; calc; \u2018.txt")).toBe(
+      "'C:\\x\u2019\u2019; calc; \u2018\u2018.txt'",
+    );
+    // Double quotes are literal inside a verbatim string; left alone.
+    expect(powershellEscapePath("C:/a \u201Cb\u201D.txt")).toBe("'C:\\a \u201Cb\u201D.txt'");
+  });
+
+  it("relates a Windows path to a cwd typed in another case", () => {
+    expect(composeShellPathReference("C:/Users/me/proj/src/x.ts", "C:/users/me/proj")).toBe(
+      "src\\x.ts ",
+    );
+    expect(workspaceRelative("//SRV/Share/w/A.txt", "//srv/share/W")).toBe("A.txt");
+    expect(workspaceRelative("/W/a", "/w")).toBe("/W/a");
   });
 });

@@ -159,7 +159,9 @@ describe("prose embeds", () => {
       "![plot](file:///tmp/run/plot.png) ![s](file://localhost/d/deck.pptx#slide=3)",
       "![far](file://server/share/x.png) ![win](file:///C:/x.png)",
     ];
-    expect(proseEmbedTargets(texts)).toEqual(["/tmp/run/plot.png", "/d/deck.pptx"]);
+    // Another host's stays out; a drive's is the drive path, as a Windows
+    // host's agent means it.
+    expect(proseEmbedTargets(texts)).toEqual(["/tmp/run/plot.png", "/d/deck.pptx", "C:/x.png"]);
     expect([...proseCovered(["/tmp/run/plot.png"], proseEmbedTargets(texts))]).toEqual(["/tmp/run/plot.png"]);
     expect(artifactMentions(["[plot.png](file:///tmp/run/plot.png) and file://server/x.png"])).toEqual([
       "plot.png",
@@ -283,5 +285,27 @@ describe("chipLabels", () => {
     expect(labels.get("/y/a/docs/README.md")).toBe("y/a/docs/README.md");
     expect(labels.get("README.md")).toBe("README.md");
     expect(chipLabels([])).toEqual(new Map());
+  });
+});
+
+describe("Windows-host paths", () => {
+  it("mentions drive paths in wire form, other URLs still skipped", () => {
+    expect(
+      artifactMentions([
+        "Saved C:/Users/me/proj/figs/umap.png and C:\\Users\\me\\proj\\report.html; see https://x.org/a.png",
+      ]),
+    ).toEqual(["C:/Users/me/proj/figs/umap.png", "C:/Users/me/proj/report.html"]);
+    // A local `file:` URL on a drive names that drive path.
+    expect(artifactMentions(["file:///C:/x/a.png"])).toEqual(["C:/x/a.png"]);
+  });
+
+  it("matches a drive path exactly and a relative name by suffix", () => {
+    expect(namesFile("figs/umap.png", "C:/proj/figs/umap.png")).toBe(true);
+    expect(namesFile("C:/proj/figs/umap.png", "C:/proj/figs/umap.png")).toBe(true);
+    expect(namesFile("C:/other/umap.png", "C:/proj/umap.png")).toBe(false);
+  });
+
+  it("embeds a drive path from prose", () => {
+    expect(proseEmbedTargets(["![u](C:/proj/figs/u.png)"])).toEqual(["C:/proj/figs/u.png"]);
   });
 });

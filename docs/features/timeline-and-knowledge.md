@@ -40,7 +40,10 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     shell's OSC 133 marks (Chimaera's shell integration) on the naming watcher's 2 s tick.
     Exit 130 (Ctrl-C) is never news; interactive programs (`ssh`, editors, pagers, `top`,
     `tmux`, `tail`, `sudo`, agent CLIs, bare REPLs, `salloc` / `srun --pty`) are excluded — a
-    hardcoded list in `episodes.rs`. The command head is **redacted** (credential-looking
+    hardcoded list in `episodes.rs`. Windows names count too: a program word's `\` path and
+    `.exe` / `.cmd` / `.bat` / `.com` come off and it matches case-blind (`C:\Python312\python.exe`,
+    `& "…\node.exe"`), and `pwsh`, `powershell`, `cmd`, `wsl` and `py` are sessions when started
+    without a command (`pwsh -NoLogo`, `wsl -d Ubuntu`; not `cmd /c x.bat`, `pwsh -File x.ps1`). The command head is **redacted** (credential-looking
     `KEY=value`, `--token x`, `-p x`, `Authorization:` / `Bearer` values → `•••`) and capped at
     120 chars; `source` is `user` or `agent` (`run_in_terminal`).
   - `job` — a Slurm job whose workdir sits under the workspace root ended (longest root wins):
@@ -102,7 +105,9 @@ and the Mastermind-tier MCP tool `read_timeline` (offered only while `mastermind
     root's `.claude/worktrees/` or a managed one outside the root). That folder is a second base
     only when it is the root or under it, or else neither a filesystem root nor the home directory
     or one of its ancestors (`cwd_base`): a chat started at `/` or `~` does not make the machine or
-    the home an output base. A symlink out of both bases is left out. Hidden folders and `node_modules` are judged on the path relative to the deepest of those
+    the home an output base. A symlink out of both bases is left out. On Windows a path on
+    another computer's network share that neither base stands on is never looked at
+    (`episodes::candidate_path`), since looking would sign in to that computer. Hidden folders and `node_modules` are judged on the path relative to the deepest of those
     two bases that holds it, so a worktree's own `figs/a.png` counts and its `.venv/x.png` does
     not, while the root's own `.claude/…` stays out for a chat at the root. The plugin output cache
     and an agent CLI's `tool-results` never count. A mention must also have been modified inside

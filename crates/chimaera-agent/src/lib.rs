@@ -15,6 +15,13 @@
 //! registry of live structured sessions, each one a driver task (child
 //! process + protocol translation) feeding a pump that assigns sequence
 //! numbers, journals every event, and fans out to attached clients.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests spawn under the test runner's console; production code is linted in the non-test build"
+    )
+)]
 
 pub mod acp;
 pub mod autonomy;
@@ -248,10 +255,21 @@ impl Drop for EnqueueReservation<'_> {
     }
 }
 
+/// The wire form of a path (`chimaera_core::paths::wire_path`): forward
+/// slashes and no `\\?\` prefix on Windows; Unix serializes as before.
+#[cfg(windows)]
+fn serialize_wire_path<S: serde::Serializer>(
+    path: &std::path::Path,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&chimaera_core::paths::wire_path(path))
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ChatInfo {
     pub id: String,
     pub agent: String,
+    #[cfg_attr(windows, serde(serialize_with = "serialize_wire_path"))]
     pub cwd: PathBuf,
     pub created_at_ms: u64,
     pub alive: bool,
@@ -1231,6 +1249,7 @@ impl ChatManager {
         {
             *sign_in = model::sign_in_failure(message);
         }
+        model::wire_paths(&mut ev);
         session
             .command_budget
             .lock()
@@ -1556,7 +1575,11 @@ impl ChatManager {
                 }
             })?;
         match tokio::time::timeout(SUBAGENT_READ_TIMEOUT, answer).await {
-            Ok(Ok(Ok(transcript))) => Ok(transcript),
+            Ok(Ok(Ok(mut transcript))) => {
+                // Never through the pump: normalized here instead.
+                transcript.events.iter_mut().for_each(model::wire_paths);
+                Ok(transcript)
+            }
             Ok(Ok(Err(reason))) => Err(anyhow::anyhow!(reason)),
             Ok(Err(_)) => Err(anyhow::anyhow!("the agent stopped before it answered")),
             Err(_) => Err(anyhow::anyhow!("the agent did not answer in time")),

@@ -38,7 +38,9 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   into a new or resumed Claude session's `--settings` `env` as `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
   and a Codex thread's `model_post_turn_compact_threshold_percent`), `chat.remoteControlAtStart`,
   `chat.toolSummaries`, `chat.codexSteering`, `chat.resumeAfterRestart`, `update.autoCheck`,
-  `quickOpen.ignoreDirs` and `browser.path` (the Chrome or Chromium the
+  `quickOpen.ignoreDirs`, `terminal.shell` (the shell new terminals start; empty is the login shell;
+  its row lists the host's shells from `GET /api/v1/terminal/shells`, [terminals](terminals.md#choosing-the-shell))
+  and `browser.path` (the Chrome or Chromium the
   [agent browser](agent-browser.md)'s Chromium engine launches; empty finds one on the host, else the browser of a plugin switched on in the workspace, such as the Chromium plugin's download); unknown keys are opaque and preserved verbatim (forward-compat — a newer
   UI's keys survive an older daemon). A corrupt/oversized/non-object file degrades to an empty map with
   a warning — settings must never brick the daemon. A changed `agents.*.path` triggers shim regeneration
@@ -51,9 +53,12 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   deletes that key). A retired choice still in a settings file reads as the one it became
   (`aliases`: **Agents may wake each other**'s old `auto`, "Within limits", shows as Always). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
+  On a Windows daemon, Agents also shows each installed agent's command sandbox and Codex's
+  Set up ([agents](agents.md#command-sandboxes-on-windows)).
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another
-  window's save of the other scope survives); Plugins exposes each plugin's declared
+  window's save of the other scope survives; on a Windows daemon its copy and placeholders are
+  PowerShell, [environment](environment.md#windows-powershell-preludes)); Plugins exposes each plugin's declared
   settings; Activity reads session records. Documents offers opt-in writes of the documents dialect into the workspace's `AGENTS.md` or a
   Claude Code skill over `/api/v1/agent-docs`
   ([agents.md](agents.md#documents-the-portable-dialect-check_document-and-the-issues-chip)).
@@ -89,6 +94,17 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   off (`settings/gates.ts`; the retired Mastermind is switched on only in the settings file). Mastermind's
   agent/mode are workspace state edited in its setup card, while Environment preludes remain scoped
   records rather than being flattened into global preferences.
+- **Keyboard lists the app menu's own chords too.** Below the rebindable `keys.*` rows, the
+  native app's fixed menu chords (Close view, New agent, New window, Reload window, …) are
+  shown read-only from `APP_MENU` (`shared/keys.ts`), so the whole map lives in one place. An
+  item with no chord on this platform has no row: New Window has none on Windows, where Ctrl+Shift+N
+  is the page's New Empty Pane ([native-app.md](native-app.md)).
+- **Labels follow the platform.** Fixed ⌘-or-Ctrl gestures read ⌘ only on macOS (`PRIMARY`,
+  `PINNED` in `shared/keys.ts`): Quick Open's Ctrl+↵ split, Ctrl-click for a new split. On Windows
+  the Base Modifier (`keys.modifier`) offers no "⌘ / Meta": Meta is the Windows key there, whose
+  chords the OS keeps, so a stored `cmd` reads as Auto. `notifications.dockBadge` is titled
+  "Taskbar Badge" on Windows, where it is the taskbar button's overlay badge and flash
+  ([notifications.md](notifications.md)), and "Dock Badge" elsewhere.
 
 ## Updates status
 
@@ -121,9 +137,21 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   CLI reports no login reads "Installed · Not signed in" with a **Sign in** that opens the sign-in
   card under the row (the same card a chat shows; [agents.md › Sign in](agents.md#sign-in)) — the
   card follows the login and the row refreshes when the CLI confirms it. Antigravity's chat setup
-  installs Google's companion. Advanced holds custom executable paths, Reinstall and Uninstall.
-  Installation progress follows a retained daemon result from the terminal's actual exit status, with bounded polling only while
-  Settings is visible. Re-checking and saving another row preserve unfinished path edits.
+  installs Google's companion on macOS and Linux, for an agy older than `agy acp`; Windows has no
+  companion, so its row never offers it (an agy too old to chat reads "Needs an update" instead).
+  Advanced holds custom executable paths, Reinstall and Uninstall. An installed agent's card shows
+  the catalog's `prerequisite` note when there is one, with its link opened in the system browser:
+  today only Claude Code on a Windows host without Git for Windows, which says Claude Code runs
+  commands in PowerShell and shows `winget install --id Git.Git -e` to copy ([agents.md](agents.md)).
+  None of these needs an open workspace: agents are installed and signed in per host, and Settings
+  over Home acts on the host whose daemon serves the window (this machine for local Home, the
+  remote host for its own Home).
+  Installation progress follows the daemon's retained setup result (the install runs inside the
+  daemon, never in a terminal), with bounded polling only while
+  Settings is visible. Re-checking and saving another row preserve unfinished path edits. The
+  panel reads the catalog when it shows and again whenever the window regains focus while it is
+  shown, so an agent installed in another terminal appears without Check for updates
+  ([agents.md](agents.md#the-launcher--the-new-agent-row--the-agent-menu)).
   The agent menu's **agent settings →** opens this panel; it is where every agent is set up and
   managed. Cursor's custom executable is `agents.cursor.path`; a dated Cursor
   build reads as its date and is "Up to date" only when the installed build is the latest one.

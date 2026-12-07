@@ -18,9 +18,14 @@ enum GitSource {
     /// The explicit `git.path` setting.
     Setting,
     /// `command -v git` in the user's login shell (picks up module loads).
+    #[cfg_attr(windows, allow(dead_code))]
     LoginShell,
-    /// The daemon's own PATH (`git`) — the last resort.
+    /// The daemon's own PATH: a Windows hit, or bare `git` as the last resort.
     Path,
+    /// Windows: Git for Windows' default install folder, off the daemon's PATH
+    /// (installed after the daemon started, or without its PATH entry).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    InstallFolder,
 }
 
 impl GitSource {
@@ -29,6 +34,7 @@ impl GitSource {
             GitSource::Setting => "setting",
             GitSource::LoginShell => "login-shell",
             GitSource::Path => "path",
+            GitSource::InstallFolder => "install-folder",
         }
     }
 }
@@ -47,6 +53,9 @@ pub(super) struct GitBinary {
     parsed: Option<(u32, u32, u32)>,
     /// The parsed version clears [`MIN_GIT`] — the service can actually run.
     pub(super) adequate: bool,
+    /// How to get git on this host ([`super::install::advice`]), when this
+    /// one is missing or too old; `None` when it runs.
+    install: Option<serde_json::Value>,
 }
 
 impl GitBinary {
@@ -60,37 +69,103 @@ impl GitBinary {
     pub(super) fn json(&self) -> serde_json::Value {
         json!({
             "ok": self.adequate,
-            "path": self.path.to_string_lossy(),
+            "path": chimaera_core::paths::wire_path(&self.path),
             "source": self.source.as_str(),
             "version": self.version_str(),
             "raw": self.raw,
             "min": format!("{}.{}", MIN_GIT.0, MIN_GIT.1),
+            // Which advice fits the daemon's host (the client may be elsewhere).
+            // `windows` predates `install.host` and is kept for older clients.
+            "windows": cfg!(windows),
+            "install": self.install,
         })
     }
 }
 
 /// Resolve the git binary: an explicit path wins, then the login shell's git
-/// (so `module load git` in a user's dotfiles is picked up with zero config),
-/// then the daemon's PATH. Whatever is chosen is version-probed so the caller
+/// (so `module load git` in a user's dotfiles is picked up with zero config;
+/// on Windows the daemon's PATH, then Git for Windows' install folder), then
+/// bare `git`. Whatever is chosen is version-probed so the caller
 /// can gate on [`MIN_GIT`].
 pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary {
     let (path, source) = match configured {
         Some(p) => (PathBuf::from(p), GitSource::Setting),
-        None => match login_shell_git().await {
-            Some(p) => (p, GitSource::LoginShell),
-            None => (PathBuf::from("git"), GitSource::Path),
-        },
+        None => login_shell_git()
+            .await
+            .unwrap_or_else(|| (PathBuf::from("git"), GitSource::Path)),
     };
-    let raw = probe_git_version(&path).await;
+    // macOS: running the `/usr/bin/git` stub without the Command Line Tools
+    // can open Apple's install dialog on the user's screen, so it is asked
+    // about first and never run unless they are known to be there. Not
+    // knowing (a busy Mac) is not reported as missing; the service asks
+    // again after `MISSING_GIT_RETRY`.
+    use super::install::StubTools;
+    let stub = macos_stub_tools(&path).await;
+    let clt_missing = stub == Some(StubTools::Missing);
+    let raw = match stub {
+        None | Some(StubTools::Present) => probe_git_version(&path).await,
+        Some(StubTools::Missing | StubTools::Unknown) => None,
+    };
     let parsed = raw.as_deref().and_then(parse_git_version);
     let adequate = parsed.is_some_and(|(maj, min, _)| (maj, min) >= MIN_GIT);
+    let install = if adequate {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || super::install::advice(clt_missing))
+            .await
+            .ok()
+    };
     GitBinary {
         path,
         source,
         raw,
         parsed,
         adequate,
+        install,
     }
+}
+
+/// When `path` is macOS's `/usr/bin/git` stub (named, or what a bare `git`
+/// finds on the daemon's PATH), what stands behind it: the developer folder
+/// `xcode-select -p` names holds a git or not, or it gave no answer in time
+/// (`install::stub_tools`). `None` for any other git.
+#[cfg(target_os = "macos")]
+async fn macos_stub_tools(path: &Path) -> Option<super::install::StubTools> {
+    let stub = Path::new(super::install::MACOS_STUB);
+    let bare = path == Path::new("git");
+    let path = path.to_path_buf();
+    let is_stub = tokio::task::spawn_blocking(move || {
+        path == stub
+            || (bare && chimaera_core::paths::find_on_path("git", None).as_deref() == Some(stub))
+    })
+    .await
+    .unwrap_or(false);
+    if !is_stub {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("xcode-select"));
+    cmd.arg("-p").stdin(Stdio::null()).kill_on_drop(true);
+    // `Some(None)`: it answered that there is no developer folder.
+    let answer = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(out)) => Some(
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        ),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let tools = tokio::task::spawn_blocking(move || {
+        let answer = answer.as_ref().map(Option::as_deref);
+        super::install::stub_tools(answer, Path::is_file)
+    })
+    .await
+    .unwrap_or(super::install::StubTools::Unknown);
+    Some(tools)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn macos_stub_tools(_path: &Path) -> Option<super::install::StubTools> {
+    None
 }
 
 /// `command -v git` through the user's interactive login shell — the same
@@ -100,9 +175,37 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
 /// `.bashrc`/`.zshrc`) has applied. `-ilc` and the passwd-backed
 /// [`chimaera_core::login_shell`] mirror the launcher's resolution so a
 /// GUI-launched daemon resolves git the same way a terminal would.
-async fn login_shell_git() -> Option<PathBuf> {
+///
+/// Windows has no login shell to ask: Git for Windows is found on the
+/// daemon's PATH (`git.exe`, its installer adds `Git\cmd`), else in its
+/// default machine-wide or per-user install folder.
+#[cfg(windows)]
+async fn login_shell_git() -> Option<(PathBuf, GitSource)> {
+    tokio::task::spawn_blocking(|| {
+        let on_path = chimaera_core::paths::find_on_path("git", None).filter(|p| p.is_absolute());
+        on_path.map(|p| (p, GitSource::Path)).or_else(|| {
+            let base = |var: &str| std::env::var_os(var).map(PathBuf::from);
+            [
+                base("ProgramFiles").map(|p| p.join("Git")),
+                base("ProgramW6432").map(|p| p.join("Git")),
+                base("LOCALAPPDATA").map(|p| p.join("Programs").join("Git")),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|git| git.join("cmd").join("git.exe"))
+            .find(|p| p.is_file())
+            .map(|p| (p, GitSource::InstallFolder))
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+async fn login_shell_git() -> Option<(PathBuf, GitSource)> {
     let shell = chimaera_core::login_shell();
-    let output = tokio::process::Command::new(&shell)
+    let output = tokio::process::Command::from(chimaera_core::proc::command(&shell))
         .arg("-ilc")
         .arg("command -v git")
         .stdin(Stdio::null())
@@ -122,16 +225,15 @@ async fn login_shell_git() -> Option<PathBuf> {
         .map(str::trim)
         .find(|l| !l.is_empty())?
         .to_string();
-    path.starts_with('/').then(|| PathBuf::from(path))
+    path.starts_with('/')
+        .then(|| (PathBuf::from(path), GitSource::LoginShell))
 }
 
 /// First non-empty line of `<bin> --version`, or `None` if it cannot run.
 async fn probe_git_version(bin: &Path) -> Option<String> {
-    let output = tokio::process::Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(bin));
+    cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+    let output = cmd.output();
     let out = tokio::time::timeout(Duration::from_secs(2), output)
         .await
         .ok()?
@@ -185,5 +287,25 @@ mod tests {
         assert!(!adequate("git version 2.14.9"));
         assert!(adequate("git version 2.15.0"));
         assert!(adequate("git version 2.39.1"));
+    }
+
+    #[tokio::test]
+    async fn a_git_that_cannot_run_says_where_it_came_from_and_which_host() {
+        let bin = resolve_git_binary(Some("chimaera-no-such-git".into())).await;
+        assert!(!bin.adequate);
+        let json = bin.json();
+        assert_eq!(json["source"], "setting");
+        assert_eq!(json["version"], serde_json::Value::Null);
+        assert_eq!(json["windows"], cfg!(windows));
+        // A git that cannot run carries this host's install advice.
+        let host = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
+        assert_eq!(json["install"]["host"], host);
+        assert_eq!(json["install"]["clt_missing"], false);
     }
 }

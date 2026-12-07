@@ -5,7 +5,7 @@
   import { openInSystemBrowser } from "../shared/urlOpen";
   import {
     agentCatalog, agentRechecks, listAgents, pollAgents, recheckAgent, uninstallAgent,
-    versionNumber, type AgentInfo,
+    versionNumber, watchCatalogOnFocus, type AgentInfo,
   } from "../workspace/launcher";
   import { openAgentSetup, type SetupAction } from "../workspace/agentSetup";
   import { needsSignIn } from "../workspace/agentSignIn";
@@ -16,6 +16,13 @@
   import { agentUpdateStatus } from "./agentStatus";
   import UsageBars from "../shared/UsageBars.svelte";
   import { USAGE_AGENTS, getAgentUsage, type AgentUsage } from "./agentUsage";
+  import Badge from "../shared/ui/Badge.svelte";
+  import type { Tone } from "../shared/ui/tone";
+  import {
+    agentSandbox, loadAgentSandbox, sandboxFor, setupRunning, SANDBOX_STATE_LABEL,
+    type AgentSandbox, type SandboxState,
+  } from "../workspace/agentSandbox";
+  import SandboxSetupConfirm from "../workspace/SandboxSetupConfirm.svelte";
 
   let { visible = true }: { visible?: boolean } = $props();
   type AgentPathKey = "agents.claude.path" | "agents.codex.path" | "agents.agy.path" | "agents.grok.path" | "agents.cursor.path" | "agents.agy.chatPath";
@@ -26,6 +33,9 @@
     agy: "agents.agy.path", grok: "agents.grok.path", cursor: "agents.cursor.path",
   };
   const pathKey = (id: string): AgentPathKey | undefined => pathKeys[id];
+  /** Null over Home. Agents are per host and the host is the daemon serving
+   *  this page, so install and sign-in work without a workspace; one that is
+   *  open still lends a sign-in its folder and prelude. */
   const wsId = getActiveWorkspaceId();
   let loading = $state(true);
   let loadError = $state<string | null>(null);
@@ -49,6 +59,11 @@
   let usage = $state<Record<string, AgentUsage>>({});
   let usageReading = $state<Record<string, boolean>>({});
   let usageNow = $state(Date.now());
+  /** The agent whose sandbox setup is being asked about. */
+  let sandboxAsk = $state<{ row: AgentSandbox; name: string } | null>(null);
+  const SANDBOX_TONE: Record<SandboxState, Tone> = {
+    on: "good", not_set_up: "warn", unavailable: "neutral", not_offered: "neutral", unknown: "neutral",
+  };
   const showsUsage = (a: AgentInfo) => USAGE_AGENTS.has(a.id) && a.installed && !needsSignIn(a);
 
   async function readUsage(id: string, refresh = false): Promise<void> {
@@ -79,12 +94,14 @@
   async function load(check = false): Promise<void> {
     loading = true;
     loadError = null;
+    // Windows only reports anything; Check asks Codex again.
+    void loadAgentSandbox(check);
     try {
       let list = await listAgents(true, check);
       // A fast installer can finish during the initial executable probes.
       // Reconcile once after that result so a reload cannot retain stale
       // “needs setup” rows after successful installation.
-      if (list.some(a => (a.installation && !a.installation.running) || (a.setup && !a.setup.running))) list = await pollAgents();
+      if (list.some(a => a.setup && !a.setup.running)) list = await pollAgents();
       syncInputs(list);
     }
     catch (e) { loadError = e instanceof Error ? e.message : "Couldn't load agents"; }
@@ -92,6 +109,13 @@
   }
   $effect(() => {
     if (visible && $pageVisible) untrack(() => { void load(); });
+  });
+  // A window that only lost focus never goes hidden on Windows, so the effect
+  // above misses an agent installed in another terminal meanwhile. The store
+  // re-reads the catalog on focus; the cards render it, and the path inputs
+  // are left alone (syncInputs runs only from load()).
+  $effect(() => {
+    if (visible) return watchCatalogOnFocus();
   });
 
   async function save(a: AgentInfo): Promise<void> {
@@ -125,11 +149,11 @@
   }
 
   function install(a: AgentInfo, action: SetupAction = "install", showResult = false): void {
-    if (wsId !== null) openAgentSetup(a, wsId, action, showResult);
+    openAgentSetup(a, wsId, action, showResult);
   }
 
   $effect(() => {
-    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.installation?.running || a.signIn?.operation?.running)) return;
+    if (!visible || !$pageVisible || !$agentCatalog.some(a => a.setup?.running || a.signIn?.operation?.running)) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
@@ -137,6 +161,15 @@
       try { await pollAgents(AbortSignal.timeout(15_000)); } catch { /* Next visible tick retries. */ }
       finally { pending = false; }
     }, 3000);
+    return () => clearInterval(timer);
+  });
+
+  // A sandbox setup waits on the administrator prompt: follow it while
+  // shown. The daemon keeps Codex's answer, so these reads spawn nothing
+  // until the setup ends.
+  $effect(() => {
+    if (!visible || !$pageVisible || !setupRunning($agentSandbox)) return;
+    const timer = setInterval(() => void loadAgentSandbox(), 2000);
     return () => clearInterval(timer);
   });
 
@@ -164,7 +197,7 @@
   <div class="cards">
     {#each $agentCatalog as a (a.id)}
       {@const status = agentUpdateStatus(a)}
-      {@const busy = a.setup?.running || a.installation?.running}
+      {@const busy = a.setup?.running}
       {@const key = pathKey(a.id)}
       <article>
         <div class="main">
@@ -173,26 +206,44 @@
             <div class="head"><h3>{a.name}</h3>{#if a.version}<span class="version" title={a.version}>{versionNumber(a.version)}</span>{/if}</div>
             <p class="state">{!a.installed ? (a.unchecked !== null ? "Couldn't check" : "Not installed") : a.outdated ? "Needs an update" : a.chatSetupRequired ? "Installed · Chat companion missing" : needsSignIn(a) ? "Installed · Not signed in" : a.chatCapable ? "Installed · Supports chat and terminal" : "Installed · Terminal only"}</p>
             {#if a.installed}<p class="detail" title={a.latestError ?? undefined}>{a.managed ? "Managed by Chimaera" : "Your installation"}{#if status.text} · {status.text}{/if}</p>
+            {#if a.prerequisite}{@const need = a.prerequisite}<p class="detail prerequisite">{need.text}{#if need.command}{" "}Install it with <code class="cmd">{need.command}</code>, or{/if} <button class="link" onclick={() => openInSystemBrowser(need.url)}>{need.label} ↗</button></p>{/if}
+            {@const sb = sandboxFor($agentSandbox, a.id)}
+            {#if sb}
+              <div class="sandbox">
+                <div class="sb-text">
+                  <p class="sb-head"><span class="sb-name">Windows sandbox</span> <Badge text={sb.setup?.running ? "Setting up…" : SANDBOX_STATE_LABEL[sb.state]} tone={sb.setup?.running ? "accent" : sb.warning ? "warn" : SANDBOX_TONE[sb.state]} /></p>
+                  <p class="detail">{sb.text}</p>
+                  {#if sb.warning}<p class="detail sb-warn">{sb.warning}</p>{/if}
+                  {#if sb.setup?.running}<p class="detail" role="status">Waiting for {a.name}'s setup. If Windows asks for administrator permission, answer it on this computer.</p>
+                  {:else if sb.setup?.error}<p class="err" role="alert">Setup didn't finish: {sb.setup.error}</p>{/if}
+                </div>
+                {#if sb.setup && !sb.setup.running}
+                  <div class="sb-actions">
+                    <button class="btn" class:primary={sb.state === "not_set_up"} onclick={() => { sandboxAsk = { row: sb, name: a.name }; }}>{sb.state === "on" ? "Set up default sandbox" : "Set up"}</button>
+                    {#if sb.setup.admin}<span class="sb-admin">Needs administrator</span>{/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
             {:else if a.unchecked !== null}<p class="detail">{a.unchecked}</p>
               {#if stillUnchecked[a.id] && !$agentRechecks.has(a.id)}<p class="detail" role="status">Still couldn't check.</p>{/if}{/if}
           </div>
           <div class="actions">
             {#if a.setup?.running}<button class="btn" onclick={() => install(a, "install", true)}>View progress</button>
-            {:else if a.installation?.running}<span class="detail" role="status">Installing in a terminal…</span>
             {:else if !a.installed && a.unchecked !== null}
               <!-- It may well be installed: look again, never install over it. -->
               <button class="btn primary" disabled={$agentRechecks.has(a.id)} onclick={() => void recheck(a)}>{$agentRechecks.has(a.id) ? "Checking…" : "Retry"}</button>
             {:else if (!a.installed || a.chatSetupRequired) && a.managedInstall}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
+              <button class="btn primary" onclick={() => void install(a)}>{a.chatSetupRequired ? "Set up chat" : "Install"}</button>
             {:else if a.managed && (a.updateAvailable || a.outdated)}
-              <button class="btn primary" disabled={wsId === null} onclick={() => void install(a, "update")}>Update</button>
+              <button class="btn primary" onclick={() => void install(a, "update")}>Update</button>
             {:else if (!a.installed || a.updateAvailable || a.outdated) && a.installUrl}
               <button class="link" onclick={() => openInSystemBrowser(a.installUrl!)}>{a.installed ? "Update instructions ↗" : "Install instructions ↗"}</button>
             {/if}
             <!-- Sign-in is its own need, beside an update or a missing chat
                  companion rather than behind them. -->
             {#if a.installed && needsSignIn(a) && !busy && !signingIn[a.id] && !a.signIn?.operation?.running}
-              <button class="btn primary" disabled={wsId === null} onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
+              <button class="btn primary" onclick={() => { signingIn[a.id] = true; }}>Sign in</button>
             {/if}
           </div>
         </div>
@@ -202,7 +253,6 @@
             <AgentSignInCard agent={a} workspaceId={wsId} autostart={signingIn[a.id] === true && !a.signIn?.operation?.running} onSignedIn={() => { signingIn[a.id] = false; void load(); }} onDismiss={() => { signingIn[a.id] = false; }} />
           </div>
         {/if}
-        {#if a.installation?.running && !a.setup?.running}<p class="notice">Follow this installation in its terminal in the sidebar.</p>{/if}
         {#if a.setup && !busy}<button class="link setup-result" onclick={() => install(a, "install", true)}>{a.setup.phase === "failed" ? "Setup needs attention — view result" : a.setup.phase === "cancelled" ? "Installation cancelled — view result" : "View installation result"}</button>{/if}
         {#if messages[a.id]}<p class="notice" role="status">{messages[a.id]}</p>{/if}
         {#if rowError[a.id]}<p class="err" role="alert">{rowError[a.id]}</p>{/if}
@@ -245,12 +295,12 @@
               <label>Custom chat executable
                 <input bind:value={inputs["agents.agy.chatPath"]} placeholder="Automatic" spellcheck="false" disabled={saving[a.id]} />
               </label>
-              <p class="detail">Chat uses Google's separate companion. Set up chat installs it alongside Antigravity.</p>
+              <p class="detail">Chat runs through agy itself (<code>agy acp</code>, agy 1.5.15 and newer). Set this only to chat through another agy or Google's separate chat server.</p>
             {/if}
             <div class="advanced-actions">
               {#if key !== undefined}<button class="btn" disabled={saving[a.id] || ((inputs[key] ?? "") === getSetting(key) && (a.id !== "agy" || (inputs["agents.agy.chatPath"] ?? "") === getSetting("agents.agy.chatPath")))} onclick={() => void save(a)}>{saving[a.id] ? "Saving…" : "Save"}</button>{/if}
               {#if a.managed}
-                <button class="link" disabled={busy || wsId === null} onclick={() => void install(a, "reinstall")}>Reinstall</button>
+                <button class="link" disabled={busy} onclick={() => void install(a, "reinstall")}>Reinstall</button>
                 <button class="link danger" disabled={busy || removing} onclick={() => { uninstallError = null; uninstallAsk = a; }}>Uninstall</button>
               {/if}
             </div>
@@ -267,7 +317,18 @@
   <ConfirmDialog title="Uninstall {a.name}?" body="This removes Chimaera's copy. Your other installations and conversations are kept." confirmLabel={removing ? "Uninstalling…" : "Uninstall"} danger enterConfirms error={uninstallError} onConfirm={() => void uninstall(a)} onCancel={() => { if (!removing) uninstallAsk = null; }} />
 {/if}
 
+{#if sandboxAsk}
+  <SandboxSetupConfirm row={sandboxAsk.row} name={sandboxAsk.name} onClose={() => { sandboxAsk = null; }} />
+{/if}
+
 <style>
+  .sandbox { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; margin-top:10px; padding-top:9px; border-top:1px dashed color-mix(in srgb,var(--edge) 80%,transparent); }
+  .sb-text { flex:1; min-width:200px; }
+  .sb-head { display:flex; align-items:center; gap:7px; margin:0; font-size:var(--text-xs); }
+  .sb-name { color:var(--fg); font-weight:550; }
+  .sb-warn { color:var(--warn); }
+  .sb-actions { display:flex; flex-direction:column; align-items:flex-end; gap:4px; }
+  .sb-admin { font-size:var(--text-xs); color:var(--muted); white-space:nowrap; }
   .setup-result { margin:4px 14px 12px; }
   .signin-slot { margin:12px 0 2px 32px; }
   .usage-body { margin-top:10px; max-width:440px; display:flex; flex-direction:column; gap:8px; }
@@ -290,6 +351,7 @@
   .notice { margin-top:8px; }
   button { font:inherit; font-size:var(--text-xs); cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
+  .cmd { font-family:var(--mono); user-select:all; white-space:nowrap; color:var(--fg); }
   .link { border:0; padding:3px 0; background:none; color:var(--accent); }
   .link:hover:not(:disabled) { text-decoration:underline; }
   .btn { border:1px solid var(--edge); border-radius:6px; padding:6px 12px; background:var(--term-bg); color:var(--fg); }

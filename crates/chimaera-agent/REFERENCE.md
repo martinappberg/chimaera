@@ -32,6 +32,7 @@ handles must be discarded on disconnect. See the [Mods feature](../../docs/featu
 | `subagent.rs` | Reading one subagent's conversation: `SubagentTranscript` (events + `epoch` window stamp + model), `DriverQuery` (an ephemeral read the daemon asks a LIVE driver — `Mapper::on_query`, `ChatManager::subagent_transcript`; never journaled), `valid_agent_id`. | the subagent view's data path. |
 | `ndjson.rs` | Line-oriented JSON transport over child stdio (`JsonlChild` and its split halves), with per-line length caps and cancel-safe line reads; each child leads its own process group, which shutdown (and a dropped guard) SIGKILLs so a launcher's native child cannot outlive it. Shared by the structured drivers. | transport/framing, process spawn. |
 | `bin/fake-claude.rs` | A scripted fake that speaks enough of the claude wire to exercise ordinary permission turns plus deterministic `background`, `question`, `plan`, `subagent`, `showcase` (every 2.1.281 transcript surface in one turn — narration, labels, a finished subagent, a background command + Monitor and their closes, a monitor-woken turn; `FAKE_SHOWCASE_PAUSE_MS`/`_SETTLE_MS` slow it for a live UI check), `loop` (2.1.300 `/loop` and `/goal` frames: a wakeup that really fires as an unsent-command turn, named by 2.1.310's `wakeup_source`, an interval job, a goal with a failed check, "Stop the loop."; `FAKE_LOOP_DELAY_MS`/`_TICKS`), hang, and failure modes. | writing a hermetic driver/registry or live-UI test. |
+| `bin/fake-login.rs` + `tests/fake_login.rs` | A stand-in for the CLIs' sign-in surfaces: Claude's `--version`, `auth status --json`, `auth login`, `mcp list` (one `fakesrv` needing auth), `mcp login --help`/`--no-browser -- <name>`, and agy's `models` and `-p` login. Every login refuses a stdin that isn't a terminal (exit 2, as the real CLIs do; the MCP one stdout too), prints a long page URL, takes the code (`FAKE_LOGIN_CODE`, default `fake-code`) or a callback URL with `code=` on one line, and lands a file in `FAKE_LOGIN_STATE` (default its own folder) that the status commands read. Never a chat driver. | driving the daemon's sign-ins live with no account (set an agent's custom executable to it). |
 | `tests/wire_contract.rs` | Golden tests of the `SeqEvent`/`AgentEvent`/`AgentCommand` wire shapes, and `chat_events_fixture`, which writes every `AgentEvent` variant to `web-ui/src/lib/net/fixtures/wire/chat-events.json` for the web UI's consumer test (`crates/chimaera-wire-fixtures`; an unlisted variant is a compile error there). | adding or changing an event; a fixture diff is the contract change. |
 | `tests/manager.rs` | Hermetic end-to-end tests via `fake-claude` (no network, no billing). | regression-proofing a change. |
 | `tests/live.rs` | The `just chat-smoke` suite against the real Claude/Codex CLIs. Ignored by ordinary `cargo test`; live runs need auth/network and bill turns. | verifying native protocol facts. |
@@ -154,6 +155,13 @@ the shell running and wakes a turn when the Monitor stops (PROTOCOL.md
 Pass 32). What the process held is `Carryover`; the server snapshots it
 BEFORE the stop, because the teardown journals the bridge off and an empty
 background set.
+
+Windows has no SIGTERM. `terminate_pid` sends Ctrl+Break into the child's
+own hidden console instead, and `ChildGuard` sends it only when the driver's
+`stops_on_ctrl_break` says the agent handles it like SIGTERM (Claude). Codex
+dies on a break with `0xC000013A`, and it and the ACP agents already exit on
+the stdin close (PROTOCOL.md Pass 77). Without the break, Claude sat out the
+whole grace with a background shell running and was ended by the job.
 
 ### Remote Control is process-owned
 

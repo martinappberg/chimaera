@@ -20,6 +20,7 @@
 
   import type { ModelChoice } from "./modelPicker";
   import ModelPicker from "./ModelPicker.svelte";
+  import type { ModeSandboxNote } from "../workspace/agentSandbox";
   import UsageMeter from "./UsageMeter.svelte";
   import type { UsageRow } from "../shared/usage";
 
@@ -73,6 +74,11 @@
     /** The session's links and changed files (the pane supplies them),
      *  ahead of the usage meter. */
     context?: Snippet;
+    /** On Windows: which modes run commands without a sandbox, and the line
+     *  the mode menu shows (`workspace/agentSandbox.ts` `modeSandboxNote`). */
+    sandboxNote?: ModeSandboxNote | null;
+    /** Open the agent's own sandbox setup (Codex). */
+    onSetUpSandbox?: () => void;
   }
 
   let {
@@ -91,6 +97,8 @@
     accountLimits = [],
     accountLimitReached = false,
     context,
+    sandboxNote = null,
+    onSetUpSandbox,
     canPickModel,
     allowCustomModel = false,
     canPickMode,
@@ -116,6 +124,9 @@
   // carries the one action plus the session link. Offered for claude when
   // the CLI says so; a codex row appears only once its daemon reports a
   // live state (its bridge is not switchable from here).
+  /** The current mode runs commands with no sandbox (Windows only says). */
+  const modeUnsandboxed = $derived(sandboxNote?.unsandboxed.has(store.currentMode ?? "") ?? false);
+  const modeTitle = $derived(`Permission mode: ${modeLabel ?? "mode"}${modeUnsandboxed ? " · commands run without a sandbox" : ""}`);
   const rc = $derived(store.remoteControl);
   const rcShown = $derived(store.remoteControlAvailable || rc !== null);
   /** The plan windows this chat knows: every window the agent reported, else
@@ -212,8 +223,8 @@
       {#snippet modeButton(label: string)}
       <button
         class="chip pick"
-        title={`Permission mode: ${modeLabel ?? "mode"}`}
-        aria-label={`Permission mode: ${modeLabel ?? "mode"}`}
+        title={modeTitle}
+        aria-label={modeTitle}
         disabled={store.pendingModel !== null}
         aria-haspopup="menu"
         aria-expanded={menu === "mode"}
@@ -238,9 +249,17 @@
               aria-checked={m.id === store.currentMode}
               onclick={() => onPickMode(m.id)}
             >
-              {m.label}
+              {m.label}{#if sandboxNote?.unsandboxed.has(m.id)}<span class="no-sandbox">no sandbox</span>{/if}
             </button>
           {/each}
+          {#if sandboxNote?.footer}
+            <div class="sandbox-note" role="note">
+              {sandboxNote.footer}
+              {#if sandboxNote.offerSetup && onSetUpSandbox}
+                <button class="sandbox-setup" role="menuitem" onclick={() => { menu = null; onSetUpSandbox(); }}>Set up…</button>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -585,6 +604,28 @@
   .menu-row.current {
     color: var(--accent);
   }
+  .mode-picker .menu { min-width: 220px; }
+  .mode-picker .menu-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+  .no-sandbox { font-size: var(--text-xs); color: var(--warn); white-space: nowrap; }
+  .sandbox-note {
+    margin-top: 4px;
+    padding: 7px 12px 5px;
+    border-top: 1px solid var(--edge);
+    max-width: 260px;
+    font-size: var(--text-xs);
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .sandbox-setup {
+    border: 0;
+    padding: 0;
+    background: none;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .sandbox-setup:hover { text-decoration: underline; }
+  .sandbox-setup:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: 2px; }
   .spacer { flex: 1; }
   /* A crowded bar shortens the link names here first, down to their floors
      (this group's own minimum width, so no min-width: 0); past that the
