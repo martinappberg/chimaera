@@ -2542,3 +2542,21 @@ Windows Server 2025 Datacenter, build 26100.7462, logged in as the built-in Admi
 
 - Hermetic: `agent_probe::sandbox::tests` (the states, the Windows-version rule, the registry read), `tests::agents::agent_sandbox_report_is_windows_only_and_authed`, and `workspace/agentSandbox.test.ts`.
 - Live, isolated debug daemon with `CODEX_HOME` on scratch homes: Settings showed Claude "Not offered", Codex "Not set up" with Set up and "Needs administrator", Antigravity "Not available on this Windows version"; the scratch homes for `elevated` and `unelevated` gave "On" and the non-admin warning. A Codex chat showed the notice and the mode marks; Set up opened the confirm dialog from Settings and from the mode menu. The elevated setup itself was not started from the app: on this machine it would re-run Codex's machine-wide setup for the accounts the user's own `~/.codex` already uses.
+
+## Pass 80 — 2026-12-07: asking a Cursor package whether it takes `--disable-auto-update` (cursor 2026.12.04-3564be9)
+
+Windows Server 2025, an isolated debug daemon, a managed Cursor installed through `POST /agents/cursor/setup`.
+
+### Observed
+
+- `--disable-auto-update` is a commander option registered with `.hideHelp()` (read in the release's bundle): no `--help` lists it, so help text cannot say whether a build takes it. Commander parses root options before it acts on `--version`, so `<cursor> --disable-auto-update --version` prints the version on a build that takes the option and, by commander's rules (not run here: no such build), fails with "unknown option" and nothing on stdout on one that does not.
+- On 2026.12.04-3564be9 the question (run as `cursor-agent.cmd`, redirected to the bundled `node.exe index.js`, with `AGENT_CLI_UPDATE_CHECK_URL` set) answered with the version, and nothing was written: `%LOCALAPPDATA%\cursor-agent` still did not exist afterwards.
+
+### Adopted
+
+- `runtimes::cursor_no_auto_update` asks each package once per daemon process (keyed by its canonical program path, concurrent callers share one question, a timeout is not kept). The option goes on a managed Cursor's terminal view (`managed_tui_args_for`: a fresh terminal and the chat→terminal switch) and in its shims only after a yes; until then, and on a build that refuses it, the update-check pin alone refuses the update, and the terminal still starts. A shim written before the answer is rewritten once it is a yes (`regenerate_shims`).
+
+### Gate
+
+- Hermetic: `runtimes::updater_tests` (no option until known, one question per package), the Unix shim test and `windows_shims::tests::a_managed_cursor_runs_its_bundled_node_with_its_pins`.
+- Live, isolated debug daemon: right after the install the background question answered yes and the Windows shim config gained `managed-arg=--disable-auto-update`; "Open Cursor CLI in the terminal" (`POST /sessions` kind agent, agent cursor) started `node.exe …\index.js --disable-auto-update` and was still alive 30 s later.
