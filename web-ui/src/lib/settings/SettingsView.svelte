@@ -6,7 +6,7 @@
    * itself. Keybindings are ordinary rows (the keys.* settings); the few
    * spec-pinned chords render read-only at the end of the Keyboard section.
    */
-  import { CATEGORIES, SETTINGS, type SettingDef } from "./schema";
+  import { CATEGORIES, isChimaeraMcpSetting, SETTINGS, type SettingDef } from "./schema";
   import { settingRowHidden } from "./gates";
   import {
     flushSettings,
@@ -23,6 +23,7 @@
   import DocumentsSettings from "./DocumentsSettings.svelte";
   import PluginsSettings from "./PluginsSettings.svelte";
   import { workspacePlugins } from "../plugins/store";
+  import { agentCatalog, listAgents } from "../workspace/launcher";
   import NotificationStatus from "./NotificationStatus.svelte";
   import UpdatesStatus from "./UpdatesStatus.svelte";
   import TelemetrySetting from "./TelemetrySetting.svelte";
@@ -170,8 +171,18 @@
     d.id === "mastermind.enabled";
   /** Agent-wide session behavior: a titled block of its own. */
   const isContextDef = (d: SettingDef) => d.id === "agents.autoCompact" || d.id === "agents.autoCompactAt";
+  const isMcpDef = (d: SettingDef) => isChimaeraMcpSetting(d.id);
+  const claudeMcpVisible = $derived(visible.some((d) => d.id === "agents.claude.mcp"));
+  const managedClaudeMcp = $derived($agentCatalog.some((agent) => agent.id === "claude" && agent.enterpriseMcp));
   /** The agent browser's own block. */
   const isBrowserDef = (d: SettingDef) => d.id === "browser.path";
+
+  // A search or deep link can show this row without mounting the agent cards.
+  $effect(() => {
+    if (tabVisible && tab === "ui" && q !== "" && claudeMcpVisible) {
+      void listAgents().catch(() => {});
+    }
+  });
 
   // A section asked for from elsewhere (Quick Open "Usage", the dashboard's
   // cost line): clear any search that hides it, then scroll there once shown.
@@ -321,12 +332,24 @@
                  ordinary schema rows. -->
             {@const comms = group.defs.filter(isCommsDef)}
             {@const context = group.defs.filter(isContextDef)}
+            {@const mcp = group.defs.filter(isMcpDef)}
             {@const browser = group.defs.filter(isBrowserDef)}
             <section data-section={group.category}>
-              {#if q === "" || group.defs.some((d) => !isCommsDef(d) && !isContextDef(d) && !isBrowserDef(d))}
+              {#if q === "" || group.defs.some((d) => !isCommsDef(d) && !isContextDef(d) && !isBrowserDef(d) && !isMcpDef(d))}
                 <AgentsSettings visible={tabVisible} />
               {:else}
                 <h2 class="cat">{group.category}</h2>
+              {/if}
+              {#if mcp.length > 0}
+                <h3 class="subcat">Chimaera MCP tools</h3>
+                <p class="subnote">Give agents access to linked terminals, browser panes, and agent messaging. Changes apply when an agent next starts or resumes on this host.</p>
+                {#each mcp as def (def.id)}
+                  <SettingRow
+                    def={def.id === "agents.claude.mcp" && managedClaudeMcp && getSetting("agents.claude.mcp") === "auto"
+                      ? { ...def, note: "Enterprise MCP detected. Claude uses your organization’s MCP servers." }
+                      : def}
+                  />
+                {/each}
               {/if}
               {#if context.length > 0}
                 <h3 class="subcat">Context</h3>

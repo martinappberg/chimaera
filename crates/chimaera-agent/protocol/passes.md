@@ -2290,3 +2290,26 @@ The trigger: a Claude chat ran a `run_in_background` command, the daemon restart
 
 - Hermetic: `claude::tests::a_result_before_the_sent_message_is_read_does_not_end_its_turn` (the result before and after the `queued` frame), `a_result_ends_the_turn_unless_it_is_known_to_be_the_clis_own`, `a_waiting_opener_the_cli_drops_ends_its_turn`; `tests/manager.rs` `a_result_before_the_first_message_is_read_leaves_its_turn_open` against fake-claude's `resume-notice` mode, which replays the captured startup frames (it failed before the change with `start t1, done t1, start t2, done t2`).
 - Live: the probes above, against claude 2.1.337 (the pin is 2.1.332). `just chat-smoke` was not run, and no case in it resumes a conversation with a background shell left unfinished.
+
+## Pass 72 — 2026-12-07 — Chimaera MCP startup and recovery (issue #565)
+
+- **Claude Code 2.1.337.** Issue #565 records the startup rejection when
+  `--mcp-config` is present alongside the organization’s exclusive
+  `managed-mcp.json`. The daemon skips Chimaera’s MCP arguments when it detects
+  the system file. The desktop recovery was exercised with a stand-in emitting
+  the reported rejection. The installed runtime opened a chat with the opt-out.
+- **Codex 0.164.0 and 0.172.0.** An unreachable loopback endpoint emitted
+  `mcpServer/startupStatus/updated` with `starting` and `failed` and allowed
+  `thread/start` with the optional server. With `required=true` the RPC failed
+  instead and named `chimaera` in the required-servers error. The adapter retains
+  the optional failure from startup and the running stream.
+- **Grok 1.0.70 and Cursor 2026.10.14-941492e.** Both opened a session with an
+  unreachable endpoint. Grok reported the named server as `unavailable` with
+  reason `handshake_failed`. A deliberately malformed ACP transport elicited
+  Grok’s untagged `McpServer` decode failure and Cursor’s validation issue at
+  `["mcpServers",0]`. The adapter retries the rejected session request once
+  without Chimaera’s entry.
+- **Antigravity 1.5.18 and companion 1.4.5.** Both opened with an unreachable
+  endpoint and with a deliberately malformed transport. The CLI still omits
+  the HTTP capability, and the companion advertises it. Registration and
+  endpoint probes did not exercise organization-managed accounts.

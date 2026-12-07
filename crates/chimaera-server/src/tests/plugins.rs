@@ -858,7 +858,7 @@ async fn worker_settings_pre_allow_only_active_plugin_tools() {
         None,
         None,
         None,
-        &tools,
+        Some(&tools),
         crate::agents::Compaction::default(),
     )
     .unwrap();

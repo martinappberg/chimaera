@@ -51,6 +51,7 @@ A chat session's truth spans several `AppState` locks; keep them coherent ([→]
 
 ## Invariants / gotchas
 
+- Check `agents::chimaera_mcp_enabled` on launch or respawn before adding Chimaera’s MCP connection and permission rules. The host setting is per provider. **Automatic** also skips the connection when the host has Claude Code’s exclusive `managed-mcp.json`. Claude launch files come from `agents::write_claude_launch_files`.
 - **Extension reports whitelist fields; never turn an unknown slash command into a discovery prompt** ([→](REFERENCE.md#native-extension-adapters)).
 - **Connector reports carry names and statuses only; sign-in is a bounded in-memory job, never a terminal session** ([→](REFERENCE.md#connector-inventory)).
 - **Agent-plugin installs pass metadata as arguments, never spliced into shell source; `background: true` runs the same script as a bounded per-agent job (`plugins/agent_install.rs`, jobs merged into the agent-plugins report), else a visible terminal whose exit trap, not its title, reports the outcome** ([→](REFERENCE.md#agent-plugin-installs)).

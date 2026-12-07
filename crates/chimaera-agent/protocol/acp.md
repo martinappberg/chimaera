@@ -17,6 +17,16 @@ The current contract of the shared ACP adapter (`src/acp.rs`). The pins are `TES
 - Cursor CLI **2026.10.22-27dcf5f** (`cursor.com/install`, Pass 59) has the same ACP wire as 2026.10.14 (initialize, auth, modes, 47 variant model ids, `session/resume` still `-32601`, load replay, the MCP shape). The facts below were recorded on **2026.10.14-941492e** (`cursor-agent`, also linked as `agent` by the official installer) has a hidden `acp` subcommand, absent from the top-level `--help` and described by `cursor-agent acp --help` as "Start the Cursor Agent as an ACP (Agent Client Protocol) server". Chimaera uses it rather than the `-p --output-format stream-json` print mode, which runs one prompt per process with no permission round trip (`-f` / `--yolo` or an allow-list decide), no mid-turn cancellation and no session controls (2026-10-14, signed-out probe).
 - The daemon sets `NO_OPEN_BROWSER=1` on every Cursor chat spawn (2026-10-14).
 - Cold ACP startup can exceed 20 s while the harness and configured MCP servers start; server spawns allow 60 s (2026-10-01). See [cross-agent.md#startup-lifecycle](cross-agent.md#startup-lifecycle).
+- An unreachable HTTP MCP endpoint still let `session/new` succeed on Grok 1.0.70,
+  Cursor 2026.10.14-941492e, agy 1.5.18 and the Antigravity companion 1.4.5
+  (Pass 72). Grok also sent `_x.ai/mcp/server_status {sessionId, name,
+  status:"unavailable", reason:"handshake_failed"}`; the adapter notices the
+  current session’s Chimaera server once. A malformed transport yielded
+  `-32602` with an untagged-enum `McpServer` decode error on Grok and
+  `-32603` with `invalid_union` issues rooted at `mcpServers` on Cursor.
+  The adapter retries these registration rejections once with just Chimaera’s
+  server omitted. An explicit `mcpCapabilities.http: false` also skips that
+  server. agy omits the field while supporting HTTP, so omission is accepted.
 - Gemini CLI is out of the catalog (0.64.0 installed; its session records stay readable only) (Pass 43).
 - agy's own background updater (1.3.4 onward, spawned by a print or interactive run such as `agy -p /usage`) writes the new build over the path agy was started from. For a managed agy that is the `bin/agy` activation symlink: on 2026-11-03 it became a 1.5.0 regular file while `agy/1.3.4/` stayed. Reproduced 2026-11-04 in a throwaway managed layout and HOME. `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops it: the log reads "Auto-update disabled via environment variable AGY_CLI_DISABLE_AUTO_UPDATE" and the link stays; the value `1` is ignored. The daemon sets it on every probe and on every spawn of a managed agy (the shim, PTY sessions, an `agy acp` chat, sign-in, extension actions); a user's own agy keeps its updater. A self-updated activation keeps every package from retention until the next managed install restores the link.
 

@@ -1295,6 +1295,23 @@ fn settled_parked(state: &AppState, sid: &str) -> bool {
         && ledger::dormant_ids(state) == [sid.to_string()]
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_mcp_policy_parks_the_bound_mastermind_on_restore() {
+    let id = "s-managed-mastermind";
+    let (state, workspace, boot) = bound_mastermind_boot("managed-mastermind", id).await;
+    set_mastermind_enabled(&state, true).await;
+    let managed = state.claude_managed_mcp_path.as_ref().unwrap();
+    std::fs::write(managed, r#"{"mcpServers":{}}"#).unwrap();
+
+    state.restored.send_replace(false);
+    ledger::consume_boot(&state, boot).await;
+    assert!(settled_parked(&state, id));
+    assert_eq!(
+        workspace_entry(&state, &workspace).await["mastermind"]["session_id"],
+        id
+    );
+}
+
 /// Quick switches converge on the setting as it ends up, and never lose
 /// the Mastermind's entry: off then on before the parked exit is handled
 /// brings it back; on then off while it is still spawning parks it.

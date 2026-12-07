@@ -315,6 +315,31 @@ pub(crate) fn mcp_config_path(runtime: &std::path::Path, session_id: &str) -> Pa
     agents_runtime_dir(runtime).join(format!("{session_id}-mcp.json"))
 }
 
+/// Claude Code documents these system paths for exclusive MCP configuration.
+pub(crate) fn claude_managed_mcp_path() -> Option<PathBuf> {
+    let path = match std::env::consts::OS {
+        "macos" => "/Library/Application Support/ClaudeCode/managed-mcp.json",
+        "linux" => "/etc/claude-code/managed-mcp.json",
+        "windows" => r"C:\Program Files\ClaudeCode\managed-mcp.json",
+        _ => return None,
+    };
+    Some(PathBuf::from(path))
+}
+
+pub(crate) async fn claude_managed_mcp(state: &crate::AppState) -> bool {
+    let Some(path) = &state.claude_managed_mcp_path else {
+        return false;
+    };
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+}
+
+pub(crate) async fn chimaera_mcp_enabled(state: &crate::AppState, kind: AgentKind) -> bool {
+    let automatic = crate::lock(&state.settings).chimaera_mcp_automatic(kind);
+    automatic && (kind != AgentKind::Claude || !claude_managed_mcp(state).await)
+}
+
 /// Path to the quiet portable-fork context Claude reads as an appended system
 /// prompt. The bounded transcript belongs in a mode-0600 file rather than argv
 /// (which is both world-readable on shared hosts and close to process argument
@@ -479,9 +504,8 @@ pub(crate) struct Compaction {
 /// claude's own permission system (the dashboard plan §6): `Ask` pre-allows
 /// ONLY the read tools (reads never nag; every act call raises claude's
 /// native permission prompt), `Auto` pre-allows the whole chimaera server.
-/// `None` (every non-mastermind session) writes no permissions block. A
-/// running claude never re-reads this file, so a mode change re-creates the
-/// session (the PUT mastermind route) rather than editing in place.
+/// `plugin_tools` is absent when Chimaera's MCP is off. Leave permissions
+/// alone in that case, even if another server happens to be named chimaera.
 #[allow(clippy::too_many_arguments)] // one arg per optional key, like the argv builders
 pub(crate) fn write_settings(
     runtime: &std::path::Path,
@@ -491,7 +515,7 @@ pub(crate) fn write_settings(
     theme: Option<&str>,
     user_statusline: Option<&serde_json::Value>,
     mastermind: Option<crate::workspaces::MastermindMode>,
-    plugin_tools: &[String],
+    plugin_tools: Option<&[String]>,
     compaction: Compaction,
 ) -> anyhow::Result<PathBuf> {
     let url = format!("http://127.0.0.1:{port}/api/v1/agent-events/{session_id}?key={key}");
@@ -528,8 +552,31 @@ pub(crate) fn write_settings(
         settings["env"] =
             json!({ chimaera_agent::claude::AUTOCOMPACT_PCT_VAR: percent.to_string() });
     }
-    // Every session pre-allows the prompt-free tools (`notify`, the
-    // read-only document tools); a Mastermind adds its tier's gate on top.
+    if let Some(plugin_tools) = plugin_tools {
+        settings["permissions"] = claude_mcp_permissions(mastermind, plugin_tools);
+    }
+    if let Some(passthrough) = statusline_passthrough(user_statusline) {
+        let script =
+            write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
+        // claude runs statusLine commands through a shell: quote the path so
+        // whitespace in a user-set state home can't split the command.
+        settings["statusLine"] = json!({ "type": "command", "command": sh_quote(&script) });
+        // Mirror the user's padding so their statusline spacing is unchanged.
+        if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
+            settings["statusLine"]["padding"] = padding.clone();
+        }
+    }
+
+    let path = settings_path(runtime, session_id);
+    ensure_agents_dir(runtime)?;
+    write_private_file(&path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
+    Ok(path)
+}
+
+fn claude_mcp_permissions(
+    mastermind: Option<crate::workspaces::MastermindMode>,
+    plugin_tools: &[String],
+) -> serde_json::Value {
     let mut allow: Vec<String> = crate::mcp::ALWAYS_ALLOWED_TOOLS
         .iter()
         .map(|t| format!("mcp__chimaera__{t}"))
@@ -559,23 +606,49 @@ pub(crate) fn write_settings(
                 .map(|t| format!("mcp__chimaera__{t}")),
         );
     }
-    settings["permissions"] = json!({ "allow": allow });
-    if let Some(passthrough) = statusline_passthrough(user_statusline) {
-        let script =
-            write_statusline_script(runtime, session_id, key, port, passthrough.as_deref())?;
-        // claude runs statusLine commands through a shell: quote the path so
-        // whitespace in a user-set state home can't split the command.
-        settings["statusLine"] = json!({ "type": "command", "command": sh_quote(&script) });
-        // Mirror the user's padding so their statusline spacing is unchanged.
-        if let Some(padding) = user_statusline.and_then(|s| s.get("padding")) {
-            settings["statusLine"]["padding"] = padding.clone();
-        }
-    }
+    json!({ "allow": allow })
+}
 
-    let path = settings_path(runtime, session_id);
-    ensure_agents_dir(runtime)?;
-    write_private_file(&path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
-    Ok(path)
+#[allow(clippy::too_many_arguments)] // one per launch input
+pub(crate) async fn write_claude_launch_files(
+    state: &crate::AppState,
+    session_id: &str,
+    key: &str,
+    workspace_id: &str,
+    settings_dir: &std::path::Path,
+    theme: &str,
+    mastermind: Option<crate::workspaces::MastermindMode>,
+    compaction: Compaction,
+    mcp_enabled: bool,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
+    let (theme_set, statusline) =
+        crate::runtimes::claude_settings_gates(&state.claude_settings_path, settings_dir).await;
+    let plugin_tools = if mcp_enabled {
+        Some(crate::plugins::spawn_allow(state, workspace_id).await)
+    } else {
+        None
+    };
+    let theme = (!theme_set).then(|| theme.to_owned());
+    let runtime = state.runtime_dir();
+    let (session_id, key, port) = (session_id.to_owned(), key.to_owned(), state.port);
+    tokio::task::spawn_blocking(move || {
+        let settings = write_settings(
+            &runtime,
+            &session_id,
+            &key,
+            port,
+            theme.as_deref(),
+            statusline.as_ref(),
+            mastermind,
+            plugin_tools.as_deref(),
+            compaction,
+        )?;
+        let mcp = mcp_enabled
+            .then(|| write_mcp_config(&runtime, &session_id, &key, port))
+            .transpose()?;
+        Ok((settings, mcp))
+    })
+    .await?
 }
 
 /// Write an Antigravity terminal's session settings (`agy --settings <file>`,
@@ -671,11 +744,13 @@ fn agy_conversation_id(payload: &serde_json::Value) -> Option<&str> {
 /// the conversation's latest pick, which a live toggle changed only in the
 /// running process; the threshold follows `agents.autoCompactAt` as it is
 /// now, written or removed, since a respawn is the session's next start.
-/// Everything else in the file is kept as written.
+/// Everything else in the file is kept as written. A change in MCP
+/// availability requires regenerating the settings and its permissions.
 pub(crate) fn refresh_settings_compaction(
     path: &std::path::Path,
     compaction: Compaction,
-) -> anyhow::Result<()> {
+    mcp_enabled: bool,
+) -> anyhow::Result<bool> {
     // The file sits in `<runtime>/agents/`: both stay private on reuse too.
     if let Some(runtime) = path.parent().and_then(|agents| agents.parent()) {
         ensure_agents_dir(runtime)?;
@@ -686,6 +761,9 @@ pub(crate) fn refresh_settings_compaction(
     let object = settings
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", path.display()))?;
+    if object.contains_key("permissions") != mcp_enabled {
+        return Ok(false);
+    }
     let before = object.clone();
     if let Some(enabled) = compaction.enabled {
         object.insert("autoCompactEnabled".into(), json!(enabled));
@@ -707,10 +785,10 @@ pub(crate) fn refresh_settings_compaction(
             }
         }
     }
-    if *object == before {
-        return Ok(());
+    if *object != before {
+        write_private_file(path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
     }
-    write_private_file(path, &serde_json::to_vec_pretty(&settings)?, 0o600)
+    Ok(true)
 }
 
 /// Whether/how to wrap the user's statusline: `Some(passthrough_command)` =
@@ -1653,7 +1731,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            Some(&[]),
             Compaction {
                 enabled: Some(false),
                 at: Some(70),
@@ -1678,6 +1756,7 @@ mod tests {
                 enabled: Some(true),
                 at: Some(85),
             },
+            true,
         )
         .unwrap();
         let after = read();
@@ -1687,7 +1766,7 @@ mod tests {
         assert_eq!(after["permissions"], before["permissions"]);
         // No pick keeps the session's own switch; Agent default drops the
         // threshold, and the `env` it leaves empty.
-        refresh_settings_compaction(&path, Compaction::default()).unwrap();
+        refresh_settings_compaction(&path, Compaction::default(), true).unwrap();
         let cleared = read();
         assert_eq!(cleared["autoCompactEnabled"], json!(true));
         assert!(cleared.get("env").is_none());
@@ -1708,7 +1787,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -1847,7 +1926,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -1869,6 +1948,7 @@ mod tests {
                 enabled: Some(false),
                 at: None,
             },
+            true,
         )
         .unwrap();
         assert_eq!(mode(&agents), 0o700);
@@ -1916,7 +1996,7 @@ mod tests {
             Some("light"),
             None,
             None,
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -1950,7 +2030,7 @@ mod tests {
             None,
             None,
             Some(MastermindMode::Ask),
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -2002,7 +2082,7 @@ mod tests {
             None,
             None,
             Some(MastermindMode::Ask),
-            &extras,
+            Some(&extras),
             Compaction::default(),
         )
         .unwrap();
@@ -2028,7 +2108,7 @@ mod tests {
             None,
             None,
             Some(MastermindMode::Auto),
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -2184,7 +2264,7 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -2251,7 +2331,7 @@ mod tests {
             None,
             Some(&user),
             None,
-            &[],
+            Some(&[]),
             Compaction::default(),
         )
         .unwrap();
@@ -2292,7 +2372,7 @@ mod tests {
                 None,
                 Some(&user),
                 None,
-                &[],
+                Some(&[]),
                 Compaction::default(),
             )
             .unwrap();

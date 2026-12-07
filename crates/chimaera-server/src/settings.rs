@@ -194,6 +194,13 @@ impl SettingsStore {
         }
     }
 
+    pub(crate) fn chimaera_mcp_automatic(&self, kind: crate::agents::AgentKind) -> bool {
+        self.map
+            .get(&format!("agents.{}.mcp", kind.as_str()))
+            .and_then(|v| v.as_str())
+            != Some("off")
+    }
+
     /// Daemon-consumed key: what a new Claude session's generated
     /// `--settings` file says about auto-compact (PROTOCOL.md Pass 50).
     /// Agent default (absent, or anything but "on"/"off" — a stray boolean

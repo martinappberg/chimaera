@@ -47,6 +47,17 @@ pub const COLLAB_WAIT_TITLE: &str = "waiting for subagents";
 /// The name the daemon registers its MCP server under for codex
 /// (`mcp_servers.chimaera`, chimaera-server's Codex MCP injection).
 const CHIMAERA_MCP_SERVER: &str = "chimaera";
+const CHIMAERA_MCP_STARTUP_STATUS: &str = "mcpServer/startupStatus/updated";
+const CHIMAERA_MCP_CONNECTION_FAILED: &str = "Codex couldn’t connect to Chimaera MCP tools.";
+
+fn chimaera_mcp_startup_status(frame: &Value) -> Option<&str> {
+    if frame["method"] == CHIMAERA_MCP_STARTUP_STATUS
+        && frame["params"]["name"] == CHIMAERA_MCP_SERVER
+    {
+        return frame["params"]["status"].as_str();
+    }
+    None
+}
 
 /// Ticks (~3 s) an accepted `turn/start` waits for its `turn/started` before
 /// the driver adopts the turn the answer named (`start_ack`). A fresh turn's
@@ -320,6 +331,19 @@ impl Driver for CodexDriver {
             spec.mcp_auto_approve.clone(),
             hs.next_id,
         );
+        if mapper.mcp_auto_approve.is_some() && (hs.mcp_disabled || hs.mcp_connection_failed) {
+            mapper.mcp_unavailable = true;
+            initial.push(DriverStep {
+                events: vec![AgentEvent::Notice {
+                    text: if hs.mcp_disabled {
+                        "Codex disabled Chimaera MCP tools for this session.".into()
+                    } else {
+                        CHIMAERA_MCP_CONNECTION_FAILED.into()
+                    },
+                }],
+                ..Default::default()
+            });
+        }
         mapper.developer_note = spec.developer_note.clone().filter(|n| !n.trim().is_empty());
         if spec.initial_model.is_some() {
             mapper.effort_requires_catalog = true;
@@ -390,6 +414,8 @@ struct CodexHandshake {
     /// Server requests that arrived during the handshake, in order, replayed
     /// through the mapper so each is answered (see `HandshakeSideband`).
     server_requests: Vec<Value>,
+    mcp_disabled: bool,
+    mcp_connection_failed: bool,
     /// The user's config names a `model_reasoning_summary`, so turns must
     /// not override it (see `CodexMapper::reasoning_summary`).
     summary_configured: bool,
@@ -735,6 +761,10 @@ async fn codex_handshake(
         rollback_error,
         remote_control_status: side.remote_control_status,
         server_requests: side.server_requests,
+        mcp_disabled: config.as_ref().is_some_and(|result| {
+            result["config"]["mcp_servers"][CHIMAERA_MCP_SERVER]["enabled"] == false
+        }),
+        mcp_connection_failed: side.mcp_connection_failed,
         summary_configured,
         compact_threshold: compact_threshold(spec.auto_compact_at, config.as_ref()),
     })
@@ -893,6 +923,7 @@ const NOTICED_DEPRECATIONS_CAP: usize = 32;
 struct HandshakeSideband {
     remote_control_status: Option<Value>,
     server_requests: Vec<Value>,
+    mcp_connection_failed: bool,
 }
 
 /// Server requests held across the handshake. None is expected there; the
@@ -905,6 +936,8 @@ impl HandshakeSideband {
         let method = frame["method"].as_str().unwrap_or_default();
         if method == "remoteControl/status/changed" {
             self.remote_control_status = Some(frame.clone());
+        } else if let Some(status) = chimaera_mcp_startup_status(frame) {
+            self.mcp_connection_failed = status == "failed";
         } else if frame.get("id").is_some() && !method.is_empty() {
             if self.server_requests.len() < HANDSHAKE_REQUESTS_CAP {
                 self.server_requests.push(frame.clone());
@@ -1888,6 +1921,7 @@ struct CodexMapper {
     /// matching tool-call elicitations are answered accept without a
     /// PermissionRequest.
     mcp_auto_approve: Option<crate::driver::McpAutoApprove>,
+    mcp_unavailable: bool,
     /// The thread's goal as the wire last stated it (`thread/goal/*`).
     goal: Option<GoalState>,
     /// The goal as last journaled, and when (ms since the epoch): `goal`
@@ -2006,6 +2040,7 @@ impl CodexMapper {
             last_usage: Usage::default(),
             last_checkpoint: None,
             mcp_auto_approve,
+            mcp_unavailable: false,
             goal: None,
             goal_emitted: None,
             goal_emitted_ms: 0,
@@ -2355,6 +2390,18 @@ impl CodexMapper {
                 None if method == "thread/settings/updated" => return step,
                 _ => {}
             }
+        }
+
+        if let Some(status) = chimaera_mcp_startup_status(frame) {
+            if self.mcp_auto_approve.is_some() && status == "failed" && !self.mcp_unavailable {
+                self.mcp_unavailable = true;
+                step.events.push(AgentEvent::Notice {
+                    text: CHIMAERA_MCP_CONNECTION_FAILED.into(),
+                });
+            } else if status == "ready" {
+                self.mcp_unavailable = false;
+            }
+            return step;
         }
 
         let current_turn = self.opening_turn_owned
@@ -11408,6 +11455,36 @@ mod tests {
             side.note(&json!({ "id": 100 + i, "method": "item/tool/call", "params": {} }));
         }
         assert_eq!(side.server_requests.len(), HANDSHAKE_REQUESTS_CAP);
+    }
+
+    #[test]
+    fn chimaera_mcp_failure_is_retained_and_noticed_once() {
+        let status = |name, status| {
+            json!({
+                "method": "mcpServer/startupStatus/updated",
+                "params": { "name": name, "status": status }
+            })
+        };
+        let failure = status("chimaera", "failed");
+        let mut side = HandshakeSideband::default();
+        side.note(&failure);
+        side.note(&status("other-server", "ready"));
+        assert!(side.mcp_connection_failed);
+
+        let mut mapper = mapper();
+        assert!(mapper.on_frame(&failure).events.is_empty());
+        mapper.mcp_auto_approve = Some(crate::driver::McpAutoApprove {
+            server: "chimaera".into(),
+            tools: Some(Vec::new()),
+        });
+        assert!(matches!(
+            mapper.on_frame(&failure).events.as_slice(),
+            [AgentEvent::Notice { text }] if text == CHIMAERA_MCP_CONNECTION_FAILED
+        ));
+        mapper.on_frame(&status("other-server", "ready"));
+        assert!(mapper.on_frame(&failure).events.is_empty());
+        mapper.on_frame(&status("chimaera", "ready"));
+        assert_eq!(mapper.on_frame(&failure).events.len(), 1);
     }
 
     #[test]

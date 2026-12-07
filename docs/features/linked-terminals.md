@@ -68,6 +68,13 @@ leash-drawing in `web-ui/src/App.svelte`; the drag band that arms a link is in
   `-c mcp_servers.chimaera.*` overrides (key in the env, never argv — every codex chat; a codex
   TUI while agent communication is on or a workbench plugin with tools is active in its
   workspace). ACP chats receive the same server through their session MCP configuration.
+  **Settings → Agents → Chimaera MCP tools** controls this connection per provider and host.
+  **Off** skips Chimaera’s tools and their generated permission rules for new and resumed chats
+  and for the Claude and Codex terminals that use this connection. The provider’s normal
+  MCP configuration still applies. Claude Code’s **Automatic** setting also skips the
+  connection when the daemon finds the system `managed-mcp.json`.
+  During daemon restore, a bound Claude or Codex Mastermind whose launch settings exclude
+  these tools stays parked and keeps its workspace binding.
   The endpoint is `POST /api/v1/mcp/{agent_id}?key={secret}` (JSON-RPC over MCP streamable-HTTP, stateless). Tools:
   `list_terminals` (the agent's granted terminals), `run_in_terminal` (type a command, await the
   outcome — the same [exec engine](terminals.md#the-exec-engine-and-command-journal)), `read_terminal`
