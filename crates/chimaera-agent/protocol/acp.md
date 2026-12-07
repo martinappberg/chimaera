@@ -94,6 +94,8 @@ Recorded at grok 1.0.46 (probed 2026-10-04/05, with model turns on the second da
   - The adapter ignores the metadata; the card is unchanged.
 - `agy acp`'s options are only `allow` (allow_once) / `deny` (reject_once); still so on 1.5.25 (Pass 75). Its permission `toolCall` repeats the row's frame and is the only place an edit's diff appears (`content [{type: "diff", path, oldText, newText}]`; the preceding `tool_call` has none). For Antigravity (both servers), a request whose `toolCall.content` the open row has not drawn yet first emits that content as a `ToolCallUpdate` of the row at the status the row already shows (never lowered), then the `PermissionRequest` (whose `tool_call_id` names the row; an Antigravity request takes the row's title) (Pass 62).
 
+- Command sandboxes on native Windows (Pass 79). Antigravity runs commands in an AppContainer inside Windows process isolation, which needs Windows 11 24H2 or 25H2 with the August 2026 update (builds 26100.9278 / 26200.9278); where it is missing agy hides `auto` and asks before each command (Pass 75). agy has no readiness read; Chimaera infers it from the Windows build and edition. Cursor's sandbox covers macOS, Linux and WSL2 only; on native Windows it asks (`allow-once` / `allow-always` / `reject-once`) and runs what is allowed unconfined. Its package ships `cursorsandbox.exe`, not probed.
+
 ## Questions (Antigravity)
 
 Recorded in Pass 62 (agy 1.5.12 and agy-acp 1.4.5). Both become `QuestionRequest` / `Answer` / `QuestionResolved`, as Claude's and Codex's do; the question's row draws nothing (the card is its row). An open question is answered cancelled on interrupt and at turn end, and resolved with no answer when the process exits.

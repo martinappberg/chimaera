@@ -51,6 +51,7 @@ mod answers;
 pub(crate) mod connections;
 mod extensions;
 pub(crate) mod probe_env;
+pub(crate) mod sandbox;
 pub(crate) mod usage;
 
 pub(crate) use answers::ProbeQuery;
@@ -131,6 +132,8 @@ pub(crate) struct ProbeState {
     gate: Gate,
     /// `claude plugin details` totals per installed copy ([`details_key`]).
     details: Mutex<HashMap<String, (Instant, Totals)>>,
+    /// Codex's Windows sandbox reading and setup (`sandbox`).
+    pub(crate) sandbox: sandbox::SandboxState,
 }
 
 /// Daemon-wide: the agent CLI probes in flight ([`gate`]). Held by the

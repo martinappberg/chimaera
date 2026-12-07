@@ -287,7 +287,10 @@ providers' native boundaries are verified. See [integration design](../agent-gui
 ## Header controls
 
 - **Model / effort / mode / thinking / ultracode pickers.** Model, permission mode, and
-  effort are direct header selectors (also `/model`, `/effort`, `/mode`). Thinking and
+  effort are direct header selectors (also `/model`, `/effort`, `/mode`). On a Windows daemon the
+  mode menu tags each mode whose commands run without a sandbox ("no sandbox") and adds a line
+  under the modes, with Codex's Set up where its sandbox isn't set up; a Codex chat also shows a
+  one-line notice above the composer then ([agents](agents.md#command-sandboxes-on-windows)). Thinking and
   ultracode live in **Chat options** (the ellipsis), with **Sign in to {agent}…**. The header is one 30px row at wide
   widths, or two fixed rows below 480px: session/status above, selectors below. Long labels
   truncate with their full value in the tooltip and accessible name. Usage-limit warnings

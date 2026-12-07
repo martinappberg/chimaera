@@ -3111,3 +3111,57 @@ async fn a_test_state_has_a_runtime_dir_of_its_own() {
     }
     assert!(agents::settings_path(&runtime, "s-own").starts_with(&data));
 }
+
+/// Settings → Agents and the chat's mode picker read each agent's command
+/// sandbox here. Off Windows nothing is reported (the agents' sandboxes are
+/// built in); on Windows every chat agent has a row, and only Codex has a
+/// setup the app can run.
+#[tokio::test]
+async fn agent_sandbox_report_is_windows_only_and_authed() {
+    let state = test_state();
+    let res = app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agents/sandbox")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, report) = request(&state, Method::GET, "/api/v1/agents/sandbox", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["os"], std::env::consts::OS);
+    let rows = report["agents"].as_array().unwrap();
+    if cfg!(windows) {
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["claude", "codex", "agy", "cursor"]);
+        assert_eq!(rows[0]["state"], "not_offered");
+        assert_eq!(rows[3]["state"], "not_offered");
+        // The registry always names this Windows.
+        assert!(report["os_name"].is_string());
+        assert!(["on", "unavailable"].contains(&rows[2]["state"].as_str().unwrap()));
+    } else {
+        assert!(rows.is_empty());
+    }
+
+    let (status, _) = request(
+        &state,
+        Method::POST,
+        "/api/v1/agents/claude/sandbox/setup",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    if !cfg!(windows) {
+        let (status, _) = request(
+            &state,
+            Method::POST,
+            "/api/v1/agents/codex/sandbox/setup",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
