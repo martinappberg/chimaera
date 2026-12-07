@@ -272,7 +272,10 @@ repos,branches,log,show,compare}`, `GET/POST/DELETE /api/v1/git/worktrees`,
   - **macOS:** `xcode-select --install`. `/usr/bin/git` is Apple's stub until the Command Line
     Tools are installed, and running it can open Apple's install dialog, so when the resolved git
     is that stub the resolver asks `xcode-select -p` first and, with no developer folder holding a
-    git, never runs it (`clt_missing`: the panel says the stub is only a stand-in).
+    git, never runs it (`clt_missing`: the panel says the stub is only a stand-in). An
+    `xcode-select -p` that gives no answer within 2 s is not taken for missing tools: the usual
+    folders (`/Library/Developer/CommandLineTools`, Xcode's) are looked in, and with no git there
+    either the stub is still left unrun but the advice does not claim the tools are missing.
   - **Linux:** the distribution's package manager, from `/etc/os-release` `ID` then `ID_LIKE`
     (apt, dnf, pacman, zypper, apk, nix-env), else "your distribution's package manager". A host
     with environment modules (`MODULESHOME` or `LMOD_CMD` set) leads with `module load git`.

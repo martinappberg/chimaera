@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use chimaera_core::script_launcher::Redirect;
 
 use crate::agents::AgentKind;
-use crate::runtimes::{managed_agent_env, push_managed_tui_args};
+use crate::runtimes::{cursor_no_auto_update_known, managed_agent_env, managed_tui_args};
 
 /// The shim program, the same bytes under every agent's name.
 #[cfg(windows)]
@@ -64,8 +64,10 @@ pub(crate) fn config(
                 lines.push(("managed-env-default", pair));
             }
         }
-        let mut args = Vec::new();
-        push_managed_tui_args(&mut args, kind, true);
+        let no_auto_update = (kind == AgentKind::Cursor)
+            .then(|| cursor_no_auto_update_known(managed))
+            .flatten();
+        let args = managed_tui_args(kind, true, no_auto_update);
         lines.extend(args.into_iter().map(|a| ("managed-arg", a)));
         if let Some((name, value)) = managed_agent_env(kind, true) {
             lines.push(("managed-env", format!("{name}={value}")));
@@ -285,20 +287,28 @@ mod tests {
             args: vec![OsString::from(r"C:\m\cursor\v1\index.js")],
             env: vec![("CURSOR_INVOKED_AS".into(), "cursor-agent.cmd".into())],
         };
-        let text = config(AgentKind::Cursor, dir, Some(managed), Some(&redirect), None).unwrap();
         let (pin, value) = crate::runtimes::CURSOR_NO_SELF_UPDATE;
-        assert_eq!(
-            lines(&text),
-            [
-                "name=cursor-agent",
-                r"managed=C:\m\cursor\v1\cursor-agent.cmd",
-                r"managed-run=C:\m\cursor\v1\node.exe",
-                r"managed-arg=C:\m\cursor\v1\index.js",
-                "managed-env-default=CURSOR_INVOKED_AS=cursor-agent.cmd",
-                &format!("managed-arg={}", crate::runtimes::CURSOR_NO_AUTO_UPDATE),
-                &format!("managed-env={pin}={value}"),
-            ]
+        let head = [
+            "name=cursor-agent",
+            r"managed=C:\m\cursor\v1\cursor-agent.cmd",
+            r"managed-run=C:\m\cursor\v1\node.exe",
+            r"managed-arg=C:\m\cursor\v1\index.js",
+            "managed-env-default=CURSOR_INVOKED_AS=cursor-agent.cmd",
+        ];
+        let pinned = format!("managed-env={pin}={value}");
+        // Not yet known to take `--disable-auto-update`: started without it.
+        let text = config(AgentKind::Cursor, dir, Some(managed), Some(&redirect), None).unwrap();
+        let mut want: Vec<String> = head.iter().map(|l| l.to_string()).collect();
+        want.push(pinned.clone());
+        assert_eq!(lines(&text), want);
+        // Known to: the option goes ahead of the update-check pin.
+        crate::runtimes::remember_cursor_no_auto_update(managed, true);
+        let text = config(AgentKind::Cursor, dir, Some(managed), Some(&redirect), None).unwrap();
+        want.insert(
+            head.len(),
+            format!("managed-arg={}", crate::runtimes::CURSOR_NO_AUTO_UPDATE),
         );
+        assert_eq!(lines(&text), want);
     }
 
     /// An explicit path alone makes a shim; agy carries the IDE guard and

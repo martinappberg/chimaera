@@ -478,8 +478,10 @@ static HOST_KEY_STRICT: std::sync::LazyLock<
 /// [`mac_option`]) — once per alias per process. `ssh -G`
 /// only resolves the config locally (no connection, no prompt). A failure is
 /// not cached: the next connect asks again, and until then the TOFU default
-/// applies. Every public entry point that dials calls this first.
+/// applies. Every public entry point that dials calls this first; it also
+/// reads the saved transports (`hosts.json`) off the async workers, once.
 pub async fn learn_ssh_config(host: &str) {
+    transport::warm_saved_kinds().await;
     if HOST_KEY_STRICT
         .lock()
         .unwrap_or_else(|p| p.into_inner())

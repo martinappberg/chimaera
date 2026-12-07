@@ -527,11 +527,17 @@ pub fn install(app: &AppHandle) -> Result<()> {
                 return;
             }
         };
+        let reading = Readers::default();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = reading.admit() else {
+                        continue;
+                    };
                     let app = app.clone();
-                    tauri::async_runtime::spawn(async move { serve_one(app, stream).await });
+                    tauri::async_runtime::spawn(async move {
+                        serve_one(app, stream, permit).await;
+                    });
                 }
                 Err(e) => {
                     tracing::warn!("askpass listener stopped: {e}");
@@ -613,13 +619,17 @@ pub fn install(app: &AppHandle) -> Result<()> {
                 return;
             }
         };
+        let reading = Readers::default();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = reading.admit() else {
+                        continue;
+                    };
                     let app = app.clone();
                     let token = token.clone();
                     tauri::async_runtime::spawn(async move {
-                        serve_one_tcp(app, stream, token).await;
+                        serve_one_tcp(app, stream, token, permit).await;
                     });
                 }
                 Err(e) => {
@@ -651,23 +661,69 @@ fn forget_inherited_relay(exe: &std::path::Path) {
 /// Unlike the unix socket, any local process can connect to this port, so
 /// the token guards secrecy and the request bounds guard availability.
 #[cfg(windows)]
-async fn serve_one_tcp(app: AppHandle, mut stream: tokio::net::TcpStream, token: String) {
-    let Some(input) = read_request(&mut stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await
-    else {
+async fn serve_one_tcp(
+    app: AppHandle,
+    mut stream: tokio::net::TcpStream,
+    token: String,
+    reading: tokio::sync::OwnedSemaphorePermit,
+) {
+    let request = authenticated_request(&mut stream, &token).await;
+    // Proven or refused: it no longer counts against the cap.
+    drop(reading);
+    let Some(request) = request else {
         return;
     };
-    let Some((client_token, request)) = input.split_once('\n') else {
-        tracing::warn!("askpass: malformed relay request");
-        return;
-    };
-    if client_token.trim() != token {
-        tracing::warn!("askpass: relay request with a bad token refused");
-        return;
-    }
-    let (alias, prompt) = split_prompt_request(request.to_string());
+    let (alias, prompt) = split_prompt_request(request);
     let answer = resolve_prompt(&app, alias, prompt).await;
     let _ = stream.write_all(&encode_reply(answer.as_deref())).await;
     let _ = stream.shutdown().await;
+}
+
+/// The request a Windows relay connection sent, once its first line proved
+/// it holds the token: compared in constant time, so how long a wrong guess
+/// takes says nothing of how much of it was right.
+#[cfg(windows)]
+async fn authenticated_request<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    token: &str,
+) -> Option<String> {
+    let input = read_request(stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await?;
+    let Some((client_token, request)) = input.split_once('\n') else {
+        tracing::warn!("askpass: malformed relay request");
+        return None;
+    };
+    if !chimaera_remote::terminal_bridge::same(client_token.trim().as_bytes(), token.as_bytes()) {
+        tracing::warn!("askpass: relay request with a bad token refused");
+        return None;
+    }
+    Some(request.to_string())
+}
+
+/// The connections still sending their request, at most
+/// [`chimaera_remote::terminal_bridge::MAX_PENDING`] at once, as the terminal
+/// bridge holds its unproven ones. Any local process can connect to the
+/// Windows relay (any of the user's own to the unix socket), and each may
+/// take [`PROMPT_READ_TIMEOUT`] to send nothing: past the cap a new
+/// connection is closed at once instead of piling up tasks. A request that
+/// was read leaves the count while its prompt waits for the user.
+struct Readers(std::sync::Arc<tokio::sync::Semaphore>);
+
+impl Default for Readers {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(
+            chimaera_remote::terminal_bridge::MAX_PENDING,
+        )))
+    }
+}
+
+impl Readers {
+    fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.0.clone().try_acquire_owned().ok();
+        if permit.is_none() {
+            tracing::warn!("askpass: too many connections sending at once; closing one");
+        }
+        permit
+    }
 }
 
 /// A generous ceiling for any real ssh prompt request, and how long a client
@@ -708,9 +764,14 @@ async fn read_request<R: tokio::io::AsyncRead + Unpin>(
 /// Serve one askpass request: read the prompt (the helper half-closes its
 /// write side to mark the end), ask the UI, write the answer back.
 #[cfg(unix)]
-async fn serve_one(app: AppHandle, mut stream: UnixStream) {
-    let Some(request) = read_request(&mut stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await
-    else {
+async fn serve_one(
+    app: AppHandle,
+    mut stream: UnixStream,
+    reading: tokio::sync::OwnedSemaphorePermit,
+) {
+    let request = read_request(&mut stream, MAX_PROMPT_REQUEST, PROMPT_READ_TIMEOUT).await;
+    drop(reading);
+    let Some(request) = request else {
         return;
     };
     let (alias, prompt) = split_prompt_request(request);
@@ -1335,6 +1396,48 @@ mod tests {
             read_request(&mut server, 200, Duration::from_millis(50)).await,
             None
         );
+    }
+
+    /// Connections still sending are capped; one that has been read (or
+    /// refused) frees its place.
+    #[test]
+    fn connections_still_sending_are_capped() {
+        let reading = Readers::default();
+        let held: Vec<_> = (0..chimaera_remote::terminal_bridge::MAX_PENDING)
+            .map(|_| reading.admit().expect("under the cap"))
+            .collect();
+        assert!(reading.admit().is_none(), "past the cap");
+        drop(held);
+        assert!(reading.admit().is_some());
+    }
+
+    /// The Windows relay hands on a request only after its token line.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_relay_request_needs_the_whole_token() {
+        use tokio::io::AsyncWriteExt;
+        let token = "a".repeat(64);
+        let send = |text: String| async move {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            client.write_all(text.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            authenticated_request(&mut server, &"a".repeat(64)).await
+        };
+        assert_eq!(
+            send(format!("{token}\nscoped prompt")).await.as_deref(),
+            Some("scoped prompt")
+        );
+        // A trailing CR or space is the helper's line ending, not the token.
+        assert!(send(format!("{token} \r\nx")).await.is_some());
+        for wrong in [
+            format!("{}b\nx", "a".repeat(63)),
+            format!("{}\nx", "a".repeat(63)),
+            format!("{token}a\nx"),
+            "\nx".to_string(),
+            token.clone(),
+        ] {
+            assert_eq!(send(wrong.clone()).await, None, "{wrong:?}");
+        }
     }
 
     /// The daemon gets back the user's own askpass, never the app's shim.

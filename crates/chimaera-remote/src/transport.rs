@@ -100,11 +100,41 @@ impl TransportKind {
     }
 }
 
-/// Per alias: the transport its `hosts.json` entry asks for (`None` = no
-/// preference). Read once per alias per process; [`set_host_transport`]
-/// replaces it when the setting changes.
+/// Per alias: the transport [`set_host_transport`] was told of since this
+/// process started (`None` = no preference), ahead of the saved ones.
 static HOST_KINDS: LazyLock<Mutex<HashMap<String, Option<TransportKind>>>> =
     LazyLock::new(Default::default);
+
+/// Per alias: the transport its `hosts.json` entry asks for. The whole file
+/// is read once per process, never under [`HOST_KINDS`]'s lock.
+#[cfg(not(test))]
+static SAVED_KINDS: std::sync::OnceLock<HashMap<String, TransportKind>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(test))]
+fn saved_kinds() -> &'static HashMap<String, TransportKind> {
+    SAVED_KINDS.get_or_init(|| {
+        crate::hosts::HostsStore::load_default()
+            .list()
+            .into_iter()
+            .filter_map(|entry| Some((entry.alias, entry.transport?)))
+            .collect()
+    })
+}
+
+/// Read the saved transports on a blocking thread, so the synchronous
+/// [`transport_kind`] finds them in memory instead of reading the disk on an
+/// async worker. [`learn_ssh_config`](crate::learn_ssh_config), which every
+/// entry that dials awaits first, calls it.
+pub(crate) async fn warm_saved_kinds() {
+    #[cfg(not(test))]
+    if SAVED_KINDS.get().is_none() {
+        let _ = tokio::task::spawn_blocking(|| {
+            saved_kinds();
+        })
+        .await;
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -136,13 +166,8 @@ pub fn transport_kind(host: &str) -> TransportKind {
     {
         let env = std::env::var(TRANSPORT_ENV).ok();
         choose(env.as_deref(), || {
-            *lock(&HOST_KINDS)
-                .entry(host.to_string())
-                .or_insert_with(|| {
-                    crate::hosts::HostsStore::load_default()
-                        .get(host)
-                        .and_then(|entry| entry.transport)
-                })
+            let told = lock(&HOST_KINDS).get(host).copied();
+            told.unwrap_or_else(|| saved_kinds().get(host).copied())
         })
     }
 }
@@ -420,6 +445,11 @@ pub(crate) async fn upload(
 pub enum RemoteChild {
     Ssh(Child),
     Relay(RelayChild),
+    /// The relay, on a live connection, would not start the command: a
+    /// command that ended at once with [`REFUSED_STATUS`] and the reason on
+    /// its stderr, as [`exec`] reports one. Never 255, which is the
+    /// connection.
+    Refused(Option<Vec<u8>>),
 }
 
 /// A relay stream standing in for a child process.
@@ -438,7 +468,7 @@ impl RemoteChild {
     pub fn id(&self) -> Option<u32> {
         match self {
             RemoteChild::Ssh(child) => child.id(),
-            RemoteChild::Relay(_) => None,
+            RemoteChild::Relay(_) | RemoteChild::Refused(_) => None,
         }
     }
 
@@ -448,6 +478,7 @@ impl RemoteChild {
             RemoteChild::Relay(relay) => {
                 relay.child.stdout.take().map(|p| Box::new(p) as RemotePipe)
             }
+            RemoteChild::Refused(_) => None,
         }
     }
 
@@ -457,6 +488,9 @@ impl RemoteChild {
             RemoteChild::Relay(relay) => {
                 relay.child.stderr.take().map(|p| Box::new(p) as RemotePipe)
             }
+            RemoteChild::Refused(why) => why
+                .take()
+                .map(|why| Box::new(std::io::Cursor::new(why)) as RemotePipe),
         }
     }
 
@@ -469,6 +503,7 @@ impl RemoteChild {
                 Ok(close) => Ok(close_status(&close)),
                 Err(why) => Err(std::io::Error::other(why)),
             },
+            RemoteChild::Refused(_) => Ok(exit_status(REFUSED_STATUS)),
         }
     }
 
@@ -480,6 +515,7 @@ impl RemoteChild {
                 relay.child.kill();
                 Ok(())
             }
+            RemoteChild::Refused(_) => Ok(()),
         }
     }
 }
@@ -488,6 +524,9 @@ impl RemoteChild {
 /// asking the user to sign in) when there is none. A failed dial reads as
 /// what ssh would have said.
 async fn relay_for(host: &str) -> anyhow::Result<Arc<Conn>> {
+    // A login-node terminal or an attached job may be the first thing this
+    // process dials: the host's own ssh settings apply to it too.
+    crate::learn_ssh_config(host).await;
     match relay_conn(host, &route_of(host), false).await {
         Ok(conn) => Ok(conn),
         Err(DialError::Ssh(stderr)) => bail!(
@@ -505,11 +544,14 @@ async fn relay_for(host: &str) -> anyhow::Result<Arc<Conn>> {
 pub(crate) async fn spawn(host: &str, command: &str, tty: bool) -> anyhow::Result<RemoteChild> {
     if transport_kind(host) == TransportKind::Relay {
         let conn = relay_for(host).await?;
-        let child = conn
-            .client
-            .spawn(command)
-            .await
-            .map_err(|e| anyhow!("{}", conn.lost(&e.to_string())))?;
+        let child = match conn.client.spawn(command).await {
+            Ok(child) => child,
+            Err(StreamError::Refused(why)) => {
+                let why = format!("the relay on {host} refused the command: {why}\n");
+                return Ok(RemoteChild::Refused(Some(why.into_bytes())));
+            }
+            Err(e) => bail!("{}", conn.lost(&e.to_string())),
+        };
         return Ok(RemoteChild::Relay(RelayChild { child, _conn: conn }));
     }
     let mut cmd = crate::ssh_base(host);
@@ -1039,12 +1081,27 @@ fn installed_at(home: RemoteHome, beside: bool) -> String {
     }
 }
 
-/// Whether the live connection to `host` installed exactly `local` at
-/// `remote` when it came up: copying it there again would change nothing.
+/// Whether a live connection to `host` installed exactly `local` at `remote`
+/// when it came up: copying it there again would change nothing. Any route
+/// of the alias counts, not only the current one: `locate` moves the route
+/// to the node a manifest names after the first dial put the binary in the
+/// home those nodes share.
 pub(crate) fn bootstrap_installed(host: &str, local: &Path, remote: &str) -> bool {
-    existing(host, &route_of(host))
-        .and_then(|conn| conn.sent.as_ref().map(|sent| sent.is(local, remote)))
-        .unwrap_or(false)
+    let slots: Vec<_> = lock(&CONNS)
+        .iter()
+        .filter(|((alias, _), _)| alias == host)
+        .map(|(_, slot)| Arc::clone(slot))
+        .collect();
+    slots.iter().any(|slot| {
+        let Ok(slot) = slot.try_lock() else {
+            return false;
+        };
+        slot.conn
+            .as_ref()
+            .filter(|conn| conn.client.closed_reason().is_none())
+            .and_then(|conn| conn.sent.as_ref())
+            .is_some_and(|sent| sent.is(local, remote))
+    })
 }
 
 impl Conn {
@@ -2400,6 +2457,30 @@ mod tests {
             .unwrap();
     }
 
+    /// A cluster connect dials the alias, its bootstrap installs the build,
+    /// then `locate` moves the route to the node the manifest names: the
+    /// home is the one those nodes share, so the build is not copied again.
+    #[tokio::test]
+    async fn a_build_the_first_dial_installed_counts_after_the_route_moves() {
+        relay_on();
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-transport-moved-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("chimaera");
+        std::fs::write(&local, b"this build").unwrap();
+        let bin = RemoteHome::current().bin_path();
+        let host = "sent-then-moved-host";
+        TEST_DIAL.with(|d| d.borrow_mut().sent = Some((local.clone(), false)));
+        assert!(relay_conn(host, &Route::Alias, false).await.is_ok());
+        crate::set_route(host, Route::Node("login2".into()));
+        assert!(bootstrap_installed(host, &local, &bin));
+        // Another alias's connection says nothing about this one.
+        assert!(!bootstrap_installed("never-dialed-host", &local, &bin));
+        crate::set_route(host, Route::Alias);
+    }
+
     #[tokio::test]
     async fn a_build_sent_beside_an_older_binary_is_not_the_connects_binary_in_place() {
         relay_on();
@@ -2523,6 +2604,20 @@ mod tests {
             .await
             .unwrap();
         assert!(again.status.success());
+
+        // A long-lived command the relay refuses ends the same way.
+        let mut child = spawn(host, "exit\0", true).await.unwrap();
+        assert!(child.take_stdout().is_none());
+        let mut stderr = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut child.take_stderr().unwrap(), &mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            stderr.starts_with("the relay on refusing-host refused the command:"),
+            "{stderr}"
+        );
+        assert_eq!(child.wait().await.unwrap().code(), Some(REFUSED_STATUS));
+        assert!(existing(host, &Route::Alias).is_some());
     }
 
     #[tokio::test]
