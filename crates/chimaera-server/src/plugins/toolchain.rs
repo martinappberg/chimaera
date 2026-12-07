@@ -2298,15 +2298,31 @@ mod tests {
     }
 
     /// A tar whose entries are written raw (the builder refuses `..` and
-    /// absolute names, which is the point here).
+    /// absolute names, which is the point here). A link name longer than the
+    /// header's 100 bytes (an absolute path under macOS's long `$TMPDIR`)
+    /// rides a GNU long-link entry ahead of its own, as GNU tar writes it.
     fn tar_of(entries: &[(&str, tar::EntryType, &[u8], &str)]) -> Vec<u8> {
         let mut out = tar::Builder::new(Vec::new());
         for (name, kind, body, link) in entries {
             let mut h = tar::Header::new_old();
+            let short_link = link.len() <= h.as_old().linkname.len();
+            if !short_link {
+                let mut long = tar::Header::new_gnu();
+                let marker = b"././@LongLink";
+                long.as_gnu_mut().unwrap().name[..marker.len()].copy_from_slice(marker);
+                long.set_entry_type(tar::EntryType::GNULongLink);
+                let mut text = link.as_bytes().to_vec();
+                text.push(0);
+                long.set_size(text.len() as u64);
+                long.set_cksum();
+                out.append(&long, &text[..]).unwrap();
+            }
             {
                 let raw = h.as_old_mut();
                 raw.name[..name.len()].copy_from_slice(name.as_bytes());
-                raw.linkname[..link.len()].copy_from_slice(link.as_bytes());
+                if short_link {
+                    raw.linkname[..link.len()].copy_from_slice(link.as_bytes());
+                }
             }
             h.set_entry_type(*kind);
             h.set_mode(0o755);
@@ -2736,14 +2752,18 @@ mod tests {
     #[test]
     fn a_package_takes_a_hard_link_to_its_own_file_as_a_copy() {
         // What a tree with `zsh` and `zsh-5.9` as one inode looks like.
+        let far = format!("{}bin/zsh", "./".repeat(50));
+        assert!(far.len() > 100);
         let linked = tar_of(&[
             ("./", tar::EntryType::Directory, b"", ""),
             ("bin/zsh", tar::EntryType::Regular, b"shell", ""),
             ("bin/zsh-5.9", tar::EntryType::Link, b"", "bin/zsh"),
             ("other/again", tar::EntryType::Link, b"", "./bin/zsh-5.9"),
+            // A link name past the header's 100 bytes (a GNU long link).
+            ("other/far", tar::EntryType::Link, b"", far.as_str()),
         ]);
         let dest = unpack_package_bytes(&linked, "hardlink", None).unwrap();
-        for copy in ["bin/zsh", "bin/zsh-5.9", "other/again"] {
+        for copy in ["bin/zsh", "bin/zsh-5.9", "other/again", "other/far"] {
             assert_eq!(std::fs::read(dest.join(copy)).unwrap(), b"shell", "{copy}");
             #[cfg(unix)]
             {
@@ -2770,6 +2790,8 @@ mod tests {
         let outside = temp("hardlink-outside");
         std::fs::write(outside.join("secret"), b"s").unwrap();
         let absolute = outside.join("secret").to_string_lossy().replace('\\', "/");
+        let long_dotdot = format!("{}secret", "../".repeat(40));
+        assert!(long_dotdot.len() > 100);
         let cases: Vec<(&str, Vec<u8>)> = vec![
             (
                 "absolute",
@@ -2813,6 +2835,11 @@ mod tests {
                 ]),
             ),
             ("nothing", tar_of(&[("a", tar::EntryType::Link, b"", "")])),
+            // Past the old header's 100 bytes: a GNU long-link entry.
+            (
+                "long-dotdot",
+                tar_of(&[("a", tar::EntryType::Link, b"", long_dotdot.as_str())]),
+            ),
         ];
         for (label, bytes) in cases {
             let err = unpack_package_bytes(&bytes, &format!("hardlink-{label}"), None).unwrap_err();
