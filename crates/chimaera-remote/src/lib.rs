@@ -4074,7 +4074,6 @@ mod tests {
     #[tokio::test]
     async fn relay_bootstrap_runs_under_every_login_shell_behind_a_noisy_profile() {
         use relay::bootstrap::{self, Step};
-        use std::io::Write;
         use tokio::io::AsyncReadExt;
         let dir = chimaera_core::test_support::temp_path(format!(
             "chimaera-relay-shells-{}",
@@ -4087,16 +4086,11 @@ mod tests {
              IFS= read -r line; echo \"relay got:$line\"\n",
             bootstrap::probe_line()
         );
-        let run = |shell: &str, line: &str, stdin: &[u8]| -> Vec<u8> {
-            let mut child = std::process::Command::new(shell)
-                .args(["-c", line])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn shell");
-            child.stdin.take().unwrap().write_all(stdin).unwrap();
-            child.wait_with_output().unwrap().stdout
+        // The relay's line goes in only after `ready`, as the client sends it.
+        let run = |shell: &str, line: &str, binary: &[u8], relay: &[u8]| -> Vec<u8> {
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args(["-c", line]);
+            bootstrap::run_like_the_client(cmd, binary, relay)
         };
         for shell in login_shells() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -4111,8 +4105,7 @@ mod tests {
             // installs it as the binary itself.
             let mut stdin = format!("{}\n", fake.len()).into_bytes();
             stdin.extend_from_slice(fake.as_bytes());
-            stdin.extend_from_slice(b"first\n");
-            let out = run(shell, &line, &stdin);
+            let out = run(shell, &line, &stdin, b"first\n");
             let said = String::from_utf8_lossy(&out).into_owned();
             let mut reader = tokio::io::BufReader::new(&out[..]);
             assert!(
@@ -4133,7 +4126,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&bin).unwrap(), fake, "{shell}");
 
             // Installed: it is run as it is, and nothing is asked for.
-            let out = run(shell, &line, b"second\n");
+            let out = run(shell, &line, b"", b"second\n");
             let said = String::from_utf8_lossy(&out).into_owned();
             let mut reader = tokio::io::BufReader::new(&out[..]);
             assert_eq!(

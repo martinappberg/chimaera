@@ -153,6 +153,16 @@ pub fn managed_agents_dir() -> PathBuf {
     data_dir_in(state_home().as_deref()).join("agents")
 }
 
+/// Where daemons keep a build-named copy of their own executable for the
+/// commands they write into agents' settings (`~/.chimaera/builds`; under
+/// `$CHIMAERA_HOME/data` when isolated). Host-wide like
+/// [`managed_agents_dir`]: every daemon on a home, cluster workspace jobs
+/// included, shares it, and so it ignores `CHIMAERA_DATA_DIR`. Not created
+/// here.
+pub fn builds_dir() -> PathBuf {
+    data_dir_in(state_home().as_deref()).join("builds")
+}
+
 /// Per-user data directory (`~/.chimaera`, or `$CHIMAERA_HOME/data` when
 /// isolated), created on demand.
 pub fn data_dir() -> PathBuf {

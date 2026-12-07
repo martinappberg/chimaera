@@ -33,6 +33,12 @@ PTY snapshot-on-attach ([terminals.md](terminals.md)) and the chat seq-journal g
   all sat untouched for 3 days (`agents::sweep_runtime_files_at_start`), and prelude files a crash
   left under `preludes\` once untouched for an hour (`environment::sweep_stale_preludes`); a
   resurrected session writes any file it lacks.
+- **This build's own executable.** Right after that, before resurrection, `serve` places its
+  executable under `~/.chimaera/builds/<build id>/` (a hard link, or a copy), shared by every
+  daemon on the home, and the sessions it starts or resurrects name it in their hook commands, so
+  replacing the daemon's binary under them can't break them. A running daemon touches its build
+  hourly; builds untouched for 14 days are swept at start and daily
+  ([agents](agents.md#attention-hooks-claude-tui), `agent_hook/pin.rs`).
 
 ## Session ledger + restart handoff
 

@@ -34,9 +34,16 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod pin;
+
 /// The subcommand both binaries that can run the daemon (`chimaera` and the
 /// app's own executable) dispatch to [`run`].
 pub const SUBCOMMAND: &str = "agent-hook";
+
+/// `agent-hook build-id`: print this binary's build id and exit 0. The daemon
+/// runs it on its pinned copy (`pin`) before any command names that copy;
+/// never written into a session's settings.
+pub(crate) const BUILD_ID_MODE: &str = "build-id";
 
 /// What the agent runs the command for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,13 +113,22 @@ pub(crate) fn stamp_paths(header: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
-/// The executable a session's settings name as the command: this process's
-/// own, resolved once. The daemon pins it at start (`lifecycle::run`), before
-/// an update could replace the file: Linux then reports a replaced binary as
-/// `<path> (deleted)`, which is cut back to the path, where the new build
-/// sits. `None` when the platform can't say (the settings then carry no
-/// status line or SessionStart hook; logged).
+/// The executable a session's settings name as the command: this build's
+/// own copy under the builds folder once the daemon placed it at start
+/// ([`pin`]), so a running agent's command keeps running this build when the
+/// file at the daemon's path is replaced by another (a shared remote binary
+/// a connect from an older app replaces); else the daemon's own path
+/// ([`live_exe`]). `None` when the platform can't say (the settings then
+/// carry no status line or SessionStart hook; logged).
 pub(crate) fn hook_exe() -> Option<&'static Path> {
+    pin::pinned().or_else(live_exe)
+}
+
+/// This process's own executable path, resolved once. The daemon resolves
+/// it at start (`lifecycle::run`), before an update could replace the file:
+/// Linux then reports a replaced binary as `<path> (deleted)`, which is cut
+/// back to the path, where the new build sits.
+pub(crate) fn live_exe() -> Option<&'static Path> {
     static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
     EXE.get_or_init(|| match std::env::current_exe() {
         Ok(path) => Some(live_exe_path(path)),
@@ -153,7 +169,7 @@ pub(crate) fn command(
     command_for(exe, mode, port, session_id, header, passthrough)
 }
 
-fn command_for(
+pub(crate) fn command_for(
     exe: &Path,
     mode: Mode,
     port: u16,
@@ -392,6 +408,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Call, String> {
 /// (a writer's bug, said on stderr); 0 otherwise, or the user's own status
 /// line's code when it ran one.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|mode| mode == BUILD_ID_MODE) {
+        println!("{}", chimaera_core::BUILD_ID);
+        return 0;
+    }
     let call = match parse(args) {
         Ok(call) => call,
         Err(message) => {
@@ -878,15 +899,17 @@ fn run_user_line(
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
-    // The line's whole tree (its own process group on Unix, a job on
-    // Windows), so the limit ends its grandchildren too (a pipeline, a
+    // The limit ends the line's whole tree, grandchildren too (a pipeline, a
     // `sleep`, a PowerShell's native commands): ending only the shell would
-    // leave them holding the pipes, and the run waiting on them.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    // leave them running. Unix keeps the line in this process's group, the
+    // one the agent ran the hook in, as the agent itself would run it: a
+    // group of its own is a background job on the agent's terminal, and a
+    // line that reads `/dev/tty` or sets it with `stty` would stop there
+    // (SIGTTIN, SIGTTOU). So the tree is found by parent ids at the limit
+    // instead ([`kill_line_tree`]). Windows puts it in a job that ends with
+    // this process while the run waits on it: an agent ends a run that a
+    // newer repaint replaced with `taskkill /T`, which misses a grandchild
+    // whose parent already exited, and the job takes that one along.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -903,7 +926,12 @@ fn run_user_line(
             return 127;
         }
     };
+    #[cfg(windows)]
     let tree = chimaera_core::proc::ProcessTree::adopt(child.id()).ok();
+    #[cfg(windows)]
+    if let Some(tree) = &tree {
+        tree.end_with_owner().ok();
+    }
     let deadline = Instant::now() + limit;
     let stdin = child.stdin.take();
     // The output is read on a thread of its own that nobody joins: past the
@@ -953,9 +981,12 @@ fn run_user_line(
         // The output ended; the shell exits with it, normally at once.
         timed_out = timed_out || !exits_by(&mut child, deadline);
         if timed_out {
+            #[cfg(windows)]
             if let Some(tree) = &tree {
                 tree.kill();
             }
+            #[cfg(unix)]
+            kill_line_tree(child.id());
             child.kill().ok();
         }
     });
@@ -967,10 +998,95 @@ fn run_user_line(
         child.wait().ok();
         return TIMED_OUT;
     }
+    // Run to its end: what it left running on purpose (a background
+    // refresh of a cache the next repaint reads) outlives this run, as it
+    // would under the agent.
+    #[cfg(windows)]
+    if let Some(tree) = &tree {
+        tree.outlive_owner().ok();
+    }
     match child.wait() {
         Ok(status) => exit_code(status),
         Err(_) => 1,
     }
+}
+
+/// The most processes [`kill_line_tree`] follows: a status line is a
+/// handful; a line that forks without end is stopped at this many.
+#[cfg(unix)]
+const MAX_LINE_TREE: usize = 256;
+
+/// End the user's line at `root` (this process's child, so its pid can't be
+/// reused before it is waited for) and every process below it. Each one is
+/// stopped (SIGSTOP) before its children are looked up, so it can neither
+/// fork more nor reap one whose pid is about to be signalled; then all are
+/// killed. A process that left the tree on purpose (`setsid` and a double
+/// fork) is not found, as no process group would have held it either.
+#[cfg(unix)]
+fn kill_line_tree(root: u32) {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let signal = |pid: u32, signal: Signal| {
+        if let Ok(pid) = i32::try_from(pid) {
+            kill(Pid::from_raw(pid), signal).ok();
+        }
+    };
+    let mut tree = vec![root];
+    signal(root, Signal::SIGSTOP);
+    let mut next = 0;
+    while next < tree.len() && tree.len() < MAX_LINE_TREE {
+        let parent = tree[next];
+        next += 1;
+        for child in children_of(parent) {
+            if !tree.contains(&child) && tree.len() < MAX_LINE_TREE {
+                signal(child, Signal::SIGSTOP);
+                tree.push(child);
+            }
+        }
+    }
+    for pid in tree {
+        signal(pid, Signal::SIGKILL);
+    }
+}
+
+/// The pids whose parent is `parent`. Linux: `/proc/<pid>/stat`'s fourth
+/// field (after the parenthesized command name, which may hold spaces).
+#[cfg(target_os = "linux")]
+fn children_of(parent: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let ppid = stat[stat.rfind(')')? + 1..]
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u32>()
+                .ok()?;
+            (ppid == parent).then_some(pid)
+        })
+        .collect()
+}
+
+/// macOS: libproc's list of a parent's children.
+#[cfg(target_os = "macos")]
+fn children_of(parent: u32) -> Vec<u32> {
+    libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess {
+        ppid: parent,
+    })
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|pid| *pid != 0)
+    .collect()
+}
+
+/// Elsewhere only the line's shell is ended.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn children_of(_parent: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Whether `child` exits before `deadline`.
@@ -1334,18 +1450,19 @@ mod tests {
         execute(call, &mut &input[..], out, Posting::Inline)
     }
 
-    /// A loopback port that refuses connections for as long as the socket
-    /// lives: bound, never listening, so no other test can take the port
-    /// meanwhile (a dropped listener's port could be bound again, and a call
-    /// to it would then wait out its whole budget).
-    fn refusing_port() -> (socket2::Socket, u16) {
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        socket
-            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
-            .unwrap();
-        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-        (socket, port)
+    /// A loopback port nothing listens on: bound to learn a free one, then
+    /// closed. A port held bound but never listening won't do: macOS drops
+    /// the SYN to one, and the call waits out its whole connect budget,
+    /// while a closed port is refused at once there as on Linux (and on
+    /// Windows, with `connect`'s no-retransmission setting). The system
+    /// hands ports out in turn, so another test taking this one meanwhile is
+    /// as unlikely as it would be for a daemon's port.
+    fn refusing_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     #[test]
@@ -1546,6 +1663,16 @@ mod tests {
             Some(r#"C:/Users/we"!"rd" "50"%"/my"$"tuff/end"$"/c.exe"#)
         );
         assert_eq!(windows_word(r"C:\a$").as_deref(), Some(r#"C:/a"$""#));
+        // The pinned copy (`pin`): a build id's `.` and `-` stay bare.
+        assert_eq!(
+            windows_word(
+                r"C:\Users\O'Brien Smith\.chimaera\builds\5f3c2a1-dirty.1783438290\chimaera.exe"
+            )
+            .as_deref(),
+            Some(
+                r#"C:/Users/O"'"Brien" "Smith/.chimaera/builds/5f3c2a1-dirty.1783438290/chimaera.exe"#
+            )
+        );
         for refused in [
             r"C:\a$(b)\c.exe",
             r"C:\a${b}\c.exe",
@@ -1684,7 +1811,7 @@ mod tests {
         assert!(out.is_empty());
         server.join().unwrap();
 
-        let (_held, port) = refusing_port();
+        let port = refusing_port();
         let started = Instant::now();
         assert_eq!(
             exec(&call(Mode::SessionStart, port, &header), input, &mut out),
@@ -1841,7 +1968,7 @@ mod tests {
 
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-big");
         let header = session(&dir, "K");
-        let (_held, port) = refusing_port();
+        let port = refusing_port();
         let mut json = br#"{"model":{"id":""#.to_vec();
         json.resize(MAX_INPUT + 100, b'x');
         json.extend_from_slice(b"\"}}");
@@ -1903,7 +2030,7 @@ mod tests {
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-pass");
         // No daemon: the post fails quietly, the line still renders.
         let header = session(&dir, "K");
-        let (_held, port) = refusing_port();
+        let port = refusing_port();
         let mut c = call(Mode::StatusLine, port, &header);
         c.passthrough = Some("read -r line && printf 'got:%s' \"$line\"; exit 3".into());
         let mut out = Vec::new();
@@ -2003,7 +2130,7 @@ mod tests {
     fn a_passthrough_file_renders_the_users_line_or_nothing() {
         let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-file");
         let header = session(&dir, "K");
-        let (_held, port) = refusing_port();
+        let port = refusing_port();
         let user = dir.join("s-test1-statusline.user");
         let mut c = call(Mode::StatusLine, port, &header);
         c.passthrough_file = Some(user.clone());
@@ -2106,6 +2233,57 @@ mod tests {
         assert_eq!(code, TIMED_OUT);
         assert_eq!(String::from_utf8(out).unwrap().trim_end(), "partial");
         assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Unix: the user's line runs in the hook's own process group, as the
+    /// agent would run it, so on the agent's terminal it is a foreground
+    /// process: one that reads `/dev/tty` or runs `stty` doesn't stop on
+    /// SIGTTIN or SIGTTOU.
+    #[cfg(unix)]
+    #[test]
+    fn the_users_line_runs_in_the_hooks_process_group() {
+        let line = if cfg!(target_os = "linux") {
+            // `sh`'s command name has no space: the group is field 5.
+            "cut -d' ' -f5 /proc/$$/stat"
+        } else {
+            "ps -o pgid= -p $$"
+        };
+        let mut out = Vec::new();
+        let code = run_user_line(
+            user_line_command(line),
+            &whole(b"{}"),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_secs(20),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap().trim(),
+            nix::unistd::getpgrp().to_string()
+        );
+    }
+
+    /// Unix: past the limit the whole tree below the line's shell ends, a
+    /// background grandchild too, without a process group of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_line_takes_its_grandchildren_along() {
+        let mut out = Vec::new();
+        let code = run_user_line(
+            user_line_command("sleep 60 & echo $!; sh -c 'sleep 60'"),
+            &whole(b"{}"),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_millis(1500),
+        );
+        assert_eq!(code, TIMED_OUT);
+        let pid: i32 = String::from_utf8(out).unwrap().trim().parse().unwrap();
+        // Killed, then reaped by whoever adopted it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
+            assert!(Instant::now() < deadline, "the grandchild {pid} still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

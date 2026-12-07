@@ -14,9 +14,10 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // replaces the disposition) or starts a child that would inherit it.
     #[cfg(unix)]
     let sighup_ignored = sighup_ignored();
-    // The executable sessions' status line and SessionStart hook run, pinned
-    // before an update can replace the file under us (`agent_hook::hook_exe`).
-    crate::agent_hook::hook_exe();
+    // This process's own path, resolved before an update can replace the
+    // file under us (`agent_hook::live_exe`); the build's pinned copy that
+    // sessions' hooks run is placed below, past the one-daemon refusal.
+    crate::agent_hook::live_exe();
     // A cluster workspace job: its data dir is the workspace's folder on the
     // shared filesystem, and the lease file there keeps it open in one job
     // at a time. A previous job of the same workspace may still be shutting
@@ -175,6 +176,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     // does. Before the ledger restores anything: a restored session then
     // writes its files anew instead of losing them mid-sweep.
     crate::agents::sweep_runtime_files_at_start(state.runtime_dir_later()).await;
+    // Sessions' status line and SessionStart command run this build's own
+    // copy under the builds folder, so replacing the shared binary under
+    // them (another app's connect, a downgrade) can't break them. Before the
+    // ledger restores anything, so restored sessions name it too; old builds
+    // nobody runs are swept in the background.
+    crate::agent_hook::pin::start().await;
     // A variable the user sets in Windows settings while the daemon runs
     // reaches the sessions it starts after.
     #[cfg(windows)]

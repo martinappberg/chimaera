@@ -787,7 +787,7 @@ impl Session {
     #[cfg(windows)]
     pub(crate) fn hang_up(&self) {
         if let Some(tree) = &self.tree {
-            if let Err(e) = tree.release() {
+            if let Err(e) = tree.outlive_owner() {
                 tracing::warn!(session = %self.id, error = %e, "programs started in the terminal may end with it");
             }
         }

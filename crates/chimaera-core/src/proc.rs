@@ -285,6 +285,21 @@ impl ProcessTree {
         }
     }
 
+    /// Undo [`ProcessTree::end_with_owner`]: from now on the tree outlives
+    /// this handle again, as the default has it. For a tree that should end
+    /// with its owner only while the owner waits on it. Windows only; a
+    /// no-op on Unix.
+    pub fn outlive_owner(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            windows::keep_on_close(&self.job)
+        }
+    }
+
     /// Let a process in the tree leave it when it asks to at spawn
     /// (`CREATE_BREAKAWAY_FROM_JOB`, which [`spawn_detached`] passes), so
     /// `chimaera serve --daemonize` typed into a terminal starts a daemon
@@ -308,27 +323,10 @@ impl ProcessTree {
         }
     }
 
-    /// Undo [`ProcessTree::end_with_owner`]: whatever still runs in the tree
-    /// outlives this handle and its owner again. For a tree whose console
-    /// programs are being ended another way (a closed ConPTY, see
-    /// `chimaera-pty`), so a program with windows that one of them started
-    /// lives on, as it does after a Unix terminal's hangup. The handle can
-    /// still [`ProcessTree::kill`]. Windows only; a no-op on Unix.
-    pub fn release(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            Ok(())
-        }
-        #[cfg(windows)]
-        {
-            windows::clear_kill_on_close(&self.job)
-        }
-    }
-
     /// End the tree the way its user would expect a closed window to:
     /// every process in it ends now except programs with windows of their
     /// own and whatever those started, which are let go
-    /// ([`ProcessTree::release`]). A browser, an editor or a file viewer the
+    /// ([`ProcessTree::outlive_owner`]). A browser, an editor or a file viewer the
     /// tree opened for the user stays open; its console programs (an agent,
     /// a sign-in CLI and everything they run) end. Blocking: it reads each
     /// process's executable header and waits briefly for the ended ones,
@@ -348,7 +346,7 @@ impl ProcessTree {
         #[cfg(windows)]
         {
             windows::end_except_windowed(&self.job);
-            let _ = windows::clear_kill_on_close(&self.job);
+            let _ = windows::keep_on_close(&self.job);
         }
     }
 }
@@ -577,28 +575,25 @@ mod windows {
     }
 
     pub(super) fn kill_on_close(job: &OwnedHandle) -> io::Result<()> {
-        add_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        change_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0)
+    }
+
+    pub(super) fn keep_on_close(job: &OwnedHandle) -> io::Result<()> {
+        change_limit_flags(job, 0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
     }
 
     pub(super) fn breakaway_ok(job: &OwnedHandle) -> io::Result<()> {
         // Never JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: that would let every
         // descendant out, and the tree would no longer end with its owner.
-        add_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+        change_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0)
     }
 
-    pub(super) fn clear_kill_on_close(job: &OwnedHandle) -> io::Result<()> {
-        set_limit_flags(job, |flags| flags & !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-    }
-
-    fn add_limit_flags(job: &OwnedHandle, flags: u32) -> io::Result<()> {
-        set_limit_flags(job, |old| old | flags)
-    }
-
-    fn set_limit_flags(job: &OwnedHandle, change: impl FnOnce(u32) -> u32) -> io::Result<()> {
+    fn change_limit_flags(job: &OwnedHandle, set: u32, clear: u32) -> io::Result<()> {
         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
         // Read first so limits set earlier survive the write.
         let mut info = query_limits(job)?;
-        info.BasicLimitInformation.LimitFlags = change(info.BasicLimitInformation.LimitFlags);
+        info.BasicLimitInformation.LimitFlags =
+            (info.BasicLimitInformation.LimitFlags | set) & !clear;
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
