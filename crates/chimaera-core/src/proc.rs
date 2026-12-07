@@ -284,6 +284,21 @@ impl ProcessTree {
         }
     }
 
+    /// Undo [`ProcessTree::end_with_owner`]: from now on the tree outlives
+    /// this handle again, as the default has it. For a tree that should end
+    /// with its owner only while the owner waits on it. Windows only; a
+    /// no-op on Unix.
+    pub fn outlive_owner(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            windows::keep_on_close(&self.job)
+        }
+    }
+
     /// Let a process in the tree leave it when it asks to at spawn
     /// (`CREATE_BREAKAWAY_FROM_JOB`, which [`spawn_detached`] passes), so
     /// `chimaera serve --daemonize` typed into a terminal starts a daemon
@@ -528,20 +543,25 @@ mod windows {
     }
 
     pub(super) fn kill_on_close(job: &OwnedHandle) -> io::Result<()> {
-        add_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        change_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0)
+    }
+
+    pub(super) fn keep_on_close(job: &OwnedHandle) -> io::Result<()> {
+        change_limit_flags(job, 0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
     }
 
     pub(super) fn breakaway_ok(job: &OwnedHandle) -> io::Result<()> {
         // Never JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: that would let every
         // descendant out, and the tree would no longer end with its owner.
-        add_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+        change_limit_flags(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0)
     }
 
-    fn add_limit_flags(job: &OwnedHandle, flags: u32) -> io::Result<()> {
+    fn change_limit_flags(job: &OwnedHandle, set: u32, clear: u32) -> io::Result<()> {
         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
         // Read first so limits set earlier survive the write.
         let mut info = query_limits(job)?;
-        info.BasicLimitInformation.LimitFlags |= flags;
+        info.BasicLimitInformation.LimitFlags =
+            (info.BasicLimitInformation.LimitFlags | set) & !clear;
         // SAFETY: as above.
         let ok = unsafe {
             SetInformationJobObject(
