@@ -53,6 +53,8 @@ a `settings` frame on `/ws/events`. Map: [settings/AGENTS.md](../../web-ui/src/l
   deletes that key). A retired choice still in a settings file reads as the one it became
   (`aliases`: **Agents may wake each other**'s old `auto`, "Within limits", shows as Always). The UI covers Appearance, Agents, Environment, Dashboard, Chat, Terminal,
   Editor, Files, Quick Open, Git, Extensions, Notifications, Daemon, Updates, and Keyboard.
+  On a Windows daemon, Agents also shows each installed agent's command sandbox and Codex's
+  Set up ([agents](agents.md#command-sandboxes-on-windows)).
   Bespoke sections use their own stores: Environment's multiline preludes use
   `/api/v1/environment` and `env-profiles.json` (Save PATCHes only the scopes you changed, so another
   window's save of the other scope survives; on a Windows daemon its copy and placeholders are
