@@ -7,6 +7,7 @@
     closeThreadSuggestion,
     displayName,
     forkSession,
+    isMastermind,
     rewindSession,
     renameSession,
     sendToParent,
@@ -3240,11 +3241,12 @@
   const requiredChimaeraMcpFailed = $derived(agentKind === "codex" &&
     /required MCP servers failed to initialize:\s*chimaera:/i.test(store.fatalError ?? ""));
   const mcpSetting = chimaeraMcpSettingId(agentKind);
+  const mastermindNeedsMcp = $derived(isMastermind(session));
   let mcpRetrying = $state(false);
   let mcpRetryError = $state<string | null>(null);
 
   async function retryWithoutChimaeraMcp(): Promise<void> {
-    if (mcpSetting === null) return;
+    if (mcpSetting === null || mastermindNeedsMcp) return;
     mcpRetrying = true;
     mcpRetryError = null;
     try {
@@ -3912,13 +3914,19 @@
     {#if store.fatalError !== null && mcpSetting !== null && (enterpriseMcpConflict || requiredChimaeraMcpFailed)}
       <div class="notice error runtime-error">
         <strong>{enterpriseMcpConflict ? "Claude Code requires your organization’s MCP configuration" : "Codex couldn’t start the required Chimaera MCP server"}</strong>
-        <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
+        {#if mastermindNeedsMcp}
+          <p>Mastermind needs Chimaera’s MCP tools. Restore access to them, or reset this Mastermind and choose another provider.</p>
+        {:else}
+          <p>Retry with Chimaera’s MCP tools turned off for {agentName} on this host. The agent still uses its own MCP configuration.</p>
+        {/if}
         {#if !readOnly}
           <div class="mcp-recovery-actions">
-            <button class="mcp-settings-action" disabled={mcpRetrying} onclick={retryWithoutChimaeraMcp}>
-              {mcpRetrying ? "Retrying…" : getSetting(mcpSetting) === "off" ? "Retry chat" : "Turn off and retry"}
-            </button>
-            <button class="mcp-settings-action quiet" onclick={() => openSettingsAt(mcpSetting)}>Open MCP settings</button>
+            {#if !mastermindNeedsMcp}
+              <button class="mcp-settings-action" disabled={mcpRetrying} onclick={retryWithoutChimaeraMcp}>
+                {mcpRetrying ? "Retrying…" : getSetting(mcpSetting) === "off" ? "Retry chat" : "Turn off and retry"}
+              </button>
+            {/if}
+            <button class="mcp-settings-action" class:quiet={!mastermindNeedsMcp} onclick={() => openSettingsAt(mcpSetting)}>Open MCP settings</button>
           </div>
           {#if mcpRetryError}<p role="alert">{mcpRetryError}</p>{/if}
         {/if}

@@ -1298,9 +1298,11 @@ unused week reads 0%); an
   twin transcript line and no trailing "agent exited".
 - **Chimaera MCP recovery.** Claude Code’s exclusive enterprise MCP policy is detected on
   the host before launch. If Claude still reports the policy conflict, or Codex reports
-  that the required Chimaera MCP server failed, **Turn off and retry** saves that
-  provider’s preference on the host and restarts the same chat. **Open MCP settings**
-  goes to its setting. A chat that opens with an optional server failure in Codex or
+  that the required Chimaera MCP server failed, an ordinary chat offers **Turn off and retry**.
+  It saves that provider’s preference on the host and restarts the same chat. **Open MCP settings**
+  goes to its setting. A bound Mastermind requires Chimaera’s tools, so its card points to
+  restoring MCP access or resetting the Mastermind to choose another provider.
+  A chat that opens with an optional server failure in Codex or
   Grok shows a notice. If an ACP runtime reports it cannot accept the MCP registration,
   Chimaera can retry the session request once with its own server omitted. See
   [the MCP server](linked-terminals.md#the-mcp-server).

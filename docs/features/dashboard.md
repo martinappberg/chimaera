@@ -167,7 +167,9 @@ The landing surface of a workspace. It gathers what the workspace already record
   identity header (mark · "Mastermind" · agent chip · the clickable `acts:` gate badge)
   over an **embedded `ChatView`** — the same component the panes use, on the same chat
   pool, so permission prompts of an ask-mode Mastermind render inline in its own chat
-  (never in the dashboard's Open section). The header's `acts:` badge (and its `⋯` menu) switches
+  (never in the dashboard's Open section). A failed chat remains in the dock with its startup
+  diagnostic and a reset action while its errored session is available. The header's
+  `acts:` badge (and its `⋯` menu) switches
   the gate with an inline confirm — a mode change is a re-PUT that restarts the session;
   neither agent re-reads its gating after spawn — and the menu's "retire" (inline confirm
   → `DELETE`) unbinds and ends the session. For a chat Mastermind a **prompt row** sits
