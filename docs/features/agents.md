@@ -14,7 +14,7 @@ sessions.ts}` + the rail/split-button in `web-ui/src/App.svelte`. Daemon:
 spawn.rs,recents.rs}`. Wire: `POST/GET/DELETE/PATCH /api/v1/sessions*`, `GET /api/v1/agents`,
 `GET/POST /api/v1/agents/{id}/setup`, `DELETE /api/v1/agents/{id}/install`, `POST /api/v1/agents/{id}/detect`,
 `GET /api/v1/agents/claude/sessions`,
-`GET /api/v1/recents`, `POST /agent-events/{id}?key=`, and `/ws/events` for the roster.
+`GET /api/v1/recents`, `GET /api/v1/agents/sandbox`, `POST /api/v1/agents/{id}/sandbox/setup`, `POST /agent-events/{id}?key=`, and `/ws/events` for the roster.
 
 ## Your existing agent setup
 
@@ -617,6 +617,48 @@ which the free plans still have. Once available, the host's account-specific cat
   false), and `GET /api/v1/agents?check=true` (Settings' re-check) probes inline. The launcher
   never blocks on a probe — it reads the cache.
 
+## Command sandboxes on Windows
+
+- **What & when.** On a Windows daemon, Settings → Agents shows each installed agent's
+  command sandbox on that host: **On**, **Not set up**, **Not available on this Windows
+  version**, **Not offered by this agent** or **Couldn't check**, with a sentence on what it
+  means. Where the agent has a setup the app can run (Codex today), the card offers **Set up**
+  with a "Needs administrator" note; Set up asks first (`workspace/SandboxSetupConfirm.svelte`
+  says what Codex changes on the machine and how to remove it), then runs Codex's own
+  setup in the daemon and shows it waiting until Windows' administrator prompt is answered
+  and the setup ends. A chat's mode menu marks the modes in which commands run without a
+  sandbox ("no sandbox") and adds one line under them, so a mode that runs commands without
+  asking never silently means unsandboxed; a Codex chat also shows a one-line notice above the
+  composer while the sandbox isn't set up, with Set up and a dismiss. On macOS and Linux the
+  report is empty and nothing is shown: the agents' own sandboxes are built in there.
+- **Per agent** (PROTOCOL.md Pass 79). **Codex**: its elevated sandbox (two local
+  accounts, firewall rules, ACLs) is read with `windowsSandbox/readiness` and set up with
+  `windowsSandbox/setupStart {mode: "elevated"}` over a short-lived `codex app-server`; the
+  setup lives in the user's Codex home, so the TUI and app-server share it. Without it,
+  approved commands run unconfined, so Auto review is marked "no sandbox"; Full access is
+  unsandboxed everywhere. The non-admin sandbox counts as on, with a warning, since it
+  refuses every command in Auto modes; the app never offers it. **Antigravity**: its sandbox
+  needs Windows 11 24H2/25H2 with the August 2026 update (build 26100/26200 at UBR 9278 or
+  later), never Server; the daemon reads the build from the registry, since agy has no
+  readiness read. **Claude Code** and **Cursor CLI** have no sandbox on native Windows
+  (documented: WSL2 only), so Auto, Don't ask and Bypass are marked.
+- **Documented vs observed.** Codex's readiness states and setup are observed against
+  codex 0.174.0's app-server; the elevated setup itself was not run by the tests (it needs a
+  person to answer Windows' prompt). agy's version gate is observed on Windows Server 2025 and
+  read from its own logs; Claude Code's and Cursor's are from their documentation.
+- **How it's wired.** `GET /api/v1/agents/sandbox[?refresh=true]` →
+  `{os, os_name?, os_build?, agents: [{id, state, text, backend?, warning?, setup?}]}`, `setup`
+  being `{mode, admin, running, error, finished_at_ms}`; `POST /api/v1/agents/codex/sandbox/setup`
+  answers 202 with the report (404 for an agent without a setup, 409 off Windows). Daemon:
+  `crates/chimaera-server/src/agent_probe/sandbox.rs` (Codex's answer cached for a minute, the
+  setup a single background job that outlives the request and waits up to 15 minutes for
+  Codex's follow-on permission pass before stopping the app-server). UI:
+  `web-ui/src/lib/workspace/agentSandbox.ts` (the store, `modeSandboxNote`,
+  `codexChatNotice`), read by `settings/AgentsSettings.svelte`, `chat/ChatHeader.svelte` and
+  `chat/ChatView.svelte`; both poll every 2 s only while a setup runs and the window is visible.
+- **Not done.** No setup for agy (it needs a Windows update) or for Claude Code and Cursor
+  (none exists); no removal button (`codex sandbox uninstall` as administrator).
+
 ## The session rail — state, rename, kill
 
 - **What & when.** The left rail lists every live session in the active workspace (terminals above
@@ -1096,6 +1138,14 @@ _Captured 2026-07-09 — drafted from docs/design/README.md + code, confirmed li
   not a boundary), attention-state coverage, and the managed-install scope are additions that can
   grow.
 - **Do not change:** Tier A staying fully supported and one toggle from chat.
+
+### Why the app shows each agent's Windows sandbox
+_Captured 2026-12-07 — the maintainer's decision, relayed by the orchestrating session; the rest of the why is pending._
+
+- **Do not change:** only each agent's own sandbox. No Chimaera-wide wrapper around the agent
+  process (restricted token, AppContainer or WSL), not even for a no-prompt mode ("nope we
+  dont want a wrapper like that"). An agent without a Windows sandbox is said to have none,
+  plainly, and a mode that runs commands without asking warns that they run unsandboxed.
 
 ### Why the rail shows the agent's own status line — _Intent pending_
 _Shipped 2026-07-16 (claude `post_turn_summary` → `SessionStatus`). The maintainer's why has

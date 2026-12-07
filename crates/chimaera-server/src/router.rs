@@ -327,6 +327,13 @@ pub(crate) fn app(state: Arc<AppState>) -> Router {
         .route("/links/browser/{tab}", delete(links::delete_browser_link))
         .route("/links/{terminal_id}", delete(links::delete_link))
         .route("/agents", get(launcher::list_agents))
+        // Each agent's command sandbox on this host (only Windows reports
+        // anything), and Codex's own administrator setup.
+        .route("/agents/sandbox", get(agent_probe::sandbox::get))
+        .route(
+            "/agents/{id}/sandbox/setup",
+            post(agent_probe::sandbox::setup),
+        )
         // Installing and updating are `/agents/{id}/setup`'s (a bounded
         // job, `agent_setup`); this path only removes.
         .route("/agents/{id}/install", delete(runtimes::uninstall_agent))

@@ -16,6 +16,13 @@
   import { agentUpdateStatus } from "./agentStatus";
   import UsageBars from "../shared/UsageBars.svelte";
   import { USAGE_AGENTS, getAgentUsage, type AgentUsage } from "./agentUsage";
+  import Badge from "../shared/ui/Badge.svelte";
+  import type { Tone } from "../shared/ui/tone";
+  import {
+    agentSandbox, loadAgentSandbox, sandboxFor, setupRunning, SANDBOX_STATE_LABEL,
+    type AgentSandbox, type SandboxState,
+  } from "../workspace/agentSandbox";
+  import SandboxSetupConfirm from "../workspace/SandboxSetupConfirm.svelte";
 
   let { visible = true }: { visible?: boolean } = $props();
   type AgentPathKey = "agents.claude.path" | "agents.codex.path" | "agents.agy.path" | "agents.grok.path" | "agents.cursor.path" | "agents.agy.chatPath";
@@ -52,6 +59,11 @@
   let usage = $state<Record<string, AgentUsage>>({});
   let usageReading = $state<Record<string, boolean>>({});
   let usageNow = $state(Date.now());
+  /** The agent whose sandbox setup is being asked about. */
+  let sandboxAsk = $state<{ row: AgentSandbox; name: string } | null>(null);
+  const SANDBOX_TONE: Record<SandboxState, Tone> = {
+    on: "good", not_set_up: "warn", unavailable: "neutral", not_offered: "neutral", unknown: "neutral",
+  };
   const showsUsage = (a: AgentInfo) => USAGE_AGENTS.has(a.id) && a.installed && !needsSignIn(a);
 
   async function readUsage(id: string, refresh = false): Promise<void> {
@@ -82,6 +94,8 @@
   async function load(check = false): Promise<void> {
     loading = true;
     loadError = null;
+    // Windows only reports anything; Check asks Codex again.
+    void loadAgentSandbox(check);
     try {
       let list = await listAgents(true, check);
       // A fast installer can finish during the initial executable probes.
@@ -150,6 +164,15 @@
     return () => clearInterval(timer);
   });
 
+  // A sandbox setup waits on the administrator prompt: follow it while
+  // shown. The daemon keeps Codex's answer, so these reads spawn nothing
+  // until the setup ends.
+  $effect(() => {
+    if (!visible || !$pageVisible || !setupRunning($agentSandbox)) return;
+    const timer = setInterval(() => void loadAgentSandbox(), 2000);
+    return () => clearInterval(timer);
+  });
+
   async function uninstall(a: AgentInfo): Promise<void> {
     if (removing) return;
     removing = true;
@@ -184,6 +207,24 @@
             <p class="state">{!a.installed ? (a.unchecked !== null ? "Couldn't check" : "Not installed") : a.outdated ? "Needs an update" : a.chatSetupRequired ? "Installed · Chat companion missing" : needsSignIn(a) ? "Installed · Not signed in" : a.chatCapable ? "Installed · Supports chat and terminal" : "Installed · Terminal only"}</p>
             {#if a.installed}<p class="detail" title={a.latestError ?? undefined}>{a.managed ? "Managed by Chimaera" : "Your installation"}{#if status.text} · {status.text}{/if}</p>
             {#if a.prerequisite}{@const need = a.prerequisite}<p class="detail prerequisite">{need.text}{#if need.command}{" "}Install it with <code class="cmd">{need.command}</code>, or{/if} <button class="link" onclick={() => openInSystemBrowser(need.url)}>{need.label} ↗</button></p>{/if}
+            {@const sb = sandboxFor($agentSandbox, a.id)}
+            {#if sb}
+              <div class="sandbox">
+                <div class="sb-text">
+                  <p class="sb-head"><span class="sb-name">Windows sandbox</span> <Badge text={sb.setup?.running ? "Setting up…" : SANDBOX_STATE_LABEL[sb.state]} tone={sb.setup?.running ? "accent" : sb.warning ? "warn" : SANDBOX_TONE[sb.state]} /></p>
+                  <p class="detail">{sb.text}</p>
+                  {#if sb.warning}<p class="detail sb-warn">{sb.warning}</p>{/if}
+                  {#if sb.setup?.running}<p class="detail" role="status">Waiting for {a.name}'s setup. If Windows asks for administrator permission, answer it on this computer.</p>
+                  {:else if sb.setup?.error}<p class="err" role="alert">Setup didn't finish: {sb.setup.error}</p>{/if}
+                </div>
+                {#if sb.setup && !sb.setup.running}
+                  <div class="sb-actions">
+                    <button class="btn" class:primary={sb.state === "not_set_up"} onclick={() => { sandboxAsk = { row: sb, name: a.name }; }}>{sb.state === "on" ? "Set up default sandbox" : "Set up"}</button>
+                    {#if sb.setup.admin}<span class="sb-admin">Needs administrator</span>{/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
             {:else if a.unchecked !== null}<p class="detail">{a.unchecked}</p>
               {#if stillUnchecked[a.id] && !$agentRechecks.has(a.id)}<p class="detail" role="status">Still couldn't check.</p>{/if}{/if}
           </div>
@@ -276,7 +317,18 @@
   <ConfirmDialog title="Uninstall {a.name}?" body="This removes Chimaera's copy. Your other installations and conversations are kept." confirmLabel={removing ? "Uninstalling…" : "Uninstall"} danger enterConfirms error={uninstallError} onConfirm={() => void uninstall(a)} onCancel={() => { if (!removing) uninstallAsk = null; }} />
 {/if}
 
+{#if sandboxAsk}
+  <SandboxSetupConfirm row={sandboxAsk.row} name={sandboxAsk.name} onClose={() => { sandboxAsk = null; }} />
+{/if}
+
 <style>
+  .sandbox { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; margin-top:10px; padding-top:9px; border-top:1px dashed color-mix(in srgb,var(--edge) 80%,transparent); }
+  .sb-text { flex:1; min-width:200px; }
+  .sb-head { display:flex; align-items:center; gap:7px; margin:0; font-size:var(--text-xs); }
+  .sb-name { color:var(--fg); font-weight:550; }
+  .sb-warn { color:var(--warn); }
+  .sb-actions { display:flex; flex-direction:column; align-items:flex-end; gap:4px; }
+  .sb-admin { font-size:var(--text-xs); color:var(--muted); white-space:nowrap; }
   .setup-result { margin:4px 14px 12px; }
   .signin-slot { margin:12px 0 2px 32px; }
   .usage-body { margin-top:10px; max-width:440px; display:flex; flex-direction:column; gap:8px; }

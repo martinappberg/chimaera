@@ -131,6 +131,14 @@ Recorded at codex 0.159.3 (2026-10-03).
 - The guardian runs as a separate thread. Its `thread/settings/updated` (for example effort `low`) belongs to that thread and never replaces the parent's selector (Pass 28, codex 0.144.2).
 - Codex's auto-review rows ("auto review · chimaera · message_agent") appear on a pre-approved chimaera MCP call in chat; the call proceeds (Pass 39, codex 0.157.1).
 
+## Windows sandbox
+
+- `windowsSandbox/readiness` (no params) → `{status: "ready" | "notConfigured" | "updateRequired"}`; `windowsSandbox/setupStart {mode: "elevated" | "unelevated", cwd?}` → `{started}`, then the notification `windowsSandbox/setupCompleted {mode, success, error}`. `config/read` names the backend as `config.windows.sandbox` (`elevated` | `unelevated` | `mxc`) (Pass 79, codex 0.174.0).
+- Readiness follows `[windows] sandbox` in `config.toml`: unset → `notConfigured`; `unelevated` or `mxc` → `ready` (not checked against this Windows); `elevated` → `ready` only with `.sandbox/setup_marker.json` and `.sandbox-secrets/sandbox_users.json`, else `updateRequired` (Pass 79, codex 0.174.0).
+- The setup is the user's Codex config and home, so the TUI's first-run prompt and `windowsSandbox/setupStart` produce the same state and both the TUI and `codex app-server` use it. The elevated setup creates the local users `CodexSandboxOffline` / `CodexSandboxOnline`, firewall rules and WFP filters, writes the marker, the secrets and `[windows] sandbox = "elevated"`, and then grants the users read access across the profile in a run that outlasts `setupCompleted` (7 minutes on one home). The unelevated setup needs no administrator and only writes the config key (Pass 79, codex 0.174.0).
+- Without a sandbox, a `:workspace` thread still reports `workspaceWrite`, but each command codex does not classify as safe arrives as `item/commandExecution/requestApproval`, and an accepted one runs unconfined as the user (Pass 78; Pass 79). With `unelevated`, a read-only thread runs commands unasked and confined, while a `:workspace` or `workspace-write` thread has every command refused: "windows unelevated restricted-token sandbox cannot enforce split writable root sets directly; refusing to run unsandboxed" (Pass 79, codex 0.174.0).
+- Chimaera reads readiness for Settings and the chat (`GET /api/v1/agents/sandbox`) and starts only the elevated setup (`POST /api/v1/agents/codex/sandbox/setup`); the driver sends nothing sandbox-specific (Pass 79).
+
 ## MCP tool calls and elicitation
 
 - A `mcpToolCall` item with `server: "chimaera"` and `tool: "open_items"` draws no row, at `item/started` and `item/completed` alike: the daemon journals the open items itself ([Pass 66](passes.md#pass-66--2026-11-29-chimaeras-open_items-tool-draws-no-row-no-cli-probed)).

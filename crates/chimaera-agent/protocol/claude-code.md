@@ -350,6 +350,10 @@ Recorded at claude 2.1.281 unless noted (Pass 32).
 - Teardown (`drain_pending`) resolves pending asks `expired`, drops unread messages, fails open subagent rows, lands `workflow "name" interrupted · N/M agents`, and journals Remote Control Off.
 - `system/session_writes_lost {error_code: "ENOSPC" | "EDQUOT", lost: ["transcript" | "global_config"], transcript_session_ids?}` (2.1.317): "Sent at most once, as the CLI exits, after the last result… Sent only with stream-json output on stdout." `-p` then exits 1. The driver maps it to one Notice naming what was lost and why ("Claude couldn't save this conversation: the disk quota is used up. Reopening it may miss the latest turns."; a kind it does not know reads "some of its files"). Schema text only; a full disk was not provoked (Pass 59).
 
+## Command sandbox on Windows
+
+- Claude Code's command sandbox (`sandbox.enabled`) needs macOS, Linux or WSL2; on native Windows commands run unsandboxed, and `sandbox.failIfUnavailable: true` makes it exit at startup instead (docs, code.claude.com/docs/en/sandboxing; Pass 79). In a chat, `auto` and `dontAsk` therefore run what they allow without a sandbox; the mode menu says so on Windows.
+
 ## On-disk transcripts
 
 - 2.1.300 writes each API request's shape beside the conversation. New record kinds, each a `type`-first line: `api-request-shape {shape, shapeHash}` (~40 KB, when the hash changes), `api-request-blob {hash, message}` (3–31 KB; `role`, never `type`, so the launcher's `"type":"user"` message count is unaffected), `api-request {id, params, requestDigest, shapeHash, cacheControl, …}`, `atis-latch`, `cost-state`. Assistant records gain `requestRef`, `requestedModel`, `perTurnEffort`, `apiBlockIndex` and `advisorModel`. One Haiku "ok" turn left a 222 KB transcript whose conversation records were about 3 KB (Pass 43, claude 2.1.300).
