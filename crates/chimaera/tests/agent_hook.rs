@@ -193,3 +193,158 @@ fn the_users_line_runs_in_the_shell_that_ran_the_command() {
         assert_eq!(run(bash, &["-c", &hook]), "sh:{\"model\":{\"id\":\"opus\"}");
     }
 }
+
+/// `agent-hook build-id` is how a daemon checks its pinned copy before any
+/// command names it: the binary says its own build and exits 0.
+#[test]
+fn the_binary_says_its_build() {
+    let output = Command::new(EXE)
+        .args(["agent-hook", "build-id"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        chimaera_core::BUILD_ID
+    );
+}
+
+/// Windows: the status line command naming a pinned copy (under a home with
+/// a space and an apostrophe, a build-named folder) means the same through
+/// Git Bash, `cmd.exe /d /s /c` (Node's `shell: true`) and PowerShell, and
+/// each renders the user's line.
+#[cfg(windows)]
+#[test]
+fn a_pinned_copy_runs_through_every_shell() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = chimaera_core::test_support::temp_path("chimaera-hook-pinned");
+    let builds = dir
+        .join("O'Brien x")
+        .join(".chimaera")
+        .join("builds")
+        .join(chimaera_core::BUILD_ID);
+    std::fs::create_dir_all(&builds).unwrap();
+    let pinned = builds.join("chimaera.exe");
+    std::fs::hard_link(EXE, &pinned)
+        .or_else(|_| std::fs::copy(EXE, &pinned).map(|_| ()))
+        .unwrap();
+    let header = dir.join("s-int3-statusline.hdr");
+    std::fs::write(&header, "Authorization: Bearer K\n").unwrap();
+    let user = dir.join("s-int3-statusline.user");
+    std::fs::write(&user, "echo pinned").unwrap();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let hook = chimaera_server::agent_hook_statusline_command(
+        &pinned,
+        port,
+        "s-int3",
+        &header,
+        Some(&user),
+    )
+    .unwrap();
+    assert!(
+        hook.contains(r#"O"'"Brien" "x/.chimaera/builds/"#),
+        "{hook}"
+    );
+
+    let run = |shell: &str, args: &[&str], raw: Option<&str>| {
+        let mut command = Command::new(shell);
+        command.args(args);
+        if let Some(raw) = raw {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(raw);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"{}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let cmd = system.join(r"System32\cmd.exe");
+    assert_eq!(
+        run(
+            cmd.to_str().unwrap(),
+            &[],
+            Some(&format!("/d /s /c \"{hook}\""))
+        ),
+        "pinned"
+    );
+    let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    assert_eq!(
+        run(
+            powershell.to_str().unwrap(),
+            &["-NoProfile", "-NonInteractive", "-Command", &hook],
+            None
+        ),
+        "pinned"
+    );
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    if std::path::Path::new(bash).exists() {
+        assert_eq!(run(bash, &["-c", &hook], None), "pinned");
+    }
+}
+
+/// Windows: an agent ends a status line run that a newer repaint replaced
+/// (`taskkill /T`, which finds only processes whose parent still runs);
+/// a process the user's line left behind its exited shell ends with the
+/// run, not 30 s later or never.
+#[cfg(windows)]
+#[test]
+fn a_superseded_run_takes_its_lines_orphans_along() {
+    use std::io::BufRead;
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = chimaera_core::test_support::temp_path("chimaera-hook-orphan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = dir.join("s-int4-statusline.hdr");
+    std::fs::write(&header, "Authorization: Bearer K\n").unwrap();
+    let user = dir.join("s-int4-statusline.user");
+    // Through cmd.exe (no shell ran this test's hook): `start /b` leaves a
+    // PowerShell behind cmd, which exits at once.
+    std::fs::write(
+        &user,
+        "start \"\" /b powershell -NoProfile -NonInteractive -Command \"$PID; Start-Sleep 60\"",
+    )
+    .unwrap();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut hook = Command::new(EXE)
+        .args(["agent-hook", "statusline", "--port", &port.to_string()])
+        .args(["--session", "s-int4", "--header"])
+        .arg(&header)
+        .arg("--passthrough-file")
+        .arg(&user)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    hook.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let mut first = String::new();
+    std::io::BufReader::new(hook.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let orphan: u32 = first.trim().parse().unwrap();
+    assert!(chimaera_core::proc::pid_alive(orphan));
+
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while chimaera_core::proc::pid_alive(orphan) {
+        assert!(
+            Instant::now() < deadline,
+            "the line's {orphan} outlived its run"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

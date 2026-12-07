@@ -393,6 +393,15 @@ registry `Start` value and the `\\.\pipe\` listing: no administrator, and nothin
   would time out forever. Another release's binary is replaced with ours too (nothing is running
   yet); if ours can't be fetched or copied the installed one starts, and like any daemon of another
   build it is reported **outdated**, never as current.
+- **Replacing the shared binary never breaks running agents.** Daemons and cluster jobs on the same
+  home may be another build than the binary a connect installs, an older one included (two apps on
+  different versions connecting to one cluster, a release pulled back). Their sessions' status line
+  and SessionStart commands name each daemon's own build-named copy
+  (`~/.chimaera/builds/<build id>/`, a hard link, or a copy where the filesystem refuses one), so
+  a replacement under them changes nothing; see
+  [agents](agents.md#attention-hooks-claude-tui). A downgrade of `bin/chimaera` is therefore not
+  refused while daemons or jobs on the home are live: refusing would leave the older app with no
+  daemon it can talk to, and the pinned copies already keep the running ones whole.
 - **Never force-kill a remote daemon.** `stop_remote` is SIGTERM-only (a daemon that won't die may
   hold sessions that mustn't be torn out — it errors honestly). SIGTERM and the ≤10 s wait for exit
   are one remote POSIX-sh exec whose exit code is the wire (0 = gone, a distinct code = still
