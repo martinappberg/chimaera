@@ -243,20 +243,36 @@ pub fn materialize_in(base: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The PowerShell argv that dot-sources `script` after the user's profile
-/// and stays interactive. `-ExecutionPolicy Bypass` scopes to this process:
-/// the default policy on client Windows refuses every script file.
-fn powershell_argv(shell: &str, script: &Path) -> Vec<String> {
-    let script = script.to_string_lossy().replace('\'', "''");
-    vec![
+/// The variable that hands a PowerShell terminal its integration script's
+/// path. The path never appears in PowerShell source, so it needs no
+/// quoting: a single-quoted literal also ends at U+2018–U+201B, and a
+/// profile folder like `O’Brien` would otherwise break the parse.
+const PS_INTEGRATION_VAR: &str = "CHIMAERA_PS_INTEGRATION";
+
+/// The PowerShell launch that dot-sources `script` after the user's profile
+/// and stays interactive: the argv, and the variable that names the script
+/// ([`PS_INTEGRATION_VAR`], removed once read so the shell's children never
+/// see it). `-ExecutionPolicy Bypass` scopes to this process: the default
+/// policy on client Windows refuses every script file.
+fn powershell_launch(shell: &str, script: &Path) -> (Vec<String>, (String, String)) {
+    let argv = vec![
         shell.to_string(),
         "-NoLogo".to_string(),
         "-NoExit".to_string(),
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
         "-Command".to_string(),
-        format!(". '{script}'"),
-    ]
+        format!(
+            "$__chimaera_ps = $env:{PS_INTEGRATION_VAR}; \
+             Remove-Item -Path Env:{PS_INTEGRATION_VAR} -ErrorAction SilentlyContinue; \
+             . $__chimaera_ps; Remove-Variable -Name __chimaera_ps"
+        ),
+    ];
+    let var = (
+        PS_INTEGRATION_VAR.to_string(),
+        script.to_string_lossy().into_owned(),
+    );
+    (argv, var)
 }
 
 /// cmd.exe's cwd report, OSC 7 in its prompt template: `$E` is ESC, `$P`
@@ -384,7 +400,9 @@ pub fn shell_launch_for(shell: &str, base: &Path) -> anyhow::Result<ShellLaunch>
     let flavor = Flavor::of(shell);
     match flavor {
         Flavor::PowerShell => {
-            launch.argv = powershell_argv(shell, &dir.join("integration.ps1"));
+            let (argv, var) = powershell_launch(shell, &dir.join("integration.ps1"));
+            launch.argv = argv;
+            launch.env.push(var);
         }
         // Git's `bin\bash.exe` is a launcher that sets MSYSTEM and PATH and
         // passes its arguments on to `usr\bin\bash.exe`.
@@ -537,20 +555,26 @@ mod tests {
     }
 
     #[test]
-    fn powershell_argv_quotes_the_script_path() {
-        let argv = powershell_argv("pwsh.exe", Path::new("C:/Users/O'Brien/rt/integration.ps1"));
-        assert_eq!(
-            argv,
-            [
-                "pwsh.exe",
-                "-NoLogo",
-                "-NoExit",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                ". 'C:/Users/O''Brien/rt/integration.ps1'",
-            ]
-        );
+    fn powershell_launch_names_the_script_outside_the_source() {
+        // Every spelling of PowerShell's single quote: none reaches the argv.
+        for name in ["O'Brien", "O\u{2018}Brien", "O’Brien", "O\u{201A}Brien", "O\u{201B}Brien"] {
+            let script = format!("C:/Users/{name}/rt/integration.ps1");
+            let (argv, var) = powershell_launch("pwsh.exe", Path::new(&script));
+            assert_eq!(
+                argv[..6],
+                [
+                    "pwsh.exe",
+                    "-NoLogo",
+                    "-NoExit",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ]
+            );
+            assert!(!argv[6].contains("Brien"), "{argv:?}");
+            assert!(argv[6].contains(&format!("$env:{PS_INTEGRATION_VAR}")));
+            assert_eq!(var, (PS_INTEGRATION_VAR.to_string(), script));
+        }
         assert!(POWERSHELL.contains("133;D;"));
         assert!(POWERSHELL.contains("633;E;"));
         assert!(POWERSHELL.contains("PSConsoleHostReadLine"));
@@ -565,8 +589,9 @@ mod tests {
         assert!(launch.sources_prelude);
         assert_eq!(launch.argv[0], ps);
         assert_eq!(launch.argv[5], "-Command");
-        assert!(launch.argv[6].ends_with("integration.ps1'"));
-        assert!(launch.env.is_empty());
+        assert_eq!(launch.env.len(), 1);
+        assert_eq!(launch.env[0].0, PS_INTEGRATION_VAR);
+        assert!(launch.env[0].1.ends_with("integration.ps1"));
         let pwsh = shell_launch_for("C:/Program Files/PowerShell/7/PWSH.EXE", &base).unwrap();
         assert_eq!(pwsh.argv.len(), 7);
         let cmd = shell_launch_for(r"C:\Windows\system32\cmd.exe", &base).unwrap();
@@ -673,6 +698,45 @@ mod tests {
         assert!(
             !stdout.contains("133;A"),
             "no PSReadLine, no prompt marks: {stdout:?}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A runtime dir under a profile like `O’Brien` (PowerShell reads U+2019
+    /// as a single quote): the terminal's launch still dot-sources the
+    /// integration script, and the variable that named it is gone after.
+    #[test]
+    #[cfg(windows)]
+    fn powershell_launch_survives_a_curly_apostrophe_in_the_path() {
+        let base = test_base("ps-O\u{2019}Brien \u{2018}x\u{201B}");
+        let launch = shell_launch_for("powershell.exe", &base).unwrap();
+        assert!(launch.env[0].1.contains('\u{2019}'));
+        let command = launch.argv.last().unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ])
+            .arg(format!(
+                "{command}; [Console]::Out.Write([string]$global:__chimaera_integration + '|' + \
+                 [string](Test-Path Env:{PS_INTEGRATION_VAR}) + '|' + \
+                 [string](Test-Path Variable:__chimaera_ps))"
+            ))
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.trim().is_empty(), "stderr: {stderr}");
+        assert_eq!(
+            stdout.lines().last().unwrap_or_default(),
+            "True|False|False",
+            "{stdout:?}"
         );
         std::fs::remove_dir_all(&base).ok();
     }
