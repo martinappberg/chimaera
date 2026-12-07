@@ -557,7 +557,13 @@ mod tests {
     #[test]
     fn powershell_launch_names_the_script_outside_the_source() {
         // Every spelling of PowerShell's single quote: none reaches the argv.
-        for name in ["O'Brien", "O\u{2018}Brien", "O’Brien", "O\u{201A}Brien", "O\u{201B}Brien"] {
+        for name in [
+            "O'Brien",
+            "O\u{2018}Brien",
+            "O’Brien",
+            "O\u{201A}Brien",
+            "O\u{201B}Brien",
+        ] {
             let script = format!("C:/Users/{name}/rt/integration.ps1");
             let (argv, var) = powershell_launch("pwsh.exe", Path::new(&script));
             assert_eq!(
