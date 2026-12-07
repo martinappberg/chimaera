@@ -562,6 +562,7 @@
       "paths": [
         "crates/chimaera-server/src/ledger.rs",
         "crates/chimaera-server/src/lifecycle.rs",
+        "crates/chimaera-server/src/session_end.rs",
         "crates/chimaera-server/src/persist.rs",
         "crates/chimaera-server/src/update.rs",
         "crates/chimaera-server/src/api/shutdown.rs",
@@ -898,6 +899,9 @@
         "web-ui/src/lib/terminal/**",
         "crates/chimaera-server/src/exec.rs",
         "crates/chimaera-server/src/api/exec.rs",
+        "crates/chimaera-server/src/terminal_shell.rs",
+        "web-ui/src/lib/settings/TerminalShellPicker.svelte",
+        "web-ui/src/lib/settings/terminalShells.ts",
         "web-ui/src/lib/net/reconnect.ts"
       ],
       "maps": [

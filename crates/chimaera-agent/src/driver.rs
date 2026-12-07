@@ -358,6 +358,16 @@ pub trait Driver: Send {
         Vec::new()
     }
 
+    /// Windows: whether the agent's own Ctrl+Break handler stops it the way
+    /// SIGTERM does on Unix, so a stop chimaera initiates sends the break
+    /// before closing stdin (`ChildGuard::terminate`). Only an agent probed
+    /// to exit cleanly on it says yes: one with no handler is ended at once
+    /// by Windows' default (`STATUS_CONTROL_C_EXIT`), where a closed stdin
+    /// alone lets it exit on its own. Unix ignores it; SIGTERM always goes.
+    fn stops_on_ctrl_break(&self) -> bool {
+        false
+    }
+
     /// Prove the wire works, build the mapper, and return any post-`Init`
     /// steps. An `Err` reports a startup failure. The harness applies the
     /// handshake timeout around this, so it may block on stream reads without
@@ -563,7 +573,8 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
             };
         }
     };
-    let (mut sink, mut stream, guard) = child.split();
+    let (mut sink, mut stream, mut guard) = child.split();
+    guard.stop_with_ctrl_break(driver.stops_on_ctrl_break());
 
     startup_progress(&io.events, "Waiting for agent initialization…").await;
 
@@ -773,6 +784,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     // a bare stdin close leaves it running (see `ChildGuard::terminate`). A
     // child that closed its own output is already on its way out and keeps
     // its own exit status for the at-birth classification below.
+    let stopping = tokio::time::Instant::now();
     if !matches!(exit, DriverExit::Clean(_)) {
         guard.terminate();
     }
@@ -781,6 +793,12 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     // returns its real status at once; a lingerer is SIGKILLed after the grace.
     drop(sink);
     let (status, stderr_tail) = guard.shutdown_with_stderr(KILL_GRACE).await;
+    tracing::debug!(
+        agent = driver.kind(),
+        ms = stopping.elapsed().as_millis() as u64,
+        ?status,
+        "agent process reaped"
+    );
     // Exit-at-birth reclassification: a bare "Clean" here would conflate
     // end-of-life with failure-at-birth and discard the stderr diagnostic
     // that HandshakeFailed preserves. A genuine 0 exit is respected.

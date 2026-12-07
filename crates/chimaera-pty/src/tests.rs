@@ -711,4 +711,17 @@ fn a_consoles_default_title_is_no_title() {
         console_title("user@host: ~".into()).as_deref(),
         Some("user@host: ~")
     );
+    // cmd.exe's title while (and, under ConPTY, after) it runs a command.
+    assert_eq!(
+        console_title(r"Administrator: C:\Windows\system32\cmd.exe - echo hi".into()),
+        None
+    );
+    assert_eq!(
+        console_title(r"C:\Windows\system32\cmd.exe - ping host".into()),
+        None
+    );
+    assert_eq!(
+        console_title("vim - notes.txt".into()).as_deref(),
+        Some("vim - notes.txt")
+    );
 }

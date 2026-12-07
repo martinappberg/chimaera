@@ -2285,7 +2285,7 @@ async fn codex_collab_subagent_can_outlive_parent_turn() {
     chat.initialize(HANDSHAKE).await.expect("initialize");
     // No approval round-trips: this loop answers no server requests, and on
     // Windows the default policy asks before the child's `sleep` (no sandbox
-    // to run an unclassified PowerShell command in; Pass 77).
+    // to run an unclassified PowerShell command in; Pass 78).
     let started = chat
         .request_raw(
             "thread/start",

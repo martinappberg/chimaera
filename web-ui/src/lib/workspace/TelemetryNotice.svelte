@@ -2,8 +2,9 @@
   /**
    * The one-time notice for the app's anonymous active-install count
    * (crates/chimaera-app/src/telemetry.rs, TELEMETRY.md), shown on the local
-   * Home screen. Nothing is sent before it is answered; OK or Turn off
-   * records the answer in the shell and removes the card for good. "See
+   * Home screen. It tells, it does not ask: the count is opt-out and runs
+   * whether or not the card is answered. OK or Turn off records the answer
+   * in the shell and removes the card for good. "See
    * what's sent" opens Settings at the switch, where the exact body shows.
    *
    * Self-contained and inert unless the native bridge says a notice is

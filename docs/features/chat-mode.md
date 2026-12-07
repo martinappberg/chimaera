@@ -1453,6 +1453,14 @@ cluster work. The tray continues to reflect Claude's actual task lifecycle;
 closing a view keeps the agent running, while stopping/restarting the agent ends
 its process-owned background work.
 
+Stopping an agent (closing a chat, a view switch, a rewind, the daemon's exit)
+asks it to stop first. On Unix that is SIGTERM. On Windows, Claude gets
+Ctrl+Break in its own hidden console (`Driver::stops_on_ctrl_break`), which it
+handles the same way: it ends its background shells and exits 0, in 0.4–0.7 s
+live (Pass 77). Before, it sat out the 3 s grace and was ended by its Job Object.
+Codex and the ACP agents get no break, since a break kills Codex outright; they
+exit on the stdin close within tens of milliseconds.
+
 ## Intent — human-authored ground truth
 
 ### October runtime compatibility — why it exists

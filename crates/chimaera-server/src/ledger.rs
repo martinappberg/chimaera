@@ -65,6 +65,10 @@ pub(crate) struct LedgerEntry {
     /// older ledger, or a session that predates the field) — the resurrection
     /// path then lets the fresh spawn stamp now, as before.
     pub(crate) created_at: u64,
+    /// The program a plain terminal ran, restored as it was. `None` for
+    /// agents and for an older ledger (the terminal then starts the shell
+    /// `terminal.shell` names).
+    pub(crate) shell: Option<String>,
     /// `None` = plain shell.
     pub(crate) agent: Option<LedgerAgent>,
 }
@@ -125,6 +129,7 @@ impl LedgerEntry {
             "rows": self.rows,
             "theme": self.theme,
             "created_at": self.created_at,
+            "shell": self.shell,
             "agent": self.agent.as_ref().map(|a| json!({
                 "kind": a.kind.as_str(),
                 "resume": a.resume,
@@ -183,6 +188,11 @@ impl LedgerEntry {
                 .get("created_at")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0),
+            // Additive: an older ledger has no "shell".
+            shell: value
+                .get("shell")
+                .and_then(|s| s.as_str())
+                .map(str::to_string),
             agent,
         })
     }
@@ -572,6 +582,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
         .collect();
     // The theme map has no other reaper: prune it to live sessions here.
     crate::lock(&state.session_themes).retain(|id, _| live_ids.contains(id));
+    crate::lock(&state.session_shells).retain(|id, _| live_ids.contains(id));
 
     // A hidden workspace's sessions (the app's login-node terminal) live only
     // as long as their window: a restart must not bring one back as a plain
@@ -581,6 +592,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
     let agents = crate::lock(&state.agents);
     let cwds = crate::lock(&state.current_cwds);
     let themes = crate::lock(&state.session_themes);
+    let shells = crate::lock(&state.session_shells);
 
     let mut entries: Vec<LedgerEntry> = infos
         .iter()
@@ -615,6 +627,10 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                     .cloned()
                     .unwrap_or_else(|| "dark".into()),
                 created_at: info.created_at,
+                shell: agent
+                    .is_none()
+                    .then(|| shells.get(&info.id).cloned())
+                    .flatten(),
                 agent,
             })
         })
@@ -648,6 +664,7 @@ pub(crate) fn snapshot(state: &AppState) -> (Vec<LedgerEntry>, HashMap<String, S
                 rows: 40,
                 theme: themes.get(&c.id).cloned().unwrap_or_else(|| "dark".into()),
                 created_at: c.created_at_ms / 1000,
+                shell: None,
                 agent: Some(LedgerAgent {
                     kind,
                     // A resumed claude reports its id only with its first
@@ -1321,6 +1338,7 @@ async fn respawn(
         // Launch text isn't persisted: a resurrected session re-runs the
         // durable prelude scopes (host ⊕ workspace) only.
         prelude: None,
+        shell: entry.shell.clone(),
         kind,
         started_by: crate::history::StartedBy::Restart,
         lineage: entry
@@ -1418,6 +1436,7 @@ mod tests {
             rows: 40,
             theme: "dark".into(),
             created_at: 1_700_000_000,
+            shell: Some("/bin/zsh".into()),
             agent: None,
         }
     }
@@ -1763,6 +1782,10 @@ mod tests {
         let old = LedgerStore::new(path.clone()).load_boot();
         assert_eq!(old.sessions.len(), 1);
         assert_eq!(old.sessions[0].created_at, 0);
+        assert_eq!(
+            old.sessions[0].shell, None,
+            "an older ledger names no shell"
+        );
 
         // An older chat entry without "carryover" (or a malformed one) loads
         // as None, which resurrection reads as "fall back to the settings".

@@ -42,7 +42,8 @@ pub const SUBCOMMAND: &str = "agent-hook";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// The status line: post usage and the conversation id, throttled, and
-    /// print the user's own status line, if any (`--passthrough`).
+    /// print the user's own status line, if any (`--passthrough-file`, or
+    /// the inline `--passthrough` earlier versions wrote).
     StatusLine,
     /// Claude Code's SessionStart command hook: post the hook input and print
     /// the daemon's answer, which Claude reads as the hook's output.
@@ -136,8 +137,9 @@ fn live_exe_path(path: PathBuf) -> PathBuf {
 
 /// The settings `command` that runs this binary as `mode` for a session:
 /// `<exe> agent-hook <mode> --port <port> --session <id> --header <file>`
-/// (+ `--passthrough <user command>` for a status line that keeps the
-/// user's own). `None` when a path can't be written so that every shell an
+/// (+ `--passthrough-file <file>` for a status line that keeps the user's
+/// own: the file holds their command, so no shell's quoting rules ever
+/// touch it). `None` when a path can't be written so that every shell an
 /// agent may use parses it the same (see [`shell_word`]); the caller then
 /// leaves that entry out, logged.
 pub(crate) fn command(
@@ -145,7 +147,7 @@ pub(crate) fn command(
     port: u16,
     session_id: &str,
     header: &Path,
-    passthrough: Option<&str>,
+    passthrough: Option<&Path>,
 ) -> Option<String> {
     let exe = hook_exe()?;
     command_for(exe, mode, port, session_id, header, passthrough)
@@ -157,7 +159,7 @@ fn command_for(
     port: u16,
     session_id: &str,
     header: &Path,
-    passthrough: Option<&str>,
+    passthrough: Option<&Path>,
 ) -> Option<String> {
     if !safe_session_id(session_id) || mode == Mode::StatusLinePost {
         return None;
@@ -170,9 +172,9 @@ fn command_for(
         mode.arg(),
         shell_word(header.to_str()?)?,
     );
-    if let Some(cmd) = passthrough {
-        line.push_str(" --passthrough ");
-        line.push_str(&shell_word(cmd)?);
+    if let Some(file) = passthrough {
+        line.push_str(" --passthrough-file ");
+        line.push_str(&shell_word(file.to_str()?)?);
     }
     (cfg!(unix) || !cmd_would_expand(&line)).then_some(line)
 }
@@ -315,7 +317,11 @@ struct Call {
     port: u16,
     session_id: String,
     header: PathBuf,
+    /// The user's own status line command, inline: what earlier versions
+    /// wrote (Unix only), still taken from a settings file they left.
     passthrough: Option<String>,
+    /// The file holding the user's own status line command.
+    passthrough_file: Option<PathBuf>,
 }
 
 /// Parse the arguments after `agent-hook`. Unknown flags are refused, so a
@@ -329,7 +335,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Call, String> {
         Some(other) => return Err(format!("unknown mode {other:?}")),
         None => return Err("missing mode (statusline | session-start)".into()),
     };
-    let (mut port, mut session_id, mut header, mut passthrough) = (None, None, None, None);
+    let (mut port, mut session_id, mut header) = (None, None, None);
+    let (mut passthrough, mut passthrough_file) = (None, None);
     while let Some(flag) = args.next() {
         let flag = flag.to_string_lossy().into_owned();
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -360,11 +367,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Call, String> {
                         .map_err(|_| "--passthrough needs UTF-8")?,
                 )
             }
+            "--passthrough-file" => passthrough_file = Some(PathBuf::from(value)),
             other => return Err(format!("unknown flag {other:?}")),
         }
     }
-    if passthrough.is_some() && mode != Mode::StatusLine {
+    if (passthrough.is_some() || passthrough_file.is_some()) && mode != Mode::StatusLine {
         return Err("--passthrough is for the status line".into());
+    }
+    if passthrough.is_some() && passthrough_file.is_some() {
+        return Err("--passthrough and --passthrough-file exclude each other".into());
     }
     Ok(Call {
         mode,
@@ -372,6 +383,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Call, String> {
         session_id: session_id.ok_or("missing --session")?,
         header: header.ok_or("missing --header")?,
         passthrough,
+        passthrough_file,
     })
 }
 
@@ -513,7 +525,8 @@ fn statusline(
             }
         }
     }
-    match call.passthrough.as_deref() {
+    let file_line = call.passthrough_file.as_deref().and_then(read_user_command);
+    match call.passthrough.as_deref().or(file_line.as_deref()) {
         Some(cmd) => user_line(cmd, input, rest, out),
         None => {
             if !input.whole {
@@ -806,33 +819,80 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The most of a passthrough file read: a status line command is one line
+/// or a short script, never more.
+const MAX_USER_COMMAND: u64 = 64 * 1024;
+
+/// How long the user's own status line may run before it is stopped: a
+/// command that hangs (a network call, a lock) must not keep processes
+/// behind it for ever. Generous on purpose. A stopped line shows nothing
+/// for that repaint, and Claude Code itself waits up to 10 minutes. A cold
+/// Windows PowerShell 5.1 on a fresh CI VM ran past 10 s (the first launch
+/// there took about 30 s across both shells), and a slow PC right after
+/// boot or an update can be that cold too. Claude Code ends a run that a
+/// newer repaint replaces on its own (`taskkill /T` on Windows), so a long
+/// limit doesn't pile up superseded runs.
+const USER_LINE_LIMIT: Duration = Duration::from_secs(30);
+
+/// The exit code of a user's line stopped at [`USER_LINE_LIMIT`], as
+/// coreutils' `timeout` reports it.
+const TIMED_OUT: i32 = 124;
+
+/// The user's own status line command from its passthrough file, written by
+/// the daemon at spawn (`agents::write_user_line_file`). A file that is gone
+/// (scrubbed), unreadable, too large or blank means no line of theirs.
+fn read_user_command(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_USER_COMMAND + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim();
+    (!text.is_empty() && text.len() as u64 <= MAX_USER_COMMAND).then(|| text.to_string())
+}
+
 /// The user's own status line command, run with the agent's input as the
-/// script ran it: through `sh -c`, the whole input (streamed past
+/// agent itself would run it: the whole input (streamed past
 /// [`MAX_INPUT`], never held) with its trailing newlines cut and one put
 /// back (a line-oriented `read -r line` needs it), its output passed to the
-/// agent, stderr left as it was. Its exit code is the run's.
+/// agent, stderr left as it was, its exit code the run's. Stopped at
+/// [`USER_LINE_LIMIT`]: what it printed so far is kept, and the code is
+/// [`TIMED_OUT`].
 ///
-/// Unix only. Windows never gets a passthrough (which shell an agent there
-/// runs the user's command through can't be known, so the writer leaves
-/// their line in charge instead); one given anyway is refused aloud here,
-/// never run through a guessed shell.
+/// The shell is the agent's ([`user_line_command`]): `sh -c` on Unix, where
+/// Claude Code and Antigravity both run a status line through `/bin/sh`; on
+/// Windows the shell that ran this command, so a line written for Git Bash
+/// or PowerShell runs in the one it was written for.
 fn user_line(cmd: &str, input: &Input, rest: &mut (impl Read + Send), out: &mut impl Write) -> i32 {
-    #[cfg(unix)]
-    let spawned = chimaera_core::proc::command("sh")
-        .arg("-c")
-        .arg(cmd)
+    run_user_line(user_line_command(cmd), input, rest, out, USER_LINE_LIMIT)
+}
+
+fn run_user_line(
+    mut command: std::process::Command,
+    input: &Input,
+    rest: &mut (impl Read + Send),
+    out: &mut impl Write,
+    limit: Duration,
+) -> i32 {
+    command
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn();
+        .stdout(std::process::Stdio::piped());
+    // The line's whole tree (its own process group on Unix, a job on
+    // Windows), so the limit ends its grandchildren too (a pipeline, a
+    // `sleep`, a PowerShell's native commands): ending only the shell would
+    // leave them holding the pipes, and the run waiting on them.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     #[cfg(windows)]
-    let spawned: std::io::Result<std::process::Child> = {
-        let _ = cmd;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "a status line passthrough is not supported on Windows",
-        ))
-    };
-    let mut child = match spawned {
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(chimaera_core::proc::TREE_CREATION_FLAGS);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             eprintln!("chimaera {SUBCOMMAND}: your status line did not start: {error}");
@@ -843,23 +903,308 @@ fn user_line(cmd: &str, input: &Input, rest: &mut (impl Read + Send), out: &mut 
             return 127;
         }
     };
+    let tree = chimaera_core::proc::ProcessTree::adopt(child.id()).ok();
+    let deadline = Instant::now() + limit;
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    // The output is read on a thread of its own that nobody joins: past the
+    // limit a process that left the tree (a `setsid`, a job breakaway) may
+    // hold the pipe open, and the run must still end.
+    let (chunks, output) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if chunks.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    } else {
+        drop(chunks);
+    }
+    let mut timed_out = false;
     // Fed from a thread while its output is read here: neither side's pipe
     // buffer may fill and stall the other, and a command that never reads
-    // its input must not stall us.
+    // its input must not stall us. Ending the line at the limit closes its
+    // end of the input, which ends the feed.
     std::thread::scope(|scope| {
         if let Some(stdin) = stdin {
             scope.spawn(move || feed_line(stdin, input, rest));
         }
-        if let Some(mut stdout) = stdout {
-            std::io::copy(&mut stdout, out).ok();
+        loop {
+            match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => {
+                    out.write_all(&chunk).ok();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        // The output ended; the shell exits with it, normally at once.
+        timed_out = timed_out || !exits_by(&mut child, deadline);
+        if timed_out {
+            if let Some(tree) = &tree {
+                tree.kill();
+            }
+            child.kill().ok();
         }
     });
+    if timed_out {
+        eprintln!(
+            "chimaera {SUBCOMMAND}: your status line ran past {} s and was stopped",
+            limit.as_secs()
+        );
+        child.wait().ok();
+        return TIMED_OUT;
+    }
     match child.wait() {
         Ok(status) => exit_code(status),
         Err(_) => 1,
     }
+}
+
+/// Whether `child` exits before `deadline`.
+fn exits_by(child: &mut std::process::Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// The command that runs the user's line. Unix: `sh -c`, as the agents do.
+#[cfg(unix)]
+fn user_line_command(cmd: &str) -> std::process::Command {
+    let mut command = chimaera_core::proc::command("sh");
+    command.arg("-c").arg(cmd);
+    command
+}
+
+/// Windows: the user's command runs through the shell that ran this one
+/// (its parent process), as that shell's agent runs a status line, so it
+/// means what it meant there. Claude Code runs both through Git Bash when
+/// it finds one, else PowerShell; an agent that starts it some other way
+/// gets `cmd.exe /d /s /c`, Node's `shell: true`.
+#[cfg(windows)]
+fn user_line_command(cmd: &str) -> std::process::Command {
+    let shell = parent_image()
+        .and_then(|image| ShellKind::of(&image).map(|kind| (kind, image)))
+        .unwrap_or_else(|| (ShellKind::Cmd, comspec()));
+    shell_command(shell.0, &shell.1, cmd)
+}
+
+/// A shell a status line command may have been run through, by how it
+/// takes a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum ShellKind {
+    /// `bash`, `sh` and kin: `-c <command>`.
+    Posix,
+    /// Windows PowerShell or PowerShell 7: `-Command <command>`.
+    PowerShell,
+    /// `cmd.exe`: `/d /s /c "<command>"`.
+    Cmd,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ShellKind {
+    /// The kind of shell an executable is, by its file name; `None` for one
+    /// that isn't a shell (an agent that started this command itself).
+    fn of(image: &Path) -> Option<Self> {
+        let stem = image.file_stem()?.to_str()?.to_ascii_lowercase();
+        match stem.as_str() {
+            "bash" | "sh" | "dash" | "zsh" | "ksh" => Some(Self::Posix),
+            "pwsh" | "powershell" => Some(Self::PowerShell),
+            "cmd" => Some(Self::Cmd),
+            _ => None,
+        }
+    }
+}
+
+/// The arguments Claude Code (2.1.337) gives PowerShell for a command it
+/// runs as a hook or status line, `cmd` its own: the profile and prompts
+/// off, the execution policy bypassed unless
+/// `CLAUDE_CODE_POWERSHELL_RESPECT_EXECUTION_POLICY` is set, `${VAR}` of
+/// its three variables read from the environment, and its exit-code
+/// epilogue, which keeps a failing last command from failing the run.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_args(cmd: &str, respect_policy: bool) -> Vec<String> {
+    let mut args = vec!["-NoProfile".to_string(), "-NonInteractive".to_string()];
+    if !respect_policy {
+        args.extend(["-ExecutionPolicy".to_string(), "Bypass".to_string()]);
+    }
+    let mut cmd = cmd.to_string();
+    for var in [
+        "CLAUDE_PROJECT_DIR",
+        "CLAUDE_PLUGIN_ROOT",
+        "CLAUDE_PLUGIN_DATA",
+    ] {
+        cmd = cmd.replace(&format!("${{{var}}}"), &format!("${{env:{var}}}"));
+    }
+    args.push("-Command".to_string());
+    args.push(format!(
+        "{cmd}\n; if (-not $?) {{ if ($LASTEXITCODE -eq 2) {{ exit 2 }} }}"
+    ));
+    args
+}
+
+/// A command for Git Bash as Claude Code (2.1.337) hands it over on
+/// Windows: one whose first word names a `.sh` file runs through `bash`
+/// (Windows can't start a script by itself). The first word is read as
+/// bash reads it: quotes join, a backslash takes the next character.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bash_line(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    let mut first = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                for q in chars.by_ref() {
+                    if q == c {
+                        break;
+                    }
+                    first.push(q);
+                }
+            }
+            '\\' if chars.peek().is_some() => first.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => first.push(c),
+        }
+    }
+    if first.ends_with(".sh") {
+        format!("bash {cmd}")
+    } else {
+        cmd.to_string()
+    }
+}
+
+/// The user's command for `shell` at `image`. `cmd.exe` takes its command
+/// line as it is (`/s` strips the outer quotes), so it is passed raw.
+#[cfg(windows)]
+fn shell_command(kind: ShellKind, image: &Path, cmd: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = chimaera_core::proc::command(image);
+    match kind {
+        ShellKind::Posix => {
+            command.arg("-c").arg(bash_line(cmd));
+        }
+        ShellKind::PowerShell => {
+            let respect =
+                std::env::var_os("CLAUDE_CODE_POWERSHELL_RESPECT_EXECUTION_POLICY").is_some();
+            command.args(powershell_args(cmd, respect));
+        }
+        ShellKind::Cmd => {
+            command.raw_arg(format!("/d /s /c \"{cmd}\""));
+        }
+    }
+    command
+}
+
+/// `%ComSpec%`, else `cmd.exe` in the system folder.
+#[cfg(windows)]
+fn comspec() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            PathBuf::from(root).join("System32").join("cmd.exe")
+        })
+}
+
+/// The executable of this process's parent, while it runs: the shell an
+/// agent ran this command through. `None` when it has exited or can't be
+/// read, or when the parent id now names a process started after this one
+/// (the id was reused).
+#[cfg(windows)]
+fn parent_image() -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let own = std::process::id();
+    // SAFETY: a process snapshot; the handle is closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut parent = None;
+    // SAFETY: zeroed is a valid PROCESSENTRY32W; dwSize is set before use.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the snapshot handle is open and `entry` is sized.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32ProcessID == own {
+            parent = Some(entry.th32ParentProcessID);
+            break;
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: closing the snapshot handle this function opened.
+    unsafe { CloseHandle(snapshot) };
+    let parent = parent.filter(|pid| *pid != 0)?;
+
+    let created = |process| {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the handle is open with query rights; the four FILETIMEs
+        // outlive the call.
+        let ok =
+            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0)
+            .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    };
+    // SAFETY: opening a process for limited queries; closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
+    if process.is_null() {
+        return None;
+    }
+    // SAFETY: the pseudo handle needs no closing.
+    let ours = created(unsafe { GetCurrentProcess() });
+    let image = (|| {
+        if created(process)? > ours? {
+            return None;
+        }
+        let mut name = vec![0u16; 32 * 1024];
+        let mut len = name.len() as u32;
+        // SAFETY: the handle is open; `name` holds `len` UTF-16 units and
+        // outlives the call, which writes back how many it used.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
+        };
+        (ok != 0).then(|| {
+            use std::os::windows::ffi::OsStringExt;
+            PathBuf::from(OsString::from_wide(&name[..len as usize]))
+        })
+    })();
+    // SAFETY: closing the handle this function opened.
+    unsafe { CloseHandle(process) };
+    image
 }
 
 /// Write the input to the user's line: what was read, then the rest of
@@ -980,6 +1325,7 @@ mod tests {
             session_id: "s-test1".into(),
             header: header.to_path_buf(),
             passthrough: None,
+            passthrough_file: None,
         }
     }
 
@@ -1038,6 +1384,7 @@ mod tests {
                 session_id: "s-ab12".into(),
                 header: header.to_path_buf(),
                 passthrough: None,
+                passthrough_file: None,
             }
         );
         let parsed = parse(args(&[
@@ -1053,6 +1400,29 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(parsed.passthrough.as_deref(), Some("my-line --short"));
+        let parsed = parse(args(&[
+            "statusline",
+            "--port",
+            "1",
+            "--session",
+            "s-1",
+            "--header",
+            "h",
+            "--passthrough-file",
+            "/run/u/agents/s-1-statusline.user",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.passthrough_file.as_deref(),
+            Some(Path::new("/run/u/agents/s-1-statusline.user"))
+        );
+        let user = Path::new("/run/u/agents/s-ab12-statusline.user");
+        let line = command_for(exe, Mode::StatusLine, 4242, "s-ab12", header, Some(user)).unwrap();
+        if cfg!(windows) {
+            assert!(line.ends_with(" --passthrough-file /run/u/agents/s-ab12-statusline.user"));
+        } else {
+            assert!(line.ends_with(" --passthrough-file '/run/u/agents/s-ab12-statusline.user'"));
+        }
         assert_eq!(
             parse(args(&[
                 "session-start",
@@ -1099,6 +1469,30 @@ mod tests {
                 "h",
                 "--passthrough",
                 "x",
+            ],
+            &[
+                "session-start",
+                "--port",
+                "1",
+                "--session",
+                "s-1",
+                "--header",
+                "h",
+                "--passthrough-file",
+                "x",
+            ],
+            &[
+                "statusline",
+                "--port",
+                "1",
+                "--session",
+                "s-1",
+                "--header",
+                "h",
+                "--passthrough",
+                "x",
+                "--passthrough-file",
+                "y",
             ],
             &["paint"],
             &[],
@@ -1531,7 +1925,7 @@ mod tests {
     }
 
     /// Unix: a path holding a single quote reaches the binary unchanged
-    /// through `sh -c`, as does the user's own command.
+    /// through `sh -c`, as does the user's own command file's.
     // Runs `sh`.
     #[cfg(unix)]
     #[test]
@@ -1545,15 +1939,8 @@ mod tests {
         std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let header = dir.join("s-1-statusline.hdr");
-        let line = command_for(
-            &exe,
-            Mode::StatusLine,
-            43999,
-            "s-1",
-            &header,
-            Some("my-line --say 'it''s'"),
-        )
-        .unwrap();
+        let user = dir.join("s-1-statusline.user");
+        let line = command_for(&exe, Mode::StatusLine, 43999, "s-1", &header, Some(&user)).unwrap();
         let ran = std::process::Command::new("sh")
             .arg("-c")
             .arg(&line)
@@ -1561,6 +1948,7 @@ mod tests {
             .unwrap();
         assert!(ran.status.success(), "{line}");
         let header = header.to_str().unwrap().to_string();
+        let user = user.to_str().unwrap().to_string();
         assert_eq!(
             String::from_utf8(ran.stdout)
                 .unwrap()
@@ -1575,9 +1963,264 @@ mod tests {
                 "s-1",
                 "--header",
                 header.as_str(),
-                "--passthrough",
-                "my-line --say 'it''s'",
+                "--passthrough-file",
+                user.as_str(),
             ]
         );
+    }
+
+    fn whole(bytes: &[u8]) -> Input {
+        Input {
+            bytes: bytes.to_vec(),
+            whole: true,
+        }
+    }
+
+    /// A shell command for the platform's own shell: `sh -c` on Unix,
+    /// `cmd.exe /d /s /c` on Windows (the fallback when no shell ran us).
+    fn platform_line(unix: &str, windows: &str) -> std::process::Command {
+        if cfg!(windows) {
+            user_line_command_for_test(windows)
+        } else {
+            user_line_command_for_test(unix)
+        }
+    }
+
+    #[cfg(unix)]
+    fn user_line_command_for_test(cmd: &str) -> std::process::Command {
+        user_line_command(cmd)
+    }
+
+    #[cfg(windows)]
+    fn user_line_command_for_test(cmd: &str) -> std::process::Command {
+        shell_command(ShellKind::Cmd, &comspec(), cmd)
+    }
+
+    /// The user's command rides a file: present, it renders with the
+    /// agent's input; gone (scrubbed) or blank, the run prints nothing and
+    /// exits 0, as with no line of theirs.
+    #[test]
+    fn a_passthrough_file_renders_the_users_line_or_nothing() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-agent-hook-file");
+        let header = session(&dir, "K");
+        let (_held, port) = refusing_port();
+        let user = dir.join("s-test1-statusline.user");
+        let mut c = call(Mode::StatusLine, port, &header);
+        c.passthrough_file = Some(user.clone());
+
+        let line = if cfg!(windows) {
+            "echo off& set /p L=& call echo got:%L%& exit /b 3"
+        } else {
+            "read -r line && printf 'got:%s' \"$line\"; exit 3"
+        };
+        // The daemon's file, with the blank lines a settings value may have.
+        std::fs::write(&user, format!("\n  {line}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            let mut out = Vec::new();
+            assert_eq!(exec(&c, b"{\"model\":{}}\n\n", &mut out), 3);
+            assert_eq!(String::from_utf8(out).unwrap(), "got:{\"model\":{}}");
+        }
+        assert_eq!(read_user_command(&user).as_deref(), Some(line));
+
+        for absent in [None, Some(""), Some("  \n\t\n")] {
+            match absent {
+                None => std::fs::remove_file(&user).unwrap(),
+                Some(text) => std::fs::write(&user, text).unwrap(),
+            }
+            let mut out = Vec::new();
+            assert_eq!(exec(&c, b"{\"model\":{}}", &mut out), 0);
+            assert!(out.is_empty(), "{absent:?}");
+        }
+        // One past the cap is not a command.
+        std::fs::write(&user, vec![b'x'; MAX_USER_COMMAND as usize + 1]).unwrap();
+        assert_eq!(read_user_command(&user), None);
+    }
+
+    /// The user's line gets the input and its output and exit code are the
+    /// run's, through the platform's shell; a failing one keeps its code.
+    #[test]
+    fn the_users_line_output_and_code_pass_through() {
+        let mut out = Vec::new();
+        let code = run_user_line(
+            platform_line(
+                "read -r l; printf 'ok:%s' \"$l\"",
+                "echo off& set /p L=& call echo ok:%L%",
+            ),
+            &whole(b"{\"a\":\"b c\"}\n"),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_secs(20),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap().trim_end(),
+            "ok:{\"a\":\"b c\"}"
+        );
+
+        let mut out = Vec::new();
+        let code = run_user_line(
+            platform_line("printf partial; exit 7", "echo partial& exit /b 7"),
+            &whole(b"{}"),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_secs(20),
+        );
+        assert_eq!(code, 7);
+        assert_eq!(String::from_utf8(out).unwrap().trim_end(), "partial");
+
+        // A shell that can't start: sh's code for that, nothing printed.
+        let mut out = Vec::new();
+        let missing = chimaera_core::test_support::temp_path("chimaera-agent-hook-noshell")
+            .join("no-such-shell");
+        let code = run_user_line(
+            chimaera_core::proc::command(missing),
+            &whole(b"{}"),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_secs(20),
+        );
+        assert_eq!(code, 127);
+        assert!(out.is_empty());
+    }
+
+    /// A line that runs past the limit is stopped, with what it printed so
+    /// far kept, even when it left a grandchild holding its output (Windows:
+    /// the job ends the whole tree) and never reads its input.
+    #[test]
+    fn a_slow_users_line_is_stopped_at_the_limit() {
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let code = run_user_line(
+            platform_line(
+                "printf partial; sleep 30; printf never",
+                "echo partial& ping -n 30 127.0.0.1 >nul& echo never",
+            ),
+            // More than a pipe buffer, never read by the line.
+            &whole(&vec![b'x'; 256 * 1024]),
+            &mut std::io::empty(),
+            &mut out,
+            Duration::from_millis(1500),
+        );
+        let took = started.elapsed();
+        assert_eq!(code, TIMED_OUT);
+        assert_eq!(String::from_utf8(out).unwrap().trim_end(), "partial");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn shells_are_known_by_their_file_names() {
+        for (image, kind) in [
+            (
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                Some(ShellKind::Posix),
+            ),
+            (r"C:\Program Files\Git\bin\BASH.EXE", Some(ShellKind::Posix)),
+            (r"C:\msys64\usr\bin\sh.exe", Some(ShellKind::Posix)),
+            ("/bin/sh", Some(ShellKind::Posix)),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                Some(ShellKind::PowerShell),
+            ),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Some(ShellKind::PowerShell),
+            ),
+            (r"C:\Windows\System32\cmd.exe", Some(ShellKind::Cmd)),
+            (r"C:\Users\u\.local\bin\claude.exe", None),
+            (r"C:\tools\agy.exe", None),
+        ] {
+            let image = image.replace('\\', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(ShellKind::of(Path::new(&image)), kind, "{image}");
+        }
+    }
+
+    /// PowerShell gets Claude Code's own arguments for a status line.
+    #[test]
+    fn powershell_runs_the_line_as_claude_code_does() {
+        assert_eq!(
+            powershell_args("& \"C:\\x y\\line.ps1\" ${CLAUDE_PROJECT_DIR}", false),
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "& \"C:\\x y\\line.ps1\" ${env:CLAUDE_PROJECT_DIR}\n; \
+                 if (-not $?) { if ($LASTEXITCODE -eq 2) { exit 2 } }",
+            ]
+        );
+        assert_eq!(
+            powershell_args("x", true)[..3],
+            ["-NoProfile", "-NonInteractive", "-Command"]
+        );
+    }
+
+    /// Git Bash gets a `.sh` first word through `bash`, as Claude Code
+    /// hands it over on Windows; anything else as it is.
+    #[test]
+    fn a_shell_script_first_word_runs_through_bash() {
+        for (cmd, line) in [
+            ("~/.claude/line.sh", "bash ~/.claude/line.sh"),
+            (
+                "'C:/My Tools/line.sh' --x",
+                "bash 'C:/My Tools/line.sh' --x",
+            ),
+            (r"C:/My\ Tools/line.sh", r"bash C:/My\ Tools/line.sh"),
+            ("node line.js", "node line.js"),
+            ("line.shx", "line.shx"),
+            ("echo a.sh", "echo a.sh"),
+        ] {
+            assert_eq!(bash_line(cmd), line, "{cmd}");
+        }
+    }
+
+    /// Windows: each shell an agent may run the line through takes it with
+    /// its own syntax, quotes and all, and gets the agent's input.
+    #[cfg(windows)]
+    #[test]
+    fn windows_shells_run_the_line_in_their_own_syntax() {
+        let input = whole("{\"model\":{\"id\":\"opus\"},\"cwd\":\"C:\\\\a b\"}\n".as_bytes());
+        let run = |kind, image: &Path, cmd: &str| {
+            let mut out = Vec::new();
+            let code = run_user_line(
+                shell_command(kind, image, cmd),
+                &input,
+                &mut std::io::empty(),
+                &mut out,
+                Duration::from_secs(30),
+            );
+            (code, String::from_utf8_lossy(&out).trim_end().to_string())
+        };
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        assert_eq!(
+            run(
+                ShellKind::PowerShell,
+                &powershell,
+                "$j = [Console]::In.ReadToEnd() | ConvertFrom-Json; \"ps: $($j.model.id) in $($j.cwd)\"",
+            ),
+            (0, "ps: opus in C:\\a b".to_string())
+        );
+        assert_eq!(
+            run(
+                ShellKind::Cmd,
+                &comspec(),
+                "echo \"quoted & kept\"& findstr opus >nul && echo found"
+            ),
+            (0, "\"quoted & kept\"\r\nfound".to_string())
+        );
+        // Git Bash, where installed (it is on CI's Windows runners).
+        let bash = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+        if bash.exists() {
+            assert_eq!(
+                run(
+                    ShellKind::Posix,
+                    bash,
+                    "printf 'sh:%s' \"$(cat | tr -d '\\r')\" | head -c 30"
+                ),
+                (0, "sh:{\"model\":{\"id\":\"opus\"},\"cwd".to_string())
+            );
+        }
     }
 }

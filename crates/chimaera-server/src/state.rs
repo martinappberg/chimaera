@@ -44,6 +44,10 @@ pub(crate) struct AppState {
     /// session id -> the scheme ("light"/"dark") it was spawned/themed for;
     /// resurrection re-themes successors with it. Pruned by the reconciler.
     pub(crate) session_themes: Mutex<HashMap<String, String>>,
+    /// The program each plain terminal runs (`terminal_shell`), so a
+    /// restart restores the same shell whatever `terminal.shell` says by
+    /// then. Pruned with the theme map.
+    pub(crate) session_shells: Mutex<HashMap<String, String>>,
     /// What the daemon knows about newer releases (see `update`).
     pub(crate) update: Mutex<update::UpdateStatus>,
     /// The newest known upstream release per agent CLI (see `agent_updates`):
@@ -341,6 +345,7 @@ impl AppState {
             recents_epoch: std::sync::atomic::AtomicU64::new(0),
             ledger: Mutex::new(ledger::LedgerStore::new(data_dir.join("sessions.json"))),
             session_themes: Mutex::new(HashMap::new()),
+            session_shells: Mutex::new(HashMap::new()),
             update: Mutex::new(update::UpdateStatus::default()),
             update_epoch: std::sync::atomic::AtomicU64::new(0),
             update_check: tokio::sync::Mutex::new(()),
