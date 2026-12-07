@@ -802,6 +802,10 @@ pub(crate) fn finish_quit(app: &AppHandle) {
 /// SIGTERM (macOS asks through `terminate:` first, see `unsaved`; Windows
 /// through `WM_ENDSESSION`, which tao turns into `RunEvent::Exit`). Nobody is
 /// there to answer an unsaved-edits prompt, so this does not ask.
+///
+/// A second SIGTERM or SIGHUP ends the process at once, as it would have
+/// without this handler: a teardown that hangs must not leave a process that
+/// no polite signal can end any more.
 #[cfg(unix)]
 fn quit_on_signal(app: &AppHandle) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -816,12 +820,20 @@ fn quit_on_signal(app: &AppHandle) {
             );
             return;
         };
-        let what = tokio::select! {
-            _ = term.recv() => "SIGTERM",
-            _ = hup.recv() => "SIGHUP",
-        };
-        tracing::info!(signal = what, "quitting on a signal");
-        finish_quit(&app);
+        let mut quitting = false;
+        loop {
+            let (what, number) = tokio::select! {
+                _ = term.recv() => ("SIGTERM", nix::libc::SIGTERM),
+                _ = hup.recv() => ("SIGHUP", nix::libc::SIGHUP),
+            };
+            if quitting {
+                tracing::warn!(signal = what, "a second signal while quitting; exiting now");
+                std::process::exit(128 + number);
+            }
+            quitting = true;
+            tracing::info!(signal = what, "quitting on a signal");
+            finish_quit(&app);
+        }
     });
 }
 

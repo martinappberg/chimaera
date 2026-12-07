@@ -180,11 +180,17 @@ conversation. All five chat providers retain their native resume handle through 
   stops the daemon. SIGINT/SIGTERM does the same graceful stop, and so does SIGHUP (a closed terminal
   or dropped ssh session in front of a foreground `chimaera serve`), unless the daemon started with
   SIGHUP ignored: `--daemonize` ignores it before detaching, because sshd hangs up on a remote start.
+  (`run()` reads that disposition first thing, without changing it, so no child ever inherits a
+  disposition the daemon did not choose.)
 - **On Windows**, where there is no SIGTERM, `POST /api/v1/stop` (bearer-authed) is the graceful
   path SIGTERM takes on Unix: ledger final flush plus the restart `Handoff`, so sessions come back on
   the next start. `chimaera kill` and the app's updater use it, falling back to `TerminateProcess`
   (sessions lost). `shutdown` is unchanged. Child process trees end via Job Objects
-  (`chimaera_core::proc::ProcessTree`) rather than process-group signals. A sign-out, restart or
+  (`chimaera_core::proc::ProcessTree`) rather than process-group signals; the graceful stop's last
+  step hangs every terminal up (`SessionManager::hang_up_all_for_exit`), so its console programs end
+  and the programs with windows it started live on, as with a closed tab
+  ([what a closed tab ends](terminals.md#kill--last-words)); a daemon that dies instead takes
+  everything its terminals started with it. A sign-out, restart or
   shutdown runs the same graceful stop: `WM_ENDSESSION` to a hidden window the detached daemon owns,
   or the console's close/logoff/shutdown event for a daemon in a console (`session_end.rs`).
 - **Where it lives.** `api/shutdown.rs` (`delete_all_sessions`, `shutdown`, `kill_all_chat`),

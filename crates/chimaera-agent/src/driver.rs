@@ -583,7 +583,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     let handshake = tokio::select! {
         biased;
         _ = io.kill.changed() => {
-            guard.terminate();
+            guard.terminate().await;
             drop(sink);
             let status = guard.shutdown(KILL_GRACE).await;
             let _ = io.events.send(AgentEvent::Exited { status }).await;
@@ -786,7 +786,7 @@ pub async fn run_driver<D: Driver>(driver: D, spec: SpawnSpec, mut io: DriverIo)
     // its own exit status for the at-birth classification below.
     let stopping = tokio::time::Instant::now();
     if !matches!(exit, DriverExit::Clean(_)) {
-        guard.terminate();
+        guard.terminate().await;
     }
     // Close stdin (the polite shutdown both protocols honor) so a child blocked
     // on read wakes, then reap with a bounded wait. A normally-exiting child

@@ -519,6 +519,38 @@ impl Manifest {
             proc::pid_alive(self.pid)
         }
     }
+
+    /// Windows: whether the recorded pid is still the daemon this manifest
+    /// records: alive, and created within [`Manifest::start_window`].
+    /// Windows recycles pids quickly, so a live pid alone proves nothing.
+    #[cfg(windows)]
+    pub fn is_this_daemon(&self) -> bool {
+        self.is_alive()
+            && proc::pid_started_at(self.pid)
+                .is_some_and(|secs| self.start_window().contains(&secs))
+    }
+
+    /// Windows: end the recorded daemon (`TerminateProcess`), only while
+    /// its pid still names it ([`proc::kill_pid_started_within`]). Returns
+    /// whether the request was delivered.
+    #[cfg(windows)]
+    pub fn end_this_daemon(&self) -> bool {
+        proc::kill_pid_started_within(self.pid, self.start_window())
+    }
+
+    /// Windows: the creation times (Unix seconds) a process may have and
+    /// still be the daemon this manifest records. Its startup (handoff,
+    /// listener) runs before `started_at` is read, which is truncated to
+    /// whole seconds; a pid recycled after the daemon died names a process
+    /// created after `started_at`, outside this window.
+    #[cfg(windows)]
+    pub fn start_window(&self) -> std::ops::RangeInclusive<u64> {
+        /// How long before writing its manifest a daemon may have started.
+        const STARTUP_SECS: u64 = 600;
+        /// Clock slack for a start time read after the process began.
+        const CLOCK_SLACK_SECS: u64 = 2;
+        self.started_at.saturating_sub(STARTUP_SECS)..=self.started_at + CLOCK_SLACK_SECS
+    }
 }
 
 /// This machine's node name — `gethostname(2)`, the value `uname -n` prints

@@ -277,7 +277,10 @@ async fn stop_local(m: &Manifest) -> anyhow::Result<()> {
 /// unix one. A daemon still alive after that, or one that refused the
 /// request, is terminated: unlike a unix daemon it cannot be left running
 /// while its executable is replaced, and every caller has already decided
-/// that its sessions may end.
+/// that its sessions may end. Windows recycles pids quickly, so the pid is
+/// waited on and ended only while it still names the daemon the manifest
+/// records (its creation time, [`Manifest::is_this_daemon`]), as
+/// `chimaera kill` does.
 #[cfg(windows)]
 async fn stop_local(m: &Manifest) -> anyhow::Result<()> {
     tracing::info!("stopping local daemon (pid {})", m.pid);
@@ -293,7 +296,7 @@ async fn stop_local(m: &Manifest) -> anyhow::Result<()> {
         m.pid,
         if asked { "within 10s" } else { "on request" }
     );
-    chimaera_core::proc::kill_pid(m.pid);
+    m.end_this_daemon();
     if exited_within(m, Duration::from_secs(5)).await {
         return Ok(());
     }
@@ -320,12 +323,12 @@ fn request_stop(port: u16, token: &str) -> bool {
 async fn exited_within(m: &Manifest, limit: Duration) -> bool {
     let step = Duration::from_millis(100);
     for _ in 0..(limit.as_millis() / step.as_millis()) {
-        if !m.is_alive() {
+        if !m.is_this_daemon() {
             return true;
         }
         tokio::time::sleep(step).await;
     }
-    !m.is_alive()
+    !m.is_this_daemon()
 }
 
 /// Stop the running local daemon, if any, so its executable can be replaced

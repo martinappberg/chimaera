@@ -30,7 +30,7 @@ One line each; the full ownership per file is in the
 | `main.rs` | The 3-role argv dispatch, after the `agent-hook` and `--relay-terminal` checks (order is load-bearing). |
 | `Entitlements.plist` · `Info.plist` | Hardened-runtime entitlements (Wasmtime's executable memory, the microphone); the microphone usage string and the ATS exception that lets pane views load `<label>.localhost` app origins over http. |
 | `command_manifest.rs` | The daemon command vocabulary for build-time permissions and runtime grants; `COMMAND_AUTHORITY` classes every command. |
-| `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout), and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
+| `shell.rs` | App-global `Shell` state, the Tauri `Builder` (`run`), window lifecycle, the quit teardown (also on SIGTERM/SIGHUP on Unix, `quit_on_signal`: a Linux logout; a second signal exits at once), and the host boundary: web-view-scoped grants, per-window delivery, the caller checks. |
 | `shell/commands.rs` | The IPC command surface: thin delegators, each own-host or local-only command checks its caller first. |
 | `shell/commands.rs::open_external` | The ONLY route from a rendered link to the user's browser; **http/https only**. |
 | `shell/commands.rs::copy_file_to_clipboard` / `reveal_in_file_manager` · `dropped_paths` | A path handed to the OS, and where a dropped file lives (macOS: the drag pasteboard; Windows: `shell/webview_drop.rs`). **Local windows only.** |
@@ -44,7 +44,7 @@ One line each; the full ownership per file is in the
 | `shell/office.rs` | "Open in PowerPoint": in place locally, a hash-guarded round trip for another host's deck. |
 | `shell/native_view.rs` + `shell/native_view/mac.rs` · `win.rs` | Pane views as web views the shell owns (a `WKWebView` on macOS, a WebView2 controller on Windows), and the agent browser's app engine (`native_view_drive`). |
 | `shell/mission_control.rs` · `shell/print_frame.rs` | macOS: Mission Control detection; a frame's `window.print()`. |
-| `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band). |
+| `daemon.rs` | Launch/adopt the local daemon on every platform (version parity, update recovery; Windows stops it in-band, then ends the pid only while it is still the manifest's daemon: `Manifest::end_this_daemon`). |
 | `askpass.rs` | The `SSH_ASKPASS` ↔ shell protocol for in-app password/Duo prompts; bounded, cancel-aware. |
 | `appearance.rs` | The per-host first-paint palette cache. |
 | `notify.rs` · `notify/win.rs` · `notify/taskbar.rs` · `notify/toast_identity.rs` | The platform notifier, and which of Chimaera's bundled sounds (`Sound`) a notification plays. On macOS the sounds are copied into `~/Library/Sounds` at launch under names taken from their bytes (`install_sounds`), and a notification names one only once it is there: Notification Center remembers a name it failed to find. Windows (`win.rs`): WinRT toasts posted silent while the app plays the WAV itself (only when Windows would sound the toast), tagged so they can be taken back, and a click from the notification centre reaching the app through an in-process COM toast activator; `taskbar.rs`: the Dock badge and bounce as a drawn taskbar overlay icon on every window and a taskbar flash; `toast_identity.rs`: the AppUserModelID toasts and the taskbar use, and the activator's CLSID on the Start-menu shortcut. |

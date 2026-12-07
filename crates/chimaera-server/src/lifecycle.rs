@@ -10,6 +10,10 @@ use crate::{app, AppState, ServerConfig};
 
 /// Bind on 127.0.0.1, write the manifest, and serve until SIGINT/SIGTERM.
 pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
+    // Read before anything installs a SIGHUP handler of its own (tokio's
+    // replaces the disposition) or starts a child that would inherit it.
+    #[cfg(unix)]
+    let sighup_ignored = sighup_ignored();
     // This process's own path, resolved before an update can replace the
     // file under us (`agent_hook::live_exe`); the build's pinned copy that
     // sessions' hooks run is placed below, past the one-daemon refusal.
@@ -287,7 +291,12 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         .with_graceful_shutdown({
             let state = state.clone();
             async move {
-                shutdown_signal(state).await;
+                shutdown_signal(
+                    state,
+                    #[cfg(unix)]
+                    sighup_ignored,
+                )
+                .await;
                 // A prelude capture runs on a blocking task: the graceful
                 // drain waits for the spawn request awaiting it, and the
                 // runtime's shutdown for the task, each up to its 30 s
@@ -385,6 +394,14 @@ pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
         })
         .await;
     }
+
+    // Terminals end with this process, as their PTYs' hangup ends them on
+    // Unix; on Windows that is their consoles closing, and a program with
+    // windows started from one (an editor, a browser) lives on instead of
+    // going with the terminal's kill-on-close job. Last of the session work:
+    // the ledger and handoff above already record them for the next start,
+    // and nothing writes either again (`stopping` is set).
+    state.sessions.hang_up_all_for_exit();
 
     // Only our own record: on a home shared across nodes a daemon on another
     // node may own the file by now, and unlinking it would hide that live
@@ -1142,24 +1159,23 @@ pub(crate) async fn stop(
 }
 
 /// Whether this process's SIGHUP disposition is "ignore": inherited through
-/// `exec` from `--daemonize` or `nohup`. Asked by swapping in "ignore" and
-/// putting back whatever was there, so call it before this process installs
-/// a SIGHUP handler of its own (tokio's replaces the disposition).
+/// `exec` from `--daemonize` or `nohup`. Read without changing it (a null
+/// new action), so no thread or child ever sees a disposition this process
+/// did not choose; call it before this process installs a SIGHUP handler of
+/// its own (tokio's replaces the disposition). Unreadable counts as ignored:
+/// the daemon then stays up on a hangup, as it would under `nohup`.
 #[cfg(unix)]
 fn sighup_ignored() -> bool {
-    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-    let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-    // SAFETY: installs no Rust handler; the previous action is restored at
-    // once, unchanged, when it was not "ignore".
-    match unsafe { sigaction(Signal::SIGHUP, &ignore) } {
-        Ok(old) if matches!(old.handler(), SigHandler::SigIgn) => true,
-        Ok(old) => {
-            // SAFETY: as above; `old` is the action the kernel just returned.
-            let _ = unsafe { sigaction(Signal::SIGHUP, &old) };
-            false
-        }
-        Err(_) => true,
+    use nix::libc;
+    let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action only reads the current one into `old`,
+    // which outlives the call.
+    if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), old.as_mut_ptr()) } != 0 {
+        return true;
     }
+    // SAFETY: the call succeeded, so it filled `old` (zeroed before).
+    let old = unsafe { old.assume_init() };
+    old.sa_sigaction == libc::SIG_IGN
 }
 
 /// How long `stop` lets its reply flush before the graceful drain begins.
@@ -1169,7 +1185,7 @@ const STOP_REPLY_GRACE: Duration = Duration::from_millis(200);
 /// SIGHUP is received (Windows: the end of the session or of the daemon's
 /// console, through `session_end`), or when an in-band `POST /shutdown` or
 /// `POST /stop` signals `state.shutdown`.
-async fn shutdown_signal(state: Arc<AppState>) {
+async fn shutdown_signal(state: Arc<AppState>, #[cfg(unix)] sighup_ignored: bool) {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(%err, "failed to install ctrl-c handler");
@@ -1199,7 +1215,7 @@ async fn shutdown_signal(state: Arc<AppState>) {
     // ignoring it: sshd hangs up on a remote start the moment it returns.
     #[cfg(unix)]
     let hangup = async {
-        if sighup_ignored() {
+        if sighup_ignored {
             std::future::pending::<()>().await;
         }
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {

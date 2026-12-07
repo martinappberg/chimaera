@@ -336,3 +336,193 @@ fn mgr_spawn(o: crate::SpawnOpts) -> (std::sync::Arc<SessionManager>, String) {
     let id = mgr.spawn(o).expect("spawn failed").id;
     (mgr, id)
 }
+
+/// A program with windows of its own that stays up without showing one:
+/// `wscript.exe` (a Windows-subsystem image, unlike `cscript.exe`) running a
+/// script that only sleeps. Written to a temp file the test owns.
+fn sleeping_script() -> std::path::PathBuf {
+    let path = chimaera_core::test_support::temp_path(format!(
+        "chimaera-pty-gui-{}-{}.vbs",
+        std::process::id(),
+        chimaera_core::generate_token()
+    ));
+    std::fs::write(&path, "WScript.Sleep 120000\r\n").expect("write the script");
+    path
+}
+
+/// A terminal whose program starts a windowed program (`Start-Process`,
+/// which never waits for it) and a console one attached to the terminal
+/// (`ping -t` with `-NoNewWindow`), prints both pids and waits on the ping.
+fn opener(script: &std::path::Path) -> Option<Vec<String>> {
+    let command = format!(
+        "$w = Start-Process wscript.exe -ArgumentList '\"{}\"' -PassThru; \
+         $p = Start-Process ping.exe -ArgumentList '-t','127.0.0.1' -NoNewWindow -PassThru; \
+         Write-Host \"pids=$($w.Id),$($p.Id);\"; Wait-Process -Id $p.Id",
+        script.display()
+    );
+    Some(vec![
+        "powershell.exe".to_string(),
+        "-NoLogo".to_string(),
+        "-NoProfile".to_string(),
+        "-Command".to_string(),
+        command,
+    ])
+}
+
+/// The `(windowed, console)` pids [`opener`] printed.
+fn opened_pids(screen: &str) -> Option<(u32, u32)> {
+    let rest = screen.split("pids=").nth(1)?;
+    let (w, p) = rest.split(';').next()?.split_once(',')?;
+    Some((w.trim().parse().ok()?, p.trim().parse().ok()?))
+}
+
+/// Ends the processes a test started that are meant to outlive their
+/// terminal, however the test ends.
+struct Reap(Vec<u32>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            chimaera_core::proc::kill_pid(pid);
+        }
+    }
+}
+
+/// Whether `pid` is gone within `limit`.
+async fn ends_within(pid: u32, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while chimaera_core::proc::pid_alive(pid) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+/// How long a console program may take to end after its console closed:
+/// Windows gives its handler for the close event up to 5 s.
+const HANGUP_END: Duration = Duration::from_secs(10);
+
+/// Closing a terminal is its hangup, as on Unix: the console program
+/// attached to it ends, and a program with windows started from it (an
+/// editor, a browser, `Start-Process notepad`) lives on.
+#[tokio::test]
+async fn a_closed_terminal_ends_its_console_programs_and_spares_windowed_ones() {
+    let script = sleeping_script();
+    let (mgr, id) = mgr_spawn(opts(opener(&script)));
+    let screen = wait_screen(&mgr, &id, "pids=").await;
+    let (windowed, console) = opened_pids(&screen).expect("pids on screen");
+    let _reap = Reap(vec![windowed, console]);
+    assert!(chimaera_core::proc::pid_alive(console), "ping not running");
+
+    mgr.kill(&id).expect("kill failed");
+    wait_gone(&mgr, &id).await;
+    assert!(
+        ends_within(console, HANGUP_END).await,
+        "the console program outlived its terminal"
+    );
+    assert!(
+        chimaera_core::proc::pid_alive(windowed),
+        "the windowed program died with its terminal"
+    );
+}
+
+/// Set on the copy of this test binary that [`daemon_ends`] starts as a
+/// stand-in daemon: `graceful` or `crash`.
+const DAEMON_HELPER_ENV: &str = "CHIMAERA_TEST_PTY_DAEMON_HELPER";
+/// The script [`opener`] starts, passed to that helper.
+const DAEMON_HELPER_SCRIPT_ENV: &str = "CHIMAERA_TEST_PTY_DAEMON_SCRIPT";
+
+/// Not a test of its own: a no-op unless [`DAEMON_HELPER_ENV`] is set, when
+/// it is a daemon that owns one terminal running [`opener`]. It prints the
+/// two pids, then either stops as a planned daemon stop does
+/// (`hang_up_all_for_exit`, then exit) or waits to be killed outright.
+#[tokio::test]
+async fn daemon_helper() {
+    let Some(how) = std::env::var_os(DAEMON_HELPER_ENV) else {
+        return;
+    };
+    let script = std::env::var_os(DAEMON_HELPER_SCRIPT_ENV).expect("the script");
+    let (mgr, id) = mgr_spawn(opts(opener(std::path::Path::new(&script))));
+    let screen = wait_screen(&mgr, &id, "pids=").await;
+    let (windowed, console) = opened_pids(&screen).expect("pids on screen");
+    // libtest may already have written `test … ... ` on this line.
+    println!("\nPIDS={windowed},{console};");
+    if how == "graceful" {
+        mgr.hang_up_all_for_exit();
+        std::process::exit(0);
+    }
+    tokio::time::sleep(TIMEOUT).await;
+}
+
+/// Run [`daemon_helper`], end it `how`, and return the pids it printed.
+async fn daemon_ends(how: &str, script: &std::path::Path) -> (u32, u32) {
+    use std::io::{BufRead, BufReader};
+    let exe = std::env::current_exe().expect("test binary");
+    let mut helper = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "tests::windows::daemon_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DAEMON_HELPER_ENV, how)
+        .env(DAEMON_HELPER_SCRIPT_ENV, script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the helper");
+    let stdout = BufReader::new(helper.stdout.take().expect("stdout"));
+    // Read up to the pids, never to the end: the terminal's programs may
+    // hold a copy of the helper's stdout.
+    let pids = tokio::task::spawn_blocking(move || {
+        stdout
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| opened_pids(&line.replace("PIDS=", "pids=")))
+    })
+    .await
+    .expect("read the helper")
+    .expect("the helper's pids");
+    if how == "crash" {
+        let _ = helper.kill();
+    }
+    let _ = tokio::task::spawn_blocking(move || helper.wait()).await;
+    pids
+}
+
+/// A planned daemon stop (a restart, an update) hangs its terminals up as
+/// it exits: the console program ends and the windowed one lives on.
+#[tokio::test]
+async fn a_planned_daemon_stop_spares_windowed_programs() {
+    let script = sleeping_script();
+    let (windowed, console) = daemon_ends("graceful", &script).await;
+    let _reap = Reap(vec![windowed, console]);
+    assert!(
+        ends_within(console, HANGUP_END).await,
+        "the console program outlived the daemon"
+    );
+    assert!(
+        chimaera_core::proc::pid_alive(windowed),
+        "the windowed program died with the daemon"
+    );
+}
+
+/// A daemon killed outright (a crash, a forced kill) leaves nothing of its
+/// terminals behind: the job ends both, the windowed program included.
+#[tokio::test]
+async fn a_killed_daemon_ends_everything_its_terminals_started() {
+    let script = sleeping_script();
+    let (windowed, console) = daemon_ends("crash", &script).await;
+    let _reap = Reap(vec![windowed, console]);
+    assert!(
+        ends_within(console, HANGUP_END).await,
+        "the console program outlived a killed daemon"
+    );
+    assert!(
+        ends_within(windowed, HANGUP_END).await,
+        "the windowed program outlived a killed daemon"
+    );
+}

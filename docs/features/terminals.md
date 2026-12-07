@@ -25,10 +25,12 @@ with Ctrl+C reports exit 130 there, as in a POSIX shell, so it is not listed as 
 `cmd.exe` has no command marks and uses the sentinel exec mode, but its `PROMPT` starts with an
 OSC 7 (`$E]7;file://localhost/$P$E\`, ahead of the user's own `PROMPT` or the default `$P$G`),
 so its folder follows `cd` like the other shells'. The daemon answers ConPTY's startup cursor query
-while no client is attached. A terminal is named after its program, in lower case without `.exe`
-("powershell"; "ping" for `PING.EXE`). Terminal process trees end with their session or the
-daemon (kill-on-close job), the analogue of the Unix PTY hangup; only a program started to break away
-leaves it, so `chimaera serve --daemonize` run in a terminal outlives the tab, as `setsid` does on Unix.
+while no client is attached, and the queries a ConPTY passes on (which ones depends on the Windows
+build; conhost answers the cursor report and DA itself) while no client shows the terminal: a
+parked tab shows nothing, so a TUI started in a background tab still gets its answers, and a tab
+unparked after one went by repaints instead of answering it again (`chimaera_pty::View`). A terminal is named after its program, in lower case without `.exe`
+("powershell"; "ping" for `PING.EXE`). What a closed terminal ends, and what outlives it, is in
+[Kill & last words](#kill--last-words).
 
 **A terminal that runs one program.** `POST /api/v1/sessions` `{"argv": [...]}` (kind "shell")
 runs that program in the terminal in place of the user's shell: no shell integration, no
@@ -404,12 +406,37 @@ official `@xterm/addon-search`; shared routing is described in
 
 ## Kill & last words
 
-- **What & when.** Closing a session politely SIGHUPs the child (so a shell runs exit traps and
-  vanishes tmux-style), escalating to SIGKILL after a grace if it's ignored. A fast-failing process
+- **What & when.** Closing a session (closing its tab, `DELETE /api/v1/sessions/{id}`, "close all")
+  hangs it up: the shell and the programs running on its terminal end, the way a closed terminal
+  window ends them, and a program with windows started from it stays open. A fast-failing process
   still shows its final screen instead of a blank pane.
-- **Where it lives.** `session.rs::kill` (`KILL_ESCALATION_GRACE = 2s`), `lib.rs::kill_all`,
+- **What a closed terminal ends, on each OS.**
+
+  | | macOS, Linux | Windows |
+  |---|---|---|
+  | The hangup | SIGHUP to the shell (it passes it to its jobs), and the PTY closes; SIGKILL to the shell after 2 s if it is still there | the console closes (`ClosePseudoConsole`): every program attached to it gets `CTRL_CLOSE_EVENT` (Node and other libuv programs see SIGHUP) and is ended by Windows once its handler returns or times out (≤ 5 s); the shell is ended after 2 s if it is still there |
+  | Ends | the shell and its foreground and background jobs (`ping`, `npm run dev`, a nested shell) | the shell and every program attached to its console (`ping -t`, `npm run dev`, `Start-Process -NoNewWindow`, a nested shell) |
+  | Lives on | a program in a session of its own (`nohup`, `setsid`, `chimaera serve --daemonize`), and apps with windows (`code .`, `open`, `xdg-open`) | programs with windows (`code .`, `notepad`, `start https://…`, `Start-Process notepad`), programs with a console of their own (`Start-Process ping` opens one, `start cmd`, a hidden helper started with `CREATE_NO_WINDOW`), and `chimaera serve --daemonize` |
+  | Daemon stops (restart, update) | the same: its PTYs close as it exits | the same: it hangs every terminal up as it exits (`hang_up_all_for_exit`) |
+  | Daemon killed or crashed | the PTYs close: as above | everything the terminal started ends, windows included: the terminal's Job Object is kill-on-close until its session hangs up, so nothing is left behind |
+
+  Windows has no process group a hangup can reach, so the terminal's tree is a Job Object. It is
+  kill-on-close while the session lives; the hangup clears that first and then closes the console,
+  so the job is only the backstop for a daemon that dies without closing its consoles. A program
+  that left the console keeps running in the released job. The gap: a console program a terminal
+  program starts on a hidden console of its own (`CREATE_NO_WINDOW`) is not attached and outlives
+  the tab, unless it exits when its parent's pipes close, as most such helpers do.
+- **Where it lives.** `session.rs::kill` (`KILL_ESCALATION_GRACE = 2s`; Windows: `hang_up`, also run
+  when a session whose shell exited is dropped), `lib.rs::kill_all`, `lib.rs::hang_up_all_for_exit`
+  (called last in `lifecycle.rs`' graceful stop), `chimaera_core::proc::ProcessTree::outlive_owner`,
   `lib.rs` (`LastWords`, `LAST_WORDS_MAX_BYTES = 2 MiB`). CLI daemon-stop is a different path
   (`crates/chimaera/src/kill.rs`).
+- **Acceptance checks.** Windows: `cargo test -p chimaera-pty --lib tests::windows`
+  (`a_closed_terminal_ends_its_console_programs_and_spares_windowed_ones`,
+  `a_planned_daemon_stop_spares_windowed_programs`,
+  `a_killed_daemon_ends_everything_its_terminals_started`). Live: in a PowerShell terminal run
+  `notepad`, `Start-Process notepad` and `ping -t 127.0.0.1`, close the tab: both Notepads stay,
+  `ping` ends. The same after a daemon restart.
 - **Key behaviors.** Escalation is a detached thread (non-blocking) — a caller about to `exit()`
   must wait the grace after `kill_all` for the force-kill to land. The reaper snapshots the final
   screen *before* unregistering (a 60ms drain lets the reader catch the last bytes). The daemon ends

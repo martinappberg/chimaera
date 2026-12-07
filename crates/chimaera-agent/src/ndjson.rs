@@ -162,7 +162,8 @@ impl JsonlChild {
                     // resumes the conversation with a fresh agent and must
                     // not find the old one still working on it. A planned
                     // restart ends every agent before it exits anyway
-                    // (`stop_all_for_exit`); nothing here outlives one.
+                    // (`stop_all_for_exit`), sparing only the programs
+                    // with windows it opened (`ChildGuard::end_tree`).
                     if let Err(err) = tree.end_with_owner() {
                         tracing::warn!(%err, bin, "the agent may outlive a crashed daemon");
                     }
@@ -348,14 +349,23 @@ impl ChildGuard {
     /// own. Otherwise this does nothing there: the closed stdin and the
     /// shutdown grace are the only notice, and the grace ends in a kill of the
     /// whole job.
-    pub fn terminate(&self) {
+    ///
+    /// Windows: the break borrows the agent's console under a process-wide
+    /// lock and, while the daemon's own console is closing, waits on the
+    /// thread that handles that close; it runs on a blocking thread, never
+    /// on a reactor worker, and this waits for it.
+    pub async fn terminate(&self) {
         #[cfg(windows)]
         if !self.ctrl_break {
             return;
         }
-        if let Some(pid) = self.child.id() {
-            chimaera_core::proc::terminate_pid(pid);
-        }
+        let Some(pid) = self.child.id() else {
+            return;
+        };
+        #[cfg(unix)]
+        chimaera_core::proc::terminate_pid(pid);
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(move || chimaera_core::proc::terminate_pid(pid)).await;
     }
 
     /// Windows: let [`Self::terminate`] send Ctrl+Break, for an agent whose
@@ -389,9 +399,11 @@ impl ChildGuard {
     /// exit is observed without reaping it (`exited_unreaped`), so its pid,
     /// and with it the group id, cannot be recycled before the group kill.
     ///
-    /// On Windows the job is killed at the same point: when the leader has
+    /// On Windows the job is ended at the same point: when the leader has
     /// exited or the grace has run out. The job handle, not a pid, names the
-    /// tree, so reaping the leader first is safe there.
+    /// tree, so reaping the leader first is safe there. Programs with windows
+    /// the agent opened (a browser, an editor) are spared
+    /// ([`Self::end_tree`]).
     pub async fn shutdown_with_stderr(mut self, grace: Duration) -> (Option<i32>, String) {
         let deadline = Instant::now() + grace;
         #[cfg(unix)]
@@ -408,12 +420,12 @@ impl ChildGuard {
         let status = match tokio::time::timeout(remaining, self.child.wait()).await {
             Ok(Ok(status)) => {
                 #[cfg(windows)]
-                self.kill_tree();
+                self.end_tree().await;
                 status.code()
             }
             _ => {
                 #[cfg(windows)]
-                self.kill_tree();
+                self.end_tree().await;
                 self.child.start_kill().ok();
                 self.child.wait().await.ok().and_then(|s| s.code())
             }
@@ -428,11 +440,16 @@ impl ChildGuard {
         tail.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
-    /// Kill the job once; later calls (the drop after a shutdown) are no-ops.
+    /// End the job once, as a Unix group kill would, except for the
+    /// programs with windows the agent opened and what they started
+    /// (`ProcessTree::end_except_windowed`): a browser it opened for a
+    /// sign-in, an editor it opened on a file. Its console programs, and
+    /// theirs, end. Later calls (the drop after a shutdown) are no-ops.
     #[cfg(windows)]
-    fn kill_tree(&mut self) {
+    async fn end_tree(&mut self) {
         if let Some(tree) = self.tree.take() {
-            tree.kill();
+            // Blocking: it reads executables' headers and waits on exits.
+            let _ = tokio::task::spawn_blocking(move || tree.end_except_windowed()).await;
         }
     }
 }
@@ -452,8 +469,14 @@ impl Drop for ChildGuard {
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+        // The same end as `end_tree`, on a thread of its own: a drop
+        // can't wait, and the sweep blocks.
         #[cfg(windows)]
-        self.kill_tree();
+        if let Some(tree) = self.tree.take() {
+            let _ = std::thread::Builder::new()
+                .name("agent-tree-end".into())
+                .spawn(move || tree.end_except_windowed());
+        }
     }
 }
 
@@ -630,7 +653,7 @@ wait "$native"
             unsafe { nix::libc::getpgid(pid) == pid && pid != nix::libc::getpgrp() }
         };
         let ready = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
-        guard.terminate();
+        guard.terminate().await;
         drop(sink);
         let stopped = if cancel_shutdown {
             // Drop the shutdown future while its grace is still running.
@@ -758,13 +781,63 @@ mod windows_tests {
         let (sink, mut stream, guard) = spawn_leader_with_grandchild().split();
         let (leader, grandchild) = pids(&mut stream).await;
         assert!(pid_alive(grandchild));
-        guard.terminate();
+        guard.terminate().await;
         drop(sink);
         // The leader outlives its closed stdin (it sleeps), so the grace
         // runs out and the job kill ends both.
         guard.shutdown(Duration::from_millis(500)).await;
         assert!(gone(leader).await, "leader survived shutdown");
         assert!(gone(grandchild).await, "grandchild survived shutdown");
+    }
+
+    /// An agent that opened a program with windows (a browser for a sign-in,
+    /// an editor on a file) leaves it open when it stops; its console
+    /// programs end with it. `wscript.exe` sleeping stands in for the
+    /// browser: a program with windows that shows none.
+    #[tokio::test]
+    async fn shutdown_spares_a_window_the_agent_opened() {
+        let script = chimaera_core::test_support::temp_path(format!(
+            "chimaera-agent-gui-{}.vbs",
+            std::process::id()
+        ));
+        std::fs::write(&script, "WScript.Sleep 120000\r\n").unwrap();
+        let command = format!(
+            "$w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+             $g = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1'; \
+             [Console]::Out.WriteLine('{{\"leader\":' + $w.Id + ',\"grandchild\":' + $g.Id + '}}'); \
+             [Console]::Out.Flush(); [Console]::In.ReadToEnd() | Out-Null; Start-Sleep 120",
+            script.display()
+        );
+        let child = JsonlChild::spawn(
+            "powershell.exe",
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                command,
+            ],
+            &std::env::temp_dir(),
+            &[],
+            &[],
+        )
+        .expect("spawn powershell");
+        let (sink, mut stream, guard) = child.split();
+        // `leader` carries the window's pid here.
+        let (window, grandchild) = pids(&mut stream).await;
+        struct Reap([u32; 2]);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                for pid in self.0 {
+                    chimaera_core::proc::kill_pid(pid);
+                }
+            }
+        }
+        let _reap = Reap([window, grandchild]);
+        drop(sink);
+        guard.shutdown(Duration::from_millis(500)).await;
+        assert!(gone(grandchild).await, "the console grandchild survived");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(pid_alive(window), "the agent's window was closed with it");
     }
 
     #[tokio::test]
