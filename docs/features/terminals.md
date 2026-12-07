@@ -45,9 +45,11 @@ where no shell sources a startup text; no UI offers it otherwise.
   entry, on macOS and Linux; PowerShell 7, else Windows PowerShell, else cmd.exe, on Windows. Use it
   for Git Bash, cmd or WSL on Windows, or fish or a Homebrew bash on a Mac.
 - **How it's used.** The menu lists Automatic (naming the shell it starts), the shells found on
-  the host, and **Custom path…**, which takes a path or a name on PATH. The line under the menu
-  shows the chosen program and says when it gets no integration. A saved path the host doesn't
-  have reads "Not found on this host"; terminals then start the automatic shell. A choice applies
+  the host, and **Custom path…**, which takes a path or a name on PATH (the login shell's PATH on
+  macOS and Linux, since a daemon started by launchd or systemd has a short one of its own). The
+  line under the menu shows the chosen program and says when it gets no integration. A saved path
+  the host doesn't have, or a file that is not a program, reads "Not found on this host";
+  terminals then start the automatic shell. The lookup runs off the daemon's reactor. A choice applies
   to terminals opened from then on. An open terminal keeps its shell, and a restart restores each
   terminal with the shell it ran (the ledger records it; a shell since removed falls back to the
   setting).

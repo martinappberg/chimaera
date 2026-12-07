@@ -50,8 +50,9 @@ pub const ACCEPT_WINDOW: Duration = Duration::from_secs(60);
 /// How long a connection has to present the token.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
-/// Connections that may be presenting a token at once.
-const MAX_PENDING: usize = 8;
+/// Connections that may be presenting a token at once (the app's askpass
+/// relay holds its unproven ones to the same cap).
+pub const MAX_PENDING: usize = 8;
 
 /// Largest frame payload either way.
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -258,8 +259,9 @@ async fn hello(mut sock: TcpStream, token: &str) -> Option<(TcpStream, Size)> {
     Some((sock, size))
 }
 
-/// Compare without stopping at the first difference.
-fn same(a: &[u8], b: &[u8]) -> bool {
+/// Compare without stopping at the first difference: how a token is
+/// checked here and by the app's askpass relay.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

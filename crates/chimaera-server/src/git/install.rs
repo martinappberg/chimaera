@@ -115,9 +115,62 @@ pub(super) fn developer_dir_has_git(answer: Option<&str>, exists: impl Fn(&Path)
         .is_some_and(|dir| exists(&Path::new(dir).join("usr/bin/git")))
 }
 
+/// What stands behind macOS's git stub.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StubTools {
+    /// A developer folder with a git: the stub runs it.
+    Present,
+    /// `xcode-select -p` answered, and names no folder with a git.
+    Missing,
+    /// It gave no answer in time, and no usual folder has a git. Not
+    /// "missing": a busy Mac is not one without the tools. The stub is still
+    /// not run, since it might open Apple's dialog.
+    Unknown,
+}
+
+/// Where the Command Line Tools and Xcode put their developer folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const USUAL_DEVELOPER_DIRS: [&str; 2] = [
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app/Contents/Developer",
+];
+
+/// [`StubTools`] from `xcode-select -p`'s answer: `Some(answer)` when it
+/// ran in time ([`developer_dir_has_git`]'s `answer`), `None` when it timed
+/// out or could not run, in which case the usual folders are looked in.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn stub_tools(
+    answer: Option<Option<&str>>,
+    exists: impl Fn(&Path) -> bool,
+) -> StubTools {
+    match answer {
+        Some(answer) if developer_dir_has_git(answer, &exists) => StubTools::Present,
+        Some(_) => StubTools::Missing,
+        None if USUAL_DEVELOPER_DIRS
+            .iter()
+            .any(|dir| developer_dir_has_git(Some(dir), &exists)) =>
+        {
+            StubTools::Present
+        }
+        None => StubTools::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_xcode_select_is_unknown_never_missing() {
+        let clt = "/Library/Developer/CommandLineTools";
+        let has = |p: &Path| p == Path::new(clt).join("usr/bin/git");
+        assert_eq!(stub_tools(Some(Some(clt)), has), StubTools::Present);
+        assert_eq!(stub_tools(Some(None), has), StubTools::Missing);
+        // No answer in time: the usual folder still shows the tools.
+        assert_eq!(stub_tools(None, has), StubTools::Present);
+        assert_eq!(stub_tools(None, |_| false), StubTools::Unknown);
+    }
 
     #[test]
     fn each_distribution_gets_its_package_manager() {

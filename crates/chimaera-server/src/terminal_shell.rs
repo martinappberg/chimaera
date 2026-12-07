@@ -73,10 +73,41 @@ pub(crate) struct ShellsReport {
 /// The program a plain terminal runs, and whether it was chosen rather
 /// than automatic: `restored` (the shell a terminal ran before a restart)
 /// while it still exists, else `terminal.shell`, else the login shell. A
-/// choice that no longer resolves falls back, logged.
-pub(crate) fn terminal_program(state: &AppState, restored: Option<&str>) -> (String, bool) {
+/// choice that no longer resolves falls back, logged. The lookups (stats, a
+/// `PATH` scan, Windows' search for PowerShell) run on a blocking thread.
+pub(crate) async fn terminal_program(state: &AppState, restored: Option<&str>) -> (String, bool) {
+    let setting = crate::lock(&state.settings).terminal_shell();
+    let restored = restored.map(str::to_string);
+    let path_var = login_path_for([restored.as_deref(), setting.as_deref()]).await;
+    tokio::task::spawn_blocking(move || pick(restored.as_deref(), setting, path_var.as_deref()))
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!(%err, "choosing a terminal's shell panicked");
+            (chimaera_core::login_shell(), false)
+        })
+}
+
+/// The login shell's `PATH` when one of `values` is a bare name to look up
+/// on it (the only time it is worth waiting for).
+async fn login_path_for<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    if values.into_iter().flatten().any(is_bare_name) {
+        crate::shell_env::login_path().await
+    } else {
+        None
+    }
+}
+
+/// Whether a `terminal.shell` value names a program by its name alone.
+fn is_bare_name(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !value.contains(['/', '\\']) && !value.starts_with('~')
+}
+
+/// [`terminal_program`]'s choice, `path_var` the `PATH` a bare name is
+/// looked up on.
+fn pick(restored: Option<&str>, setting: Option<String>, path_var: Option<&str>) -> (String, bool) {
     if let Some(program) = restored {
-        match resolve(program) {
+        match resolve(program, path_var) {
             Some(path) => return (path.to_string_lossy().into_owned(), true),
             None => tracing::warn!(
                 shell = %program,
@@ -84,10 +115,9 @@ pub(crate) fn terminal_program(state: &AppState, restored: Option<&str>) -> (Str
             ),
         }
     }
-    let setting = crate::lock(&state.settings).terminal_shell();
     match setting {
         None => (chimaera_core::login_shell(), false),
-        Some(value) => match resolve(&value) {
+        Some(value) => match resolve(&value, path_var) {
             Some(path) => (path.to_string_lossy().into_owned(), true),
             None => {
                 tracing::warn!(
@@ -100,27 +130,29 @@ pub(crate) fn terminal_program(state: &AppState, restored: Option<&str>) -> (Str
     }
 }
 
-/// The program a `terminal.shell` value names: a path (`~` expanded) to a
-/// file, or a bare name found on `PATH`.
-fn resolve(value: &str) -> Option<PathBuf> {
+/// The program a `terminal.shell` value names: a path (`~` expanded) to an
+/// executable file, or a bare name found on `path_var` (the login shell's
+/// `PATH`), else on the daemon's own. Blocking: stats and a `PATH` scan.
+fn resolve(value: &str, path_var: Option<&str>) -> Option<PathBuf> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
-    if value.contains(['/', '\\']) || value.starts_with('~') {
+    if !is_bare_name(value) {
         let path = chimaera_core::paths::expand_tilde(value);
         // Settings saves the wire form; Windows tools (and `Flavor`'s
         // WSL check) read the native one.
         #[cfg(windows)]
         let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
-        return path.is_file().then_some(path);
+        return chimaera_core::paths::is_executable(&path).then_some(path);
     }
-    chimaera_core::paths::find_on_path(value, None)
+    chimaera_core::paths::find_on_path(value, path_var.map(std::ffi::OsStr::new))
 }
 
 pub(crate) async fn shells(State(state): State<Arc<AppState>>) -> Response {
     let setting = crate::lock(&state.settings).terminal_shell();
-    let report = tokio::task::spawn_blocking(move || report(setting)).await;
+    let path_var = login_path_for([setting.as_deref()]).await;
+    let report = tokio::task::spawn_blocking(move || report(setting, path_var.as_deref())).await;
     match report {
         Ok(report) => Json(report).into_response(),
         Err(err) => {
@@ -130,7 +162,7 @@ pub(crate) async fn shells(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn report(setting: Option<String>) -> ShellsReport {
+fn report(setting: Option<String>, path_var: Option<&str>) -> ShellsReport {
     let login = PathBuf::from(chimaera_core::login_shell());
     let automatic = ShellChoice::of(&login);
     // The login shell leads under its own path, so a program `/etc/shells`
@@ -144,7 +176,7 @@ fn report(setting: Option<String>) -> ShellsReport {
         automatic,
         shells: found.iter().map(|p| ShellChoice::of(p)).collect(),
         configured: setting.map(|value| Configured {
-            shell: resolve(&value).map(|p| ShellChoice::of(&p)),
+            shell: resolve(&value, path_var).map(|p| ShellChoice::of(&p)),
             value,
         }),
     }
@@ -391,19 +423,19 @@ mod tests {
 
     #[test]
     fn resolve_takes_paths_and_names() {
-        assert_eq!(resolve(""), None);
-        assert_eq!(resolve("   "), None);
-        assert_eq!(resolve("/definitely/not/a/shell"), None);
-        assert_eq!(resolve("definitely-not-a-shell-name"), None);
+        assert_eq!(resolve("", None), None);
+        assert_eq!(resolve("   ", None), None);
+        assert_eq!(resolve("/definitely/not/a/shell", None), None);
+        assert_eq!(resolve("definitely-not-a-shell-name", None), None);
         let login = chimaera_core::login_shell();
-        let found = resolve(&chimaera_core::paths::wire_path(Path::new(&login)))
+        let found = resolve(&chimaera_core::paths::wire_path(Path::new(&login)), None)
             .expect("the login shell resolves from its wire form");
         assert!(same_program(&found, Path::new(&login)), "{found:?}");
     }
 
     #[test]
     fn report_lists_the_login_shell_and_the_saved_choice() {
-        let report = report(Some("definitely-not-a-shell-name".into()));
+        let report = report(Some("definitely-not-a-shell-name".into()), None);
         let login = chimaera_core::login_shell();
         assert_eq!(
             report.automatic.path,
@@ -413,14 +445,47 @@ mod tests {
         let configured = report.configured.expect("saved value reported");
         assert_eq!(configured.value, "definitely-not-a-shell-name");
         assert_eq!(configured.shell, None);
-        assert_eq!(super::report(None).configured, None);
+        assert_eq!(super::report(None, None).configured, None);
+    }
+
+    /// A file that cannot be run is no shell, and a bare name is looked up
+    /// on the `PATH` it is given (the login shell's), not only the daemon's.
+    #[test]
+    fn resolve_takes_only_programs_and_the_path_it_is_given() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-term-shell-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, plain) = if cfg!(windows) {
+            ("only-here-shell.exe", "notes.txt")
+        } else {
+            ("only-here-shell", "notes")
+        };
+        std::fs::write(dir.join(program), b"").unwrap();
+        std::fs::write(dir.join(plain), b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(dir.join(program), mode(0o755)).unwrap();
+            std::fs::set_permissions(dir.join(plain), mode(0o644)).unwrap();
+        }
+        let wire = |name: &str| chimaera_core::paths::wire_path(&dir.join(name));
+        assert!(resolve(&wire(program), None).is_some());
+        assert_eq!(resolve(&wire(plain), None), None, "not executable");
+        let path_var = dir.to_string_lossy().into_owned();
+        let found = resolve("only-here-shell", Some(&path_var)).expect("on the given PATH");
+        assert!(same_program(&found, &dir.join(program)), "{found:?}");
+        assert_eq!(resolve("only-here-shell", None), None);
+        assert!(is_bare_name("zsh") && !is_bare_name("~/bin/zsh") && !is_bare_name("C:/x"));
     }
 
     /// The paths Settings offers are the paths a spawn accepts.
     #[test]
     fn every_detected_shell_resolves() {
-        for shell in report(None).shells {
-            assert!(resolve(&shell.path).is_some(), "{shell:?}");
+        for shell in report(None, None).shells {
+            assert!(resolve(&shell.path, None).is_some(), "{shell:?}");
         }
     }
 }

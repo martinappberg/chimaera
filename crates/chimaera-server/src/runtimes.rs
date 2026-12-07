@@ -239,14 +239,117 @@ pub(crate) fn managed_agent_env(kind: AgentKind, managed: bool) -> Option<(Strin
     }
 }
 
-/// The arguments a terminal view (the agent's own TUI) adds because
-/// Chimaera manages the binary it runs; `managed` as for
-/// [`managed_agent_env`]. Appended after the launcher's argv: Cursor's TUI
-/// takes no subcommand there, so a root option may come last.
-pub(crate) fn push_managed_tui_args(argv: &mut Vec<String>, kind: AgentKind, managed: bool) {
-    if managed && kind == AgentKind::Cursor {
-        argv.push(CURSOR_NO_AUTO_UPDATE.to_string());
+/// The arguments a terminal view (the agent's own TUI) or a typed command
+/// adds because Chimaera manages the binary it runs; `managed` as for
+/// [`managed_agent_env`], `no_auto_update` what [`cursor_no_auto_update`]
+/// learned of that Cursor (`None`: not yet). Appended after the launcher's
+/// argv: Cursor's TUI takes no subcommand there, so a root option may come
+/// last.
+///
+/// [`CURSOR_NO_AUTO_UPDATE`] is hidden from Cursor's `--help` and was
+/// checked against one build, and a release that dropped it would refuse to
+/// start with it. So it goes only on a package known to take it; until then
+/// the update-check pin ([`CURSOR_NO_SELF_UPDATE`]) still refuses the update
+/// itself.
+pub(crate) fn managed_tui_args(
+    kind: AgentKind,
+    managed: bool,
+    no_auto_update: Option<bool>,
+) -> Vec<String> {
+    if managed && kind == AgentKind::Cursor && no_auto_update == Some(true) {
+        vec![CURSOR_NO_AUTO_UPDATE.to_string()]
+    } else {
+        Vec::new()
     }
+}
+
+/// [`managed_tui_args`] for `program`, asking a managed Cursor first
+/// ([`cursor_no_auto_update`]; a known answer costs nothing).
+pub(crate) async fn managed_tui_args_for(
+    kind: AgentKind,
+    managed: bool,
+    program: &Path,
+) -> Vec<String> {
+    let no_auto_update = if managed && kind == AgentKind::Cursor {
+        cursor_no_auto_update(program).await
+    } else {
+        None
+    };
+    managed_tui_args(kind, managed, no_auto_update)
+}
+
+/// Per Cursor package (its program, canonicalized): whether it takes
+/// [`CURSOR_NO_AUTO_UPDATE`]. Asked once per package and process; callers
+/// that arrive while it is being asked share the answer.
+type CursorAnswers = HashMap<PathBuf, Arc<tokio::sync::OnceCell<bool>>>;
+static CURSOR_NO_AUTO_UPDATE_ANSWERS: std::sync::LazyLock<std::sync::Mutex<CursorAnswers>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How long the question may take: a first start of Cursor's bundled node
+/// takes seconds on Windows, more on a busy machine.
+const CURSOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn cursor_package_key(program: &Path) -> PathBuf {
+    chimaera_core::paths::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
+}
+
+/// What is already known of the Cursor at `program`, without asking
+/// (blocking: a canonicalize).
+pub(crate) fn cursor_no_auto_update_known(program: &Path) -> Option<bool> {
+    let key = cursor_package_key(program);
+    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+        .get(&key)
+        .and_then(|answer| answer.get().copied())
+}
+
+/// Tests: set what is known of the Cursor at `program`.
+#[cfg(test)]
+pub(crate) fn remember_cursor_no_auto_update(program: &Path, takes: bool) {
+    let cell = tokio::sync::OnceCell::new_with(Some(takes));
+    crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS).insert(cursor_package_key(program), Arc::new(cell));
+}
+
+/// Whether the Cursor at `program` takes [`CURSOR_NO_AUTO_UPDATE`]:
+/// `<program> --disable-auto-update --version` prints the version only when
+/// it does, since Cursor's option parser refuses an unknown root option
+/// before it acts on `--version`. Run with the update-check pin, like every
+/// managed start. `None` when it gave no answer in time: nothing is
+/// remembered, and the next caller asks again.
+pub(crate) async fn cursor_no_auto_update(program: &Path) -> Option<bool> {
+    let program = program.to_path_buf();
+    let key = {
+        let program = program.clone();
+        tokio::task::spawn_blocking(move || cursor_package_key(&program))
+            .await
+            .ok()?
+    };
+    let cell = Arc::clone(
+        crate::lock(&CURSOR_NO_AUTO_UPDATE_ANSWERS)
+            .entry(key)
+            .or_default(),
+    );
+    let ask = || async {
+        let mut cmd = tokio::process::Command::from(chimaera_core::proc::command(&program));
+        let (name, value) = CURSOR_NO_SELF_UPDATE;
+        cmd.args([CURSOR_NO_AUTO_UPDATE, "--version"])
+            .env(name, value)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(CURSOR_PROBE_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let takes = out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty();
+        if !takes {
+            tracing::warn!(
+                program = %program.display(),
+                "this Cursor CLI does not take {CURSOR_NO_AUTO_UPDATE}; it starts without it"
+            );
+        }
+        Ok::<bool, ()>(takes)
+    };
+    cell.get_or_try_init(ask).await.ok().copied()
 }
 
 // --- install sources, locks and cleanup ----------------------------------------
@@ -653,6 +756,41 @@ pub(crate) fn regenerate_shims(state: &AppState) {
     ) {
         tracing::warn!(%err, "failed to regenerate shims");
     }
+    ask_managed_cursor_then_regenerate(state, explicit);
+}
+
+/// A managed Cursor whose package has not been asked whether it takes
+/// [`CURSOR_NO_AUTO_UPDATE`] got a shim without it: ask in the background,
+/// and write the shims again once it says it does.
+fn ask_managed_cursor_then_regenerate(state: &AppState, explicit: HashMap<AgentKind, String>) {
+    let kind = AgentKind::Cursor;
+    let Some(program) = managed_fallback(kind.as_str(), &managed_bin_for(state, kind.as_str()))
+    else {
+        return;
+    };
+    if cursor_no_auto_update_known(&program).is_some() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let shims_dir = state.shims_dir.clone();
+    let bins: HashMap<AgentKind, PathBuf> = AgentKind::ALL
+        .into_iter()
+        .map(|kind| (kind, managed_bin_for(state, kind.as_str())))
+        .collect();
+    runtime.spawn(async move {
+        if cursor_no_auto_update(&program).await != Some(true) {
+            return;
+        }
+        let wrote = tokio::task::spawn_blocking(move || {
+            write_shims_for(&shims_dir, |kind| bins[&kind].clone(), &explicit)
+        })
+        .await;
+        if let Ok(Err(err)) = wrote {
+            tracing::warn!(%err, "failed to regenerate shims");
+        }
+    });
 }
 
 /// Generate `~/.chimaera/shims/*`: called at daemon start and after every
@@ -869,13 +1007,22 @@ exec "$real" "$@"
         }
         // A managed Cursor's TUI would start its background update, and
         // on macOS and Linux the Grok Build switch ahead of it, which the
-        // update-check pin does not reach (`CURSOR_NO_AUTO_UPDATE`). A root
+        // update-check pin does not reach (`CURSOR_NO_AUTO_UPDATE`), once
+        // that package is known to take it (`managed_tui_args`). A root
         // option, so it goes ahead of whatever subcommand was typed.
-        AgentKind::Cursor => format!(
-            "if [ \"$real\" = {managed} ]; then exec \"$real\" {flag} \"$@\"; fi\nexec \"$real\" \"$@\"\n",
-            managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
-            flag = CURSOR_NO_AUTO_UPDATE,
-        ),
+        AgentKind::Cursor => {
+            let program = managed_bin.join(kind.as_str());
+            let args = managed_tui_args(kind, true, cursor_no_auto_update_known(&program));
+            if args.is_empty() {
+                "exec \"$real\" \"$@\"\n".to_string()
+            } else {
+                format!(
+                    "if [ \"$real\" = {managed} ]; then exec \"$real\" {flag} \"$@\"; fi\nexec \"$real\" \"$@\"\n",
+                    managed = sq(&format!("{}/{}", managed_bin.display(), kind.as_str())),
+                    flag = args.join(" "),
+                )
+            }
+        }
     };
     match kind {
         AgentKind::Antigravity => format!("{resolve}{agy_guard}{fallback}{exec}"),
@@ -898,12 +1045,72 @@ mod updater_tests {
         ));
         assert_eq!(managed_agent_env(AgentKind::Cursor, true), pin);
         assert_eq!(managed_agent_env(AgentKind::Cursor, false), None);
-        let mut argv = vec!["cursor-agent".to_string()];
-        push_managed_tui_args(&mut argv, AgentKind::Cursor, false);
-        push_managed_tui_args(&mut argv, AgentKind::Antigravity, true);
-        assert_eq!(argv, ["cursor-agent"]);
-        push_managed_tui_args(&mut argv, AgentKind::Cursor, true);
-        assert_eq!(argv, ["cursor-agent", CURSOR_NO_AUTO_UPDATE]);
+        let none: Vec<String> = Vec::new();
+        assert_eq!(managed_tui_args(AgentKind::Cursor, false, Some(true)), none);
+        assert_eq!(
+            managed_tui_args(AgentKind::Antigravity, true, Some(true)),
+            none
+        );
+        assert_eq!(
+            managed_tui_args(AgentKind::Cursor, true, Some(true)),
+            [CURSOR_NO_AUTO_UPDATE]
+        );
+        // A build that refused the option, or one not asked yet, starts
+        // without it: the update-check pin still refuses the update.
+        assert_eq!(managed_tui_args(AgentKind::Cursor, true, Some(false)), none);
+        assert_eq!(managed_tui_args(AgentKind::Cursor, true, None), none);
+    }
+
+    /// The option is asked about once per package: a build that takes it
+    /// answers `--version` behind it, one that does not exits non-zero, as
+    /// Cursor's parser does for an unknown root option.
+    #[tokio::test]
+    async fn a_cursor_is_asked_once_whether_it_takes_the_option() {
+        let dir = chimaera_core::test_support::temp_path(format!(
+            "chimaera-cursor-flag-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("count");
+        let fake = |name: &str, takes: bool| -> PathBuf {
+            let log = count.display();
+            #[cfg(unix)]
+            let (path, body) = (
+                dir.join(name),
+                format!(
+                    "#!/bin/sh\necho x >> '{log}'\n[ \"$1\" = {CURSOR_NO_AUTO_UPDATE} ] && {}\n",
+                    if takes {
+                        "echo 2026.12.04 && exit 0"
+                    } else {
+                        "echo 'error: unknown option' >&2 && exit 1"
+                    }
+                ),
+            );
+            #[cfg(windows)]
+            let (path, body) = (
+                dir.join(format!("{name}.cmd")),
+                format!(
+                    "@echo off\r\necho x>>\"{log}\"\r\nif \"%1\"==\"{CURSOR_NO_AUTO_UPDATE}\" ({})\r\n",
+                    if takes { "echo 2026.12.04& exit /b 0" } else { "echo error: unknown option 1>&2& exit /b 1" }
+                ),
+            );
+            std::fs::write(&path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let takes = fake("takes", true);
+        let refuses = fake("refuses", false);
+        assert_eq!(cursor_no_auto_update_known(&takes), None);
+        assert_eq!(cursor_no_auto_update(&takes).await, Some(true));
+        assert_eq!(cursor_no_auto_update(&takes).await, Some(true));
+        assert_eq!(cursor_no_auto_update_known(&takes), Some(true));
+        assert_eq!(cursor_no_auto_update(&refuses).await, Some(false));
+        let asked = std::fs::read_to_string(&count).unwrap();
+        assert_eq!(asked.lines().count(), 2, "one question per package");
     }
 }
 
@@ -1094,9 +1301,14 @@ mod tests {
             "{}='{}'; export {}",
             CURSOR_NO_SELF_UPDATE.0, CURSOR_NO_SELF_UPDATE.1, CURSOR_NO_SELF_UPDATE.0
         )));
-        assert!(cursor.contains(&format!(
-            "exec \"$real\" {CURSOR_NO_AUTO_UPDATE} \"$@\"; fi"
-        )));
+        // Its background update is skipped only once this package is known
+        // to take the option (`managed_tui_args`).
+        let skip = format!("exec \"$real\" {CURSOR_NO_AUTO_UPDATE} \"$@\"; fi");
+        assert!(!cursor.contains(&skip), "{cursor}");
+        remember_cursor_no_auto_update(&managed.join("cursor"), true);
+        write_shims(&shim_dir, &managed, &HashMap::new()).unwrap();
+        let cursor = std::fs::read_to_string(shim_dir.join("cursor-agent")).unwrap();
+        assert!(cursor.contains(&skip), "{cursor}");
         // The IDE-launcher trap guard rides in the agy shim.
         assert!(agy.contains("Antigravity.app"));
 

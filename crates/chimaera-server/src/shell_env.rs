@@ -588,6 +588,15 @@ pub(crate) fn overlay_current(env: &mut Vec<(String, String)>) {
     }
 }
 
+/// The login shell's own `PATH` ([`ready`] first), where a program the user
+/// names by its bare name is looked up, as their terminal would. `None`
+/// when there is none to read (Windows, tests, a capture that failed): the
+/// daemon's own `PATH` is the answer then.
+pub(crate) async fn login_path() -> Option<String> {
+    ready().await;
+    CACHE.current().and_then(|shell_env| shell_env.path.clone())
+}
+
 /// [`ready`], then [`overlay_current`]: what every agent spawn calls once its
 /// own environment is assembled.
 pub(crate) async fn overlay(env: &mut Vec<(String, String)>) {

@@ -529,7 +529,10 @@ which the free plans still have. Once available, the host's account-specific cat
   Detection ranks that copy above the managed one, so a single update would quietly hand the
   agent to an unpinned install. So, for a managed Cursor only (shared code, all three platforms):
   - its terminal view, and the typed `cursor-agent` (the shim), starts with Cursor's own
-    `--disable-auto-update`, which skips the background run, the Grok switch included;
+    `--disable-auto-update`, which skips the background run, the Grok switch included. The
+    option is hidden from Cursor's help, so each package is asked once per daemon process
+    (`--disable-auto-update --version`) and gets it only once it answers; a release that dropped
+    it still starts, with the update-check pin below as its guard;
   - every spawn, and the shim, sets `AGENT_CLI_UPDATE_CHECK_URL` to a non-Cursor host.
     The CLI refuses that before any network call or write, so `cursor-agent update` and the TUI's
     `/update` end with "…not chimaera-updates-this-cursor." and change nothing (the shim

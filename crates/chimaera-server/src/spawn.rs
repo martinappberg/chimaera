@@ -114,11 +114,26 @@ pub(crate) async fn spawn_session(
     let mut env = crate::api::session_env(state, &id, &spec.theme, prelude.as_deref());
     // A plain shell's launch, composed here because it decides how the
     // prelude arrives: the user's `terminal.shell`, else the login shell.
-    let shell_program = matches!(spec.kind, SpawnKind::Shell)
-        .then(|| crate::terminal_shell::terminal_program(state, spec.shell.as_deref()));
-    let shell_launch = shell_program.as_ref().map(|(program, _)| {
-        chimaera_core::shellint::shell_launch_for(program, &state.runtime_dir())
-    });
+    let shell_program = match spec.kind {
+        SpawnKind::Shell => {
+            Some(crate::terminal_shell::terminal_program(state, spec.shell.as_deref()).await)
+        }
+        _ => None,
+    };
+    // Off the reactor: it writes the integration scripts when they changed.
+    let shell_launch = match &shell_program {
+        Some((program, _)) => {
+            let (program, base) = (program.clone(), state.runtime_dir_later());
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    chimaera_core::shellint::shell_launch_for(&program, &base())
+                })
+                .await
+                .unwrap_or_else(|err| Err(anyhow::anyhow!("shell integration panicked: {err}"))),
+            )
+        }
+        None => None,
+    };
     let shell_sources_prelude = matches!(&shell_launch, Some(Ok(l)) if l.sources_prelude);
     if cfg!(windows) && shell_sources_prelude {
         // A PowerShell terminal loads the user's profiles itself, then its
@@ -330,7 +345,9 @@ pub(crate) async fn spawn_session(
                 argv.push("--mcp-config".to_string());
                 argv.push(mcp.to_string_lossy().into_owned());
             }
-            crate::runtimes::push_managed_tui_args(&mut argv, agent_kind, detection.managed);
+            argv.extend(
+                crate::runtimes::managed_tui_args_for(agent_kind, detection.managed, &bin).await,
+            );
             if agent_kind == AgentKind::Codex {
                 let at = crate::lock(&state.settings).auto_compact_at();
                 crate::launcher::push_codex_compact_at(&mut argv, at);

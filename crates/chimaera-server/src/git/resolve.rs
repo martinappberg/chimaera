@@ -96,12 +96,15 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
     };
     // macOS: running the `/usr/bin/git` stub without the Command Line Tools
     // can open Apple's install dialog on the user's screen, so it is asked
-    // about first and never run without them.
-    let clt_missing = macos_stub_without_tools(&path).await;
-    let raw = if clt_missing {
-        None
-    } else {
-        probe_git_version(&path).await
+    // about first and never run unless they are known to be there. Not
+    // knowing (a busy Mac) is not reported as missing; the service asks
+    // again after `MISSING_GIT_RETRY`.
+    use super::install::StubTools;
+    let stub = macos_stub_tools(&path).await;
+    let clt_missing = stub == Some(StubTools::Missing);
+    let raw = match stub {
+        None | Some(StubTools::Present) => probe_git_version(&path).await,
+        Some(StubTools::Missing | StubTools::Unknown) => None,
     };
     let parsed = raw.as_deref().and_then(parse_git_version);
     let adequate = parsed.is_some_and(|(maj, min, _)| (maj, min) >= MIN_GIT);
@@ -122,37 +125,47 @@ pub(super) async fn resolve_git_binary(configured: Option<String>) -> GitBinary 
     }
 }
 
-/// Whether `path` is macOS's `/usr/bin/git` stub (named, or what a bare
-/// `git` finds on the daemon's PATH) with no Command Line Tools or Xcode
-/// behind it: `xcode-select -p` names no developer folder holding a git.
+/// When `path` is macOS's `/usr/bin/git` stub (named, or what a bare `git`
+/// finds on the daemon's PATH), what stands behind it: the developer folder
+/// `xcode-select -p` names holds a git or not, or it gave no answer in time
+/// (`install::stub_tools`). `None` for any other git.
 #[cfg(target_os = "macos")]
-async fn macos_stub_without_tools(path: &Path) -> bool {
+async fn macos_stub_tools(path: &Path) -> Option<super::install::StubTools> {
     let stub = Path::new(super::install::MACOS_STUB);
-    let is_stub = path == stub
-        || (path == Path::new("git")
-            && chimaera_core::paths::find_on_path("git", None).as_deref() == Some(stub));
-    if !is_stub {
-        return false;
-    }
-    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("xcode-select"));
-    cmd.arg("-p").stdin(Stdio::null()).kill_on_drop(true);
-    let answer = tokio::time::timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
-    let has_git = tokio::task::spawn_blocking(move || {
-        super::install::developer_dir_has_git(answer.as_deref(), Path::is_file)
+    let bare = path == Path::new("git");
+    let path = path.to_path_buf();
+    let is_stub = tokio::task::spawn_blocking(move || {
+        path == stub
+            || (bare && chimaera_core::paths::find_on_path("git", None).as_deref() == Some(stub))
     })
     .await
     .unwrap_or(false);
-    !has_git
+    if !is_stub {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::from(chimaera_core::proc::command("xcode-select"));
+    cmd.arg("-p").stdin(Stdio::null()).kill_on_drop(true);
+    // `Some(None)`: it answered that there is no developer folder.
+    let answer = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(out)) => Some(
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        ),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let tools = tokio::task::spawn_blocking(move || {
+        let answer = answer.as_ref().map(Option::as_deref);
+        super::install::stub_tools(answer, Path::is_file)
+    })
+    .await
+    .unwrap_or(super::install::StubTools::Unknown);
+    Some(tools)
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn macos_stub_without_tools(_path: &Path) -> bool {
-    false
+async fn macos_stub_tools(_path: &Path) -> Option<super::install::StubTools> {
+    None
 }
 
 /// `command -v git` through the user's interactive login shell — the same
