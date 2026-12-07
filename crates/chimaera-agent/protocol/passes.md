@@ -2492,3 +2492,21 @@ On Windows, `proc::terminate_pid` was a no-op, so every stop chimaera started (c
 
   Codex and agy never get the break, so their two columns differ only by run.
 - A view switch from chat to terminal with Claude's background `sleep` running answered in 725 ms. Claude was reaped in 379 ms with status 0.
+
+## Pass 78 — 2026-12-06: why `codex_collab_subagent_can_outlive_parent_turn` timed out on native Windows (codex 0.174.0)
+
+On Windows Server 2025 with the managed codex-cli 0.174.0, `codex_collab_subagent_can_outlive_parent_turn` failed with "recv: timed out waiting for agent output", in the full `just chat-smoke` run and alone. Every other Codex case passed. It passed on macOS and Linux through codex 0.172.0 (Pass 63's 44/44).
+
+### Observed
+
+- One billed run alone, with the test's frames dumped. The parent delegated (`subAgentActivity {started}`), answered LAUNCHED, and its `turn/completed {completed}` arrived before the child's frames: the cross-turn ordering the test pins held.
+- The child then started `commandExecution` for `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Command 'sleep 12'` and codex sent the server request `item/commandExecution/requestApproval` on the child thread: `commandActions [{command: "sleep 12", type: "unknown"}]`, `environmentId: "local"`, `availableDecisions ["accept", {acceptWithExecpolicyAmendment: {execpolicy_amendment: ["sleep","12"]}}, "cancel"]`, `proposedExecpolicyAmendment ["sleep","12"]`, no `reason`. The probe's loop answers no server requests, so nothing more arrived until the 120 s budget ran out.
+- The thread was opened with only `cwd`, so it ran under the user's default policy. On macOS and Linux that runs `sleep` in the sandbox without asking. On Windows, with no Windows sandbox set up, codex asks before a command it does not classify as safe. Not a driver fault: the driver turns this request into an approval card like any other, and nothing in the process tree, the framing or the spawn's quoting was involved.
+
+### Adopted
+
+- The test opens its thread with `approvalPolicy: "never"` and `sandbox: "danger-full-access"`, as `codex_steer_ends_a_parent_wait_on_a_subagent` already does: it pins cross-turn ordering, not approvals. No driver change.
+
+### Gate
+
+- `codex_collab_subagent_can_outlive_parent_turn` alone on Windows Server 2025, codex-cli 0.174.0: failed before the change (the frames above), passed after it in 20.6 s. Not re-run on macOS or Linux; the steer test passes there with the same thread params (Pass 63).
