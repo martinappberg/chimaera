@@ -327,6 +327,8 @@ enum Stat {
     Found(Meta),
     Missing,
     Unchecked,
+    /// On another machine's share, not looked at (`Checker::may_touch`).
+    Elsewhere,
 }
 
 /// What a target read yields: its line count, and for a markdown target the
@@ -380,6 +382,9 @@ struct Checker<'a> {
     listings: HashMap<PathBuf, Option<Listing>>,
     unchecked: usize,
     first_unchecked_line: usize,
+    /// Targets on another machine's share, never looked at.
+    elsewhere: usize,
+    first_elsewhere_line: usize,
     checked_targets: usize,
     deadline: Instant,
     /// (line, from byte, to byte) of code spans that wrap across lines.
@@ -407,6 +412,8 @@ pub(crate) fn check_text(text: &str, doc: &Path, root: Option<&Path>) -> Report 
         listings: HashMap::new(),
         unchecked: 0,
         first_unchecked_line: 0,
+        elsewhere: 0,
+        first_elsewhere_line: 0,
         checked_targets: 0,
         deadline: Instant::now() + CHECK_BUDGET,
         own_lines: text.lines().count(),
@@ -559,6 +566,21 @@ pub(crate) fn check_text(text: &str, doc: &Path, root: Option<&Path>) -> Report 
             "Split a very large document, or check the remaining links by hand.".to_string(),
         );
     }
+    if checker.elsewhere > 0 {
+        let n = checker.elsewhere;
+        checker.push(
+            checker.first_elsewhere_line,
+            Severity::Info,
+            "unchecked",
+            format!(
+                "{n} link or embed target{} on another computer's network share{} not \
+                 checked: looking would sign in to that computer.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { " was" } else { "s were" },
+            ),
+            "Check it by hand, or link a copy inside this workspace.".to_string(),
+        );
+    }
     checker.finish()
 }
 
@@ -606,9 +628,23 @@ impl Checker<'_> {
         self.unchecked += 1;
     }
 
+    /// Whether a target may be looked at: on Windows a share only on a server
+    /// the document's folder or the workspace stands on
+    /// ([`crate::fs::ladder_may_touch`]). The document names its targets, and
+    /// a look at another machine's share signs in to it, as soon as the
+    /// document is opened.
+    fn may_touch(&self, path: &Path) -> bool {
+        let mut near = vec![self.doc_dir.clone()];
+        near.extend(self.root.map(Path::to_path_buf));
+        crate::fs::ladder_may_touch(path, &near)
+    }
+
     fn stat(&mut self, path: &Path) -> Stat {
         if let Some(meta) = self.stats.get(path) {
             return meta.map_or(Stat::Missing, Stat::Found);
+        }
+        if !self.may_touch(path) {
+            return Stat::Elsewhere;
         }
         if self.stats.len() >= MAX_TARGET_STATS || Instant::now() >= self.deadline {
             return Stat::Unchecked;
@@ -1035,6 +1071,12 @@ impl Checker<'_> {
         };
         match stat {
             Stat::Unchecked => self.note_unchecked(t.line),
+            Stat::Elsewhere => {
+                if self.elsewhere == 0 {
+                    self.first_elsewhere_line = t.line;
+                }
+                self.elsewhere += 1;
+            }
             Stat::Missing => {
                 self.checked_targets += 1;
                 self.broken(t, url, &decoded, &resolved, spelling, base.as_deref());
@@ -1247,7 +1289,10 @@ impl Checker<'_> {
     /// `None` when unavailable — the caller then has nothing to prove with.
     fn listing(&mut self, dir: &Path) -> Option<&Listing> {
         if !self.listings.contains_key(dir) {
-            if self.listings.len() >= MAX_DIR_LISTINGS || Instant::now() >= self.deadline {
+            if self.listings.len() >= MAX_DIR_LISTINGS
+                || Instant::now() >= self.deadline
+                || !self.may_touch(dir)
+            {
                 return None;
             }
             let listing = std::fs::read_dir(dir).ok().map(|entries| {

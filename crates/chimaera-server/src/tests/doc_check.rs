@@ -34,6 +34,45 @@ fn codes(issues: &[Issue]) -> Vec<(usize, &'static str)> {
     issues.iter().map(|i| (i.line, i.code)).collect()
 }
 
+/// A document naming another machine's share is checked without a look at
+/// it: on Windows a look signs in to that server, and the UI checks an open
+/// document by itself. (192.0.2.1 is TEST-NET-1: even a regression reaches
+/// no one, and its SMB connect would take ~21 s.)
+#[cfg(windows)]
+#[test]
+fn a_share_the_document_does_not_stand_on_is_never_looked_at() {
+    let dir = fixture("doc-check-unc");
+    let path = dir.join("doc.md");
+    std::fs::write(
+        &path,
+        "# Shares\n\n\
+         ![a](%5C%5C192.0.2.1%5Cs%5Ca.png)\n\n\
+         ![b](/%2F192.0.2.1/s/b.png)\n\n\
+         [c](%5C%5C192.0.2.1@80%5Cs%5Cc.md)\n\n\
+         ![[\\\\192.0.2.1\\s\\d.png]]\n\n\
+         ![here](figs/UMAP.png)\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let report = check_path(&path, Some(&dir)).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a share was dialed: {:?}",
+        started.elapsed()
+    );
+    // The figure, and `/%2F…` read root-relative (a local path); the two
+    // shares are said to be unchecked, and why.
+    assert_eq!(report.checked_targets, 2, "{:?}", report.issues);
+    let note = find(&report.issues, "unchecked");
+    assert!(
+        note.message
+            .starts_with("2 link or embed targets on another computer's network shares"),
+        "{}",
+        note.message
+    );
+    assert_eq!(note.line, 3);
+}
+
 fn find<'a>(issues: &'a [Issue], code: &str) -> &'a Issue {
     issues
         .iter()

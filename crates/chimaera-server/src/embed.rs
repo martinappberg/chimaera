@@ -159,6 +159,16 @@ fn target_path(raw: &str) -> Option<String> {
         .strip_prefix('<')
         .and_then(|inner| inner.strip_suffix('>'))
         .unwrap_or(t);
+    // Windows' verbatim and NT spellings (`\\?\UNC\srv\…`, `\??\UNC\…`, and
+    // `\?\UNC\…`, which markdown's own escapes make of the first; the UI
+    // sends them `%5C`-escaped) name nothing a document embeds, and the `?`
+    // cut below would leave `\\` or `\`: this drive's root.
+    if cfg!(windows) {
+        let head = percent_decode(t);
+        if head.starts_with(['\\', '/']) && head.trim_start_matches(['\\', '/']).starts_with('?') {
+            return None;
+        }
+    }
     let t = t.split_once('#').map_or(t, |(path, _)| path);
     let t = t.split_once('?').map_or(t, |(path, _)| path);
     let t = if let Some(rest) = file_url_local(t) {
@@ -241,7 +251,21 @@ pub(crate) fn percent_decode(s: &str) -> String {
 /// Canonicalize the first place `target` names: as-is when absolute (or
 /// `~`), else joined onto each base in order; a root-relative `/x` that
 /// misses is tried under the workspace root.
+///
+/// Every lookup passes [`crate::fs::ladder_may_touch`] first: a document or
+/// an agent reply names the target, and the renderers ask as soon as it is
+/// shown, so on Windows a share on a server neither the bases nor the
+/// workspace stand on (`\\srv\s\x`, `file:////srv/s/x`, `\\srv@80\…`) is
+/// `missing` without being looked at: a look would sign in to that server.
 fn resolve(target: &str, bases: &[PathBuf], root: Option<&Path>) -> Option<PathBuf> {
+    let mut near = bases.to_vec();
+    near.extend(root.map(Path::to_path_buf));
+    let look = |path: PathBuf| -> Option<PathBuf> {
+        if !crate::fs::ladder_may_touch(&path, &near) {
+            return None;
+        }
+        lookup(&path)
+    };
     let expanded = crate::fs::expand_tilde(target).ok()?;
     // Windows: `/x` has no drive, so it is not absolute; a document means it
     // root-relative all the same. Tried under the root, else on each base's
@@ -251,24 +275,44 @@ fn resolve(target: &str, bases: &[PathBuf], root: Option<&Path>) -> Option<PathB
         let under_root = target.trim_start_matches('/');
         if let Some(hit) = root
             .filter(|_| !under_root.is_empty())
-            .and_then(|root| chimaera_core::paths::canonicalize(&root.join(under_root)).ok())
+            .and_then(|root| look(root.join(under_root)))
         {
             return Some(hit);
         }
     }
     if expanded.is_absolute() {
-        if let Ok(hit) = chimaera_core::paths::canonicalize(&expanded) {
+        if let Some(hit) = look(expanded) {
             return Some(hit);
         }
         let under_root = target.strip_prefix('/')?.trim_start_matches('/');
         if under_root.is_empty() {
             return None;
         }
-        return chimaera_core::paths::canonicalize(&root?.join(under_root)).ok();
+        return look(root?.join(under_root));
     }
-    bases
-        .iter()
-        .find_map(|base| chimaera_core::paths::canonicalize(&base.join(&expanded)).ok())
+    bases.iter().find_map(|base| look(base.join(&expanded)))
+}
+
+/// The one filesystem lookup [`resolve`] makes.
+fn lookup(path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if DRY_LOOKUPS.with_borrow_mut(|dry| {
+        dry.as_mut()
+            .map(|seen| seen.push(path.to_path_buf()))
+            .is_some()
+    }) {
+        return None;
+    }
+    chimaera_core::paths::canonicalize(path).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While `Some`, [`lookup`] records each path and touches nothing: a test
+    /// sees what would have been looked up, a share included, without
+    /// dialing it.
+    static DRY_LOOKUPS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The answer for one resolved path; `None` for anything that is neither a
@@ -677,6 +721,146 @@ mod tests {
             })
         );
         assert_eq!(target_path("https://example.com/x.png"), None);
+    }
+
+    /// The paths resolving `target` would look up, in wire form, with the
+    /// filesystem replaced by a recorder (nothing is touched, no share is
+    /// dialed). The answer is always a miss, since nothing is there.
+    fn attempted(target: &str, bases: &[&str], root: Option<&str>) -> Vec<String> {
+        DRY_LOOKUPS.with_borrow_mut(|dry| *dry = Some(Vec::new()));
+        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
+        let hit = target_path(target).and_then(|path| resolve(&path, &bases, root.map(Path::new)));
+        let seen = DRY_LOOKUPS
+            .with_borrow_mut(Option::take)
+            .unwrap_or_default();
+        assert_eq!(hit, None, "{target}");
+        seen.iter()
+            .map(|p| chimaera_core::paths::wire_path(p))
+            .collect()
+    }
+
+    /// Every spelling of another machine's share a document or an agent can
+    /// write. On Windows a lookup of one signs in to that server (SMB/NTLM,
+    /// or WebDAV for `host@80`), and the renderers resolve as soon as the
+    /// text is shown.
+    const NETWORK_SPELLINGS: &[&str] = &[
+        r"\\evil.example\s\a.png",
+        "%5C%5Cevil.example%5Cs%5Ca.png",
+        "%5c%5cevil.example%5cs%5ca.png",
+        "file:////evil.example/s/a.png",
+        "file:///%5C%5Cevil.example%5Cs%5Ca.png",
+        "file://localhost//evil.example/s/a.png",
+        "/%2Fevil.example/s/a.png",
+        "%2F%2Fevil.example/s/a.png",
+        r"<\\evil.example\s\a.png>",
+        r"\\evil.example@80\s\a.png",
+        r"\\evil.example@SSL@443\DavWWWRoot\a.png",
+        r"\\?\UNC\evil.example\s\a.png",
+        r"\?\UNC\evil.example\s\a.png",
+        "//?/UNC/evil.example/s/a.png",
+        r"\??\UNC\evil.example\s\a.png",
+        r"\\.\UNC\evil.example\s\a.png",
+        r"/\evil.example\s\a.png",
+    ];
+
+    #[cfg(windows)]
+    #[test]
+    fn no_spelling_of_another_machines_share_is_looked_up() {
+        // Verbatim and NT spellings name nothing (cut at `?`, they would be
+        // the drive's root).
+        for target in [
+            r"\\?\UNC\evil.example\s\a.png",
+            r"\?\UNC\evil.example\s\a.png",
+            "%5C?%5CUNC%5Cevil.example%5Cs%5Ca.png",
+            "%5C%5C?%5CUNC%5Cevil.example%5Cs%5Ca.png",
+            r"\??\UNC\evil.example\s\a.png",
+            "//?/C:/a.png",
+        ] {
+            assert_eq!(target_path(target), None, "{target}");
+        }
+        for target in NETWORK_SPELLINGS {
+            // Only local lookups remain: the root-relative reading under the
+            // workspace root, or a base join.
+            let seen = attempted(target, &["C:/w/docs"], Some("C:/w"));
+            assert!(
+                seen.iter().all(|p| p.starts_with("C:/")),
+                "{target} reached {seen:?}"
+            );
+        }
+        // Nor when the request's own folders are on a different server, or
+        // on the same server spelled as WebDAV.
+        for target in [r"\\evil.example\s\a.png", "file:////evil.example/s/a.png"] {
+            assert_eq!(
+                attempted(target, &["//fs.example/proj"], None),
+                [] as [String; 0]
+            );
+        }
+        assert_eq!(
+            attempted(r"\\fs.example@80\proj\a.png", &["//fs.example/proj"], None),
+            [] as [String; 0]
+        );
+    }
+
+    /// A workspace that really lives on a share keeps its embeds: the share
+    /// the document's folder, a base or the workspace root stands on may be
+    /// looked up, under any spelling, and so may this machine's own.
+    #[cfg(windows)]
+    #[test]
+    fn a_workspace_on_a_share_still_resolves_its_own_files() {
+        let on_share = "//fs.example/proj/figs/a.png";
+        for (target, bases, root) in [
+            ("figs/a.png", vec!["//fs.example/proj"], None),
+            (
+                "/%2Ffs.example/proj/figs/a.png",
+                vec!["C:/w"],
+                Some("//fs.example/proj"),
+            ),
+            (
+                r"\\FS.example\proj\figs\a.png",
+                vec!["//fs.example/proj/docs"],
+                None,
+            ),
+            (
+                "file:////fs.example/proj/figs/a.png",
+                vec!["//fs.example/other"],
+                None,
+            ),
+            ("/figs/a.png", vec!["C:/w"], Some("//fs.example/proj")),
+        ] {
+            assert!(
+                attempted(target, &bases, root)
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(on_share)),
+                "{target} with {bases:?} / {root:?}"
+            );
+        }
+        assert_eq!(
+            attempted(r"\\localhost\C$\x\a.png", &["C:/w"], None),
+            ["//localhost/C$/x/a.png"]
+        );
+        assert_eq!(
+            attempted(r"\\wsl.localhost\Ubuntu\home\a.png", &["C:/w"], None),
+            ["//wsl.localhost/Ubuntu/home/a.png"]
+        );
+    }
+
+    /// Off Windows nothing changes: a backslash is a file-name byte, and
+    /// `//host/x` is a local absolute path (an NFS automount, say).
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_lookups_are_unchanged() {
+        assert_eq!(
+            attempted(r"\\evil.example\s\a.png", &["/w"], None),
+            [r"/w/\\evil.example\s\a.png"]
+        );
+        assert_eq!(
+            attempted("file:////evil.example/s/a.png", &["/w"], Some("/r")),
+            ["//evil.example/s/a.png", "/r/evil.example/s/a.png"]
+        );
+        assert_eq!(
+            attempted("/%2Fevil.example/s/a.png", &["/w"], None),
+            ["//evil.example/s/a.png"]
+        );
     }
 
     #[test]

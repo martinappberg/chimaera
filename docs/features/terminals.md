@@ -289,7 +289,7 @@ official `@xterm/addon-search`; shared routing is described in
   - **UNC paths.** `\\server\share\x.txt` and WSL's `\\wsl.localhost\Ubuntu\…` link. A device path
     (`\\.\pipe\x`, `\\?\…`) is never a candidate. The daemon checks a UNC path only on a server
     the session's own folders (cwd, spawn folder, workspace root) stand on, on this machine or
-    on WSL (`fs.rs` `ladder_may_touch`). Checking a share on any other server would make Windows
+    on WSL (`fs.rs` `ladder_may_touch` → `chimaera_core::paths::may_touch`). Checking a share on any other server would make Windows
     sign in to whatever server the printed text names. So `\\fs\share\x` printed in a terminal
     whose folders are all on `C:` stays plain text.
   - **Paths with spaces, where the line marks where the path ends.** That is PowerShell's

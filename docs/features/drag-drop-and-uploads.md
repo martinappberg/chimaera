@@ -244,7 +244,9 @@ selection references (see [terminals.md](terminals.md)).
   mention names the whole file for claude (TUI and chat), codex, and the UI's own link parser.
   Non-ASCII letters stay (a name that still ends in one is typed in claude's quoted form); a
   leading `-` goes, and a stem of nothing but separators becomes `upload` (`???.png` →
-  `upload.png`, never a dotfile). The cases live in one fixture both sides test
+  `upload.png`, never a dotfile), and a Windows device name gets `upload-` in front (`con.png` →
+  `upload-con.png`, `nul.txt`, `com1.log`: on Windows 10 such a file is the device, so its bytes
+  would go there). The cases live in one fixture both sides test
   (`web-ui/src/lib/net/uploadNames.fixture.json`: the Rust test pins the rename, the Vitest suite
   reads each result back through `extractFileRefs` and a pinned copy of claude's extractor). A
   taken name dedupes with a short random prefix instead of clobbering. Uploads land

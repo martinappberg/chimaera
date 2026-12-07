@@ -1100,7 +1100,10 @@ which the free plans still have. Once available, the host's account-specific cat
   ≤ 200 target stats, ≤ 20 target reads of ≤ 2 MB, a 10 s budget (the rest reported as one
   "unchecked" note), all under the shared filesystem limiter, off the reactor. Only regular
   files are ever opened (non-blocking, re-checked after the open, and read through the size cap),
-  so a link to a device such as `/dev/zero` or to a FIFO is never read. The chip checks
+  so a link to a device such as `/dev/zero` or to a FIFO is never read. On Windows a target on
+  another computer's network share that neither the document's folder nor the workspace root
+  stands on is never looked at, since looking would sign in to that computer: it is counted in
+  one "unchecked" note instead (`crate::fs::ladder_may_touch`). The chip checks
   only while it can be seen (window visible, its tab's layer active), debounced after a disk
   change, and stays hidden when a check fails. Installs are atomic (temp, fsync, rename), refuse
   an existing file over 1 MiB or with an unmatched marker, and are idempotent (`changed: false`).

@@ -1541,7 +1541,7 @@ fn place_output(path: &Path, root: &Path, cwd: Option<&Path>) -> Option<String> 
 pub(crate) fn place_highlight(written: &str, root: &Path, cwd: &Path) -> Result<String, String> {
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let Some(abs) = candidate_path(written.trim(), &real_cwd) else {
+    let Some(abs) = candidate_path(written.trim(), &real_cwd, &real_root) else {
         return Err(format!(
             "{written}: give the path relative to your working directory, or absolute"
         ));
@@ -1625,8 +1625,12 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Where a candidate points, lexically: absolute as written, else under
-/// `cwd`; `None` for `~` paths and `..` past the top.
-fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
+/// `cwd`; `None` for `~` paths, `..` past the top, and (on Windows) a share
+/// on a server neither `cwd` nor the workspace `root` stands on, or a device
+/// path: an agent wrote the name, and a stat of another machine's share
+/// signs in to it ([`crate::fs::ladder_may_touch`]). Nothing outside the
+/// root and the session's folder is an output anyway.
+fn candidate_path(written: &str, cwd: &Path, root: &Path) -> Option<PathBuf> {
     if written.starts_with('~') {
         return None;
     }
@@ -1635,6 +1639,9 @@ fn candidate_path(written: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(written)
     };
+    if !crate::fs::ladder_may_touch(&joined, &[cwd.to_path_buf(), root.to_path_buf()]) {
+        return None;
+    }
     normalized(&joined)
 }
 
@@ -1695,7 +1702,7 @@ fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, Source)> {
         .candidates
         .iter()
         .filter(|(_, edit)| *edit)
-        .filter_map(|(written, _)| candidate_path(written, cwd))
+        .filter_map(|(written, _)| candidate_path(written, cwd, &job.root))
         .collect();
     let mut out: Vec<(String, Source)> = job
         .embeds
@@ -1703,7 +1710,8 @@ fn embeds_first(job: &OutputJob, cwd: &Path) -> Vec<(String, Source)> {
         .filter(|(target, _)| is_artifact_path(target))
         .take(timeline::OUTPUTS_MAX)
         .map(|(target, _)| {
-            let edit = candidate_path(target, cwd).is_some_and(|abs| edited.contains(&abs));
+            let edit =
+                candidate_path(target, cwd, &job.root).is_some_and(|abs| edited.contains(&abs));
             let source = if edit { Source::Edit } else { Source::Embed };
             (target.clone(), source)
         })
@@ -1728,7 +1736,7 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
         if *source != Source::Edit {
             continue;
         }
-        let Some(abs) = candidate_path(written, &job.cwd) else {
+        let Some(abs) = candidate_path(written, &job.cwd, &job.root) else {
             continue;
         };
         let Some(rel) = place_output(&abs, &job.root, cwd) else {
@@ -1740,7 +1748,7 @@ fn lexical_outputs(job: &OutputJob) -> Confirmed {
     }
     kept.truncate(timeline::OUTPUTS_MAX);
     let shown = shown_of(&job.embeds, |target| {
-        let abs = candidate_path(target, &job.cwd)?;
+        let abs = candidate_path(target, &job.cwd, &job.root)?;
         kept.iter().find(|(a, _)| *a == abs).map(|(_, r)| r.clone())
     });
     Confirmed {
@@ -1765,7 +1773,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     let cwd_base = cwd_base(&real_root, &real_cwd, real_home.as_deref());
     let mut kept: Vec<(PathBuf, String)> = Vec::new();
     for (written, source) in &embeds_first(job, &real_cwd) {
-        let Some(abs) = candidate_path(written, &real_cwd) else {
+        let Some(abs) = candidate_path(written, &real_cwd, &real_root) else {
             continue;
         };
         if kept_by_machinery(&abs.to_string_lossy()) {
@@ -1808,7 +1816,7 @@ fn stat_outputs(job: &OutputJob, start: u64, end: u64) -> Confirmed {
     // An embed names an output when its target, resolved as a mention is,
     // is one of the files just confirmed (the same real path).
     let shown = shown_of(&job.embeds, |target| {
-        let real = std::fs::canonicalize(candidate_path(target, &real_cwd)?).ok()?;
+        let real = std::fs::canonicalize(candidate_path(target, &real_cwd, &real_root)?).ok()?;
         kept.iter()
             .find(|(r, _)| *r == real)
             .map(|(_, rel)| rel.clone())
@@ -2037,6 +2045,28 @@ mod tests {
             root: root.to_path_buf(),
             cwd: cwd.to_path_buf(),
         }
+    }
+
+    /// An agent's reply naming another machine's share never becomes a
+    /// path to stat (on Windows the stat would sign in to that server); a
+    /// share the workspace or the session's folder stands on still does.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_the_workspace_does_not_stand_on_is_not_a_candidate() {
+        let (root, cwd) = (Path::new("C:/w"), Path::new("C:/w/run"));
+        for written in [
+            r"\\evil.example\s\plot.png",
+            "//evil.example/s/plot.png",
+            r"\\evil.example@80\s\plot.png",
+            r"\\?\UNC\evil.example\s\plot.png",
+            r"\\.\pipe\x",
+        ] {
+            assert_eq!(candidate_path(written, cwd, root), None, "{written}");
+        }
+        let share = Path::new("//fs.example/proj");
+        assert!(candidate_path(r"\\fs.example\proj\plot.png", cwd, share).is_some());
+        assert!(candidate_path("plot.png", &share.join("run"), root).is_some());
+        assert!(candidate_path(r"\\fs.example\proj\plot.png", cwd, root).is_none());
     }
 
     /// A mention is kept only when its file exists and was modified inside

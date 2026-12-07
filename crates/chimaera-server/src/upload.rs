@@ -70,7 +70,7 @@ pub(super) fn sanitize_name(raw: &str) -> Option<String> {
 /// leave the folder), and a device name or a trailing dot or space is created
 /// literally through a canonical `\\?\` path, where Explorer can no longer
 /// open or delete it. Landing-pad names need no check: `mention_safe_name`
-/// already drops the characters.
+/// already drops the characters and renames a device name.
 pub(super) fn folder_name_error(name: &str) -> Option<String> {
     if cfg!(windows) {
         windows_name_error(name)
@@ -93,6 +93,14 @@ pub(super) fn windows_name_error(name: &str) -> Option<String> {
             "{name}: a file name on Windows cannot end with a dot or space"
         ));
     }
+    windows_device_stem(name).map(|stem| format!("{name}: “{stem}” is a reserved name on Windows"))
+}
+
+/// The device a name stands for on Windows (`CON` for `con.png`), or `None`.
+/// Device names are reserved with any extension (`nul.txt` is NUL; Windows
+/// 10 writes such a file's bytes to the device), the superscript-digit ports
+/// included.
+fn windows_device_stem(name: &str) -> Option<String> {
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|rest| {
@@ -108,7 +116,7 @@ pub(super) fn windows_name_error(name: &str) -> Option<String> {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || numbered("COM")
         || numbered("LPT");
-    device.then(|| format!("{name}: “{stem}” is a reserved name on Windows"))
+    device.then_some(stem)
 }
 
 /// Whether `c` ends or splits an `@mention` of a landed path on the way to
@@ -160,6 +168,11 @@ pub(crate) fn mention_safe_name(name: &str) -> String {
         "upload".to_string()
     } else if out.starts_with('.') && !name.starts_with('.') {
         format!("upload{out}")
+    } else if windows_device_stem(out).is_some() {
+        // `con.png`, `nul.txt`, `com1.log` name a device on Windows: the
+        // bytes would go there while the agent is handed a path to nothing.
+        // Renamed on every host, so one name list holds for both halves.
+        format!("upload-{out}")
     } else {
         out.to_string()
     }

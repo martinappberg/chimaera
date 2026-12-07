@@ -1591,8 +1591,9 @@ pub(super) async fn office_open(
     super::require_target(&app, webview.label(), alias.as_deref())?;
     let Some(alias) = alias else {
         check_deck(&path, false)?;
+        let roots = super::commands::local_workspace_roots(&app);
         let app_name = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-            let local = super::commands::local_file_path(&path)?;
+            let local = super::commands::local_file_path(&path, roots)?;
             open_in_app(&local)
         })
         .await
