@@ -601,6 +601,9 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         Ok(ClientMessage::Park) => {
                             if !parked {
                                 parked = true;
+                                // The daemon answers the terminal's queries
+                                // while no client shows it.
+                                attachment.view.park();
                                 // Bytes already read from the ring must not
                                 // be dropped — the client buffers them.
                                 if !send_batch(&mut socket, &mut batch).await {
@@ -617,15 +620,21 @@ async fn handle(mut socket: WebSocket, id: String, state: Arc<AppState>) {
                         Ok(ClientMessage::Unpark) => {
                             if parked && close_at.is_none() {
                                 parked = false;
+                                // A query that went by while parked was
+                                // answered already; replaying it would make
+                                // the client answer it again.
+                                let answered = attachment.view.unpark();
                                 // Repaint when the ring can't (or shouldn't)
                                 // catch the client up: no grid yet / reflow
-                                // while parked, or a backlog past the replay
-                                // ceiling — one snapshot paints in KBs what
-                                // a long replay ships in MBs. len() counts
-                                // sent-minus-received (it can exceed the
-                                // ring's capacity when lagged), which is
-                                // exactly the "too much happened" signal.
+                                // while parked, a query in the backlog, or a
+                                // backlog past the replay ceiling — one
+                                // snapshot paints in KBs what a long replay
+                                // ships in MBs. len() counts sent-minus-
+                                // received (it can exceed the ring's
+                                // capacity when lagged), which is exactly
+                                // the "too much happened" signal.
                                 if unpark_repaint
+                                    || answered
                                     || attachment.output.len() > UNPARK_REPLAY_MAX_CHUNKS
                                 {
                                     unpark_repaint = false;

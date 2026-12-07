@@ -16,7 +16,9 @@ use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use anyhow::Context;
 use bytes::Bytes;
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use portable_pty::ChildKiller;
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::exec::ShellKind;
@@ -99,16 +101,30 @@ pub(crate) struct EventProxy {
 /// (created with `PSEUDOCONSOLE_INHERIT_CURSOR` by portable-pty) asks for the
 /// cursor position at startup and holds back all output until it is
 /// answered, so a session nobody has attached to yet would never draw its
-/// first prompt. The headless `Term` answers only while no client receives
-/// the live stream: an attached xterm.js answers the same query itself, and
-/// a second reply would land in the shell as typed input. `send_event` runs
-/// inside `parser.advance` under the term lock, the same lock `attach`
-/// subscribes under, so the receiver count is exact for the chunk at hand.
+/// first prompt. The headless `Term` answers only while no client shows the
+/// live stream ([`Viewers`]): a shown xterm.js answers the same query
+/// itself, and a second reply would land in the shell as typed input. A
+/// parked view receives nothing until it is shown again, so it does not
+/// count: a TUI started in a background tab gets its answers. `send_event`
+/// runs inside `parser.advance` under the term lock, the same lock a
+/// rendering `attach` counts itself under, so the count is exact for the
+/// chunk at hand there.
 #[cfg(windows)]
 #[derive(Clone)]
 struct TermReplies {
-    output_tx: broadcast::Sender<Bytes>,
+    viewers: Arc<Viewers>,
     input_tx: mpsc::Sender<Bytes>,
+}
+
+/// Who answers the terminal's queries: the clients that show the live
+/// stream, counted, and how many queries the output has carried. A view
+/// parked while a query went by must not replay it on unpark (its xterm
+/// would answer what was already answered), so it repaints instead
+/// ([`crate::View::unpark`]).
+#[derive(Default)]
+pub(crate) struct Viewers {
+    pub(crate) shown: std::sync::atomic::AtomicUsize,
+    pub(crate) queries: AtomicU64,
 }
 
 /// A console window's title, unless it is Windows' default: a console is
@@ -198,7 +214,11 @@ impl EventListener for EventProxy {
             #[cfg(windows)]
             TermEvent::PtyWrite(reply) => {
                 if let Some(replies) = &self.replies {
-                    if replies.output_tx.receiver_count() == 0 {
+                    // Counted before the check, so an unpark that counts
+                    // itself in before reading this never misses a query
+                    // answered here (`View::unpark`).
+                    replies.viewers.queries.fetch_add(1, Ordering::SeqCst);
+                    if replies.viewers.shown.load(Ordering::SeqCst) == 0 {
                         // A full input queue means the shell is not reading;
                         // dropping a query reply then costs nothing more.
                         let _ = replies.input_tx.try_send(Bytes::from(reply));
@@ -217,7 +237,11 @@ pub(crate) struct Session {
     /// OS pid of the direct child, captured at spawn.
     child_pid: Option<u32>,
     term: Arc<Mutex<Term<EventProxy>>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// The pty. Windows: taken and dropped to close the console
+    /// (`ClosePseudoConsole`), the hangup of [`Session::kill`].
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    /// The child's killer (SIGHUP). Windows hangs up by closing the console.
+    #[cfg(unix)]
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     state: Arc<Mutex<SessionState>>,
     title: Arc<Mutex<Option<String>>>,
@@ -234,9 +258,14 @@ pub(crate) struct Session {
     exec_lock: Arc<tokio::sync::Mutex<()>>,
     /// Which shell language the exec engine's sentinel line is typed in.
     shell: ShellKind,
-    /// The child's Job Object: portable-pty's killer ends only the direct
-    /// child, and a console has no hangup that reaches its descendants.
-    /// `None` when assignment failed (the kill then ends the child alone).
+    /// The clients that show the live stream, and the queries it carried.
+    viewers: Arc<Viewers>,
+    /// The child's Job Object, kill-on-close: what ends the terminal's
+    /// processes if the daemon dies without closing its consoles (a crash,
+    /// a forced kill). A closed terminal ends its programs another way, by
+    /// closing the console ([`Session::kill`]), and lets this go first, so
+    /// a program with windows started from it lives on. `None` when
+    /// assignment failed.
     #[cfg(windows)]
     tree: Option<chimaera_core::proc::ProcessTree>,
 }
@@ -329,11 +358,14 @@ impl Session {
             .try_clone_reader()
             .context("failed to clone pty reader")?;
         let mut writer = master.take_writer().context("failed to take pty writer")?;
+        #[cfg(unix)]
         let killer = child.clone_killer();
         let child_pid = child.process_id();
         // Adopt at once: a grandchild started before this is outside the job.
-        // The job dies with this session (or the daemon): ConPTY has no
-        // hangup to end a shell whose terminal is gone, as a Unix PTY does.
+        // Kill-on-close for as long as the session lives, so a daemon that
+        // dies without closing the console (a crash, a forced kill) leaves
+        // nothing of the terminal behind. A session that ends closes its
+        // console instead and lets the job go (`Session::kill`, `Drop`).
         #[cfg(windows)]
         let tree = child_pid.and_then(|pid| {
             let tree = chimaera_core::proc::ProcessTree::adopt(pid)
@@ -356,12 +388,13 @@ impl Session {
         let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(INPUT_CHANNEL_CAPACITY);
 
         let title = Arc::new(Mutex::new(None));
+        let viewers = Arc::new(Viewers::default());
         let proxy = EventProxy {
             events_tx: events_tx.clone(),
             title: Arc::clone(&title),
             #[cfg(windows)]
             replies: Some(TermReplies {
-                output_tx: output_tx.clone(),
+                viewers: Arc::clone(&viewers),
                 input_tx: input_tx.clone(),
             }),
         };
@@ -518,7 +551,8 @@ impl Session {
                 .unwrap_or(0),
             child_pid,
             term,
-            master: Mutex::new(master),
+            master: Mutex::new(Some(master)),
+            #[cfg(unix)]
             killer: Mutex::new(killer),
             state,
             title,
@@ -529,6 +563,7 @@ impl Session {
             last_output_at,
             exec_lock: Arc::new(tokio::sync::Mutex::new(())),
             shell,
+            viewers,
             #[cfg(windows)]
             tree,
         }))
@@ -603,7 +638,9 @@ impl Session {
     pub(crate) fn foreground_pid(&self) -> Option<i32> {
         #[cfg(unix)]
         {
-            lock_unpoisoned(&self.master).process_group_leader()
+            lock_unpoisoned(&self.master)
+                .as_ref()
+                .and_then(|master| master.process_group_leader())
         }
         #[cfg(not(unix))]
         {
@@ -619,19 +656,23 @@ impl Session {
     /// to protect and the plain atomic subscribes suffice — it never takes
     /// the term lock the output mirror contends on.
     fn attach_inner(&self, render: bool) -> Attachment {
-        let (snapshot, output, events) = if render {
+        let (snapshot, output, events, view) = if render {
             let term = lock_unpoisoned(&self.term);
             let output = self.output_tx.subscribe();
             let events = self.events_tx.subscribe();
+            // Shown from the first chunk it receives: counted under the
+            // lock the output is advanced (and queries answered) under.
+            let view = crate::View::shown(Arc::clone(&self.viewers));
             let title = lock_unpoisoned(&self.title).clone();
             let snapshot = snapshot::render_snapshot(&term, title.as_deref());
             drop(term);
-            (snapshot, output, events)
+            (snapshot, output, events, view)
         } else {
             (
                 Vec::new(),
                 self.output_tx.subscribe(),
                 self.events_tx.subscribe(),
+                crate::View::parked(Arc::clone(&self.viewers)),
             )
         };
         Attachment {
@@ -640,6 +681,7 @@ impl Session {
             output,
             events,
             input: self.input_tx.clone(),
+            view,
         }
     }
 
@@ -672,6 +714,8 @@ impl Session {
         // instead of diverging (previously the Term was resized first, so a
         // master-resize error left `info()` reporting dims the grid didn't have).
         lock_unpoisoned(&self.master)
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the terminal is closing"))?
             .resize(PtySize {
                 rows,
                 cols,
@@ -698,17 +742,21 @@ impl Session {
     /// thread. Killing a session whose child already exited is a no-op. Reaping
     /// and state bookkeeping still happen on the wait thread.
     ///
-    /// Windows has no hangup to deliver: the job ends the whole tree at once,
-    /// and portable-pty's killer (TerminateProcess) still ends the child when
-    /// the job could not be created.
+    /// Windows: the hangup is closing the console (`ClosePseudoConsole`).
+    /// Every program attached to it gets `CTRL_CLOSE_EVENT` (Node and other
+    /// libuv programs see SIGHUP) and is ended by Windows once its handler
+    /// returns or times out, as a Unix PTY's hangup ends its foreground
+    /// programs. The job is let go first, so a program with windows (`code`,
+    /// `notepad`, a browser from `start`) or one that left the console
+    /// (`Start-Process`, a new console window) lives on, as it does after a
+    /// Unix hangup. The escalation then ends the shell alone, as on Unix.
     pub(crate) fn kill(&self) {
         if !lock_unpoisoned(&self.state).alive {
             return;
         }
         #[cfg(windows)]
-        if let Some(tree) = &self.tree {
-            tree.kill();
-        }
+        self.hang_up();
+        #[cfg(unix)]
         if let Err(e) = lock_unpoisoned(&self.killer).kill() {
             // Racing with a natural exit is fine; the wait thread has the
             // authoritative outcome either way.
@@ -732,10 +780,98 @@ impl Session {
         });
     }
 
+    /// Windows: let the job go and close the console, which ends what is
+    /// attached to it (see [`Session::kill`]). Idempotent. The close can
+    /// wait for the console host to finish, so it runs on a thread of its
+    /// own; the reader thread keeps draining the output meanwhile.
+    #[cfg(windows)]
+    pub(crate) fn hang_up(&self) {
+        if let Some(tree) = &self.tree {
+            if let Err(e) = tree.release() {
+                tracing::warn!(session = %self.id, error = %e, "programs started in the terminal may end with it");
+            }
+        }
+        let Some(master) = lock_unpoisoned(&self.master).take() else {
+            return;
+        };
+        let id = self.id.clone();
+        let closed = std::thread::Builder::new()
+            .name(format!("pty-close-{id}"))
+            .spawn(move || drop(master));
+        if let Err(e) = closed {
+            tracing::warn!(session = %id, error = %e, "the terminal's console was not closed");
+        }
+    }
+
     /// Test-only access to the live headless terminal.
     #[cfg(test)]
     pub(crate) fn with_term<R>(&self, f: impl FnOnce(&Term<EventProxy>) -> R) -> R {
         let term = lock_unpoisoned(&self.term);
         f(&term)
+    }
+}
+
+/// A session that ends on its own (the shell exited) closes its console as
+/// it drops, which ends what was still attached; the job is let go first,
+/// as in [`Session::kill`], so a program with windows started from it lives
+/// on.
+#[cfg(windows)]
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.hang_up();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::View;
+
+    /// The headless terminal answers a query (here a cursor report, which
+    /// the Term answers with a `PtyWrite`) only while no view is shown: a
+    /// parked view answers nothing, a shown one answers itself. Which
+    /// queries a ConPTY forwards rather than answers itself depends on the
+    /// Windows build, so this drives the Term directly.
+    #[test]
+    fn the_daemon_answers_queries_while_no_view_is_shown() {
+        let (input_tx, mut input) = mpsc::channel::<Bytes>(8);
+        let viewers = Arc::new(Viewers::default());
+        let proxy = EventProxy {
+            events_tx: broadcast::channel(8).0,
+            title: Arc::default(),
+            replies: Some(TermReplies {
+                viewers: Arc::clone(&viewers),
+                input_tx,
+            }),
+        };
+        let dims = TermDimensions { cols: 80, rows: 24 };
+        let mut term = Term::new(TermConfig::default(), &dims, proxy);
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut ask = || {
+            parser.advance(&mut term, b"\x1b[6n");
+            input.try_recv().ok()
+        };
+
+        assert_eq!(ask().as_deref(), Some(&b"\x1b[1;1R"[..]), "no view");
+        let mut parked = View::parked(Arc::clone(&viewers));
+        assert!(ask().is_some(), "a parked view answers nothing");
+        assert!(
+            parked.unpark(),
+            "a query went by while it was parked: it repaints"
+        );
+        assert!(ask().is_none(), "a shown view answers for itself");
+        assert!(!parked.unpark(), "unparking twice changes nothing");
+        parked.park();
+        assert!(!parked.unpark(), "no query went by: no repaint");
+        parked.park();
+        assert!(ask().is_some(), "parked again");
+        drop(parked);
+        assert!(ask().is_some(), "a dropped view counts out");
+
+        let shown = View::shown(Arc::clone(&viewers));
+        assert!(ask().is_none(), "a rendering attach shows the stream");
+        drop(shown);
+        assert!(ask().is_some(), "and counts out when dropped");
+        assert_eq!(viewers.shown.load(Ordering::SeqCst), 0);
     }
 }

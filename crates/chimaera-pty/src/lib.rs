@@ -158,6 +158,85 @@ pub struct Attachment {
     pub output: tokio::sync::broadcast::Receiver<bytes::Bytes>,
     pub events: tokio::sync::broadcast::Receiver<SessionEvent>,
     pub input: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    /// Whether this client shows the stream (and so answers the terminal's
+    /// queries itself) or is parked. Shown from `attach`, parked from
+    /// `attach_quiet`; the client's park and unpark go through it.
+    pub view: View,
+}
+
+/// One attachment's part in who answers the terminal's queries. On Windows
+/// the daemon answers them (DSR cursor reports, DA) while no client shows
+/// the stream: a parked client receives nothing until it is shown again,
+/// so a TUI started in a background tab would otherwise wait for answers
+/// that never come. Elsewhere only the client answers, and this changes
+/// nothing. Dropping it counts the client out.
+pub struct View {
+    viewers: Arc<session::Viewers>,
+    shown: bool,
+    /// The terminal's query count when this view was parked.
+    parked_at: u64,
+}
+
+impl View {
+    fn shown(viewers: Arc<session::Viewers>) -> Self {
+        viewers
+            .shown
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        View {
+            viewers,
+            shown: true,
+            parked_at: 0,
+        }
+    }
+
+    fn parked(viewers: Arc<session::Viewers>) -> Self {
+        let parked_at = viewers.queries.load(std::sync::atomic::Ordering::SeqCst);
+        View {
+            viewers,
+            shown: false,
+            parked_at,
+        }
+    }
+
+    /// The client stopped showing the stream: the daemon answers for it
+    /// while no other client shows it. Idempotent.
+    pub fn park(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            self.parked_at = self
+                .viewers
+                .queries
+                .load(std::sync::atomic::Ordering::SeqCst);
+            self.viewers
+                .shown
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The client shows the stream again and answers its queries. Returns
+    /// whether the output carried a query while it was parked: replaying
+    /// that output would answer it a second time, so the client repaints
+    /// from a snapshot instead. Idempotent (`false` when already shown).
+    pub fn unpark(&mut self) -> bool {
+        if self.shown {
+            return false;
+        }
+        self.shown = true;
+        // Counted in before the query count is read: a query the daemon
+        // answered without this view counted its own count first.
+        self.viewers
+            .shown
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.viewers
+            .queries
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.parked_at
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.park();
+    }
 }
 
 /// The final screen of an exited session, kept briefly so late attachers (a
@@ -329,6 +408,25 @@ impl SessionManager {
             session.kill();
         }
         Ok(())
+    }
+
+    /// The daemon is about to exit and leaves its sessions to the next
+    /// start (a planned stop, a restart, an update): end them the way the
+    /// process's exit ends them on Unix, where the PTYs close and their
+    /// programs get the hangup. Windows: each terminal's console is closed
+    /// and its job let go ([`Session::kill`]'s hangup), so the programs with
+    /// windows started from a terminal outlive the daemon instead of going
+    /// with its kill-on-close jobs. Call it last, once nothing will record
+    /// the sessions again: their exits follow. A no-op on Unix.
+    pub fn hang_up_all_for_exit(&self) {
+        #[cfg(windows)]
+        {
+            let sessions: Vec<Arc<session::Session>> =
+                lock_unpoisoned(&self.sessions).values().cloned().collect();
+            for session in &sessions {
+                session.hang_up();
+            }
+        }
     }
 
     /// Terminate every live session (same SIGHUP-then-SIGKILL-escalation as

@@ -76,8 +76,8 @@ pub async fn run() -> anyhow::Result<()> {
 
 /// Whether the manifest's daemon is still running. Unix: its pid is alive
 /// (see [`Manifest::is_alive`]). Windows: its pid is alive and that process
-/// was created within [`started_window`] — a process that can't be shown to
-/// be the daemon is not treated as it.
+/// was created within [`Manifest::start_window`] — a process that can't be
+/// shown to be the daemon is not treated as it.
 fn daemon_alive(manifest: &Manifest) -> bool {
     #[cfg(unix)]
     {
@@ -85,34 +85,15 @@ fn daemon_alive(manifest: &Manifest) -> bool {
     }
     #[cfg(windows)]
     {
-        manifest.is_alive()
-            && chimaera_core::proc::pid_started_at(manifest.pid)
-                .is_some_and(|secs| started_window(manifest).contains(&secs))
+        manifest.is_this_daemon()
     }
-}
-
-/// How long before writing its manifest a daemon's process may have been
-/// created: its startup (handoff, listener) runs before `started_at` is read.
-#[cfg(windows)]
-const STARTUP_SECS: u64 = 600;
-
-/// `started_at` is truncated to whole seconds, read after the process began.
-#[cfg(windows)]
-const CLOCK_SLACK_SECS: u64 = 2;
-
-/// The creation times (Unix seconds) a process may have and still be the
-/// daemon `manifest` records. A pid recycled after the daemon died names a
-/// process created after `started_at`, outside this window.
-#[cfg(windows)]
-fn started_window(manifest: &Manifest) -> std::ops::RangeInclusive<u64> {
-    manifest.started_at.saturating_sub(STARTUP_SECS)..=manifest.started_at + CLOCK_SLACK_SECS
 }
 
 /// `TerminateProcess` the manifest's pid, only while it is still the daemon
 /// (checked on the handle that ends it).
 #[cfg(windows)]
 fn end_daemon(manifest: &Manifest) {
-    chimaera_core::proc::kill_pid_started_within(manifest.pid, started_window(manifest));
+    manifest.end_this_daemon();
 }
 
 async fn wait_for_exit(manifest: &Manifest, grace: Duration) -> bool {

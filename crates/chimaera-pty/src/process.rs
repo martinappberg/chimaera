@@ -7,9 +7,11 @@
 //! creation, so there is no such end to hand.
 //!
 //! The same care as a session's spawn ([`crate::session`]): Ctrl+C is taken
-//! back before the spawn, the child tree is a Job Object that dies with its
-//! owner, and the console's startup cursor query is answered (nobody else
-//! will: no client ever attaches here). Output is one stream — a console
+//! back before the spawn, the child tree is a Job Object that dies with the
+//! daemon, and the console's startup cursor query is answered (nobody else
+//! will: no client ever attaches here). Dropping it ends the program's
+//! console programs but not a program with windows it opened: the browser a
+//! sign-in opens stays open, as it does on Unix. Output is one stream — a console
 //! merges stdout and stderr — read on its own thread into a bounded channel;
 //! input goes through another thread, since the pty's writer blocks.
 //! Neither thread ever blocks the async reactor.
@@ -41,16 +43,19 @@ const INPUT_CHUNKS: usize = 8;
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 
-/// A program running on its own pseudo-terminal. Dropping it ends the whole
-/// tree, as `kill_on_drop` plus a process-group kill would.
+/// A program running on its own pseudo-terminal. Dropping it ends the
+/// program and every console program in its tree, as `kill_on_drop` plus a
+/// process-group kill would, and lets the programs with windows it opened
+/// live on (Windows: `ProcessTree::end_except_windowed`); [`Self::kill`]
+/// ends those too.
 pub struct PtyProcess {
     output: Option<PtyOutput>,
     input: PtyInput,
     pid: Option<u32>,
     exit: watch::Receiver<Option<Option<i32>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    /// The program's Job Object (kill-on-close). `None` where adoption
-    /// failed: the kill then ends the program alone.
+    /// The program's Job Object (kill-on-close until this is dropped).
+    /// `None` where adoption failed: the kill then ends the program alone.
     #[cfg(windows)]
     tree: Option<chimaera_core::proc::ProcessTree>,
     /// The console, until the program has exited (the wait thread closes it
@@ -225,9 +230,9 @@ impl PtyProcess {
         }
     }
 
-    /// End the whole tree now: the job on Windows, the program on Unix
-    /// (where it leads its own session, so the pty's hangup reaches the
-    /// rest when the console closes).
+    /// End the whole tree now, programs with windows included: the job on
+    /// Windows, the program on Unix (where it leads its own session, so the
+    /// pty's hangup reaches the rest when the console closes).
     pub fn kill(&self) {
         #[cfg(windows)]
         if let Some(tree) = &self.tree {
@@ -241,13 +246,30 @@ impl PtyProcess {
 
 impl Drop for PtyProcess {
     fn drop(&mut self) {
-        self.kill();
-        // Closing the console can block for a moment (see the wait thread);
-        // never on the reactor that drops this.
+        // Unix: the program; the pty's hangup reaches the rest of its
+        // session as the console closes, and a program with windows was
+        // never in it. Windows: the program too when it has no job.
+        #[cfg(windows)]
+        let tree = self.tree.take();
+        #[cfg(windows)]
+        let program_alone = tree.is_none();
+        #[cfg(not(windows))]
+        let program_alone = true;
+        if program_alone && self.exit.borrow().is_none() {
+            let _ = lock_unpoisoned(&self.killer).kill();
+        }
+        // Ending the tree and closing the console both block for a moment
+        // (see the wait thread); never on the reactor that drops this.
         let console = Arc::clone(&self.console);
         let _ = std::thread::Builder::new()
             .name("pty-process-close".into())
             .spawn(move || {
+                // Its console programs, now: no wait for the console's own
+                // close event to reach them. Windowed ones are let go.
+                #[cfg(windows)]
+                if let Some(tree) = tree {
+                    tree.end_except_windowed();
+                }
                 // Out from under the lock first, then the (blocking) close.
                 let closing = lock_unpoisoned(&console).take();
                 drop(closing);
@@ -490,5 +512,64 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A sign-in that opens a browser and is then dropped (it finished, or
+    /// its job was cancelled): its console programs end, the browser stays.
+    /// `wscript.exe` sleeping stands in for the browser: a program with
+    /// windows that shows none.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_it_ends_its_console_programs_but_not_a_window_it_opened() {
+        let script = chimaera_core::test_support::temp_path(format!(
+            "chimaera-pty-process-gui-{}.vbs",
+            std::process::id()
+        ));
+        std::fs::write(&script, "WScript.Sleep 120000\r\n").unwrap();
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$w = Start-Process -PassThru wscript.exe -ArgumentList '\"{}\"'; \
+                 $p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','120','127.0.0.1'; \
+                 [Console]::Out.WriteLine('pid=' + $p.Id + ' window=' + $w.Id + ' up'); \
+                 [Console]::In.ReadLine()",
+                script.display()
+            ),
+        ]);
+        let mut process = PtyProcess::spawn(&cmd, 80, 24).unwrap();
+        let mut output = process.take_output().unwrap();
+        let seen = read_until(&mut output, " up").await;
+        let console = pid_in(&seen);
+        let window: u32 = seen
+            .split("window=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next()?.parse().ok())
+            .expect("the window's pid");
+        struct Reap([u32; 2]);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                for pid in self.0 {
+                    chimaera_core::proc::kill_pid(pid);
+                }
+            }
+        }
+        let _reap = Reap([console, window]);
+        drop(process);
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while chimaera_core::proc::pid_alive(console) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a console program outlived the drop"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            chimaera_core::proc::pid_alive(window),
+            "the window the program opened was closed with it"
+        );
     }
 }
