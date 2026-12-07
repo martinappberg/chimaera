@@ -1411,11 +1411,14 @@ async fn a_terminal_moves_more_than_a_window_each_way() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("typed.txt");
     // In: 40 000 short lines typed into `cat`, several windows' worth, with
-    // the terminal's echo of each coming back at the same time.
+    // the terminal's echo of each coming back at the same time. They go in
+    // once the shell is running the command line: typed while it is still
+    // starting up, macOS's login `/bin/sh` and its line editor lose a few.
     child
-        .write(format!("stty -echo; cat > '{}'\n", file.display()).as_bytes())
+        .write(format!("stty -echo; echo r$((1))eady; cat > '{}'\n", file.display()).as_bytes())
         .await
         .unwrap();
+    screen.shows("r1eady").await;
     let lines: Vec<u8> = (0..40_000u32)
         .flat_map(|i| format!("{i:08}\n").into_bytes())
         .collect();
