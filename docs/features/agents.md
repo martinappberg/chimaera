@@ -319,6 +319,17 @@ which the free plans still have. Once available, the host's account-specific cat
   with a pointer at chimaera's own updater (field failure: codex's self-updater can't detect an
   install method for a bare binary behind our symlink, and claude's would install a second copy
   elsewhere, leaving the managed link stale); your own binary's `update` passes through untouched.
+  Which copy a typed name runs is the same on every OS: your explicit `agents.<agent>.path`, else
+  your own install on PATH, else the managed one. On Windows a shim is a small program,
+  `<shims><agent>.exe`, with the `<agent>.shim` config the daemon writes beside it
+  (`runtimes/windows_shims.rs`; the program is `shim/agent_shim.rs`, built by the server's
+  `build.rs` and embedded in the daemon). One `.exe` is found by cmd and PowerShell (PATHEXT) and
+  by Git Bash, so there is no `.cmd` and no extensionless script. It hands the agent the command
+  line as typed (a `.cmd` would let cmd re-read `&`, `%`, `^` and `!`), runs it on the same
+  console, returns its exit code, and ignores Ctrl+C itself: the agent gets the key and decides,
+  with no "Terminate batch job (Y/N)?". A managed Cursor starts as its spawns do, the bundled
+  `node.exe index.js`. A user's own npm `.cmd` still runs through cmd, as it would without
+  Chimaera. A shim in use when it must change or go is moved aside and removed later.
   agy updates itself unasked, writing the new build over the path it ran from. For a managed agy that
   path is the activation link, so the shim, a managed agy's terminal, its `agy acp` chat (started
   from the resolved path, past the shim), sign-in and extension-action spawns, and every
@@ -517,11 +528,11 @@ which the free plans still have. Once available, the host's account-specific cat
 
   Detection ranks that copy above the managed one, so a single update would quietly hand the
   agent to an unpinned install. So, for a managed Cursor only (shared code, all three platforms):
-  - its terminal view, and on Unix the typed `cursor-agent` (the shim), starts with Cursor's own
+  - its terminal view, and the typed `cursor-agent` (the shim), starts with Cursor's own
     `--disable-auto-update`, which skips the background run, the Grok switch included;
-  - every spawn, and the Unix shim, sets `AGENT_CLI_UPDATE_CHECK_URL` to a non-Cursor host.
+  - every spawn, and the shim, sets `AGENT_CLI_UPDATE_CHECK_URL` to a non-Cursor host.
     The CLI refuses that before any network call or write, so `cursor-agent update` and the TUI's
-    `/update` end with "…not chimaera-updates-this-cursor." and change nothing (the Unix shim
+    `/update` end with "…not chimaera-updates-this-cursor." and change nothing (the shim
     also refuses `cursor-agent update` outright).
 
   Chimaera's own Update replaces the package (`runtimes::CURSOR_NO_SELF_UPDATE`). A user's own
@@ -548,8 +559,10 @@ which the free plans still have. Once available, the host's account-specific cat
   `cursor-agent.cmd` run as the package's own `node.exe index.js`, see [Cursor CLI](#cursor-cli)), Grok Build
   `%USERPROFILE%\.grok\bin\grok.exe`, Antigravity `%LOCALAPPDATA%\agy\bin\agy.exe`, unverified).
   Chimaera-managed installs work as on macOS and Linux (see [Managed runtimes](#managed-runtimes--install--update--theming-shims)).
-  A managed copy is found by the daemon, not by a typed command: the theming shims are POSIX
-  scripts, so a Windows terminal's PATH does not gain the managed folder. A user's own
+  A typed `claude`, `codex`, `agy`, `cursor-agent` or `grok` in a PowerShell, cmd or Git Bash
+  terminal reaches a managed copy through its `.exe` shim (see
+  [Managed runtimes](#managed-runtimes--install--update--theming-shims)); detection never takes a
+  Chimaera shim dir on an inherited PATH for your own install. A user's own
   `statusLine` runs through Chimaera's status line command in the shell the agent ran that command
   through (Git Bash or PowerShell for Claude Code), so it renders as before and the usage meter
   still fills. Claude MCP
