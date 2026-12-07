@@ -493,7 +493,7 @@ app-build` (never the root `cargo`).
   post, in the shell the agent ran Chimaera's command through (its parent: Git Bash when Claude
   Code finds one, else PowerShell with Claude Code's own arguments; `cmd.exe` otherwise), with your
   command read from a file, so no quoting rule touches it. It is stopped, with its whole process
-  tree, after 10 s.
+  tree, after 30 s.
 - **Claude Code without Git for Windows.** Works: Claude Code uses PowerShell for its shell
   tool, hooks and status line when it finds no Git Bash (checked live with Git hidden). Chimaera
   then marks its own SessionStart command and status line `"shell": "powershell"`, so Claude

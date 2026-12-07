@@ -145,8 +145,29 @@ fn the_users_line_runs_in_the_shell_that_ran_the_command() {
             .to_string()
     };
 
+    // One untimed start of each shell first. A fresh CI VM's first Windows
+    // PowerShell 5.1 took about 30 s across the two launches of one run, and
+    // that is the VM warming up, not the line under test.
+    let warm = |shell: &str, args: &[&str]| {
+        Command::new(shell)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok();
+    };
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let powershell = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    warm(
+        powershell.to_str().unwrap(),
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "'{}' | ConvertFrom-Json | Out-Null",
+        ],
+    );
     std::fs::write(
         &user,
         "$j = [Console]::In.ReadToEnd() | ConvertFrom-Json\n\"ps: $($j.model.id) in $($j.cwd)\"",
@@ -167,6 +188,7 @@ fn the_users_line_runs_in_the_shell_that_ran_the_command() {
 
     let bash = r"C:\Program Files\Git\bin\bash.exe";
     if std::path::Path::new(bash).exists() {
+        warm(bash, &["-c", "true"]);
         std::fs::write(&user, "j=$(cat); printf 'sh:%s' \"${j:0:22}\"").unwrap();
         assert_eq!(run(bash, &["-c", &hook]), "sh:{\"model\":{\"id\":\"opus\"}");
     }

@@ -824,9 +824,15 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 const MAX_USER_COMMAND: u64 = 64 * 1024;
 
 /// How long the user's own status line may run before it is stopped: a
-/// command that hangs (a network call, a lock) must not hold the agent's
-/// repaint, or keep processes behind it, for ever.
-const USER_LINE_LIMIT: Duration = Duration::from_secs(10);
+/// command that hangs (a network call, a lock) must not keep processes
+/// behind it for ever. Generous on purpose. A stopped line shows nothing
+/// for that repaint, and Claude Code itself waits up to 10 minutes. A cold
+/// Windows PowerShell 5.1 on a fresh CI VM ran past 10 s (the first launch
+/// there took about 30 s across both shells), and a slow PC right after
+/// boot or an update can be that cold too. Claude Code ends a run that a
+/// newer repaint replaces on its own (`taskkill /T` on Windows), so a long
+/// limit doesn't pile up superseded runs.
+const USER_LINE_LIMIT: Duration = Duration::from_secs(30);
 
 /// The exit code of a user's line stopped at [`USER_LINE_LIMIT`], as
 /// coreutils' `timeout` reports it.

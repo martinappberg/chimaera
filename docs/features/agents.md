@@ -913,7 +913,7 @@ which the free plans still have. Once available, the host's account-specific cat
   agy's default line (a custom line without it replaces the default, seen live), so the TUI looks
   as it did. Their command rides a 0600 file beside the session's settings (`--passthrough-file`),
   so quotes, `$(…)`, backslashes and line breaks reach their shell as written; it runs through the
-  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 10 s.
+  agent's own shell (on Windows the one that ran Chimaera's command) and is stopped after 30 s.
   Only a statusLine that isn't a command is left in charge, and the id then stays unknown. agy's `transcript_path` there is one shared log, not a
   per-conversation file, and is never recorded.
 
