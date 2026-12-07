@@ -28,6 +28,12 @@
     { "note": "a zero-width no-break space is whitespace to JS", "raw": "notes\ufeffv2.txt", "safe": "notes-v2.txt" },
     { "note": "a leading dash goes (a shell reads it as a flag)", "raw": "- draft.txt", "safe": "draft.txt" },
     { "note": "a stem of separators gets a name instead of becoming a dotfile", "raw": "???.png", "safe": "upload.png" },
-    { "note": "nothing mention-safe left", "raw": "???", "safe": "upload" }
+    { "note": "nothing mention-safe left", "raw": "???", "safe": "upload" },
+    { "note": "a Windows device name with an extension is a device there (con.png is CON)", "raw": "con.png", "safe": "upload-con.png" },
+    { "note": "device names are any case, and NUL takes any extension", "raw": "NUL.txt", "safe": "upload-NUL.txt" },
+    { "note": "numbered ports too", "raw": "com1.log", "safe": "upload-com1.log" },
+    { "note": "the stem before the first dot decides", "raw": "aux.tar.gz", "safe": "upload-aux.tar.gz" },
+    { "note": "a device name without an extension", "raw": "prn", "safe": "upload-prn" },
+    { "note": "only the whole stem is a device", "raw": "console.png", "safe": "console.png" }
   ]
 }

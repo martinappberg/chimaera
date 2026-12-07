@@ -403,9 +403,20 @@ app-build` (never the root `cargo`).
   graceful stop.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
   on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
-  network-share paths (`//server/share/…`, a workspace on a share); a device or verbatim path
-  (`\\.\…`, `\\?\…`) is refused before any lookup. The lookup runs off the async runtime, since a
-  share or a dead mapped drive can take the SMB timeout to answer.
+  network-share paths on a server one of the local daemon's workspaces stands on (a workspace on
+  a share), on this machine or on WSL; a share anywhere else, and a device or verbatim path
+  (`\\.\…`, `\\?\…`), is refused before any lookup (`local_file_path`, the daemon's own rule,
+  `chimaera_core::paths::may_touch`). A lookup of another machine's share makes Windows sign in to
+  it with the user's credentials, and an agent can write `//attacker/share/x` in a reply. The
+  lookup runs off the async runtime, since a share or a dead mapped drive can take the SMB timeout
+  to answer.
+- **Network paths named in text.** Nothing a document, a terminal or an agent writes makes the
+  daemon look at a share on a server the request's own folders (the document's folder, the
+  session's folders, the workspace root) do not stand on: embeds and links (`fs/resolve_targets`,
+  every spelling: `\\srv\s\x`, `%5C%5Csrv…`, `file:////srv/…`, `/%2Fsrv/…`, `\\srv@80\…` WebDAV,
+  `\??\UNC\…`), terminal and chat links (`fs/validate`), and an agent's outputs on the dashboard
+  answer `missing` without a connection; the document check (`fs/check_document`, the issues chip)
+  counts such targets in one "unchecked" note rather than looking. A workspace that lives on a share keeps working.
 - **App identity (AppUserModelID).** The installed app is `dev.chimaera.app`, the id Tauri's
   installer puts on its Start-menu and desktop shortcuts; once that shortcut is found, the
   process takes it explicitly at launch, so its windows group with a pinned shortcut however
@@ -479,7 +490,10 @@ app-build` (never the root `cargo`).
   variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as
-  `//server/share/`); the folder picker's root lists the drives ("This PC").
+  `//server/share/`); the folder picker's root lists the drives ("This PC"). A mapped network
+  drive is listed without a look, so a disconnected one can't stall the listing for the SMB
+  timeout (`fs.rs` `drive_roots`). Delete refuses the home folder under any spelling that
+  reaches it (`c:/users/ME`, `C:/Users/Me.`): the target is compared canonically.
 - **Status line and SessionStart hook.** Both run the daemon's own executable (`agent-hook`):
   the app's GUI-subsystem exe or `chimaera.exe`, either of which hands stdin and stdout through
   Git Bash, `cmd.exe` and PowerShell alike (checked live). The command is one string all three

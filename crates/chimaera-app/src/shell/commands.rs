@@ -1422,19 +1422,67 @@ pub(super) fn write_clipboard(app: AppHandle, text: String) -> Result<(), String
 /// (`C:/x/y`); the shell hands the OS its native backslash form.
 ///
 /// Touches the filesystem (a UNC share or a dead mapped drive can block for
-/// the SMB timeout), so call it from a blocking thread. A share path
-/// (`\\server\share\…`, `//server/share/…`) is allowed: workspaces on network
-/// shares are common, and Explorer opens the same path on a click. Device
-/// and verbatim paths (`\\.\…`, `\\?\…`) are refused before any lookup: no
-/// page names one, and they reach devices and pipes.
-pub(super) fn local_file_path(path: &str) -> Result<std::path::PathBuf, String> {
+/// the SMB timeout), so call it from a blocking thread. Device and verbatim
+/// paths (`\\.\…`, `\\?\…`) are refused before any lookup: no page names
+/// one, and they reach devices and pipes. A share path (`\\server\share\…`,
+/// `//server/share/…`) goes on only when it is on this machine or WSL, or
+/// on a server one of `workspace_roots()` stands on (workspaces on network
+/// shares are common): an agent can write `//attacker/share/x`, and looking
+/// it up signs in to that server with the user's Windows credentials
+/// (`chimaera_core::paths::may_touch`, the daemon's own rule). The roots are
+/// asked for only then.
+pub(super) fn local_file_path(
+    path: &str,
+    workspace_roots: impl FnOnce() -> Vec<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)]
     let path = &path.replace('/', "\\");
     #[cfg(windows)]
     if is_device_or_verbatim(path) {
         return Err("not a file path".to_string());
     }
+    #[cfg(windows)]
+    {
+        use chimaera_core::paths::may_touch;
+        let native = std::path::Path::new(path);
+        if !may_touch(native, &[]) && !may_touch(native, &workspace_roots()) {
+            return Err("not on this computer or a share one of your workspaces is on".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = workspace_roots;
     existing_absolute_path(path)
+}
+
+/// The local daemon's workspace roots, for [`local_file_path`]: blocking (an
+/// HTTP request), and empty when the daemon does not answer, which leaves
+/// only this machine's own paths.
+pub(super) fn local_workspace_roots(app: &AppHandle) -> impl FnOnce() -> Vec<std::path::PathBuf> {
+    let daemon = app.try_state::<Shell>().map(|shell| {
+        let local = lock(&shell.local);
+        (local.port, local.token.clone())
+    });
+    move || {
+        let Some((port, token)) = daemon else {
+            return Vec::new();
+        };
+        let listed = crate::http::agent()
+            .get(&format!("http://127.0.0.1:{port}/api/v1/workspaces"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call()
+            .ok()
+            .and_then(|mut response| response.body_mut().read_to_string().ok())
+            .and_then(|body| serde_json::from_str::<Vec<serde_json::Value>>(&body).ok())
+            .unwrap_or_default();
+        listed
+            .iter()
+            .filter_map(|ws| ws.get("root")?.as_str())
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
 }
 
 /// A native-form path in the `\\.\` device or `\\?\` verbatim namespace.
@@ -1469,8 +1517,9 @@ pub(super) async fn copy_file_to_clipboard(
     // X11 and Wayland serve a selection from the process that owns it, so the
     // clipboard that set it must outlive this call.
     static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let roots = local_workspace_roots(webview.app_handle());
     tauri::async_runtime::spawn_blocking(move || {
-        let path = local_file_path(&path)?;
+        let path = local_file_path(&path, roots)?;
         let mut slot = lock(&CLIPBOARD);
         if slot.is_none() {
             *slot = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
@@ -1662,7 +1711,8 @@ pub(super) async fn reveal_in_file_manager(
     path: String,
 ) -> Result<(), String> {
     super::require_local(webview.app_handle(), webview.label())?;
-    tauri::async_runtime::spawn_blocking(move || reveal(&local_file_path(&path)?))
+    let roots = local_workspace_roots(webview.app_handle());
+    tauri::async_runtime::spawn_blocking(move || reveal(&local_file_path(&path, roots)?))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2003,10 +2053,35 @@ mod tests {
             "//?/C:/Windows",
         ] {
             assert_eq!(
-                super::local_file_path(path),
+                super::local_file_path(path, Vec::new),
                 Err("not a file path".to_string())
             );
         }
+    }
+
+    /// An agent-written `//attacker/share/x` is refused before any lookup (a
+    /// lookup signs in to that server), unless a workspace is on that
+    /// server; a drive path never asks for the workspaces at all.
+    #[cfg(windows)]
+    #[test]
+    fn another_machines_share_is_refused_unless_a_workspace_is_on_it() {
+        let refused =
+            Err("not on this computer or a share one of your workspaces is on".to_string());
+        for path in [
+            "//evil.example/s/deck.pptx",
+            r"\\evil.example\s\deck.pptx",
+            r"\\evil.example@80\s\deck.pptx",
+            r"\\fs.example@SSL\proj\deck.pptx",
+        ] {
+            assert_eq!(super::local_file_path(path, Vec::new), refused, "{path}");
+            assert_eq!(
+                super::local_file_path(path, || vec!["//fs.example/proj".into()]),
+                refused,
+                "{path}"
+            );
+        }
+        let here = std::env::temp_dir();
+        assert!(super::local_file_path(here.to_str().unwrap(), || unreachable!()).is_ok());
     }
 
     #[test]

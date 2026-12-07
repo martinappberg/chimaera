@@ -201,9 +201,136 @@ fn candidates_with(path: &Path, exts: &[String]) -> Vec<PathBuf> {
     out
 }
 
+/// UNC servers a path may name without a base standing on them: this
+/// machine (loopback SMB) and WSL's file server (not SMB at all).
+#[cfg(windows)]
+const LOCAL_UNC_SERVERS: [&str; 4] = ["localhost", "127.0.0.1", "wsl$", "wsl.localhost"];
+
+/// A Windows path's root, as far as [`may_touch`] cares.
+#[cfg(windows)]
+#[derive(PartialEq)]
+enum WindowsRoot {
+    /// A drive (`C:\`, `\\?\C:\`), or no prefix at all (relative, `\x`).
+    Local,
+    /// A UNC share's server, lower-cased (`\\srv\share`, `\\?\UNC\srv\share`).
+    Unc(String),
+    /// A device namespace (`\\.\pipe\x`), another verbatim path
+    /// (`\\?\GLOBALROOT\…`, `\\?\Volume{…}\`), or an NT path (`\??\UNC\…`).
+    Device,
+}
+
+#[cfg(windows)]
+fn windows_root(path: &Path) -> WindowsRoot {
+    use std::path::{Component, Prefix};
+    // `\??\…` has no prefix to std, yet Windows (and std's own long-path
+    // handling) hands it to the kernel as an NT path: `\??\UNC\srv\s` is a
+    // share. No file or folder name holds a `?`, so nothing real is lost.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() >= 4
+        && matches!(bytes[0], b'\\' | b'/')
+        && &bytes[1..3] == b"??"
+        && matches!(bytes[3], b'\\' | b'/')
+    {
+        return WindowsRoot::Device;
+    }
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => WindowsRoot::Local,
+            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+                let server = server.to_string_lossy().to_ascii_lowercase();
+                // `//./x` and `//?/x` written with forward slashes parse as
+                // UNC, yet Windows reads them as device paths.
+                if server == "." || server == "?" {
+                    WindowsRoot::Device
+                } else {
+                    WindowsRoot::Unc(server)
+                }
+            }
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => WindowsRoot::Device,
+        },
+        // Two leading separators that std does not read as a share
+        // (`\\\srv\s`) are still a UNC path to Windows: never local.
+        _ if bytes.len() >= 2 && bytes[..2].iter().all(|b| matches!(b, b'\\' | b'/')) => {
+            WindowsRoot::Device
+        }
+        _ => WindowsRoot::Local,
+    }
+}
+
+/// Whether a lookup of `path` (a stat, a canonicalize, an open) stays on
+/// this machine or on a server the caller already stands on. On Windows a
+/// lookup is not always a local look: a UNC path makes Windows connect and
+/// sign in to the server it names (SMB with the user's NTLM credentials, or
+/// WebDAV for `\\host@80\…`), and a device path opens a pipe or a device.
+/// So a path taken from text a document, a terminal or an agent wrote may be
+/// looked up only when it is a drive path (or relative), a UNC path on this
+/// machine or WSL, or a UNC path on a server one of `bases` stands on (the
+/// folders the request is about: a workspace that really lives on
+/// `\\fs\proj` keeps working). Never a device path.
+#[cfg(windows)]
+pub fn may_touch(path: &Path, bases: &[PathBuf]) -> bool {
+    match windows_root(path) {
+        WindowsRoot::Local => true,
+        WindowsRoot::Device => false,
+        WindowsRoot::Unc(server) => {
+            LOCAL_UNC_SERVERS.contains(&server.as_str())
+                || std::env::var("COMPUTERNAME").is_ok_and(|me| me.eq_ignore_ascii_case(&server))
+                || bases
+                    .iter()
+                    .any(|base| windows_root(base) == WindowsRoot::Unc(server.clone()))
+        }
+    }
+}
+
+/// Always true off Windows: a path names nothing remote by itself there (an
+/// NFS or SMB mount is already this machine's to look at).
+#[cfg(not(windows))]
+pub fn may_touch(_path: &Path, _bases: &[PathBuf]) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn may(path: &str, bases: &[&str]) -> bool {
+        let bases: Vec<PathBuf> = bases.iter().map(PathBuf::from).collect();
+        may_touch(Path::new(path), &bases)
+    }
+
+    /// Another machine's share, in every spelling Windows signs in to, is
+    /// touched only when a base stands on that very server.
+    #[cfg(windows)]
+    #[test]
+    fn another_machines_share_is_touched_only_from_a_base_on_it() {
+        for path in [
+            r"\\evil.example\s\x",
+            "//evil.example/s/x",
+            r"/\evil.example\s\x",
+            r"\\evil.example@80\s\x",
+            r"\\evil.example@SSL@443\DavWWWRoot\x",
+            r"\\?\UNC\evil.example\s\x",
+            r"\??\UNC\evil.example\s\x",
+            "/??/UNC/evil.example/s/x",
+            r"\\.\UNC\evil.example\s\x",
+            r"\\\evil.example\s\x",
+        ] {
+            assert!(!may(path, &["C:/w", "//fs.example/proj"]), "{path}");
+        }
+        assert!(may(r"\\FS.example\other\x", &["//fs.example/proj"]));
+        assert!(may(r"\\?\UNC\fs.example\proj\x", &[r"\\fs.example\proj"]));
+        assert!(!may(r"\\fs.example@80\proj\x", &["//fs.example/proj"]));
+        assert!(may("C:/w/x", &[]));
+        assert!(may("x/y", &[]));
+        assert!(may(r"\\localhost\C$\x", &[]));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_every_path_may_be_touched() {
+        assert!(may("//evil.example/s/x", &[]));
+        assert!(may(r"\\evil.example\s\x", &[]));
+    }
 
     #[test]
     fn windows_wire_form() {

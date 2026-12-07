@@ -501,14 +501,28 @@ fn wire_parent(path: &Path) -> Option<String> {
 
 /// Windows' top level: the drives that exist and answer now (an empty
 /// card reader is in the drive mask but not readable), as `("C:", "C:/")`.
+/// A mapped network drive is listed without that probe: on a disconnected
+/// one the stat waits out the SMB timeout, while this listing holds a
+/// filesystem permit. Opening it is the user's own choice.
 #[cfg(windows)]
 fn drive_roots() -> Vec<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    /// `GetDriveTypeW`'s answer for a network drive (`WindowsProgramming`'s
+    /// `DRIVE_REMOTE`, a feature this crate does not otherwise need).
+    const DRIVE_REMOTE: u32 = 4;
     // SAFETY: no arguments; returns a bitmask of drive letters.
-    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let mask = unsafe { GetLogicalDrives() };
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| char::from(b'A' + i))
-        .filter(|letter| std::fs::metadata(format!("{letter}:\\")).is_ok_and(|m| m.is_dir()))
+        .filter(|letter| {
+            let root = format!("{letter}:\\");
+            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: `wide` is a NUL-terminated root path that outlives the
+            // call. The answer comes from the drive's mapping, not the server.
+            let remote = unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE;
+            remote || std::fs::metadata(&root).is_ok_and(|m| m.is_dir())
+        })
         .map(|letter| (format!("{letter}:"), format!("{letter}:/")))
         .collect()
 }
@@ -4338,71 +4352,12 @@ fn resolve_direct(
     bases.iter().find_map(|base| touch(&base.join(rest)))
 }
 
-/// UNC servers a link may name without the request standing on them: this
-/// machine (loopback SMB) and WSL's file server (not SMB at all).
-#[cfg(windows)]
-const LOCAL_UNC_SERVERS: [&str; 4] = ["localhost", "127.0.0.1", "wsl$", "wsl.localhost"];
-
-/// A Windows path's root, as far as [`ladder_may_touch`] cares.
-#[cfg(windows)]
-#[derive(PartialEq)]
-enum WindowsRoot {
-    /// A drive (`C:\`, `\\?\C:\`), or no prefix at all (relative, `\x`).
-    Local,
-    /// A UNC share's server, lower-cased (`\\srv\share`, `\\?\UNC\srv\share`).
-    Unc(String),
-    /// A device namespace (`\\.\pipe\x`) or another verbatim path
-    /// (`\\?\GLOBALROOT\…`, `\\?\Volume{…}\`).
-    Device,
-}
-
-#[cfg(windows)]
-fn windows_root(path: &Path) -> WindowsRoot {
-    use std::path::{Component, Prefix};
-    match path.components().next() {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => WindowsRoot::Local,
-            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
-                let server = server.to_string_lossy().to_ascii_lowercase();
-                // `//./x` and `//?/x` written with forward slashes parse as
-                // UNC, yet Windows reads them as device paths.
-                if server == "." || server == "?" {
-                    WindowsRoot::Device
-                } else {
-                    WindowsRoot::Unc(server)
-                }
-            }
-            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => WindowsRoot::Device,
-        },
-        _ => WindowsRoot::Local,
-    }
-}
-
-/// Whether the link ladder may stat `path`. Its candidates come from text a
-/// terminal or an agent printed, and on Windows a stat is not always a local
-/// look: a UNC path makes Windows connect and sign in (SMB, NTLM) to the
-/// server the text names, and a device path opens a pipe or a device. So
-/// only a drive path, or a UNC path on this machine, WSL, or a server one of
-/// the request's bases stands on (the folders the session and workspace are
-/// in). Everything elsewhere.
-#[cfg(windows)]
-fn ladder_may_touch(path: &Path, bases: &[PathBuf]) -> bool {
-    match windows_root(path) {
-        WindowsRoot::Local => true,
-        WindowsRoot::Device => false,
-        WindowsRoot::Unc(server) => {
-            LOCAL_UNC_SERVERS.contains(&server.as_str())
-                || std::env::var("COMPUTERNAME").is_ok_and(|me| me.eq_ignore_ascii_case(&server))
-                || bases
-                    .iter()
-                    .any(|base| windows_root(base) == WindowsRoot::Unc(server.clone()))
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn ladder_may_touch(_path: &Path, _bases: &[PathBuf]) -> bool {
-    true
+/// Whether the link ladder (or an embed lookup, `embed::resolve`) may stat
+/// `path`: its candidates come from text a terminal, a document or an agent
+/// wrote, and on Windows a stat of a UNC path signs in to the server it names.
+/// See [`chimaera_core::paths::may_touch`].
+pub(crate) fn ladder_may_touch(path: &Path, bases: &[PathBuf]) -> bool {
+    chimaera_core::paths::may_touch(path, bases)
 }
 
 /// What the workspace index says about one candidate.
@@ -4808,14 +4763,14 @@ pub(crate) async fn delete(
     let raw = body.path.clone();
     let work = move || -> anyhow::Result<MutateOutcome> {
         let target = canonical_parent_join(&body.path)?;
+        let meta = std::fs::symlink_metadata(&target)
+            .with_context(|| format!("{}: No such file or directory", target.display()))?;
         let home = home_dir().and_then(|h| {
             chimaera_core::paths::canonicalize(&h).with_context(|| h.display().to_string())
         });
-        if home.is_ok_and(|h| h == target) {
+        if home.is_ok_and(|h| names_home(&target, &meta, &h)) {
             anyhow::bail!("refusing to delete your home directory");
         }
-        let meta = std::fs::symlink_metadata(&target)
-            .with_context(|| format!("{}: No such file or directory", target.display()))?;
         if meta.is_dir() {
             std::fs::remove_dir_all(&target)
                 .with_context(|| format!("{}: failed to delete directory", target.display()))?;
@@ -4833,6 +4788,18 @@ pub(crate) async fn delete(
         Ok(MutateOutcome::Done(serde_json::Value::Null))
     };
     run_mutation(&state, work, &[&raw]).await
+}
+
+/// Whether deleting `target` (its parent canonical, its last component as
+/// typed; `meta` its `symlink_metadata`) would delete `home` (canonical).
+/// The name as typed is not proof: on Windows `c:/users/ME` and
+/// `C:/Users/Me.` are the real home too, so the target itself is
+/// canonicalized, unless it is a link (deleting one leaves what it points at
+/// alone).
+fn names_home(target: &Path, meta: &std::fs::Metadata, home: &Path) -> bool {
+    target == home
+        || (!meta.file_type().is_symlink()
+            && chimaera_core::paths::canonicalize(target).is_ok_and(|t| t == home))
 }
 
 /// Whether a `symlink_metadata` names a link Windows made as a directory: a
@@ -5650,6 +5617,41 @@ mod ladder_touch_tests {
         assert!(may("//localhost/C$/x.txt", &[]));
         assert!(may(r"\\wsl.localhost\Ubuntu\home\me", &[]));
         assert!(may(r"\\wsl$\Ubuntu\home\me", &[]));
+    }
+}
+
+#[cfg(test)]
+mod names_home_tests {
+    use super::*;
+
+    /// `fs/delete` knows the home under any spelling that reaches it, and
+    /// still lets a link to it go (deleting a link leaves the home alone).
+    #[test]
+    fn the_home_is_known_under_any_spelling_but_a_link_to_it_is_not() {
+        let dir = chimaera_core::test_support::temp_path("chimaera-names-home");
+        std::fs::create_dir_all(dir.join("Me")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let home = chimaera_core::paths::canonicalize(&dir.join("Me")).unwrap();
+        let meta = |p: &Path| std::fs::symlink_metadata(p).unwrap();
+        assert!(names_home(&home, &meta(&home), &home));
+        let other = dir.join("other");
+        assert!(!names_home(&other, &meta(&other), &home));
+        #[cfg(windows)]
+        {
+            for spelled in ["ME", "me", "Me.", "Me "] {
+                let target = dir.join(spelled);
+                assert!(names_home(&target, &meta(&target), &home), "{spelled}");
+            }
+            let link = dir.join("link");
+            junction::create(&home, &link).unwrap();
+            assert!(!names_home(&link, &meta(&link), &home));
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(!names_home(&link, &meta(&link), &home));
+        }
     }
 }
 

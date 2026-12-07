@@ -224,6 +224,45 @@ async fn resolve_targets_is_strict_and_tries_bases_in_order() {
     std::fs::remove_dir_all(&spawn).ok();
 }
 
+/// A document or agent reply naming another machine's share gets `missing`
+/// under every spelling, at once: on Windows a lookup would sign in to that
+/// server. (192.0.2.1 is TEST-NET-1: even a regression reaches no one.)
+#[cfg(windows)]
+#[tokio::test]
+async fn resolve_targets_never_dials_a_share_it_does_not_stand_on() {
+    let state = test_state();
+    let docs = test_dir("embed-unc");
+    let targets = [
+        r"\\192.0.2.1\s\a.png",
+        "%5C%5C192.0.2.1%5Cs%5Ca.png",
+        "file:////192.0.2.1/s/a.png",
+        "/%2F192.0.2.1/s/a.png",
+        r"\\192.0.2.1@80\s\a.png",
+        "%5C%5C192.0.2.1@SSL%5CDavWWWRoot%5Ca.png",
+        r"\\?\UNC\192.0.2.1\s\a.png",
+        r"\??\UNC\192.0.2.1\s\a.png",
+    ];
+    let started = std::time::Instant::now();
+    let results = resolve(
+        &state,
+        serde_json::json!({"base": docs.to_string_lossy(), "targets": targets}),
+    )
+    .await;
+    for target in targets {
+        assert_eq!(
+            results[target],
+            serde_json::json!({"missing": true}),
+            "{target}"
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "answered without a connection attempt: {:?}",
+        started.elapsed()
+    );
+    std::fs::remove_dir_all(&docs).ok();
+}
+
 #[tokio::test]
 async fn raw_is_cacheable_and_revalidates_to_304() {
     let state = test_state();
