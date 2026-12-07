@@ -475,7 +475,8 @@ app-build` (never the root `cargo`).
   tunnel and the cluster page's login-node terminal, so a password/2FA host prompts once per connect
   ([the two transports](remote-connect.md#one-connection-per-host-the-two-transports)); Direct, one
   ssh login per call, stays as a way out. Prompts go through askpass: `SSH_ASKPASS` is the app exe itself
-  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell; those
+  with `SSH_ASKPASS_REQUIRE=force`, relaying over a token-gated loopback socket to the shell (the
+  token compared in constant time, at most 8 connections still sending a request at once); those
   variables go on the app's ssh and scp children only, never its own environment. Host
   aliases and keys resolve against the Windows `~/.ssh`.
 - **Paths.** The daemon speaks forward-slash paths on the wire (`C:/Users/me/proj`, UNC as

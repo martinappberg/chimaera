@@ -107,7 +107,8 @@ file copy, a port forward or a long-lived command and never build an ssh command
   elsewhere). The client runs **one** long-lived `ssh <host>`, whose remote command is a small
   `sh` script that becomes `chimaera relay`. Commands, file copies and tunnels are streams
   multiplexed over that connection's stdin and stdout. The login is still the system `ssh`, so
-  `~/.ssh/config` (ProxyJump, keys, 2FA) applies unchanged.
+  `~/.ssh/config` (ProxyJump, keys, 2FA) applies unchanged. A command the relay refuses exits 126
+  with the reason on stderr, as a shell does, and the connection stays up.
 - **Direct**: one ssh login per call (`ControlMaster=no`, `ControlPath=none`). What Windows did
   before the relay; kept as a way out for a host where the relay cannot run. Password and 2FA
   hosts prompt once per call.
