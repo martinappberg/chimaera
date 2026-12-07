@@ -418,18 +418,25 @@ pub(super) fn inject_shell(
     workspace_id: &str,
 ) -> String {
     #[cfg(unix)]
-    let command = vec![
-        "/bin/bash".to_string(),
-        "--noprofile".to_string(),
-        "--norc".to_string(),
-    ];
+    let (command, env) = (
+        vec![
+            "/bin/bash".to_string(),
+            "--noprofile".to_string(),
+            "--norc".to_string(),
+        ],
+        Vec::new(),
+    );
+    // The launch's environment too: PowerShell finds its integration
+    // script through a variable, never in its argv.
     #[cfg(windows)]
-    let command = chimaera_core::shellint::shell_launch_for(
-        &chimaera_core::login_shell(),
-        &test_dir("shell-base"),
-    )
-    .expect("launch")
-    .argv;
+    let (command, env) = {
+        let launch = chimaera_core::shellint::shell_launch_for(
+            &chimaera_core::login_shell(),
+            &test_dir("shell-base"),
+        )
+        .expect("launch");
+        (launch.argv, launch.env)
+    };
     let info = state
         .sessions
         .spawn(chimaera_pty::SpawnOpts {
@@ -439,7 +446,7 @@ pub(super) fn inject_shell(
             rows: 24,
             command: Some(command),
             id: None,
-            env: Vec::new(),
+            env,
             env_remove: Vec::new(),
             scrollback: None,
         })
