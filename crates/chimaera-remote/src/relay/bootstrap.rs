@@ -91,6 +91,46 @@ fn script_for(bin: &str, min: u16, max: u16) -> String {
     )
 }
 
+/// Tests only: run `cmd` (the bootstrap, however it is wrapped) the way the
+/// client drives it. `before` goes in at once (a size line and a binary, the
+/// answer to `need`), `after_ready` only once the `ready` line is out, and
+/// then stdin closes; returns everything it printed. Queuing the relay's
+/// bytes behind the binary would lose them where `head -c` reads stdin
+/// through stdio and buffers past its count (BSD's, on macOS).
+#[cfg(all(test, unix))]
+pub(crate) fn run_like_the_client(
+    mut cmd: std::process::Command,
+    before: &[u8],
+    after_ready: &[u8],
+) -> Vec<u8> {
+    use std::io::{BufRead, Read, Write};
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the bootstrap");
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(before).unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let ready = format!("{MARK} ready");
+    let mut out = Vec::new();
+    loop {
+        let start = out.len();
+        if output.read_until(b'\n', &mut out).unwrap() == 0 {
+            break;
+        }
+        if String::from_utf8_lossy(&out[start..]).trim() == ready {
+            input.write_all(after_ready).unwrap();
+            break;
+        }
+    }
+    drop(input);
+    output.read_to_end(&mut out).unwrap();
+    child.wait().unwrap();
+    out
+}
+
 /// One marked line from the script.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -284,8 +324,10 @@ mod tests {
         let body = fake_chimaera("1 1");
         let mut stdin = format!("{}\n", body.len()).into_bytes();
         stdin.extend_from_slice(body.as_bytes());
-        stdin.extend_from_slice(b"after\n");
-        let out = run(&script_for(bin.to_str().unwrap(), 1, 1), &stdin);
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c").arg(script_for(bin.to_str().unwrap(), 1, 1));
+        let out = run_like_the_client(sh, &stdin, b"after\n");
+        let out = String::from_utf8_lossy(&out);
         // It says the copy becomes the binary itself.
         let need = out.lines().find(|l| l.contains(" need ")).unwrap_or("");
         assert!(
@@ -296,7 +338,8 @@ mod tests {
             out.contains(&format!("{MARK} ready\nrelay:{}", bin.display())),
             "{out}"
         );
-        // Exactly the announced bytes were taken: the next line is the relay's.
+        // Exactly the announced bytes were taken: what follows `ready` is
+        // the relay's.
         assert!(out.contains("got:after"), "{out}");
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), body);
         assert!(std::fs::read_dir(dir.join("bin")).unwrap().count() == 1);
