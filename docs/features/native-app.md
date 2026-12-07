@@ -399,7 +399,8 @@ app-build` (never the root `cargo`).
   token, with Claude's restart pick-up message.
   Elsewhere: a macOS logout reaches the app as `terminate:` (the unsaved-edits guard, then
   `RunEvent::Exit`); on Linux it is SIGTERM, which the app (`quit_on_signal`, also on SIGHUP) turns
-  into the same quit and teardown instead of dying at once. Both send the daemon SIGTERM, its
+  into the same quit and teardown instead of dying at once; a second signal exits at once, should
+  the teardown hang. Both send the daemon SIGTERM, its
   graceful stop.
 - **Reveal / Copy file.** "Show in Explorer" runs `explorer.exe /select,`; Copy file puts the file
   on the clipboard as `CF_HDROP`. Both (and "Open in PowerPoint" in place) take drive paths and
@@ -521,7 +522,8 @@ app-build` (never the root `cargo`).
   Job Object for the tree, the console's startup cursor query answered by the daemon, Ctrl+C taken
   back before the spawn. The console merges stdout and stderr; a typed line ends with CR (Return);
   a cancel ends the tree at once (no polite stop), and the console host goes when its console
-  closes. A console echoes a typed code (Unix turns echo off), so the operation takes the exact
+  closes. A sign-in that ends otherwise ends its console programs and leaves the programs with
+  windows it opened running (`ProcessTree::end_except_windowed`: the browser it opened stays). A console echoes a typed code (Unix turns echo off), so the operation takes the exact
   typed line out of the output it keeps; and since a console's output ends only once it closes, a
   clean exit waits for that end (bounded) so the CLI's last line still reaches a failure's tail.
 - **Not on Windows yet.** `module load` in an environment
