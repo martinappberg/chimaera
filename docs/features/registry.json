@@ -223,6 +223,8 @@
         "crates/chimaera-server/src/git_bash.rs",
         "crates/chimaera-server/src/runtimes.rs",
         "crates/chimaera-server/src/runtimes/**",
+      "crates/chimaera-server/shim/**",
+      "crates/chimaera-server/build.rs",
         "crates/chimaera-server/src/doc_check.rs",
         "crates/chimaera-server/src/agent_docs.rs",
         "crates/chimaera-server/src/agents.rs",

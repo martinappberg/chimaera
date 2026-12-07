@@ -87,7 +87,8 @@
 //!   runtime (DESIGN: phase 2), and the catalog retired it for Antigravity.
 //!
 //! Shims: `~/.chimaera/shims/{claude,codex,gemini,agy}` — tiny sh wrappers
-//! prepended to a chimaera session's PATH via spawn env only. Agent spawns
+//! prepended to a chimaera session's PATH via spawn env only (on Windows a
+//! small `.exe` and its `.shim` config per agent, [`windows_shims`]). Agent spawns
 //! are guaranteed to resolve them (the login-shell wrap re-prepends the dir
 //! via `$CHIMAERA_SHIMS` after profile init), and so are zsh and bash
 //! terminals: shell integration moves the dir back to the front after the
@@ -135,6 +136,7 @@ use crate::AppState;
 
 pub(crate) mod activation;
 pub(crate) mod install;
+pub(crate) mod windows_shims;
 
 /// The managed bin dir: one pointer per installed agent (`activation`), moved
 /// in one step on install/update. This is also detection's fallback when the login
@@ -640,13 +642,9 @@ pub(crate) fn explicit_agent_paths(state: &AppState) -> HashMap<AgentKind, Strin
 /// login shell — on a slow host, every installed agent would read "couldn't
 /// check" after any one install.
 ///
-/// Not on Windows: the shims are `#!/bin/sh` programs. A managed install
-/// and an explicit path setting still reach spawns through detection; a
-/// typed `claude` in a terminal finds only the user's own install, unthemed.
+/// On Windows each shim is a small program and its config
+/// ([`windows_shims`]), since cmd and PowerShell run no `#!/bin/sh` script.
 pub(crate) fn regenerate_shims(state: &AppState) {
-    if cfg!(windows) {
-        return;
-    }
     let explicit = explicit_agent_paths(state);
     if let Err(err) = write_shims_for(
         &state.shims_dir,
@@ -694,6 +692,9 @@ fn write_shims_for(
             0o644,
         )?;
     }
+    #[cfg(windows)]
+    return windows_shims::write_all(shim_dir, managed_bin, explicit);
+    #[cfg(not(windows))]
     for kind in AgentKind::ALL {
         // Named for what a user types: a `cursor` shim would shadow the
         // Cursor editor's own launcher.
@@ -713,6 +714,7 @@ fn write_shims_for(
             remove_if_exists(&path)?;
         }
     }
+    #[cfg(not(windows))]
     Ok(())
 }
 
@@ -752,6 +754,7 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
 /// then the user's own install — with the shim dir stripped from PATH so the
 /// shim never finds itself — then a chimaera-managed install), then exec with
 /// the scheme-matched theme when inside a chimaera session.
+#[cfg_attr(windows, allow(dead_code))]
 fn shim_script(
     kind: AgentKind,
     shim_dir: &Path,

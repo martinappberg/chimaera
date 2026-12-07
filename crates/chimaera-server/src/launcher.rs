@@ -915,11 +915,10 @@ type ShellAnswers = Result<Vec<Result<Option<PathBuf>, ShellProbeError>>, ShellP
 async fn probe_login_shell_all(_shell: &str, bins: &[&str], _timeout: Duration) -> ShellAnswers {
     let bins: Vec<String> = bins.iter().map(|b| b.to_string()).collect();
     tokio::task::spawn_blocking(move || {
-        let path = std::env::var_os("PATH");
         bins.iter()
             .map(|bin| {
-                Ok(path.as_deref().and_then(|p| {
-                    chimaera_core::paths::find_on_path(bin, Some(p))
+                Ok(path_without_shims(bin).and_then(|p| {
+                    chimaera_core::paths::find_on_path(bin, Some(&p))
                         .filter(|found| found.is_absolute())
                 }))
             })
@@ -1152,6 +1151,18 @@ struct BinarySearch {
     well_known: Vec<PathBuf>,
 }
 
+/// The daemon's PATH without a Chimaera shim dir for `bin` (Windows): a
+/// daemon started from a Chimaera terminal inherits one, and its shim is
+/// never the user's own install. Blocking: a stat per PATH entry.
+#[cfg(windows)]
+fn path_without_shims(bin: &str) -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH")?;
+    let kept: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|dir| !crate::runtimes::windows_shims::is_shim_dir(dir, bin))
+        .collect();
+    std::env::join_paths(kept).ok().or(Some(path))
+}
+
 impl BinarySearch {
     fn current(kind: AgentKind) -> Self {
         let home = chimaera_core::paths::home_dir();
@@ -1230,6 +1241,7 @@ async fn resolve_with_search(
             let inherited = search_path.as_deref().into_iter()
                 .flat_map(std::env::split_paths)
                 .filter(|dir| dir.is_absolute())
+                .filter(|dir| !(cfg!(windows) && crate::runtimes::windows_shims::is_shim_dir(dir, kind.path_bin())))
                 .map(|dir| ("inherited PATH", dir.join(kind.path_bin())));
             let known = well_known.into_iter().map(|path| ("well-known location", path));
             for (source, path) in inherited.chain(known) {
