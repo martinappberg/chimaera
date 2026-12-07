@@ -743,6 +743,7 @@ mod tests {
     /// write. On Windows a lookup of one signs in to that server (SMB/NTLM,
     /// or WebDAV for `host@80`), and the renderers resolve as soon as the
     /// text is shown.
+    #[cfg(windows)]
     const NETWORK_SPELLINGS: &[&str] = &[
         r"\\evil.example\s\a.png",
         "%5C%5Cevil.example%5Cs%5Ca.png",
